@@ -42,8 +42,8 @@
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-quick-launch-dark.png">
         <img src="docs/images/feature-quick-launch-light.png" alt="Sandvisor 拖曳快速啟動與帶彩色隔離邊框的原生桌面視窗">
       </picture>
-      <p><strong>完整的 Windows 環境與硬體級隔離</strong></p>
-      <p>將任意應用程式、安裝程式、壓縮檔、文件或資料夾拖曳進 Sandvisor（或透過檔案總管右鍵選單開啟），即可在獨立的 Windows 11 硬體虛擬化環境中執行，無需在本機安裝任何驅動程式。每個沙盒都是完整的 Windows 系統，同時支援使用者模式應用程式與核心模式元件，可安全測試安裝程式、系統服務與核心驅動程式。沙盒數秒即可啟動且背景開銷低，軟體與 UAC 權限提示會以帶彩色邊框的原生視窗直接顯示在桌面上，關閉後自動清除所有變更。</p>
+      <p><strong>完整 Windows 與硬體隔離</strong></p>
+      <p>拖曳任意程式、安裝檔或資料夾，即可在硬體隔離的完整 Windows 11 系統中執行。同時支援使用者模式應用與核心驅動測試，不污染本機；數秒啟動，以彩色邊框原生視窗呈現，關閉自動清除。</p>
     </td>
     <td width="50%" valign="top">
       <picture>
@@ -51,7 +51,7 @@
         <img src="docs/images/feature-behavior-monitor-light.png" alt="Sandvisor 即時行為監視介面：處理程序階層、活動表格與互動式關聯圖">
       </picture>
       <p><strong>即時行為監視與衍生物提取</strong></p>
-      <p>即時追蹤不信任軟體在執行期間的各項操作。透過可篩選表格或互動式關聯圖檢視處理程序階層、檔案異動、登錄檔修改與網路連線；沙盒關閉後可複查磁碟變更，並將產生的衍生物安全提取回您的電腦。</p>
+      <p>即時追蹤不信任軟體在執行期間的全部操作。透過可篩選表格或互動式關聯圖，直觀檢視處理程序階層、檔案異動、登錄檔修改與網路連線；沙盒關閉後可複查磁碟變更，安全提取衍生物回本機。</p>
     </td>
   </tr>
   <tr>
@@ -61,15 +61,15 @@
         <img src="docs/images/feature-network-isolation-light.png" alt="Sandvisor 單一沙盒網路隔離模式與即時設定面板">
       </picture>
       <p><strong>彈性的網路、VPN 與資料隔離</strong></p>
-      <p>可為每個沙盒分別選擇完全斷網、僅連外網（封鎖對本機與區域網路的存取）、自訂 NAT 規則或橋接模式。您也可以指定本機的 VPN 虛擬網路卡（如 WireGuard、Clash/Mihomo TUN、Tailscale、OpenVPN 或企業 VPN），讓沙盒的所有流量經由該 VPN 轉發，支援執行中即時連線、切換或中斷，並在 VPN 斷線時自動封鎖流量。共用資料夾、剪貼簿原則、視窗邊框色彩與行為監視皆可獨立控制，並於執行中即時調整，無需重新啟動沙盒。</p>
+      <p>為每個沙盒獨立設定斷網、僅連外網、VPN 隧道、橋接或自訂 NAT。支援指定本機 VPN 虛擬網卡轉發全部流量，執行中即時切換，斷線自動封鎖；共用資料夾與剪貼簿原則皆獨立即時生效。</p>
     </td>
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-templates-dark.png">
         <img src="docs/images/feature-templates-light.png" alt="Sandvisor 可重複使用的軟體範本與快照管理">
       </picture>
-      <p><strong>高度可自訂，支援快照與狀態保存</strong></p>
-      <p>只需匯入一次 Windows 11 ISO，即可共用同一份基礎磁碟建立可重複使用的軟體範本，僅儲存增量變更。每個沙盒的網路、裝置、共用資料夾以及 CPU 與記憶體等運算配置皆可獨立自訂。臨時檢查可使用關閉即自動清除的一次性沙盒，長期作業則可建立持久沙盒，隨時保存快照與休眠狀態，一鍵還原或從上次中斷處繼續工作。</p>
+      <p><strong>高度可自訂範本與快照保存</strong></p>
+      <p>匯入一次 Windows 11 ISO 即可共用同一基礎磁碟建立可複用軟體範本。每個沙盒的網路、裝置、共用資料夾及 CPU 與記憶體皆可獨立自訂，隨時保存快照或休眠狀態，一鍵還原或續接工作。</p>
     </td>
   </tr>
 </table>

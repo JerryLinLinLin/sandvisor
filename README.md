@@ -42,15 +42,15 @@
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-quick-launch-dark.png">
         <img src="docs/images/feature-quick-launch-light.png" alt="Sandvisor drag-and-drop quick launch and native desktop window with colored isolation border">
       </picture>
-      <p><strong>Complete Windows Environment &amp; Hardware Isolation</strong></p>
-      <p>Drop any app, installer, archive, document, or folder into Sandvisor (or use the File Explorer right-click menu) to run it inside a complete, hardware-isolated Windows 11 environment without installing any driver on your PC. Each sandbox is a full Windows OS that supports both user-mode applications and kernel-mode components, so you can safely test installers, system services, and kernel drivers. Sandboxes start in seconds with low overhead, display apps and UAC prompts as native desktop windows with colored borders, and clean up automatically when closed.</p>
+      <p><strong>Full Windows OS &amp; Hardware Isolation</strong></p>
+      <p>Drop any app, installer, or folder to run inside a complete, hardware-isolated Windows 11 OS. Test both user-mode apps and kernel-mode drivers without installing anything on your PC. Sandboxes launch in seconds as native colored-border windows and clean up on close.</p>
     </td>
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-behavior-monitor-dark.png">
         <img src="docs/images/feature-behavior-monitor-light.png" alt="Sandvisor real-time behavior monitor showing process tree, activity tables, and relationship graph">
       </picture>
-      <p><strong>Real-Time Behavior Monitoring &amp; Artifact Extraction</strong></p>
+      <p><strong>Real-Time Behavior Monitoring</strong></p>
       <p>Watch what untrusted software does as it runs. Inspect live process hierarchies, file changes, registry edits, and network connections in searchable tables or an interactive relationship graph. After shutdown, review disk changes and safely extract generated artifacts back to your PC.</p>
     </td>
   </tr>
@@ -61,15 +61,15 @@
         <img src="docs/images/feature-network-isolation-light.png" alt="Sandvisor per-sandbox network isolation modes and live settings controls">
       </picture>
       <p><strong>Flexible Network, VPN &amp; Data Isolation</strong></p>
-      <p>Choose Offline, Internet Only (blocks access to your PC and local network), Custom NAT rules, or Bridge for each sandbox. You can also pick a host VPN virtual adapter (WireGuard, Clash/Mihomo TUN, Tailscale, OpenVPN, or a corporate VPN) to route all sandbox traffic through it. Connect, switch, or disconnect the VPN in real time; if the VPN drops, sandbox traffic is blocked automatically. Shared folders, clipboard policies, border color, and monitoring stay independent per sandbox and update live without restarting.</p>
+      <p>Choose Offline, Internet Only, VPN Tunnel, Bridge, or Custom NAT per sandbox. Route all traffic through any host VPN adapter with real-time switching and automatic kill-switch blocking on disconnect. Shared folders, clipboard access, and monitoring stay isolated per sandbox.</p>
     </td>
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-templates-dark.png">
         <img src="docs/images/feature-templates-light.png" alt="Sandvisor reusable software templates and snapshot management">
       </picture>
-      <p><strong>Highly Customizable Sandboxes, Snapshots &amp; Saved States</strong></p>
-      <p>Import a Windows 11 ISO once to create reusable software templates that share one base disk and store only incremental changes. Each sandbox's network, devices, shared folders, CPU, and memory can be customized independently. Run disposable auto-clean sessions for quick checks, or keep persistent sandboxes with snapshots and saved hibernation states so you can roll back changes or resume work at any point.</p>
+      <p><strong>Customizable Templates &amp; Snapshots</strong></p>
+      <p>Import a Windows 11 ISO once to build reusable software templates sharing one base disk. Customize each sandbox's network, devices, shared folders, CPU, and memory independently. Save snapshots or hibernation states anytime to roll back changes or resume work.</p>
     </td>
   </tr>
 </table>

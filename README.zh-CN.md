@@ -42,8 +42,8 @@
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-quick-launch-dark.png">
         <img src="docs/images/feature-quick-launch-light.png" alt="Sandvisor 拖放快速启动与带彩色隔离边框的原生桌面窗口">
       </picture>
-      <p><strong>完整的 Windows 环境与硬件级隔离</strong></p>
-      <p>将任意程序、安装包、压缩包、文档或文件夹拖入 Sandvisor（或通过文件资源管理器右键菜单打开），即可在独立的 Windows 11 硬件虚拟化环境中运行，无需在本机安装任何驱动。每个沙盒都是完整的 Windows 系统，同时支持用户态应用与内核态组件，可以安全测试安装包、系统服务与内核驱动。沙盒数秒即可启动且后台开销低，应用和 UAC 权限提示以带彩色边框的原生窗口直接呈现在桌面，关闭后自动清理全部改动。</p>
+      <p><strong>完整 Windows 与硬件隔离</strong></p>
+      <p>拖入任意程序、安装包或文件夹，即可在硬件隔离的完整 Windows 11 系统中运行。同时支持用户态应用与内核驱动测试，不污染本机；数秒启动，以彩色边框原生窗口呈现，关闭自动清理。</p>
     </td>
     <td width="50%" valign="top">
       <picture>
@@ -51,7 +51,7 @@
         <img src="docs/images/feature-behavior-monitor-light.png" alt="Sandvisor 实时行为监视界面：进程层级树、事件表格与交互式关系图谱">
       </picture>
       <p><strong>实时行为监视与衍生物提取</strong></p>
-      <p>实时追踪不可信软件在运行过程中的各项操作。支持通过可筛选表格或交互式关系图谱查看进程层级、文件改动、注册表修改与网络连接；沙盒关闭后可复查全部磁盘变更，并将生成的衍生物安全提取回本机。</p>
+      <p>实时追踪不可信软件在运行期间的全部操作。通过可筛选表格或交互式关系图谱，直观查看进程层级、文件改动、注册表修改与网络连接；沙盒关闭后可复查磁盘变更，安全提取衍生物回本机。</p>
     </td>
   </tr>
   <tr>
@@ -61,15 +61,15 @@
         <img src="docs/images/feature-network-isolation-light.png" alt="Sandvisor 单沙盒网络隔离模式与实时设置面板">
       </picture>
       <p><strong>灵活的网络、VPN 与数据隔离</strong></p>
-      <p>可为每个沙盒单独选择断网、仅外网（屏蔽本机与局域网访问）、自定义 NAT 规则或局域网桥接模式。你也可以指定本机的 VPN 虚拟网卡（如 WireGuard、Clash/Mihomo TUN、Tailscale、OpenVPN 或企业 VPN），让沙盒全部流量经由该 VPN 转发，支持运行中实时连接、切换或断开，并在 VPN 掉线时自动阻断流量。共享文件夹、剪贴板策略、窗口边框颜色与行为监视均独立可控，并可在运行中即时调整，无需重启沙盒。</p>
+      <p>为每个沙盒独立配置断网、仅外网、VPN 隧道、桥接或自定义 NAT。支持指定本机 VPN 虚拟网卡转发全量流量，运行中实时切换，断线自动阻断；共享目录与剪贴板策略均独立实时生效。</p>
     </td>
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-templates-dark.png">
         <img src="docs/images/feature-templates-light.png" alt="Sandvisor 可复用软件模板与快照管理">
       </picture>
-      <p><strong>高度可定制，支持快照与状态保存</strong></p>
-      <p>只需导入一次 Windows 11 ISO，即可基于同一份基础磁盘创建可复用的软件模板，仅保存增量改动。每个沙盒的网络、设备、共享文件夹及 CPU 与内存等算力配置均可独立定制。临时查验可使用关闭即自动清理的一次性沙盒，长期工作则可使用持久化沙盒，随时保存快照与休眠状态，一键回滚或从上次中断处继续工作。</p>
+      <p><strong>高度可定制模板与快照保存</strong></p>
+      <p>导入一次 Windows 11 ISO 即可基于同一基础磁盘构建可复用软件模板。每个沙盒的网络、设备、共享目录及 CPU 与内存均可独立定制，随时保存快照或休眠状态，一键回滚或续接工作。</p>
     </td>
   </tr>
 </table>
