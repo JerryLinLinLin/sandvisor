@@ -1,0 +1,3211 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Win32;
+using Sandvisor.App.Rail;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Shell;
+using Sandvisor.GuestAgent.Services;
+using Sandvisor.GuestAgent.WinFsp;
+using Sandvisor.Service.Orchestration;
+using Sandvisor.Tests.Helpers;
+using Xunit;
+
+namespace Sandvisor.Tests.Integration;
+
+public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
+{
+    private sealed class LoopbackEchoServer : IAsyncDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Task _acceptLoop;
+
+        public LoopbackEchoServer()
+        {
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        }
+
+        public int Port { get; }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _cts.CancelAsync().ConfigureAwait(false);
+            _listener.Stop();
+
+            try
+            {
+                await _acceptLoop.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // Best-effort wait for loopback echo accept loop exit.
+            }
+
+            _listener.Dispose();
+            _cts.Dispose();
+        }
+
+        private async Task AcceptLoopAsync(CancellationToken cancellationToken)
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (SocketException)
+                {
+                    break;
+                }
+
+                _ = Task.Run(() => EchoClientAsync(client, cancellationToken), CancellationToken.None);
+            }
+        }
+
+        private static async Task EchoClientAsync(TcpClient client, CancellationToken cancellationToken)
+        {
+            using (client)
+            {
+                try
+                {
+                    client.NoDelay = true;
+                    NetworkStream stream = client.GetStream();
+                    byte[] buffer = new byte[16384];
+                    while (true)
+                    {
+                        int bytesRead = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                        if (bytesRead == 0)
+                        {
+                            break;
+                        }
+
+                        await stream.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken).ConfigureAwait(false);
+                    }
+
+                    client.Client.Shutdown(SocketShutdown.Send);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected during shutdown.
+                }
+                catch (IOException)
+                {
+                    // Client disconnected.
+                }
+                catch (SocketException)
+                {
+                    // Client reset connection.
+                }
+            }
+        }
+    }
+
+    private sealed class LoopbackPlan9HostSession : IAsyncDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _serverCts;
+        private readonly Task _serverTask;
+        private readonly TcpClient _clientTcp;
+
+        private LoopbackPlan9HostSession(
+            TcpListener listener,
+            CancellationTokenSource serverCts,
+            Task serverTask,
+            TcpClient clientTcp,
+            Plan9WinFspHost host)
+        {
+            _listener = listener;
+            _serverCts = serverCts;
+            _serverTask = serverTask;
+            _clientTcp = clientTcp;
+            Host = host;
+        }
+
+        public Plan9WinFspHost Host { get; }
+
+        public static async Task<LoopbackPlan9HostSession> StartAsync(
+            string rootDirectory,
+            string shareAccessName,
+            string mountPoint,
+            bool readOnly,
+            CancellationToken cancellationToken)
+        {
+            var server = new Plan9LocalServer(rootDirectory, readOnly, shareAccessName);
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var serverCts = new CancellationTokenSource();
+
+            Task serverTask = Task.Run(
+                async () =>
+                {
+                    try
+                    {
+                        using TcpClient accepted = await listener.AcceptTcpClientAsync(serverCts.Token)
+                            .ConfigureAwait(false);
+                        accepted.NoDelay = true;
+                        using NetworkStream serverStream = accepted.GetStream();
+                        await server.ServeAsync(serverStream, serverCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Expected during test teardown.
+                    }
+                    catch (IOException)
+                    {
+                        // Expected when client disconnects.
+                    }
+                    catch (SocketException)
+                    {
+                        // Expected when listener stops.
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // Expected when listener is disposed.
+                    }
+                },
+                CancellationToken.None);
+
+            var clientTcp = new TcpClient { NoDelay = true };
+            try
+            {
+                await clientTcp.ConnectAsync(IPAddress.Loopback, port, cancellationToken).ConfigureAwait(false);
+                Plan9WinFspHost host = await Plan9WinFspHost.ConnectAsync(
+                    clientTcp.GetStream(),
+                    shareAccessName,
+                    mountPoint,
+                    readOnly,
+                    leaveStreamOpen: false,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                return new LoopbackPlan9HostSession(listener, serverCts, serverTask, clientTcp, host);
+            }
+            catch
+            {
+                clientTcp.Dispose();
+                await serverCts.CancelAsync().ConfigureAwait(false);
+                listener.Stop();
+                listener.Dispose();
+                serverCts.Dispose();
+                throw;
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await Host.DisposeAsync().ConfigureAwait(false);
+            _clientTcp.Dispose();
+            await _serverCts.CancelAsync().ConfigureAwait(false);
+            _listener.Stop();
+
+            try
+            {
+                await _serverTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // Best-effort wait on loopback server exit.
+            }
+
+            _listener.Dispose();
+            _serverCts.Dispose();
+        }
+    }
+
+    // NTSTATUS and Win32 attribute constants matching WinFspNative.
+    private const int StatusSuccess = 0x00000000;
+    private const int StatusEndOfFile = unchecked((int)0xC0000011);
+    private const int StatusObjectNameNotFound = unchecked((int)0xC0000034);
+    private const int StatusMediaWriteProtected = unchecked((int)0xC00000A2);
+
+    private const uint FileAttributeReadOnly = 0x00000001u;
+    private const uint FileAttributeDirectory = 0x00000010u;
+    private const uint FileAttributeNormal = 0x00000080u;
+    private const uint FileDirectoryFile = 0x00000001u;
+    private const uint FileWriteData = 0x00000002u;
+
+    private readonly string _tempRoot;
+
+    public GuestAgentIntegrationTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorGuestAgentTests_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    [Fact]
+    public async Task GuestControlServerHandlesPingMultiChunkReceiveFileAndProcessTreeExitOverLoopbackTcp()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        await using var mountManager = new Plan9MountManager(startWinFspDispatcher: false);
+        await using GuestControlServer server = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            mountManager: mountManager,
+            ownsMountManager: false);
+
+        server.Start();
+        Assert.True(server.IsRunning);
+        Assert.NotNull(server.LocalListenPort);
+        Assert.True(server.LocalListenPort.Value > 0);
+
+        using var client = new TcpClient { NoDelay = true };
+        await client.ConnectAsync(IPAddress.Loopback, server.LocalListenPort.Value, ct);
+        NetworkStream stream = client.GetStream();
+
+        // 1. Ping reports dynamic AgentVersion and executable SHA-256 identity.
+        GuestControlResponse pingResponse = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest("ping-1", GuestControlCommands.Ping),
+            ct);
+
+        Assert.True(pingResponse.Success);
+        Assert.Equal("ping-1", pingResponse.RequestId);
+        Assert.Equal(GuestControlServer.AgentVersion, pingResponse.GuestAgentVersion);
+        Assert.NotNull(pingResponse.AgentSha256);
+        Assert.Equal(GuestControlServer.AgentSha256, pingResponse.AgentSha256);
+        if (!string.IsNullOrWhiteSpace(Environment.ProcessPath) && File.Exists(Environment.ProcessPath))
+        {
+            Assert.Equal(64, pingResponse.AgentSha256.Length);
+            Assert.All(pingResponse.AgentSha256, c => Assert.True(char.IsAsciiHexDigit(c)));
+        }
+
+        // 2. Multi-chunk ReceiveFile writes at explicit offsets and produces exact bytes on disk.
+        byte[] fullPayload = CreateDeterministicPayload(98_304);
+        int chunk1Len = 30_000;
+        int chunk2Len = 35_000;
+        int chunk3Len = fullPayload.Length - chunk1Len - chunk2Len;
+
+        string destinationPath = Path.Combine(_tempRoot, "incoming", "nested", "payload.bin");
+
+        GuestControlResponse chunk1Resp = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "recv-1",
+                GuestControlCommands.ReceiveFile,
+                DestinationPath: destinationPath,
+                ContentBase64: Convert.ToBase64String(fullPayload, 0, chunk1Len),
+                IsFinalChunk: false,
+                FileOffset: 0),
+            ct);
+        Assert.True(chunk1Resp.Success);
+
+        GuestControlResponse chunk2Resp = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "recv-2",
+                GuestControlCommands.ReceiveFile,
+                DestinationPath: destinationPath,
+                ContentBase64: Convert.ToBase64String(fullPayload, chunk1Len, chunk2Len),
+                IsFinalChunk: false,
+                FileOffset: chunk1Len),
+            ct);
+        Assert.True(chunk2Resp.Success);
+
+        GuestControlResponse chunk3Resp = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "recv-3",
+                GuestControlCommands.ReceiveFile,
+                DestinationPath: destinationPath,
+                ContentBase64: Convert.ToBase64String(fullPayload, chunk1Len + chunk2Len, chunk3Len),
+                IsFinalChunk: true,
+                FileOffset: chunk1Len + chunk2Len),
+            ct);
+
+        Assert.True(chunk3Resp.Success);
+        Assert.Equal(Path.GetFullPath(destinationPath), chunk3Resp.ResolvedGuestPath, StringComparer.OrdinalIgnoreCase);
+        Assert.True(File.Exists(destinationPath));
+        byte[] writtenBytes = await File.ReadAllBytesAsync(destinationPath, ct);
+        Assert.Equal(fullPayload, writtenBytes);
+
+        // 3. Overlapping LaunchProcess requests reuse one IOCP job monitor and detect full tree exit.
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        GuestControlResponse launchResponse = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "launch-1",
+                GuestControlCommands.LaunchProcess,
+                ExecutablePath: cmdPath,
+                Arguments: "/c ping -n 2 127.0.0.1 >nul",
+                GracePeriodSeconds: 1),
+            ct);
+
+        Assert.True(launchResponse.Success);
+        Assert.NotNull(launchResponse.LaunchedProcessId);
+        Assert.True(launchResponse.LaunchedProcessId.Value > 0);
+        Assert.False(launchResponse.ProcessTreeExited);
+
+        GuestControlResponse secondLaunchResponse = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "launch-2",
+                GuestControlCommands.LaunchProcess,
+                ExecutablePath: cmdPath,
+                Arguments: "/c ping -n 2 127.0.0.1 >nul",
+                GracePeriodSeconds: 1),
+            ct);
+
+        Assert.True(secondLaunchResponse.Success);
+        Assert.NotNull(secondLaunchResponse.LaunchedProcessId);
+        Assert.True(secondLaunchResponse.LaunchedProcessId.Value > 0);
+        Assert.False(secondLaunchResponse.ProcessTreeExited);
+
+        // Poll GetActiveProcesses until the process tree exits and the grace period elapses.
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(15);
+        GuestControlResponse? finalStatus = null;
+        int pollIndex = 0;
+
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            pollIndex++;
+            GuestControlResponse statusResponse = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest($"poll-{pollIndex}", GuestControlCommands.GetActiveProcesses),
+                ct);
+
+            Assert.True(statusResponse.Success);
+            if (statusResponse.ProcessTreeExited == true)
+            {
+                finalStatus = statusResponse;
+                break;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(150), ct);
+        }
+
+        Assert.NotNull(finalStatus);
+        Assert.True(finalStatus.ProcessTreeExited);
+        Assert.Equal(0, finalStatus.ActiveProcessCount);
+    }
+
+    [Fact]
+    public async Task GuestRdpBridgeRelaysBidirectionalTcpTrafficAndDisposesCleanly()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using var echoServer = new LoopbackEchoServer();
+
+        GuestRdpBridge bridge = GuestRdpBridge.CreateForTcpLoopback(
+            listenPort: 0,
+            targetPort: echoServer.Port);
+
+        int bridgePort;
+        await using (bridge)
+        {
+            bridge.Start();
+            Assert.True(bridge.IsRunning);
+            Assert.NotNull(bridge.LocalListenPort);
+            bridgePort = bridge.LocalListenPort.Value;
+            Assert.True(bridgePort > 0);
+
+            // Send 192 KiB (exceeding 64 KiB relay buffer) across two separate request-response exchanges.
+            byte[] firstPayload = CreateDeterministicPayload(131_072);
+            byte[] secondPayload = CreateDeterministicPayload(65_536);
+
+            using var client = new TcpClient { NoDelay = true };
+            await client.ConnectAsync(IPAddress.Loopback, bridgePort, ct);
+            NetworkStream stream = client.GetStream();
+
+            byte[] firstEcho = await ExchangeFullDuplexAsync(stream, firstPayload, ct);
+            Assert.Equal(firstPayload, firstEcho);
+
+            byte[] secondEcho = await ExchangeFullDuplexAsync(stream, secondPayload, ct);
+            Assert.Equal(secondPayload, secondEcho);
+
+            // Half-close client send side and verify clean EOF propagation back from echo server.
+            client.Client.Shutdown(SocketShutdown.Send);
+            byte[] eofProbe = new byte[16];
+            int eofRead = await stream.ReadAsync(eofProbe, ct)
+                .AsTask()
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(0, eofRead);
+        }
+
+        Assert.False(bridge.IsRunning);
+        Assert.Equal(0, bridge.ActiveConnectionCount);
+
+        // Confirm listener stopped after DisposeAsync.
+        using var afterDisposeClient = new TcpClient();
+        await Assert.ThrowsAnyAsync<SocketException>(
+            () => afterDisposeClient.ConnectAsync(IPAddress.Loopback, bridgePort, ct).AsTask());
+    }
+
+    [Fact]
+    public async Task Plan9WinFspHostPerformsDirectReadWriteLifecycleAndEnforcesReadOnlyProtection()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // Part 1: Read-write Plan9WinFspHost over real TCP-backed Plan9LocalServer.
+        string rwRoot = Path.Combine(_tempRoot, "plan9-rw");
+        Directory.CreateDirectory(rwRoot);
+
+        await using (LoopbackPlan9HostSession rwSession = await LoopbackPlan9HostSession.StartAsync(
+            rwRoot,
+            shareAccessName: "workspace-rw",
+            mountPoint: @"Z:\WorkspaceRw",
+            readOnly: false,
+            ct))
+        {
+            Plan9WinFspHost host = rwSession.Host;
+
+            // Verify WinFsp V1 metadata caching parameters are enabled (Version == sizeof(FspFsctlVolumeParams) == 504).
+            WinFspNative.FspFsctlVolumeParams volumeParams = host.BuildVolumeParams();
+            Assert.Equal((ushort)System.Runtime.InteropServices.Marshal.SizeOf<WinFspNative.FspFsctlVolumeParams>(), volumeParams.Version);
+            Assert.Equal((ushort)504, volumeParams.Version);
+            Assert.Equal(0x07u, volumeParams.V1Flags & 0x07u);
+            Assert.True(volumeParams.VolumeInfoTimeout > 0);
+            Assert.True(volumeParams.DirInfoTimeout > 0);
+            Assert.True(volumeParams.SecurityTimeout > 0);
+
+            Plan9VolumeInfo volumeInfo = await host.GetVolumeInfoAsync(ct);
+            Assert.True(volumeInfo.TotalSize > 0);
+            Assert.Equal("workspace-rw", volumeInfo.VolumeLabel);
+
+            // Create directory.
+            Plan9OpenResult dirCreate = await host.CreateHandleAsync(
+                @"\project",
+                FileDirectoryFile,
+                FileAttributeDirectory,
+                ct);
+            Assert.Equal(StatusSuccess, dirCreate.Status);
+            Assert.NotNull(dirCreate.Handle);
+            Assert.True(dirCreate.Handle.IsDirectory);
+            Assert.True(Directory.Exists(Path.Combine(rwRoot, "project")));
+            await host.CloseHandleAsync(dirCreate.Handle);
+
+            // Create file, write payload, flush, and read back.
+            Plan9OpenResult fileCreate = await host.CreateHandleAsync(
+                @"\project\notes.bin",
+                createOptions: 0,
+                FileAttributeNormal,
+                ct);
+            Assert.Equal(StatusSuccess, fileCreate.Status);
+            Assert.NotNull(fileCreate.Handle);
+            Assert.False(fileCreate.Handle.IsDirectory);
+
+            byte[] payload = CreateDeterministicPayload(70_000);
+            Plan9WriteResult writeResult = await host.WriteHandleAsync(
+                fileCreate.Handle,
+                payload,
+                offset: 0,
+                writeToEndOfFile: false,
+                constrainedIo: false,
+                ct);
+            Assert.Equal(StatusSuccess, writeResult.Status);
+            Assert.Equal((uint)payload.Length, writeResult.BytesWritten);
+            Assert.Equal((ulong)payload.Length, writeResult.FileInfo.FileSize);
+
+            Plan9FileInfoResult flushResult = await host.FlushHandleAsync(fileCreate.Handle, ct);
+            Assert.Equal(StatusSuccess, flushResult.Status);
+
+            byte[] readBuffer = new byte[payload.Length];
+            Plan9ReadResult readResult = await host.ReadHandleAsync(
+                fileCreate.Handle,
+                readBuffer,
+                offset: 0,
+                ct);
+            Assert.Equal(StatusSuccess, readResult.Status);
+            Assert.Equal((uint)payload.Length, readResult.BytesRead);
+            Assert.Equal(payload, readBuffer);
+
+            byte[] eofBuffer = new byte[64];
+            Plan9ReadResult eofResult = await host.ReadHandleAsync(
+                fileCreate.Handle,
+                eofBuffer,
+                offset: (ulong)payload.Length,
+                ct);
+            Assert.Equal(StatusEndOfFile, eofResult.Status);
+            Assert.Equal(0u, eofResult.BytesRead);
+
+            await host.CloseHandleAsync(fileCreate.Handle);
+
+            // List directory contents.
+            Plan9OpenResult dirOpen = await host.OpenHandleAsync(
+                @"\project",
+                FileDirectoryFile,
+                grantedAccess: 0,
+                ct);
+            Assert.Equal(StatusSuccess, dirOpen.Status);
+            Assert.NotNull(dirOpen.Handle);
+
+            Plan9ReadDirectoryResult dirEntries = await host.ReadDirectoryEntriesAsync(
+                dirOpen.Handle,
+                marker: null,
+                ct);
+            Assert.Equal(StatusSuccess, dirEntries.Status);
+            Plan9DirectoryEntryInfo notesEntry = Assert.Single(
+                dirEntries.Entries,
+                entry => string.Equals(entry.Name, "notes.bin", StringComparison.Ordinal));
+            Assert.Equal((ulong)payload.Length, notesEntry.FileInfo.FileSize);
+
+            // Direct single-entry lookup via GetDirInfoByName avoids enumerating the directory.
+            Plan9DirInfoByNameResult foundByName = await host.GetDirInfoByNameAsync(
+                dirOpen.Handle,
+                "notes.bin",
+                ct);
+            Assert.Equal(StatusSuccess, foundByName.Status);
+            Assert.Equal("notes.bin", foundByName.Name);
+            Assert.Equal((ulong)payload.Length, foundByName.FileInfo.FileSize);
+
+            Plan9DirInfoByNameResult missingByName = await host.GetDirInfoByNameAsync(
+                dirOpen.Handle,
+                "does-not-exist.dll",
+                ct);
+            Assert.Equal(StatusObjectNameNotFound, missingByName.Status);
+
+            await host.CloseHandleAsync(dirOpen.Handle);
+
+            // Rename file.
+            int renameStatus = await host.RenamePathAsync(
+                handle: null,
+                oldWindowsPath: @"\project\notes.bin",
+                newWindowsPath: @"\project\renamed.bin",
+                replaceIfExists: false,
+                ct);
+            Assert.Equal(StatusSuccess, renameStatus);
+            Assert.False(File.Exists(Path.Combine(rwRoot, "project", "notes.bin")));
+            Assert.True(File.Exists(Path.Combine(rwRoot, "project", "renamed.bin")));
+            Assert.Equal(
+                payload,
+                await File.ReadAllBytesAsync(Path.Combine(rwRoot, "project", "renamed.bin"), ct));
+
+            // Unlink file and then empty directory.
+            int unlinkFileStatus = await host.DeletePathAsync(
+                ["project", "renamed.bin"],
+                isDirectory: false,
+                ct);
+            Assert.Equal(StatusSuccess, unlinkFileStatus);
+            Assert.False(File.Exists(Path.Combine(rwRoot, "project", "renamed.bin")));
+
+            Plan9SecurityByNameResult missingCheck = await host.GetSecurityByNameAsync(
+                @"\project\renamed.bin",
+                ct);
+            Assert.Equal(StatusObjectNameNotFound, missingCheck.Status);
+
+            int unlinkDirStatus = await host.DeletePathAsync(
+                ["project"],
+                isDirectory: true,
+                ct);
+            Assert.Equal(StatusSuccess, unlinkDirStatus);
+            Assert.False(Directory.Exists(Path.Combine(rwRoot, "project")));
+        }
+
+        // Part 2: Read-only Plan9WinFspHost permits reads and rejects all mutations with StatusMediaWriteProtected.
+        string roRoot = Path.Combine(_tempRoot, "plan9-ro");
+        Directory.CreateDirectory(roRoot);
+        string seedFilePath = Path.Combine(roRoot, "immutable.txt");
+        byte[] seedBytes = Encoding.UTF8.GetBytes("Read-only host share contents");
+        await File.WriteAllBytesAsync(seedFilePath, seedBytes, ct);
+
+        await using (LoopbackPlan9HostSession roSession = await LoopbackPlan9HostSession.StartAsync(
+            roRoot,
+            shareAccessName: "workspace-ro",
+            mountPoint: @"Z:\WorkspaceRo",
+            readOnly: true,
+            ct))
+        {
+            Plan9WinFspHost roHost = roSession.Host;
+
+            Plan9SecurityByNameResult secResult = await roHost.GetSecurityByNameAsync(
+                @"\immutable.txt",
+                ct);
+            Assert.Equal(StatusSuccess, secResult.Status);
+            Assert.NotEqual(0u, secResult.FileAttributes & FileAttributeReadOnly);
+
+            Plan9OpenResult roOpen = await roHost.OpenHandleAsync(
+                @"\immutable.txt",
+                createOptions: 0,
+                grantedAccess: 0,
+                ct);
+            Assert.Equal(StatusSuccess, roOpen.Status);
+            Assert.NotNull(roOpen.Handle);
+
+            byte[] roReadBuffer = new byte[seedBytes.Length];
+            Plan9ReadResult roRead = await roHost.ReadHandleAsync(
+                roOpen.Handle,
+                roReadBuffer,
+                offset: 0,
+                ct);
+            Assert.Equal(StatusSuccess, roRead.Status);
+            Assert.Equal((uint)seedBytes.Length, roRead.BytesRead);
+            Assert.Equal(seedBytes, roReadBuffer);
+
+            // Every mutation path must return StatusMediaWriteProtected (0xC00000A2).
+            Plan9OpenResult openForWrite = await roHost.OpenHandleAsync(
+                @"\immutable.txt",
+                createOptions: 0,
+                grantedAccess: FileWriteData,
+                ct);
+            Assert.Equal(StatusMediaWriteProtected, openForWrite.Status);
+            Assert.Null(openForWrite.Handle);
+
+            Plan9OpenResult createBlocked = await roHost.CreateHandleAsync(
+                @"\blocked.txt",
+                createOptions: 0,
+                FileAttributeNormal,
+                ct);
+            Assert.Equal(StatusMediaWriteProtected, createBlocked.Status);
+            Assert.Null(createBlocked.Handle);
+
+            Plan9WriteResult writeBlocked = await roHost.WriteHandleAsync(
+                roOpen.Handle,
+                "tamper"u8.ToArray(),
+                offset: 0,
+                writeToEndOfFile: false,
+                constrainedIo: false,
+                ct);
+            Assert.Equal(StatusMediaWriteProtected, writeBlocked.Status);
+
+            Plan9FileInfoResult overwriteBlocked = await roHost.OverwriteHandleAsync(
+                roOpen.Handle,
+                FileAttributeNormal,
+                replaceFileAttributes: false,
+                ct);
+            Assert.Equal(StatusMediaWriteProtected, overwriteBlocked.Status);
+
+            Plan9FileInfoResult resizeBlocked = await roHost.SetFileSizeAsync(
+                roOpen.Handle,
+                newSize: 0,
+                setAllocationSize: false,
+                ct);
+            Assert.Equal(StatusMediaWriteProtected, resizeBlocked.Status);
+
+            Plan9FileInfoResult setBasicBlocked = await roHost.SetBasicInfoAsync(
+                roOpen.Handle,
+                FileAttributeNormal,
+                creationTime: 0,
+                lastAccessTime: 0,
+                lastWriteTime: 0,
+                changeTime: 0,
+                ct);
+            Assert.Equal(StatusMediaWriteProtected, setBasicBlocked.Status);
+
+            int canDeleteBlocked = await roHost.CanDeleteHandleAsync(roOpen.Handle, ct);
+            Assert.Equal(StatusMediaWriteProtected, canDeleteBlocked);
+
+            int renameBlocked = await roHost.RenamePathAsync(
+                roOpen.Handle,
+                @"\immutable.txt",
+                @"\tampered.txt",
+                replaceIfExists: false,
+                ct);
+            Assert.Equal(StatusMediaWriteProtected, renameBlocked);
+
+            int deleteBlocked = await roHost.DeletePathAsync(
+                ["immutable.txt"],
+                isDirectory: false,
+                ct);
+            Assert.Equal(StatusMediaWriteProtected, deleteBlocked);
+
+            await roHost.CloseHandleAsync(roOpen.Handle);
+        }
+
+        // Confirm host read-only share files remained completely intact.
+        Assert.Equal(seedBytes, await File.ReadAllBytesAsync(seedFilePath, ct));
+        Assert.False(File.Exists(Path.Combine(roRoot, "blocked.txt")));
+        Assert.False(File.Exists(Path.Combine(roRoot, "tampered.txt")));
+    }
+
+    [Fact]
+    public async Task HvSocketStreamPerformsEventDrivenFullDuplexIoAndUnblocksImmediatelyOnCancelAndDispose()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        HvSocket.EnsureWinsockInitialized();
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        using var peerClient = new TcpClient { NoDelay = true };
+        Task<Socket> acceptTask = listener.AcceptSocketAsync(ct).AsTask();
+        await peerClient.ConnectAsync(IPAddress.Loopback, port, ct);
+        using Socket acceptedSocket = await acceptTask;
+        acceptedSocket.NoDelay = true;
+
+        using var safeHandle = new Sandvisor.Core.Interop.SafeSocketHandle(acceptedSocket.Handle, ownsHandle: false);
+        using var hvStream = new HvSocketStream(safeHandle, Guid.Empty, Guid.Empty);
+        NetworkStream peerStream = peerClient.GetStream();
+
+        // 1. Concurrent bidirectional full-duplex transfer over WSAEventSelect-backed HvSocketStream.
+        byte[] hostToPeerPayload = CreateDeterministicPayload(96 * 1024);
+        byte[] peerToHostPayload = CreateDeterministicPayload(80 * 1024);
+        byte[] receivedByHv = new byte[peerToHostPayload.Length];
+        byte[] receivedByPeer = new byte[hostToPeerPayload.Length];
+
+        Task hvWrite = hvStream.WriteAsync(hostToPeerPayload, ct).AsTask();
+        Task peerWrite = peerStream.WriteAsync(peerToHostPayload, ct).AsTask();
+        Task hvRead = ReadExactAsync(hvStream, receivedByHv, ct);
+        Task peerRead = ReadExactAsync(peerStream, receivedByPeer, ct);
+
+        await Task.WhenAll(hvWrite, peerWrite, hvRead, peerRead).WaitAsync(TimeSpan.FromSeconds(10), ct);
+        Assert.Equal(hostToPeerPayload, receivedByPeer);
+        Assert.Equal(peerToHostPayload, receivedByHv);
+
+        // 2. Idle blocked ReadAsync unblocks immediately on CancellationToken cancellation.
+        using var cancelReadCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(120));
+        byte[] idleBuf = new byte[64];
+        var cancelWatch = Stopwatch.StartNew();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => hvStream.ReadAsync(idleBuf, cancelReadCts.Token).AsTask());
+        cancelWatch.Stop();
+        Assert.True(cancelWatch.Elapsed < TimeSpan.FromSeconds(3));
+
+        // 3. Idle blocked ReadAsync unblocks immediately when HvSocketStream is disposed.
+        Task<int> blockedRead = hvStream.ReadAsync(idleBuf, ct).AsTask();
+        await Task.Delay(50, ct);
+        var disposeWatch = Stopwatch.StartNew();
+        hvStream.Dispose();
+        await Assert.ThrowsAnyAsync<Exception>(() => blockedRead.WaitAsync(TimeSpan.FromSeconds(3), ct));
+        disposeWatch.Stop();
+        Assert.True(disposeWatch.Elapsed < TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
+    public async Task RailLauncherLifecycleWindowFilterGracePropagationAndWinExeContextMenuWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. Explorer minimized shell helper and Win11 ShellHost.exe are ignored; minimized CabinetWClass stays alive.
+        Assert.False(GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "TrayDummySearchControl",
+            title: string.Empty,
+            processFileName: "explorer.exe",
+            exStyle: 0,
+            isVisible: true,
+            isMinimized: true,
+            isCloaked: false,
+            width: 0,
+            height: 0,
+            currentProcessId: 100,
+            windowProcessId: 200));
+
+        Assert.True(GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "CabinetWClass",
+            title: "Downloads",
+            processFileName: "explorer.exe",
+            exStyle: 0,
+            isVisible: true,
+            isMinimized: true,
+            isCloaked: false,
+            width: 0,
+            height: 0,
+            currentProcessId: 100,
+            windowProcessId: 200));
+
+        Assert.False(GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "ApplicationFrameWindow",
+            title: "ShellHost",
+            processFileName: "ShellHost.exe",
+            exStyle: 0,
+            isVisible: true,
+            isMinimized: false,
+            isCloaked: false,
+            width: 800,
+            height: 600,
+            currentProcessId: 100,
+            windowProcessId: 200));
+
+        // 2. Direct EXE fast-stub startup grace waits for a delayed window to materialize, then exits after close.
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        string pipeName = $"Sandvisor.TestRailTracker.{Guid.NewGuid():N}";
+
+        await using var mountManager = new Plan9MountManager(startWinFspDispatcher: false);
+        await using var controlServer = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            mountManager: mountManager,
+            ownsMountManager: false,
+            railTrackerPipeName: pipeName);
+        controlServer.Start();
+
+        var stubWatch = Stopwatch.StartNew();
+        int windowCounterCalls = 0;
+        var fastStubOptions = new RailExecOptions(
+            ExecutablePath: cmdPath,
+            FilePath: null,
+            WorkingDirectory: null,
+            Arguments: "/c exit 0",
+            PipeName: pipeName,
+            GracePeriodSeconds: 1,
+            MonitorInteractiveDesktopWindows: true,
+            CustomUserWindowCounter: () =>
+            {
+                int call = Interlocked.Increment(ref windowCounterCalls);
+                // Window appears after ~600ms and closes at ~1400ms.
+                return stubWatch.ElapsedMilliseconds is >= 600 and < 1400 ? 1 : 0;
+            },
+            StartupActivationGraceMs: 2500,
+            IdleConfirmationMs: 200);
+
+        int stubExitCode = await RailProcessLauncher.RunAsync(fastStubOptions, ct);
+        stubWatch.Stop();
+        Assert.Equal(0, stubExitCode);
+        Assert.True(
+            stubWatch.ElapsedMilliseconds >= 1350,
+            $"Fast direct-EXE stub should stay alive while delayed user window is open (elapsed {stubWatch.ElapsedMilliseconds}ms).");
+
+        // 3. Session 0 active Job Object count reported via RailTrackerAck keeps --rail-exec alive.
+        GuestControlResponse bgLaunch = await controlServer.HandleRequestAsync(
+            new GuestControlRequest(
+                "bg-session0",
+                GuestControlCommands.LaunchProcess,
+                ExecutablePath: cmdPath,
+                Arguments: "/c ping -n 3 127.0.0.1 >nul",
+                GracePeriodSeconds: 0),
+            ct);
+        Assert.True(bgLaunch.Success);
+
+        var session0Watch = Stopwatch.StartNew();
+        var session0Options = new RailExecOptions(
+            ExecutablePath: cmdPath,
+            FilePath: null,
+            WorkingDirectory: null,
+            Arguments: "/c exit 0",
+            PipeName: pipeName,
+            GracePeriodSeconds: 0,
+            MonitorInteractiveDesktopWindows: false,
+            StartupActivationGraceMs: 0,
+            IdleConfirmationMs: 100);
+
+        int session0ExitCode = await RailProcessLauncher.RunAsync(session0Options, ct);
+        session0Watch.Stop();
+        Assert.Equal(0, session0ExitCode);
+        Assert.True(
+            session0Watch.ElapsedMilliseconds >= 1000,
+            $"--rail-exec should remain alive while Session 0 Job Object has active processes (elapsed {session0Watch.ElapsedMilliseconds}ms).");
+
+        // 4. RAIL --grace-seconds argument propagation, RailWorkerCommand serialization, and localized RailErr.* keys.
+        string railArgs = RailSessionManager.BuildRailExecArguments(
+            @"C:\Sandbox\app.exe",
+            filePath: null,
+            workingDirectory: @"C:\Sandbox",
+            arguments: "--flag",
+            gracePeriodSeconds: 9);
+        Assert.Contains("--grace-seconds 9", railArgs, StringComparison.Ordinal);
+
+        var workerCommand = new RailWorkerCommand(
+            CommandId: "cmd-1",
+            Kind: RailWorkerCommandKinds.Init,
+            GracePeriodSeconds: 12,
+            UiLanguage: SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        string serialized = JsonSerializer.Serialize(workerCommand, RailWorkerJsonContext.Default.RailWorkerCommand);
+        RailWorkerCommand? deserialized = JsonSerializer.Deserialize(serialized, RailWorkerJsonContext.Default.RailWorkerCommand);
+        Assert.NotNull(deserialized);
+        Assert.Equal(12, deserialized.GracePeriodSeconds);
+        Assert.Equal(SandvisorLocalizer.SimplifiedChineseLanguageCode, deserialized.UiLanguage);
+
+        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.EnglishLanguageCode))
+        {
+            Assert.NotEqual("RailErr.SessionNotActive", SandvisorLocalizer.Get("RailErr.SessionNotActive"));
+            Assert.Contains("42", SandvisorLocalizer.Format("RailErr.FatalError", 42), StringComparison.Ordinal);
+        }
+
+        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.SimplifiedChineseLanguageCode))
+        {
+            Assert.NotEqual("RailErr.WorkerTimeout", SandvisorLocalizer.Get("RailErr.WorkerTimeout"));
+            Assert.Contains("42", SandvisorLocalizer.Format("RailErr.LogonFailed", 42), StringComparison.Ordinal);
+        }
+
+        // 5. ClassicContextMenuRegistrar registers WinExe Sandvisor.App.exe verbs directly (zero CMD flash).
+        string testRegBase = $@"Software\SandvisorWinExeMenuTest_{Guid.NewGuid():N}";
+        string menuDir = Path.Combine(_tempRoot, "bin-winexe");
+        Directory.CreateDirectory(menuDir);
+        string appExePath = Path.Combine(menuDir, "Sandvisor.App.exe");
+        string cliExePath = Path.Combine(menuDir, "sandvisor-cli.exe");
+        await File.WriteAllBytesAsync(appExePath, [], ct);
+        await File.WriteAllBytesAsync(cliExePath, [], ct);
+
+        try
+        {
+            var registrar = new ClassicContextMenuRegistrar(Registry.CurrentUser, testRegBase);
+            registrar.Install(appExePath);
+            Assert.True(registrar.IsInstalled());
+
+            using (RegistryKey? ephemeralKey = Registry.CurrentUser.OpenSubKey($@"{testRegBase}\Sandvisor.ContextMenu\shell\01_RunEphemeral\command"))
+            {
+                Assert.Equal($"\"{appExePath}\" --run-ephemeral \"%1\"", ephemeralKey?.GetValue(string.Empty) as string);
+            }
+
+            using (RegistryKey? persistentBgKey = Registry.CurrentUser.OpenSubKey($@"{testRegBase}\Sandvisor.ContextMenu.Background\shell\02_RunPersistent\command"))
+            {
+                Assert.Equal($"\"{appExePath}\" --run-persistent \"%V\"", persistentBgKey?.GetValue(string.Empty) as string);
+            }
+
+            using (RegistryKey? chooseKey = Registry.CurrentUser.OpenSubKey($@"{testRegBase}\Sandvisor.ContextMenu\shell\03_ChooseProfile\command"))
+            {
+                Assert.Equal($"\"{appExePath}\" --choose \"%1\"", chooseKey?.GetValue(string.Empty) as string);
+            }
+
+            // Passing sandvisor-cli.exe alongside an existing sibling Sandvisor.App.exe promotes to Sandvisor.App.exe.
+            registrar.Install(cliExePath);
+            using (RegistryKey? promotedKey = Registry.CurrentUser.OpenSubKey($@"{testRegBase}\Sandvisor.ContextMenu\shell\01_RunEphemeral\command"))
+            {
+                Assert.Equal($"\"{appExePath}\" --run-ephemeral \"%1\"", promotedKey?.GetValue(string.Empty) as string);
+            }
+
+            registrar.Uninstall();
+            Assert.False(registrar.IsInstalled());
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(testRegBase, throwOnMissingSubKey: false);
+        }
+    }
+
+    [Fact]
+    public void Plan9WinFspMountPointFormattingAndExplorerParentSpoofingWorkRealistically()
+    {
+        // 1. WinFsp Mount Manager prefix applies to both directories and drive letters when elevated.
+        Assert.Equal(
+            @"\\.\C:\SandvisorShares\Incoming",
+            Plan9WinFspHost.FormatWinFspMountPoint(@"C:\SandvisorShares\Incoming", useMountManager: true));
+        Assert.Equal(
+            @"\\.\C:\SandvisorShares\Incoming",
+            Plan9WinFspHost.FormatWinFspMountPoint(@"\\.\C:\SandvisorShares\Incoming", useMountManager: true));
+        Assert.Equal(
+            @"C:\SandvisorShares\Incoming",
+            Plan9WinFspHost.FormatWinFspMountPoint(@"C:\SandvisorShares\Incoming", useMountManager: false));
+        Assert.Equal(
+            @"\\.\Z:",
+            Plan9WinFspHost.FormatWinFspMountPoint("Z:", useMountManager: true));
+        Assert.Equal(
+            @"\\.\Z:",
+            Plan9WinFspHost.FormatWinFspMountPoint(@"Z:\", useMountManager: true));
+        Assert.Equal(
+            "Z:",
+            Plan9WinFspHost.FormatWinFspMountPoint("Z:", useMountManager: false));
+
+        // 2. Real explorer.exe parent process assignment verified via NtQueryInformationProcess.
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        int? explorerPid = GuestProcessStarter.TryFindInteractiveExplorerProcessId();
+
+        using (var directTracker = new ProcessTreeJobTracker(killOnClose: true))
+        {
+            int directPid = GuestProcessStarter.LaunchAndTrackWithExplorerParent(
+                directTracker,
+                cmdPath,
+                arguments: "/c ping -n 5 127.0.0.1 >nul",
+                workingDirectory: null,
+                spoofExplorerParent: false);
+            try
+            {
+                int directParentPid = QueryParentProcessId(directPid);
+                Assert.Equal(Environment.ProcessId, directParentPid);
+            }
+            finally
+            {
+                directTracker.TerminateAll();
+            }
+        }
+
+        if (explorerPid is int expectedExplorerPid)
+        {
+            using var spoofedTracker = new ProcessTreeJobTracker(killOnClose: true);
+            int spoofedPid = GuestProcessStarter.LaunchAndTrackWithExplorerParent(
+                spoofedTracker,
+                cmdPath,
+                arguments: "/c ping -n 5 127.0.0.1 >nul",
+                workingDirectory: null,
+                spoofExplorerParent: true);
+            try
+            {
+                int actualParentPid = QueryParentProcessId(spoofedPid);
+                Assert.Equal(expectedExplorerPid, actualParentPid);
+            }
+            finally
+            {
+                spoofedTracker.TerminateAll();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task GuestControlServerReadFileMemoryDumpFlushVolumesUpgradeAndTelemetryWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. KernelTelemetryCollector path normalization, noise filtering, DNS parsing, and persistence detection.
+        var syntheticDeviceMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [@"\Device\HarddiskVolume3"] = "C:",
+            [@"\Device\HarddiskVolume30"] = "D:",
+        };
+        Assert.Equal(
+            @"C:\Users\admin\drop.exe",
+            KernelTelemetryCollector.NormalizeDevicePath(@"\Device\HarddiskVolume3\Users\admin\drop.exe", syntheticDeviceMap));
+        Assert.Equal(
+            @"D:\data.bin",
+            KernelTelemetryCollector.NormalizeDevicePath(@"\Device\HarddiskVolume30\data.bin", syntheticDeviceMap));
+        Assert.Equal(
+            @"C:\Windows\notepad.exe",
+            KernelTelemetryCollector.NormalizeDevicePath(@"\??\C:\Windows\notepad.exe", syntheticDeviceMap));
+
+        Assert.Equal(
+            @"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            KernelTelemetryCollector.NormalizeRegistryPath(@"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"));
+        Assert.Equal(
+            @"HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce",
+            KernelTelemetryCollector.NormalizeRegistryPath(@"\REGISTRY\USER\S-1-5-21-123456-7890-1001\Software\Microsoft\Windows\CurrentVersion\RunOnce"));
+        Assert.Equal(
+            @"HKCU\Software\Classes\exefile\shell\open\command",
+            KernelTelemetryCollector.NormalizeRegistryPath(@"\REGISTRY\USER\S-1-5-21-123456-7890-1001_Classes\exefile\shell\open\command"));
+
+        Assert.True(KernelTelemetryCollector.IsPersistenceRegistryPath(@"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"));
+        Assert.True(KernelTelemetryCollector.IsPersistenceRegistryPath(@"HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce"));
+        Assert.True(KernelTelemetryCollector.IsPersistenceRegistryPath(@"HKLM\SYSTEM\CurrentControlSet\Services\UpdaterSvc"));
+        Assert.True(KernelTelemetryCollector.IsPersistenceRegistryPath(@"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"));
+        Assert.True(KernelTelemetryCollector.IsPersistenceRegistryPath(@"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe"));
+        Assert.True(KernelTelemetryCollector.IsPersistenceRegistryPath(@"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\PersistTask"));
+        Assert.True(KernelTelemetryCollector.IsPersistenceRegistryPath(@"HKCU\Software\Classes\exefile\Shell\Open\Command"));
+        Assert.False(KernelTelemetryCollector.IsPersistenceRegistryPath(@"HKCU\Software\Contoso\AppSettings"));
+
+        Assert.True(KernelTelemetryCollector.ShouldFilterNoisyFilePath(@"C:\Windows\Prefetch\CMD.EXE-1234.pf"));
+        Assert.True(KernelTelemetryCollector.ShouldFilterNoisyFilePath(@"C:\Windows\System32\winevt\Logs\System.evtx"));
+        Assert.True(KernelTelemetryCollector.ShouldFilterNoisyFilePath(@"C:\$Mft"));
+        Assert.True(KernelTelemetryCollector.ShouldFilterNoisyFilePath(@"C:\$LogFile"));
+        Assert.False(KernelTelemetryCollector.ShouldFilterNoisyFilePath(@"C:\Users\admin\Downloads\sample.exe"));
+
+        IReadOnlyList<string> parsedIps = KernelTelemetryCollector.ParseDnsQueryResultAddresses(
+            "type: 5 edge.cdn.example;::ffff:93.184.216.34;2606:2800:220:1:248:1893:25c8:1946;");
+        Assert.Equal(["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"], parsedIps);
+
+        // Verify live ETW collector Start/Dispose succeeds when elevated and degrades gracefully when non-elevated.
+        using (var liveEtwProbe = new KernelTelemetryCollector(
+            sessionName: $"WinTaskMonTest_{Guid.NewGuid():N}",
+            enableEtwSession: true))
+        {
+            liveEtwProbe.Start();
+            _ = liveEtwProbe.DrainOrGetSince(0);
+        }
+
+        using var telemetry = new KernelTelemetryCollector(enableEtwSession: false);
+        await using var mountManager = new Plan9MountManager(startWinFspDispatcher: false);
+        await using GuestControlServer server = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            mountManager: mountManager,
+            ownsMountManager: false,
+            telemetryCollector: telemetry,
+            ownsTelemetryCollector: false);
+        server.Start();
+
+        using var client = new TcpClient { NoDelay = true };
+        await client.ConnectAsync(IPAddress.Loopback, server.LocalListenPort!.Value, ct);
+        NetworkStream stream = client.GetStream();
+
+        // 2. ReadFile streams multi-chunk files capped to 1 MiB per request.
+        byte[] sourcePayload = CreateDeterministicPayload(1200 * 1024);
+        string sourceFilePath = Path.Combine(_tempRoot, "artifact-read.bin");
+        await File.WriteAllBytesAsync(sourceFilePath, sourcePayload, ct);
+
+        using var reassembled = new MemoryStream(sourcePayload.Length);
+        long readOffset = 0;
+        int chunkCount = 0;
+        while (true)
+        {
+            chunkCount++;
+            GuestControlResponse readResp = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest(
+                    $"read-{chunkCount}",
+                    GuestControlCommands.ReadFile,
+                    FilePath: sourceFilePath,
+                    FileOffset: readOffset,
+                    MaxChunkBytes: 2 * 1024 * 1024),
+                ct);
+
+            Assert.True(readResp.Success);
+            Assert.Equal(sourcePayload.Length, readResp.TotalFileBytes);
+            byte[] chunkBytes = string.IsNullOrEmpty(readResp.ContentBase64)
+                ? []
+                : Convert.FromBase64String(readResp.ContentBase64);
+            Assert.True(chunkBytes.Length <= 1024 * 1024);
+            await reassembled.WriteAsync(chunkBytes, ct);
+            readOffset += chunkBytes.Length;
+
+            if (readResp.IsEndOfFile == true)
+            {
+                break;
+            }
+        }
+
+        Assert.Equal(2, chunkCount);
+        Assert.Equal(sourcePayload, reassembled.ToArray());
+
+        // 2b. ReadFile with DeleteAfterRead deletes a temp .dmp file only on EOF,
+        // and refuses to delete non-.dmp or non-temp files.
+        string tempDumpPath = Path.Combine(_tempRoot, "auto-delete.dmp");
+        await File.WriteAllBytesAsync(tempDumpPath, sourcePayload, ct);
+
+        using var dumpReassembled = new MemoryStream(sourcePayload.Length);
+        GuestControlResponse dumpRead1 = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "read-dmp-1",
+                GuestControlCommands.ReadFile,
+                FilePath: tempDumpPath,
+                FileOffset: 0,
+                MaxChunkBytes: 1024 * 1024,
+                DeleteAfterRead: true),
+            ct);
+        Assert.True(dumpRead1.Success);
+        Assert.False(dumpRead1.IsEndOfFile);
+        Assert.True(File.Exists(tempDumpPath));
+        byte[] dumpChunk1 = Convert.FromBase64String(dumpRead1.ContentBase64!);
+        await dumpReassembled.WriteAsync(dumpChunk1, ct);
+
+        GuestControlResponse dumpRead2 = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "read-dmp-2",
+                GuestControlCommands.ReadFile,
+                FilePath: tempDumpPath,
+                FileOffset: dumpChunk1.Length,
+                MaxChunkBytes: 1024 * 1024,
+                DeleteAfterRead: true),
+            ct);
+        Assert.True(dumpRead2.Success);
+        Assert.True(dumpRead2.IsEndOfFile);
+        byte[] dumpChunk2 = Convert.FromBase64String(dumpRead2.ContentBase64!);
+        await dumpReassembled.WriteAsync(dumpChunk2, ct);
+        Assert.Equal(sourcePayload, dumpReassembled.ToArray());
+        Assert.False(File.Exists(tempDumpPath));
+
+        string tempNonDumpPath = Path.Combine(_tempRoot, "keep-temp.txt");
+        await File.WriteAllTextAsync(tempNonDumpPath, "do-not-delete", ct);
+        GuestControlResponse nonDumpReadResp = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "read-nondmp",
+                GuestControlCommands.ReadFile,
+                FilePath: tempNonDumpPath,
+                FileOffset: 0,
+                DeleteAfterRead: true),
+            ct);
+        Assert.True(nonDumpReadResp.Success);
+        Assert.True(nonDumpReadResp.IsEndOfFile);
+        Assert.True(File.Exists(tempNonDumpPath));
+
+        string nonTempDumpPath = Path.Combine(
+            AppContext.BaseDirectory,
+            $"sandvisor-nontemp-{Guid.NewGuid():N}.dmp");
+        await File.WriteAllBytesAsync(nonTempDumpPath, "MDMP-non-temp"u8.ToArray(), ct);
+        try
+        {
+            GuestControlResponse nonTempReadResp = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest(
+                    "read-nontemp-dmp",
+                    GuestControlCommands.ReadFile,
+                    FilePath: nonTempDumpPath,
+                    FileOffset: 0,
+                    DeleteAfterRead: true),
+                ct);
+            Assert.True(nonTempReadResp.Success);
+            Assert.True(nonTempReadResp.IsEndOfFile);
+            Assert.True(File.Exists(nonTempDumpPath));
+        }
+        finally
+        {
+            if (File.Exists(nonTempDumpPath))
+            {
+                File.Delete(nonTempDumpPath);
+            }
+        }
+
+        Assert.False(GuestControlServer.IsAllowedTempDumpDeletionPath(@"C:\Windows\Temp\..\System32\escape.dmp"));
+        Assert.False(GuestControlServer.IsAllowedTempDumpDeletionPath(@"C:\Windows\TempEvil\prefix.dmp"));
+
+        // 2c. ReceiveFile with GrantUserAccess: false writes cleanly without adding BUILTIN\Users Modify,
+        // and TryResetToInheritedAcl strips explicit ACEs and restores parent directory inheritance.
+        var builtinUsersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, domainSid: null);
+        string privilegedDir = Path.Combine(_tempRoot, "privileged");
+        string privilegedStagingPath = Path.Combine(privilegedDir, "staged-agent.bin");
+        byte[] stagedPayload = "privileged-upgrade-payload"u8.ToArray();
+
+        GuestControlResponse noAclReceiveResp = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "recv-no-acl",
+                GuestControlCommands.ReceiveFile,
+                DestinationPath: privilegedStagingPath,
+                ContentBase64: Convert.ToBase64String(stagedPayload),
+                IsFinalChunk: true,
+                FileOffset: 0,
+                GrantUserAccess: false),
+            ct);
+        Assert.True(noAclReceiveResp.Success, noAclReceiveResp.ErrorMessage);
+        Assert.Equal(stagedPayload, await File.ReadAllBytesAsync(privilegedStagingPath, ct));
+
+        FileSecurity noAclSecurity = new FileInfo(privilegedStagingPath).GetAccessControl(AccessControlSections.Access);
+        AuthorizationRuleCollection noAclExplicitRules = noAclSecurity.GetAccessRules(
+            includeExplicit: true,
+            includeInherited: false,
+            typeof(SecurityIdentifier));
+        Assert.DoesNotContain(
+            noAclExplicitRules.Cast<FileSystemAccessRule>(),
+            rule => rule.IdentityReference.Equals(builtinUsersSid));
+
+        string resetAclPath = Path.Combine(privilegedDir, "promoted-agent.exe");
+        GuestControlResponse userAclReceiveResp = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "recv-with-acl",
+                GuestControlCommands.ReceiveFile,
+                DestinationPath: resetAclPath,
+                ContentBase64: Convert.ToBase64String(stagedPayload),
+                IsFinalChunk: true,
+                FileOffset: 0,
+                GrantUserAccess: true),
+            ct);
+        Assert.True(userAclReceiveResp.Success, userAclReceiveResp.ErrorMessage);
+
+        GuestControlServer.TryResetToInheritedAcl(resetAclPath);
+        FileSecurity resetSecurity = new FileInfo(resetAclPath).GetAccessControl(AccessControlSections.Access);
+        Assert.False(resetSecurity.AreAccessRulesProtected);
+        Assert.Empty(resetSecurity.GetAccessRules(
+            includeExplicit: true,
+            includeInherited: false,
+            typeof(SecurityIdentifier)));
+        Assert.NotEmpty(resetSecurity.GetAccessRules(
+            includeExplicit: false,
+            includeInherited: true,
+            typeof(SecurityIdentifier)));
+
+        string crossDirSourcePath = Path.Combine(_tempRoot, "user-drop-dir", "moved-agent.exe");
+        GuestControlResponse crossDirReceiveResp = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "recv-cross-dir",
+                GuestControlCommands.ReceiveFile,
+                DestinationPath: crossDirSourcePath,
+                ContentBase64: Convert.ToBase64String(stagedPayload),
+                IsFinalChunk: true,
+                FileOffset: 0,
+                GrantUserAccess: true),
+            ct);
+        Assert.True(crossDirReceiveResp.Success, crossDirReceiveResp.ErrorMessage);
+
+        string crossDirDestPath = Path.Combine(privilegedDir, "moved-agent.exe");
+        File.Move(crossDirSourcePath, crossDirDestPath);
+        GuestControlServer.TryResetToInheritedAcl(crossDirDestPath);
+        FileSecurity movedSecurity = new FileInfo(crossDirDestPath).GetAccessControl(AccessControlSections.Access);
+        Assert.False(movedSecurity.AreAccessRulesProtected);
+        Assert.Empty(movedSecurity.GetAccessRules(
+            includeExplicit: true,
+            includeInherited: false,
+            typeof(SecurityIdentifier)));
+        Assert.DoesNotContain(
+            movedSecurity.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier))
+                .Cast<FileSystemAccessRule>(),
+            rule => rule.IdentityReference.Equals(builtinUsersSid)
+                && (rule.FileSystemRights & FileSystemRights.WriteData) != 0);
+
+        // 3. Real MiniDumpWriteDump via DumpProcessMemory produces a valid MDMP full memory dump.
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        string dumpReadyMarker = Path.Combine(_tempRoot, $"dump-ready-{Guid.NewGuid():N}.txt");
+        string? createdDumpPath = null;
+        using (var dumpTargetTracker = new ProcessTreeJobTracker(killOnClose: true))
+        {
+            int targetPid = GuestProcessStarter.LaunchAndTrackWithExplorerParent(
+                dumpTargetTracker,
+                cmdPath,
+                arguments: $"/c echo ready > \"{dumpReadyMarker}\" & ping -n 10 127.0.0.1 >nul",
+                workingDirectory: null,
+                spoofExplorerParent: false);
+
+            // Wait until the target process finishes loader/PEB initialization so MiniDumpWriteDump
+            // never races LdrInitializeThunk with ERROR_PARTIAL_COPY (0x8007012B) on busy runners.
+            DateTimeOffset readyDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
+            while (!File.Exists(dumpReadyMarker) && DateTimeOffset.UtcNow < readyDeadline)
+            {
+                await Task.Delay(25, ct);
+            }
+
+            try
+            {
+                GuestControlResponse dumpResponse = await SendControlRequestAsync(
+                    stream,
+                    new GuestControlRequest(
+                        "dump-1",
+                        GuestControlCommands.DumpProcessMemory,
+                        ProcessId: targetPid),
+                    ct);
+
+                Assert.True(dumpResponse.Success, dumpResponse.ErrorMessage);
+                Assert.False(string.IsNullOrWhiteSpace(dumpResponse.ResolvedGuestPath));
+                createdDumpPath = dumpResponse.ResolvedGuestPath;
+                Assert.True(File.Exists(createdDumpPath));
+                Assert.True(dumpResponse.TotalFileBytes is > 4);
+
+                byte[] header = new byte[4];
+                await using (var dumpFs = new FileStream(createdDumpPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    int headerRead = await dumpFs.ReadAsync(header, ct);
+                    Assert.Equal(4, headerRead);
+                }
+
+                Assert.Equal("MDMP"u8.ToArray(), header);
+            }
+            finally
+            {
+                dumpTargetTracker.TerminateAll();
+                if (!string.IsNullOrWhiteSpace(createdDumpPath) && File.Exists(createdDumpPath))
+                {
+                    File.Delete(createdDumpPath);
+                }
+            }
+        }
+
+        // 4. FlushVolumes succeeds cleanly and UpgradeAgent rejects SHA-256 mismatch.
+        GuestControlResponse flushResponse = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest("flush-1", GuestControlCommands.FlushVolumes),
+            ct);
+        Assert.True(flushResponse.Success);
+
+        string stagedBinaryPath = Path.Combine(_tempRoot, "Sandvisor.GuestAgent.exe.next");
+        await File.WriteAllBytesAsync(stagedBinaryPath, "not-matching-payload"u8.ToArray(), ct);
+        GuestControlResponse badUpgradeResponse = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "upgrade-bad",
+                GuestControlCommands.UpgradeAgent,
+                FilePath: stagedBinaryPath,
+                ExpectedSha256: "0000000000000000000000000000000000000000000000000000000000000000"),
+            ct);
+        Assert.False(badUpgradeResponse.Success);
+        Assert.Contains("SHA-256", badUpgradeResponse.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+
+        string dummyExe = Path.Combine(_tempRoot, "DummyAgent.exe");
+        string dummyPrev = $"{dummyExe}.prev";
+        await File.WriteAllBytesAsync(dummyExe, [1, 2, 3], ct);
+        await File.WriteAllBytesAsync(dummyPrev, [4, 5, 6], ct);
+        GuestControlServer.TryDeletePreviousBinaryLeftover(dummyExe);
+        Assert.False(File.Exists(dummyPrev));
+
+        // 5. GetTelemetry returns tracked processes + incremental File/Registry/Network events filtered by AfterSequence.
+        string telemetrySampleCmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        using var sampleTelemetryTracker = new ProcessTreeJobTracker(killOnClose: true);
+        int samplePid = GuestProcessStarter.LaunchAndTrackWithExplorerParent(
+            sampleTelemetryTracker,
+            telemetrySampleCmdPath,
+            arguments: "/c ping -n 30 127.0.0.1 >nul",
+            workingDirectory: null,
+            spoofExplorerParent: false);
+        try
+        {
+            telemetry.AddWatchedLaunchPaths([@"C:\Users\admin\sample.exe"]);
+            telemetry.RecordProcessStart(samplePid, 1000, @"C:\Users\admin\sample.exe", "--demo");
+            telemetry.RecordDnsResolution("c2.example.invalid", "type: 1;::ffff:198.51.100.42;");
+            telemetry.RecordFileEvent("Created", @"C:\Users\admin\dropped.dll", samplePid, sizeBytes: 4096);
+            telemetry.RecordFileEvent("Modified", @"C:\Windows\Prefetch\SAMPLE.EXE-1234.pf", samplePid, sizeBytes: 128);
+            telemetry.RecordRegistryEvent(
+                "SetValue",
+                @"\REGISTRY\USER\S-1-5-21-1000-2000-1001\Software\Microsoft\Windows\CurrentVersion\Run",
+                "Updater",
+                @"C:\Users\admin\sample.exe",
+                samplePid);
+            telemetry.RecordNetworkEvent("TCP", "198.51.100.42", 443, samplePid, bytesSent: 512);
+
+            GuestControlResponse telemetryResp1 = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest("tel-1", GuestControlCommands.GetTelemetry, AfterSequence: 0),
+                ct);
+
+            Assert.True(telemetryResp1.Success);
+            Assert.NotNull(telemetryResp1.Telemetry);
+            GuestTelemetryBatch batch1 = telemetryResp1.Telemetry;
+            Assert.True(batch1.LastSequence >= 3);
+            Assert.Contains(batch1.Processes, p => p.ProcessId == samplePid && p.ImageName == "sample.exe");
+            TelemetryFileEvent fileEvent1 = Assert.Single(batch1.Files);
+            Assert.Equal("Created", fileEvent1.Action);
+            Assert.Equal(@"C:\Users\admin\dropped.dll", fileEvent1.Path);
+            Assert.True(fileEvent1.CanExtract);
+            TelemetryRegistryEvent regEvent1 = Assert.Single(batch1.Registry);
+            Assert.Equal(@"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", regEvent1.KeyPath);
+            Assert.True(regEvent1.IsPersistence);
+            TelemetryNetworkEvent netEvent1 = Assert.Single(batch1.Network);
+            Assert.Equal("198.51.100.42", netEvent1.RemoteEndpoint);
+            Assert.Equal("c2.example.invalid", netEvent1.DomainName);
+            Assert.Equal((ushort)443, netEvent1.RemotePort);
+
+            // Record one more event and verify AfterSequence returns only incremental deltas.
+            telemetry.RecordFileEvent("Deleted", @"C:\Users\admin\dropped.dll", samplePid);
+            GuestControlResponse telemetryResp2 = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest("tel-2", GuestControlCommands.GetTelemetry, AfterSequence: batch1.LastSequence),
+                ct);
+
+            Assert.True(telemetryResp2.Success);
+            Assert.NotNull(telemetryResp2.Telemetry);
+            GuestTelemetryBatch batch2 = telemetryResp2.Telemetry;
+            Assert.True(batch2.LastSequence > batch1.LastSequence);
+            TelemetryFileEvent fileEvent2 = Assert.Single(batch2.Files);
+            Assert.Equal("Deleted", fileEvent2.Action);
+            Assert.True(fileEvent2.Sequence > batch1.LastSequence);
+            Assert.Empty(batch2.Registry);
+            Assert.Empty(batch2.Network);
+        }
+        finally
+        {
+            sampleTelemetryTracker.TerminateAll();
+        }
+    }
+
+    [Fact]
+    public async Task GuestControlServerTelemetryScopedLineageConfigureModesAndHardeningWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string railPipeName = $"Sandvisor.TestScopedRail.{Guid.NewGuid():N}";
+
+        using var telemetry = new KernelTelemetryCollector(enableEtwSession: false);
+        await using var mountManager = new Plan9MountManager(startWinFspDispatcher: false);
+        await using GuestControlServer server = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            mountManager: mountManager,
+            ownsMountManager: false,
+            railTrackerPipeName: railPipeName,
+            telemetryCollector: telemetry,
+            ownsTelemetryCollector: false);
+        server.Start();
+
+        using var client = new TcpClient { NoDelay = true };
+        await client.ConnectAsync(IPAddress.Loopback, server.LocalListenPort!.Value, ct);
+        NetworkStream stream = client.GetStream();
+
+        // 1. Unrelated OS background processes and all their File/Registry/Network events are 100% filtered out.
+        telemetry.RecordProcessStart(1000, 4, @"C:\Windows\System32\svchost.exe", "-k netsvcs");
+        telemetry.RecordProcessStart(1001, 1000, @"C:\Windows\System32\tzsync.exe");
+        telemetry.RecordProcessStart(1002, 1000, @"C:\Windows\System32\OOBEFodSetup.exe");
+
+        telemetry.RecordFileEvent("Created", @"C:\Users\admin\svchost-noise.tmp", 1000, sizeBytes: 64);
+        telemetry.RecordRegistryEvent("SetValue", @"\REGISTRY\MACHINE\SOFTWARE\Noise", "V", "1", 1001);
+        telemetry.RecordNetworkEvent("TCP", "192.0.2.99", 443, 1002, bytesSent: 128);
+
+        // 2. Tracked root + child + grandchild processes and their events ARE captured (with global DNS enrichment).
+        telemetry.RecordDnsResolution("api.example.invalid", "type: 1;::ffff:203.0.113.10;");
+        telemetry.RegisterTrackedRootProcess(2000, @"C:\Users\admin\target-root.exe", "--run");
+        telemetry.RecordProcessStart(2000, 1000, @"C:\Users\admin\target-root.exe", "--run");
+        telemetry.RecordProcessStart(2001, 2000, @"C:\Windows\System32\cmd.exe", "/c child");
+        telemetry.RecordProcessStart(2002, 2001, @"C:\Windows\System32\curl.exe", "https://api.example.invalid");
+
+        telemetry.RecordFileEvent("Created", @"C:\Users\admin\root-artifact.txt", 2000, sizeBytes: 120);
+        telemetry.RecordRegistryEvent(
+            "SetValue",
+            @"\REGISTRY\USER\S-1-5-21-1000-2000-1001\Software\Microsoft\Windows\CurrentVersion\Run",
+            "ChildEntry",
+            @"C:\Users\admin\target-root.exe",
+            2001);
+        telemetry.RecordNetworkEvent("TCP", "203.0.113.10", 443, 2002, bytesSent: 512);
+
+        GuestControlResponse resp1 = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest("scoped-1", GuestControlCommands.GetTelemetry, AfterSequence: 0),
+            ct);
+        Assert.True(resp1.Success);
+        GuestTelemetryBatch batch1 = resp1.Telemetry!;
+
+        Assert.DoesNotContain(batch1.Processes, p => p.ProcessId is 1000 or 1001 or 1002);
+        Assert.Contains(batch1.Processes, p => p.ProcessId == 2000 && p.IsTrackedRoot);
+        Assert.Contains(batch1.Processes, p => p.ProcessId == 2001 && !p.IsTrackedRoot && p.ParentProcessId == 2000);
+        Assert.Contains(batch1.Processes, p => p.ProcessId == 2002 && !p.IsTrackedRoot && p.ParentProcessId == 2001);
+
+        TelemetryFileEvent rootFile = Assert.Single(batch1.Files);
+        Assert.Equal(2000, rootFile.ProcessId);
+        Assert.Equal(@"C:\Users\admin\root-artifact.txt", rootFile.Path);
+
+        TelemetryRegistryEvent childReg = Assert.Single(batch1.Registry);
+        Assert.Equal(2001, childReg.ProcessId);
+        Assert.True(childReg.IsPersistence);
+
+        TelemetryNetworkEvent grandchildNet = Assert.Single(batch1.Network);
+        Assert.Equal(2002, grandchildNet.ProcessId);
+        Assert.Equal("api.example.invalid", grandchildNet.DomainName);
+
+        // 3. Mode A/B: ConfigureTelemetry(WatchLaunchPaths) catches UAC/AppInfo-reparented executables (ppid=svchost),
+        //    dropped .tmp installers, .msi via msiexec command line, watched drop directories, and second dropped apps.
+        GuestControlResponse cfgModeAb = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "cfg-ab-1",
+                GuestControlCommands.ConfigureTelemetry,
+                WatchLaunchPaths:
+                [
+                    @"C:\Users\Public\Downloads\rufus-4.15.exe",
+                    @"C:\Users\Public\Downloads\pkg.msi",
+                    @"C:\SandvisorShares\Incoming",
+                ]),
+            ct);
+        Assert.True(cfgModeAb.Success);
+
+        // UAC/AppInfo reparents rufus-4.15.exe under svchost.exe (PID 1000).
+        telemetry.RecordProcessStart(3000, 1000, @"C:\Users\Public\Downloads\rufus-4.15.exe");
+        telemetry.RecordProcessStart(3001, 3000, @"C:\Windows\System32\diskpart.exe", "/s script.txt");
+        telemetry.RecordFileEvent("Created", @"C:\Users\admin\AppData\Local\Temp\is-abc.tmp\sublime_text_setup.tmp", 3000, sizeBytes: 2048);
+
+        // Dropped installer .tmp re-launched via UAC under svchost.exe is auto-watched and tracked.
+        telemetry.RecordProcessStart(3002, 1000, @"C:\Users\admin\AppData\Local\Temp\is-abc.tmp\sublime_text_setup.tmp");
+
+        // .msi launched under msiexec.exe matches via command line.
+        telemetry.RecordProcessStart(
+            3003,
+            1000,
+            @"C:\Windows\System32\msiexec.exe",
+            "/i \"C:\\Users\\Public\\Downloads\\pkg.msi\"");
+
+        // Watched drop directory matches user payload while rejecting noisy system helper.
+        telemetry.RecordProcessStart(3004, 1000, @"C:\SandvisorShares\Incoming\drop-tool.exe");
+        telemetry.RecordProcessStart(3005, 1000, @"C:\SandvisorShares\Incoming\tzsync.exe");
+
+        // Second dropped executable in Downloads is NOT tracked until its own watched path is registered.
+        telemetry.RecordProcessStart(3100, 1000, @"C:\Users\Public\Downloads\second-app.exe");
+        telemetry.RecordFileEvent("Created", @"C:\Users\admin\second-before-watch.txt", 3100, sizeBytes: 10);
+
+        GuestControlResponse cfgSecondDrop = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "cfg-ab-2",
+                GuestControlCommands.ConfigureTelemetry,
+                WatchLaunchPaths: [@"C:\Users\Public\Downloads\second-app.exe"]),
+            ct);
+        Assert.True(cfgSecondDrop.Success);
+
+        telemetry.RecordProcessStart(3101, 1000, @"C:\Users\Public\Downloads\second-app.exe");
+        telemetry.RecordFileEvent("Created", @"C:\Users\admin\second-after-watch.txt", 3101, sizeBytes: 20);
+
+        // Extensible PromotePidToTracked promotes an untracked PID and retroactively adopts its children.
+        telemetry.RecordProcessStart(3200, 1000, @"C:\Users\admin\injected-host.exe");
+        telemetry.RecordProcessStart(3201, 3200, @"C:\Windows\System32\whoami.exe");
+        telemetry.PromotePidToTracked(3200, isTrackedRoot: false);
+
+        GuestControlResponse resp2 = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest("scoped-2", GuestControlCommands.GetTelemetry, AfterSequence: batch1.LastSequence),
+            ct);
+        Assert.True(resp2.Success);
+        GuestTelemetryBatch batch2 = resp2.Telemetry!;
+
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 3000 && p.IsTrackedRoot && p.ImageName == "rufus-4.15.exe");
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 3001 && !p.IsTrackedRoot && p.ParentProcessId == 3000);
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 3002 && p.IsTrackedRoot && p.ImageName == "sublime_text_setup.tmp");
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 3003 && p.IsTrackedRoot && p.ImageName == "msiexec.exe");
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 3004 && p.IsTrackedRoot && p.ImageName == "drop-tool.exe");
+        Assert.DoesNotContain(batch2.Processes, p => p.ProcessId is 3005 or 3100);
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 3101 && p.IsTrackedRoot && p.ImageName == "second-app.exe");
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 3200 && p.ImageName == "injected-host.exe");
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 3201 && p.ParentProcessId == 3200 && p.ImageName == "whoami.exe");
+        Assert.DoesNotContain(batch2.Files, f => f.ProcessId == 3100);
+        Assert.Contains(batch2.Files, f => f.ProcessId == 3101 && f.Path == @"C:\Users\admin\second-after-watch.txt");
+
+        // 4. Mode C: TrackInteractiveShellChildren promotes direct user children of explorer.exe ONLY,
+        //    while rejecting StartMenuExperienceHost.exe, SearchHost.exe -> msedgewebview2.exe,
+        //    unrelated Edge identity_helper.exe, unrelated BackgroundTransferHost.exe, and noisy OS helpers.
+        GuestControlResponse cfgModeC = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "cfg-c",
+                GuestControlCommands.ConfigureTelemetry,
+                TrackInteractiveShellChildren: true),
+            ct);
+        Assert.True(cfgModeC.Success);
+
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        using var modeCTracker = new ProcessTreeJobTracker(killOnClose: true);
+        int modeCAppPid = GuestProcessStarter.LaunchAndTrackWithExplorerParent(
+            modeCTracker,
+            cmdPath,
+            arguments: "/c ping -n 30 127.0.0.1 >nul",
+            workingDirectory: null,
+            spoofExplorerParent: false);
+        try
+        {
+            telemetry.RecordProcessStart(4000, 1000, @"C:\Windows\explorer.exe");
+            telemetry.RecordProcessStart(4001, 4000, @"C:\Windows\System32\tzsync.exe");
+            telemetry.RecordProcessStart(4002, 4000, @"C:\Windows\System32\backgroundTaskHost.exe");
+            telemetry.RecordProcessStart(4003, 4000, @"C:\Program Files\Sandvisor\wintasksvc-abcd.exe");
+            telemetry.RecordProcessStart(4004, 1000, @"C:\Windows\SystemApps\StartMenuExperienceHost.exe");
+
+            telemetry.RecordProcessStart(modeCAppPid, 4000, @"C:\Windows\System32\notepad.exe");
+            telemetry.RecordProcessStart(4011, modeCAppPid, @"C:\Windows\System32\cmd.exe", "/c echo hi");
+            telemetry.RecordProcessStart(4012, 4004, @"C:\Windows\System32\calc.exe");
+            telemetry.RecordProcessStart(
+                4013,
+                1000,
+                @"C:\Program Files (x86)\Microsoft\Edge\Application\152.0.4191.66\identity_helper.exe",
+                packageFullName: "Microsoft.MicrosoftEdge.Stable_152.0.4191.66_x64__8wekyb3d8bbwe",
+                sessionId: 1);
+            telemetry.RecordProcessStart(
+                4014,
+                1000,
+                @"C:\Windows\System32\BackgroundTransferHost.exe",
+                packageFullName: "Microsoft.WindowsStore_22409.1401.2.0_x64__8wekyb3d8bbwe",
+                sessionId: 1);
+            telemetry.RecordProcessStart(
+                4015,
+                1000,
+                @"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe",
+                packageFullName: "MicrosoftWindows.Client.CBS_1000.26100.0.0_x64__cw5n1h2txyewy",
+                sessionId: 1);
+            telemetry.RecordProcessStart(
+                4016,
+                4015,
+                @"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\152.0.4191.66\msedgewebview2.exe",
+                sessionId: 1);
+            telemetry.RecordFileEvent("Created", @"C:\Users\admin\notes.txt", modeCAppPid, sizeBytes: 42);
+            telemetry.RecordFileEvent("Created", @"C:\Users\admin\bg-noise.txt", 4002, sizeBytes: 42);
+
+            GuestControlResponse resp3 = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest("scoped-3", GuestControlCommands.GetTelemetry, AfterSequence: batch2.LastSequence),
+                ct);
+            Assert.True(resp3.Success);
+            GuestTelemetryBatch batch3 = resp3.Telemetry!;
+
+            Assert.DoesNotContain(
+                batch3.Processes,
+                p => p.ProcessId is 4000 or 4001 or 4002 or 4003 or 4004 or 4012 or 4013 or 4014 or 4015 or 4016);
+            Assert.Contains(batch3.Processes, p => p.ProcessId == modeCAppPid && p.IsTrackedRoot && p.ImageName == "notepad.exe");
+            Assert.Contains(batch3.Processes, p => p.ProcessId == 4011 && !p.IsTrackedRoot && p.ParentProcessId == modeCAppPid);
+            TelemetryFileEvent modeCFile = Assert.Single(batch3.Files);
+            Assert.Equal(modeCAppPid, modeCFile.ProcessId);
+            Assert.Equal(@"C:\Users\admin\notes.txt", modeCFile.Path);
+
+            // 5. ConfigureTelemetry(TelemetryEnabled: false) disables collection and TelemetryEnabled: true re-enables it.
+            GuestControlResponse disableResp = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest(
+                    "cfg-disable",
+                    GuestControlCommands.ConfigureTelemetry,
+                    TelemetryEnabled: false),
+                ct);
+            Assert.True(disableResp.Success);
+            Assert.False(telemetry.IsTelemetryEnabled);
+
+            telemetry.RecordProcessStart(4020, modeCAppPid, @"C:\Windows\System32\ping.exe");
+            telemetry.RecordFileEvent("Created", @"C:\Users\admin\dropped-while-disabled.txt", modeCAppPid, sizeBytes: 16);
+            telemetry.RecordRegistryEvent("SetValue", @"\REGISTRY\MACHINE\SOFTWARE\DisabledTest", "V", "1", modeCAppPid);
+            telemetry.RecordNetworkEvent("TCP", "203.0.113.10", 80, modeCAppPid, bytesSent: 32);
+
+            GuestControlResponse whileDisabledResp = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest("scoped-disabled", GuestControlCommands.GetTelemetry, AfterSequence: batch3.LastSequence),
+                ct);
+            Assert.True(whileDisabledResp.Success);
+            GuestTelemetryBatch disabledBatch = whileDisabledResp.Telemetry!;
+            Assert.DoesNotContain(disabledBatch.Processes, p => p.ProcessId == 4020);
+            Assert.Empty(disabledBatch.Files);
+            Assert.Empty(disabledBatch.Registry);
+            Assert.Empty(disabledBatch.Network);
+
+            GuestControlResponse reenableResp = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest(
+                    "cfg-enable",
+                    GuestControlCommands.ConfigureTelemetry,
+                    TelemetryEnabled: true),
+                ct);
+            Assert.True(reenableResp.Success);
+            Assert.True(telemetry.IsTelemetryEnabled);
+
+            telemetry.RecordProcessStart(4021, modeCAppPid, @"C:\Windows\System32\findstr.exe");
+            telemetry.RecordFileEvent("Created", @"C:\Users\admin\after-reenable.txt", modeCAppPid, sizeBytes: 32);
+
+            GuestControlResponse afterEnableResp = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest("scoped-reenable", GuestControlCommands.GetTelemetry, AfterSequence: disabledBatch.LastSequence),
+                ct);
+            Assert.True(afterEnableResp.Success);
+            GuestTelemetryBatch reenableBatch = afterEnableResp.Telemetry!;
+            Assert.Contains(reenableBatch.Processes, p => p.ProcessId == 4021 && p.ImageName == "findstr.exe");
+            TelemetryFileEvent reenableFile = Assert.Single(reenableBatch.Files);
+            Assert.Equal(@"C:\Users\admin\after-reenable.txt", reenableFile.Path);
+        }
+        finally
+        {
+            modeCTracker.TerminateAll();
+        }
+
+        // 6. RAIL PreLaunch message over real Named Pipe registers WatchLaunchPath before launch,
+        //    and LaunchAndTrackWithExplorerParent invokes onProcessCreatedSuspended before ResumeThread.
+        using (var railPipe = new System.IO.Pipes.NamedPipeClientStream(
+            ".",
+            railPipeName,
+            System.IO.Pipes.PipeDirection.InOut,
+            System.IO.Pipes.PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Identification))
+        {
+            await railPipe.ConnectAsync(3000, ct);
+            await IpcFraming.SendAsync(
+                railPipe,
+                new RailTrackerMessage(
+                    Action: RailTrackerActions.PreLaunch,
+                    SessionId: "prelaunch-sess",
+                    TargetPath: @"C:\Users\Public\Downloads\rail-uac.exe"),
+                RailTrackerJsonContext.Default.RailTrackerMessage,
+                ct);
+            RailTrackerAck? preLaunchAck = await IpcFraming.ReceiveAsync(
+                railPipe,
+                RailTrackerJsonContext.Default.RailTrackerAck,
+                ct);
+            Assert.NotNull(preLaunchAck);
+            Assert.True(preLaunchAck.Success);
+        }
+
+        telemetry.RecordProcessStart(5000, 1000, @"C:\Users\Public\Downloads\rail-uac.exe");
+        Assert.True(telemetry.IsPidTracked(5000));
+
+        using (var suspendedTracker = new ProcessTreeJobTracker(killOnClose: true))
+        {
+            int callbackPid = 0;
+            int launchedPid = GuestProcessStarter.LaunchAndTrackWithExplorerParent(
+                suspendedTracker,
+                cmdPath,
+                arguments: "/c exit 0",
+                workingDirectory: null,
+                spoofExplorerParent: false,
+                onProcessCreatedSuspended: pid => callbackPid = pid);
+            Assert.True(launchedPid > 0);
+            Assert.Equal(launchedPid, callbackPid);
+        }
+
+        // 7. ApplyGuestSessionHardeningToHive updates UAC/TZ policies and removes tzsync autorun values
+        //    using an isolated temporary HKCU subkey (never touching host HKLM).
+        string hardeningTestBase = $@"Software\SandvisorHardeningTest_{Guid.NewGuid():N}";
+        try
+        {
+            using RegistryKey testHive = Registry.CurrentUser.CreateSubKey(hardeningTestBase, writable: true)!;
+            using (RegistryKey sysPol = testHive.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", writable: true)!)
+            {
+                sysPol.SetValue("PromptOnSecureDesktop", 1, RegistryValueKind.DWord);
+            }
+
+            using (RegistryKey tsPol = testHive.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services", writable: true)!)
+            {
+                tsPol.SetValue("fEnableTimeZoneRedirection", 1, RegistryValueKind.DWord);
+            }
+
+            using (RegistryKey runOnce = testHive.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce", writable: true)!)
+            {
+                runOnce.SetValue("TzSync", @"C:\Windows\System32\tzsync.exe", RegistryValueKind.String);
+                runOnce.SetValue("KeepMe", @"C:\Program Files\App\keep.exe", RegistryValueKind.String);
+            }
+
+            using (RegistryKey runKey = testHive.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", writable: true)!)
+            {
+                runKey.SetValue("SyncTimeZone", @"C:\Windows\System32\TZSYNC.EXE /silent", RegistryValueKind.String);
+                runKey.SetValue("OtherStartup", @"C:\Program Files\App\other.exe", RegistryValueKind.String);
+            }
+
+            GuestControlServer.ApplyGuestSessionHardeningToHive(testHive, disableTimeZoneScheduledTask: false);
+
+            using (RegistryKey sysPol = testHive.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System")!)
+            {
+                Assert.Equal(0, sysPol.GetValue("PromptOnSecureDesktop"));
+            }
+
+            using (RegistryKey tsPol = testHive.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services")!)
+            {
+                Assert.Equal(0, tsPol.GetValue("fEnableTimeZoneRedirection"));
+            }
+
+            using (RegistryKey runOnce = testHive.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce")!)
+            {
+                Assert.Null(runOnce.GetValue("TzSync"));
+                Assert.Equal(@"C:\Program Files\App\keep.exe", runOnce.GetValue("KeepMe"));
+            }
+
+            using (RegistryKey runKey = testHive.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run")!)
+            {
+                Assert.Null(runKey.GetValue("SyncTimeZone"));
+                Assert.Equal(@"C:\Program Files\App\other.exe", runKey.GetValue("OtherStartup"));
+            }
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(hardeningTestBase, throwOnMissingSubKey: false);
+        }
+    }
+
+    [Fact]
+    public void KernelTelemetryWinFspMountPrefixNormalizationAndUnregisterWorkEndToEnd()
+    {
+        var boundaryMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [@"\Device\HarddiskVolume1"] = "C:",
+            [@"\Device\HarddiskVolume10"] = "D:",
+        };
+        Assert.Equal(
+            @"D:\sub\app.exe",
+            KernelTelemetryCollector.NormalizeDevicePath(@"\Device\HarddiskVolume10\sub\app.exe", boundaryMap));
+
+        using var telemetry = new KernelTelemetryCollector(enableEtwSession: false);
+        const string VolumeDevicePrefix = @"\Device\Volume{11111111-2222-3333-4444-555555555555}";
+        const string ShareMountPoint = @"C:\SandvisorShares\Incoming";
+
+        telemetry.RegisterMountPointMapping(VolumeDevicePrefix, ShareMountPoint);
+
+        Assert.Equal(
+            @"C:\SandvisorShares\Incoming\rufus-4.15.exe",
+            KernelTelemetryCollector.NormalizeDevicePath($@"{VolumeDevicePrefix}\rufus-4.15.exe"));
+
+        telemetry.AddWatchedLaunchPaths([@"C:\SandvisorShares\Incoming\rufus-4.15.exe"]);
+        telemetry.RecordProcessStart(
+            processId: 6100,
+            parentProcessId: 1000,
+            rawImagePath: $@"{VolumeDevicePrefix}\rufus-4.15.exe");
+
+        Assert.True(telemetry.IsPidTracked(6100));
+        GuestTelemetryBatch batch = telemetry.DrainOrGetSince(0);
+        TelemetryProcessRecord matchedProcess = Assert.Single(batch.Processes, p => p.ProcessId == 6100);
+        Assert.Equal("rufus-4.15.exe", matchedProcess.ImageName);
+        Assert.Equal(@"C:\SandvisorShares\Incoming\rufus-4.15.exe", matchedProcess.ImagePath);
+
+        string liveDir = Path.Combine(_tempRoot, "live-mount-probe");
+        Directory.CreateDirectory(liveDir);
+        telemetry.RegisterLiveMountPoint(liveDir);
+
+        telemetry.UnregisterMountPoint(ShareMountPoint);
+        Assert.Equal(
+            $@"{VolumeDevicePrefix}\rufus-4.15.exe",
+            KernelTelemetryCollector.NormalizeDevicePath($@"{VolumeDevicePrefix}\rufus-4.15.exe"));
+    }
+
+    [Fact]
+    public void GuestSystemNativeCommandLineQueryAndNonExecutableRootProtectionWorkEndToEnd()
+    {
+        string? currentCmdLine = GuestSystemNative.TryQueryProcessCommandLine(Environment.ProcessId);
+        Assert.False(string.IsNullOrWhiteSpace(currentCmdLine));
+
+        using var telemetry = new KernelTelemetryCollector(enableEtwSession: false);
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        using var childTracker = new ProcessTreeJobTracker(killOnClose: true);
+        int childPid = GuestProcessStarter.LaunchAndTrackWithExplorerParent(
+            childTracker,
+            cmdPath,
+            arguments: "/c ping -n 30 127.0.0.1 >nul",
+            workingDirectory: null,
+            spoofExplorerParent: false);
+
+        try
+        {
+            string? childCmdLine = GuestSystemNative.TryQueryProcessCommandLine(childPid);
+            Assert.False(string.IsNullOrWhiteSpace(childCmdLine));
+            Assert.Contains("/c", childCmdLine, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("ping", childCmdLine, StringComparison.OrdinalIgnoreCase);
+
+            // Passing a non-executable .msi/.bat FilePath must NOT overwrite real live cmd.exe image metadata.
+            telemetry.RegisterTrackedRootProcess(
+                childPid,
+                imagePath: @"C:\SandvisorShares\Incoming\installer.msi",
+                commandLine: "/i installer.msi");
+
+            GuestTelemetryBatch batch = telemetry.DrainOrGetSince(0);
+            TelemetryProcessRecord liveRecord = Assert.Single(batch.Processes, p => p.ProcessId == childPid);
+            Assert.Equal("cmd.exe", liveRecord.ImageName, StringComparer.OrdinalIgnoreCase);
+            Assert.NotNull(liveRecord.ImagePath);
+            Assert.EndsWith(@"\cmd.exe", liveRecord.ImagePath, StringComparison.OrdinalIgnoreCase);
+
+            // Existing prior ETW metadata is also preserved when a non-executable path is supplied.
+            const int syntheticBatPid = 1_906_200;
+            telemetry.RecordProcessStart(syntheticBatPid, 1000, @"C:\Windows\System32\cmd.exe", @"/c ""C:\drop\run.bat""");
+            telemetry.RegisterTrackedRootProcess(syntheticBatPid, @"C:\drop\run.bat");
+
+            GuestTelemetryBatch afterBatch = telemetry.DrainOrGetSince(0);
+            TelemetryProcessRecord batRecord = Assert.Single(afterBatch.Processes, p => p.ProcessId == syntheticBatPid);
+            Assert.Equal("cmd.exe", batRecord.ImageName, StringComparer.OrdinalIgnoreCase);
+            Assert.NotNull(batRecord.ImagePath);
+            Assert.Equal(@"C:\Windows\System32\cmd.exe", batRecord.ImagePath, StringComparer.OrdinalIgnoreCase);
+
+            // Pending document-open activation matches default associated handler without file path on CLI.
+            string? associatedTxtExe = GuestSystemNative.TryResolveAssociatedExecutable(".txt");
+            if (!string.IsNullOrWhiteSpace(associatedTxtExe) && Path.IsPathRooted(associatedTxtExe))
+            {
+                telemetry.AddWatchedLaunchPaths([@"C:\SandvisorShares\Incoming\readme.txt"]);
+                const int syntheticTxtPid = 1_906_204;
+                telemetry.RecordProcessStart(syntheticTxtPid, 1000, associatedTxtExe, "-Embedding");
+                Assert.True(telemetry.IsPidTracked(syntheticTxtPid));
+            }
+        }
+        finally
+        {
+            childTracker.TerminateAll();
+        }
+    }
+
+    [Fact]
+    public void KernelTelemetryPidReusePruningEvictionAndStaleParentCleanupWorkEndToEnd()
+    {
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+
+        // 1. PruneExitedTrackedProcessesLocked clears _trackedPids/_trackedPidSet so reused PIDs are not hijacked.
+        using (var telemetry = new KernelTelemetryCollector(enableEtwSession: false))
+        {
+            using var fastTracker = new ProcessTreeJobTracker(killOnClose: true);
+            int exitedPid = GuestProcessStarter.LaunchAndTrackWithExplorerParent(
+                fastTracker,
+                cmdPath,
+                arguments: "/c exit 0",
+                workingDirectory: null,
+                spoofExplorerParent: false);
+
+            using (Process exitedProc = Process.GetProcessById(exitedPid))
+            {
+                Assert.True(exitedProc.WaitForExit(5000));
+            }
+
+            telemetry.RegisterTrackedRootProcess(exitedPid, cmdPath, "/c exit 0");
+            telemetry.RecordProcessStart(exitedPid, 1000, cmdPath, "/c exit 0");
+
+            GuestTelemetryBatch prunedBatch = telemetry.DrainOrGetSince(0);
+            Assert.Contains(prunedBatch.Processes, p => p.ProcessId == exitedPid && !p.IsAlive);
+            Assert.False(telemetry.IsPidTracked(exitedPid));
+
+            telemetry.RecordProcessStart(exitedPid, 1000, @"C:\Windows\System32\unrelated.exe");
+            Assert.False(telemetry.IsPidTracked(exitedPid));
+        }
+
+        // 2. Reused PID promoted after RecordProcessStop starts fresh (IsAlive=true, no stale ExitCode/children).
+        using (var telemetry = new KernelTelemetryCollector(enableEtwSession: false))
+        {
+            using var liveTracker = new ProcessTreeJobTracker(killOnClose: true);
+            int reusedLivePid = GuestProcessStarter.LaunchAndTrackWithExplorerParent(
+                liveTracker,
+                cmdPath,
+                arguments: "/c ping -n 30 127.0.0.1 >nul",
+                workingDirectory: null,
+                spoofExplorerParent: false);
+
+            try
+            {
+                // Old untracked process with child link 6302 stops before PID reuse.
+                telemetry.RecordProcessStart(reusedLivePid, 1000, @"C:\old\legacy-app.exe", "--old");
+                telemetry.RecordProcessStart(6302, reusedLivePid, @"C:\old\stale-child.exe");
+                telemetry.RecordProcessStop(reusedLivePid, exitCode: 42);
+                Assert.False(telemetry.IsPidTracked(reusedLivePid));
+
+                // Also verify tracked process stopped via RecordProcessStop cannot be hijacked and leaves fresh root clean.
+                telemetry.AddWatchedLaunchPaths([@"C:\old\watched-legacy.exe"]);
+                telemetry.RecordProcessStart(reusedLivePid, 1000, @"C:\old\watched-legacy.exe", "--watched");
+                telemetry.RecordProcessStop(reusedLivePid, exitCode: 7);
+                Assert.False(telemetry.IsPidTracked(reusedLivePid));
+
+                // Promote the live reused PID as a fresh tracked root; stale old-app metadata & child must be purged.
+                telemetry.RegisterTrackedRootProcess(reusedLivePid, imagePath: null, commandLine: "--fresh");
+
+                GuestTelemetryBatch batch = telemetry.DrainOrGetSince(0);
+                TelemetryProcessRecord freshRecord = Assert.Single(batch.Processes, p => p.ProcessId == reusedLivePid);
+                Assert.True(freshRecord.IsAlive);
+                Assert.Null(freshRecord.ExitCode);
+                Assert.Null(freshRecord.ExitedAtUtc);
+                Assert.Equal("cmd.exe", freshRecord.ImageName, StringComparer.OrdinalIgnoreCase);
+                Assert.Equal("--fresh", freshRecord.CommandLine);
+                Assert.DoesNotContain(batch.Processes, p => p.ProcessId == 6302);
+            }
+            finally
+            {
+                liveTracker.TerminateAll();
+            }
+        }
+
+        // 3. Eviction prefers exited processes and purges all tracking sets so reused PID cannot be hijacked.
+        using (var telemetry = new KernelTelemetryCollector(enableEtwSession: false))
+        {
+            telemetry.AddWatchedLaunchPaths([@"C:\EvictScope\"]);
+            DateTimeOffset baseTime = DateTimeOffset.UtcNow.AddMinutes(-10);
+
+            telemetry.RecordProcessStart(7000, 1000, @"C:\EvictScope\alive.exe", startedAtUtc: baseTime);
+            telemetry.RecordProcessStart(7001, 1000, @"C:\EvictScope\exited.exe", startedAtUtc: baseTime.AddSeconds(1));
+            telemetry.RecordProcessStop(7001, exitCode: 0, exitedAtUtc: baseTime.AddSeconds(2));
+
+            for (int pid = 7002; pid <= 9000; pid++)
+            {
+                telemetry.RecordProcessStart(
+                    pid,
+                    1000,
+                    @"C:\EvictScope\worker.exe",
+                    startedAtUtc: baseTime.AddSeconds(2 + pid - 7000));
+            }
+
+            Assert.False(telemetry.IsPidTracked(7001));
+            telemetry.RecordProcessStart(7001, 1000, @"C:\Windows\System32\unrelated.exe");
+            Assert.False(telemetry.IsPidTracked(7001));
+        }
+    }
+
+    [Fact]
+    public async Task GuestProcessStarterSystemHostResolutionEtwFailureAndControlServerCleanupWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. System shell host paths resolve to rooted System32 executables (no bare filenames).
+        string batHost = GuestProcessStarter.ResolveSystemShellHostPath(".bat");
+        string cmdHost = GuestProcessStarter.ResolveSystemShellHostPath(".cmd");
+        string msiHost = GuestProcessStarter.ResolveSystemShellHostPath(".msi");
+        string ps1Host = GuestProcessStarter.ResolveSystemShellHostPath(".ps1");
+
+        Assert.Equal(Path.Combine(Environment.SystemDirectory, "cmd.exe"), batHost, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(Path.Combine(Environment.SystemDirectory, "cmd.exe"), cmdHost, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(Path.Combine(Environment.SystemDirectory, "msiexec.exe"), msiHost, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(
+            Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+            ps1Host,
+            StringComparer.OrdinalIgnoreCase);
+
+        // 2. Transient/invalid ETW start failure leaves IsStarted=false and IsEtwSessionActive=false without wedging.
+        // Leading NUL marshals as an empty LPCWSTR to StartTraceW, deterministically returning ERROR_INVALID_NAME even when elevated.
+        const string invalidSessionName = "\0invalid-etw-session";
+        using (var failedEtw = new KernelTelemetryCollector(sessionName: invalidSessionName, enableEtwSession: true))
+        {
+            failedEtw.Start();
+            Assert.False(failedEtw.IsStarted);
+            Assert.False(failedEtw.IsEtwSessionActive);
+
+            failedEtw.SetTelemetryEnabled(true);
+            Assert.False(failedEtw.IsStarted);
+            Assert.False(failedEtw.IsEtwSessionActive);
+        }
+
+        // 3. GuestControlServer LaunchProcess retiredTracker cleanup on LaunchTarget failure & directory Explorer tracking.
+        string railPipeName = $"Sandvisor.TestCleanupRail.{Guid.NewGuid():N}";
+        using var telemetry = new KernelTelemetryCollector(enableEtwSession: false);
+        await using var mountManager = new Plan9MountManager(startWinFspDispatcher: false);
+        await using GuestControlServer server = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            mountManager: mountManager,
+            ownsMountManager: false,
+            railTrackerPipeName: railPipeName,
+            telemetryCollector: telemetry,
+            ownsTelemetryCollector: false);
+        server.Start();
+
+        using var client = new TcpClient { NoDelay = true };
+        await client.ConnectAsync(IPAddress.Loopback, server.LocalListenPort!.Value, ct);
+        NetworkStream stream = client.GetStream();
+
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        GuestControlResponse firstLaunch = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "cleanup-launch-1",
+                GuestControlCommands.LaunchProcess,
+                ExecutablePath: cmdPath,
+                Arguments: "/c exit 0",
+                GracePeriodSeconds: 0),
+            ct);
+        Assert.True(firstLaunch.Success);
+
+        bool exited = false;
+        for (int attempt = 0; attempt < 40; attempt++)
+        {
+            GuestControlResponse activeResp = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest($"cleanup-poll-{attempt}", GuestControlCommands.GetActiveProcesses),
+                ct);
+            if (activeResp.ProcessTreeExited == true)
+            {
+                exited = true;
+                break;
+            }
+
+            await Task.Delay(50, ct);
+        }
+
+        Assert.True(exited);
+
+        string missingExePath = Path.Combine(_tempRoot, "does-not-exist.exe");
+        GuestControlResponse failedLaunch = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest("cleanup-launch-fail", GuestControlCommands.LaunchProcess, ExecutablePath: missingExePath),
+            ct);
+        Assert.False(failedLaunch.Success);
+
+        GuestControlResponse recoveryLaunch = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                "cleanup-launch-2",
+                GuestControlCommands.LaunchProcess,
+                ExecutablePath: cmdPath,
+                Arguments: "/c exit 0",
+                GracePeriodSeconds: 0),
+            ct);
+        Assert.True(recoveryLaunch.Success);
+
+        // Directory target reported via RAIL tracker registers Explorer PID rather than tracked root.
+        using var explorerSimTracker = new ProcessTreeJobTracker(killOnClose: true);
+        int simDirPid = GuestProcessStarter.LaunchAndTrackWithExplorerParent(
+            explorerSimTracker,
+            cmdPath,
+            arguments: "/c ping -n 30 127.0.0.1 >nul",
+            workingDirectory: null,
+            spoofExplorerParent: false);
+        try
+        {
+            using var railPipe = new System.IO.Pipes.NamedPipeClientStream(
+                ".",
+                railPipeName,
+                System.IO.Pipes.PipeDirection.InOut,
+                System.IO.Pipes.PipeOptions.Asynchronous,
+                TokenImpersonationLevel.Identification);
+            await railPipe.ConnectAsync(3000, ct);
+
+            await IpcFraming.SendAsync(
+                railPipe,
+                new RailTrackerMessage(
+                    Action: RailTrackerActions.Start,
+                    SessionId: "dir-launch-sess",
+                    ProcessId: simDirPid,
+                    ActiveProcessCount: 1,
+                    TargetPath: _tempRoot),
+                RailTrackerJsonContext.Default.RailTrackerMessage,
+                ct);
+            RailTrackerAck? startAck = await IpcFraming.ReceiveAsync(
+                railPipe,
+                RailTrackerJsonContext.Default.RailTrackerAck,
+                ct);
+            Assert.NotNull(startAck);
+            Assert.True(startAck.Success);
+            Assert.False(telemetry.IsPidTracked(simDirPid));
+        }
+        finally
+        {
+            explorerSimTracker.TerminateAll();
+        }
+    }
+
+    [Fact]
+    public void Plan9WinFspMountManagerBuffersReparseCleanupAndAbiOffsetsWorkCorrectly()
+    {
+        // 1. Verify 64-bit WinFsp FSP_FILE_SYSTEM header ABI offsets against winfsp.h.
+        if (nint.Size == 8)
+        {
+            Assert.Equal(8, Marshal.OffsetOf<WinFspNative.FspFileSystemHeader>(nameof(WinFspNative.FspFileSystemHeader.UserContext)));
+            Assert.Equal(16, Marshal.OffsetOf<WinFspNative.FspFileSystemHeader>(nameof(WinFspNative.FspFileSystemHeader.VolumeName)));
+            Assert.Equal(528, Marshal.OffsetOf<WinFspNative.FspFileSystemHeader>(nameof(WinFspNative.FspFileSystemHeader.VolumeHandle)));
+        }
+
+        // 2. Verify MOUNTMGR_TARGET_NAME and MOUNTMGR_MOUNT_POINT query input layouts.
+        const string DeviceName = @"\Device\Volume{11111111-2222-3333-4444-555555555555}";
+        byte[] targetBuf = Plan9WinFspHost.BuildMountMgrTargetNameBuffer(DeviceName);
+        ushort expectedByteLen = checked((ushort)(DeviceName.Length * sizeof(char)));
+        Assert.Equal(sizeof(ushort) + expectedByteLen, targetBuf.Length);
+        Assert.Equal(expectedByteLen, BinaryPrimitives.ReadUInt16LittleEndian(targetBuf.AsSpan(0, 2)));
+        Assert.Equal(DeviceName, Encoding.Unicode.GetString(targetBuf, 2, expectedByteLen));
+
+        byte[] queryBuf = Plan9WinFspHost.BuildMountMgrQueryPointsInputBuffer(DeviceName);
+        Assert.Equal(24 + expectedByteLen, queryBuf.Length);
+        Assert.Equal(24u, BinaryPrimitives.ReadUInt32LittleEndian(queryBuf.AsSpan(16, 4)));
+        Assert.Equal(expectedByteLen, BinaryPrimitives.ReadUInt16LittleEndian(queryBuf.AsSpan(20, 2)));
+        Assert.Equal(DeviceName, Encoding.Unicode.GetString(queryBuf, 24, expectedByteLen));
+
+        // 3. Verify MOUNTMGR_MOUNT_POINTS parser selects canonical \??\Volume{GUID} among multiple entries.
+        const string DriveLink = @"\DosDevices\Z:";
+        const string VolumeLink = @"\??\Volume{abcdef01-2345-6789-abcd-ef0123456789}";
+        byte[] driveBytes = Encoding.Unicode.GetBytes(DriveLink);
+        byte[] volBytes = Encoding.Unicode.GetBytes(VolumeLink);
+        int stringsStart = 8 + (2 * 24);
+        byte[] mountPointsBuf = new byte[stringsStart + driveBytes.Length + volBytes.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(mountPointsBuf.AsSpan(0, 4), (uint)mountPointsBuf.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(mountPointsBuf.AsSpan(4, 4), 2u);
+        // Entry 0: \DosDevices\Z:
+        BinaryPrimitives.WriteUInt32LittleEndian(mountPointsBuf.AsSpan(8, 4), (uint)stringsStart);
+        BinaryPrimitives.WriteUInt16LittleEndian(mountPointsBuf.AsSpan(12, 2), (ushort)driveBytes.Length);
+        // Entry 1: \??\Volume{...}
+        BinaryPrimitives.WriteUInt32LittleEndian(mountPointsBuf.AsSpan(32, 4), (uint)(stringsStart + driveBytes.Length));
+        BinaryPrimitives.WriteUInt16LittleEndian(mountPointsBuf.AsSpan(36, 2), (ushort)volBytes.Length);
+        driveBytes.CopyTo(mountPointsBuf, stringsStart);
+        volBytes.CopyTo(mountPointsBuf, stringsStart + driveBytes.Length);
+
+        Assert.True(Plan9WinFspHost.TryParseMountMgrVolumeGuidPath(mountPointsBuf, out string parsedGuidPath));
+        Assert.Equal(@"\\?\Volume{abcdef01-2345-6789-abcd-ef0123456789}\", parsedGuidPath);
+        Assert.False(Plan9WinFspHost.TryParseMountMgrVolumeGuidPath(mountPointsBuf.AsSpan(0, 8), out _));
+
+        // 4. Verify PrepareMountPointDirectoryForMountMgr clears a real NTFS junction without deleting target files.
+        string targetDir = Path.Combine(_tempRoot, "junction-target");
+        Directory.CreateDirectory(targetDir);
+        string sentinelFile = Path.Combine(targetDir, "keep.txt");
+        File.WriteAllText(sentinelFile, "do-not-delete");
+
+        string junctionDir = Path.Combine(_tempRoot, "shares", "Incoming");
+        Directory.CreateDirectory(Path.GetDirectoryName(junctionDir)!);
+        using (var mklink = Process.Start(new ProcessStartInfo
+        {
+            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            Arguments = $"/c mklink /J \"{junctionDir}\" \"{targetDir}\"",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        }))
+        {
+            Assert.NotNull(mklink);
+            mklink.WaitForExit(5000);
+            Assert.Equal(0, mklink.ExitCode);
+        }
+
+        Assert.True((File.GetAttributes(junctionDir) & FileAttributes.ReparsePoint) != 0);
+
+        Plan9WinFspHost.PrepareMountPointDirectoryForMountMgr(junctionDir);
+
+        Assert.True(Directory.Exists(junctionDir));
+        Assert.Equal(0, (int)(File.GetAttributes(junctionDir) & FileAttributes.ReparsePoint));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(junctionDir));
+        Assert.True(File.Exists(sentinelFile));
+    }
+
+    [Fact]
+    public async Task RailPreLaunchHoldsSessionDuringUacWaitAndTearsDownOnLaunchFailure()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string pipeName = $"Sandvisor.Test.RailUac.{Guid.NewGuid():N}";
+
+        await using var server = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            railTrackerPipeName: pipeName);
+        server.Start();
+
+        // 1. PreLaunch holds an active interactive session while a blocking UAC consent dialog is open.
+        using (var preLaunchPipe = new System.IO.Pipes.NamedPipeClientStream(
+            ".",
+            pipeName,
+            System.IO.Pipes.PipeDirection.InOut,
+            System.IO.Pipes.PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Identification))
+        {
+            await preLaunchPipe.ConnectAsync(3000, ct);
+            await IpcFraming.SendAsync(
+                preLaunchPipe,
+                new RailTrackerMessage(
+                    Action: RailTrackerActions.PreLaunch,
+                    SessionId: "uac-wait-sess",
+                    ProcessId: 0,
+                    ActiveProcessCount: 0,
+                    GracePeriodSeconds: 0,
+                    TargetPath: @"C:\SandvisorShares\Incoming\rufus-4.15.exe"),
+                RailTrackerJsonContext.Default.RailTrackerMessage,
+                ct);
+            RailTrackerAck? preAck = await IpcFraming.ReceiveAsync(
+                preLaunchPipe,
+                RailTrackerJsonContext.Default.RailTrackerAck,
+                ct);
+            Assert.NotNull(preAck);
+            Assert.True(preAck.Success);
+
+            GuestControlResponse duringWait = await server.HandleRequestAsync(
+                new GuestControlRequest("active-during-uac", GuestControlCommands.GetActiveProcesses),
+                ct);
+            Assert.True(duringWait.Success);
+            Assert.Equal(1, duringWait.ActiveProcessCount);
+            Assert.False(duringWait.ProcessTreeExited);
+        }
+
+        // 2. When LaunchTarget throws (e.g. UAC declined -> ERROR_CANCELLED), RailProcessLauncher notifies Exited
+        //    so a cold sandbox transitions to ProcessTreeExited=true instead of staying orphaned.
+        string missingExe = Path.Combine(_tempRoot, "missing-uac-app.exe");
+        string diagLog = Path.Combine(_tempRoot, "rail-uac-fail.log");
+        int exitCode = await RailProcessLauncher.RunAsync(
+            new RailExecOptions(
+                ExecutablePath: missingExe,
+                FilePath: null,
+                WorkingDirectory: _tempRoot,
+                Arguments: null,
+                PipeName: pipeName,
+                GracePeriodSeconds: 0,
+                DiagnosticLogPath: diagLog,
+                MonitorInteractiveDesktopWindows: false),
+            ct);
+
+        Assert.Equal(1, exitCode);
+        Assert.True(File.Exists(diagLog));
+
+        GuestControlResponse? finalStatus = null;
+        for (int i = 0; i < 40; i++)
+        {
+            finalStatus = await server.HandleRequestAsync(
+                new GuestControlRequest($"active-after-fail-{i}", GuestControlCommands.GetActiveProcesses),
+                ct);
+            if (finalStatus.ProcessTreeExited == true)
+            {
+                break;
+            }
+
+            await Task.Delay(50, ct);
+        }
+
+        Assert.NotNull(finalStatus);
+        Assert.True(finalStatus.Success);
+        Assert.Equal(0, finalStatus.ActiveProcessCount);
+        Assert.True(finalStatus.ProcessTreeExited);
+
+        // Part 3: Continuous disconnected WTS session reaps an otherwise-orphaned --rail-exec process cleanly.
+        string cmdExe = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        int disconnectedExit = await RailProcessLauncher.RunAsync(
+            new RailExecOptions(
+                ExecutablePath: cmdExe,
+                FilePath: null,
+                WorkingDirectory: _tempRoot,
+                Arguments: "/c ping -n 20 127.0.0.1 >nul",
+                PipeName: pipeName,
+                GracePeriodSeconds: 0,
+                MonitorInteractiveDesktopWindows: false,
+                CustomUserWindowCounter: static () => 1,
+                DisconnectedSessionGraceMs: 400,
+                CustomSessionDisconnectedCheck: static () => true),
+            ct);
+
+        Assert.Equal(0, disconnectedExit);
+
+        GuestControlResponse? postDisconnectStatus = null;
+        for (int i = 0; i < 40; i++)
+        {
+            postDisconnectStatus = await server.HandleRequestAsync(
+                new GuestControlRequest($"active-after-disconnect-{i}", GuestControlCommands.GetActiveProcesses),
+                ct);
+            if (postDisconnectStatus.ProcessTreeExited == true)
+            {
+                break;
+            }
+
+            await Task.Delay(50, ct);
+        }
+
+        Assert.NotNull(postDisconnectStatus);
+        Assert.Equal(0, postDisconnectStatus.ActiveProcessCount);
+        Assert.True(postDisconnectStatus.ProcessTreeExited);
+
+        // Part 4: An elevated process attached to Session 0's Job Object via attach-pid is also terminated
+        // when the interactive RAIL session sends Exited(TerminateOrphanedElevated: true) on permanent disconnect.
+        using Process orphanCandidate = Process.Start(new ProcessStartInfo
+        {
+            FileName = cmdExe,
+            Arguments = "/c ping -n 30 127.0.0.1 >nul",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        })!;
+        try
+        {
+            using var elevatedPipe = new System.IO.Pipes.NamedPipeClientStream(
+                ".",
+                pipeName,
+                System.IO.Pipes.PipeDirection.InOut,
+                System.IO.Pipes.PipeOptions.Asynchronous);
+            await elevatedPipe.ConnectAsync(3000, ct);
+
+            await IpcFraming.SendAsync(
+                elevatedPipe,
+                new RailTrackerMessage(
+                    Action: RailTrackerActions.AttachPid,
+                    SessionId: "elevated-orphan-session",
+                    ProcessId: orphanCandidate.Id,
+                    ActiveProcessCount: 1,
+                    GracePeriodSeconds: 0,
+                    TargetPath: cmdExe),
+                RailTrackerJsonContext.Default.RailTrackerMessage,
+                ct);
+            RailTrackerAck? attachAck = await IpcFraming.ReceiveAsync(
+                elevatedPipe,
+                RailTrackerJsonContext.Default.RailTrackerAck,
+                ct);
+            Assert.NotNull(attachAck);
+            Assert.True(attachAck.Success, attachAck.ErrorMessage);
+            Assert.True(attachAck.Session0ActiveProcessCount >= 1);
+
+            await IpcFraming.SendAsync(
+                elevatedPipe,
+                new RailTrackerMessage(
+                    Action: RailTrackerActions.Exited,
+                    SessionId: "elevated-orphan-session",
+                    ProcessId: orphanCandidate.Id,
+                    ActiveProcessCount: 0,
+                    GracePeriodSeconds: 0,
+                    TerminateOrphanedElevated: true),
+                RailTrackerJsonContext.Default.RailTrackerMessage,
+                ct);
+            RailTrackerAck? exitAck = await IpcFraming.ReceiveAsync(
+                elevatedPipe,
+                RailTrackerJsonContext.Default.RailTrackerAck,
+                ct);
+            Assert.NotNull(exitAck);
+            Assert.True(exitAck.Success, exitAck.ErrorMessage);
+            Assert.Equal(0, exitAck.Session0ActiveProcessCount);
+
+            await orphanCandidate.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.True(orphanCandidate.HasExited);
+        }
+        finally
+        {
+            if (!orphanCandidate.HasExited)
+            {
+                orphanCandidate.Kill(entireProcessTree: true);
+            }
+        }
+    }
+
+    private static unsafe int QueryParentProcessId(int processId)
+    {
+        const uint ProcessQueryLimitedInformation = 0x1000u;
+        nint processHandle = OpenProcess(ProcessQueryLimitedInformation, inheritHandle: false, (uint)processId);
+        Assert.NotEqual(nint.Zero, processHandle);
+
+        try
+        {
+            ProcessBasicInformation basicInfo = default;
+            int status = NtQueryInformationProcess(
+                processHandle,
+                processInformationClass: 0,
+                &basicInfo,
+                (uint)sizeof(ProcessBasicInformation),
+                out _);
+            Assert.Equal(0, status);
+            return checked((int)basicInfo.InheritedFromUniqueProcessId);
+        }
+        finally
+        {
+            _ = CloseHandle(processHandle);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessBasicInformation
+    {
+        public nint ExitStatus;
+        public nint PebBaseAddress;
+        public nuint AffinityMask;
+        public nint BasePriority;
+        public nuint UniqueProcessId;
+        public nuint InheritedFromUniqueProcessId;
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint OpenProcess(
+        uint desiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool inheritHandle,
+        uint processId);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CloseHandle(nint handle);
+
+    [LibraryImport("ntdll.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static unsafe partial int NtQueryInformationProcess(
+        nint processHandle,
+        int processInformationClass,
+        void* processInformation,
+        uint processInformationLength,
+        out uint returnLength);
+
+    private static async Task ReadExactAsync(Stream stream, byte[] buffer, CancellationToken cancellationToken)
+    {
+        int offset = 0;
+        while (offset < buffer.Length)
+        {
+            int read = await stream.ReadAsync(buffer.AsMemory(offset, buffer.Length - offset), cancellationToken)
+                .ConfigureAwait(false);
+            Assert.True(read > 0, "Unexpected EOF while reading full-duplex test stream.");
+            offset += read;
+        }
+    }
+
+    [Fact]
+    public void KernelTelemetryCollectorTracksInteractiveMsixAndExplorerChildrenWhileFilteringNoise()
+    {
+        using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+        collector.SetTelemetryEnabled(true);
+        collector.SetTrackInteractiveShellChildren(true);
+        collector.RegisterExplorerProcess(4000);
+        collector.AddWatchedLaunchPaths([@"C:\SandvisorIncoming\sample.msix"]);
+
+        // 1. Interactive MSIX installer (AppInstaller.exe) activated via DCOM svchost (PID 800) referencing watched .msix.
+        collector.RecordProcessStart(
+            processId: 5101,
+            parentProcessId: 800,
+            rawImagePath: @"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.24.0.0_x64__8wekyb3d8bbwe\AppInstaller.exe",
+            commandLine: "\"AppInstaller.exe\" \"C:\\SandvisorIncoming\\sample.msix\"",
+            packageFullName: "Microsoft.DesktopAppInstaller_1.24.0.0_x64__8wekyb3d8bbwe",
+            sessionId: 1);
+
+        // 2. Third-party installed MSIX app correlated via Explorer ShellCore activation + its Win32 child helper.
+        InvokeHandleShellCoreCommand(collector, headerPid: 4000, targetPid: 0, command: "Contoso.SampleApp_abcdef1234567!App");
+        collector.RecordProcessStart(
+            processId: 5102,
+            parentProcessId: 800,
+            rawImagePath: @"C:\Program Files\WindowsApps\Contoso.SampleApp_2.0.0.0_x64__abcdef1234567\SampleApp.exe",
+            packageFullName: "Contoso.SampleApp_2.0.0.0_x64__abcdef1234567",
+            sessionId: 1);
+        collector.RecordProcessStart(
+            processId: 5103,
+            parentProcessId: 5102,
+            rawImagePath: @"C:\Users\admin\AppData\Local\Temp\helper.exe",
+            sessionId: 1);
+
+        // 3. Executable launched from a mounted ISO drive or extracted ZIP via Explorer.
+        collector.RecordProcessStart(
+            processId: 5104,
+            parentProcessId: 4000,
+            rawImagePath: @"E:\setup.exe",
+            sessionId: 1);
+
+        // 4. Uncorrelated packaged apps (Session 0 or Session 1) and noisy Windows shell UWP packages stay filtered out.
+        collector.RecordProcessStart(
+            processId: 5201,
+            parentProcessId: 800,
+            rawImagePath: @"C:\Program Files\WindowsApps\Contoso.BgService_1.0.0.0_x64__abcdef1234567\BgService.exe",
+            packageFullName: "Contoso.BgService_1.0.0.0_x64__abcdef1234567",
+            sessionId: 0);
+        collector.RecordProcessStart(
+            processId: 5202,
+            parentProcessId: 800,
+            rawImagePath: @"C:\Windows\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe",
+            packageFullName: "Microsoft.Windows.Search_1.14.0.0_neutral_neutral_cw5n1h2txyewy",
+            sessionId: 1);
+        collector.RecordProcessStart(
+            processId: 5203,
+            parentProcessId: 800,
+            rawImagePath: @"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe",
+            packageFullName: "MicrosoftWindows.Client.CBS_1000.26100.0.0_x64__cw5n1h2txyewy",
+            sessionId: 1);
+        collector.RecordProcessStart(
+            processId: 5204,
+            parentProcessId: 800,
+            rawImagePath: @"C:\Program Files (x86)\Microsoft\Edge\Application\152.0.4191.66\identity_helper.exe",
+            packageFullName: "Microsoft.MicrosoftEdge.Stable_152.0.4191.66_x64__8wekyb3d8bbwe",
+            sessionId: 1);
+
+        GuestTelemetryBatch batch = collector.DrainOrGetSince(0);
+        HashSet<int> trackedPids = [.. batch.Processes.Select(p => p.ProcessId)];
+
+        Assert.Contains(5101, trackedPids);
+        Assert.Contains(5102, trackedPids);
+        Assert.Contains(5103, trackedPids);
+        Assert.Contains(5104, trackedPids);
+        Assert.DoesNotContain(5201, trackedPids);
+        Assert.DoesNotContain(5202, trackedPids);
+        Assert.DoesNotContain(5203, trackedPids);
+        Assert.DoesNotContain(5204, trackedPids);
+    }
+
+    [Fact]
+    public async Task Round4JobAttributionProcessStartKeyGraceWindowBreakawayAndZeroCopyFramingWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+
+        // 1. Real Windows ProcessTreeJobTracker.ProcessAdded IOCP events + GetActiveProcessIds() reconciliation
+        //    capture nested child/grandchild processes inside KernelTelemetryCollector.
+        using (var jobCollector = new KernelTelemetryCollector(enableEtwSession: false))
+        using (var jobTracker = new ProcessTreeJobTracker(killOnClose: true))
+        {
+            var addedPids = new ConcurrentBag<int>();
+            jobTracker.ProcessAdded += pid =>
+            {
+                addedPids.Add(pid);
+                jobCollector.RegisterJobTrackedProcess(pid);
+            };
+
+            int rootJobPid = jobTracker.LaunchAndTrackProcess(
+                cmdPath,
+                "/c \"cmd.exe /c ping -n 2 127.0.0.1 >nul\"");
+
+            var observedActivePids = new HashSet<int>();
+            DateTimeOffset sampleDeadline = DateTimeOffset.UtcNow.AddSeconds(3);
+            while (DateTimeOffset.UtcNow < sampleDeadline)
+            {
+                int[] activeIds = jobTracker.GetActiveProcessIds();
+                for (int i = 0; i < activeIds.Length; i++)
+                {
+                    observedActivePids.Add(activeIds[i]);
+                }
+
+                jobCollector.ReconcileJobTrackedProcesses(activeIds);
+
+                if (observedActivePids.Count >= 2 && addedPids.Distinct().Count() >= 2)
+                {
+                    break;
+                }
+
+                await Task.Delay(30, ct);
+            }
+
+            await jobTracker.WaitForAllProcessesExitedAsync(TimeSpan.Zero, ct)
+                .WaitAsync(TimeSpan.FromSeconds(15), ct);
+
+            DateTimeOffset iocpDrainDeadline = DateTimeOffset.UtcNow.AddSeconds(2);
+            while (addedPids.Distinct().Count() < 2 && DateTimeOffset.UtcNow < iocpDrainDeadline)
+            {
+                await Task.Delay(25, ct);
+            }
+
+            HashSet<int> distinctAdded = [.. addedPids];
+            Assert.NotEmpty(observedActivePids);
+            Assert.Contains(rootJobPid, distinctAdded);
+            Assert.True(
+                distinctAdded.Count >= 2,
+                $"Expected IOCP ProcessAdded to deliver root + child/grandchild PIDs, received {distinctAdded.Count}.");
+
+            GuestTelemetryBatch jobBatch = jobCollector.DrainOrGetSince(0);
+            Assert.Contains(jobBatch.Processes, p => p.ProcessId == rootJobPid);
+            Assert.Contains(jobBatch.Processes, p => p.ProcessId != rootJobPid && distinctAdded.Contains(p.ProcessId));
+        }
+
+        // 2. ProcessStartKey PID reuse, 10s exited-parent grace window, and retroactive adoption of fast-exiting child.
+        using (var lineageCollector = new KernelTelemetryCollector(enableEtwSession: false))
+        using (var reuseLiveTracker = new ProcessTreeJobTracker(killOnClose: true))
+        {
+            // Keep a real live process for the reused PID slot so DrainOrGetSince pruning preserves IsAlive == true
+            // on the second ProcessStartKey incarnation while the exited first incarnation coexists.
+            int reusedPid = GuestProcessStarter.LaunchAndTrackWithExplorerParent(
+                reuseLiveTracker,
+                cmdPath,
+                arguments: "/c ping -n 30 127.0.0.1 >nul",
+                workingDirectory: null,
+                spoofExplorerParent: false);
+
+            try
+            {
+                lineageCollector.AddWatchedLaunchPaths([@"C:\Round4\root.exe"]);
+                lineageCollector.RecordProcessStart(
+                    processId: 6001,
+                    parentProcessId: 1000,
+                    rawImagePath: @"C:\Round4\root.exe",
+                    processStartKey: 1001ul);
+                Assert.True(lineageCollector.IsPidTracked(6001));
+
+                // Child starts under root 6001 (startKey 1002) and immediately exits before grandchild ETW arrives.
+                lineageCollector.RecordProcessStart(
+                    processId: reusedPid,
+                    parentProcessId: 6001,
+                    rawImagePath: @"C:\Round4\short-lived-child.exe",
+                    processStartKey: 1002ul,
+                    parentProcessStartKey: 1001ul);
+                Assert.True(lineageCollector.IsPidTracked(reusedPid));
+
+                lineageCollector.RecordProcessStop(reusedPid, exitCode: 0, processStartKey: 1002ul);
+                Assert.False(lineageCollector.IsPidTracked(reusedPid));
+
+                // Grandchild arrives within the 10-second exited-parent grace window referencing parentStartKey 1002.
+                lineageCollector.RecordProcessStart(
+                    processId: 6003,
+                    parentProcessId: reusedPid,
+                    rawImagePath: @"C:\Round4\grandchild.exe",
+                    processStartKey: 1003ul,
+                    parentProcessStartKey: 1002ul);
+                Assert.True(lineageCollector.IsPidTracked(6003));
+
+                // Reuse the exact same OS PID with a distinct ProcessStartKey (2002) under root 6001.
+                lineageCollector.RecordProcessStart(
+                    processId: reusedPid,
+                    parentProcessId: 6001,
+                    rawImagePath: @"C:\Round4\reused-incarnation.exe",
+                    processStartKey: 2002ul,
+                    parentProcessStartKey: 1001ul);
+                Assert.True(lineageCollector.IsPidTracked(reusedPid));
+
+                // Fast-exiting retroactive child: untracked parent 61001 spawns child 61002 which exits before 61001 is promoted.
+                lineageCollector.RecordProcessStart(
+                    processId: 61001,
+                    parentProcessId: 1000,
+                    rawImagePath: @"C:\Round4\late-parent.exe",
+                    processStartKey: 3100ul);
+                lineageCollector.RecordProcessStart(
+                    processId: 61002,
+                    parentProcessId: 61001,
+                    rawImagePath: @"C:\Round4\fast-child.exe",
+                    processStartKey: 3101ul,
+                    parentProcessStartKey: 3100ul);
+                lineageCollector.RecordProcessStop(61002, exitCode: 7, processStartKey: 3101ul);
+                Assert.False(lineageCollector.IsPidTracked(61001));
+                Assert.False(lineageCollector.IsPidTracked(61002));
+
+                lineageCollector.PromotePidToTracked(61001, isTrackedRoot: true);
+
+                GuestTelemetryBatch lineageBatch = lineageCollector.DrainOrGetSince(0);
+
+                TelemetryProcessRecord exitedIncarnation = Assert.Single(
+                    lineageBatch.Processes,
+                    p => p.ProcessId == reusedPid && p.ProcessStartKey == 1002ul);
+                Assert.False(exitedIncarnation.IsAlive);
+                Assert.Equal(0, exitedIncarnation.ExitCode);
+                Assert.Equal("short-lived-child.exe", exitedIncarnation.ImageName);
+
+                TelemetryProcessRecord aliveIncarnation = Assert.Single(
+                    lineageBatch.Processes,
+                    p => p.ProcessId == reusedPid && p.ProcessStartKey == 2002ul);
+                Assert.True(aliveIncarnation.IsAlive);
+                Assert.Equal("reused-incarnation.exe", aliveIncarnation.ImageName);
+
+                TelemetryProcessRecord grandchild = Assert.Single(
+                    lineageBatch.Processes,
+                    p => p.ProcessId == 6003);
+                Assert.Equal(reusedPid, grandchild.ParentProcessId);
+                Assert.Equal(1002ul, grandchild.ParentProcessStartKey);
+
+                TelemetryProcessRecord adoptedFastChild = Assert.Single(
+                    lineageBatch.Processes,
+                    p => p.ProcessId == 61002);
+                Assert.False(adoptedFastChild.IsAlive);
+                Assert.Equal(7, adoptedFastChild.ExitCode);
+                Assert.Equal(61001, adoptedFastChild.ParentProcessId);
+                Assert.Equal(3100ul, adoptedFastChild.ParentProcessStartKey);
+                Assert.Equal("fast-child.exe", adoptedFastChild.ImageName);
+            }
+            finally
+            {
+                reuseLiveTracker.TerminateAll();
+            }
+        }
+
+        // 3. PPID spoofing (CreatorProcessId != ParentProcessId), DLL-less ETW breakaway bridges
+        //    (RemoteThread, Wmi, Service with pre-existing svchost guard, ScheduledTask),
+        //    and strict same-package broker attribution for BackgroundTransferHost.exe.
+        using (var breakawayCollector = new KernelTelemetryCollector(enableEtwSession: false))
+        {
+            breakawayCollector.AddWatchedLaunchPaths([@"C:\Round4\attacker.exe"]);
+            breakawayCollector.RecordProcessStart(
+                processId: 62001,
+                parentProcessId: 1000,
+                rawImagePath: @"C:\Round4\attacker.exe",
+                processStartKey: 4001ul);
+            Assert.True(breakawayCollector.IsPidTracked(62001));
+
+            // (a) PPID spoof: OS parent is untracked explorer (4000) while ETW header CreatorProcessId is tracked 62001.
+            breakawayCollector.RecordProcessStart(
+                processId: 62002,
+                parentProcessId: 4000,
+                rawImagePath: @"C:\Windows\System32\cmd.exe",
+                commandLine: "/c whoami",
+                processStartKey: 4002ul,
+                parentProcessStartKey: 999ul,
+                creatorProcessId: 62001);
+
+            // (b) Remote thread injection into pre-existing untracked notepad.exe.
+            breakawayCollector.RecordProcessStart(
+                processId: 62003,
+                parentProcessId: 1000,
+                rawImagePath: @"C:\Windows\System32\notepad.exe",
+                processStartKey: 4003ul);
+            Assert.False(breakawayCollector.IsPidTracked(62003));
+            InvokeHandleRemoteThreadStart(breakawayCollector, headerPid: 62001, targetPid: 62003);
+
+            // (c) WMI Win32_Process.Create breakaway spawned under untracked WmiPrvSE (1000).
+            breakawayCollector.RecordProcessStart(
+                processId: 62005,
+                parentProcessId: 1000,
+                rawImagePath: @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                processStartKey: 4005ul);
+            Assert.False(breakawayCollector.IsPidTracked(62005));
+            InvokeRecordWmiCreatedProcess(
+                breakawayCollector,
+                clientPid: 62001,
+                createdPid: 62005,
+                commandLine: "powershell.exe -NoP -c whoami");
+
+            // (d) Service Control Manager breakaway + pre-existing shared svchost.exe (>5s old) guard.
+            InvokeRecordServiceClientAttribution(
+                breakawayCollector,
+                serviceName: "SandvisorTestSvc",
+                clientPid: 62001,
+                clientStartKey: 4001ul);
+            breakawayCollector.RecordProcessStart(
+                processId: 62006,
+                parentProcessId: 1000,
+                rawImagePath: @"C:\Users\admin\svc-payload.exe",
+                processStartKey: 4006ul);
+            InvokeHandleServiceStarted(
+                breakawayCollector,
+                servicePid: 62006,
+                serviceName: "SandvisorTestSvc",
+                imageName: @"C:\Users\admin\svc-payload.exe");
+
+            InvokeRecordServiceClientAttribution(
+                breakawayCollector,
+                serviceName: "PreExistingSharedHostSvc",
+                clientPid: 62001,
+                clientStartKey: 4001ul);
+            breakawayCollector.RecordProcessStart(
+                processId: 62007,
+                parentProcessId: 1000,
+                rawImagePath: @"C:\Windows\System32\svchost.exe",
+                startedAtUtc: DateTimeOffset.UtcNow.AddMinutes(-5),
+                processStartKey: 4007ul);
+            InvokeHandleServiceStarted(
+                breakawayCollector,
+                servicePid: 62007,
+                serviceName: "PreExistingSharedHostSvc",
+                imageName: @"C:\Windows\System32\svchost.exe");
+
+            // (e) Task Scheduler breakaway.
+            InvokeRecordScheduledTaskRegisteredOrUpdated(
+                breakawayCollector,
+                taskName: @"\SandvisorPersistTask",
+                headerPid: 62001);
+            breakawayCollector.RecordProcessStart(
+                processId: 62009,
+                parentProcessId: 1000,
+                rawImagePath: @"C:\Users\admin\task-payload.exe",
+                processStartKey: 4009ul);
+            InvokeHandleScheduledTaskProcessStarted(
+                breakawayCollector,
+                taskName: @"\SandvisorPersistTask",
+                actionPath: @"C:\Users\admin\task-payload.exe",
+                targetPid: 62009);
+
+            // (f) Strict same-package broker rule: BackgroundTransferHost.exe is tracked ONLY when an
+            //     already-tracked process owns that exact PackageFullName.
+            const string OwnedPackage = "Contoso.TrackedApp_1.0.0.0_x64__abcdef1234567";
+            const string UnrelatedPackage = "Microsoft.WindowsStore_22409.1401.2.0_x64__8wekyb3d8bbwe";
+
+            breakawayCollector.RecordProcessStart(
+                processId: 62010,
+                parentProcessId: 1000,
+                rawImagePath: @"C:\Windows\System32\BackgroundTransferHost.exe",
+                packageFullName: OwnedPackage,
+                processStartKey: 4010ul);
+            Assert.False(breakawayCollector.IsPidTracked(62010));
+
+            breakawayCollector.RecordProcessStart(
+                processId: 62011,
+                parentProcessId: 62001,
+                rawImagePath: $@"C:\Program Files\WindowsApps\{OwnedPackage}\TrackedApp.exe",
+                packageFullName: OwnedPackage,
+                processStartKey: 4011ul);
+            Assert.True(breakawayCollector.IsPidTracked(62011));
+
+            breakawayCollector.RecordProcessStart(
+                processId: 62013,
+                parentProcessId: 1000,
+                rawImagePath: @"C:\Windows\System32\BackgroundTransferHost.exe",
+                packageFullName: OwnedPackage,
+                processStartKey: 4013ul);
+            breakawayCollector.RecordProcessStart(
+                processId: 62014,
+                parentProcessId: 1000,
+                rawImagePath: @"C:\Windows\System32\BackgroundTransferHost.exe",
+                packageFullName: UnrelatedPackage,
+                processStartKey: 4014ul);
+            Assert.True(breakawayCollector.IsPidTracked(62013));
+            Assert.False(breakawayCollector.IsPidTracked(62014));
+
+            GuestTelemetryBatch breakawayBatch = breakawayCollector.DrainOrGetSince(0);
+
+            TelemetryProcessRecord ppidSpoofed = Assert.Single(breakawayBatch.Processes, p => p.ProcessId == 62002);
+            Assert.Equal(4000, ppidSpoofed.ParentProcessId);
+            Assert.Equal(62001, ppidSpoofed.CreatorProcessId);
+            Assert.Equal("PpidSpoofed", ppidSpoofed.CreationMethod);
+
+            TelemetryProcessRecord injectedVictim = Assert.Single(breakawayBatch.Processes, p => p.ProcessId == 62003);
+            Assert.Equal(62001, injectedVictim.CreatorProcessId);
+            Assert.Equal("RemoteThread", injectedVictim.CreationMethod);
+            Assert.Equal("notepad.exe", injectedVictim.ImageName);
+
+            TelemetryProcessRecord wmiChild = Assert.Single(breakawayBatch.Processes, p => p.ProcessId == 62005);
+            Assert.Equal(62001, wmiChild.CreatorProcessId);
+            Assert.Equal("Wmi", wmiChild.CreationMethod);
+            Assert.Equal("powershell.exe -NoP -c whoami", wmiChild.CommandLine);
+
+            TelemetryProcessRecord svcChild = Assert.Single(breakawayBatch.Processes, p => p.ProcessId == 62006);
+            Assert.Equal(62001, svcChild.CreatorProcessId);
+            Assert.Equal("Service", svcChild.CreationMethod);
+            Assert.Equal("svc-payload.exe", svcChild.ImageName);
+
+            Assert.DoesNotContain(breakawayBatch.Processes, p => p.ProcessId == 62007);
+
+            TelemetryProcessRecord taskChild = Assert.Single(breakawayBatch.Processes, p => p.ProcessId == 62009);
+            Assert.Equal(62001, taskChild.CreatorProcessId);
+            Assert.Equal("ScheduledTask", taskChild.CreationMethod);
+            Assert.Equal("task-payload.exe", taskChild.ImageName);
+
+            Assert.DoesNotContain(breakawayBatch.Processes, p => p.ProcessId is 62010 or 62014);
+            TelemetryProcessRecord matchedBroker = Assert.Single(breakawayBatch.Processes, p => p.ProcessId == 62013);
+            Assert.Equal("BackgroundTransferHost.exe", matchedBroker.ImageName);
+        }
+
+        // 4. Zero-copy pooled IpcFraming.SendAsync / ReceiveAsync round-trip with TelemetryPageQueryRequest
+        //    carrying a multi-condition TelemetryFilterGroup.
+        var filterGroup = new TelemetryFilterGroup(
+            TelemetryFilterLogic.And,
+            [
+                new TelemetryFilterCondition("Action", TelemetryFilterOperator.Equals, "Created"),
+                new TelemetryFilterCondition("Path", TelemetryFilterOperator.Contains, "AppData"),
+                new TelemetryFilterCondition("Path", TelemetryFilterOperator.NotContains, ".tmp"),
+                new TelemetryFilterCondition("Size", TelemetryFilterOperator.GreaterThan, "50 KB"),
+            ]);
+        var pageQuery = new TelemetryPageQueryRequest(
+            SandboxId: "sbx-round4-framing",
+            Tab: TelemetryPageTab.Files,
+            Page: 2,
+            PageSize: 100,
+            SearchText: "beacon",
+            FilterKey: "All",
+            SortColumn: "Size",
+            SortDescending: true,
+            LocateItemKey: "file:42",
+            IncludeIcons: false,
+            FilterGroup: filterGroup);
+
+        using var frameStream = new MemoryStream();
+        await IpcFraming.SendAsync(
+            frameStream,
+            pageQuery,
+            SandvisorIpcJsonContext.Default.TelemetryPageQueryRequest,
+            ct);
+
+        byte[] rawFrame = frameStream.ToArray();
+        Assert.True(rawFrame.Length > IpcFraming.LengthPrefixSizeBytes);
+        int encodedPayloadLength = BinaryPrimitives.ReadInt32LittleEndian(
+            rawFrame.AsSpan(0, IpcFraming.LengthPrefixSizeBytes));
+        Assert.Equal(rawFrame.Length - IpcFraming.LengthPrefixSizeBytes, encodedPayloadLength);
+
+        frameStream.Position = 0;
+        TelemetryPageQueryRequest? decoded = await IpcFraming.ReceiveAsync(
+            frameStream,
+            SandvisorIpcJsonContext.Default.TelemetryPageQueryRequest,
+            ct);
+        Assert.NotNull(decoded);
+        Assert.Equal(pageQuery.SandboxId, decoded.SandboxId);
+        Assert.Equal(TelemetryPageTab.Files, decoded.Tab);
+        Assert.Equal(2, decoded.Page);
+        Assert.Equal(100, decoded.PageSize);
+        Assert.Equal("beacon", decoded.SearchText);
+        Assert.Equal("Size", decoded.SortColumn);
+        Assert.True(decoded.SortDescending);
+        Assert.Equal("file:42", decoded.LocateItemKey);
+        Assert.False(decoded.IncludeIcons);
+        Assert.NotNull(decoded.FilterGroup);
+        Assert.Equal(TelemetryFilterLogic.And, decoded.FilterGroup.Logic);
+        Assert.Equal(filterGroup.Conditions, decoded.FilterGroup.Conditions);
+    }
+
+    [Fact]
+    public void ProcessIconExtractorAndKernelTelemetryAckPruningWorkOnRealWindowsExecutables()
+    {
+        string explorerExe = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            "explorer.exe");
+        string notepadExe = Path.Combine(Environment.SystemDirectory, "notepad.exe");
+        Assert.True(File.Exists(explorerExe));
+        Assert.True(File.Exists(notepadExe));
+
+        // 1. Direct real Win32 icon extraction produces valid PNG bytes and caches repeat lookups.
+        string? iconBase64 = ProcessIconExtractor.TryExtractIconPngBase64(explorerExe);
+        Assert.False(string.IsNullOrWhiteSpace(iconBase64));
+        byte[] pngBytes = Convert.FromBase64String(iconBase64!);
+        Assert.True(pngBytes.Length > 64);
+        Assert.Equal(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }, pngBytes[..8]);
+        Assert.Equal(iconBase64, ProcessIconExtractor.TryExtractIconPngBase64(explorerExe));
+        Assert.Null(ProcessIconExtractor.TryExtractIconPngBase64(@"C:\NonExistent\SandvisorMissingApp.exe"));
+
+        // 2. KernelTelemetryCollector extracts icons lazily during DrainOrGetSince, delivers once,
+        //    re-delivers on reconnect (afterSequence == 0), and prunes ACKed events.
+        using var collector = new KernelTelemetryCollector();
+        collector.SetTelemetryEnabled(true);
+        collector.RegisterTrackedRootProcess(6101, notepadExe, $"\"{notepadExe}\"");
+        collector.RecordFileEvent("Created", @"C:\Users\admin\Documents\first.txt", 6101, 128);
+        collector.RecordRegistryEvent("SetValue", @"HKCU\Software\SandvisorTest", "K1", "V1", 6101);
+        collector.RecordNetworkEvent("TCP", "93.184.216.34", 443, 6101, 64);
+        collector.RecordFileEvent("Modified", @"C:\Users\admin\Documents\second.txt", 6101, 256);
+
+        GuestTelemetryBatch batch1 = collector.DrainOrGetSince(0);
+        Assert.Single(batch1.Processes);
+        Assert.Equal(2, batch1.Files.Count);
+        Assert.Single(batch1.Registry);
+        Assert.Single(batch1.Network);
+        Assert.NotNull(batch1.ProcessIconsBase64);
+        Assert.True(batch1.ProcessIconsBase64.ContainsKey(notepadExe));
+        byte[] notepadPng = Convert.FromBase64String(batch1.ProcessIconsBase64[notepadExe]);
+        Assert.Equal(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }, notepadPng[..8]);
+
+        // Incremental drain ACKs through the network event (first.txt + registry + network),
+        // omits already-sent icon, and returns only second.txt.
+        long ackSeq = batch1.Network[0].Sequence;
+        GuestTelemetryBatch batch2 = collector.DrainOrGetSince(ackSeq);
+        Assert.Single(batch2.Processes);
+        Assert.Single(batch2.Files);
+        Assert.Equal(@"C:\Users\admin\Documents\second.txt", batch2.Files[0].Path);
+        Assert.Empty(batch2.Registry);
+        Assert.Empty(batch2.Network);
+        Assert.Null(batch2.ProcessIconsBase64);
+
+        // Full reconnect drain (afterSequence == 0) confirms ACKed events were pruned while re-emitting icons.
+        GuestTelemetryBatch reconnectBatch = collector.DrainOrGetSince(0);
+        Assert.Single(reconnectBatch.Processes);
+        Assert.Single(reconnectBatch.Files);
+        Assert.Equal(@"C:\Users\admin\Documents\second.txt", reconnectBatch.Files[0].Path);
+        Assert.Empty(reconnectBatch.Registry);
+        Assert.Empty(reconnectBatch.Network);
+        Assert.NotNull(reconnectBatch.ProcessIconsBase64);
+        Assert.True(reconnectBatch.ProcessIconsBase64.ContainsKey(notepadExe));
+    }
+
+    [Fact]
+    public void GuestAgentIdentityCheckRequiresMatchingVersionAndBinarySha256()
+    {
+        const string HostSha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const string StaleSha256 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        // Matching version + matching SHA-256 (case-insensitive) -> up to date.
+        Assert.True(GuestControlClient.IsGuestAgentUpToDate("1.0.0", HostSha256, "1.0.0", HostSha256));
+        Assert.True(GuestControlClient.IsGuestAgentUpToDate(" 1.0.0 ", HostSha256.ToUpperInvariant(), "1.0.0", HostSha256));
+
+        // Same version but different binary hash -> stale (triggers hot-update).
+        Assert.False(GuestControlClient.IsGuestAgentUpToDate("1.0.0", StaleSha256, "1.0.0", HostSha256));
+
+        // Same version but guest omitted hash while host hash is known -> stale.
+        Assert.False(GuestControlClient.IsGuestAgentUpToDate("1.0.0", null, "1.0.0", HostSha256));
+        Assert.False(GuestControlClient.IsGuestAgentUpToDate("1.0.0", "   ", "1.0.0", HostSha256));
+
+        // Matching hash but mismatched/missing version -> stale.
+        Assert.False(GuestControlClient.IsGuestAgentUpToDate("0.9.0", HostSha256, "1.0.0", HostSha256));
+        Assert.False(GuestControlClient.IsGuestAgentUpToDate(null, HostSha256, "1.0.0", HostSha256));
+
+        // When host binary hash is unavailable, matching version alone succeeds.
+        Assert.True(GuestControlClient.IsGuestAgentUpToDate("1.0.0", null, "1.0.0", null));
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        if (Directory.Exists(_tempRoot))
+        {
+            try
+            {
+                Directory.Delete(_tempRoot, recursive: true);
+            }
+            catch (IOException)
+            {
+                // Best-effort temp directory cleanup.
+            }
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    private static async Task<GuestControlResponse> SendControlRequestAsync(
+        Stream stream,
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        await IpcFraming.SendAsync(
+            stream,
+            request,
+            SandvisorIpcJsonContext.Default.GuestControlRequest,
+            cancellationToken).ConfigureAwait(false);
+
+        GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+            stream,
+            SandvisorIpcJsonContext.Default.GuestControlResponse,
+            cancellationToken).ConfigureAwait(false);
+
+        Assert.NotNull(response);
+        return response;
+    }
+
+    private static async Task<byte[]> ExchangeFullDuplexAsync(
+        NetworkStream stream,
+        byte[] payload,
+        CancellationToken cancellationToken)
+    {
+        Task writeTask = Task.Run(
+            async () =>
+            {
+                await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            },
+            cancellationToken);
+
+        byte[] received = new byte[payload.Length];
+        int totalRead = 0;
+        while (totalRead < received.Length)
+        {
+            int bytesRead = await stream.ReadAsync(
+                received.AsMemory(totalRead, received.Length - totalRead),
+                cancellationToken).ConfigureAwait(false);
+            Assert.True(bytesRead > 0, "Unexpected EOF before full bidirectional payload was echoed.");
+            totalRead += bytesRead;
+        }
+
+        await writeTask.ConfigureAwait(false);
+        return received;
+    }
+
+    private static byte[] CreateDeterministicPayload(int length)
+    {
+        byte[] data = new byte[length];
+        for (int i = 0; i < data.Length; i++)
+        {
+            data[i] = (byte)((i * 37 + 13) & 0xFF);
+        }
+
+        return data;
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "HandleRemoteThreadStart")]
+    private static extern void InvokeHandleRemoteThreadStart(
+        KernelTelemetryCollector collector,
+        int headerPid,
+        int targetPid);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "RecordWmiCreatedProcess")]
+    private static extern void InvokeRecordWmiCreatedProcess(
+        KernelTelemetryCollector collector,
+        int clientPid,
+        int createdPid,
+        string? commandLine);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "RecordServiceClientAttribution")]
+    private static extern void InvokeRecordServiceClientAttribution(
+        KernelTelemetryCollector collector,
+        string serviceName,
+        int clientPid,
+        ulong clientStartKey);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "HandleServiceStarted")]
+    private static extern void InvokeHandleServiceStarted(
+        KernelTelemetryCollector collector,
+        int servicePid,
+        string serviceName,
+        string? imageName);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "RecordScheduledTaskRegisteredOrUpdated")]
+    private static extern void InvokeRecordScheduledTaskRegisteredOrUpdated(
+        KernelTelemetryCollector collector,
+        string taskName,
+        int headerPid);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "HandleScheduledTaskProcessStarted")]
+    private static extern void InvokeHandleScheduledTaskProcessStarted(
+        KernelTelemetryCollector collector,
+        string taskName,
+        string? actionPath,
+        int targetPid);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "HandleShellCoreCommand")]
+    private static extern void InvokeHandleShellCoreCommand(
+        KernelTelemetryCollector collector,
+        int headerPid,
+        int targetPid,
+        string command);
+}

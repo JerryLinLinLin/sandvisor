@@ -1,0 +1,630 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="clr-namespace:Sandvisor.Setup.ViewModels"
+        x:Class="Sandvisor.Setup.MainWindow"
+        x:CompileBindings="True"
+        x:DataType="vm:SetupViewModel"
+        Title="{Binding Loc.WindowTitle}"
+        Icon="avares://Sandvisor.Setup/Assets/sandvisor.ico"
+        Width="560"
+        Height="440"
+        CanResize="False"
+        WindowStartupLocation="CenterScreen"
+        WindowDecorations="BorderOnly"
+        Background="{DynamicResource SurfaceBackground}">
+
+  <Window.Resources>
+    <DataTemplate x:Key="PrerequisiteItemTemplate" x:DataType="vm:PrerequisiteItemViewModel">
+      <Grid ColumnDefinitions="15,*" Margin="0,0,0,10">
+        <Panel Grid.Column="0"
+               Width="7"
+               Height="7"
+               Margin="0,5,0,0"
+               HorizontalAlignment="Left"
+               VerticalAlignment="Top">
+          <Ellipse Width="7" Height="7" Fill="{DynamicResource StatusSuccess}" IsVisible="{Binding IsPassed}" />
+          <Ellipse Width="7" Height="7" Fill="{DynamicResource StatusWarning}" IsVisible="{Binding IsWarning}" />
+          <Ellipse Width="7" Height="7" Fill="{DynamicResource StatusError}" IsVisible="{Binding IsFailed}" />
+        </Panel>
+
+        <StackPanel Grid.Column="1" Spacing="2">
+          <TextBlock Text="{Binding Title}"
+                     FontSize="12.5"
+                     FontWeight="Medium"
+                     Foreground="{DynamicResource TextPrimary}" />
+          <TextBlock Text="{Binding Detail}"
+                     FontSize="11.5"
+                     Foreground="{DynamicResource TextSecondary}"
+                     TextWrapping="Wrap"
+                     LineHeight="16" />
+
+          <Border Margin="0,5,0,0"
+                  Padding="8,5,5,5"
+                  CornerRadius="6"
+                  Background="{DynamicResource SubtleBackground}"
+                  BorderBrush="{DynamicResource BorderHairline}"
+                  BorderThickness="1"
+                  IsVisible="{Binding HasRemediationCommand}">
+            <Grid ColumnDefinitions="*,6,Auto">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding RemediationCommand}"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="11"
+                         Foreground="{DynamicResource TextPrimary}"
+                         TextWrapping="Wrap"
+                         VerticalAlignment="Center" />
+              <Button Grid.Column="2"
+                      Classes="CopyCmd"
+                      ToolTip.Tip="{Binding CopyTooltip}"
+                      Click="OnCopyRemediationClick"
+                      VerticalAlignment="Center">
+                <Panel Width="13" Height="13">
+                  <!-- Copy outline icon -->
+                  <Viewbox IsVisible="{Binding !IsCopied}">
+                    <Canvas Width="24" Height="24">
+                      <Path Data="M9,9 H19 A2,2 0 0,1 21,11 V19 A2,2 0 0,1 19,21 H11 A2,2 0 0,1 9,19 Z M5,15 H4 A2,2 0 0,1 2,13 V5 A2,2 0 0,1 4,3 H12 A2,2 0 0,1 14,5 V6"
+                            Stroke="{Binding Foreground, RelativeSource={RelativeSource FindAncestor, AncestorType=Button}}"
+                            StrokeThickness="1.8"
+                            StrokeLineCap="Round"
+                            StrokeJoin="Round" />
+                    </Canvas>
+                  </Viewbox>
+                  <!-- Copied check icon -->
+                  <Viewbox IsVisible="{Binding IsCopied}">
+                    <Canvas Width="24" Height="24">
+                      <Path Data="M5,13 L9.5,17.5 L19,7"
+                            Stroke="{DynamicResource StatusSuccess}"
+                            StrokeThickness="2.2"
+                            StrokeLineCap="Round"
+                            StrokeJoin="Round" />
+                    </Canvas>
+                  </Viewbox>
+                </Panel>
+              </Button>
+            </Grid>
+          </Border>
+        </StackPanel>
+      </Grid>
+    </DataTemplate>
+  </Window.Resources>
+
+  <Border BorderBrush="{DynamicResource BorderHairline}"
+          BorderThickness="1"
+          Background="{DynamicResource SurfaceBackground}">
+    <Panel>
+      <Grid RowDefinitions="44,*">
+
+        <!-- Minimal Custom Borderless Top Chrome (Draggable) -->
+        <Grid Grid.Row="0"
+              ColumnDefinitions="*,Auto"
+              Background="Transparent"
+              PointerPressed="OnTitleBarPointerPressed">
+          <!-- Quiet brand indicator shown during Progress / Complete / Error -->
+          <StackPanel Grid.Column="0"
+                      Orientation="Horizontal"
+                      Spacing="8"
+                      Margin="20,0,0,0"
+                      VerticalAlignment="Center"
+                      IsHitTestVisible="False"
+                      IsVisible="{Binding ShowHeaderBrand}">
+            <Viewbox Width="18" Height="18">
+              <Canvas Width="48" Height="48">
+                <Border Width="48" Height="48" CornerRadius="12" Background="{DynamicResource AccentPrimary}" />
+                <Path Data="M24,10 L36.5,17.2 V23 L24,30.2 L11.5,23 V17.2 L24,10 Z" Fill="#FFFFFF" />
+                <Path Data="M11.5,27.2 L22.2,33.4 V38.2 L11.5,32 V27.2 Z" Fill="#FFFFFF" Opacity="0.72" />
+                <Path Data="M36.5,27.2 L25.8,33.4 V38.2 L36.5,32 V27.2 Z" Fill="#FFFFFF" Opacity="0.48" />
+              </Canvas>
+            </Viewbox>
+            <TextBlock Text="{Binding Loc.ProductName}"
+                       FontSize="12.5"
+                       FontWeight="SemiBold"
+                       Foreground="{DynamicResource TextSecondary}"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+
+          <!-- Quiet Right Controls: Language, Theme, Close -->
+          <StackPanel Grid.Column="1"
+                      Orientation="Horizontal"
+                      Spacing="4"
+                      Margin="0,0,10,0"
+                      VerticalAlignment="Center">
+            <Button Classes="HeaderText"
+                    Content="{Binding Loc.LanguageSwitchLabel}"
+                    ToolTip.Tip="{Binding Loc.LanguageSwitchTooltip}"
+                    Command="{Binding ToggleLanguageCommand}" />
+
+            <Button Classes="HeaderIcon"
+                    ToolTip.Tip="{Binding Loc.ThemeSwitchTooltip}"
+                    Command="{Binding ToggleThemeCommand}">
+              <Panel Width="15" Height="15">
+                <!-- Moon icon (Light theme -> switch to Dark) -->
+                <Viewbox IsVisible="{Binding !IsDarkTheme}">
+                  <Canvas Width="24" Height="24">
+                    <Path Data="M21,12.79 A9,9 0 1,1 11.21,3 A7,7 0 0,0 21,12.79 Z"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource FindAncestor, AncestorType=Button}}"
+                          StrokeThickness="1.8"
+                          StrokeLineCap="Round"
+                          StrokeJoin="Round" />
+                  </Canvas>
+                </Viewbox>
+                <!-- Sun icon (Dark theme -> switch to Light) -->
+                <Viewbox IsVisible="{Binding IsDarkTheme}">
+                  <Canvas Width="24" Height="24">
+                    <Path Data="M12,16 A4,4 0 1,0 12,8 A4,4 0 1,0 12,16 Z M12,2 V4 M12,20 V22 M4.93,4.93 L6.34,6.34 M17.66,17.66 L19.07,19.07 M2,12 H4 M20,12 H22 M6.34,17.66 L4.93,19.07 M19.07,4.93 L17.66,6.34"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource FindAncestor, AncestorType=Button}}"
+                          StrokeThickness="1.8"
+                          StrokeLineCap="Round"
+                          StrokeJoin="Round" />
+                  </Canvas>
+                </Viewbox>
+              </Panel>
+            </Button>
+
+            <Button Classes="HeaderIcon HeaderClose"
+                    ToolTip.Tip="{Binding Loc.CloseTooltip}"
+                    IsEnabled="{Binding CanCloseWindow}"
+                    Command="{Binding CloseWindowCommand}">
+              <Viewbox Width="14" Height="14">
+                <Canvas Width="24" Height="24">
+                  <Path Data="M18,6 L6,18 M6,6 L18,18"
+                        Stroke="{Binding Foreground, RelativeSource={RelativeSource FindAncestor, AncestorType=Button}}"
+                        StrokeThickness="1.85"
+                        StrokeLineCap="Round" />
+                </Canvas>
+              </Viewbox>
+            </Button>
+          </StackPanel>
+        </Grid>
+
+        <!-- Main Content Stage -->
+        <Grid Grid.Row="1" Margin="32,4,32,26">
+
+          <!-- ============================================================== -->
+          <!-- STATE 1A: READY SCREEN (Fresh Install / Upgrade / Repair)      -->
+          <!-- ============================================================== -->
+          <Grid RowDefinitions="Auto,Auto,Auto,Auto,*,Auto"
+                IsVisible="{Binding IsReadyScreen}">
+
+            <!-- Hero Brand Header (Split Cube + Sandvisor + Version) -->
+            <Grid Grid.Row="0" ColumnDefinitions="Auto,*" Margin="0,2,0,16">
+              <Viewbox Grid.Column="0" Width="38" Height="38" VerticalAlignment="Center">
+                <Canvas Width="48" Height="48">
+                  <Border Width="48" Height="48" CornerRadius="12" Background="{DynamicResource AccentPrimary}" />
+                  <Path Data="M24,10 L36.5,17.2 V23 L24,30.2 L11.5,23 V17.2 L24,10 Z" Fill="#FFFFFF" />
+                  <Path Data="M11.5,27.2 L22.2,33.4 V38.2 L11.5,32 V27.2 Z" Fill="#FFFFFF" Opacity="0.72" />
+                  <Path Data="M36.5,27.2 L25.8,33.4 V38.2 L36.5,32 V27.2 Z" Fill="#FFFFFF" Opacity="0.48" />
+                </Canvas>
+              </Viewbox>
+
+              <StackPanel Grid.Column="1"
+                          Margin="13,0,0,0"
+                          VerticalAlignment="Center"
+                          Spacing="2">
+                <TextBlock Text="{Binding Loc.ProductName}"
+                           FontSize="19"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource TextPrimary}" />
+                <TextBlock Text="{Binding VersionDisplayText}"
+                           FontSize="12.5"
+                           FontFeatures="tnum"
+                           Foreground="{DynamicResource TextMuted}" />
+              </StackPanel>
+            </Grid>
+
+            <!-- Single-Line Prerequisite Summary (7px semantic dot + status + inline Details link) -->
+            <StackPanel Grid.Row="1"
+                        Orientation="Horizontal"
+                        Spacing="8"
+                        Margin="0,0,0,16"
+                        VerticalAlignment="Center">
+              <Panel Width="7" Height="7" VerticalAlignment="Center">
+                <Ellipse Width="7" Height="7" Fill="{DynamicResource StatusSuccess}" IsVisible="{Binding IsPrerequisiteReady}" />
+                <Ellipse Width="7" Height="7" Fill="{DynamicResource StatusWarning}" IsVisible="{Binding IsPrerequisiteWarning}" />
+                <Ellipse Width="7" Height="7" Fill="{DynamicResource StatusError}" IsVisible="{Binding IsPrerequisiteBlocked}" />
+              </Panel>
+              <TextBlock Text="{Binding PrerequisiteSummaryText}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource TextSecondary}"
+                         VerticalAlignment="Center" />
+              <Button Classes="InlineLink"
+                      Content="{Binding Loc.ActionDetails}"
+                      Command="{Binding OpenPrerequisitesModalCommand}"
+                      VerticalAlignment="Center" />
+            </StackPanel>
+
+            <!-- Install Location Input + Folder Picker -->
+            <StackPanel Grid.Row="2" Spacing="6" Margin="0,0,0,16">
+              <TextBlock Text="{Binding Loc.InstallLocationLabel}"
+                         FontSize="12"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource TextSecondary}" />
+              <Grid ColumnDefinitions="*,8,Auto">
+                <TextBox Grid.Column="0"
+                         Text="{Binding InstallDirectory, Mode=TwoWay}" />
+                <Button Grid.Column="2"
+                        Classes="BrowseIcon"
+                        ToolTip.Tip="{Binding Loc.BrowseFolderTooltip}"
+                        Click="OnBrowseFolderClick">
+                  <Viewbox Width="15" Height="15">
+                    <Canvas Width="24" Height="24">
+                      <Path Data="M3,7 A2,2 0 0,1 5,5 H9.5 L11.5,7.5 H19 A2,2 0 0,1 21,9.5 V17 A2,2 0 0,1 19,19 H5 A2,2 0 0,1 3,17 Z"
+                            Stroke="{Binding Foreground, RelativeSource={RelativeSource FindAncestor, AncestorType=Button}}"
+                            StrokeThickness="1.75"
+                            StrokeLineCap="Round"
+                            StrokeJoin="Round" />
+                    </Canvas>
+                  </Viewbox>
+                </Button>
+              </Grid>
+            </StackPanel>
+
+            <!-- Install Options Group (Context menu & shortcuts only; service is always installed) -->
+            <Border Grid.Row="3"
+                    Background="{DynamicResource SubtleBackground}"
+                    BorderBrush="{DynamicResource BorderHairline}"
+                    BorderThickness="1"
+                    CornerRadius="10"
+                    Padding="14,12">
+              <StackPanel Spacing="10">
+                <CheckBox IsChecked="{Binding InstallContextMenu, Mode=TwoWay}"
+                          Content="{Binding Loc.OptionContextMenu}" />
+                <CheckBox IsChecked="{Binding CreateShortcuts, Mode=TwoWay}"
+                          Content="{Binding Loc.OptionShortcuts}" />
+              </StackPanel>
+            </Border>
+
+            <!-- Footer Actions -->
+            <Grid Grid.Row="5" ColumnDefinitions="Auto,*,Auto" Margin="0,14,0,0">
+              <Button Grid.Column="0"
+                      Classes="GhostDanger"
+                      Content="{Binding Loc.ActionUninstall}"
+                      IsVisible="{Binding IsAlreadyInstalled}"
+                      Command="{Binding ShowUninstallConfirmCommand}" />
+
+              <Button Grid.Column="2"
+                      Classes="Primary"
+                      Content="{Binding PrimaryActionLabel}"
+                      ToolTip.Tip="{Binding InstallBlockedTooltip}"
+                      ToolTip.ShowOnDisabled="True"
+                      Command="{Binding StartInstallCommand}" />
+            </Grid>
+          </Grid>
+
+          <!-- ============================================================== -->
+          <!-- STATE 1B: UNINSTALL CONFIRMATION SCREEN                        -->
+          <!-- ============================================================== -->
+          <Grid RowDefinitions="Auto,Auto,Auto,*,Auto"
+                IsVisible="{Binding IsUninstallConfirmScreen}">
+
+            <!-- Header -->
+            <Grid Grid.Row="0" ColumnDefinitions="Auto,*" Margin="0,6,0,16">
+              <Viewbox Grid.Column="0" Width="38" Height="38" VerticalAlignment="Center">
+                <Canvas Width="48" Height="48">
+                  <Border Width="48" Height="48" CornerRadius="12" Background="{DynamicResource AccentPrimary}" />
+                  <Path Data="M24,10 L36.5,17.2 V23 L24,30.2 L11.5,23 V17.2 L24,10 Z" Fill="#FFFFFF" />
+                  <Path Data="M11.5,27.2 L22.2,33.4 V38.2 L11.5,32 V27.2 Z" Fill="#FFFFFF" Opacity="0.72" />
+                  <Path Data="M36.5,27.2 L25.8,33.4 V38.2 L36.5,32 V27.2 Z" Fill="#FFFFFF" Opacity="0.48" />
+                </Canvas>
+              </Viewbox>
+
+              <StackPanel Grid.Column="1"
+                          Margin="13,0,0,0"
+                          VerticalAlignment="Center"
+                          Spacing="2">
+                <TextBlock Text="{Binding Loc.UninstallTitle}"
+                           FontSize="19"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource TextPrimary}" />
+                <TextBlock Text="{Binding InstallDirectory}"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource TextMuted}"
+                           TextTrimming="CharacterEllipsis" />
+              </StackPanel>
+            </Grid>
+
+            <!-- Description -->
+            <TextBlock Grid.Row="1"
+                       Text="{Binding Loc.UninstallDescription}"
+                       FontSize="13"
+                       Foreground="{DynamicResource TextSecondary}"
+                       TextWrapping="Wrap"
+                       LineHeight="20"
+                       Margin="0,0,0,18" />
+
+            <!-- Explicit Opt-In Data Purge Checkbox (Unchecked by Default) -->
+            <Border Grid.Row="2"
+                    Background="{DynamicResource SubtleBackground}"
+                    BorderBrush="{DynamicResource BorderHairline}"
+                    BorderThickness="1"
+                    CornerRadius="10"
+                    Padding="14,13">
+              <StackPanel Spacing="6">
+                <CheckBox Classes="DestructiveCheck"
+                          IsChecked="{Binding PurgeUserData, Mode=TwoWay}"
+                          Content="{Binding Loc.OptionPurgeData}" />
+                <TextBlock Text="{Binding Loc.OptionPurgeDataHint}"
+                           FontSize="11.5"
+                           Foreground="{DynamicResource TextMuted}"
+                           TextWrapping="Wrap"
+                           Margin="26,0,0,0" />
+              </StackPanel>
+            </Border>
+
+            <!-- Footer Actions -->
+            <Grid Grid.Row="4" ColumnDefinitions="Auto,*,Auto" Margin="0,14,0,0">
+              <Button Grid.Column="0"
+                      Classes="Secondary"
+                      Content="{Binding Loc.ActionBack}"
+                      IsVisible="{Binding CanReturnFromUninstall}"
+                      Command="{Binding BackToReadyCommand}" />
+
+              <Button Grid.Column="0"
+                      Classes="Secondary"
+                      Content="{Binding Loc.ActionCancel}"
+                      IsVisible="{Binding !CanReturnFromUninstall}"
+                      Command="{Binding CloseWindowCommand}" />
+
+              <Button Grid.Column="2"
+                      Classes="Destructive"
+                      Content="{Binding Loc.ActionUninstall}"
+                      Command="{Binding ConfirmUninstallCommand}" />
+            </Grid>
+          </Grid>
+
+          <!-- ============================================================== -->
+          <!-- STATE 2: PROGRESS SCREEN                                       -->
+          <!-- ============================================================== -->
+          <StackPanel VerticalAlignment="Center"
+                      HorizontalAlignment="Center"
+                      Spacing="18"
+                      Margin="0,-14,0,0"
+                      IsVisible="{Binding IsProgressScreen}">
+            <Viewbox Width="48" Height="48" HorizontalAlignment="Center">
+              <Canvas Width="48" Height="48">
+                <Border Width="48" Height="48" CornerRadius="12" Background="{DynamicResource AccentPrimary}" />
+                <Path Data="M24,10 L36.5,17.2 V23 L24,30.2 L11.5,23 V17.2 L24,10 Z" Fill="#FFFFFF" />
+                <Path Data="M11.5,27.2 L22.2,33.4 V38.2 L11.5,32 V27.2 Z" Fill="#FFFFFF" Opacity="0.72" />
+                <Path Data="M36.5,27.2 L25.8,33.4 V38.2 L36.5,32 V27.2 Z" Fill="#FFFFFF" Opacity="0.48" />
+              </Canvas>
+            </Viewbox>
+
+            <TextBlock Text="{Binding ProgressHeadline}"
+                       FontSize="18"
+                       FontWeight="SemiBold"
+                       Foreground="{DynamicResource TextPrimary}"
+                       HorizontalAlignment="Center" />
+
+            <ProgressBar Width="340"
+                         Minimum="0"
+                         Maximum="100"
+                         Value="{Binding ProgressPercent}" />
+
+            <TextBlock Text="{Binding ProgressStepText}"
+                       FontSize="12.5"
+                       Foreground="{DynamicResource TextSecondary}"
+                       HorizontalAlignment="Center" />
+          </StackPanel>
+
+          <!-- ============================================================== -->
+          <!-- STATE 3A: COMPLETE SCREEN                                      -->
+          <!-- ============================================================== -->
+          <StackPanel VerticalAlignment="Center"
+                      HorizontalAlignment="Center"
+                      Spacing="14"
+                      Margin="0,-10,0,0"
+                      IsVisible="{Binding IsCompleteScreen}">
+            <Border Width="48"
+                    Height="48"
+                    CornerRadius="24"
+                    Background="{DynamicResource StatusSuccessSoft}"
+                    HorizontalAlignment="Center">
+              <Viewbox Width="22" Height="22">
+                <Canvas Width="24" Height="24">
+                  <Path Data="M5,13 L9.5,17.5 L19,7"
+                        Stroke="{DynamicResource StatusSuccess}"
+                        StrokeThickness="2.2"
+                        StrokeLineCap="Round"
+                        StrokeJoin="Round" />
+                </Canvas>
+              </Viewbox>
+            </Border>
+
+            <TextBlock Text="{Binding CompleteHeadline}"
+                       FontSize="19"
+                       FontWeight="SemiBold"
+                       Foreground="{DynamicResource TextPrimary}"
+                       HorizontalAlignment="Center" />
+
+            <TextBlock Text="{Binding CompleteSubtitle}"
+                       FontSize="12.5"
+                       Foreground="{DynamicResource TextSecondary}"
+                       TextWrapping="Wrap"
+                       TextAlignment="Center"
+                       MaxWidth="420"
+                       HorizontalAlignment="Center" />
+
+            <StackPanel Orientation="Horizontal"
+                        Spacing="10"
+                        HorizontalAlignment="Center"
+                        Margin="0,12,0,0">
+              <Button Classes="Secondary"
+                      Content="{Binding Loc.ActionDone}"
+                      IsVisible="{Binding ShowLaunchButton}"
+                      Command="{Binding CloseWindowCommand}" />
+
+              <Button Classes="Primary"
+                      Content="{Binding Loc.ActionLaunch}"
+                      IsVisible="{Binding ShowLaunchButton}"
+                      Command="{Binding LaunchAppAndDoneCommand}" />
+
+              <Button Classes="Primary"
+                      Content="{Binding Loc.ActionDone}"
+                      IsVisible="{Binding !ShowLaunchButton}"
+                      Command="{Binding CloseWindowCommand}" />
+            </StackPanel>
+          </StackPanel>
+
+          <!-- ============================================================== -->
+          <!-- STATE 3B: ERROR SCREEN (Including Rollback Status)             -->
+          <!-- ============================================================== -->
+          <Grid RowDefinitions="*,Auto"
+                IsVisible="{Binding IsErrorScreen}">
+            <StackPanel Grid.Row="0"
+                        VerticalAlignment="Center"
+                        HorizontalAlignment="Center"
+                        Spacing="12"
+                        Width="440">
+              <Border Width="44"
+                      Height="44"
+                      CornerRadius="22"
+                      Background="{DynamicResource DangerSoft}"
+                      HorizontalAlignment="Center">
+                <Viewbox Width="20" Height="20">
+                  <Canvas Width="24" Height="24">
+                    <Path Data="M18,6 L6,18 M6,6 L18,18"
+                          Stroke="{DynamicResource StatusError}"
+                          StrokeThickness="2.2"
+                          StrokeLineCap="Round" />
+                  </Canvas>
+                </Viewbox>
+              </Border>
+
+              <TextBlock Text="{Binding ErrorHeadline}"
+                         FontSize="18"
+                         FontWeight="SemiBold"
+                         Foreground="{DynamicResource TextPrimary}"
+                         HorizontalAlignment="Center" />
+
+              <TextBlock Text="{Binding RollbackNote}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource TextSecondary}"
+                         TextWrapping="Wrap"
+                         TextAlignment="Center"
+                         IsVisible="{Binding HasRollbackNote}" />
+
+              <Border Background="{DynamicResource SubtleBackground}"
+                      BorderBrush="{DynamicResource BorderHairline}"
+                      BorderThickness="1"
+                      CornerRadius="8"
+                      Padding="12,10"
+                      MaxHeight="96">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                  <TextBlock Text="{Binding ErrorMessage}"
+                             FontSize="12"
+                             Foreground="{DynamicResource TextSecondary}"
+                             TextWrapping="Wrap" />
+                </ScrollViewer>
+              </Border>
+            </StackPanel>
+
+            <Grid Grid.Row="1" ColumnDefinitions="Auto,*,Auto" Margin="0,12,0,0">
+              <Button Grid.Column="0"
+                      Classes="Secondary"
+                      Content="{Binding Loc.ActionClose}"
+                      Command="{Binding CloseWindowCommand}" />
+              <Button Grid.Column="2"
+                      Classes="Primary"
+                      Content="{Binding Loc.ActionTryAgain}"
+                      Command="{Binding BackToReadyCommand}" />
+            </Grid>
+          </Grid>
+
+        </Grid>
+      </Grid>
+
+      <!-- ================================================================ -->
+      <!-- PREREQUISITES DETAILS MODAL OVERLAY                              -->
+      <!-- ================================================================ -->
+      <Border Background="{DynamicResource ModalBackdrop}"
+              IsVisible="{Binding IsPrerequisitesModalOpen}"
+              PointerPressed="OnModalBackdropPointerPressed">
+        <Border Margin="24,20"
+                MaxHeight="396"
+                CornerRadius="12"
+                Background="{DynamicResource SurfaceBackground}"
+                BorderBrush="{DynamicResource BorderHairline}"
+                BorderThickness="1"
+                BoxShadow="{DynamicResource ModalShadow}"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Center">
+          <Grid RowDefinitions="Auto,*,Auto">
+
+            <!-- Modal Header -->
+            <Border Grid.Row="0"
+                    BorderBrush="{DynamicResource BorderHairline}"
+                    BorderThickness="0,0,0,1"
+                    Padding="18,12,12,12">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Grid.Column="0"
+                           Text="{Binding Loc.PrerequisitesModalTitle}"
+                           FontSize="14.5"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource TextPrimary}"
+                           VerticalAlignment="Center" />
+                <Button Grid.Column="1"
+                        Classes="HeaderIcon"
+                        ToolTip.Tip="{Binding Loc.CloseTooltip}"
+                        Command="{Binding ClosePrerequisitesModalCommand}">
+                  <Viewbox Width="13" Height="13">
+                    <Canvas Width="24" Height="24">
+                      <Path Data="M18,6 L6,18 M6,6 L18,18"
+                            Stroke="{Binding Foreground, RelativeSource={RelativeSource FindAncestor, AncestorType=Button}}"
+                            StrokeThickness="1.85"
+                            StrokeLineCap="Round" />
+                    </Canvas>
+                  </Viewbox>
+                </Button>
+              </Grid>
+            </Border>
+
+            <!-- Modal Body (Required & Recommended lists) -->
+            <ScrollViewer Grid.Row="1"
+                          VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled"
+                          Padding="18,14,14,6">
+              <StackPanel Spacing="12">
+                <!-- Required section -->
+                <StackPanel Spacing="8">
+                  <TextBlock Text="{Binding Loc.PrerequisitesRequiredSection}"
+                             FontSize="11.5"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource TextMuted}" />
+                  <ItemsControl ItemsSource="{Binding RequiredPrerequisiteItems}"
+                                ItemTemplate="{StaticResource PrerequisiteItemTemplate}" />
+                </StackPanel>
+
+                <!-- Recommended section -->
+                <StackPanel Spacing="8">
+                  <TextBlock Text="{Binding Loc.PrerequisitesRecommendedSection}"
+                             FontSize="11.5"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource TextMuted}" />
+                  <ItemsControl ItemsSource="{Binding RecommendedPrerequisiteItems}"
+                                ItemTemplate="{StaticResource PrerequisiteItemTemplate}" />
+                </StackPanel>
+              </StackPanel>
+            </ScrollViewer>
+
+            <!-- Modal Footer -->
+            <Border Grid.Row="2"
+                    BorderBrush="{DynamicResource BorderHairline}"
+                    BorderThickness="0,1,0,0"
+                    Padding="18,10">
+              <Grid ColumnDefinitions="Auto,*,Auto">
+                <Button Grid.Column="0"
+                        Classes="Secondary"
+                        Content="{Binding Loc.ActionRecheck}"
+                        Command="{Binding RecheckPrerequisitesCommand}" />
+                <Button Grid.Column="2"
+                        Classes="Primary"
+                        Content="{Binding Loc.ActionClose}"
+                        Command="{Binding ClosePrerequisitesModalCommand}" />
+              </Grid>
+            </Border>
+
+          </Grid>
+        </Border>
+      </Border>
+    </Panel>
+  </Border>
+</Window>

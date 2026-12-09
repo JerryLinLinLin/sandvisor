@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 540" width="1080" height="540">
+  <defs>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif; }
+      .h1 { font-size: 17px; font-weight: 600; fill: #1D1D1F; }
+      .zone { font-size: 11px; font-weight: 600; fill: #6E6E73; letter-spacing: 0.4px; }
+      .node { font-size: 13px; font-weight: 600; fill: #1D1D1F; }
+      .node-sm { font-size: 11.5px; font-weight: 600; fill: #1D1D1F; }
+      .node-inv { font-size: 13px; font-weight: 600; fill: #FFFFFF; }
+      .node-inv-sm { font-size: 11.5px; font-weight: 600; fill: #FFFFFF; }
+      .meta { font-size: 11px; fill: #6E6E73; }
+      .meta-sm { font-size: 10px; fill: #6E6E73; }
+      .meta-inv { font-size: 11px; fill: #A1A1A6; }
+      .meta-inv-sm { font-size: 10px; fill: #A1A1A6; }
+      .edge { font-size: 10.5px; font-weight: 500; fill: #6E6E73; text-anchor: middle; }
+      .num { font-size: 10.5px; font-weight: 700; fill: #FFFFFF; text-anchor: middle; dominant-baseline: central; }
+      .ic { fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="a-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#86868B"/>
+    </marker>
+    <marker id="a-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0071E3"/>
+    </marker>
+    <!-- Official Lucide Icons (ISC License) -->
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><path d="M12 20v2"/><path d="M12 2v2"/><path d="M17 20v2"/><path d="M17 2v2"/><path d="M2 12h2"/><path d="M2 17h2"/><path d="M2 7h2"/><path d="M20 12h2"/><path d="M20 17h2"/><path d="M20 7h2"/><path d="M7 20v2"/><path d="M7 2v2"/><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1"/></symbol>
+    <symbol id="i-cable" viewBox="0 0 24 24"><path d="M17 19a1 1 0 0 1-1-1v-2a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2a1 1 0 0 1-1 1z"/><path d="M17 21v-2"/><path d="M19 14V6.5a1 1 0 0 0-7 0v11a1 1 0 0 1-7 0V10"/><path d="M21 21v-2"/><path d="M3 5V3"/><path d="M4 10a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2a2 2 0 0 1-2 2z"/><path d="M7 5V3"/></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
+    <symbol id="i-drive" viewBox="0 0 24 24"><path d="M10 16h.01"/><path d="M2.212 11.577a2 2 0 0 0-.212.896V18a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5.527a2 2 0 0 0-.212-.896L18.55 5.11A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M21.946 12.013H2.054"/><path d="M6 16h.01"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></symbol>
+    <symbol id="i-filter" viewBox="0 0 24 24"><path d="M22 3H2l8 9.46V19l4 2v-8.54z"/></symbol>
+  </defs>
+
+  <rect width="1080" height="540" fill="#FFFFFF"/>
+  <text x="40" y="38" class="f h1">图 5  零注入内核行为遥测与离线取证管线</text>
+
+  <!-- Left Zone: Isolated Guest VM -->
+  <rect x="40" y="58" width="452" height="446" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="58" y="80" class="f zone">ISOLATED GUEST VM (WINDOWS 11 PRO)</text>
+
+  <!-- Node 1: Kernel-Side ETW Filtering -->
+  <rect x="58" y="96" width="416" height="142" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="80" cy="122" r="10" fill="#1D1D1F"/><text x="80" y="122" class="f num">1</text>
+  <use href="#i-activity" x="100" y="113" width="17" height="17" class="ic" stroke="#6E6E73"/>
+  <text x="125" y="126" class="f node">内核态 ETW 事件过滤</text>
+  <text x="125" y="143" class="f meta">EnableTraceEx2 (EVENT_FILTER_TYPE_EVENT_ID)</text>
+
+  <rect x="74" y="158" width="186" height="64" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="86" y="180" class="f node-sm">核心内核提供者 (5 源)</text>
+  <text x="86" y="198" class="f meta-sm">Process / File / Registry</text>
+  <text x="86" y="212" class="f meta-sm">Network / DNS-Client</text>
+
+  <rect x="272" y="158" width="186" height="64" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="284" y="180" class="f node-sm">逃逸与外壳提供者 (5 源)</text>
+  <text x="284" y="198" class="f meta-sm">WMI / Services / Task</text>
+  <text x="284" y="212" class="f meta-sm">Shell-Core / AppModel</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="266" y1="238" x2="266" y2="274" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <text x="348" y="260" class="f edge">实时过滤事件流</text>
+
+  <!-- Node 2: Lineage Scoping & Zero-Injection Correlation -->
+  <rect x="58" y="278" width="416" height="206" rx="8" fill="#1D1D1F"/>
+  <circle cx="80" cy="304" r="10" fill="#0071E3"/><text x="80" y="304" class="f num">2</text>
+  <use href="#i-shield" x="100" y="295" width="17" height="17" class="ic" stroke="#60A5FA"/>
+  <text x="125" y="308" class="f node-inv">血缘作用域与无注入关联引擎</text>
+  <text x="125" y="325" class="f meta-inv">Sandvisor.GuestAgent (WinTaskMonTrace)</text>
+
+  <rect x="74" y="340" width="384" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <use href="#i-cpu" x="88" y="351" width="16" height="16" class="ic" stroke="#A1A1A6"/>
+  <text x="112" y="363" class="f node-inv-sm">Job Object 与 64 位 ProcessStartKey</text>
+  <text x="446" y="363" class="f meta-inv-sm" text-anchor="end">10s 父进程宽限</text>
+
+  <rect x="74" y="386" width="384" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <use href="#i-cable" x="88" y="397" width="16" height="16" class="ic" stroke="#60A5FA"/>
+  <text x="112" y="409" class="f node-inv-sm">跨进程注入与脱离归因</text>
+  <text x="446" y="409" class="f meta-inv-sm" text-anchor="end">ThreadStart / Ppid / WMI</text>
+
+  <rect x="74" y="432" width="384" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <use href="#i-box" x="88" y="443" width="16" height="16" class="ic" stroke="#A1A1A6"/>
+  <text x="112" y="455" class="f node-inv-sm">有界环形缓冲与辅助采集</text>
+  <text x="446" y="455" class="f meta-inv-sm" text-anchor="end">原生图标 / MiniDump</text>
+
+  <!-- Right Zone: Host Control Plane & Inspector -->
+  <rect x="564" y="58" width="476" height="446" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="582" y="80" class="f zone">HOST CONTROL PLANE AND INSPECTOR</text>
+
+  <!-- Node 6: Multi-Condition Filter & Forensics Drawer -->
+  <rect x="582" y="96" width="440" height="74" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="606" cy="133" r="10" fill="#1D1D1F"/><text x="606" y="133" class="f num">6</text>
+  <use href="#i-filter" x="628" y="124" width="17" height="17" class="ic" stroke="#6E6E73"/>
+  <text x="655" y="129" class="f node">多条件筛选器与侧边取证抽屉</text>
+  <text x="655" y="147" class="f meta">单列筛选弹窗、全局 AND/OR 筛选与产物导出</text>
+
+  <!-- Arrow 5 -> 6 -->
+  <line x1="802" y1="204" x2="802" y2="174" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
+  <text x="876" y="193" class="f edge">选中联动与内存转储</text>
+
+  <!-- Node 5: Behavior Inspector Workbench -->
+  <rect x="582" y="206" width="440" height="76" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.5"/>
+  <circle cx="606" cy="244" r="10" fill="#0071E3"/><text x="606" y="244" class="f num">5</text>
+  <use href="#i-search" x="628" y="235" width="17" height="17" class="ic" stroke="#0071E3"/>
+  <text x="655" y="240" class="f node">行为检查器工作台（Behavior Inspector）</text>
+  <text x="655" y="258" class="f meta">VT-Graph 避让画布、可折叠进程树与来源徽章</text>
+
+  <!-- Arrow 3 -> 5 -->
+  <line x1="690" y1="334" x2="690" y2="286" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
+  <text x="766" y="314" class="f edge">Named Pipe 分页查询</text>
+
+  <!-- Node 3: Telemetry Coordinator & SQLite WAL -->
+  <rect x="582" y="336" width="218" height="148" rx="8" fill="#1D1D1F"/>
+  <circle cx="604" cy="362" r="10" fill="#0071E3"/><text x="604" y="362" class="f num">3</text>
+  <use href="#i-server" x="622" y="353" width="16" height="16" class="ic" stroke="#60A5FA"/>
+  <text x="646" y="366" class="f node-inv">SQLite WAL 引擎</text>
+  <text x="646" y="383" class="f meta-inv">telemetry/&lt;id&gt;.db</text>
+
+  <rect x="596" y="398" width="190" height="72" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <text x="608" y="420" class="f node-inv-sm">滚动配额与白名单查询</text>
+  <text x="608" y="438" class="f meta-inv-sm">95% 触发清理最旧 15%</text>
+  <text x="608" y="454" class="f meta-inv-sm">TelemetryFilterSqlBuilder</text>
+
+  <!-- Arrow 4 -> 3 -->
+  <line x1="826" y1="410" x2="804" y2="410" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+
+  <!-- Node 4: Offline VHDX Differencing -->
+  <rect x="828" y="336" width="194" height="148" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="850" cy="362" r="10" fill="#1D1D1F"/><text x="850" y="362" class="f num">4</text>
+  <use href="#i-drive" x="868" y="353" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="892" y="366" class="f node">离线 VHDX 差分</text>
+  <text x="892" y="383" class="f meta">VhdxOfflineDiffer</text>
+
+  <rect x="842" y="398" width="166" height="72" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="854" y="420" class="f node-sm">只读顺序挂载取证</text>
+  <text x="854" y="438" class="f meta-sm">阻断重解析点逃逸</text>
+  <text x="854" y="454" class="f meta-sm">SHA-256 与 ZIP 打包</text>
+
+  <!-- Center Isolation Wall & Cross-boundary HvSocket Pipe (drawn on top) -->
+  <line x1="528" y1="58" x2="528" y2="504" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
+  <rect x="484" y="148" width="88" height="42" rx="8" fill="#FFFFFF" stroke="#1D1D1F"/>
+  <text x="528" y="166" class="f edge" fill="#1D1D1F">VMBus</text>
+  <text x="528" y="181" class="f edge">AF_HYPERV</text>
+
+  <line x1="474" y1="410" x2="578" y2="410" stroke="#0071E3" stroke-width="2" marker-end="url(#a-blue)"/>
+  <rect x="480" y="376" width="96" height="22" rx="11" fill="#0071E3"/>
+  <text x="528" y="387" class="f num">HvSocket 批次</text>
+</svg>

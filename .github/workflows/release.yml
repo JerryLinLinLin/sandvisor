@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g., 1.0.0 or 1.0.1-beta.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  checks: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-ci:
+    name: Verify Regression Gate
+    runs-on: windows-latest
+    timeout-minutes: 12
+    outputs:
+      version: ${{ steps.resolve-version.outputs.version }}
+      is_prerelease: ${{ steps.resolve-version.outputs.is_prerelease }}
+    steps:
+      - name: Resolve and Validate Version
+        id: resolve-version
+        shell: pwsh
+        run: |
+          $raw = if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            '${{ inputs.version }}'
+          } else {
+            '${{ github.ref_name }}'
+          }
+          $ver = $raw.Trim().TrimStart('v', 'V')
+          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release version '$raw'. Expected SemVer tag such as v1.0.0 or v1.0.1-beta.1."
+          }
+          $isPre = if ($ver.Contains('-')) { 'true' } else { 'false' }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "is_prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved release version: $ver (prerelease=$isPre)"
+
+      - name: Check Existing Passing CI Gate for Commit
+        id: check-ci
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $uri = "https://api.github.com/repos/${{ github.repository }}/commits/${{ github.sha }}/check-runs?check_name=ci-gate&per_page=20"
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept        = "application/vnd.github+json"
+          }
+          $passed = 'false'
+          try {
+            $resp = Invoke-RestMethod -Uri $uri -Headers $headers
+            $green = @($resp.check_runs | Where-Object { $_.status -eq 'completed' -and $_.conclusion -eq 'success' })
+            if ($green.Count -gt 0) {
+              $passed = 'true'
+            }
+          } catch {
+            Write-Warning "Could not query prior check runs; falling back to running tests: $($_.Exception.Message)"
+          }
+          "already_passed=$passed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Prior ci-gate passed for ${{ github.sha }}: $passed"
+
+      - uses: actions/checkout@v7
+        if: steps.check-ci.outputs.already_passed != 'true'
+
+      - name: Setup .NET 10
+        if: steps.check-ci.outputs.already_passed != 'true'
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Cache NuGet Packages
+        if: steps.check-ci.outputs.already_passed != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-win-${{ hashFiles('**/*.csproj', 'Directory.Build.props', 'Directory.Packages.props') }}
+          restore-keys: |
+            nuget-win-
+
+      - name: Build & Run Regression Suite (Fallback)
+        if: steps.check-ci.outputs.already_passed != 'true'
+        shell: pwsh
+        run: |
+          dotnet build Sandvisor.slnx -c Release -p:TreatWarningsAsErrors=true --nologo
+          dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj -c Release --no-build --filter "Category!=PrivilegedHyperV" --nologo
+
+  build-and-release:
+    name: Build Native AOT Installer & Publish Release
+    needs: verify-ci
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Cache NuGet Packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-win-${{ hashFiles('**/*.csproj', 'Directory.Build.props', 'Directory.Packages.props') }}
+          restore-keys: |
+            nuget-win-
+
+      - name: Build Standalone Native AOT Installer
+        shell: pwsh
+        run: |
+          $ver = '${{ needs.verify-ci.outputs.version }}'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version $ver
+          $exePath = "artifacts\installer\Sandvisor-Setup-$ver-win-x64.exe"
+          $sumsPath = "artifacts\installer\SHA256SUMS.txt"
+          if (-not (Test-Path -LiteralPath $exePath)) {
+            throw "Expected versioned installer missing: $exePath"
+          }
+          if (-not (Test-Path -LiteralPath $sumsPath)) {
+            throw "Expected checksum file missing: $sumsPath"
+          }
+          $vi = (Get-Item -LiteralPath $exePath).VersionInfo
+          Write-Host "Built $exePath | ProductVersion=$($vi.ProductVersion) | FileVersion=$($vi.FileVersion)"
+          Get-Content -LiteralPath $sumsPath
+
+      - name: Upload Release Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: sandvisor-installer-${{ needs.verify-ci.outputs.version }}-win-x64
+          path: |
+            artifacts/installer/Sandvisor-Setup-${{ needs.verify-ci.outputs.version }}-win-x64.exe
+            artifacts/installer/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Sandvisor v${{ needs.verify-ci.outputs.version }}
+          prerelease: ${{ needs.verify-ci.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            artifacts/installer/Sandvisor-Setup-${{ needs.verify-ci.outputs.version }}-win-x64.exe
+            artifacts/installer/SHA256SUMS.txt

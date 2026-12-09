@@ -1,0 +1,14 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Sandvisor.Core/Sandvisor.Core.csproj" />
+    <Project Path="src/Sandvisor.Service/Sandvisor.Service.csproj" />
+    <Project Path="src/Sandvisor.GuestAgent/Sandvisor.GuestAgent.csproj" />
+    <Project Path="src/Sandvisor.Cli/Sandvisor.Cli.csproj" />
+    <Project Path="src/Sandvisor.Setup/Sandvisor.Setup.csproj" />
+    <Project Path="src/Sandvisor.ShellExt/Sandvisor.ShellExt.csproj" />
+    <Project Path="src/Sandvisor.App/Sandvisor.App.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Sandvisor.Tests/Sandvisor.Tests.csproj" />
+  </Folder>
+</Solution>

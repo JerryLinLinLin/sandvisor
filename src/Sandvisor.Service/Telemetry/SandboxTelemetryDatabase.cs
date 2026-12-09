@@ -1,0 +1,1883 @@
+using System.Globalization;
+using System.Text;
+using Microsoft.Data.Sqlite;
+using Sandvisor.Core.Models;
+
+namespace Sandvisor.Service.Orchestration;
+
+internal sealed partial class SandboxTelemetryDatabase : IDisposable
+{
+    private sealed record LegacyProcessRow(
+        int ProcessId,
+        int ParentProcessId,
+        string ImageName,
+        string? ImagePath,
+        string? CommandLine,
+        long StartedAtTicks,
+        string? RawStartedAt,
+        long? ExitedAtTicks,
+        int? ExitCode,
+        bool IsAlive,
+        bool IsTrackedRoot,
+        int Source);
+
+    internal const long DefaultMaxStorageBytes = 1024L * 1024L * 1024L;
+    internal const int DefaultPageSize = 50;
+    internal const int MaxPageSize = 200;
+    internal const int MaxProcessTreePageSize = 500;
+
+    private const int QuotaCheckInsertThreshold = 2000;
+    private const int GraphMaxProcesses = 12;
+    private const int GraphMaxFiles = 5;
+    private const int GraphMaxRegistry = 4;
+    private const int GraphMaxNetwork = 5;
+    private const int VacuumMaxPages = 2048;
+    private const double QuotaTriggerRatio = 0.95;
+    private const double QuotaPruneFraction = 0.15;
+
+    private const int CurrentSchemaVersionNumber = 2;
+    private const string CurrentSchemaVersion = "2";
+    private const string MetaKeySchemaVersion = "schema_version";
+    private const string MetaKeySandboxName = "sandbox_name";
+    private const string MetaKeyLastRuntimeVmId = "last_runtime_vm_id";
+    private const string MetaKeyLastGuestSequence = "last_guest_sequence";
+    private const string MetaKeyGlobalSequence = "global_sequence";
+    private const string MetaKeyHasOfflineScan = "has_offline_scan";
+    private const string MetaKeyLastOfflineScanUtc = "last_offline_scan_utc";
+
+    private static readonly TimeSpan s_quotaCheckInterval = TimeSpan.FromSeconds(30);
+    private static readonly Lock s_sqliteInitLock = new();
+    private static bool s_sqliteInitialized;
+
+    private readonly Lock _syncLock = new();
+    private readonly SqliteConnection _connection;
+
+    private string _sandboxName;
+    private Guid _lastRuntimeVmId;
+    private long _lastGuestSequence;
+    private long _globalSequence;
+    private bool _hasOfflineScan;
+    private DateTimeOffset? _lastOfflineScanUtc;
+    private int _insertsSinceQuotaCheck;
+    private DateTimeOffset _lastQuotaCheckUtc = DateTimeOffset.MinValue;
+    private bool _disposed;
+
+    public SandboxTelemetryDatabase(
+        string sandboxId,
+        string sandboxName,
+        string dbPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(dbPath);
+
+        EnsureSqliteInitialized();
+
+        SandboxId = sandboxId.Trim();
+        DbPath = Path.GetFullPath(dbPath);
+        _sandboxName = string.IsNullOrWhiteSpace(sandboxName) ? SandboxId : sandboxName.Trim();
+
+        string? parentDir = Path.GetDirectoryName(DbPath);
+        if (!string.IsNullOrWhiteSpace(parentDir))
+        {
+            Directory.CreateDirectory(parentDir);
+        }
+
+        var connectionStringBuilder = new SqliteConnectionStringBuilder
+        {
+            DataSource = DbPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Shared,
+            Pooling = false,
+        };
+
+        _connection = new SqliteConnection(connectionStringBuilder.ToString());
+        _connection.Open();
+
+        try
+        {
+            ConfigurePragmasLocked();
+            ValidateExistingSchemaVersionLocked();
+            EnsureSchemaLocked();
+            LoadOrInitializeMetaLocked();
+        }
+        catch
+        {
+            _connection.Dispose();
+            throw;
+        }
+    }
+
+    public string SandboxId { get; }
+
+    public string DbPath { get; }
+
+    public string SandboxName
+    {
+        get
+        {
+            lock (_syncLock)
+            {
+                return _sandboxName;
+            }
+        }
+    }
+
+    public static string GetDatabasePath(string dataRootPath, string sandboxId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(dataRootPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
+
+        return Path.Combine(
+            Path.GetFullPath(dataRootPath),
+            "telemetry",
+            $"{SanitizeId(sandboxId)}.db");
+    }
+
+    internal static string SanitizeId(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return "sandbox";
+        }
+
+        char[] invalid = Path.GetInvalidFileNameChars();
+        string trimmed = sandboxId.Trim();
+        var sb = new StringBuilder(trimmed.Length);
+
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            if (Array.IndexOf(invalid, c) >= 0 || c is '/' or '\\' or ' ')
+            {
+                sb.Append('_');
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+
+        string sanitized = sb.ToString().TrimEnd('.', ' ');
+        if (string.IsNullOrWhiteSpace(sanitized) || sanitized is "." or "..")
+        {
+            return "sandbox";
+        }
+
+        return sanitized;
+    }
+
+    internal static void EnsureSqliteInitialized()
+    {
+        if (Volatile.Read(ref s_sqliteInitialized))
+        {
+            return;
+        }
+
+        lock (s_sqliteInitLock)
+        {
+            if (!s_sqliteInitialized)
+            {
+                SQLitePCL.Batteries_V2.Init();
+                s_sqliteInitialized = true;
+            }
+        }
+    }
+
+    internal static void DeleteDatabaseFiles(string dbPath)
+    {
+        if (string.IsNullOrWhiteSpace(dbPath))
+        {
+            return;
+        }
+
+        string fullPath = Path.GetFullPath(dbPath);
+        TryDeleteFileWithRetry(fullPath);
+        TryDeleteFileWithRetry(fullPath + "-wal");
+        TryDeleteFileWithRetry(fullPath + "-shm");
+    }
+
+    internal static string QuarantineDatabaseFiles(string dbPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(dbPath);
+
+        string fullPath = Path.GetFullPath(dbPath);
+        string stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+        string quarantineBase = $"{fullPath}.corrupt-{stamp}";
+        if (File.Exists(quarantineBase))
+        {
+            quarantineBase = $"{quarantineBase}-{Guid.NewGuid().ToString("N")[..8]}";
+        }
+
+        TryMoveOrDeleteFileWithRetry(fullPath, quarantineBase);
+        TryMoveOrDeleteFileWithRetry(fullPath + "-wal", quarantineBase + "-wal");
+        TryMoveOrDeleteFileWithRetry(fullPath + "-shm", quarantineBase + "-shm");
+        return quarantineBase;
+    }
+
+    internal static bool TryNormalizeConcreteDrivePath(string? rawPath, out string normalizedPath)
+    {
+        normalizedPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return false;
+        }
+
+        string candidate = rawPath.Trim().Trim('"').Replace('/', '\\');
+        if (candidate.StartsWith(@"\\?\", StringComparison.Ordinal)
+            || candidate.StartsWith(@"\??\", StringComparison.Ordinal))
+        {
+            candidate = candidate[4..];
+        }
+
+        if (candidate.Length < 4
+            || !char.IsAsciiLetter(candidate[0])
+            || candidate[1] != ':'
+            || candidate[2] != '\\')
+        {
+            return false;
+        }
+
+        var sb = new StringBuilder(candidate.Length);
+        sb.Append(char.ToUpperInvariant(candidate[0]));
+        sb.Append(":\\");
+        bool previousSlash = true;
+
+        for (int i = 3; i < candidate.Length; i++)
+        {
+            char c = candidate[i];
+            if (c == '\\')
+            {
+                if (!previousSlash)
+                {
+                    sb.Append('\\');
+                    previousSlash = true;
+                }
+            }
+            else
+            {
+                sb.Append(c);
+                previousSlash = false;
+            }
+        }
+
+        while (sb.Length > 3 && sb[^1] == '\\')
+        {
+            sb.Length--;
+        }
+
+        if (sb.Length <= 3)
+        {
+            return false;
+        }
+
+        string result = sb.ToString();
+        if (string.IsNullOrWhiteSpace(Path.GetFileName(result)))
+        {
+            return false;
+        }
+
+        normalizedPath = result;
+        return true;
+    }
+
+    public long PreparePollCursor(string? sandboxName, Guid runtimeVmId)
+    {
+        lock (_syncLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            bool metaChanged = false;
+            if (!string.IsNullOrWhiteSpace(sandboxName)
+                && !string.Equals(_sandboxName, sandboxName.Trim(), StringComparison.Ordinal))
+            {
+                _sandboxName = sandboxName.Trim();
+                metaChanged = true;
+            }
+
+            if (runtimeVmId != Guid.Empty && _lastRuntimeVmId != runtimeVmId)
+            {
+                // Fresh VM boot restarts GuestAgent's in-memory sequence counter at 0.
+                _lastRuntimeVmId = runtimeVmId;
+                _lastGuestSequence = 0;
+                metaChanged = true;
+            }
+
+            if (metaChanged)
+            {
+                using SqliteTransaction tx = _connection.BeginTransaction();
+                UpsertMetaLocked(tx, MetaKeySandboxName, _sandboxName);
+                UpsertMetaLocked(tx, MetaKeyLastRuntimeVmId, _lastRuntimeVmId.ToString("D"));
+                UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
+                tx.Commit();
+            }
+
+            return _lastGuestSequence;
+        }
+    }
+
+    public void MergeGuestBatch(
+        string? sandboxName,
+        GuestTelemetryBatch batch,
+        Guid? runtimeVmId = null,
+        long maxStorageBytes = DefaultMaxStorageBytes)
+    {
+        ArgumentNullException.ThrowIfNull(batch);
+
+        lock (_syncLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            if (!string.IsNullOrWhiteSpace(sandboxName))
+            {
+                _sandboxName = sandboxName.Trim();
+            }
+
+            if (runtimeVmId.HasValue && runtimeVmId.Value != Guid.Empty && _lastRuntimeVmId != runtimeVmId.Value)
+            {
+                _lastRuntimeVmId = runtimeVmId.Value;
+                _lastGuestSequence = 0;
+            }
+
+            int insertedEvents = 0;
+
+            using (SqliteTransaction tx = _connection.BeginTransaction())
+            {
+                if (batch.Processes is { Count: > 0 })
+                {
+                    MergeProcessesLocked(tx, batch.Processes);
+                }
+
+                if (batch.ProcessIconsBase64 is { Count: > 0 })
+                {
+                    MergeProcessIconsLocked(tx, batch.ProcessIconsBase64);
+                }
+
+                long previousGuestSequence = _lastGuestSequence;
+                long maxMergedSequence = previousGuestSequence;
+
+                if (batch.Files is { Count: > 0 })
+                {
+                    insertedEvents += MergeFileEventsLocked(
+                        tx,
+                        batch.Files,
+                        previousGuestSequence,
+                        ref maxMergedSequence);
+                }
+
+                if (batch.Registry is { Count: > 0 })
+                {
+                    insertedEvents += MergeRegistryEventsLocked(
+                        tx,
+                        batch.Registry,
+                        previousGuestSequence,
+                        ref maxMergedSequence);
+                }
+
+                if (batch.Network is { Count: > 0 })
+                {
+                    insertedEvents += MergeNetworkEventsLocked(
+                        tx,
+                        batch.Network,
+                        previousGuestSequence,
+                        ref maxMergedSequence);
+                }
+
+                _lastGuestSequence = Math.Max(maxMergedSequence, batch.LastSequence);
+
+                UpsertMetaLocked(tx, MetaKeySandboxName, _sandboxName);
+                UpsertMetaLocked(tx, MetaKeyLastRuntimeVmId, _lastRuntimeVmId.ToString("D"));
+                UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
+                UpsertMetaLocked(tx, MetaKeyGlobalSequence, _globalSequence.ToString(CultureInfo.InvariantCulture));
+
+                tx.Commit();
+            }
+
+            if (insertedEvents > 0)
+            {
+                _insertsSinceQuotaCheck += insertedEvents;
+                EnforceRollingQuotaIfDueLocked(maxStorageBytes);
+            }
+        }
+    }
+
+    public void MergeOfflineArtifacts(
+        string? sandboxName,
+        OfflineDiffResult diff,
+        DateTimeOffset? scannedAtUtc = null)
+    {
+        ArgumentNullException.ThrowIfNull(diff);
+
+        lock (_syncLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            if (!string.IsNullOrWhiteSpace(sandboxName))
+            {
+                _sandboxName = sandboxName.Trim();
+            }
+
+            using SqliteTransaction tx = _connection.BeginTransaction();
+
+            // Replace ONLY pure DiskDiff rows; preserve live-attributed rows while resetting their DiskDiff flag
+            // until the new scan confirms them.
+            using (SqliteCommand deleteCmd = _connection.CreateCommand())
+            {
+                deleteCmd.Transaction = tx;
+                deleteCmd.CommandText = "DELETE FROM artifacts WHERE is_from_disk_scan = 1 AND source = 2;";
+                deleteCmd.ExecuteNonQuery();
+            }
+
+            using (SqliteCommand resetCmd = _connection.CreateCommand())
+            {
+                resetCmd.Transaction = tx;
+                resetCmd.CommandText = "UPDATE artifacts SET is_from_disk_scan = 0 WHERE is_from_disk_scan = 1;";
+                resetCmd.ExecuteNonQuery();
+            }
+
+            for (int i = 0; i < diff.Files.Count; i++)
+            {
+                TelemetryFileEvent ev = diff.Files[i];
+                long seq = ++_globalSequence;
+                UpsertOfflineArtifactLocked(tx, ev, seq);
+            }
+
+            _hasOfflineScan = true;
+            _lastOfflineScanUtc = scannedAtUtc ?? DateTimeOffset.UtcNow;
+
+            UpsertMetaLocked(tx, MetaKeySandboxName, _sandboxName);
+            UpsertMetaLocked(tx, MetaKeyGlobalSequence, _globalSequence.ToString(CultureInfo.InvariantCulture));
+            UpsertMetaLocked(tx, MetaKeyHasOfflineScan, "1");
+            UpsertMetaLocked(tx, MetaKeyLastOfflineScanUtc, FormatUtc(_lastOfflineScanUtc.Value));
+
+            tx.Commit();
+        }
+    }
+
+    internal void EnforceRollingQuotaNow(long maxStorageBytes)
+    {
+        if (maxStorageBytes <= 0)
+        {
+            return;
+        }
+
+        lock (_syncLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _insertsSinceQuotaCheck = 0;
+            _lastQuotaCheckUtc = DateTimeOffset.UtcNow;
+            EnforceRollingQuotaCoreLocked(maxStorageBytes);
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_syncLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            try
+            {
+                _connection.Close();
+            }
+            catch (SqliteException)
+            {
+                // Best-effort close on shutdown.
+            }
+
+            _connection.Dispose();
+        }
+    }
+
+    private void ConfigurePragmasLocked()
+    {
+        ExecuteNonQueryLocked("PRAGMA journal_mode = WAL;");
+        ExecuteNonQueryLocked("PRAGMA synchronous = NORMAL;");
+        ExecuteNonQueryLocked("PRAGMA auto_vacuum = INCREMENTAL;");
+        ExecuteNonQueryLocked("PRAGMA temp_store = MEMORY;");
+        ExecuteNonQueryLocked("PRAGMA busy_timeout = 5000;");
+    }
+
+    private void EnsureSchemaLocked()
+    {
+        UpgradeProcessesTableIfLegacyLocked();
+
+        ExecuteNonQueryLocked(
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS process_icons (
+                image_path TEXT PRIMARY KEY COLLATE NOCASE,
+                icon_png BLOB NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS processes (
+                instance_key TEXT PRIMARY KEY,
+                process_id INTEGER NOT NULL,
+                parent_process_id INTEGER NOT NULL,
+                process_start_key INTEGER NOT NULL DEFAULT 0,
+                parent_process_start_key INTEGER NOT NULL DEFAULT 0,
+                creator_process_id INTEGER NOT NULL DEFAULT 0,
+                creation_method TEXT,
+                image_name TEXT NOT NULL,
+                image_path TEXT,
+                command_line TEXT,
+                started_at_ticks INTEGER NOT NULL,
+                exited_at_ticks INTEGER,
+                exit_code INTEGER,
+                is_alive INTEGER NOT NULL,
+                is_tracked_root INTEGER NOT NULL,
+                source INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_processes_pid_started ON processes(process_id, started_at_ticks DESC);
+            CREATE INDEX IF NOT EXISTS idx_processes_start_key ON processes(process_start_key);
+            CREATE INDEX IF NOT EXISTS idx_processes_started_ticks ON processes(started_at_ticks);
+
+            CREATE TABLE IF NOT EXISTS artifacts (
+                normalized_path TEXT PRIMARY KEY COLLATE NOCASE,
+                file_name TEXT NOT NULL,
+                initial_action TEXT NOT NULL,
+                first_sequence INTEGER NOT NULL,
+                latest_sequence INTEGER NOT NULL,
+                last_write_utc TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                sha256 TEXT,
+                process_name TEXT,
+                process_id INTEGER NOT NULL,
+                can_extract INTEGER NOT NULL,
+                source INTEGER NOT NULL,
+                is_from_disk_scan INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_artifacts_can_extract ON artifacts(can_extract);
+            CREATE INDEX IF NOT EXISTS idx_artifacts_is_from_disk_scan ON artifacts(is_from_disk_scan);
+            CREATE INDEX IF NOT EXISTS idx_artifacts_last_write_utc ON artifacts(last_write_utc);
+
+            CREATE TABLE IF NOT EXISTS file_events (
+                sequence INTEGER PRIMARY KEY,
+                timestamp_utc TEXT NOT NULL,
+                action TEXT NOT NULL,
+                path TEXT NOT NULL,
+                process_name TEXT,
+                process_id INTEGER NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                sha256 TEXT,
+                can_extract INTEGER NOT NULL,
+                source INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_file_events_timestamp ON file_events(timestamp_utc);
+            CREATE INDEX IF NOT EXISTS idx_file_events_action ON file_events(action);
+            CREATE INDEX IF NOT EXISTS idx_file_events_can_extract ON file_events(can_extract);
+
+            CREATE TABLE IF NOT EXISTS registry_events (
+                sequence INTEGER PRIMARY KEY,
+                timestamp_utc TEXT NOT NULL,
+                action TEXT NOT NULL,
+                key_path TEXT NOT NULL,
+                value_name TEXT,
+                value_data TEXT,
+                process_name TEXT,
+                process_id INTEGER NOT NULL,
+                is_persistence INTEGER NOT NULL,
+                source INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_registry_events_timestamp ON registry_events(timestamp_utc);
+            CREATE INDEX IF NOT EXISTS idx_registry_events_is_persistence ON registry_events(is_persistence);
+            CREATE INDEX IF NOT EXISTS idx_registry_events_action ON registry_events(action);
+
+            CREATE TABLE IF NOT EXISTS network_events (
+                sequence INTEGER PRIMARY KEY,
+                timestamp_utc TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                remote_endpoint TEXT NOT NULL,
+                domain_name TEXT,
+                remote_port INTEGER NOT NULL,
+                process_name TEXT,
+                process_id INTEGER NOT NULL,
+                is_blocked INTEGER NOT NULL,
+                bytes_sent INTEGER NOT NULL,
+                source INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_network_events_timestamp ON network_events(timestamp_utc);
+            CREATE INDEX IF NOT EXISTS idx_network_events_is_blocked ON network_events(is_blocked);
+            CREATE INDEX IF NOT EXISTS idx_network_events_protocol ON network_events(protocol);
+            """);
+    }
+
+    private void ValidateExistingSchemaVersionLocked()
+    {
+        bool metaTableExists;
+        using (SqliteCommand tableCmd = _connection.CreateCommand())
+        {
+            tableCmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta' LIMIT 1;";
+            object? result = tableCmd.ExecuteScalar();
+            metaTableExists = result is not null and not DBNull;
+        }
+
+        if (!metaTableExists)
+        {
+            return;
+        }
+
+        string? rawSchemaVersion = null;
+        using (SqliteCommand versionCmd = _connection.CreateCommand())
+        {
+            versionCmd.CommandText = "SELECT value FROM meta WHERE key = @key LIMIT 1;";
+            versionCmd.Parameters.AddWithValue("@key", MetaKeySchemaVersion);
+            object? value = versionCmd.ExecuteScalar();
+            if (value is string text)
+            {
+                rawSchemaVersion = text;
+            }
+            else if (value is not null and not DBNull)
+            {
+                rawSchemaVersion = Convert.ToString(value, CultureInfo.InvariantCulture);
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(rawSchemaVersion))
+        {
+            return;
+        }
+
+        if (!int.TryParse(rawSchemaVersion.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int storedVersion))
+        {
+            throw new SqliteException(
+                $"Telemetry database '{DbPath}' contains an unrecognized schema_version '{rawSchemaVersion}'.",
+                SQLitePCL.raw.SQLITE_SCHEMA);
+        }
+
+        if (storedVersion > CurrentSchemaVersionNumber)
+        {
+            throw new SqliteException(
+                $"Telemetry database '{DbPath}' has unsupported future schema version {storedVersion} (max supported {CurrentSchemaVersionNumber}).",
+                SQLitePCL.raw.SQLITE_SCHEMA);
+        }
+    }
+
+    private void UpgradeProcessesTableIfLegacyLocked()
+    {
+        var legacyColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        using (SqliteCommand cmd = _connection.CreateCommand())
+        {
+            cmd.CommandText = "PRAGMA table_info(processes);";
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                legacyColumns.Add(reader.GetString(1));
+            }
+        }
+
+        if (legacyColumns.Count == 0 || legacyColumns.Contains("instance_key"))
+        {
+            return;
+        }
+
+        // Preserve a best-effort standalone snapshot of the legacy v1 database before rewriting schema.
+        TryBackupLegacyDatabaseBestEffort(".bak-v1");
+
+        string pidColumn = legacyColumns.Contains("process_id")
+            ? "process_id"
+            : legacyColumns.Contains("pid")
+                ? "pid"
+                : "0";
+        string ppidColumn = legacyColumns.Contains("parent_process_id") ? "parent_process_id" : "0";
+        string imageNameColumn = legacyColumns.Contains("image_name") ? "image_name" : "''";
+        string imagePathColumn = legacyColumns.Contains("image_path") ? "image_path" : "NULL";
+        string commandLineColumn = legacyColumns.Contains("command_line") ? "command_line" : "NULL";
+        string startedColumn = legacyColumns.Contains("started_at_ticks")
+            ? "started_at_ticks"
+            : legacyColumns.Contains("started_at_utc")
+                ? "started_at_utc"
+                : "0";
+        string exitedColumn = legacyColumns.Contains("exited_at_ticks")
+            ? "exited_at_ticks"
+            : legacyColumns.Contains("exited_at_utc")
+                ? "exited_at_utc"
+                : "NULL";
+        string exitCodeColumn = legacyColumns.Contains("exit_code") ? "exit_code" : "NULL";
+        string isAliveColumn = legacyColumns.Contains("is_alive") ? "is_alive" : "0";
+        string isRootColumn = legacyColumns.Contains("is_tracked_root") ? "is_tracked_root" : "0";
+        string sourceColumn = legacyColumns.Contains("source") ? "source" : "0";
+
+        using SqliteTransaction tx = _connection.BeginTransaction();
+
+        List<LegacyProcessRow> legacyRows = [];
+        using (SqliteCommand selectCmd = _connection.CreateCommand())
+        {
+            selectCmd.Transaction = tx;
+            selectCmd.CommandText = $"""
+                SELECT {pidColumn}, {ppidColumn}, {imageNameColumn}, {imagePathColumn}, {commandLineColumn},
+                       {startedColumn}, {exitedColumn}, {exitCodeColumn}, {isAliveColumn}, {isRootColumn}, {sourceColumn}
+                FROM processes;
+                """;
+
+            using SqliteDataReader reader = selectCmd.ExecuteReader();
+            while (reader.Read())
+            {
+                int processId = reader.IsDBNull(0) ? 0 : Convert.ToInt32(reader.GetValue(0), CultureInfo.InvariantCulture);
+                int parentProcessId = reader.IsDBNull(1) ? 0 : Convert.ToInt32(reader.GetValue(1), CultureInfo.InvariantCulture);
+                string imageName = reader.IsDBNull(2) ? string.Empty : Convert.ToString(reader.GetValue(2), CultureInfo.InvariantCulture) ?? string.Empty;
+                string? imagePath = reader.IsDBNull(3) ? null : Convert.ToString(reader.GetValue(3), CultureInfo.InvariantCulture);
+                string? commandLine = reader.IsDBNull(4) ? null : Convert.ToString(reader.GetValue(4), CultureInfo.InvariantCulture);
+
+                object? rawStarted = reader.IsDBNull(5) ? null : reader.GetValue(5);
+                if (!TryParseLegacyTimestampTicks(rawStarted, out long startedAtTicks, out string? rawStartedText))
+                {
+                    startedAtTicks = 0L;
+                }
+
+                object? rawExited = reader.IsDBNull(6) ? null : reader.GetValue(6);
+                long? exitedAtTicks = TryParseLegacyTimestampTicks(rawExited, out long parsedExitedTicks, out _)
+                    ? parsedExitedTicks
+                    : null;
+
+                int? exitCode = reader.IsDBNull(7) ? null : Convert.ToInt32(reader.GetValue(7), CultureInfo.InvariantCulture);
+                bool isAlive = !reader.IsDBNull(8) && Convert.ToInt64(reader.GetValue(8), CultureInfo.InvariantCulture) != 0;
+                bool isTrackedRoot = !reader.IsDBNull(9) && Convert.ToInt64(reader.GetValue(9), CultureInfo.InvariantCulture) != 0;
+                int source = reader.IsDBNull(10) ? 0 : Convert.ToInt32(reader.GetValue(10), CultureInfo.InvariantCulture);
+
+                legacyRows.Add(new LegacyProcessRow(
+                    ProcessId: processId,
+                    ParentProcessId: parentProcessId,
+                    ImageName: imageName,
+                    ImagePath: imagePath,
+                    CommandLine: commandLine,
+                    StartedAtTicks: startedAtTicks,
+                    RawStartedAt: rawStartedText,
+                    ExitedAtTicks: exitedAtTicks,
+                    ExitCode: exitCode,
+                    IsAlive: isAlive,
+                    IsTrackedRoot: isTrackedRoot,
+                    Source: source));
+            }
+        }
+
+        using (SqliteCommand createCmd = _connection.CreateCommand())
+        {
+            createCmd.Transaction = tx;
+            createCmd.CommandText = """
+                DROP TABLE IF EXISTS processes_v2;
+                CREATE TABLE processes_v2 (
+                    instance_key TEXT PRIMARY KEY,
+                    process_id INTEGER NOT NULL,
+                    parent_process_id INTEGER NOT NULL,
+                    process_start_key INTEGER NOT NULL DEFAULT 0,
+                    parent_process_start_key INTEGER NOT NULL DEFAULT 0,
+                    creator_process_id INTEGER NOT NULL DEFAULT 0,
+                    creation_method TEXT,
+                    image_name TEXT NOT NULL,
+                    image_path TEXT,
+                    command_line TEXT,
+                    started_at_ticks INTEGER NOT NULL,
+                    exited_at_ticks INTEGER,
+                    exit_code INTEGER,
+                    is_alive INTEGER NOT NULL,
+                    is_tracked_root INTEGER NOT NULL,
+                    source INTEGER NOT NULL
+                );
+                """;
+            createCmd.ExecuteNonQuery();
+        }
+
+        if (legacyRows.Count > 0)
+        {
+            using SqliteCommand insertCmd = _connection.CreateCommand();
+            insertCmd.Transaction = tx;
+            insertCmd.CommandText = """
+                INSERT OR REPLACE INTO processes_v2 (
+                    instance_key, process_id, parent_process_id,
+                    process_start_key, parent_process_start_key, creator_process_id, creation_method,
+                    image_name, image_path, command_line,
+                    started_at_ticks, exited_at_ticks, exit_code, is_alive, is_tracked_root, source)
+                VALUES (
+                    @instanceKey, @pid, @ppid,
+                    0, 0, 0, NULL,
+                    @imgName, @imgPath, @cmdLine,
+                    @startedAtTicks, @exitedAtTicks, @exitCode, @isAlive, @isRoot, @source);
+                """;
+
+            SqliteParameter pInstanceKey = insertCmd.Parameters.Add("@instanceKey", SqliteType.Text);
+            SqliteParameter pPid = insertCmd.Parameters.Add("@pid", SqliteType.Integer);
+            SqliteParameter pPpid = insertCmd.Parameters.Add("@ppid", SqliteType.Integer);
+            SqliteParameter pImgName = insertCmd.Parameters.Add("@imgName", SqliteType.Text);
+            SqliteParameter pImgPath = insertCmd.Parameters.Add("@imgPath", SqliteType.Text);
+            SqliteParameter pCmdLine = insertCmd.Parameters.Add("@cmdLine", SqliteType.Text);
+            SqliteParameter pStartedAtTicks = insertCmd.Parameters.Add("@startedAtTicks", SqliteType.Integer);
+            SqliteParameter pExitedAtTicks = insertCmd.Parameters.Add("@exitedAtTicks", SqliteType.Integer);
+            SqliteParameter pExitCode = insertCmd.Parameters.Add("@exitCode", SqliteType.Integer);
+            SqliteParameter pIsAlive = insertCmd.Parameters.Add("@isAlive", SqliteType.Integer);
+            SqliteParameter pIsRoot = insertCmd.Parameters.Add("@isRoot", SqliteType.Integer);
+            SqliteParameter pSource = insertCmd.Parameters.Add("@source", SqliteType.Integer);
+
+            for (int i = 0; i < legacyRows.Count; i++)
+            {
+                LegacyProcessRow row = legacyRows[i];
+                string instanceKey = row.StartedAtTicks > 0
+                    ? string.Create(CultureInfo.InvariantCulture, $"p:{row.ProcessId}:{row.StartedAtTicks}")
+                    : !string.IsNullOrWhiteSpace(row.RawStartedAt)
+                        ? string.Create(CultureInfo.InvariantCulture, $"p:{row.ProcessId}:{row.RawStartedAt}")
+                        : string.Create(CultureInfo.InvariantCulture, $"p:{row.ProcessId}:0");
+
+                pInstanceKey.Value = instanceKey;
+                pPid.Value = row.ProcessId;
+                pPpid.Value = row.ParentProcessId;
+                pImgName.Value = row.ImageName;
+                pImgPath.Value = ToDbValue(row.ImagePath);
+                pCmdLine.Value = ToDbValue(row.CommandLine);
+                pStartedAtTicks.Value = row.StartedAtTicks;
+                pExitedAtTicks.Value = row.ExitedAtTicks.HasValue ? row.ExitedAtTicks.Value : DBNull.Value;
+                pExitCode.Value = ToDbValue(row.ExitCode);
+                pIsAlive.Value = row.IsAlive ? 1 : 0;
+                pIsRoot.Value = row.IsTrackedRoot ? 1 : 0;
+                pSource.Value = row.Source;
+                insertCmd.ExecuteNonQuery();
+            }
+        }
+
+        using (SqliteCommand swapCmd = _connection.CreateCommand())
+        {
+            swapCmd.Transaction = tx;
+            swapCmd.CommandText = """
+                DROP TABLE processes;
+                ALTER TABLE processes_v2 RENAME TO processes;
+                """;
+            swapCmd.ExecuteNonQuery();
+        }
+
+        tx.Commit();
+    }
+
+    private void TryBackupLegacyDatabaseBestEffort(string backupSuffix)
+    {
+        string backupPath = DbPath + backupSuffix;
+        if (File.Exists(backupPath))
+        {
+            return;
+        }
+
+        try
+        {
+            var backupBuilder = new SqliteConnectionStringBuilder
+            {
+                DataSource = backupPath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = false,
+            };
+
+            using var backupConnection = new SqliteConnection(backupBuilder.ToString());
+            backupConnection.Open();
+            _connection.BackupDatabase(backupConnection);
+        }
+        catch (SqliteException)
+        {
+            TryDeleteFileWithRetry(backupPath);
+        }
+        catch (IOException)
+        {
+            TryDeleteFileWithRetry(backupPath);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            TryDeleteFileWithRetry(backupPath);
+        }
+    }
+
+    private static bool TryParseLegacyTimestampTicks(
+        object? rawValue,
+        out long utcTicks,
+        out string? rawText)
+    {
+        utcTicks = 0L;
+        rawText = null;
+
+        if (rawValue is null or DBNull)
+        {
+            return false;
+        }
+
+        if (rawValue is long longValue)
+        {
+            utcTicks = Math.Clamp(longValue, 0L, DateTime.MaxValue.Ticks);
+            rawText = longValue.ToString(CultureInfo.InvariantCulture);
+            return true;
+        }
+
+        if (rawValue is int intValue)
+        {
+            utcTicks = Math.Max(0L, intValue);
+            rawText = intValue.ToString(CultureInfo.InvariantCulture);
+            return true;
+        }
+
+        string? text = Convert.ToString(rawValue, CultureInfo.InvariantCulture)?.Trim();
+        rawText = text;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        if (DateTimeOffset.TryParse(
+            text,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.RoundtripKind,
+            out DateTimeOffset parsedDto))
+        {
+            utcTicks = parsedDto.UtcTicks;
+            return true;
+        }
+
+        if (long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedTicks))
+        {
+            utcTicks = Math.Clamp(parsedTicks, 0L, DateTime.MaxValue.Ticks);
+            return true;
+        }
+
+        return false;
+    }
+
+    private void LoadOrInitializeMetaLocked()
+    {
+        var meta = new Dictionary<string, string?>(StringComparer.Ordinal);
+        using (SqliteCommand cmd = _connection.CreateCommand())
+        {
+            cmd.CommandText = "SELECT key, value FROM meta;";
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                string key = reader.GetString(0);
+                string? value = reader.IsDBNull(1) ? null : reader.GetString(1);
+                meta[key] = value;
+            }
+        }
+
+        if (meta.TryGetValue(MetaKeySandboxName, out string? storedName) && !string.IsNullOrWhiteSpace(storedName))
+        {
+            _sandboxName = storedName.Trim();
+        }
+
+        if (meta.TryGetValue(MetaKeyLastRuntimeVmId, out string? storedVmId)
+            && Guid.TryParse(storedVmId, out Guid parsedVmId))
+        {
+            _lastRuntimeVmId = parsedVmId;
+        }
+
+        if (meta.TryGetValue(MetaKeyLastGuestSequence, out string? storedGuestSeq)
+            && long.TryParse(storedGuestSeq, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedGuestSeq))
+        {
+            _lastGuestSequence = parsedGuestSeq;
+        }
+
+        if (meta.TryGetValue(MetaKeyGlobalSequence, out string? storedGlobalSeq)
+            && long.TryParse(storedGlobalSeq, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedGlobalSeq))
+        {
+            _globalSequence = parsedGlobalSeq;
+        }
+
+        if (meta.TryGetValue(MetaKeyHasOfflineScan, out string? storedHasScan))
+        {
+            _hasOfflineScan = string.Equals(storedHasScan, "1", StringComparison.Ordinal)
+                || string.Equals(storedHasScan, "true", StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (meta.TryGetValue(MetaKeyLastOfflineScanUtc, out string? storedScanUtc)
+            && !string.IsNullOrWhiteSpace(storedScanUtc)
+            && DateTimeOffset.TryParse(storedScanUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset parsedScanUtc))
+        {
+            _lastOfflineScanUtc = parsedScanUtc;
+        }
+
+        int existingSchemaVersion = 0;
+        bool hasStoredSchemaVersion = meta.TryGetValue(MetaKeySchemaVersion, out string? schemaVersion)
+            && !string.IsNullOrWhiteSpace(schemaVersion)
+            && int.TryParse(schemaVersion.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out existingSchemaVersion);
+
+        bool shouldUpdateSchemaVersion = !hasStoredSchemaVersion || existingSchemaVersion < CurrentSchemaVersionNumber;
+        bool needsInit = !meta.ContainsKey(MetaKeySandboxName) || shouldUpdateSchemaVersion;
+
+        if (needsInit)
+        {
+            using SqliteTransaction tx = _connection.BeginTransaction();
+            if (shouldUpdateSchemaVersion)
+            {
+                UpsertMetaLocked(tx, MetaKeySchemaVersion, CurrentSchemaVersion);
+            }
+
+            UpsertMetaLocked(tx, MetaKeySandboxName, _sandboxName);
+            UpsertMetaLocked(tx, MetaKeyLastRuntimeVmId, _lastRuntimeVmId.ToString("D"));
+            UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
+            UpsertMetaLocked(tx, MetaKeyGlobalSequence, _globalSequence.ToString(CultureInfo.InvariantCulture));
+            UpsertMetaLocked(tx, MetaKeyHasOfflineScan, _hasOfflineScan ? "1" : "0");
+            tx.Commit();
+        }
+    }
+
+    private void UpsertMetaLocked(SqliteTransaction tx, string key, string? value)
+    {
+        using SqliteCommand cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO meta (key, value)
+            VALUES (@key, @value)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+            """;
+        cmd.Parameters.AddWithValue("@key", key);
+        cmd.Parameters.AddWithValue("@value", ToDbValue(value));
+        cmd.ExecuteNonQuery();
+    }
+
+    private void MergeProcessesLocked(SqliteTransaction tx, IReadOnlyList<TelemetryProcessRecord> processes)
+    {
+        using SqliteCommand cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO processes (
+                instance_key, process_id, parent_process_id,
+                process_start_key, parent_process_start_key, creator_process_id, creation_method,
+                image_name, image_path, command_line,
+                started_at_ticks, exited_at_ticks, exit_code, is_alive, is_tracked_root, source)
+            VALUES (
+                @instanceKey, @pid, @ppid,
+                @startKey, @parentStartKey, @creatorPid, @creationMethod,
+                @imgName, @imgPath, @cmdLine,
+                @startedAtTicks, @exitedAtTicks, @exitCode, @isAlive, @isRoot, @source)
+            ON CONFLICT(instance_key) DO UPDATE SET
+                process_id = excluded.process_id,
+                parent_process_id = CASE WHEN excluded.parent_process_id > 0 THEN excluded.parent_process_id ELSE processes.parent_process_id END,
+                process_start_key = CASE WHEN excluded.process_start_key <> 0 THEN excluded.process_start_key ELSE processes.process_start_key END,
+                parent_process_start_key = CASE WHEN excluded.parent_process_start_key <> 0 THEN excluded.parent_process_start_key ELSE processes.parent_process_start_key END,
+                creator_process_id = CASE WHEN excluded.creator_process_id > 0 THEN excluded.creator_process_id ELSE processes.creator_process_id END,
+                creation_method = CASE WHEN excluded.creation_method IS NOT NULL AND length(trim(excluded.creation_method)) > 0 THEN excluded.creation_method ELSE processes.creation_method END,
+                image_name = CASE WHEN length(trim(excluded.image_name)) > 0 THEN excluded.image_name ELSE processes.image_name END,
+                image_path = CASE WHEN excluded.image_path IS NOT NULL AND length(trim(excluded.image_path)) > 0 THEN excluded.image_path ELSE processes.image_path END,
+                command_line = CASE WHEN excluded.command_line IS NOT NULL AND length(trim(excluded.command_line)) > 0 THEN excluded.command_line ELSE processes.command_line END,
+                started_at_ticks = CASE WHEN processes.started_at_ticks > 0 THEN processes.started_at_ticks ELSE excluded.started_at_ticks END,
+                exited_at_ticks = COALESCE(excluded.exited_at_ticks, processes.exited_at_ticks),
+                exit_code = COALESCE(excluded.exit_code, processes.exit_code),
+                is_alive = excluded.is_alive,
+                is_tracked_root = (processes.is_tracked_root OR excluded.is_tracked_root),
+                source = excluded.source;
+            """;
+
+        SqliteParameter pInstanceKey = cmd.Parameters.Add("@instanceKey", SqliteType.Text);
+        SqliteParameter pPid = cmd.Parameters.Add("@pid", SqliteType.Integer);
+        SqliteParameter pPpid = cmd.Parameters.Add("@ppid", SqliteType.Integer);
+        SqliteParameter pStartKey = cmd.Parameters.Add("@startKey", SqliteType.Integer);
+        SqliteParameter pParentStartKey = cmd.Parameters.Add("@parentStartKey", SqliteType.Integer);
+        SqliteParameter pCreatorPid = cmd.Parameters.Add("@creatorPid", SqliteType.Integer);
+        SqliteParameter pCreationMethod = cmd.Parameters.Add("@creationMethod", SqliteType.Text);
+        SqliteParameter pImgName = cmd.Parameters.Add("@imgName", SqliteType.Text);
+        SqliteParameter pImgPath = cmd.Parameters.Add("@imgPath", SqliteType.Text);
+        SqliteParameter pCmdLine = cmd.Parameters.Add("@cmdLine", SqliteType.Text);
+        SqliteParameter pStartedAtTicks = cmd.Parameters.Add("@startedAtTicks", SqliteType.Integer);
+        SqliteParameter pExitedAtTicks = cmd.Parameters.Add("@exitedAtTicks", SqliteType.Integer);
+        SqliteParameter pExitCode = cmd.Parameters.Add("@exitCode", SqliteType.Integer);
+        SqliteParameter pIsAlive = cmd.Parameters.Add("@isAlive", SqliteType.Integer);
+        SqliteParameter pIsRoot = cmd.Parameters.Add("@isRoot", SqliteType.Integer);
+        SqliteParameter pSource = cmd.Parameters.Add("@source", SqliteType.Integer);
+
+        for (int i = 0; i < processes.Count; i++)
+        {
+            TelemetryProcessRecord incoming = processes[i];
+            long startedAtTicks = incoming.StartedAtUtc.UtcTicks;
+            string instanceKey = ResolveProcessInstanceKeyLocked(tx, incoming, startedAtTicks);
+
+            pInstanceKey.Value = instanceKey;
+            pPid.Value = incoming.ProcessId;
+            pPpid.Value = incoming.ParentProcessId;
+            pStartKey.Value = unchecked((long)incoming.ProcessStartKey);
+            pParentStartKey.Value = unchecked((long)incoming.ParentProcessStartKey);
+            pCreatorPid.Value = incoming.CreatorProcessId;
+            pCreationMethod.Value = ToDbValue(incoming.CreationMethod);
+            pImgName.Value = incoming.ImageName ?? string.Empty;
+            pImgPath.Value = ToDbValue(incoming.ImagePath);
+            pCmdLine.Value = ToDbValue(incoming.CommandLine);
+            pStartedAtTicks.Value = startedAtTicks;
+            pExitedAtTicks.Value = incoming.ExitedAtUtc.HasValue
+                ? incoming.ExitedAtUtc.Value.UtcTicks
+                : DBNull.Value;
+            pExitCode.Value = ToDbValue(incoming.ExitCode);
+            pIsAlive.Value = incoming.IsAlive ? 1 : 0;
+            pIsRoot.Value = incoming.IsTrackedRoot ? 1 : 0;
+            pSource.Value = (int)incoming.Source;
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    private string ResolveProcessInstanceKeyLocked(
+        SqliteTransaction tx,
+        TelemetryProcessRecord incoming,
+        long startedAtTicks)
+    {
+        if (incoming.ProcessStartKey > 0)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"k:{incoming.ProcessStartKey}");
+        }
+
+        if (startedAtTicks > 0)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"p:{incoming.ProcessId}:{startedAtTicks}");
+        }
+
+        if (incoming.ProcessId > 0)
+        {
+            using SqliteCommand findCmd = _connection.CreateCommand();
+            findCmd.Transaction = tx;
+            findCmd.CommandText = """
+                SELECT instance_key
+                FROM processes
+                WHERE process_id = @pid AND process_start_key = 0
+                ORDER BY is_alive DESC, started_at_ticks DESC
+                LIMIT 1;
+                """;
+            findCmd.Parameters.AddWithValue("@pid", incoming.ProcessId);
+            object? existingKey = findCmd.ExecuteScalar();
+            if (existingKey is string existingStr && !string.IsNullOrEmpty(existingStr))
+            {
+                return existingStr;
+            }
+        }
+
+        return string.Create(CultureInfo.InvariantCulture, $"p:{incoming.ProcessId}:0");
+    }
+
+    private void MergeProcessIconsLocked(SqliteTransaction tx, IReadOnlyDictionary<string, string> iconsBase64)
+    {
+        using SqliteCommand cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO process_icons (image_path, icon_png)
+            VALUES (@imagePath, @iconPng)
+            ON CONFLICT(image_path) DO UPDATE SET icon_png = excluded.icon_png;
+            """;
+
+        SqliteParameter pPath = cmd.Parameters.Add("@imagePath", SqliteType.Text);
+        SqliteParameter pIcon = cmd.Parameters.Add("@iconPng", SqliteType.Blob);
+
+        foreach (KeyValuePair<string, string> pair in iconsBase64)
+        {
+            if (string.IsNullOrWhiteSpace(pair.Key) || string.IsNullOrWhiteSpace(pair.Value))
+            {
+                continue;
+            }
+
+            byte[] pngBytes;
+            try
+            {
+                pngBytes = Convert.FromBase64String(pair.Value.Trim());
+            }
+            catch (FormatException)
+            {
+                continue;
+            }
+
+            if (pngBytes.Length == 0)
+            {
+                continue;
+            }
+
+            pPath.Value = pair.Key.Trim();
+            pIcon.Value = pngBytes;
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    private int MergeFileEventsLocked(
+        SqliteTransaction tx,
+        IReadOnlyList<TelemetryFileEvent> files,
+        long previousGuestSequence,
+        ref long maxMergedSequence)
+    {
+        using SqliteCommand cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO file_events (
+                sequence, timestamp_utc, action, path, process_name, process_id,
+                size_bytes, sha256, can_extract, source)
+            VALUES (
+                @seq, @ts, @action, @path, @procName, @pid,
+                @sizeBytes, @sha256, @canExtract, @source);
+            """;
+
+        SqliteParameter pSeq = cmd.Parameters.Add("@seq", SqliteType.Integer);
+        SqliteParameter pTs = cmd.Parameters.Add("@ts", SqliteType.Text);
+        SqliteParameter pAction = cmd.Parameters.Add("@action", SqliteType.Text);
+        SqliteParameter pPath = cmd.Parameters.Add("@path", SqliteType.Text);
+        SqliteParameter pProcName = cmd.Parameters.Add("@procName", SqliteType.Text);
+        SqliteParameter pPid = cmd.Parameters.Add("@pid", SqliteType.Integer);
+        SqliteParameter pSize = cmd.Parameters.Add("@sizeBytes", SqliteType.Integer);
+        SqliteParameter pSha = cmd.Parameters.Add("@sha256", SqliteType.Text);
+        SqliteParameter pCanExtract = cmd.Parameters.Add("@canExtract", SqliteType.Integer);
+        SqliteParameter pSource = cmd.Parameters.Add("@source", SqliteType.Integer);
+
+        int inserted = 0;
+        for (int i = 0; i < files.Count; i++)
+        {
+            TelemetryFileEvent ev = files[i];
+            if (ev.Sequence <= previousGuestSequence)
+            {
+                continue;
+            }
+
+            long globalSeq = ++_globalSequence;
+            if (ev.Sequence > maxMergedSequence)
+            {
+                maxMergedSequence = ev.Sequence;
+            }
+
+            pSeq.Value = globalSeq;
+            pTs.Value = FormatUtc(ev.TimestampUtc);
+            pAction.Value = ev.Action ?? string.Empty;
+            pPath.Value = ev.Path ?? string.Empty;
+            pProcName.Value = ToDbValue(ev.ProcessName);
+            pPid.Value = ev.ProcessId;
+            pSize.Value = ev.SizeBytes;
+            pSha.Value = ToDbValue(ev.Sha256);
+            pCanExtract.Value = ev.CanExtract ? 1 : 0;
+            pSource.Value = (int)ev.Source;
+            cmd.ExecuteNonQuery();
+
+            UpsertOrRemoveLiveArtifactLocked(tx, ev, globalSeq);
+            inserted++;
+        }
+
+        return inserted;
+    }
+
+    private int MergeRegistryEventsLocked(
+        SqliteTransaction tx,
+        IReadOnlyList<TelemetryRegistryEvent> registry,
+        long previousGuestSequence,
+        ref long maxMergedSequence)
+    {
+        using SqliteCommand cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO registry_events (
+                sequence, timestamp_utc, action, key_path, value_name, value_data,
+                process_name, process_id, is_persistence, source)
+            VALUES (
+                @seq, @ts, @action, @keyPath, @valueName, @valueData,
+                @procName, @pid, @isPersistence, @source);
+            """;
+
+        SqliteParameter pSeq = cmd.Parameters.Add("@seq", SqliteType.Integer);
+        SqliteParameter pTs = cmd.Parameters.Add("@ts", SqliteType.Text);
+        SqliteParameter pAction = cmd.Parameters.Add("@action", SqliteType.Text);
+        SqliteParameter pKeyPath = cmd.Parameters.Add("@keyPath", SqliteType.Text);
+        SqliteParameter pValueName = cmd.Parameters.Add("@valueName", SqliteType.Text);
+        SqliteParameter pValueData = cmd.Parameters.Add("@valueData", SqliteType.Text);
+        SqliteParameter pProcName = cmd.Parameters.Add("@procName", SqliteType.Text);
+        SqliteParameter pPid = cmd.Parameters.Add("@pid", SqliteType.Integer);
+        SqliteParameter pPersist = cmd.Parameters.Add("@isPersistence", SqliteType.Integer);
+        SqliteParameter pSource = cmd.Parameters.Add("@source", SqliteType.Integer);
+
+        int inserted = 0;
+        for (int i = 0; i < registry.Count; i++)
+        {
+            TelemetryRegistryEvent ev = registry[i];
+            if (ev.Sequence <= previousGuestSequence)
+            {
+                continue;
+            }
+
+            long globalSeq = ++_globalSequence;
+            if (ev.Sequence > maxMergedSequence)
+            {
+                maxMergedSequence = ev.Sequence;
+            }
+
+            pSeq.Value = globalSeq;
+            pTs.Value = FormatUtc(ev.TimestampUtc);
+            pAction.Value = ev.Action ?? string.Empty;
+            pKeyPath.Value = ev.KeyPath ?? string.Empty;
+            pValueName.Value = ToDbValue(ev.ValueName);
+            pValueData.Value = ToDbValue(ev.ValueData);
+            pProcName.Value = ToDbValue(ev.ProcessName);
+            pPid.Value = ev.ProcessId;
+            pPersist.Value = ev.IsPersistence ? 1 : 0;
+            pSource.Value = (int)ev.Source;
+            cmd.ExecuteNonQuery();
+
+            inserted++;
+        }
+
+        return inserted;
+    }
+
+    private int MergeNetworkEventsLocked(
+        SqliteTransaction tx,
+        IReadOnlyList<TelemetryNetworkEvent> network,
+        long previousGuestSequence,
+        ref long maxMergedSequence)
+    {
+        using SqliteCommand cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO network_events (
+                sequence, timestamp_utc, protocol, remote_endpoint, domain_name, remote_port,
+                process_name, process_id, is_blocked, bytes_sent, source)
+            VALUES (
+                @seq, @ts, @protocol, @endpoint, @domain, @port,
+                @procName, @pid, @isBlocked, @bytesSent, @source);
+            """;
+
+        SqliteParameter pSeq = cmd.Parameters.Add("@seq", SqliteType.Integer);
+        SqliteParameter pTs = cmd.Parameters.Add("@ts", SqliteType.Text);
+        SqliteParameter pProto = cmd.Parameters.Add("@protocol", SqliteType.Text);
+        SqliteParameter pEndpoint = cmd.Parameters.Add("@endpoint", SqliteType.Text);
+        SqliteParameter pDomain = cmd.Parameters.Add("@domain", SqliteType.Text);
+        SqliteParameter pPort = cmd.Parameters.Add("@port", SqliteType.Integer);
+        SqliteParameter pProcName = cmd.Parameters.Add("@procName", SqliteType.Text);
+        SqliteParameter pPid = cmd.Parameters.Add("@pid", SqliteType.Integer);
+        SqliteParameter pBlocked = cmd.Parameters.Add("@isBlocked", SqliteType.Integer);
+        SqliteParameter pBytes = cmd.Parameters.Add("@bytesSent", SqliteType.Integer);
+        SqliteParameter pSource = cmd.Parameters.Add("@source", SqliteType.Integer);
+
+        int inserted = 0;
+        for (int i = 0; i < network.Count; i++)
+        {
+            TelemetryNetworkEvent ev = network[i];
+            if (ev.Sequence <= previousGuestSequence)
+            {
+                continue;
+            }
+
+            long globalSeq = ++_globalSequence;
+            if (ev.Sequence > maxMergedSequence)
+            {
+                maxMergedSequence = ev.Sequence;
+            }
+
+            pSeq.Value = globalSeq;
+            pTs.Value = FormatUtc(ev.TimestampUtc);
+            pProto.Value = ev.Protocol ?? string.Empty;
+            pEndpoint.Value = ev.RemoteEndpoint ?? string.Empty;
+            pDomain.Value = ToDbValue(ev.DomainName);
+            pPort.Value = (int)ev.RemotePort;
+            pProcName.Value = ToDbValue(ev.ProcessName);
+            pPid.Value = ev.ProcessId;
+            pBlocked.Value = ev.IsBlocked ? 1 : 0;
+            pBytes.Value = ev.BytesSent;
+            pSource.Value = (int)ev.Source;
+            cmd.ExecuteNonQuery();
+
+            inserted++;
+        }
+
+        return inserted;
+    }
+
+    private void UpsertOrRemoveLiveArtifactLocked(SqliteTransaction tx, TelemetryFileEvent ev, long sequence)
+    {
+        if (!TryNormalizeConcreteDrivePath(ev.Path, out string normalizedPath))
+        {
+            return;
+        }
+
+        string action = ev.Action?.Trim().ToUpperInvariant() ?? string.Empty;
+        if (action is "DELETED" or "DELETE")
+        {
+            using SqliteCommand deleteCmd = _connection.CreateCommand();
+            deleteCmd.Transaction = tx;
+            deleteCmd.CommandText = "DELETE FROM artifacts WHERE normalized_path = @path;";
+            deleteCmd.Parameters.AddWithValue("@path", normalizedPath);
+            deleteCmd.ExecuteNonQuery();
+            return;
+        }
+
+        if (action is not ("CREATED" or "CREATE" or "MODIFIED" or "MODIFY" or "WRITE" or "RENAMED" or "RENAME"))
+        {
+            return;
+        }
+
+        bool incomingIsGenericDiskDiff = ev.Source == TelemetrySource.DiskDiff && ev.ProcessId <= 0;
+        string? incomingProcessName = incomingIsGenericDiskDiff
+            && string.Equals(ev.ProcessName, "DiskDiff", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : ev.ProcessName;
+
+        TelemetryArtifactRecord? existing = ReadSingleArtifactLocked(tx, normalizedPath);
+        if (existing is not null)
+        {
+            DateTimeOffset nextLastWrite = ev.TimestampUtc >= existing.LastWriteUtc
+                ? ev.TimestampUtc
+                : existing.LastWriteUtc;
+            long nextLatestSeq = sequence > existing.LatestSequence ? sequence : existing.LatestSequence;
+            long nextSize = ev.SizeBytes > 0 ? ev.SizeBytes : existing.SizeBytes;
+
+            string? nextSha256 = existing.Sha256;
+            if (!string.IsNullOrWhiteSpace(ev.Sha256))
+            {
+                nextSha256 = ev.Sha256;
+            }
+            else if (ev.Source != TelemetrySource.DiskDiff
+                && action is "MODIFIED" or "MODIFY" or "WRITE" or "CREATED" or "CREATE")
+            {
+                nextSha256 = null;
+            }
+
+            string? nextProcName = existing.ProcessName;
+            int nextPid = existing.ProcessId;
+            bool existingHasAttribution = existing.ProcessId > 0 || !string.IsNullOrWhiteSpace(existing.ProcessName);
+            if ((!incomingIsGenericDiskDiff || !existingHasAttribution)
+                && (!string.IsNullOrWhiteSpace(incomingProcessName) || ev.ProcessId > 0))
+            {
+                nextProcName = incomingProcessName;
+                nextPid = ev.ProcessId;
+            }
+
+            bool nextCanExtract = existing.CanExtract || ev.CanExtract;
+            TelemetrySource nextSource = ev.Source;
+            bool nextIsFromDiskScan = existing.IsFromDiskScan || ev.Source == TelemetrySource.DiskDiff;
+
+            UpdateArtifactRowLocked(
+                tx,
+                existing.NormalizedPath,
+                nextLatestSeq,
+                nextLastWrite,
+                nextSize,
+                nextSha256,
+                nextProcName,
+                nextPid,
+                nextCanExtract,
+                nextSource,
+                nextIsFromDiskScan);
+        }
+        else
+        {
+            string fileName = Path.GetFileName(normalizedPath);
+            if (string.IsNullOrWhiteSpace(fileName))
+            {
+                return;
+            }
+
+            string initialAction = action switch
+            {
+                "CREATED" or "CREATE" => "Created",
+                "RENAMED" or "RENAME" => "Renamed",
+                _ => "Modified",
+            };
+
+            InsertArtifactRowLocked(
+                tx,
+                normalizedPath,
+                fileName,
+                initialAction,
+                firstSequence: sequence,
+                latestSequence: sequence,
+                ev.TimestampUtc,
+                ev.SizeBytes,
+                string.IsNullOrWhiteSpace(ev.Sha256) ? null : ev.Sha256,
+                incomingProcessName,
+                ev.ProcessId,
+                ev.CanExtract,
+                ev.Source,
+                isFromDiskScan: ev.Source == TelemetrySource.DiskDiff);
+        }
+    }
+
+    private void UpsertOfflineArtifactLocked(SqliteTransaction tx, TelemetryFileEvent ev, long sequence)
+    {
+        if (!TryNormalizeConcreteDrivePath(ev.Path, out string normalizedPath))
+        {
+            return;
+        }
+
+        string action = ev.Action?.Trim().ToUpperInvariant() ?? string.Empty;
+        if (action is not ("CREATED" or "CREATE" or "MODIFIED" or "MODIFY" or "WRITE" or "RENAMED" or "RENAME"))
+        {
+            return;
+        }
+
+        TelemetryArtifactRecord? existing = ReadSingleArtifactLocked(tx, normalizedPath);
+        if (existing is not null)
+        {
+            DateTimeOffset nextLastWrite = ev.TimestampUtc >= existing.LastWriteUtc
+                ? ev.TimestampUtc
+                : existing.LastWriteUtc;
+            long nextLatestSeq = sequence > existing.LatestSequence ? sequence : existing.LatestSequence;
+            long nextSize = ev.SizeBytes > 0 ? ev.SizeBytes : existing.SizeBytes;
+            string? nextSha256 = !string.IsNullOrWhiteSpace(ev.Sha256) ? ev.Sha256 : existing.Sha256;
+            bool nextCanExtract = existing.CanExtract || ev.CanExtract;
+
+            // Preserve existing live attribution and non-DiskDiff source so re-scans never wipe live origin.
+            UpdateArtifactRowLocked(
+                tx,
+                existing.NormalizedPath,
+                nextLatestSeq,
+                nextLastWrite,
+                nextSize,
+                nextSha256,
+                existing.ProcessName,
+                existing.ProcessId,
+                nextCanExtract,
+                existing.Source,
+                isFromDiskScan: true);
+        }
+        else
+        {
+            string fileName = Path.GetFileName(normalizedPath);
+            if (string.IsNullOrWhiteSpace(fileName))
+            {
+                return;
+            }
+
+            string initialAction = action switch
+            {
+                "CREATED" or "CREATE" => "Created",
+                "RENAMED" or "RENAME" => "Renamed",
+                _ => "Modified",
+            };
+
+            InsertArtifactRowLocked(
+                tx,
+                normalizedPath,
+                fileName,
+                initialAction,
+                firstSequence: sequence,
+                latestSequence: sequence,
+                ev.TimestampUtc,
+                ev.SizeBytes,
+                string.IsNullOrWhiteSpace(ev.Sha256) ? null : ev.Sha256,
+                processName: null,
+                processId: 0,
+                canExtract: ev.CanExtract,
+                source: TelemetrySource.DiskDiff,
+                isFromDiskScan: true);
+        }
+    }
+
+    private TelemetryArtifactRecord? ReadSingleArtifactLocked(SqliteTransaction tx, string normalizedPath)
+    {
+        using SqliteCommand cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT normalized_path, file_name, initial_action, first_sequence, latest_sequence,
+                   last_write_utc, size_bytes, sha256, process_name, process_id, can_extract,
+                   source, is_from_disk_scan
+            FROM artifacts
+            WHERE normalized_path = @path
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("@path", normalizedPath);
+
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        return reader.Read() ? ReadArtifactRecord(reader) : null;
+    }
+
+    private void InsertArtifactRowLocked(
+        SqliteTransaction tx,
+        string normalizedPath,
+        string fileName,
+        string initialAction,
+        long firstSequence,
+        long latestSequence,
+        DateTimeOffset lastWriteUtc,
+        long sizeBytes,
+        string? sha256,
+        string? processName,
+        int processId,
+        bool canExtract,
+        TelemetrySource source,
+        bool isFromDiskScan)
+    {
+        using SqliteCommand cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO artifacts (
+                normalized_path, file_name, initial_action, first_sequence, latest_sequence,
+                last_write_utc, size_bytes, sha256, process_name, process_id, can_extract,
+                source, is_from_disk_scan)
+            VALUES (
+                @path, @fileName, @initialAction, @firstSeq, @latestSeq,
+                @lastWrite, @sizeBytes, @sha256, @procName, @pid, @canExtract,
+                @source, @isFromDiskScan);
+            """;
+
+        cmd.Parameters.AddWithValue("@path", normalizedPath);
+        cmd.Parameters.AddWithValue("@fileName", fileName);
+        cmd.Parameters.AddWithValue("@initialAction", initialAction);
+        cmd.Parameters.AddWithValue("@firstSeq", firstSequence);
+        cmd.Parameters.AddWithValue("@latestSeq", latestSequence);
+        cmd.Parameters.AddWithValue("@lastWrite", FormatUtc(lastWriteUtc));
+        cmd.Parameters.AddWithValue("@sizeBytes", sizeBytes);
+        cmd.Parameters.AddWithValue("@sha256", ToDbValue(sha256));
+        cmd.Parameters.AddWithValue("@procName", ToDbValue(processName));
+        cmd.Parameters.AddWithValue("@pid", processId);
+        cmd.Parameters.AddWithValue("@canExtract", canExtract ? 1 : 0);
+        cmd.Parameters.AddWithValue("@source", (int)source);
+        cmd.Parameters.AddWithValue("@isFromDiskScan", isFromDiskScan ? 1 : 0);
+        cmd.ExecuteNonQuery();
+    }
+
+    private void UpdateArtifactRowLocked(
+        SqliteTransaction tx,
+        string normalizedPath,
+        long latestSequence,
+        DateTimeOffset lastWriteUtc,
+        long sizeBytes,
+        string? sha256,
+        string? processName,
+        int processId,
+        bool canExtract,
+        TelemetrySource source,
+        bool isFromDiskScan)
+    {
+        using SqliteCommand cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE artifacts
+            SET latest_sequence = @latestSeq,
+                last_write_utc = @lastWrite,
+                size_bytes = @sizeBytes,
+                sha256 = @sha256,
+                process_name = @procName,
+                process_id = @pid,
+                can_extract = @canExtract,
+                source = @source,
+                is_from_disk_scan = @isFromDiskScan
+            WHERE normalized_path = @path;
+            """;
+
+        cmd.Parameters.AddWithValue("@path", normalizedPath);
+        cmd.Parameters.AddWithValue("@latestSeq", latestSequence);
+        cmd.Parameters.AddWithValue("@lastWrite", FormatUtc(lastWriteUtc));
+        cmd.Parameters.AddWithValue("@sizeBytes", sizeBytes);
+        cmd.Parameters.AddWithValue("@sha256", ToDbValue(sha256));
+        cmd.Parameters.AddWithValue("@procName", ToDbValue(processName));
+        cmd.Parameters.AddWithValue("@pid", processId);
+        cmd.Parameters.AddWithValue("@canExtract", canExtract ? 1 : 0);
+        cmd.Parameters.AddWithValue("@source", (int)source);
+        cmd.Parameters.AddWithValue("@isFromDiskScan", isFromDiskScan ? 1 : 0);
+        cmd.ExecuteNonQuery();
+    }
+
+    private void EnforceRollingQuotaIfDueLocked(long maxStorageBytes)
+    {
+        if (maxStorageBytes <= 0)
+        {
+            return;
+        }
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        if (_insertsSinceQuotaCheck < QuotaCheckInsertThreshold
+            && (now - _lastQuotaCheckUtc) < s_quotaCheckInterval)
+        {
+            return;
+        }
+
+        _insertsSinceQuotaCheck = 0;
+        _lastQuotaCheckUtc = now;
+        EnforceRollingQuotaCoreLocked(maxStorageBytes);
+    }
+
+    private void EnforceRollingQuotaCoreLocked(long maxStorageBytes)
+    {
+        long pageCount = ExecuteScalarLongLocked("PRAGMA page_count;");
+        long pageSize = ExecuteScalarLongLocked("PRAGMA page_size;");
+        long walBytes = 0;
+        string walPath = DbPath + "-wal";
+        if (File.Exists(walPath))
+        {
+            walBytes = new FileInfo(walPath).Length;
+        }
+
+        long totalBytes = (pageCount * pageSize) + walBytes;
+        long thresholdBytes = (long)(maxStorageBytes * QuotaTriggerRatio);
+        if (totalBytes < thresholdBytes)
+        {
+            return;
+        }
+
+        using (SqliteTransaction tx = _connection.BeginTransaction())
+        {
+            DeleteOldestRowsFractionLocked(tx, "file_events");
+            DeleteOldestRowsFractionLocked(tx, "registry_events");
+            DeleteOldestRowsFractionLocked(tx, "network_events");
+            tx.Commit();
+        }
+
+        ExecuteNonQueryLocked(string.Create(CultureInfo.InvariantCulture, $"PRAGMA incremental_vacuum({VacuumMaxPages});"));
+        ExecuteNonQueryLocked("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    private void DeleteOldestRowsFractionLocked(SqliteTransaction tx, string tableName)
+    {
+        long count;
+        using (SqliteCommand countCmd = _connection.CreateCommand())
+        {
+            countCmd.Transaction = tx;
+            countCmd.CommandText = $"SELECT COUNT(*) FROM {tableName};";
+            object? scalar = countCmd.ExecuteScalar();
+            count = scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+        }
+
+        if (count <= 0)
+        {
+            return;
+        }
+
+        long dropCount = Math.Max(1L, (long)Math.Ceiling(count * QuotaPruneFraction));
+        long offset = Math.Min(count - 1L, dropCount - 1L);
+
+        using SqliteCommand deleteCmd = _connection.CreateCommand();
+        deleteCmd.Transaction = tx;
+        deleteCmd.CommandText = $"""
+            DELETE FROM {tableName}
+            WHERE sequence <= (
+                SELECT sequence
+                FROM {tableName}
+                ORDER BY sequence ASC
+                LIMIT 1 OFFSET @offset
+            );
+            """;
+        deleteCmd.Parameters.AddWithValue("@offset", offset);
+        deleteCmd.ExecuteNonQuery();
+    }
+
+    private long GetDatabaseSizeBytesLocked()
+    {
+        long total = 0;
+        total += GetFileLengthSafe(DbPath);
+        total += GetFileLengthSafe(DbPath + "-wal");
+        total += GetFileLengthSafe(DbPath + "-shm");
+        return total;
+    }
+
+    private void ExecuteNonQueryLocked(string sql)
+    {
+        using SqliteCommand cmd = _connection.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.ExecuteNonQuery();
+    }
+
+    private long ExecuteScalarLongLocked(string sql)
+    {
+        using SqliteCommand cmd = _connection.CreateCommand();
+        cmd.CommandText = sql;
+        object? scalar = cmd.ExecuteScalar();
+        return scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+    }
+
+    private static string FormatUtc(DateTimeOffset value)
+    {
+        return value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+    }
+
+    private static DateTimeOffset ParseUtc(string raw)
+    {
+        return DateTimeOffset.Parse(raw, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+    }
+
+    private static DateTimeOffset FromUtcTicks(long ticks)
+    {
+        long clamped = Math.Clamp(ticks, 0L, DateTime.MaxValue.Ticks);
+        return new DateTimeOffset(clamped, TimeSpan.Zero);
+    }
+
+    private static object ToDbValue(string? value)
+    {
+        return value is null ? DBNull.Value : value;
+    }
+
+    private static object ToDbValue(int? value)
+    {
+        return value.HasValue ? value.Value : DBNull.Value;
+    }
+
+    private static long GetFileLengthSafe(string filePath)
+    {
+        try
+        {
+            return File.Exists(filePath) ? new FileInfo(filePath).Length : 0L;
+        }
+        catch (IOException)
+        {
+            return 0L;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return 0L;
+        }
+    }
+
+    private static void TryMoveOrDeleteFileWithRetry(string sourcePath, string destinationPath)
+    {
+        const int MaxAttempts = 5;
+        const int RetryDelayMs = 20;
+
+        for (int attempt = 0; attempt < MaxAttempts; attempt++)
+        {
+            try
+            {
+                if (!File.Exists(sourcePath))
+                {
+                    return;
+                }
+
+                File.Move(sourcePath, destinationPath, overwrite: true);
+                return;
+            }
+            catch (IOException) when (attempt + 1 < MaxAttempts)
+            {
+                Thread.Sleep(RetryDelayMs);
+            }
+            catch (UnauthorizedAccessException) when (attempt + 1 < MaxAttempts)
+            {
+                Thread.Sleep(RetryDelayMs);
+            }
+            catch (IOException)
+            {
+                break;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                break;
+            }
+        }
+
+        TryDeleteFileWithRetry(sourcePath);
+    }
+
+    private static void TryDeleteFileWithRetry(string filePath)
+    {
+        const int MaxAttempts = 5;
+        const int RetryDelayMs = 20;
+
+        for (int attempt = 0; attempt < MaxAttempts; attempt++)
+        {
+            try
+            {
+                if (File.Exists(filePath))
+                {
+                    File.Delete(filePath);
+                }
+
+                return;
+            }
+            catch (IOException) when (attempt + 1 < MaxAttempts)
+            {
+                Thread.Sleep(RetryDelayMs);
+            }
+            catch (UnauthorizedAccessException) when (attempt + 1 < MaxAttempts)
+            {
+                Thread.Sleep(RetryDelayMs);
+            }
+            catch (IOException)
+            {
+                return;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return;
+            }
+        }
+    }
+}

@@ -1,0 +1,418 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:conv="clr-namespace:Sandvisor.App.Converters"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.NewSandboxWizardView"
+             x:DataType="vm:NewSandboxWizardViewModel">
+
+  <UserControl.Resources>
+    <conv:HexColorToBrushConverter x:Key="HexToBrush" />
+  </UserControl.Resources>
+
+  <Border Width="520"
+          MaxWidth="560"
+          CornerRadius="12"
+          Background="{DynamicResource MainBgBrush}"
+          BorderBrush="{DynamicResource PopBorderBrush}"
+          BorderThickness="1"
+          BoxShadow="0 16 40 -8 #380F172A"
+          ClipToBounds="True">
+    <Grid RowDefinitions="Auto,*,Auto">
+      <!-- Wizard Header -->
+      <Border Grid.Row="0"
+              Padding="22,18,22,14"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <Grid ColumnDefinitions="*,Auto">
+          <TextBlock Grid.Column="0"
+                     Text="{Binding WizardTitle, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="17"
+                     FontWeight="SemiBold"
+                     VerticalAlignment="Center" />
+
+          <StackPanel Grid.Column="1"
+                      Orientation="Horizontal"
+                      Spacing="14"
+                      VerticalAlignment="Center">
+            <TextBlock Text="{Binding WizardStep1, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       FontWeight="SemiBold"
+                       Foreground="{DynamicResource AccentBrush}"
+                       IsVisible="{Binding IsStep1}" />
+            <TextBlock Text="{Binding WizardStep1, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       IsVisible="{Binding !IsStep1}" />
+
+            <TextBlock Text="{Binding WizardStep2, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       FontWeight="SemiBold"
+                       Foreground="{DynamicResource AccentBrush}"
+                       IsVisible="{Binding IsStep2}" />
+            <TextBlock Text="{Binding WizardStep2, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       IsVisible="{Binding !IsStep2}" />
+
+            <TextBlock Text="{Binding WizardStep3, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       FontWeight="SemiBold"
+                       Foreground="{DynamicResource AccentBrush}"
+                       IsVisible="{Binding IsStep3}" />
+            <TextBlock Text="{Binding WizardStep3, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       IsVisible="{Binding !IsStep3}" />
+          </StackPanel>
+        </Grid>
+      </Border>
+
+      <!-- Wizard Body -->
+      <Border Grid.Row="1" Padding="22,20" MinHeight="255">
+        <Panel>
+          <!-- STEP 1: BASICS -->
+          <StackPanel IsVisible="{Binding IsStep1}" Spacing="0">
+            <TextBlock Classes="WizLabel"
+                       Text="{Binding WizardNameLabel, Source={x:Static loc:Loc.Instance}}" />
+            <TextBox Classes="Field"
+                     PlaceholderText="{Binding DefaultNamePlaceholder}"
+                     Text="{Binding Name}"
+                     Margin="0,0,0,16" />
+
+            <TextBlock Classes="WizLabel"
+                       Text="{Binding WizardCloseBehaviorLabel, Source={x:Static loc:Loc.Instance}}" />
+            <Grid ColumnDefinitions="*,10,*" Margin="0,0,0,16">
+              <Button Grid.Column="0"
+                      Classes="ChoiceCard"
+                      Classes.Selected="{Binding IsAutoClean}"
+                      Command="{Binding SelectAutoCleanCommand}">
+                <StackPanel Spacing="3">
+                  <TextBlock Text="{Binding WizardAutoCleanTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13.5"
+                             FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding WizardAutoCleanDesc, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+              </Button>
+              <Button Grid.Column="2"
+                      Classes="ChoiceCard"
+                      Classes.Selected="{Binding IsKeepData}"
+                      Command="{Binding SelectKeepDataCommand}">
+                <StackPanel Spacing="3">
+                  <TextBlock Text="{Binding WizardKeepDataTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13.5"
+                             FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding WizardKeepDataDesc, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+              </Button>
+            </Grid>
+
+            <TextBlock Classes="WizLabel"
+                       Text="{Binding WizardStartingSystemLabel, Source={x:Static loc:Loc.Instance}}" />
+            <ComboBox Classes="SelectField"
+                      HorizontalAlignment="Stretch"
+                      ItemsSource="{Binding TemplateOptions}"
+                      SelectedItem="{Binding SelectedTemplate}">
+              <ComboBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:TemplateOptionItem">
+                  <TextBlock Text="{Binding DisplayName}" />
+                </DataTemplate>
+              </ComboBox.ItemTemplate>
+            </ComboBox>
+          </StackPanel>
+
+          <!-- STEP 2: ACCESS -->
+          <StackPanel IsVisible="{Binding IsStep2}" Spacing="0">
+            <TextBlock Classes="WizLabel"
+                       Text="{Binding WizardNetworkAccessLabel, Source={x:Static loc:Loc.Instance}}" />
+            <Grid RowDefinitions="Auto,10,Auto" ColumnDefinitions="*,10,*" Margin="0,0,0,16">
+              <Button Grid.Row="0" Grid.Column="0"
+                      Classes="ChoiceCard"
+                      Classes.Selected="{Binding IsNetOffline}"
+                      Command="{Binding SelectNetworkModeCommand}"
+                      CommandParameter="AirGapped">
+                <StackPanel Spacing="3">
+                  <TextBlock Text="{Binding WizardNetOfflineTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13.5"
+                             FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding WizardNetOfflineDesc, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+              </Button>
+
+              <Button Grid.Row="0" Grid.Column="2"
+                      Classes="ChoiceCard"
+                      Classes.Selected="{Binding IsNetInternet}"
+                      Command="{Binding SelectNetworkModeCommand}"
+                      CommandParameter="InternetOnly">
+                <StackPanel Spacing="3">
+                  <TextBlock Text="{Binding WizardNetInternetTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13.5"
+                             FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding WizardNetInternetDesc, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+              </Button>
+
+              <Button Grid.Row="2" Grid.Column="0"
+                      Classes="ChoiceCard"
+                      Classes.Selected="{Binding IsNetNat}"
+                      Command="{Binding SelectNetworkModeCommand}"
+                      CommandParameter="StandardNat">
+                <StackPanel Spacing="3">
+                  <TextBlock Text="{Binding WizardNetNatTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13.5"
+                             FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding WizardNetNatDesc, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+              </Button>
+
+              <Button Grid.Row="2" Grid.Column="2"
+                      Classes="ChoiceCard"
+                      Classes.Selected="{Binding IsNetBridge}"
+                      Command="{Binding SelectNetworkModeCommand}"
+                      CommandParameter="Transparent">
+                <StackPanel Spacing="3">
+                  <TextBlock Text="{Binding WizardNetBridgeTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13.5"
+                             FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding WizardNetBridgeDesc, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+              </Button>
+            </Grid>
+
+            <TextBlock Classes="WizLabel"
+                       Text="{Binding WizardClipboardLabel, Source={x:Static loc:Loc.Instance}}" />
+            <ComboBox Classes="SelectField"
+                      HorizontalAlignment="Stretch"
+                      ItemsSource="{Binding ClipboardOptions}"
+                      SelectedItem="{Binding SelectedClipboard}">
+              <ComboBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:ClipboardOptionItem">
+                  <TextBlock Text="{Binding Label}" />
+                </DataTemplate>
+              </ComboBox.ItemTemplate>
+            </ComboBox>
+          </StackPanel>
+
+          <!-- STEP 3: HARDWARE -->
+          <StackPanel IsVisible="{Binding IsStep3}" Spacing="0">
+            <TextBlock Classes="WizLabel"
+                       Text="{Binding WizardPerfProfileLabel, Source={x:Static loc:Loc.Instance}}" />
+            <Grid ColumnDefinitions="*,8,*,8,*" Margin="0,0,0,16">
+              <Button Grid.Column="0"
+                      Classes="ChoiceCard"
+                      Classes.Selected="{Binding IsLightweightProfile}"
+                      Command="{Binding SelectLightweightProfileCommand}"
+                      Padding="11,10">
+                <StackPanel Spacing="3">
+                  <TextBlock Text="{Binding WizardPerfLightTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13.5"
+                             FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding LightweightSpecText}"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                  <TextBlock Text="{Binding WizardProfileGpuIncluded, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="11"
+                             Foreground="{DynamicResource InkMutedBrush}" />
+                </StackPanel>
+              </Button>
+
+              <Button Grid.Column="2"
+                      Classes="ChoiceCard"
+                      Classes.Selected="{Binding IsBalancedProfile}"
+                      Command="{Binding SelectBalancedProfileCommand}"
+                      Padding="11,10">
+                <StackPanel Spacing="3">
+                  <TextBlock Text="{Binding WizardPerfBalancedTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13.5"
+                             FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding BalancedSpecText}"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                  <TextBlock Text="{Binding WizardProfileGpuIncluded, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="11"
+                             Foreground="{DynamicResource InkMutedBrush}" />
+                </StackPanel>
+              </Button>
+
+              <Button Grid.Column="4"
+                      Classes="ChoiceCard"
+                      Classes.Selected="{Binding IsPerformanceProfile}"
+                      Command="{Binding SelectPerformanceProfileCommand}"
+                      Padding="11,10">
+                <StackPanel Spacing="3">
+                  <TextBlock Text="{Binding WizardPerfHighTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13.5"
+                             FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding PerformanceSpecText}"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                  <TextBlock Text="{Binding WizardProfileGpuIncluded, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="11"
+                             Foreground="{DynamicResource InkMutedBrush}" />
+                </StackPanel>
+              </Button>
+            </Grid>
+
+            <TextBlock Classes="WizLabel"
+                       Text="{Binding WizardBorderColorLabel, Source={x:Static loc:Loc.Instance}}" />
+            <ItemsControl ItemsSource="{Binding ColorSwatches}" Margin="0,0,0,14">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <StackPanel Orientation="Horizontal" Spacing="9" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:ColorSwatchItem">
+                  <Button Classes="SwatchBtn"
+                          Classes.Selected="{Binding IsSelected}"
+                          Command="{Binding $parent[UserControl].((vm:NewSandboxWizardViewModel)DataContext).SelectBorderSwatchCommand}"
+                          CommandParameter="{Binding Hex}">
+                    <Border Width="18"
+                            Height="18"
+                            CornerRadius="9"
+                            Background="{Binding Hex, Converter={StaticResource HexToBrush}}" />
+                  </Button>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+
+            <!-- Clean Hairline Key-Value Configuration Summary Box -->
+            <Border Background="{DynamicResource SubtleBgBrush}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="13,2">
+              <StackPanel Spacing="0">
+                <Border Padding="0,8"
+                        BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="0,0,0,1">
+                  <Grid ColumnDefinitions="Auto,*">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding WizardSummaryNameLabel, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkMutedBrush}"
+                               VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding SummaryName}"
+                               FontSize="12.5"
+                               FontWeight="Medium"
+                               HorizontalAlignment="Right"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+
+                <Border Padding="0,8"
+                        BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="0,0,0,1">
+                  <Grid ColumnDefinitions="Auto,*">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding WizardSummaryLifecycleLabel, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkMutedBrush}"
+                               VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding SummaryLifecycle}"
+                               FontSize="12.5"
+                               FontWeight="Medium"
+                               HorizontalAlignment="Right"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+
+                <Border Padding="0,8"
+                        BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="0,0,0,1">
+                  <Grid ColumnDefinitions="Auto,*">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding WizardSummaryNetworkLabel, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkMutedBrush}"
+                               VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding SummaryNetwork}"
+                               FontSize="12.5"
+                               FontWeight="Medium"
+                               HorizontalAlignment="Right"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+
+                <Border Padding="0,8">
+                  <Grid ColumnDefinitions="Auto,*">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding WizardSummaryResourcesLabel, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkMutedBrush}"
+                               VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding SummaryResources}"
+                               FontSize="12.5"
+                               FontWeight="Medium"
+                               HorizontalAlignment="Right"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </Panel>
+      </Border>
+
+      <!-- Wizard Footer -->
+      <Border Grid.Row="2"
+              Padding="22,14"
+              CornerRadius="0,0,11,11"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,0">
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <Button Grid.Column="0"
+                  Classes="BtnQuiet"
+                  Command="{Binding CancelCommand}"
+                  Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+
+          <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
+            <Button Classes="BtnSecondary"
+                    IsVisible="{Binding CanGoBack}"
+                    Command="{Binding PreviousStepCommand}"
+                    Content="{Binding WizardBack, Source={x:Static loc:Loc.Instance}}" />
+            <Button Classes="BtnPrimary"
+                    IsVisible="{Binding IsNotFinalStep}"
+                    Command="{Binding NextStepCommand}"
+                    Content="{Binding WizardContinue, Source={x:Static loc:Loc.Instance}}" />
+            <Button Classes="BtnSecondary"
+                    IsVisible="{Binding IsStep3}"
+                    Command="{Binding CreateOnlyCommand}"
+                    Content="{Binding WizardCreate, Source={x:Static loc:Loc.Instance}}" />
+            <Button Classes="BtnPrimary"
+                    IsVisible="{Binding IsStep3}"
+                    Command="{Binding CreateAndLaunchCommand}"
+                    Content="{Binding WizardCreateAndLaunch, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+        </Grid>
+      </Border>
+    </Grid>
+  </Border>
+</UserControl>

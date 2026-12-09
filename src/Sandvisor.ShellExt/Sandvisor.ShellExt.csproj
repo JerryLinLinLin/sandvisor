@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <IsAotCompatible>true</IsAotCompatible>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Sandvisor.ShellExt</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="..\Sandvisor.Core\Localization\Locales\en-US.json" Link="Locales\en-US.json" />
+    <EmbeddedResource Include="..\Sandvisor.Core\Localization\Locales\zh-CN.json" Link="Locales\zh-CN.json" />
+  </ItemGroup>
+</Project>

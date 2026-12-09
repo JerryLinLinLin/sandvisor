@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="128" height="128" role="img" aria-label="Sandvisor">
+  <rect x="0" y="0" width="48" height="48" rx="12" fill="#0066CC" />
+  <path d="M24,10 L36.5,17.2 L36.5,23 L24,30.2 L11.5,23 L11.5,17.2 Z" fill="#FFFFFF" />
+  <path d="M11.5,27.2 L22.2,33.4 L22.2,38.2 L11.5,32 Z" fill="#FFFFFF" fill-opacity="0.72" />
+  <path d="M36.5,27.2 L25.8,33.4 L25.8,38.2 L36.5,32 Z" fill="#FFFFFF" fill-opacity="0.48" />
+</svg>

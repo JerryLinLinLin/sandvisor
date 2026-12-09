@@ -1,0 +1,28 @@
+name: Feature Request
+description: Suggest a capability or workflow improvement for Sandvisor
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What scenario or limitation are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Briefly describe how you would expect this to work.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context (Optional)
+      description: Screenshots, mockups, or references to related tools or issues.
+    validations:
+      required: false

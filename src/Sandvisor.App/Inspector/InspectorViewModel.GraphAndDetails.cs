@@ -1,0 +1,739 @@
+using System.Globalization;
+using System.Text;
+using Sandvisor.App.Controls;
+using Sandvisor.App.Localization;
+using Sandvisor.Core.Models;
+
+namespace Sandvisor.App.ViewModels;
+
+public sealed partial class InspectorViewModel
+{
+    public void SelectGraphNode(BehaviorGraphNode? node)
+    {
+        SelectedGraphNodeId = node?.Id;
+        _highlightedRowKey = null;
+        if (node is null)
+        {
+            CloseDetailDrawer();
+            return;
+        }
+
+        switch (node.Payload)
+        {
+            case TelemetryProcessRecord proc:
+                OpenProcessDetail(proc, setGraphSelection: true);
+                break;
+
+            case TelemetryFileEvent file:
+                OpenFileDetail(file, setGraphSelection: true);
+                break;
+
+            case TelemetryRegistryEvent reg:
+                OpenRegistryDetail(reg, setGraphSelection: true);
+                break;
+
+            case TelemetryNetworkEvent net:
+                OpenNetworkDetail(net, setGraphSelection: true);
+                break;
+
+            default:
+                CloseDetailDrawer();
+                break;
+        }
+    }
+
+    private void RebuildGraphModel()
+    {
+        if (_summary is null)
+        {
+            GraphModel = BehaviorGraphModel.Empty;
+            return;
+        }
+
+        List<BehaviorGraphNode> nodes = [];
+        List<BehaviorGraphEdge> edges = [];
+        HashSet<string> includedIds = new(StringComparer.Ordinal);
+        Dictionary<int, string> procNodeIdByPid = [];
+        Dictionary<int, TelemetryProcessRecord> preferredProcByPid = [];
+        Dictionary<ulong, string> procNodeIdByStartKey = [];
+        string? fallbackRootId = null;
+
+        // 1. Processes
+        if (ShowGraphProcesses)
+        {
+            int maxProcs = Math.Min(_summary.GraphProcesses.Count, 12);
+            for (int i = 0; i < maxProcs; i++)
+            {
+                TelemetryProcessRecord proc = _summary.GraphProcesses[i];
+                string id = GetProcessItemKey(proc);
+                if (!includedIds.Add(id))
+                {
+                    continue;
+                }
+
+                if (!preferredProcByPid.TryGetValue(proc.ProcessId, out TelemetryProcessRecord? existingForPid)
+                    || (proc.IsAlive && !existingForPid.IsAlive)
+                    || (proc.IsAlive == existingForPid.IsAlive && proc.StartedAtUtc >= existingForPid.StartedAtUtc))
+                {
+                    preferredProcByPid[proc.ProcessId] = proc;
+                    procNodeIdByPid[proc.ProcessId] = id;
+                }
+
+                if (proc.ProcessStartKey != 0)
+                {
+                    procNodeIdByStartKey[proc.ProcessStartKey] = id;
+                }
+
+                if (fallbackRootId is null || proc.IsTrackedRoot)
+                {
+                    fallbackRootId = id;
+                }
+
+                bool isSuspiciousCreation =
+                    string.Equals(proc.CreationMethod, "RemoteThread", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(proc.CreationMethod, "PpidSpoofed", StringComparison.OrdinalIgnoreCase);
+
+                bool isWarnCreation =
+                    string.Equals(proc.CreationMethod, "Wmi", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(proc.CreationMethod, "ScheduledTask", StringComparison.OrdinalIgnoreCase);
+
+                int nodeSeed = proc.ProcessStartKey != 0
+                    ? HashCode.Combine(proc.ProcessId, proc.ProcessStartKey)
+                    : HashCode.Combine(proc.ProcessId, proc.StartedAtUtc.UtcTicks);
+
+                nodes.Add(CreateGraphNode(
+                    id: id,
+                    kind: BehaviorGraphNodeKind.Process,
+                    label: proc.ImageName,
+                    subLabel: $"PID {proc.ProcessId}",
+                    isRoot: proc.IsTrackedRoot,
+                    isWarning: isWarnCreation,
+                    isDanger: isSuspiciousCreation,
+                    payload: proc,
+                    seed: nodeSeed));
+            }
+
+            for (int i = 0; i < maxProcs; i++)
+            {
+                TelemetryProcessRecord proc = _summary.GraphProcesses[i];
+                string childNodeId = GetProcessItemKey(proc);
+                if (!includedIds.Contains(childNodeId))
+                {
+                    continue;
+                }
+
+                string? parentNodeId = null;
+                if (proc.ParentProcessStartKey != 0
+                    && proc.ParentProcessStartKey != proc.ProcessStartKey
+                    && procNodeIdByStartKey.TryGetValue(proc.ParentProcessStartKey, out string? pskParent))
+                {
+                    parentNodeId = pskParent;
+                }
+                else if (proc.ParentProcessId > 0
+                    && proc.ParentProcessId != proc.ProcessId
+                    && procNodeIdByPid.TryGetValue(proc.ParentProcessId, out string? pidParent))
+                {
+                    parentNodeId = pidParent;
+                }
+
+                if (parentNodeId is not null && !string.Equals(parentNodeId, childNodeId, StringComparison.Ordinal))
+                {
+                    edges.Add(new BehaviorGraphEdge
+                    {
+                        SourceId = parentNodeId,
+                        TargetId = childNodeId,
+                    });
+                }
+            }
+        }
+
+        // 2. Files (pre-prioritized by SQLite summary)
+        if (ShowGraphFiles && _summary.GraphFiles.Count > 0)
+        {
+            int maxFiles = Math.Min(_summary.GraphFiles.Count, 5);
+            for (int i = 0; i < maxFiles; i++)
+            {
+                TelemetryFileEvent file = _summary.GraphFiles[i];
+                string id = $"file:{file.Sequence}";
+                if (!includedIds.Add(id))
+                {
+                    continue;
+                }
+
+                string leaf = Path.GetFileName(file.Path);
+                if (string.IsNullOrWhiteSpace(leaf))
+                {
+                    leaf = file.Path;
+                }
+
+                bool isDeleted = string.Equals(file.Action, "Deleted", StringComparison.OrdinalIgnoreCase);
+                nodes.Add(CreateGraphNode(
+                    id: id,
+                    kind: BehaviorGraphNodeKind.File,
+                    label: leaf,
+                    subLabel: FormatFileAction(file.Action),
+                    isRoot: false,
+                    isWarning: false,
+                    isDanger: isDeleted,
+                    payload: file,
+                    seed: (int)(file.Sequence * 31)));
+
+                if (TryResolveOwnerProcess(procNodeIdByPid, file.ProcessId, fallbackRootId, out string ownerId))
+                {
+                    edges.Add(new BehaviorGraphEdge
+                    {
+                        SourceId = ownerId,
+                        TargetId = id,
+                        IsDanger = isDeleted,
+                    });
+                }
+            }
+        }
+
+        // 3. Registry (pre-prioritized by SQLite summary)
+        if (ShowGraphRegistry && _summary.GraphRegistry.Count > 0)
+        {
+            int maxReg = Math.Min(_summary.GraphRegistry.Count, 4);
+            for (int i = 0; i < maxReg; i++)
+            {
+                TelemetryRegistryEvent reg = _summary.GraphRegistry[i];
+                string id = $"reg:{reg.Sequence}";
+                if (!includedIds.Add(id))
+                {
+                    continue;
+                }
+
+                string label = !string.IsNullOrWhiteSpace(reg.ValueName)
+                    ? reg.ValueName
+                    : ExtractLastPathSegment(reg.KeyPath);
+
+                nodes.Add(CreateGraphNode(
+                    id: id,
+                    kind: BehaviorGraphNodeKind.Registry,
+                    label: label,
+                    subLabel: reg.IsPersistence ? Loc.Instance.InspectorPersistenceTag : FormatRegistryAction(reg.Action),
+                    isRoot: false,
+                    isWarning: reg.IsPersistence,
+                    isDanger: false,
+                    payload: reg,
+                    seed: (int)(reg.Sequence * 47)));
+
+                if (TryResolveOwnerProcess(procNodeIdByPid, reg.ProcessId, fallbackRootId, out string ownerId))
+                {
+                    edges.Add(new BehaviorGraphEdge
+                    {
+                        SourceId = ownerId,
+                        TargetId = id,
+                        IsWarning = reg.IsPersistence,
+                    });
+                }
+            }
+        }
+
+        // 4. Network (pre-prioritized by SQLite summary)
+        if (ShowGraphNetwork && _summary.GraphNetwork.Count > 0)
+        {
+            int maxNet = Math.Min(_summary.GraphNetwork.Count, 5);
+            for (int i = 0; i < maxNet; i++)
+            {
+                TelemetryNetworkEvent net = _summary.GraphNetwork[i];
+                string id = $"net:{net.Sequence}";
+                if (!includedIds.Add(id))
+                {
+                    continue;
+                }
+
+                string label = !string.IsNullOrWhiteSpace(net.DomainName)
+                    ? net.DomainName
+                    : $"{net.RemoteEndpoint}:{net.RemotePort}";
+
+                nodes.Add(CreateGraphNode(
+                    id: id,
+                    kind: BehaviorGraphNodeKind.Network,
+                    label: label,
+                    subLabel: $"{net.Protocol}:{net.RemotePort}",
+                    isRoot: false,
+                    isWarning: false,
+                    isDanger: net.IsBlocked,
+                    payload: net,
+                    seed: (int)(net.Sequence * 59)));
+
+                if (TryResolveOwnerProcess(procNodeIdByPid, net.ProcessId, fallbackRootId, out string ownerId))
+                {
+                    edges.Add(new BehaviorGraphEdge
+                    {
+                        SourceId = ownerId,
+                        TargetId = id,
+                        IsDanger = net.IsBlocked,
+                    });
+                }
+            }
+        }
+
+        GraphModel = new BehaviorGraphModel
+        {
+            Nodes = nodes,
+            Edges = edges,
+        };
+    }
+
+    // ---------- Detail Drawer Builders ----------
+
+    private void OpenProcessDetail(TelemetryProcessRecord proc, bool setGraphSelection)
+    {
+        string key = GetProcessItemKey(proc);
+        _selectedDetailSourceRecord = proc;
+        List<InspectorDetailField> fields =
+        [
+            new(Loc.Instance.InspectorColPid, proc.ProcessId.ToString(CultureInfo.InvariantCulture), IsMonospace: true),
+            new(Loc.Instance.InspectorColParentPid, proc.ParentProcessId > 0 ? proc.ParentProcessId.ToString(CultureInfo.InvariantCulture) : "—", IsMonospace: true),
+            new(Loc.Instance.InspectorColStatus, proc.IsAlive
+                ? Loc.Instance.InspectorProcessRunning
+                : proc.ExitCode.HasValue
+                    ? Loc.FormatApp("Inspector.ProcessExitedCodeFormat", proc.ExitCode.Value)
+                    : Loc.Instance.InspectorProcessExited),
+            new(Loc.Instance.InspectorColStartedAt, proc.StartedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), IsMonospace: true),
+        ];
+
+        string creationMethodLabel = FormatCreationMethod(proc.CreationMethod);
+        if (!string.IsNullOrEmpty(creationMethodLabel))
+        {
+            fields.Add(new(Loc.Instance.InspectorDetailCreationMethodLabel, creationMethodLabel));
+        }
+
+        if (proc.CreatorProcessId > 0)
+        {
+            fields.Add(new(
+                Loc.Instance.InspectorDetailCreatorPidLabel,
+                proc.CreatorProcessId.ToString(CultureInfo.InvariantCulture),
+                IsMonospace: true));
+        }
+
+        if (proc.ExitedAtUtc.HasValue)
+        {
+            fields.Add(new(
+                Loc.Instance.InspectorDetailExitedAtLabel,
+                proc.ExitedAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
+                IsMonospace: true));
+        }
+
+        var monoSb = new StringBuilder();
+        if (!string.IsNullOrWhiteSpace(proc.ImagePath))
+        {
+            monoSb.AppendLine(proc.ImagePath);
+        }
+
+        if (!string.IsNullOrWhiteSpace(proc.CommandLine))
+        {
+            if (monoSb.Length > 0)
+            {
+                monoSb.AppendLine();
+            }
+
+            monoSb.Append(proc.CommandLine);
+        }
+
+        SelectedGraphNodeId = setGraphSelection ? key : null;
+        SelectedDetail = new InspectorDetailViewModel
+        {
+            Kind = BehaviorGraphNodeKind.Process,
+            ItemKey = key,
+            HeaderTitle = Loc.Instance.InspectorDetailProcessTitle,
+            Title = proc.ImageName,
+            HeaderIcon = IconKind.Activity,
+            IsIconActive = proc.IsAlive,
+            Metadata = fields,
+            MonospaceLabel = string.IsNullOrWhiteSpace(proc.CommandLine)
+                ? Loc.Instance.InspectorDetailImagePathLabel
+                : Loc.Instance.InspectorDetailCommandLineLabel,
+            MonospaceText = monoSb.ToString().Trim(),
+            CanDumpMemory = proc.IsAlive && IsSelectedRunning,
+            TargetProcessId = proc.ProcessId,
+            TargetProcessName = proc.ImageName,
+        };
+
+        UpdateRowSelectionFlags();
+    }
+
+    private void MergeProcessImagePaths(
+        IReadOnlyDictionary<int, string>? byPid,
+        IReadOnlyList<TelemetryProcessRecord>? processes)
+    {
+        if (byPid is not null)
+        {
+            foreach (KeyValuePair<int, string> pair in byPid)
+            {
+                if (pair.Key > 0 && !string.IsNullOrWhiteSpace(pair.Value))
+                {
+                    _processImagePathsByPid[pair.Key] = pair.Value.Trim();
+                }
+            }
+        }
+
+        if (processes is not null)
+        {
+            for (int i = 0; i < processes.Count; i++)
+            {
+                TelemetryProcessRecord proc = processes[i];
+                if (proc.ProcessId > 0 && !string.IsNullOrWhiteSpace(proc.ImagePath))
+                {
+                    _processImagePathsByPid[proc.ProcessId] = proc.ImagePath.Trim();
+                }
+            }
+        }
+    }
+
+    private string? ResolveProcessImagePath(int processId)
+    {
+        if (processId <= 0)
+        {
+            return null;
+        }
+
+        return _processImagePathsByPid.TryGetValue(processId, out string? path) ? path : null;
+    }
+
+    private void OpenArtifactDetail(TelemetryArtifactRecord artifact)
+    {
+        _selectedDetailSourceRecord = artifact;
+        List<InspectorDetailField> fields =
+        [
+            new(Loc.Instance.InspectorColAction, FormatFileAction(artifact.InitialAction)),
+            new(Loc.Instance.InspectorColLastWrite, artifact.LastWriteUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), IsMonospace: true),
+            new(Loc.Instance.InspectorColSourceProcess, FormatSourceProcess(artifact.ProcessName, artifact.ProcessId, artifact.Source)),
+        ];
+
+        string? artifactProcessPath = ResolveProcessImagePath(artifact.ProcessId);
+        if (!string.IsNullOrWhiteSpace(artifactProcessPath))
+        {
+            fields.Add(new(Loc.Instance.InspectorDetailProcessPathLabel, artifactProcessPath, IsMonospace: true));
+        }
+
+        fields.Add(new(Loc.Instance.InspectorColSize, artifact.SizeBytes > 0 ? FormatByteSize(artifact.SizeBytes) : "—", IsMonospace: true));
+        fields.Add(new(Loc.Instance.InspectorColArtifact, artifact.CanExtract ? Loc.Instance.InspectorArtifactExtractable : Loc.Instance.InspectorArtifactUnavailable));
+
+        var monoSb = new StringBuilder(artifact.NormalizedPath);
+        if (!string.IsNullOrWhiteSpace(artifact.Sha256))
+        {
+            monoSb.AppendLine();
+            monoSb.AppendLine();
+            monoSb.Append("SHA-256: ").Append(artifact.Sha256);
+        }
+
+        SelectedGraphNodeId = null;
+        SelectedDetail = new InspectorDetailViewModel
+        {
+            Kind = BehaviorGraphNodeKind.File,
+            ItemKey = artifact.ItemKey,
+            HeaderTitle = Loc.Instance.InspectorDetailArtifactTitle,
+            Title = artifact.FileName,
+            HeaderIcon = IconKind.File,
+            Metadata = fields,
+            MonospaceLabel = Loc.Instance.InspectorDetailPathAndHashLabel,
+            MonospaceText = monoSb.ToString(),
+            CanExtractArtifact = artifact.CanExtract,
+            TargetGuestPath = artifact.NormalizedPath,
+        };
+
+        UpdateRowSelectionFlags();
+    }
+
+    private void OpenFileDetail(TelemetryFileEvent file, bool setGraphSelection)
+    {
+        string key = $"file:{file.Sequence}";
+        _selectedDetailSourceRecord = file;
+        bool isDeleted = string.Equals(file.Action, "Deleted", StringComparison.OrdinalIgnoreCase);
+
+        List<InspectorDetailField> fields =
+        [
+            new(Loc.Instance.InspectorColAction, FormatFileAction(file.Action)),
+            new(Loc.Instance.InspectorColTime, file.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), IsMonospace: true),
+            new(Loc.Instance.InspectorColSourceProcess, FormatSourceProcess(file.ProcessName, file.ProcessId, file.Source)),
+        ];
+
+        string? fileProcessPath = ResolveProcessImagePath(file.ProcessId);
+        if (!string.IsNullOrWhiteSpace(fileProcessPath))
+        {
+            fields.Add(new(Loc.Instance.InspectorDetailProcessPathLabel, fileProcessPath, IsMonospace: true));
+        }
+
+        fields.Add(new(Loc.Instance.InspectorColSize, file.SizeBytes > 0 ? FormatByteSize(file.SizeBytes) : "—", IsMonospace: true));
+        fields.Add(new(Loc.Instance.InspectorColArtifact, file.CanExtract ? Loc.Instance.InspectorArtifactExtractable : Loc.Instance.InspectorArtifactUnavailable));
+
+        var monoSb = new StringBuilder(file.Path);
+        if (!string.IsNullOrWhiteSpace(file.Sha256))
+        {
+            monoSb.AppendLine();
+            monoSb.AppendLine();
+            monoSb.Append("SHA-256: ").Append(file.Sha256);
+        }
+
+        string title = Path.GetFileName(file.Path);
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            title = file.Path;
+        }
+
+        SelectedGraphNodeId = setGraphSelection ? key : null;
+        SelectedDetail = new InspectorDetailViewModel
+        {
+            Kind = BehaviorGraphNodeKind.File,
+            ItemKey = key,
+            HeaderTitle = Loc.Instance.InspectorDetailFileTitle,
+            Title = title,
+            HeaderIcon = IconKind.File,
+            IsIconError = isDeleted,
+            Metadata = fields,
+            MonospaceLabel = Loc.Instance.InspectorDetailPathAndHashLabel,
+            MonospaceText = monoSb.ToString(),
+            CanExtractArtifact = file.CanExtract,
+            TargetGuestPath = file.Path,
+        };
+
+        UpdateRowSelectionFlags();
+    }
+
+    private void OpenRegistryDetail(TelemetryRegistryEvent reg, bool setGraphSelection)
+    {
+        string key = $"reg:{reg.Sequence}";
+        _selectedDetailSourceRecord = reg;
+        List<InspectorDetailField> fields =
+        [
+            new(Loc.Instance.InspectorColAction, FormatRegistryAction(reg.Action)),
+            new(Loc.Instance.InspectorColTime, reg.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), IsMonospace: true),
+            new(Loc.Instance.InspectorColSourceProcess, FormatSourceProcess(reg.ProcessName, reg.ProcessId, reg.Source)),
+        ];
+
+        string? regProcessPath = ResolveProcessImagePath(reg.ProcessId);
+        if (!string.IsNullOrWhiteSpace(regProcessPath))
+        {
+            fields.Add(new(Loc.Instance.InspectorDetailProcessPathLabel, regProcessPath, IsMonospace: true));
+        }
+
+        if (!string.IsNullOrWhiteSpace(reg.ValueName))
+        {
+            fields.Add(new(Loc.Instance.InspectorDetailValueNameLabel, reg.ValueName, IsMonospace: true));
+        }
+
+        if (reg.IsPersistence)
+        {
+            fields.Add(new(Loc.Instance.InspectorColStatus, Loc.Instance.InspectorFilterPersistence));
+        }
+
+        var monoSb = new StringBuilder(reg.KeyPath);
+        if (!string.IsNullOrWhiteSpace(reg.ValueName))
+        {
+            monoSb.Append('\\').Append(reg.ValueName);
+        }
+
+        if (!string.IsNullOrWhiteSpace(reg.ValueData))
+        {
+            monoSb.AppendLine();
+            monoSb.AppendLine();
+            monoSb.Append(reg.ValueData);
+        }
+
+        string title = !string.IsNullOrWhiteSpace(reg.ValueName)
+            ? reg.ValueName
+            : ExtractLastPathSegment(reg.KeyPath);
+
+        SelectedGraphNodeId = setGraphSelection ? key : null;
+        SelectedDetail = new InspectorDetailViewModel
+        {
+            Kind = BehaviorGraphNodeKind.Registry,
+            ItemKey = key,
+            HeaderTitle = Loc.Instance.InspectorDetailRegistryTitle,
+            Title = title,
+            HeaderIcon = IconKind.Lock,
+            IsIconWarn = reg.IsPersistence,
+            Metadata = fields,
+            MonospaceLabel = Loc.Instance.InspectorDetailRegistryValueLabel,
+            MonospaceText = monoSb.ToString(),
+        };
+
+        UpdateRowSelectionFlags();
+    }
+
+    private void OpenNetworkDetail(TelemetryNetworkEvent net, bool setGraphSelection)
+    {
+        string key = $"net:{net.Sequence}";
+        _selectedDetailSourceRecord = net;
+        List<InspectorDetailField> fields =
+        [
+            new(Loc.Instance.InspectorColProtocol, net.Protocol, IsMonospace: true),
+            new(Loc.Instance.InspectorColTime, net.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), IsMonospace: true),
+            new(Loc.Instance.InspectorColStatus, net.IsBlocked ? Loc.Instance.InspectorNetworkBlocked : Loc.Instance.InspectorNetworkAllowed),
+            new(Loc.Instance.InspectorDetailPortLabel, net.RemotePort.ToString(CultureInfo.InvariantCulture), IsMonospace: true),
+            new(Loc.Instance.InspectorColSourceProcess, FormatSourceProcess(net.ProcessName, net.ProcessId, net.Source)),
+        ];
+
+        string? netProcessPath = ResolveProcessImagePath(net.ProcessId);
+        if (!string.IsNullOrWhiteSpace(netProcessPath))
+        {
+            fields.Add(new(Loc.Instance.InspectorDetailProcessPathLabel, netProcessPath, IsMonospace: true));
+        }
+
+        if (!string.IsNullOrWhiteSpace(net.DomainName))
+        {
+            fields.Add(new(Loc.Instance.InspectorDetailDomainLabel, net.DomainName, IsMonospace: true));
+        }
+
+        if (net.BytesSent > 0)
+        {
+            fields.Add(new(Loc.Instance.InspectorDetailBytesSentLabel, FormatByteSize(net.BytesSent), IsMonospace: true));
+        }
+
+        string title = !string.IsNullOrWhiteSpace(net.DomainName)
+            ? $"{net.DomainName}:{net.RemotePort}"
+            : $"{net.RemoteEndpoint}:{net.RemotePort}";
+
+        var monoSb = new StringBuilder();
+        monoSb.Append(net.Protocol).Append("  ").Append(net.RemoteEndpoint).Append(':').Append(net.RemotePort);
+        if (!string.IsNullOrWhiteSpace(net.DomainName))
+        {
+            monoSb.AppendLine();
+            monoSb.Append(net.DomainName);
+        }
+
+        SelectedGraphNodeId = setGraphSelection ? key : null;
+        SelectedDetail = new InspectorDetailViewModel
+        {
+            Kind = BehaviorGraphNodeKind.Network,
+            ItemKey = key,
+            HeaderTitle = Loc.Instance.InspectorDetailNetworkTitle,
+            Title = title,
+            HeaderIcon = IconKind.Globe,
+            IsIconError = net.IsBlocked,
+            Metadata = fields,
+            MonospaceLabel = Loc.Instance.InspectorDetailEndpointLabel,
+            MonospaceText = monoSb.ToString(),
+        };
+
+        UpdateRowSelectionFlags();
+    }
+
+    private void RebuildSelectedDetailIfOpen()
+    {
+        if (SelectedDetail is null || _selectedDetailSourceRecord is null)
+        {
+            return;
+        }
+
+        bool isGraph = SelectedTab == InspectorTab.Graph;
+        switch (_selectedDetailSourceRecord)
+        {
+            case TelemetryProcessRecord proc:
+                OpenProcessDetail(proc, setGraphSelection: isGraph);
+                break;
+
+            case TelemetryArtifactRecord artifact:
+                OpenArtifactDetail(artifact);
+                break;
+
+            case TelemetryFileEvent file:
+                OpenFileDetail(file, setGraphSelection: isGraph);
+                break;
+
+            case TelemetryRegistryEvent reg:
+                OpenRegistryDetail(reg, setGraphSelection: isGraph);
+                break;
+
+            case TelemetryNetworkEvent net:
+                OpenNetworkDetail(net, setGraphSelection: isGraph);
+                break;
+        }
+    }
+
+    private void UpdateRowSelectionFlags()
+    {
+        string? key = SelectedDetail?.ItemKey ?? _highlightedRowKey;
+        for (int i = 0; i < PagedProcesses.Count; i++)
+        {
+            PagedProcesses[i].IsSelected = string.Equals(PagedProcesses[i].NodeKey, key, StringComparison.Ordinal);
+        }
+
+        for (int i = 0; i < PagedArtifacts.Count; i++)
+        {
+            PagedArtifacts[i].IsSelected = string.Equals(PagedArtifacts[i].ItemKey, key, StringComparison.Ordinal);
+        }
+
+        for (int i = 0; i < PagedFiles.Count; i++)
+        {
+            PagedFiles[i].IsSelected = string.Equals($"file:{PagedFiles[i].Sequence}", key, StringComparison.Ordinal);
+        }
+
+        for (int i = 0; i < PagedRegistry.Count; i++)
+        {
+            PagedRegistry[i].IsSelected = string.Equals($"reg:{PagedRegistry[i].Sequence}", key, StringComparison.Ordinal);
+        }
+
+        for (int i = 0; i < PagedNetwork.Count; i++)
+        {
+            PagedNetwork[i].IsSelected = string.Equals($"net:{PagedNetwork[i].Sequence}", key, StringComparison.Ordinal);
+        }
+    }
+
+    private static BehaviorGraphNode CreateGraphNode(
+        string id,
+        BehaviorGraphNodeKind kind,
+        string label,
+        string? subLabel,
+        bool isRoot,
+        bool isWarning,
+        bool isDanger,
+        object payload,
+        int seed)
+    {
+        int s = Math.Abs(seed == 0 ? 17 : seed);
+        return new BehaviorGraphNode
+        {
+            Id = id,
+            Kind = kind,
+            Label = label,
+            SubLabel = subLabel,
+            IsRoot = isRoot,
+            IsWarning = isWarning,
+            IsDanger = isDanger,
+            Payload = payload,
+            FloatPhaseX = (s % 628) / 100.0,
+            FloatPhaseY = ((s * 7) % 628) / 100.0,
+            FloatSpeedX = 0.65 + ((s % 50) / 100.0),
+            FloatSpeedY = 0.55 + (((s * 3) % 50) / 100.0),
+        };
+    }
+
+    private static bool TryResolveOwnerProcess(
+        Dictionary<int, string> procNodeIdByPid,
+        int pid,
+        string? fallbackRootId,
+        out string ownerId)
+    {
+        if (procNodeIdByPid.TryGetValue(pid, out string? found))
+        {
+            ownerId = found;
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(fallbackRootId))
+        {
+            ownerId = fallbackRootId;
+            return true;
+        }
+
+        ownerId = string.Empty;
+        return false;
+    }
+
+    private static string ExtractLastPathSegment(string keyPath)
+    {
+        if (string.IsNullOrWhiteSpace(keyPath))
+        {
+            return string.Empty;
+        }
+
+        int idx = keyPath.LastIndexOf('\\');
+        return idx >= 0 && idx < keyPath.Length - 1
+            ? keyPath[(idx + 1)..]
+            : keyPath;
+    }
+}

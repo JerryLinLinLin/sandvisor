@@ -1,0 +1,32 @@
+# .NET / Visual Studio / Rider
+bin/
+obj/
+*.user
+*.suo
+*.cache
+.vs/
+.idea/
+*.DotSettings.user
+TestResults/
+artifacts/
+
+# Virtualization artifacts & OS images (never commit large disk images)
+*.vhdx
+*.vhd
+*.iso
+*.wim
+*.esd
+*.vmgs
+*.vmrs
+
+# Secrets & local machine overrides
+.env
+.env.*
+*.pfx
+*.snk
+.claude/settings.local.json
+
+# OS noise
+Thumbs.db
+Desktop.ini
+.DS_Store

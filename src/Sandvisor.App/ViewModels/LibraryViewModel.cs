@@ -1,0 +1,1062 @@
+using System.Collections.ObjectModel;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using Sandvisor.App.Localization;
+using Sandvisor.App.Services;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+
+namespace Sandvisor.App.ViewModels;
+
+public sealed partial class LibraryViewModel : ObservableObject, IDisposable
+{
+    private readonly ISandvisorBackendClient _backend;
+    private readonly Func<Task> _refreshStateAsync;
+    private readonly Func<RunningSandboxInfo, DeviceRedirectionSettings, CancellationToken, Task<bool>> _attachRailAsync;
+    private readonly Func<RunningSandboxInfo, DeviceRedirectionSettings> _resolveRedirection;
+    private readonly Action<string, string> _showToast;
+    private readonly Action<string> _showErrorDialog;
+    private readonly Action<ModalDialogViewModel> _showDialog;
+    private readonly Action _closeDialog;
+
+    private CancellationTokenSource? _buildPollCts;
+    private BuildProgressInfo? _lastBuildProgress;
+
+    public LibraryViewModel(
+        ISandvisorBackendClient backend,
+        Func<Task> refreshStateAsync,
+        Func<RunningSandboxInfo, DeviceRedirectionSettings, CancellationToken, Task<bool>> attachRailAsync,
+        Func<RunningSandboxInfo, DeviceRedirectionSettings> resolveRedirection,
+        Action<string, string> showToast,
+        Action<string> showErrorDialog,
+        Action<ModalDialogViewModel> showDialog,
+        Action closeDialog)
+    {
+        _backend = backend;
+        _refreshStateAsync = refreshStateAsync;
+        _attachRailAsync = attachRailAsync;
+        _resolveRedirection = resolveRedirection;
+        _showToast = showToast;
+        _showErrorDialog = showErrorDialog;
+        _showDialog = showDialog;
+        _closeDialog = closeDialog;
+
+        NewTemplateName = string.Empty;
+        NewTemplateDescription = string.Empty;
+        IsoPath = string.Empty;
+        NewImageName = string.Empty;
+        BuildProgressStage = string.Empty;
+    }
+
+    public event Action? ActivityStatusChanged;
+
+    public ObservableCollection<TemplateItemViewModel> Templates { get; } = [];
+
+    public ObservableCollection<BaseImageItemViewModel> BaseImages { get; } = [];
+
+    public ObservableCollection<IsoEditionItemViewModel> IsoEditions { get; } = [];
+
+    public ObservableCollection<OnboardingBuildStepItem> BuildSteps { get; } = [];
+
+    public bool HasBuildSteps => BuildSteps.Count > 0;
+
+    public bool HasTemplates => Templates.Count > 0;
+
+    public bool HasNoTemplates => Templates.Count == 0;
+
+    public bool HasBaseImages => BaseImages.Count > 0;
+
+    public bool HasNoBaseImages => BaseImages.Count == 0;
+
+    public bool HasEditions => IsoEditions.Count > 0;
+
+    public string NewTemplateNamePlaceholder => Loc.FormatApp("Library.DefaultTemplateNameFormat", Templates.Count + 1);
+
+    public string NewImageNamePlaceholder => ResolveDefaultBaseImageName(IsoEditions, BaseImages);
+
+    internal static string ResolveDefaultBaseImageName(
+        IEnumerable<IsoEditionItemViewModel> editions,
+        IEnumerable<BaseImageItemViewModel> existingImages)
+    {
+        List<string> existingNames = [];
+        foreach (BaseImageItemViewModel image in existingImages)
+        {
+            if (!string.IsNullOrWhiteSpace(image.Name))
+            {
+                existingNames.Add(image.Name.Trim());
+            }
+        }
+
+        return ResolveDefaultBaseImageName(editions, existingNames);
+    }
+
+    internal static string ResolveDefaultBaseImageName(
+        IEnumerable<IsoEditionItemViewModel> editions,
+        IEnumerable<string> existingImageNames)
+    {
+        bool hasWindows11 = false;
+        bool hasWindows10 = false;
+        foreach (IsoEditionItemViewModel edition in editions)
+        {
+            if (edition.ImageName.Contains("Windows 11", StringComparison.OrdinalIgnoreCase))
+            {
+                hasWindows11 = true;
+                break;
+            }
+
+            if (edition.ImageName.Contains("Windows 10", StringComparison.OrdinalIgnoreCase))
+            {
+                hasWindows10 = true;
+            }
+        }
+
+        string baseName = hasWindows11
+            ? "Windows 11"
+            : hasWindows10
+                ? "Windows 10"
+                : "Windows 11";
+
+        HashSet<string> usedNames = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string existingName in existingImageNames)
+        {
+            if (!string.IsNullOrWhiteSpace(existingName))
+            {
+                usedNames.Add(existingName.Trim());
+            }
+        }
+
+        if (!usedNames.Contains(baseName))
+        {
+            return baseName;
+        }
+
+        for (int suffix = 2; suffix < 1000; suffix++)
+        {
+            string candidate = $"{baseName} ({suffix})";
+            if (!usedNames.Contains(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return baseName;
+    }
+
+    // ---------- Software Template Creation ----------
+
+    [ObservableProperty]
+    public partial bool IsCreateTemplateOpen { get; set; }
+
+    [ObservableProperty]
+    public partial string NewTemplateName { get; set; }
+
+    [ObservableProperty]
+    public partial string NewTemplateDescription { get; set; }
+
+    [ObservableProperty]
+    public partial BaseImageItemViewModel? SelectedBaseImageForTemplate { get; set; }
+
+    // ---------- Base OS Image Inspection & Build ----------
+
+    [ObservableProperty]
+    public partial bool IsImportIsoOpen { get; set; }
+
+    [ObservableProperty]
+    public partial string IsoPath { get; set; }
+
+    [ObservableProperty]
+    public partial string NewImageName { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanInspectIso))]
+    public partial bool IsInspecting { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasBuildProgress))]
+    [NotifyPropertyChangedFor(nameof(CanInspectIso))]
+    public partial bool IsBuilding { get; set; }
+
+    public bool CanInspectIso => !IsInspecting && !IsBuilding;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasBuildProgress))]
+    public partial string BuildProgressStage { get; set; }
+
+    [ObservableProperty]
+    public partial int BuildProgressPercent { get; set; }
+
+    public bool HasBuildProgress => IsBuilding || !string.IsNullOrWhiteSpace(BuildProgressStage);
+
+    public void UpdateFromState(
+        SandvisorStateDocument state,
+        IReadOnlyList<RunningSandboxInfo> runningSandboxes)
+    {
+        Dictionary<string, int> dependentTemplateCounts = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            string baseId = state.Templates[i].BaseImageId;
+            dependentTemplateCounts[baseId] = dependentTemplateCounts.TryGetValue(baseId, out int count) ? count + 1 : 1;
+        }
+
+        Dictionary<string, string> sandboxTemplateById = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, int> dependentSandboxesByTemplate = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < state.Sandboxes.Count; i++)
+        {
+            SandboxProfile sb = state.Sandboxes[i];
+            sandboxTemplateById[sb.Id] = sb.TemplateId;
+            if (!string.IsNullOrWhiteSpace(sb.TemplateId))
+            {
+                dependentSandboxesByTemplate[sb.TemplateId] = dependentSandboxesByTemplate.TryGetValue(sb.TemplateId, out int dep)
+                    ? dep + 1
+                    : 1;
+            }
+        }
+
+        Dictionary<string, int> runningCountByTemplate = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> maintenanceTemplateIds = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < runningSandboxes.Count; i++)
+        {
+            RunningSandboxInfo running = runningSandboxes[i];
+            if (running.State == SandboxInstanceState.Maintenance)
+            {
+                string? maintTemplateId = !string.IsNullOrWhiteSpace(running.MaintenanceTemplateId)
+                    ? running.MaintenanceTemplateId
+                    : running.SandboxId.StartsWith("maint-", StringComparison.OrdinalIgnoreCase)
+                        ? running.SandboxId["maint-".Length..]
+                        : null;
+                if (!string.IsNullOrWhiteSpace(maintTemplateId))
+                {
+                    maintenanceTemplateIds.Add(maintTemplateId);
+                }
+
+                continue;
+            }
+
+            if (sandboxTemplateById.TryGetValue(running.SandboxId, out string? tplId)
+                && !string.IsNullOrWhiteSpace(tplId))
+            {
+                runningCountByTemplate[tplId] = runningCountByTemplate.TryGetValue(tplId, out int c) ? c + 1 : 1;
+            }
+            else if (!string.IsNullOrWhiteSpace(running.TemplateId))
+            {
+                string transientTplId = running.TemplateId;
+                dependentSandboxesByTemplate[transientTplId] = dependentSandboxesByTemplate.TryGetValue(transientTplId, out int dep)
+                    ? dep + 1
+                    : 1;
+                runningCountByTemplate[transientTplId] = runningCountByTemplate.TryGetValue(transientTplId, out int c)
+                    ? c + 1
+                    : 1;
+            }
+        }
+
+        string? previousBaseImageId = SelectedBaseImageForTemplate?.Id;
+        Dictionary<string, string> baseImageNames = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> incomingBaseImageIds = new(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < state.BaseImages.Count; i++)
+        {
+            BaseImageRecord record = state.BaseImages[i];
+            baseImageNames[record.Id] = record.Name;
+            incomingBaseImageIds.Add(record.Id);
+        }
+
+        // Reconcile BaseImages IN PLACE so dropdowns stay stable during 4s polling.
+        for (int i = BaseImages.Count - 1; i >= 0; i--)
+        {
+            if (!incomingBaseImageIds.Contains(BaseImages[i].Id))
+            {
+                BaseImages.RemoveAt(i);
+            }
+        }
+
+        BaseImageItemViewModel? restoredBase = null;
+        for (int i = 0; i < state.BaseImages.Count; i++)
+        {
+            BaseImageRecord record = state.BaseImages[i];
+            dependentTemplateCounts.TryGetValue(record.Id, out int depCount);
+
+            int existingIdx = FindBaseImageIndex(record.Id);
+            BaseImageItemViewModel item;
+            if (existingIdx >= 0)
+            {
+                item = BaseImages[existingIdx];
+                item.Update(record, depCount);
+                if (existingIdx != i)
+                {
+                    BaseImages.Move(existingIdx, i);
+                }
+            }
+            else
+            {
+                item = new BaseImageItemViewModel(record, depCount);
+                BaseImages.Insert(i, item);
+            }
+
+            if (previousBaseImageId is not null
+                && string.Equals(record.Id, previousBaseImageId, StringComparison.OrdinalIgnoreCase))
+            {
+                restoredBase = item;
+            }
+        }
+
+        BaseImageItemViewModel? nextBaseSelection = restoredBase ?? (BaseImages.Count > 0 ? BaseImages[0] : null);
+        if (!ReferenceEquals(SelectedBaseImageForTemplate, nextBaseSelection))
+        {
+            SelectedBaseImageForTemplate = nextBaseSelection;
+        }
+
+        // Reconcile Templates IN PLACE.
+        HashSet<string> incomingTemplateIds = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            incomingTemplateIds.Add(state.Templates[i].Id);
+        }
+
+        for (int i = Templates.Count - 1; i >= 0; i--)
+        {
+            if (!incomingTemplateIds.Contains(Templates[i].Id))
+            {
+                Templates.RemoveAt(i);
+            }
+        }
+
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            SoftwareTemplateRecord tpl = state.Templates[i];
+            baseImageNames.TryGetValue(tpl.BaseImageId, out string? baseName);
+            runningCountByTemplate.TryGetValue(tpl.Id, out int runningCount);
+            dependentSandboxesByTemplate.TryGetValue(tpl.Id, out int dependentCount);
+            bool isMaintOpen = maintenanceTemplateIds.Contains(tpl.Id);
+
+            int existingIdx = FindTemplateIndex(tpl.Id);
+            if (existingIdx >= 0)
+            {
+                Templates[existingIdx].Update(tpl, baseName, runningCount, dependentCount, isMaintOpen);
+                if (existingIdx != i)
+                {
+                    Templates.Move(existingIdx, i);
+                }
+            }
+            else
+            {
+                Templates.Insert(i, new TemplateItemViewModel(tpl, baseName, runningCount, dependentCount, isMaintOpen));
+            }
+        }
+
+        OnPropertyChanged(nameof(HasTemplates));
+        OnPropertyChanged(nameof(HasNoTemplates));
+        OnPropertyChanged(nameof(HasBaseImages));
+        OnPropertyChanged(nameof(HasNoBaseImages));
+        OnPropertyChanged(nameof(NewTemplateNamePlaceholder));
+        OnPropertyChanged(nameof(NewImageNamePlaceholder));
+        ActivityStatusChanged?.Invoke();
+    }
+
+    public void SyncLiveBuildProgress(BuildProgressInfo? progress)
+    {
+        if (progress is not null && !progress.IsCompleted)
+        {
+            if (!IsBuilding)
+            {
+                IsBuilding = true;
+            }
+
+            ApplyBuildProgress(progress);
+            ActivityStatusChanged?.Invoke();
+        }
+        else if (_buildPollCts is null
+            && (IsBuilding || !string.IsNullOrWhiteSpace(BuildProgressStage) || BuildSteps.Count > 0))
+        {
+            IsBuilding = false;
+            BuildProgressStage = string.Empty;
+            BuildSteps.Clear();
+            OnPropertyChanged(nameof(HasBuildSteps));
+            ActivityStatusChanged?.Invoke();
+        }
+    }
+
+    public bool TryGetActiveStatus(out string title, out string subtitle, out NavigationSection targetSection)
+    {
+        if (IsBuilding)
+        {
+            title = Loc.Instance.SidebarBusyBuildingImage;
+            subtitle = $"{BuildProgressPercent}%";
+            targetSection = NavigationSection.BaseImages;
+            return true;
+        }
+
+        for (int i = 0; i < BaseImages.Count; i++)
+        {
+            if (BaseImages[i].IsDeleting)
+            {
+                title = Loc.Instance.SidebarBusyDeletingImage;
+                subtitle = BaseImages[i].Name;
+                targetSection = NavigationSection.BaseImages;
+                return true;
+            }
+        }
+
+        for (int i = 0; i < Templates.Count; i++)
+        {
+            TemplateItemViewModel tpl = Templates[i];
+            if (tpl.BusyAction == TemplateBusyAction.Finalizing)
+            {
+                title = Loc.Instance.SidebarBusyFinalizingTemplate;
+                subtitle = tpl.Name;
+                targetSection = NavigationSection.Templates;
+                return true;
+            }
+
+            if (tpl.BusyAction == TemplateBusyAction.OpeningEditor)
+            {
+                title = Loc.Instance.SidebarBusyOpeningTemplate;
+                subtitle = tpl.Name;
+                targetSection = NavigationSection.Templates;
+                return true;
+            }
+
+            if (tpl.BusyAction == TemplateBusyAction.Cloning)
+            {
+                title = Loc.Instance.SidebarBusyCloningTemplate;
+                subtitle = tpl.Name;
+                targetSection = NavigationSection.Templates;
+                return true;
+            }
+
+            if (tpl.BusyAction == TemplateBusyAction.Deleting)
+            {
+                title = Loc.Instance.SidebarBusyDeletingTemplate;
+                subtitle = tpl.Name;
+                targetSection = NavigationSection.Templates;
+                return true;
+            }
+
+            if (tpl.IsMaintenanceOpen)
+            {
+                title = Loc.Instance.SidebarBusyEditingTemplate;
+                subtitle = tpl.Name;
+                targetSection = NavigationSection.Templates;
+                return true;
+            }
+        }
+
+        title = string.Empty;
+        subtitle = string.Empty;
+        targetSection = NavigationSection.Home;
+        return false;
+    }
+
+    public void RefreshLocalizedText()
+    {
+        for (int i = 0; i < Templates.Count; i++)
+        {
+            Templates[i].RefreshLocalizedText();
+        }
+
+        for (int i = 0; i < BaseImages.Count; i++)
+        {
+            BaseImages[i].RefreshLocalizedText();
+        }
+
+        for (int i = 0; i < IsoEditions.Count; i++)
+        {
+            IsoEditions[i].RefreshLocalizedText();
+        }
+
+        for (int i = 0; i < BuildSteps.Count; i++)
+        {
+            BuildSteps[i].RefreshLocalizedText();
+        }
+
+        if (_lastBuildProgress is not null && IsBuilding)
+        {
+            BuildProgressStage = SandvisorLocalizer.FormatOrFallback(
+                _lastBuildProgress.StageKey,
+                _lastBuildProgress.StageArgs,
+                _lastBuildProgress.Stage);
+        }
+
+        OnPropertyChanged(nameof(NewTemplateNamePlaceholder));
+        OnPropertyChanged(nameof(NewImageNamePlaceholder));
+    }
+
+    public void Dispose()
+    {
+        _buildPollCts?.Cancel();
+        _buildPollCts?.Dispose();
+        _buildPollCts = null;
+    }
+
+    // ---------- Tab Commands ----------
+
+    // ---------- Template Commands ----------
+
+    [RelayCommand]
+    private void ToggleCreateTemplatePanel()
+    {
+        IsCreateTemplateOpen = !IsCreateTemplateOpen;
+        if (IsCreateTemplateOpen)
+        {
+            OnPropertyChanged(nameof(NewTemplateNamePlaceholder));
+        }
+    }
+
+    [RelayCommand]
+    private void CloseCreateTemplatePanel()
+    {
+        IsCreateTemplateOpen = false;
+    }
+
+    [RelayCommand]
+    private async Task CreateTemplateAsync()
+    {
+        if (SelectedBaseImageForTemplate is null)
+        {
+            _showErrorDialog(Loc.Instance.LibraryBaseImageRequired);
+            return;
+        }
+
+        string name = string.IsNullOrWhiteSpace(NewTemplateName)
+            ? Loc.FormatApp("Library.DefaultTemplateNameFormat", Templates.Count + 1)
+            : NewTemplateName.Trim();
+
+        var createReq = new CreateTemplateRequest(
+            Name: name,
+            Description: NewTemplateDescription.Trim(),
+            BaseImageId: SelectedBaseImageForTemplate.Id);
+
+        IpcResponse response = await _backend.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.CreateTemplate, CreateTemplate: createReq));
+
+        if (!response.Success)
+        {
+            _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+            return;
+        }
+
+        NewTemplateName = string.Empty;
+        NewTemplateDescription = string.Empty;
+        IsCreateTemplateOpen = false;
+        _showToast(Loc.Instance.LibraryNewTemplate, Loc.FormatApp("Library.CreatedTemplateStatus", name));
+        await _refreshStateAsync();
+    }
+
+    [RelayCommand]
+    private async Task StartMaintenanceAsync(TemplateItemViewModel? template)
+    {
+        if (template is null || !template.CanEdit)
+        {
+            return;
+        }
+
+        template.BusyAction = TemplateBusyAction.OpeningEditor;
+        ActivityStatusChanged?.Invoke();
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.StartTemplateMaintenance,
+                    TemplateId: template.Id));
+
+            if (!response.Success)
+            {
+                _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            bool attached = true;
+            if (response.LaunchedSandbox is not null)
+            {
+                attached = await _attachRailAsync(
+                    response.LaunchedSandbox,
+                    _resolveRedirection(response.LaunchedSandbox),
+                    CancellationToken.None);
+            }
+
+            if (attached)
+            {
+                _showToast(template.Name, Loc.FormatApp("Library.MaintenanceStartedStatus", template.Name));
+            }
+
+            await _refreshStateAsync();
+        }
+        finally
+        {
+            template.BusyAction = TemplateBusyAction.None;
+            ActivityStatusChanged?.Invoke();
+        }
+    }
+
+    [RelayCommand]
+    private async Task CloneTemplateAsync(TemplateItemViewModel? template)
+    {
+        if (template is null || !template.CanClone)
+        {
+            return;
+        }
+
+        template.BusyAction = TemplateBusyAction.Cloning;
+        ActivityStatusChanged?.Invoke();
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.CloneTemplate,
+                    TemplateId: template.Id));
+
+            if (!response.Success)
+            {
+                _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            string clonedName = response.Template?.Name ?? template.Name;
+            _showToast(clonedName, Loc.FormatApp("Library.ClonedTemplateStatus", clonedName));
+            await _refreshStateAsync();
+        }
+        finally
+        {
+            template.BusyAction = TemplateBusyAction.None;
+            ActivityStatusChanged?.Invoke();
+        }
+    }
+
+    public async Task SealTemplateByIdAsync(string templateId, string? fallbackName = null)
+    {
+        int idx = FindTemplateIndex(templateId);
+        if (idx >= 0)
+        {
+            await SealTemplateAsync(Templates[idx]);
+            return;
+        }
+
+        IpcResponse response = await _backend.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.SealTemplate,
+                TemplateId: templateId));
+
+        if (!response.Success)
+        {
+            _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+            return;
+        }
+
+        string displayName = string.IsNullOrWhiteSpace(fallbackName) ? templateId : fallbackName;
+        _showToast(displayName, Loc.FormatApp("Library.SealedTemplateStatus", displayName));
+        await _refreshStateAsync();
+    }
+
+    [RelayCommand]
+    private async Task SealTemplateAsync(TemplateItemViewModel? template)
+    {
+        if (template is null || template.IsBusy)
+        {
+            return;
+        }
+
+        template.BusyAction = TemplateBusyAction.Finalizing;
+        ActivityStatusChanged?.Invoke();
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.SealTemplate,
+                    TemplateId: template.Id));
+
+            if (!response.Success)
+            {
+                _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            _showToast(template.Name, Loc.FormatApp("Library.SealedTemplateStatus", template.Name));
+            await _refreshStateAsync();
+        }
+        finally
+        {
+            template.BusyAction = TemplateBusyAction.None;
+            ActivityStatusChanged?.Invoke();
+        }
+    }
+
+    [RelayCommand]
+    private void RequestDeleteTemplate(TemplateItemViewModel? template)
+    {
+        if (template is null || !template.CanDelete)
+        {
+            return;
+        }
+
+        _showDialog(new ModalDialogViewModel(
+            kind: ModalDialogKind.Confirm,
+            title: Loc.Instance.DialogDeleteTemplateTitle,
+            message: Loc.FormatApp("Dialog.DeleteTemplateMessage", template.Name),
+            primaryLabel: Loc.Instance.SandboxesDelete,
+            close: _closeDialog,
+            isPrimaryDanger: true,
+            cancelLabel: Loc.Instance.CommonCancel,
+            onPrimaryAsync: () => DeleteTemplateConfirmedAsync(template)));
+    }
+
+    // ---------- Base OS Image Commands ----------
+
+    [RelayCommand]
+    private void ToggleImportIsoPanel()
+    {
+        IsImportIsoOpen = !IsImportIsoOpen;
+    }
+
+    [RelayCommand]
+    private void CloseImportIsoPanel()
+    {
+        IsImportIsoOpen = false;
+    }
+
+    [RelayCommand]
+    private async Task InspectIsoAsync()
+    {
+        if (IsInspecting || IsBuilding)
+        {
+            return;
+        }
+
+        string path = IsoPath.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        IsInspecting = true;
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.InspectIso, Path: path));
+
+            if (!response.Success)
+            {
+                _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            IsoEditions.Clear();
+            if (response.IsoEditions is not null)
+            {
+                for (int i = 0; i < response.IsoEditions.Count; i++)
+                {
+                    IsoEditionInfo info = response.IsoEditions[i];
+                    if (!info.IsSupportedForRail)
+                    {
+                        continue;
+                    }
+
+                    IsoEditions.Add(new IsoEditionItemViewModel(info));
+                }
+            }
+
+            OnPropertyChanged(nameof(HasEditions));
+            OnPropertyChanged(nameof(NewImageNamePlaceholder));
+            if (IsoEditions.Count == 0)
+            {
+                _showErrorDialog(Loc.Instance.LibraryIsoNoSupportedEditions);
+                return;
+            }
+
+            NewImageName = string.Empty;
+            _showToast(
+                Loc.Instance.LibraryIsoInspectedTitle,
+                Loc.FormatApp("Library.IsoInspectedBody", IsoEditions.Count));
+        }
+        finally
+        {
+            IsInspecting = false;
+        }
+    }
+
+    [RelayCommand]
+    private async Task BuildEditionAsync(IsoEditionItemViewModel? edition)
+    {
+        if (IsBuilding)
+        {
+            return;
+        }
+
+        if (edition is null || !edition.IsSupportedForRail)
+        {
+            _showErrorDialog(Loc.Instance.LibraryEditionRequired);
+            return;
+        }
+
+        string isoPath = IsoPath.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(isoPath))
+        {
+            return;
+        }
+
+        string name = string.IsNullOrWhiteSpace(NewImageName)
+            ? NewImageNamePlaceholder
+            : NewImageName.Trim();
+
+        BuildProgressPercent = 0;
+        BuildProgressStage = Loc.Instance.LibraryBuildProgressTitle;
+        IsBuilding = true;
+        ActivityStatusChanged?.Invoke();
+
+        var request = new BuildBaseImageRequest(
+            IsoPath: isoPath,
+            ImageIndex: edition.ImageIndex,
+            Name: name,
+            CreateDefaultTemplate: false);
+
+        IpcResponse response = await _backend.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.BuildBaseImage, BuildBaseImage: request));
+
+        if (!response.Success)
+        {
+            IsBuilding = false;
+            BuildProgressStage = string.Empty;
+            ActivityStatusChanged?.Invoke();
+            _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+            return;
+        }
+
+        // Close the Import ISO modal cleanly as soon as the backend accepts the build,
+        // revealing the live build progress card on the Base Images view.
+        IsImportIsoOpen = false;
+        NewImageName = string.Empty;
+        IsoEditions.Clear();
+        OnPropertyChanged(nameof(HasEditions));
+        OnPropertyChanged(nameof(NewImageNamePlaceholder));
+
+        if (response.BuildProgress is BuildProgressInfo progress)
+        {
+            ApplyBuildProgress(progress);
+            if (!progress.IsCompleted)
+            {
+                await PollBuildProgressAsync(progress.OperationId);
+                return;
+            }
+        }
+
+        IsBuilding = false;
+        BuildProgressPercent = 100;
+        BuildProgressStage = string.Empty;
+        BuildSteps.Clear();
+        OnPropertyChanged(nameof(HasBuildSteps));
+        ActivityStatusChanged?.Invoke();
+        _showToast(name, Loc.Instance.LibraryBuildCompleted);
+        await _refreshStateAsync();
+    }
+
+    [RelayCommand]
+    private void RequestDeleteBaseImage(BaseImageItemViewModel? image)
+    {
+        if (image is null || !image.CanDelete)
+        {
+            return;
+        }
+
+        _showDialog(new ModalDialogViewModel(
+            kind: ModalDialogKind.Confirm,
+            title: Loc.Instance.DialogDeleteBaseImageTitle,
+            message: Loc.FormatApp("Dialog.DeleteBaseImageMessage", image.Name),
+            primaryLabel: Loc.Instance.SandboxesDelete,
+            close: _closeDialog,
+            isPrimaryDanger: true,
+            cancelLabel: Loc.Instance.CommonCancel,
+            onPrimaryAsync: () => DeleteBaseImageConfirmedAsync(image)));
+    }
+
+    private async Task DeleteTemplateConfirmedAsync(TemplateItemViewModel template)
+    {
+        template.BusyAction = TemplateBusyAction.Deleting;
+        ActivityStatusChanged?.Invoke();
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.DeleteTemplate,
+                    TemplateId: template.Id));
+
+            if (!response.Success)
+            {
+                _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            _showToast(Loc.Instance.SandboxesDelete, Loc.FormatApp("Library.DeletedTemplateStatus", template.Name));
+            await _refreshStateAsync();
+        }
+        finally
+        {
+            template.BusyAction = TemplateBusyAction.None;
+            ActivityStatusChanged?.Invoke();
+        }
+    }
+
+    private async Task DeleteBaseImageConfirmedAsync(BaseImageItemViewModel image)
+    {
+        image.IsDeleting = true;
+        ActivityStatusChanged?.Invoke();
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.DeleteBaseImage,
+                    BaseImageId: image.Id));
+
+            if (!response.Success)
+            {
+                _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            _showToast(Loc.Instance.SandboxesDelete, Loc.FormatApp("Library.DeletedBaseImageStatus", image.Name));
+            await _refreshStateAsync();
+        }
+        finally
+        {
+            image.IsDeleting = false;
+            ActivityStatusChanged?.Invoke();
+        }
+    }
+
+    private async Task PollBuildProgressAsync(string operationId)
+    {
+        var cts = new CancellationTokenSource();
+        _buildPollCts?.Cancel();
+        _buildPollCts?.Dispose();
+        _buildPollCts = cts;
+        CancellationToken ct = cts.Token;
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(1000, ct);
+                IpcResponse pollResponse = await _backend.SendAsync(
+                    new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetBuildProgress, Name: operationId),
+                    ct);
+
+                if (!pollResponse.Success)
+                {
+                    _showErrorDialog(pollResponse.ErrorMessage ?? Loc.Instance.CommonError);
+                    break;
+                }
+
+                if (pollResponse.BuildProgress is BuildProgressInfo progress)
+                {
+                    ApplyBuildProgress(progress);
+                    if (progress.IsCompleted)
+                    {
+                        if (!string.IsNullOrWhiteSpace(progress.ErrorMessage))
+                        {
+                            _showErrorDialog(progress.ErrorMessage);
+                        }
+                        else
+                        {
+                            _showToast(Loc.Instance.LibraryTabBaseImages, Loc.Instance.LibraryBuildCompleted);
+                            await _refreshStateAsync();
+                        }
+
+                        break;
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (ReferenceEquals(_buildPollCts, cts))
+            {
+                _buildPollCts = null;
+            }
+
+            cts.Dispose();
+            IsBuilding = false;
+            BuildProgressStage = string.Empty;
+            BuildSteps.Clear();
+            OnPropertyChanged(nameof(HasBuildSteps));
+            ActivityStatusChanged?.Invoke();
+        }
+    }
+
+    private void ApplyBuildProgress(BuildProgressInfo progress)
+    {
+        _lastBuildProgress = progress;
+        BuildProgressStage = SandvisorLocalizer.FormatOrFallback(
+            progress.StageKey,
+            progress.StageArgs,
+            progress.Stage);
+        BuildProgressPercent = Math.Clamp(progress.PercentComplete, 0, 100);
+
+        List<(string? Key, IReadOnlyList<string>? Args, string Fallback, bool Completed)> desired = [];
+        if (progress.CompletedSteps is { Count: > 0 })
+        {
+            for (int i = 0; i < progress.CompletedSteps.Count; i++)
+            {
+                BuildStepProgress step = progress.CompletedSteps[i];
+                desired.Add((step.StepKey, step.Args, step.Label, true));
+            }
+        }
+
+        if (!progress.IsCompleted && (!string.IsNullOrWhiteSpace(progress.StageKey) || !string.IsNullOrWhiteSpace(progress.Stage)))
+        {
+            desired.Add((progress.StageKey, progress.StageArgs, progress.Stage, false));
+        }
+
+        while (BuildSteps.Count > desired.Count)
+        {
+            BuildSteps.RemoveAt(BuildSteps.Count - 1);
+        }
+
+        for (int i = 0; i < desired.Count; i++)
+        {
+            var entry = desired[i];
+            if (i < BuildSteps.Count)
+            {
+                BuildSteps[i].Update(entry.Key, entry.Args, entry.Fallback, entry.Completed);
+            }
+            else
+            {
+                BuildSteps.Add(new OnboardingBuildStepItem(entry.Key, entry.Args, entry.Fallback, entry.Completed));
+            }
+        }
+
+        OnPropertyChanged(nameof(HasBuildSteps));
+        ActivityStatusChanged?.Invoke();
+    }
+
+    private int FindBaseImageIndex(string id)
+    {
+        for (int i = 0; i < BaseImages.Count; i++)
+        {
+            if (string.Equals(BaseImages[i].Id, id, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private int FindTemplateIndex(string id)
+    {
+        for (int i = 0; i < Templates.Count; i++)
+        {
+            if (string.Equals(Templates[i].Id, id, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+}

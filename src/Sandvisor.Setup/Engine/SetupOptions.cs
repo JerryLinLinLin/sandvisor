@@ -1,0 +1,169 @@
+using System.Globalization;
+
+namespace Sandvisor.Setup.Engine;
+
+internal sealed record SetupOptions(
+    bool Silent,
+    bool Uninstall,
+    bool IsUninstallWorker,
+    bool AutoConfirmUninstall,
+    bool NoLaunch,
+    bool PurgeData,
+    string? InstallDirOverride,
+    string? PayloadDirectory,
+    string? UninstallTargetDir,
+    int WaitForPid,
+    string? InitialLanguage,
+    string? InitialTheme)
+{
+    public static SetupOptions Parse(string[] args)
+    {
+        bool silent = false;
+        bool uninstall = false;
+        bool isUninstallWorker = false;
+        bool autoConfirmUninstall = false;
+        bool noLaunch = false;
+        bool purgeData = false;
+        string? installDirOverride = null;
+        string? payloadDirectory = null;
+        string? uninstallTargetDir = null;
+        int waitForPid = 0;
+        string? initialLanguage = null;
+        string? initialTheme = null;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            if (string.Equals(arg, "--silent", StringComparison.OrdinalIgnoreCase))
+            {
+                silent = true;
+                continue;
+            }
+
+            if (string.Equals(arg, "--uninstall", StringComparison.OrdinalIgnoreCase))
+            {
+                uninstall = true;
+                continue;
+            }
+
+            if (string.Equals(arg, "--auto-confirm", StringComparison.OrdinalIgnoreCase))
+            {
+                autoConfirmUninstall = true;
+                continue;
+            }
+
+            if (string.Equals(arg, "--no-launch", StringComparison.OrdinalIgnoreCase))
+            {
+                noLaunch = true;
+                continue;
+            }
+
+            if (string.Equals(arg, "--purge-data", StringComparison.OrdinalIgnoreCase))
+            {
+                purgeData = true;
+                continue;
+            }
+
+            if (TryReadValueOption(args, ref i, "--dir", out string? dirValue))
+            {
+                installDirOverride = NormalizeOptionPath(dirValue, "--dir");
+                continue;
+            }
+
+            if (TryReadValueOption(args, ref i, "--payload", out string? payloadValue))
+            {
+                payloadDirectory = NormalizeOptionPath(payloadValue, "--payload");
+                continue;
+            }
+
+            if (TryReadValueOption(args, ref i, "--uninstall-worker", out string? workerDirValue))
+            {
+                isUninstallWorker = true;
+                uninstall = true;
+                uninstallTargetDir = NormalizeOptionPath(workerDirValue, "--uninstall-worker");
+                continue;
+            }
+
+            if (TryReadValueOption(args, ref i, "--wait-pid", out string? pidValue))
+            {
+                if (!int.TryParse(pidValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedPid)
+                    || parsedPid <= 0)
+                {
+                    throw new ArgumentException($"Option '--wait-pid' requires a positive integer value (got '{pidValue}').");
+                }
+
+                waitForPid = parsedPid;
+                continue;
+            }
+
+            if (TryReadValueOption(args, ref i, "--lang", out string? langValue))
+            {
+                initialLanguage = langValue;
+                continue;
+            }
+
+            if (TryReadValueOption(args, ref i, "--theme", out string? themeValue))
+            {
+                initialTheme = themeValue;
+                continue;
+            }
+
+            throw new ArgumentException($"Unknown command-line argument '{arg}'.");
+        }
+
+        return new SetupOptions(
+            Silent: silent,
+            Uninstall: uninstall,
+            IsUninstallWorker: isUninstallWorker,
+            AutoConfirmUninstall: autoConfirmUninstall,
+            NoLaunch: noLaunch,
+            PurgeData: purgeData,
+            InstallDirOverride: installDirOverride,
+            PayloadDirectory: payloadDirectory,
+            UninstallTargetDir: uninstallTargetDir,
+            WaitForPid: waitForPid,
+            InitialLanguage: initialLanguage,
+            InitialTheme: initialTheme);
+    }
+
+    private static bool TryReadValueOption(string[] args, ref int index, string optionName, out string? value)
+    {
+        string arg = args[index];
+        if (string.Equals(arg, optionName, StringComparison.OrdinalIgnoreCase))
+        {
+            if (index + 1 >= args.Length || string.IsNullOrWhiteSpace(args[index + 1]))
+            {
+                throw new ArgumentException($"Option '{optionName}' requires a value.");
+            }
+
+            value = args[++index].Trim().Trim('"');
+            return true;
+        }
+
+        string prefix = $"{optionName}=";
+        if (arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            string rawValue = arg[prefix.Length..].Trim().Trim('"');
+            if (string.IsNullOrWhiteSpace(rawValue))
+            {
+                throw new ArgumentException($"Option '{prefix}' requires a non-empty value.");
+            }
+
+            value = rawValue;
+            return true;
+        }
+
+        value = null;
+        return false;
+    }
+
+    private static string NormalizeOptionPath(string? rawValue, string optionName)
+    {
+        if (string.IsNullOrWhiteSpace(rawValue))
+        {
+            throw new ArgumentException($"Option '{optionName}' requires a valid path.");
+        }
+
+        return Path.GetFullPath(rawValue.Trim().Trim('"'));
+    }
+}

@@ -1,0 +1,1483 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Data.Sqlite;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Storage;
+
+namespace Sandvisor.Service.Orchestration;
+
+internal interface IOfflineVolumeMount : IDisposable
+{
+    string VolumeRootPath { get; }
+}
+
+internal sealed class SandboxTelemetryCoordinator : IDisposable
+{
+    private sealed class ReadOnlyVhdxVolumeAdapter(ReadOnlyVhdxVolumeMount mount) : IOfflineVolumeMount
+    {
+        public string VolumeRootPath => mount.VolumeRootPath;
+
+        public void Dispose() => mount.Dispose();
+    }
+
+    private sealed class SandboxDbSlot
+    {
+        public Lock SyncLock { get; } = new();
+
+        public SandboxTelemetryDatabase? Database;
+
+        public bool IsRetired;
+    }
+
+    private sealed record StagedArtifact(
+        string OriginalGuestPath,
+        string StagedHostPath,
+        string LeafFileName,
+        long SizeBytes,
+        string Sha256,
+        DateTimeOffset TimestampUtc);
+
+    private const string ArtifactsDirectoryName = "artifacts";
+    private const string DumpsDirectoryName = "dumps";
+    private const int MinStorageMb = 64;
+    private const int MaxStorageMb = 16384;
+    private const int CopyBufferSizeBytes = 65536;
+
+    private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    private readonly SandvisorConfigStore _configStore;
+    private readonly GuestControlClient _guestControlClient;
+    private readonly SandboxRuntimeCoordinator _runtime;
+    private readonly VhdxOfflineDiffer _offlineDiffer;
+    private readonly ActivityLogStore? _activityLog;
+    private readonly Func<string, CancellationToken, Task<IOfflineVolumeMount>> _openOfflineVolumeAsync;
+    private readonly Lock _dbMapLock = new();
+    private readonly Dictionary<string, SandboxDbSlot> _dbSlots =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _pollGates =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private long _maxStorageBytes = SandboxTelemetryDatabase.DefaultMaxStorageBytes;
+    private int _disposed;
+
+    public SandboxTelemetryCoordinator(
+        SandvisorConfigStore configStore,
+        GuestControlClient guestControlClient,
+        SandboxRuntimeCoordinator runtime,
+        VhdxOfflineDiffer? offlineDiffer = null,
+        ActivityLogStore? activityLog = null,
+        Func<string, CancellationToken, Task<IOfflineVolumeMount>>? openOfflineVolumeAsync = null)
+    {
+        ArgumentNullException.ThrowIfNull(configStore);
+        ArgumentNullException.ThrowIfNull(guestControlClient);
+        ArgumentNullException.ThrowIfNull(runtime);
+
+        _configStore = configStore;
+        _guestControlClient = guestControlClient;
+        _runtime = runtime;
+        _offlineDiffer = offlineDiffer ?? new VhdxOfflineDiffer();
+        _activityLog = activityLog;
+        _openOfflineVolumeAsync = openOfflineVolumeAsync ?? AttachVhdxReadOnlyAsync;
+    }
+
+    public void SetMaxTelemetryStorageMb(int mb)
+    {
+        int clampedMb = Math.Clamp(mb, MinStorageMb, MaxStorageMb);
+        Volatile.Write(ref _maxStorageBytes, (long)clampedMb * 1024L * 1024L);
+    }
+
+    public void DeleteSandboxTelemetry(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        while (true)
+        {
+            SandboxDbSlot slot;
+            lock (_dbMapLock)
+            {
+                if (!_dbSlots.TryGetValue(trimmedId, out SandboxDbSlot? existing))
+                {
+                    existing = new SandboxDbSlot();
+                    _dbSlots[trimmedId] = existing;
+                }
+
+                slot = existing;
+            }
+
+            lock (slot.SyncLock)
+            {
+                if (slot.IsRetired)
+                {
+                    continue;
+                }
+
+                slot.Database?.Dispose();
+                slot.Database = null;
+
+                string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, trimmedId);
+                SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+
+                slot.IsRetired = true;
+                lock (_dbMapLock)
+                {
+                    if (_dbSlots.TryGetValue(trimmedId, out SandboxDbSlot? current)
+                        && ReferenceEquals(current, slot))
+                    {
+                        _dbSlots.Remove(trimmedId);
+                    }
+                }
+
+                _pollGates.TryRemove(trimmedId, out _);
+                return;
+            }
+        }
+    }
+
+    public async Task PollRunningSessionAsync(
+        ActiveSandboxSession session,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+
+        if (!session.IsTelemetryEnabled
+            || session.RuntimeVmId == Guid.Empty
+            || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        SemaphoreSlim pollGate = _pollGates.GetOrAdd(session.SandboxId, static _ => new SemaphoreSlim(1, 1));
+        await pollGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            bool IsSessionStillActive() =>
+                Volatile.Read(ref _disposed) == 0
+                && session.IsTelemetryEnabled
+                && _runtime.TryGetRunningSession(session.SandboxId, out ActiveSandboxSession? active)
+                && ReferenceEquals(active, session);
+
+            if (!IsSessionStillActive())
+            {
+                return;
+            }
+
+            if (!TryExecuteWithDatabase(
+                session.SandboxId,
+                session.Name,
+                createIfMissing: true,
+                preOpenGuard: IsSessionStillActive,
+                db => db.PreparePollCursor(session.Name, session.RuntimeVmId),
+                out long afterGuestSequence))
+            {
+                return;
+            }
+
+            GuestTelemetryBatch? batch = await _guestControlClient
+                .GetTelemetryAsync(session.RuntimeVmId, afterGuestSequence, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (batch is not null && IsSessionStillActive())
+            {
+                TryExecuteWithDatabase(
+                    session.SandboxId,
+                    session.Name,
+                    createIfMissing: true,
+                    preOpenGuard: IsSessionStillActive,
+                    db =>
+                    {
+                        db.MergeGuestBatch(
+                            session.Name,
+                            batch,
+                            session.RuntimeVmId,
+                            Volatile.Read(ref _maxStorageBytes));
+                        return true;
+                    },
+                    out _);
+            }
+        }
+        finally
+        {
+            pollGate.Release();
+        }
+    }
+
+    internal void MergeGuestBatch(
+        string sandboxId,
+        string sandboxName,
+        GuestTelemetryBatch batch,
+        Guid? runtimeVmId = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
+        ArgumentNullException.ThrowIfNull(batch);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        bool merged = TryExecuteWithDatabase(
+            sandboxId,
+            sandboxName,
+            createIfMissing: true,
+            preOpenGuard: null,
+            db =>
+            {
+                db.MergeGuestBatch(sandboxName, batch, runtimeVmId, Volatile.Read(ref _maxStorageBytes));
+                return true;
+            },
+            out _);
+
+        ObjectDisposedException.ThrowIf(!merged && Volatile.Read(ref _disposed) != 0, this);
+    }
+
+    internal void MergeOfflineArtifacts(
+        string sandboxId,
+        string sandboxName,
+        OfflineDiffResult diff,
+        DateTimeOffset? scannedAtUtc = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
+        ArgumentNullException.ThrowIfNull(diff);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        bool merged = TryExecuteWithDatabase(
+            sandboxId,
+            sandboxName,
+            createIfMissing: true,
+            preOpenGuard: null,
+            db =>
+            {
+                db.MergeOfflineArtifacts(sandboxName, diff, scannedAtUtc);
+                return true;
+            },
+            out _);
+
+        ObjectDisposedException.ThrowIf(!merged && Volatile.Read(ref _disposed) != 0, this);
+    }
+
+    public async Task<IpcResponse> HandleGetSandboxTelemetryAsync(
+        string requestId,
+        string? sandboxId,
+        long? afterSequence,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedId = sandboxId.Trim();
+        bool isRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
+            && runningSession is not null;
+
+        if (isRunning)
+        {
+            HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession!);
+            if (runningSession!.IsTelemetryEnabled)
+            {
+                await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+        bool canOfflineScan = !isRunning
+            && !string.IsNullOrWhiteSpace(profile?.ActiveVhdxPath)
+            && File.Exists(profile.ActiveVhdxPath);
+        bool isMonitoringEnabled = isRunning
+            ? runningSession!.IsTelemetryEnabled
+            : profile?.EnableBehaviorMonitoring
+                ?? (await _configStore.GetSettingsAsync(cancellationToken).ConfigureAwait(false)).EnableBehaviorMonitoring;
+        string? knownName = runningSession?.Name ?? profile?.Name;
+
+        bool hasDb = TryExecuteWithDatabase(
+            trimmedId,
+            knownName,
+            createIfMissing: false,
+            preOpenGuard: null,
+            db => db.BuildSnapshot(
+                knownName ?? db.SandboxName,
+                isRunning,
+                isMonitoringEnabled,
+                canOfflineScan,
+                afterSequence),
+            out SandboxTelemetrySnapshot snapshot);
+
+        if (!isRunning && profile is null && !hasDb)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+        }
+
+        if (!hasDb)
+        {
+            snapshot = new SandboxTelemetrySnapshot(
+                SandboxId: trimmedId,
+                SandboxName: knownName ?? trimmedId,
+                IsRunning: isRunning,
+                CanOfflineScan: canOfflineScan,
+                HasOfflineScan: false,
+                LastOfflineScanUtc: null,
+                Processes: [],
+                Files: [],
+                Registry: [],
+                Network: [],
+                LastSequence: 0,
+                OfflineArtifacts: [],
+                ProcessIconsBase64: null,
+                DatabaseSizeBytes: 0,
+                IsMonitoringEnabled: isMonitoringEnabled);
+        }
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            Telemetry: snapshot);
+    }
+
+    public async Task<IpcResponse> HandleGetSandboxTelemetrySummaryAsync(
+        string requestId,
+        string? sandboxId,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedId = sandboxId.Trim();
+        bool isRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
+            && runningSession is not null;
+
+        if (isRunning)
+        {
+            HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession!);
+            if (runningSession!.IsTelemetryEnabled)
+            {
+                await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+        bool canOfflineScan = !isRunning
+            && !string.IsNullOrWhiteSpace(profile?.ActiveVhdxPath)
+            && File.Exists(profile.ActiveVhdxPath);
+        bool isMonitoringEnabled = isRunning
+            ? runningSession!.IsTelemetryEnabled
+            : profile?.EnableBehaviorMonitoring
+                ?? (await _configStore.GetSettingsAsync(cancellationToken).ConfigureAwait(false)).EnableBehaviorMonitoring;
+        string? knownName = runningSession?.Name ?? profile?.Name;
+
+        bool hasDb = TryExecuteWithDatabase(
+            trimmedId,
+            knownName,
+            createIfMissing: false,
+            preOpenGuard: null,
+            db => db.GetSummary(
+                knownName ?? db.SandboxName,
+                isRunning,
+                isMonitoringEnabled,
+                canOfflineScan),
+            out TelemetrySummaryResponse summary);
+
+        if (!isRunning && profile is null && !hasDb)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+        }
+
+        if (!hasDb)
+        {
+            summary = new TelemetrySummaryResponse(
+                SandboxId: trimmedId,
+                SandboxName: knownName ?? trimmedId,
+                IsRunning: isRunning,
+                IsMonitoringEnabled: isMonitoringEnabled,
+                CanOfflineScan: canOfflineScan,
+                HasOfflineScan: false,
+                LastOfflineScanUtc: null,
+                LastSequence: 0,
+                DatabaseSizeBytes: 0,
+                ProcessCount: 0,
+                ArtifactCount: 0,
+                FileCount: 0,
+                RegistryCount: 0,
+                NetworkCount: 0,
+                HasExtractableArtifacts: false,
+                GraphProcesses: [],
+                GraphFiles: [],
+                GraphRegistry: [],
+                GraphNetwork: []);
+        }
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            TelemetrySummary: summary);
+    }
+
+    public async Task<IpcResponse> HandleQuerySandboxTelemetryPageAsync(
+        string requestId,
+        TelemetryPageQueryRequest? queryRequest,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (queryRequest is null || string.IsNullOrWhiteSpace(queryRequest.SandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedId = queryRequest.SandboxId.Trim();
+        bool isRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
+            && runningSession is not null;
+
+        if (isRunning)
+        {
+            HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession!);
+            if (runningSession!.IsTelemetryEnabled)
+            {
+                await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+        bool hasDb = TryExecuteWithDatabase(
+            trimmedId,
+            profile?.Name,
+            createIfMissing: false,
+            preOpenGuard: null,
+            db => db.QueryPage(queryRequest),
+            out TelemetryPageResponse pageResponse);
+
+        if (!isRunning && profile is null && !hasDb)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+        }
+
+        if (!hasDb)
+        {
+            int maxPageSize = queryRequest.Tab == TelemetryPageTab.ProcessTree
+                ? SandboxTelemetryDatabase.MaxProcessTreePageSize
+                : SandboxTelemetryDatabase.MaxPageSize;
+            int clampedPageSize = Math.Clamp(
+                queryRequest.PageSize <= 0 ? SandboxTelemetryDatabase.DefaultPageSize : queryRequest.PageSize,
+                1,
+                maxPageSize);
+            pageResponse = new TelemetryPageResponse(
+                SandboxId: trimmedId,
+                Tab: queryRequest.Tab,
+                Page: 1,
+                PageSize: clampedPageSize,
+                TotalCount: 0,
+                TotalPages: 1,
+                LastSequence: 0);
+        }
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            TelemetryPage: pageResponse);
+    }
+
+    public async Task<IpcResponse> HandleRunOfflineDiskScanAsync(
+        string requestId,
+        string? sandboxId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedId = sandboxId.Trim();
+        SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedId);
+        await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
+                && runningSession is not null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxMustStopForOfflineScan", runningSession.Name));
+            }
+
+            SandvisorStateDocument stateDoc = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            SandboxProfile? profile = FindSandbox(stateDoc, trimmedId);
+            if (profile is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+            }
+
+            if (string.IsNullOrWhiteSpace(profile.ActiveVhdxPath) || !File.Exists(profile.ActiveVhdxPath))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateDiskMissing", profile.ActiveVhdxPath ?? string.Empty));
+            }
+
+            SoftwareTemplateRecord? template = FindTemplate(stateDoc, profile.TemplateId);
+
+            OfflineDiffResult diff = await _offlineDiffer.ScanVhdxDiffAsync(
+                profile.ActiveVhdxPath,
+                template?.VhdxPath,
+                profile.CreatedAtUtc,
+                cancellationToken).ConfigureAwait(false);
+
+            MergeOfflineArtifacts(profile.Id, profile.Name, diff);
+
+            bool isMonitoringEnabled = profile.EnableBehaviorMonitoring ?? stateDoc.Settings.EnableBehaviorMonitoring;
+            bool hasDb = TryExecuteWithDatabase(
+                profile.Id,
+                profile.Name,
+                createIfMissing: false,
+                preOpenGuard: null,
+                db => (
+                    Snapshot: db.BuildSnapshot(
+                        profile.Name,
+                        isRunning: false,
+                        isMonitoringEnabled: isMonitoringEnabled,
+                        canOfflineScan: true,
+                        afterSequence: null),
+                    Summary: db.GetSummary(
+                        profile.Name,
+                        isRunning: false,
+                        isMonitoringEnabled: isMonitoringEnabled,
+                        canOfflineScan: true)),
+                out (SandboxTelemetrySnapshot Snapshot, TelemetrySummaryResponse Summary) postScan);
+
+            SandboxTelemetrySnapshot snapshot = hasDb
+                ? postScan.Snapshot
+                : new SandboxTelemetrySnapshot(
+                    SandboxId: profile.Id,
+                    SandboxName: profile.Name,
+                    IsRunning: false,
+                    CanOfflineScan: true,
+                    HasOfflineScan: true,
+                    LastOfflineScanUtc: DateTimeOffset.UtcNow,
+                    Processes: [],
+                    Files: [],
+                    Registry: [],
+                    Network: [],
+                    LastSequence: 0,
+                    OfflineArtifacts: [],
+                    ProcessIconsBase64: null,
+                    DatabaseSizeBytes: 0,
+                    IsMonitoringEnabled: isMonitoringEnabled);
+
+            TelemetrySummaryResponse summary = hasDb
+                ? postScan.Summary
+                : new TelemetrySummaryResponse(
+                    SandboxId: profile.Id,
+                    SandboxName: profile.Name,
+                    IsRunning: false,
+                    IsMonitoringEnabled: isMonitoringEnabled,
+                    CanOfflineScan: true,
+                    HasOfflineScan: true,
+                    LastOfflineScanUtc: DateTimeOffset.UtcNow,
+                    LastSequence: 0,
+                    DatabaseSizeBytes: 0,
+                    ProcessCount: 0,
+                    ArtifactCount: 0,
+                    FileCount: 0,
+                    RegistryCount: 0,
+                    NetworkCount: 0,
+                    HasExtractableArtifacts: false,
+                    GraphProcesses: [],
+                    GraphFiles: [],
+                    GraphRegistry: [],
+                    GraphNetwork: []);
+
+            _activityLog?.Record(
+                ActivityCategory.Sandbox,
+                ActivitySeverity.Success,
+                SandvisorLocalizer.Format("Activity.OfflineScanCompleted", profile.Name),
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{diff.Files.Count} file artifacts"),
+                profile.Id,
+                titleKey: "Activity.OfflineScanCompleted",
+                titleArgs: [profile.Name],
+                diagnosticTrace: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"sandboxId={profile.Id}\nvhdx={profile.ActiveVhdxPath}\nfileArtifacts={diff.Files.Count}"));
+
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: true,
+                Telemetry: snapshot,
+                TelemetrySummary: summary);
+        }
+        finally
+        {
+            sandboxLock.Release();
+        }
+    }
+
+    public async Task<IpcResponse> HandleExtractArtifactsAsync(
+        string requestId,
+        ExtractArtifactsRequest? extractRequest,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (extractRequest is null || string.IsNullOrWhiteSpace(extractRequest.SandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedId = extractRequest.SandboxId.Trim();
+        SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedId);
+        await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            bool isRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
+                && runningSession is not null;
+
+            if (isRunning)
+            {
+                HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession!);
+            }
+
+            SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+            string? knownName = runningSession?.Name ?? profile?.Name;
+            bool hasDb = TryExecuteWithDatabase(
+                trimmedId,
+                knownName,
+                createIfMissing: false,
+                preOpenGuard: null,
+                db => (
+                    SandboxName: db.SandboxName,
+                    Paths: ResolveArtifactGuestPaths(extractRequest.GuestPaths, db)),
+                out (string SandboxName, List<string> Paths) dbArtifactInfo);
+
+            if (!isRunning && profile is null && !hasDb)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+            }
+
+            string sandboxName = knownName
+                ?? (hasDb ? dbArtifactInfo.SandboxName : null)
+                ?? trimmedId;
+
+            List<string> requestedGuestPaths = hasDb
+                ? dbArtifactInfo.Paths
+                : ResolveArtifactGuestPaths(extractRequest.GuestPaths, db: null);
+            if (requestedGuestPaths.Count == 0)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoExtractableArtifacts"));
+            }
+
+            string outputZipPath = ResolveArtifactZipOutputPath(
+                _configStore.DataRootPath,
+                sandboxName,
+                extractRequest.OutputZipPath);
+
+            string stagingDir = Path.Combine(Path.GetTempPath(), $"sandvisor-artifacts-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(stagingDir);
+
+            List<StagedArtifact> stagedArtifacts = [];
+            List<string> skippedEntries = [];
+
+            try
+            {
+                if (isRunning)
+                {
+                    for (int i = 0; i < requestedGuestPaths.Count; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        string guestPath = requestedGuestPaths[i];
+                        string stagedFile = Path.Combine(stagingDir, $"item-{i:D4}.bin");
+
+                        try
+                        {
+                            await _guestControlClient
+                                .ReadFileAsync(
+                                    runningSession!.RuntimeVmId,
+                                    guestPath,
+                                    stagedFile,
+                                    cancellationToken: cancellationToken)
+                                .ConfigureAwait(false);
+
+                            StagedArtifact artifact = await BuildStagedArtifactMetadataAsync(
+                                guestPath,
+                                stagedFile,
+                                DateTimeOffset.UtcNow,
+                                cancellationToken).ConfigureAwait(false);
+                            stagedArtifacts.Add(artifact);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException or UnauthorizedAccessException)
+                        {
+                            skippedEntries.Add($"{guestPath} ({ex.Message})");
+                        }
+                    }
+                }
+                else
+                {
+                    string activeVhdxPath = profile?.ActiveVhdxPath ?? string.Empty;
+                    if (string.IsNullOrWhiteSpace(activeVhdxPath))
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoExtractableArtifacts"));
+                    }
+
+                    using IOfflineVolumeMount mountedVolume = await _openOfflineVolumeAsync(activeVhdxPath, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    string normalizedVolumeRoot = Path.GetFullPath(mountedVolume.VolumeRootPath);
+                    string fullVolumeRoot = Path.EndsInDirectorySeparator(normalizedVolumeRoot)
+                        ? normalizedVolumeRoot
+                        : normalizedVolumeRoot + Path.DirectorySeparatorChar;
+
+                    for (int i = 0; i < requestedGuestPaths.Count; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        string guestPath = requestedGuestPaths[i];
+                        string? resolvedSourcePath = TryMapGuestPathIntoVolume(fullVolumeRoot, guestPath);
+                        if (string.IsNullOrWhiteSpace(resolvedSourcePath))
+                        {
+                            skippedEntries.Add($"{guestPath} (Not found on offline disk)");
+                            continue;
+                        }
+
+                        string relativeTargetPath = resolvedSourcePath[fullVolumeRoot.Length..];
+                        if (VhdxOfflineDiffer.ContainsReparsePointInRelativePath(fullVolumeRoot, relativeTargetPath))
+                        {
+                            skippedEntries.Add($"{guestPath} (Blocked reparse point)");
+                            continue;
+                        }
+
+                        if (!File.Exists(resolvedSourcePath))
+                        {
+                            skippedEntries.Add($"{guestPath} (Not found on offline disk)");
+                            continue;
+                        }
+
+                        string stagedFile = Path.Combine(stagingDir, $"item-{i:D4}.bin");
+                        try
+                        {
+                            DateTime lastWriteUtc = File.GetLastWriteTimeUtc(resolvedSourcePath);
+                            await CopyFileAsync(resolvedSourcePath, stagedFile, cancellationToken).ConfigureAwait(false);
+
+                            StagedArtifact artifact = await BuildStagedArtifactMetadataAsync(
+                                guestPath,
+                                stagedFile,
+                                new DateTimeOffset(DateTime.SpecifyKind(lastWriteUtc, DateTimeKind.Utc)),
+                                cancellationToken).ConfigureAwait(false);
+                            stagedArtifacts.Add(artifact);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            skippedEntries.Add($"{guestPath} ({ex.Message})");
+                        }
+                    }
+                }
+
+                if (stagedArtifacts.Count == 0)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoExtractableArtifacts"));
+                }
+
+                await PackageArtifactsZipAsync(
+                    outputZipPath,
+                    trimmedId,
+                    sandboxName,
+                    stagedArtifacts,
+                    skippedEntries,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                HostEnvironmentService.TryDeleteDirectoryBestEffort(stagingDir);
+            }
+
+            _activityLog?.Record(
+                ActivityCategory.Sandbox,
+                ActivitySeverity.Success,
+                SandvisorLocalizer.Format("Activity.ArtifactsExtracted", sandboxName),
+                Path.GetFileName(outputZipPath),
+                trimmedId,
+                titleKey: "Activity.ArtifactsExtracted",
+                titleArgs: [sandboxName],
+                diagnosticTrace: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"sandboxId={trimmedId}\nzipPath={outputZipPath}\nartifactCount={stagedArtifacts.Count}\nskippedCount={skippedEntries.Count}"));
+
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: true,
+                ExtractedArtifactPath: outputZipPath);
+        }
+        finally
+        {
+            sandboxLock.Release();
+        }
+    }
+
+    public async Task<IpcResponse> HandleDumpProcessMemoryAsync(
+        string requestId,
+        DumpProcessMemoryRequest? dumpRequest,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (dumpRequest is null
+            || string.IsNullOrWhiteSpace(dumpRequest.SandboxId)
+            || dumpRequest.ProcessId <= 0)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedId = dumpRequest.SandboxId.Trim();
+        if (!_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
+            || runningSession is null)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", trimmedId));
+        }
+
+        HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession);
+
+        string outputPath = ResolveMemoryDumpOutputPath(
+            _configStore.DataRootPath,
+            runningSession.Name,
+            dumpRequest.ProcessId,
+            dumpRequest.OutputFilePath);
+
+        string guestDumpPath = await _guestControlClient
+            .DumpProcessMemoryAsync(runningSession.RuntimeVmId, dumpRequest.ProcessId, cancellationToken)
+            .ConfigureAwait(false);
+
+        await _guestControlClient
+            .ReadFileAsync(
+                runningSession.RuntimeVmId,
+                guestDumpPath,
+                outputPath,
+                deleteAfterRead: true,
+                cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+
+        string pidText = dumpRequest.ProcessId.ToString(CultureInfo.InvariantCulture);
+        _activityLog?.Record(
+            ActivityCategory.Sandbox,
+            ActivitySeverity.Success,
+            SandvisorLocalizer.Format("Activity.MemoryDumped", pidText),
+            Path.GetFileName(outputPath),
+            trimmedId,
+            titleKey: "Activity.MemoryDumped",
+            titleArgs: [pidText],
+            diagnosticTrace: string.Create(
+                CultureInfo.InvariantCulture,
+                $"sandboxId={trimmedId}\npid={dumpRequest.ProcessId}\nguestDumpPath={guestDumpPath}\nhostDumpPath={outputPath}\nsize={HostEnvironmentService.FormatFileSizeForTrace(outputPath)}"));
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            MemoryDumpPath: outputPath);
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        List<SandboxDbSlot> snapshot;
+        lock (_dbMapLock)
+        {
+            snapshot = [.. _dbSlots.Values];
+            _dbSlots.Clear();
+        }
+
+        for (int i = 0; i < snapshot.Count; i++)
+        {
+            SandboxDbSlot slot = snapshot[i];
+            lock (slot.SyncLock)
+            {
+                slot.Database?.Dispose();
+                slot.Database = null;
+                slot.IsRetired = true;
+            }
+        }
+
+        // Do not dispose SemaphoreSlim entries because in-flight PollRunningSessionAsync
+        // calls may still execute finally { pollGate.Release(); }. SemaphoreSlim without
+        // AvailableWaitHandle allocates no OS kernel wait handles.
+        _pollGates.Clear();
+    }
+
+    private bool TryExecuteWithDatabase<T>(
+        string sandboxId,
+        string? fallbackName,
+        bool createIfMissing,
+        Func<bool>? preOpenGuard,
+        Func<SandboxTelemetryDatabase, T> action,
+        out T result)
+    {
+        string trimmedId = sandboxId.Trim();
+        while (true)
+        {
+            SandboxDbSlot slot;
+            lock (_dbMapLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    result = default!;
+                    return false;
+                }
+
+                if (!_dbSlots.TryGetValue(trimmedId, out SandboxDbSlot? existing))
+                {
+                    existing = new SandboxDbSlot();
+                    _dbSlots[trimmedId] = existing;
+                }
+
+                slot = existing;
+            }
+
+            lock (slot.SyncLock)
+            {
+                if (slot.IsRetired)
+                {
+                    continue;
+                }
+
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    result = default!;
+                    return false;
+                }
+
+                if (preOpenGuard is not null && !preOpenGuard())
+                {
+                    if (slot.Database is null)
+                    {
+                        RetireEmptySlotLocked(trimmedId, slot);
+                    }
+
+                    result = default!;
+                    return false;
+                }
+
+                if (slot.Database is null)
+                {
+                    string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, trimmedId);
+                    if (!createIfMissing && !File.Exists(dbPath))
+                    {
+                        RetireEmptySlotLocked(trimmedId, slot);
+                        result = default!;
+                        return false;
+                    }
+
+                    slot.Database = OpenOrRecoverDatabaseLocked(trimmedId, fallbackName ?? trimmedId, dbPath);
+                }
+
+                try
+                {
+                    result = action(slot.Database);
+                    return true;
+                }
+                catch (SqliteException ex)
+                {
+                    string dbPath = slot.Database.DbPath;
+                    slot.Database.Dispose();
+                    slot.Database = null;
+
+                    string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
+                    RecordTelemetryDatabaseQuarantined(trimmedId, fallbackName ?? trimmedId, dbPath, quarantinedPath, ex);
+
+                    slot.Database = new SandboxTelemetryDatabase(trimmedId, fallbackName ?? trimmedId, dbPath);
+                    result = action(slot.Database);
+                    return true;
+                }
+            }
+        }
+    }
+
+    private SandboxTelemetryDatabase OpenOrRecoverDatabaseLocked(
+        string sandboxId,
+        string sandboxName,
+        string dbPath)
+    {
+        try
+        {
+            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath);
+        }
+        catch (SqliteException ex)
+        {
+            string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
+            RecordTelemetryDatabaseQuarantined(sandboxId, sandboxName, dbPath, quarantinedPath, ex);
+            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath);
+        }
+    }
+
+    private void RecordTelemetryDatabaseQuarantined(
+        string sandboxId,
+        string sandboxName,
+        string dbPath,
+        string quarantinedPath,
+        SqliteException exception)
+    {
+        _activityLog?.Record(
+            ActivityCategory.System,
+            ActivitySeverity.Warning,
+            $"Reset unreadable telemetry database ({sandboxName})",
+            "Quarantined incompatible or corrupt telemetry file and created a clean database.",
+            sandboxId,
+            diagnosticTrace: string.Create(
+                CultureInfo.InvariantCulture,
+                $"sandboxId={sandboxId}\ndbPath={dbPath}\nquarantinedPath={quarantinedPath}\nsqliteErrorCode={exception.SqliteErrorCode}\nerror={exception.Message}"));
+    }
+
+    private void RetireEmptySlotLocked(string trimmedId, SandboxDbSlot slot)
+    {
+        slot.IsRetired = true;
+        lock (_dbMapLock)
+        {
+            if (_dbSlots.TryGetValue(trimmedId, out SandboxDbSlot? current)
+                && ReferenceEquals(current, slot))
+            {
+                _dbSlots.Remove(trimmedId);
+            }
+        }
+    }
+
+    private static List<string> ResolveArtifactGuestPaths(
+        IReadOnlyList<string>? explicitGuestPaths,
+        SandboxTelemetryDatabase? db)
+    {
+        List<string> paths = [];
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (explicitGuestPaths is { Count: > 0 })
+        {
+            for (int i = 0; i < explicitGuestPaths.Count; i++)
+            {
+                string? raw = explicitGuestPaths[i];
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    continue;
+                }
+
+                string cleaned = raw.Trim().Trim('"');
+                if (cleaned.Length > 0 && seen.Add(cleaned))
+                {
+                    paths.Add(cleaned);
+                }
+            }
+
+            return paths;
+        }
+
+        if (db is null)
+        {
+            return paths;
+        }
+
+        List<string> dbPaths = db.GetExtractableArtifactPaths();
+        for (int i = 0; i < dbPaths.Count; i++)
+        {
+            string cleaned = dbPaths[i].Trim();
+            if (cleaned.Length > 0 && seen.Add(cleaned))
+            {
+                paths.Add(cleaned);
+            }
+        }
+
+        return paths;
+    }
+
+    internal static string? TryMapGuestPathIntoVolume(string volumeRootPath, string guestPath)
+    {
+        if (string.IsNullOrWhiteSpace(volumeRootPath) || string.IsNullOrWhiteSpace(guestPath))
+        {
+            return null;
+        }
+
+        string normalizedGuest = guestPath.Trim().Trim('"').Replace('/', '\\');
+        if (normalizedGuest.Length >= 2 && normalizedGuest[1] == ':')
+        {
+            normalizedGuest = normalizedGuest[2..];
+        }
+
+        normalizedGuest = normalizedGuest.TrimStart('\\');
+        if (string.IsNullOrWhiteSpace(normalizedGuest))
+        {
+            return null;
+        }
+
+        string[] segments = normalizedGuest.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0)
+        {
+            return null;
+        }
+
+        for (int i = 0; i < segments.Length; i++)
+        {
+            if (string.Equals(segments[i], "..", StringComparison.Ordinal)
+                || string.Equals(segments[i], ".", StringComparison.Ordinal)
+                || segments[i].Contains(':', StringComparison.Ordinal))
+            {
+                return null;
+            }
+        }
+
+        string normalizedFullRoot = Path.GetFullPath(volumeRootPath);
+        string fullRoot = Path.EndsInDirectorySeparator(normalizedFullRoot)
+            ? normalizedFullRoot
+            : normalizedFullRoot + Path.DirectorySeparatorChar;
+        string combined = Path.Combine(fullRoot, normalizedGuest);
+        string fullCombined = Path.GetFullPath(combined);
+
+        return fullCombined.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase)
+            ? fullCombined
+            : null;
+    }
+
+    private static async Task CopyFileAsync(
+        string sourcePath,
+        string destinationPath,
+        CancellationToken cancellationToken)
+    {
+        await using var sourceStream = new FileStream(
+            sourcePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: CopyBufferSizeBytes,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+        await using var destStream = new FileStream(
+            destinationPath,
+            FileMode.CreateNew,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: CopyBufferSizeBytes,
+            FileOptions.Asynchronous);
+
+        await sourceStream.CopyToAsync(destStream, CopyBufferSizeBytes, cancellationToken).ConfigureAwait(false);
+        await destStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<StagedArtifact> BuildStagedArtifactMetadataAsync(
+        string originalGuestPath,
+        string stagedHostPath,
+        DateTimeOffset timestampUtc,
+        CancellationToken cancellationToken)
+    {
+        var fileInfo = new FileInfo(stagedHostPath);
+        await using var stream = new FileStream(
+            stagedHostPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: CopyBufferSizeBytes,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+        byte[] hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
+        string sha256 = Convert.ToHexStringLower(hash);
+        string leafName = Path.GetFileName(originalGuestPath.Replace('/', '\\'));
+        if (string.IsNullOrWhiteSpace(leafName))
+        {
+            leafName = "artifact.bin";
+        }
+
+        return new StagedArtifact(
+            OriginalGuestPath: originalGuestPath,
+            StagedHostPath: stagedHostPath,
+            LeafFileName: leafName,
+            SizeBytes: fileInfo.Length,
+            Sha256: sha256,
+            TimestampUtc: timestampUtc);
+    }
+
+    private static async Task PackageArtifactsZipAsync(
+        string outputZipPath,
+        string sandboxId,
+        string sandboxName,
+        List<StagedArtifact> artifacts,
+        List<string> skippedEntries,
+        CancellationToken cancellationToken)
+    {
+        string? parentDir = Path.GetDirectoryName(outputZipPath);
+        if (!string.IsNullOrWhiteSpace(parentDir))
+        {
+            Directory.CreateDirectory(parentDir);
+        }
+
+        string tempZipPath = outputZipPath + string.Create(CultureInfo.InvariantCulture, $".{Guid.NewGuid():N}.tmp");
+        try
+        {
+            var manifest = new StringBuilder(artifacts.Count * 160 + 256);
+            manifest.AppendLine("Sandvisor Extracted Artifacts Manifest");
+            manifest.AppendLine("======================================");
+            manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"SandboxId: {sandboxId}"));
+            manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"SandboxName: {sandboxName}"));
+            manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ExportedAtUtc: {DateTimeOffset.UtcNow:O}"));
+            manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ExtractedCount: {artifacts.Count}"));
+            manifest.AppendLine("Note: Files are stored with a .artifact suffix to prevent accidental host execution.");
+            manifest.AppendLine();
+
+            await using (var zipStream = new FileStream(
+                tempZipPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: CopyBufferSizeBytes))
+            using (var archive = new ZipArchive(
+                zipStream,
+                ZipArchiveMode.Create,
+                leaveOpen: false,
+                entryNameEncoding: Encoding.UTF8))
+            {
+                for (int i = 0; i < artifacts.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    StagedArtifact artifact = artifacts[i];
+                    int index = i + 1;
+                    string safeLeaf = SanitizeFileName(artifact.LeafFileName);
+                    string entryName = string.Create(CultureInfo.InvariantCulture, $"files/{index:D3}_{safeLeaf}.artifact");
+
+                    ZipArchiveEntry fileEntry = archive.CreateEntry(entryName, CompressionLevel.Optimal);
+                    await using (Stream entryStream = fileEntry.Open())
+                    await using (var sourceStream = new FileStream(
+                        artifact.StagedHostPath,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.Read,
+                        bufferSize: CopyBufferSizeBytes,
+                        FileOptions.Asynchronous | FileOptions.SequentialScan))
+                    {
+                        await sourceStream
+                            .CopyToAsync(entryStream, CopyBufferSizeBytes, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"[{index:D3}] {entryName}"));
+                    manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"  OriginalGuestPath: {artifact.OriginalGuestPath}"));
+                    manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"  SizeBytes: {artifact.SizeBytes}"));
+                    manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"  Sha256: {artifact.Sha256}"));
+                    manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"  TimestampUtc: {artifact.TimestampUtc:O}"));
+                    manifest.AppendLine();
+                }
+
+                if (skippedEntries.Count > 0)
+                {
+                    manifest.AppendLine("Skipped Paths");
+                    manifest.AppendLine("-------------");
+                    for (int i = 0; i < skippedEntries.Count; i++)
+                    {
+                        manifest.Append("- ");
+                        manifest.AppendLine(skippedEntries[i]);
+                    }
+                }
+
+                ZipArchiveEntry manifestEntry = archive.CreateEntry("manifest.txt", CompressionLevel.Optimal);
+                await using Stream manifestStream = manifestEntry.Open();
+                byte[] manifestBytes = s_utf8NoBom.GetBytes(manifest.ToString());
+                await manifestStream.WriteAsync(manifestBytes, cancellationToken).ConfigureAwait(false);
+            }
+
+            File.Move(tempZipPath, outputZipPath, overwrite: true);
+        }
+        catch
+        {
+            HostEnvironmentService.TryDeleteFileBestEffort(tempZipPath);
+            throw;
+        }
+    }
+
+    private static async Task<IOfflineVolumeMount> AttachVhdxReadOnlyAsync(
+        string vhdxPath,
+        CancellationToken cancellationToken)
+    {
+        ReadOnlyVhdxVolumeMount mount = await ReadOnlyVhdxVolumeMount
+            .AttachAsync(vhdxPath, cancellationToken)
+            .ConfigureAwait(false);
+        return new ReadOnlyVhdxVolumeAdapter(mount);
+    }
+
+    private static string ResolveArtifactZipOutputPath(
+        string dataRootPath,
+        string sandboxName,
+        string? requestedPath)
+    {
+        string safeName = SanitizeFileName(sandboxName);
+        string defaultFileName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"Sandvisor-Artifacts-{safeName}-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
+
+        if (string.IsNullOrWhiteSpace(requestedPath))
+        {
+            return Path.Combine(dataRootPath, ArtifactsDirectoryName, defaultFileName);
+        }
+
+        string cleaned = requestedPath.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(cleaned))
+        {
+            return Path.Combine(dataRootPath, ArtifactsDirectoryName, defaultFileName);
+        }
+
+        string fullPath = Path.GetFullPath(cleaned);
+        bool endsWithSeparator = cleaned.EndsWith(Path.DirectorySeparatorChar)
+            || cleaned.EndsWith(Path.AltDirectorySeparatorChar);
+        bool lacksZipExtension = !string.Equals(
+            Path.GetExtension(fullPath),
+            ".zip",
+            StringComparison.OrdinalIgnoreCase);
+
+        if (Directory.Exists(fullPath) || endsWithSeparator || lacksZipExtension)
+        {
+            return Path.Combine(fullPath, defaultFileName);
+        }
+
+        return fullPath;
+    }
+
+    private static string ResolveMemoryDumpOutputPath(
+        string dataRootPath,
+        string sandboxName,
+        int processId,
+        string? requestedPath)
+    {
+        string safeName = SanitizeFileName(sandboxName);
+        string defaultFileName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"Sandvisor-Dump-{safeName}-PID{processId}-{DateTime.Now:yyyyMMdd-HHmmss}.dmp");
+
+        if (string.IsNullOrWhiteSpace(requestedPath))
+        {
+            return Path.Combine(dataRootPath, DumpsDirectoryName, defaultFileName);
+        }
+
+        string cleaned = requestedPath.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(cleaned))
+        {
+            return Path.Combine(dataRootPath, DumpsDirectoryName, defaultFileName);
+        }
+
+        string fullPath = Path.GetFullPath(cleaned);
+        bool endsWithSeparator = cleaned.EndsWith(Path.DirectorySeparatorChar)
+            || cleaned.EndsWith(Path.AltDirectorySeparatorChar);
+        bool lacksDumpExtension = !string.Equals(
+            Path.GetExtension(fullPath),
+            ".dmp",
+            StringComparison.OrdinalIgnoreCase);
+
+        if (Directory.Exists(fullPath) || endsWithSeparator || lacksDumpExtension)
+        {
+            return Path.Combine(fullPath, defaultFileName);
+        }
+
+        return fullPath;
+    }
+
+    private static string SanitizeFileName(string rawName)
+    {
+        if (string.IsNullOrWhiteSpace(rawName))
+        {
+            return "sandbox";
+        }
+
+        char[] invalid = Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(rawName.Length);
+        for (int i = 0; i < rawName.Length; i++)
+        {
+            char c = rawName[i];
+            if (Array.IndexOf(invalid, c) >= 0 || c is ' ' or '/' or '\\')
+            {
+                sb.Append('_');
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+
+        string sanitized = sb.ToString().Trim('_');
+        return sanitized.Length > 0 ? sanitized : "sandbox";
+    }
+
+    private static SandboxProfile? FindSandbox(SandvisorStateDocument state, string sandboxId)
+    {
+        for (int i = 0; i < state.Sandboxes.Count; i++)
+        {
+            if (string.Equals(state.Sandboxes[i].Id, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                return state.Sandboxes[i];
+            }
+        }
+
+        return null;
+    }
+
+    private static SoftwareTemplateRecord? FindTemplate(SandvisorStateDocument state, string templateId)
+    {
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            if (string.Equals(state.Templates[i].Id, templateId, StringComparison.OrdinalIgnoreCase))
+            {
+                return state.Templates[i];
+            }
+        }
+
+        return null;
+    }
+}

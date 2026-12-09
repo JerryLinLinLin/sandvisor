@@ -1,0 +1,788 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:Sandvisor.App.Controls"
+        xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+        xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+        xmlns:views="clr-namespace:Sandvisor.App.Views"
+        x:Class="Sandvisor.App.MainWindow"
+        x:DataType="vm:MainViewModel"
+        Title="{Binding AppTitle, Source={x:Static loc:Loc.Instance}}"
+        Icon="avares://Sandvisor.App/Assets/sandvisor.ico"
+        Width="1160"
+        Height="700"
+        MinWidth="820"
+        MinHeight="560"
+        WindowStartupLocation="CenterScreen"
+        WindowDecorations="BorderOnly"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaTitleBarHeightHint="48"
+        Classes.NoAnimations="{Binding !EnableAnimations}">
+
+  <Panel>
+    <!-- MAIN WORKSPACE SHELL (Hidden During Full-Canvas First-Run Onboarding) -->
+    <Grid ColumnDefinitions="Auto,*" IsVisible="{Binding IsWorkspaceVisible}">
+      <!-- LEFT SIDEBAR RAIL (204px expanded, 58px collapsed) -->
+    <Border Grid.Column="0"
+            Classes="CollapsibleRail"
+            ClipToBounds="True"
+            Width="{Binding SidebarWidth}"
+            Background="{DynamicResource RailBgBrush}"
+            BorderBrush="{DynamicResource LineBrush}"
+            BorderThickness="0,0,1,0"
+            Padding="10,12">
+      <Grid RowDefinitions="Auto,Auto,*,Auto,Auto,Auto">
+        <!-- Brand + Collapse Toggle -->
+        <Grid Grid.Row="0"
+              Height="36"
+              Margin="4,0,2,14"
+              ColumnDefinitions="*,Auto">
+          <StackPanel Grid.Column="0"
+                      Orientation="Horizontal"
+                      Spacing="9"
+                      VerticalAlignment="Center"
+                      IsVisible="{Binding IsSidebarExpanded}">
+            <controls:BrandLogo Width="24" Height="24" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding AppTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="14.5"
+                       FontWeight="SemiBold"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+          <Button Grid.Column="1"
+                  Classes="IconBtn"
+                  Command="{Binding ToggleSidebarCommand}"
+                  ToolTip.Tip="{Binding NavToggleSidebar, Source={x:Static loc:Loc.Instance}}"
+                  HorizontalAlignment="Center"
+                  VerticalAlignment="Center">
+            <controls:SvgIcon Kind="SidebarToggle" IconSize="16" />
+          </Button>
+        </Grid>
+
+        <!-- Primary Workspace Navigation: Home, Sandboxes, Templates, Base Images, Inspector, Activity -->
+        <StackPanel Grid.Row="1" Spacing="2">
+          <Button Classes="NavBtn"
+                  Classes.Active="{Binding IsHomeSelected}"
+                  Classes.Collapsed="{Binding IsSidebarCollapsed}"
+                  Command="{Binding NavigateHomeCommand}"
+                  ToolTip.Tip="{Binding NavHome, Source={x:Static loc:Loc.Instance}}">
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Home" IconSize="17" />
+              <TextBlock Text="{Binding NavHome, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center"
+                         IsVisible="{Binding IsSidebarExpanded}" />
+            </StackPanel>
+          </Button>
+
+          <Button Classes="NavBtn"
+                  Classes.Active="{Binding IsSandboxesSelected}"
+                  Classes.Collapsed="{Binding IsSidebarCollapsed}"
+                  Command="{Binding NavigateSandboxesCommand}"
+                  ToolTip.Tip="{Binding NavSandboxes, Source={x:Static loc:Loc.Instance}}">
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Box" IconSize="17" />
+              <TextBlock Text="{Binding NavSandboxes, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center"
+                         IsVisible="{Binding IsSidebarExpanded}" />
+            </StackPanel>
+          </Button>
+
+          <Button Classes="NavBtn"
+                  Classes.Active="{Binding IsTemplatesSelected}"
+                  Classes.Collapsed="{Binding IsSidebarCollapsed}"
+                  Command="{Binding NavigateTemplatesCommand}"
+                  ToolTip.Tip="{Binding NavTemplates, Source={x:Static loc:Loc.Instance}}">
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Layers" IconSize="17" />
+              <TextBlock Text="{Binding NavTemplates, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center"
+                         IsVisible="{Binding IsSidebarExpanded}" />
+            </StackPanel>
+          </Button>
+
+          <Button Classes="NavBtn"
+                  Classes.Active="{Binding IsBaseImagesSelected}"
+                  Classes.Collapsed="{Binding IsSidebarCollapsed}"
+                  Command="{Binding NavigateBaseImagesCommand}"
+                  ToolTip.Tip="{Binding NavBaseImages, Source={x:Static loc:Loc.Instance}}">
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Disc" IconSize="17" />
+              <TextBlock Text="{Binding NavBaseImages, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center"
+                         IsVisible="{Binding IsSidebarExpanded}" />
+            </StackPanel>
+          </Button>
+
+          <Button Classes="NavBtn"
+                  Classes.Active="{Binding IsInspectorSelected}"
+                  Classes.Collapsed="{Binding IsSidebarCollapsed}"
+                  Command="{Binding NavigateInspectorCommand}"
+                  ToolTip.Tip="{Binding NavInspector, Source={x:Static loc:Loc.Instance}}">
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Search" IconSize="17" />
+              <TextBlock Text="{Binding NavInspector, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center"
+                         IsVisible="{Binding IsSidebarExpanded}" />
+            </StackPanel>
+          </Button>
+
+          <Button Classes="NavBtn"
+                  Classes.Active="{Binding IsActivitySelected}"
+                  Classes.Collapsed="{Binding IsSidebarCollapsed}"
+                  Command="{Binding NavigateActivityCommand}"
+                  ToolTip.Tip="{Binding NavActivity, Source={x:Static loc:Loc.Instance}}">
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Activity" IconSize="17" />
+              <TextBlock Text="{Binding NavActivity, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center"
+                         IsVisible="{Binding IsSidebarExpanded}" />
+            </StackPanel>
+          </Button>
+        </StackPanel>
+
+        <!-- Spacer -->
+        <Border Grid.Row="2" />
+
+        <!-- Hairline Divider -->
+        <Border Grid.Row="3"
+                Height="1"
+                Margin="6,10"
+                Background="{DynamicResource LineBrush}" />
+
+        <!-- Live Activity & Quick Launch Status Block (Interactive ONLY When Jump Target Exists) -->
+        <Panel Grid.Row="4">
+          <Button x:Name="SidebarStatusButton"
+                  Classes="SidebarStatusBtn"
+                  Classes.Collapsed="{Binding IsSidebarCollapsed}"
+                  IsVisible="{Binding HasSidebarJumpTarget}"
+                  Command="{Binding JumpToActiveSidebarOperationCommand}"
+                  ToolTip.Tip="{Binding StandbyTooltipText}">
+            <Panel>
+              <Grid ColumnDefinitions="Auto,*"
+                    VerticalAlignment="Center"
+                    IsVisible="{Binding IsSidebarExpanded}">
+                <Panel Grid.Column="0" Width="15" Height="15" Margin="0,0,7,0" VerticalAlignment="Center">
+                  <Ellipse Classes="StatusPulseRing"
+                           IsVisible="{Binding IsSidebarStatusBusy}" />
+                  <Ellipse Classes="StatusDot"
+                           Classes.On="{Binding IsStandbyDotOn}"
+                           Classes.Blue="{Binding IsStandbyDotBlue}"
+                           Classes.Warn="{Binding IsStandbyDotWarn}"
+                           Classes.Off="{Binding IsStandbyDotOff}" />
+                </Panel>
+                <TextBlock Grid.Column="1"
+                           Text="{Binding StandbyStatusText}"
+                           FontSize="12"
+                           FontWeight="Medium"
+                           Foreground="{DynamicResource InkBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+              </Grid>
+
+              <Panel Width="15"
+                     Height="15"
+                     HorizontalAlignment="Center"
+                     VerticalAlignment="Center"
+                     IsVisible="{Binding IsSidebarCollapsed}">
+                <Ellipse Classes="StatusPulseRing"
+                         IsVisible="{Binding IsSidebarStatusBusy}" />
+                <Ellipse Classes="StatusDot"
+                         Classes.On="{Binding IsStandbyDotOn}"
+                         Classes.Blue="{Binding IsStandbyDotBlue}"
+                         Classes.Warn="{Binding IsStandbyDotWarn}"
+                         Classes.Off="{Binding IsStandbyDotOff}" />
+              </Panel>
+            </Panel>
+          </Button>
+
+          <Border x:Name="SidebarStatusStatic"
+                  Classes="SidebarStatusStatic"
+                  Classes.Collapsed="{Binding IsSidebarCollapsed}"
+                  IsVisible="{Binding HasNoSidebarJumpTarget}"
+                  ToolTip.Tip="{Binding StandbyTooltipText}">
+            <Panel>
+              <Grid ColumnDefinitions="Auto,*"
+                    VerticalAlignment="Center"
+                    IsVisible="{Binding IsSidebarExpanded}">
+                <Panel Grid.Column="0" Width="15" Height="15" Margin="0,0,7,0" VerticalAlignment="Center">
+                  <Ellipse Classes="StatusPulseRing"
+                           IsVisible="{Binding IsSidebarStatusBusy}" />
+                  <Ellipse Classes="StatusDot"
+                           Classes.On="{Binding IsStandbyDotOn}"
+                           Classes.Blue="{Binding IsStandbyDotBlue}"
+                           Classes.Warn="{Binding IsStandbyDotWarn}"
+                           Classes.Off="{Binding IsStandbyDotOff}" />
+                </Panel>
+                <TextBlock Grid.Column="1"
+                           Text="{Binding StandbyStatusText}"
+                           FontSize="12"
+                           FontWeight="Medium"
+                           Foreground="{DynamicResource InkBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+              </Grid>
+
+              <Panel Width="15"
+                     Height="15"
+                     HorizontalAlignment="Center"
+                     VerticalAlignment="Center"
+                     IsVisible="{Binding IsSidebarCollapsed}">
+                <Ellipse Classes="StatusPulseRing"
+                         IsVisible="{Binding IsSidebarStatusBusy}" />
+                <Ellipse Classes="StatusDot"
+                         Classes.On="{Binding IsStandbyDotOn}"
+                         Classes.Blue="{Binding IsStandbyDotBlue}"
+                         Classes.Warn="{Binding IsStandbyDotWarn}"
+                         Classes.Off="{Binding IsStandbyDotOff}" />
+              </Panel>
+            </Panel>
+          </Border>
+        </Panel>
+
+        <!-- Anchored Settings Nav at Bottom -->
+        <Button Grid.Row="5"
+                Classes="NavBtn"
+                Classes.Active="{Binding IsSettingsSelected}"
+                Classes.Collapsed="{Binding IsSidebarCollapsed}"
+                Command="{Binding NavigateSettingsCommand}"
+                ToolTip.Tip="{Binding NavSettings, Source={x:Static loc:Loc.Instance}}">
+          <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+            <controls:SvgIcon Kind="Settings" IconSize="17" />
+            <TextBlock Text="{Binding NavSettings, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center"
+                       IsVisible="{Binding IsSidebarExpanded}" />
+          </StackPanel>
+        </Button>
+      </Grid>
+    </Border>
+
+    <!-- MAIN STAGE -->
+    <Grid Grid.Column="1" Background="{DynamicResource MainBgBrush}">
+      <Grid RowDefinitions="48,*">
+        <!-- TOP BAR (48px) -->
+        <Border x:Name="TopBarChrome"
+                Grid.Row="0"
+                Height="48"
+                Padding="24,0,14,0"
+                Background="{DynamicResource MainBgBrush}"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="0,0,0,1"
+                PointerPressed="OnTopBarPointerPressed"
+                DoubleTapped="OnTopBarDoubleTapped">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding CurrentPageTitle}"
+                       FontSize="15"
+                       FontWeight="SemiBold"
+                       VerticalAlignment="Center" />
+
+            <StackPanel Grid.Column="1"
+                        Orientation="Horizontal"
+                        Spacing="4"
+                        VerticalAlignment="Center">
+              <Button Classes="IconBtn"
+                      Command="{Binding ToggleThemeCommand}"
+                      ToolTip.Tip="{Binding SettingsToggleThemeTooltip, Source={x:Static loc:Loc.Instance}}">
+                <Panel>
+                  <controls:SvgIcon Kind="Moon" IconSize="16" IsVisible="{Binding IsLightTheme}" />
+                  <controls:SvgIcon Kind="Sun" IconSize="16" IsVisible="{Binding IsDarkTheme}" />
+                </Panel>
+              </Button>
+
+              <Border Width="1"
+                      Height="16"
+                      Margin="6,0"
+                      Background="{DynamicResource LineBrush}"
+                      VerticalAlignment="Center" />
+
+              <Button Classes="IconBtn"
+                      Click="OnMinimizeClick"
+                      ToolTip.Tip="{Binding TopbarMinimize, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Minimize" IconSize="15" />
+              </Button>
+
+              <Button Classes="IconBtn"
+                      Click="OnMaximizeClick"
+                      ToolTip.Tip="{Binding TopbarMaximize, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Maximize" IconSize="14" />
+              </Button>
+
+              <Button Classes="IconBtn Danger"
+                      Click="OnCloseClick"
+                      ToolTip.Tip="{Binding TopbarClose, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Close" IconSize="15" />
+              </Button>
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- RESPONSIVE FULL-VIEWPORT VIEW STAGE -->
+        <Panel Grid.Row="1">
+          <!-- Sandboxes Master-Detail Split Fills 100% Width & Height with Independent Panes -->
+          <views:SandboxesView x:Name="SandboxesViewControl"
+                               DataContext="{Binding Sandboxes}"
+                               IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).IsSandboxesSelected}" />
+
+          <!-- Inspector Behavior Graph & Forensic Tables + Edge-to-Edge Right Detail Drawer -->
+          <views:InspectorView x:Name="InspectorViewControl"
+                               DataContext="{Binding Inspector}"
+                               IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).IsInspectorSelected}" />
+
+          <!-- Activity Feed + Edge-to-Edge Right Detail Drawer -->
+          <views:ActivityView x:Name="ActivityViewControl"
+                              DataContext="{Binding Activity}"
+                              IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).IsActivitySelected}" />
+
+          <!-- Fluid Full-Width Scrollable Stage for Home, Base Images, Templates, Settings -->
+          <ScrollViewer x:Name="StageScrollViewer"
+                        HorizontalScrollBarVisibility="Disabled"
+                        VerticalScrollBarVisibility="Auto"
+                        IsVisible="{Binding IsScrollableStageVisible}">
+            <Border Padding="32,26,32,32">
+              <Grid HorizontalAlignment="Stretch">
+                <views:HomeView x:Name="HomeViewControl"
+                                IsVisible="{Binding IsHomeSelected}" />
+                <views:BaseImagesView x:Name="BaseImagesViewControl"
+                                      DataContext="{Binding Library}"
+                                      IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).IsBaseImagesSelected}" />
+                <views:TemplatesView x:Name="TemplatesViewControl"
+                                     DataContext="{Binding Library}"
+                                     IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).IsTemplatesSelected}" />
+                <views:SettingsView x:Name="SettingsViewControl"
+                                    DataContext="{Binding Settings}"
+                                    IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).IsSettingsSelected}" />
+              </Grid>
+            </Border>
+          </ScrollViewer>
+        </Panel>
+      </Grid>
+    </Grid>
+    </Grid>
+
+    <!-- FULL-CANVAS FIRST-RUN ONBOARDING SHELL (Same 1160 x 700 Window) -->
+    <views:OnboardingView x:Name="OnboardingViewControl"
+                          DataContext="{Binding Onboarding}"
+                          IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).IsOnboardingActive}" />
+
+    <!-- OVERLAY 1: FLOATING HIGH-CONTRAST SYSTEM NOTIFICATION TOAST STACK -->
+    <ItemsControl x:Name="NotificationsOverlay"
+                  ItemsSource="{Binding Notifications}"
+                  HorizontalAlignment="{Binding ToastHorizontalAlignment}"
+                  VerticalAlignment="{Binding ToastVerticalAlignment}"
+                  Margin="{Binding ToastMargin}"
+                  ZIndex="70">
+      <ItemsControl.ItemsPanel>
+        <ItemsPanelTemplate>
+          <StackPanel Spacing="10" />
+        </ItemsPanelTemplate>
+      </ItemsControl.ItemsPanel>
+      <ItemsControl.ItemTemplate>
+        <DataTemplate x:DataType="vm:NotificationToastItem">
+          <Border Classes="ToastCard"
+                  Classes.Info="{Binding IsInfo}"
+                  Classes.Error="{Binding IsError}">
+            <Grid ColumnDefinitions="Auto,*,Auto">
+              <Ellipse Grid.Column="0"
+                       Classes="StatusDot"
+                       Classes.Blue="{Binding IsInfo}"
+                       Classes.Danger="{Binding IsError}"
+                       VerticalAlignment="Top"
+                       Margin="0,5,10,0" />
+              <StackPanel Grid.Column="1" Spacing="2">
+                <TextBlock Text="{Binding Title}"
+                           FontSize="13"
+                           FontWeight="SemiBold"
+                           TextWrapping="Wrap" />
+                <TextBlock Text="{Binding Body}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextWrapping="Wrap" />
+              </StackPanel>
+              <Button Grid.Column="2"
+                      Classes="IconBtn"
+                      Width="22"
+                      Height="22"
+                      VerticalAlignment="Top"
+                      Margin="6,-2,-4,0"
+                      Command="{Binding $parent[Window].((vm:MainViewModel)DataContext).DismissToastCommand}"
+                      CommandParameter="{Binding}">
+                <controls:SvgIcon Kind="Close" IconSize="12" />
+              </Button>
+            </Grid>
+          </Border>
+        </DataTemplate>
+      </ItemsControl.ItemTemplate>
+    </ItemsControl>
+
+    <!-- OVERLAY 2: GUIDED 3-STEP NEW SANDBOX WIZARD MODAL -->
+    <Border x:Name="WizardBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding IsWizardOpen}"
+            ZIndex="80"
+            Padding="20">
+      <views:NewSandboxWizardView Classes="ModalCard"
+                                  DataContext="{Binding NewSandboxWizard}"
+                                  HorizontalAlignment="Center"
+                                  VerticalAlignment="Center" />
+    </Border>
+
+    <!-- OVERLAY 2B: HOME CUSTOM NETWORK CONFIGURATION DIALOG -->
+    <Border x:Name="CustomNetworkBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding IsCustomNetworkDialogOpen}"
+            ZIndex="85"
+            Padding="20">
+      <Border Classes="ModalCard"
+              Width="450"
+              MaxWidth="480"
+              HorizontalAlignment="Center"
+              VerticalAlignment="Center"
+              CornerRadius="12"
+              Background="{DynamicResource MainBgBrush}"
+              BorderBrush="{DynamicResource PopBorderBrush}"
+              BorderThickness="1"
+              BoxShadow="0 16 40 -8 #380F172A"
+              Padding="22,20,22,18"
+              DataContext="{Binding CustomNetworkDialog}"
+              x:DataType="vm:CustomNetworkDialogViewModel">
+        <StackPanel Spacing="14">
+          <StackPanel Spacing="4">
+            <TextBlock Text="{Binding HomeCustomNetTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="15.5"
+                       FontWeight="SemiBold" />
+            <TextBlock Text="{Binding HomeCustomNetSubtitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12.5"
+                       Foreground="{DynamicResource InkSecondaryBrush}"
+                       TextWrapping="Wrap" />
+          </StackPanel>
+
+          <!-- Mode Cards: Standard NAT vs Physical Bridge -->
+          <StackPanel Spacing="6">
+            <TextBlock Text="{Binding HomeCustomNetModeLabel, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource InkSecondaryBrush}" />
+            <Grid ColumnDefinitions="*,10,*">
+              <Button Grid.Column="0"
+                      Classes="ChoiceCard"
+                      Classes.Selected="{Binding IsNatSelected}"
+                      Command="{Binding SelectNatCommand}">
+                <StackPanel Spacing="4">
+                  <TextBlock Text="{Binding HomeCustomNetNatOption, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13"
+                             FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding HomeCustomNetNatDesc, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+              </Button>
+
+              <Button Grid.Column="2"
+                      Classes="ChoiceCard"
+                      Classes.Selected="{Binding IsBridgeSelected}"
+                      Command="{Binding SelectBridgeCommand}">
+                <StackPanel Spacing="4">
+                  <TextBlock Text="{Binding HomeCustomNetBridgeOption, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13"
+                             FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding HomeCustomNetBridgeDesc, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+              </Button>
+            </Grid>
+          </StackPanel>
+
+          <!-- Physical Adapter Dropdown (Transparent Bridge Mode Only) -->
+          <StackPanel Spacing="6" IsVisible="{Binding IsBridgeSelected}">
+            <TextBlock Text="{Binding HomeCustomNetAdapterLabel, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource InkSecondaryBrush}" />
+            <ComboBox Classes="SelectField"
+                      HorizontalAlignment="Stretch"
+                      ItemsSource="{Binding HostAdapters}"
+                      SelectedItem="{Binding SelectedAdapter}">
+              <ComboBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:AdapterOptionItem">
+                  <TextBlock Text="{Binding Label}" />
+                </DataTemplate>
+              </ComboBox.ItemTemplate>
+            </ComboBox>
+          </StackPanel>
+
+          <!-- Optional Allowed Host / LAN Endpoint (Standard NAT Only) -->
+          <StackPanel Spacing="6" IsVisible="{Binding IsNatSelected}">
+            <TextBlock Text="{Binding HomeCustomNetDomainsLabel, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource InkSecondaryBrush}" />
+            <Grid ColumnDefinitions="*,8,120">
+              <TextBox Grid.Column="0"
+                       Classes="Field"
+                       Text="{Binding WhitelistPrefixText}"
+                       PlaceholderText="{Binding HomeCustomNetDomainsHint, Source={x:Static loc:Loc.Instance}}" />
+              <TextBox Grid.Column="2"
+                       Classes="Field"
+                       Text="{Binding WhitelistPortsText}"
+                       PlaceholderText="{Binding HomeCustomNetPortsHint, Source={x:Static loc:Loc.Instance}}" />
+            </Grid>
+          </StackPanel>
+
+          <!-- Dialog Actions -->
+          <StackPanel Orientation="Horizontal"
+                      HorizontalAlignment="Right"
+                      Spacing="8"
+                      Margin="0,4,0,0">
+            <Button Classes="BtnQuiet"
+                    Command="{Binding CancelCommand}"
+                    Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+            <Button Classes="BtnPrimary"
+                    Command="{Binding ApplyCommand}"
+                    Content="{Binding HomeCustomNetApply, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+        </StackPanel>
+      </Border>
+    </Border>
+
+    <!-- OVERLAY 2C: CREATE SOFTWARE TEMPLATE MODAL -->
+    <Border x:Name="CreateTemplateBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding Library.IsCreateTemplateOpen}"
+            ZIndex="82"
+            Padding="20">
+      <Border Classes="ModalCard"
+              Width="440"
+              MaxWidth="480"
+              HorizontalAlignment="Center"
+              VerticalAlignment="Center"
+              CornerRadius="12"
+              Background="{DynamicResource MainBgBrush}"
+              BorderBrush="{DynamicResource PopBorderBrush}"
+              BorderThickness="1"
+              BoxShadow="0 16 40 -8 #380F172A"
+              Padding="22,20,22,18"
+              DataContext="{Binding Library}"
+              x:DataType="vm:LibraryViewModel">
+        <StackPanel Spacing="14">
+          <TextBlock Text="{Binding LibraryNewTemplate, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="15.5"
+                     FontWeight="SemiBold" />
+
+          <StackPanel Spacing="12">
+            <StackPanel Spacing="6">
+              <TextBlock Text="{Binding LibraryTemplateNameLabel, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <TextBox Classes="Field"
+                       PlaceholderText="{Binding NewTemplateNamePlaceholder}"
+                       Text="{Binding NewTemplateName}" />
+            </StackPanel>
+
+            <StackPanel Spacing="6">
+              <TextBlock Text="{Binding LibraryTemplateBaseImageLabel, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <ComboBox Classes="SelectField"
+                        HorizontalAlignment="Stretch"
+                        ItemsSource="{Binding BaseImages}"
+                        SelectedItem="{Binding SelectedBaseImageForTemplate}">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:BaseImageItemViewModel">
+                    <TextBlock Text="{Binding Name}" />
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+            </StackPanel>
+
+            <StackPanel Spacing="6">
+              <TextBlock Text="{Binding LibraryTemplateDescriptionLabel, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <TextBox Classes="Field"
+                       PlaceholderText="{Binding LibraryTemplateDescPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                       Text="{Binding NewTemplateDescription}" />
+            </StackPanel>
+          </StackPanel>
+
+          <StackPanel Orientation="Horizontal"
+                      HorizontalAlignment="Right"
+                      Spacing="8"
+                      Margin="0,4,0,0">
+            <Button Classes="BtnQuiet"
+                    Command="{Binding CloseCreateTemplatePanelCommand}"
+                    Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+            <Button Classes="BtnPrimary"
+                    Command="{Binding CreateTemplateCommand}"
+                    Content="{Binding LibraryCreateTemplateAction, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+        </StackPanel>
+      </Border>
+    </Border>
+
+    <!-- OVERLAY 2D: IMPORT ISO BASE IMAGE MODAL -->
+    <Border x:Name="ImportIsoBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding Library.IsImportIsoOpen}"
+            ZIndex="83"
+            Padding="20">
+      <Border x:Name="ImportIsoModalCard"
+              Classes="ModalCard"
+              Width="520"
+              MaxWidth="560"
+              HorizontalAlignment="Center"
+              VerticalAlignment="Center"
+              CornerRadius="12"
+              Background="{DynamicResource MainBgBrush}"
+              BorderBrush="{DynamicResource PopBorderBrush}"
+              BorderThickness="1"
+              BoxShadow="0 16 40 -8 #380F172A"
+              Padding="22,20,22,18"
+              DataContext="{Binding Library}"
+              x:DataType="vm:LibraryViewModel">
+        <StackPanel Spacing="14">
+          <TextBlock Text="{Binding LibraryImportIsoButton, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="15.5"
+                     FontWeight="SemiBold" />
+
+          <Grid ColumnDefinitions="*,8,Auto,8,Auto">
+            <TextBox Grid.Column="0"
+                     Classes="Field"
+                     IsEnabled="{Binding CanInspectIso}"
+                     PlaceholderText="{Binding LibraryIsoPathPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                     Text="{Binding IsoPath}" />
+            <Button Grid.Column="2"
+                    Classes="IconBtn Bordered"
+                    IsEnabled="{Binding CanInspectIso}"
+                    Click="OnBrowseIsoClick"
+                    ToolTip.Tip="{Binding LibraryBrowseIsoTooltip, Source={x:Static loc:Loc.Instance}}">
+              <controls:SvgIcon Kind="Folder" IconSize="15" />
+            </Button>
+            <Button Grid.Column="4"
+                    Classes="BtnPrimary"
+                    IsEnabled="{Binding CanInspectIso}"
+                    Command="{Binding InspectIsoCommand}"
+                    Content="{Binding BaseImagesInspectIso, Source={x:Static loc:Loc.Instance}}" />
+          </Grid>
+
+          <!-- Inspected ISO Editions -->
+          <StackPanel IsVisible="{Binding HasEditions}" Spacing="10">
+            <StackPanel Spacing="6">
+              <TextBlock Text="{Binding LibraryImageNamePlaceholder, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <TextBox Classes="Field"
+                       IsEnabled="{Binding CanInspectIso}"
+                       PlaceholderText="{Binding NewImageNamePlaceholder}"
+                       Text="{Binding NewImageName}" />
+            </StackPanel>
+
+            <Border Classes="FlatListHeader">
+              <ScrollViewer MaxHeight="240"
+                            HorizontalScrollBarVisibility="Disabled"
+                            VerticalScrollBarVisibility="Auto">
+                <ItemsControl ItemsSource="{Binding IsoEditions}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:IsoEditionItemViewModel">
+                      <Border Classes="FlatRow Compact">
+                        <Grid ColumnDefinitions="*,Auto">
+                          <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                            <TextBlock Classes="RowName" Text="{Binding ImageName}" />
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                              <TextBlock Classes="PropSub" Text="{Binding SubtitleText}" />
+                              <controls:InfoTip Tip="{Binding SupportTooltipText}" />
+                            </StackPanel>
+                          </StackPanel>
+
+                          <Button Grid.Column="1"
+                                  Classes="BtnPrimary Compact"
+                                  IsVisible="{Binding IsSupportedForRail}"
+                                  IsEnabled="{Binding !#ImportIsoModalCard.((vm:LibraryViewModel)DataContext).IsBuilding}"
+                                  Command="{Binding #ImportIsoModalCard.((vm:LibraryViewModel)DataContext).BuildEditionCommand}"
+                                  CommandParameter="{Binding}"
+                                  Content="{Binding BaseImagesBuildImage, Source={x:Static loc:Loc.Instance}}" />
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </ScrollViewer>
+            </Border>
+          </StackPanel>
+
+          <StackPanel Orientation="Horizontal"
+                      HorizontalAlignment="Right"
+                      Spacing="8"
+                      Margin="0,2,0,0">
+            <Button Classes="BtnQuiet"
+                    Command="{Binding CloseImportIsoPanelCommand}"
+                    Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+        </StackPanel>
+      </Border>
+    </Border>
+
+    <!-- OVERLAY 3: UNIFIED MODAL DIALOG (CONFIRM / HOST-INSTALLED / RESTART / ALERT) -->
+    <Border x:Name="DialogBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding HasActiveDialog}"
+            ZIndex="90"
+            Padding="20">
+      <Border Classes="ModalCard"
+              Width="410"
+              MaxWidth="440"
+              HorizontalAlignment="Center"
+              VerticalAlignment="Center"
+              CornerRadius="12"
+              Background="{DynamicResource MainBgBrush}"
+              BorderBrush="{DynamicResource PopBorderBrush}"
+              BorderThickness="1"
+              BoxShadow="0 16 40 -8 #380F172A"
+              Padding="22,20,22,18"
+              DataContext="{Binding ActiveDialog}"
+              x:DataType="vm:ModalDialogViewModel">
+        <StackPanel Spacing="10">
+          <TextBlock Text="{Binding Title}"
+                     FontSize="15"
+                     FontWeight="SemiBold"
+                     TextWrapping="Wrap" />
+          <TextBlock Text="{Binding Message}"
+                     FontSize="13"
+                     LineHeight="20"
+                     Foreground="{DynamicResource InkSecondaryBrush}"
+                     TextWrapping="Wrap"
+                     Margin="0,0,0,10" />
+          <StackPanel Orientation="Horizontal"
+                      HorizontalAlignment="Right"
+                      Spacing="8">
+            <Button Classes="BtnQuiet"
+                    IsVisible="{Binding HasCancel}"
+                    Command="{Binding ExecuteCancelCommand}"
+                    Content="{Binding CancelLabel}" />
+            <Button Classes="BtnSecondary"
+                    IsVisible="{Binding HasSecondary}"
+                    Command="{Binding ExecuteSecondaryCommand}"
+                    Content="{Binding SecondaryLabel}" />
+            <Button Classes="BtnPrimary"
+                    IsVisible="{Binding IsPrimaryNormal}"
+                    Command="{Binding ExecutePrimaryCommand}"
+                    Content="{Binding PrimaryLabel}" />
+            <Button Classes="BtnDanger"
+                    IsVisible="{Binding IsPrimaryDanger}"
+                    Command="{Binding ExecutePrimaryCommand}"
+                    Content="{Binding PrimaryLabel}" />
+          </StackPanel>
+        </StackPanel>
+      </Border>
+    </Border>
+  </Panel>
+</Window>

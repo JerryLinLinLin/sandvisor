@@ -1,0 +1,9 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Sandvisor.App.App"
+             RequestedThemeVariant="Default">
+  <Application.Styles>
+    <SimpleTheme />
+    <StyleInclude Source="avares://Sandvisor.App/Styles/SandvisorTheme.axaml" />
+  </Application.Styles>
+</Application>

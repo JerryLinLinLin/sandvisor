@@ -1,0 +1,1614 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.Reflection;
+using Avalonia;
+using Avalonia.Styling;
+using Avalonia.Threading;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using Sandvisor.App.Localization;
+using Sandvisor.App.Services;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Shell;
+
+namespace Sandvisor.App.ViewModels;
+
+public sealed partial class SettingsViewModel : ObservableObject, IDisposable
+{
+    private const int SliderDebounceDelayMs = 350;
+
+    private readonly ISandvisorBackendClient _backend;
+    private readonly Func<Task> _refreshStateAsync;
+    private readonly Action<string, string> _showToast;
+    private readonly Action<string> _showErrorDialog;
+    private readonly ClassicContextMenuRegistrar _contextMenuRegistrar = new();
+    private readonly SemaphoreSlim _saveLock = new(1, 1);
+    private readonly object _autoSaveSync = new();
+
+    private SandvisorGlobalSettings _loadedSettings = new(SandvisorConstants.DefaultDataRoot);
+    private Application? _subscribedApp;
+    private CancellationTokenSource? _debounceCts;
+    private Task _debounceTask = Task.CompletedTask;
+    private Task _saveLoopTask = Task.CompletedTask;
+    private bool _hasSyncedSettings;
+    private bool _suppressAutoSave;
+    private bool _suppressContextMenuSideEffects;
+    private bool _saveLoopRunning;
+    private bool _resaveRequested;
+    private bool _disposed;
+
+    public SettingsViewModel(
+        ISandvisorBackendClient backend,
+        Func<Task> refreshStateAsync,
+        Action<string, string> showToast,
+        Action<string> showErrorDialog)
+    {
+        _backend = backend;
+        _refreshStateAsync = refreshStateAsync;
+        _showToast = showToast;
+        _showErrorDialog = showErrorDialog;
+
+        LanguageOptions =
+        [
+            new LanguageOptionItem(SandvisorLocalizer.AutoLanguageCode),
+            new LanguageOptionItem(SandvisorLocalizer.EnglishLanguageCode),
+            new LanguageOptionItem(SandvisorLocalizer.SimplifiedChineseLanguageCode),
+        ];
+
+        ToastPositionOptions =
+        [
+            new ToastPositionOptionItem("bottom-right"),
+            new ToastPositionOptionItem("top-right"),
+            new ToastPositionOptionItem("bottom-left"),
+            new ToastPositionOptionItem("top-left"),
+        ];
+
+        ClipboardOptions =
+        [
+            new ClipboardOptionItem(ClipboardMode.Disabled),
+            new ClipboardOptionItem(ClipboardMode.HostToGuestOnly),
+            new ClipboardOptionItem(ClipboardMode.Bidirectional),
+        ];
+
+        CpuOptions =
+        [
+            new CpuOptionItem(2),
+            new CpuOptionItem(4),
+            new CpuOptionItem(6),
+            new CpuOptionItem(8),
+        ];
+
+        MemoryGbOptions =
+        [
+            new MemoryGbOptionItem(2),
+            new MemoryGbOptionItem(4),
+            new MemoryGbOptionItem(8),
+            new MemoryGbOptionItem(16),
+        ];
+
+        TelemetryStorageQuotaOptions =
+        [
+            new TelemetryStorageQuotaOptionItem(256),
+            new TelemetryStorageQuotaOptionItem(512),
+            new TelemetryStorageQuotaOptionItem(1024),
+            new TelemetryStorageQuotaOptionItem(2048),
+            new TelemetryStorageQuotaOptionItem(4096),
+        ];
+
+        BorderColorSwatches = ColorSwatchItem.CreatePalette("#0066CC");
+        AppVersionDisplay = ResolveAppVersionDisplay();
+
+        _suppressAutoSave = true;
+        try
+        {
+            DataRootPath = SandvisorConstants.DefaultDataRoot;
+            SelectedThemeMode = AppThemeMode.System;
+            SelectedToastPositionOption = ToastPositionOptions[0];
+            EnableAnimations = true;
+            SelectedLogLevel = "standard";
+            EnableWarmStandby = true;
+            DefaultNetworkMode = NetworkIsolationMode.InternetOnly;
+            DefaultLifecycleMode = LifecycleMode.Ephemeral;
+            DefaultDropLocation = "downloads";
+            SelectedCpuOption = CpuOptions[1];
+            DefaultProcessorCount = SelectedCpuOption.Value;
+            SelectedMemoryGbOption = MemoryGbOptions[1];
+            DefaultMemoryGb = SelectedMemoryGbOption.Value;
+            DefaultGpuEnabled = true;
+            SelectedDefaultClipboard = ClipboardOptions[0];
+            DefaultBorderAccentHex = "#0066CC";
+            ProcessExitGracePeriodSeconds = 30;
+            TemplateCpuOption = CpuOptions[1];
+            TemplateMemoryGbOption = MemoryGbOptions[1];
+            TemplateGpuEnabled = true;
+            TemplateNetworkMode = NetworkIsolationMode.InternetOnly;
+            SelectedTemplateClipboard = ClipboardOptions[2];
+            EnableBehaviorMonitoring = true;
+            SelectedMaxTelemetryStorage = TelemetryStorageQuotaOptions[2];
+            IsServiceConnected = backend.IsServiceConnected;
+            SelectedLanguageOption = FindLanguageOption(SandvisorLocalizer.ConfiguredLanguage);
+
+            TemplateOptions.Add(new TemplateOptionItem(null, string.Empty, isCleanSystem: true));
+            DefaultTemplateOption = TemplateOptions[0];
+
+            RefreshClassicMenuStatus();
+        }
+        finally
+        {
+            _suppressAutoSave = false;
+        }
+
+        if (Application.Current is Application app)
+        {
+            _subscribedApp = app;
+            app.ActualThemeVariantChanged += OnApplicationActualThemeVariantChanged;
+        }
+    }
+
+    public event Action? ThemeModeChanged;
+
+    public event Action? ToastPositionChanged;
+
+    public event Action? AnimationsChanged;
+
+    public event Func<NetworkProfileConfig?, Task>? RequestOpenCustomNetworkDialog;
+
+    public event Func<NetworkProfileConfig?, Task>? RequestOpenTemplateCustomNetworkDialog;
+
+    public IReadOnlyList<LanguageOptionItem> LanguageOptions { get; }
+
+    public IReadOnlyList<ToastPositionOptionItem> ToastPositionOptions { get; }
+
+    public IReadOnlyList<ClipboardOptionItem> ClipboardOptions { get; }
+
+    public IReadOnlyList<CpuOptionItem> CpuOptions { get; }
+
+    public IReadOnlyList<MemoryGbOptionItem> MemoryGbOptions { get; }
+
+    public IReadOnlyList<TelemetryStorageQuotaOptionItem> TelemetryStorageQuotaOptions { get; }
+
+    public IReadOnlyList<ColorSwatchItem> BorderColorSwatches { get; }
+
+    public ObservableCollection<TemplateOptionItem> TemplateOptions { get; } = [];
+
+    public string AppVersionDisplay { get; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsThemeSystem))]
+    [NotifyPropertyChangedFor(nameof(IsThemeLight))]
+    [NotifyPropertyChangedFor(nameof(IsThemeDark))]
+    [NotifyPropertyChangedFor(nameof(IsDarkThemeEffective))]
+    public partial AppThemeMode SelectedThemeMode { get; set; }
+
+    public bool IsThemeSystem => SelectedThemeMode == AppThemeMode.System;
+
+    public bool IsThemeLight => SelectedThemeMode == AppThemeMode.Light;
+
+    public bool IsThemeDark => SelectedThemeMode == AppThemeMode.Dark;
+
+    public bool IsDarkThemeEffective => SelectedThemeMode switch
+    {
+        AppThemeMode.Dark => true,
+        AppThemeMode.Light => false,
+        _ => Application.Current?.ActualThemeVariant == ThemeVariant.Dark,
+    };
+
+    [ObservableProperty]
+    public partial LanguageOptionItem? SelectedLanguageOption { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SelectedToastPosition))]
+    public partial ToastPositionOptionItem? SelectedToastPositionOption { get; set; }
+
+    public string SelectedToastPosition => NormalizeToastPosition(SelectedToastPositionOption?.Value);
+
+    [ObservableProperty]
+    public partial bool EnableAnimations { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsLogLevelStandard))]
+    [NotifyPropertyChangedFor(nameof(IsLogLevelDebug))]
+    public partial string SelectedLogLevel { get; set; }
+
+    public bool IsLogLevelStandard => !IsLogLevelDebug;
+
+    public bool IsLogLevelDebug => string.Equals(SelectedLogLevel, "debug", StringComparison.OrdinalIgnoreCase);
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanExportDiagnostics))]
+    public partial bool IsExportingDiagnostics { get; set; }
+
+    public bool CanExportDiagnostics => !IsExportingDiagnostics;
+
+    [ObservableProperty]
+    public partial bool EnableWarmStandby { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsDefaultNetOffline))]
+    [NotifyPropertyChangedFor(nameof(IsDefaultNetInternet))]
+    [NotifyPropertyChangedFor(nameof(IsDefaultNetNat))]
+    [NotifyPropertyChangedFor(nameof(DefaultCustomNetworkButtonLabel))]
+    public partial NetworkIsolationMode DefaultNetworkMode { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DefaultCustomNetworkButtonLabel))]
+    public partial NetworkProfileConfig? DefaultCustomNetworkProfile { get; set; }
+
+    public bool IsDefaultNetOffline => DefaultNetworkMode == NetworkIsolationMode.AirGapped;
+
+    public bool IsDefaultNetInternet => DefaultNetworkMode == NetworkIsolationMode.InternetOnly;
+
+    public bool IsDefaultNetNat => DefaultNetworkMode is NetworkIsolationMode.StandardNat or NetworkIsolationMode.Transparent;
+
+    public string DefaultCustomNetworkButtonLabel => FormatCustomNetworkButtonLabel(
+        IsDefaultNetNat,
+        DefaultNetworkMode,
+        DefaultCustomNetworkProfile);
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsDefaultAutoClean))]
+    [NotifyPropertyChangedFor(nameof(IsDefaultKeepData))]
+    public partial LifecycleMode DefaultLifecycleMode { get; set; }
+
+    public bool IsDefaultAutoClean => DefaultLifecycleMode == LifecycleMode.Ephemeral;
+
+    public bool IsDefaultKeepData => DefaultLifecycleMode == LifecycleMode.Persistent;
+
+    [ObservableProperty]
+    public partial TemplateOptionItem? DefaultTemplateOption { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsDropLocationDownloads))]
+    [NotifyPropertyChangedFor(nameof(IsDropLocationDesktop))]
+    public partial string DefaultDropLocation { get; set; }
+
+    public bool IsDropLocationDownloads => !IsDropLocationDesktop;
+
+    public bool IsDropLocationDesktop => string.Equals(DefaultDropLocation, "desktop", StringComparison.OrdinalIgnoreCase);
+
+    [ObservableProperty]
+    public partial CpuOptionItem? SelectedCpuOption { get; set; }
+
+    [ObservableProperty]
+    public partial int DefaultProcessorCount { get; set; }
+
+    [ObservableProperty]
+    public partial MemoryGbOptionItem? SelectedMemoryGbOption { get; set; }
+
+    [ObservableProperty]
+    public partial int DefaultMemoryGb { get; set; }
+
+    [ObservableProperty]
+    public partial bool DefaultGpuEnabled { get; set; }
+
+    [ObservableProperty]
+    public partial ClipboardOptionItem? SelectedDefaultClipboard { get; set; }
+
+    [ObservableProperty]
+    public partial string DefaultBorderAccentHex { get; set; }
+
+    [ObservableProperty]
+    public partial CpuOptionItem? TemplateCpuOption { get; set; }
+
+    [ObservableProperty]
+    public partial MemoryGbOptionItem? TemplateMemoryGbOption { get; set; }
+
+    [ObservableProperty]
+    public partial bool TemplateGpuEnabled { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsTemplateNetOffline))]
+    [NotifyPropertyChangedFor(nameof(IsTemplateNetInternet))]
+    [NotifyPropertyChangedFor(nameof(IsTemplateNetNat))]
+    [NotifyPropertyChangedFor(nameof(TemplateCustomNetworkButtonLabel))]
+    public partial NetworkIsolationMode TemplateNetworkMode { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(TemplateCustomNetworkButtonLabel))]
+    public partial NetworkProfileConfig? TemplateCustomNetworkProfile { get; set; }
+
+    public bool IsTemplateNetOffline => TemplateNetworkMode == NetworkIsolationMode.AirGapped;
+
+    public bool IsTemplateNetInternet => TemplateNetworkMode == NetworkIsolationMode.InternetOnly;
+
+    public bool IsTemplateNetNat => TemplateNetworkMode is NetworkIsolationMode.StandardNat or NetworkIsolationMode.Transparent;
+
+    public string TemplateCustomNetworkButtonLabel => FormatCustomNetworkButtonLabel(
+        IsTemplateNetNat,
+        TemplateNetworkMode,
+        TemplateCustomNetworkProfile);
+
+    [ObservableProperty]
+    public partial ClipboardOptionItem? SelectedTemplateClipboard { get; set; }
+
+    [ObservableProperty]
+    public partial bool EnableBehaviorMonitoring { get; set; }
+
+    [ObservableProperty]
+    public partial TelemetryStorageQuotaOptionItem? SelectedMaxTelemetryStorage { get; set; }
+
+    [ObservableProperty]
+    public partial string DataRootPath { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(GracePeriodDisplay))]
+    public partial double ProcessExitGracePeriodSeconds { get; set; }
+
+    public string GracePeriodDisplay => FormatGracePeriodDisplay((int)Math.Round(ProcessExitGracePeriodSeconds));
+
+    internal static string FormatGracePeriodDisplay(int totalSeconds)
+    {
+        int clamped = Math.Clamp(totalSeconds, 10, 300);
+        if (clamped < 60)
+        {
+            return Loc.FormatApp("Settings.GracePeriodValueFormat", clamped);
+        }
+
+        int minutes = clamped / 60;
+        int seconds = clamped % 60;
+        return seconds == 0
+            ? Loc.FormatApp("Settings.GracePeriodMinutesFormat", minutes)
+            : Loc.FormatApp("Settings.GracePeriodMinutesSecondsFormat", minutes, seconds);
+    }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ClassicMenuSubtitle))]
+    public partial bool IsClassicContextMenuInstalled { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsServiceDisconnected))]
+    [NotifyPropertyChangedFor(nameof(ServiceStatusText))]
+    public partial bool IsServiceConnected { get; set; }
+
+    public bool IsServiceDisconnected => !IsServiceConnected;
+
+    public string ServiceStatusText => IsServiceConnected
+        ? Loc.Instance.SettingsServiceConnected
+        : Loc.Instance.SettingsServiceDisconnected;
+
+    public string ClassicMenuSubtitle => IsClassicContextMenuInstalled
+        ? Loc.Instance.SettingsClassicMenuInstalledSub
+        : Loc.Instance.SettingsClassicMenuNotInstalledSub;
+
+    private bool HasPendingAutoSave
+    {
+        get
+        {
+            lock (_autoSaveSync)
+            {
+                return _debounceCts is not null || _saveLoopRunning || _resaveRequested;
+            }
+        }
+    }
+
+    public void UpdateFromState(SandvisorStateDocument state, bool isServiceConnected)
+    {
+        IsServiceConnected = isServiceConnected;
+
+        _suppressAutoSave = true;
+        try
+        {
+            RefreshClassicMenuStatus();
+            SyncTemplateOptions(state.Templates, state.Settings.DefaultTemplateId);
+
+            // Stale-poll protection: never overwrite active user edits while a debounce timer
+            // or UpdateSettings IPC is in flight.
+            if (HasPendingAutoSave)
+            {
+                return;
+            }
+
+            SandvisorGlobalSettings settings = state.Settings;
+            if (_hasSyncedSettings && AreSettingsEquivalent(_loadedSettings, settings))
+            {
+                return;
+            }
+
+            _loadedSettings = settings;
+            _hasSyncedSettings = true;
+            ApplyLoadedSettingsToProperties(settings);
+        }
+        finally
+        {
+            _suppressAutoSave = false;
+        }
+    }
+
+    public void ApplyDefaultCustomNetwork(NetworkProfileConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        bool prevSuppress = _suppressAutoSave;
+        _suppressAutoSave = true;
+        try
+        {
+            DefaultCustomNetworkProfile = config;
+            DefaultNetworkMode = config.Mode;
+        }
+        finally
+        {
+            _suppressAutoSave = prevSuppress;
+        }
+
+        OnPropertyChanged(nameof(DefaultCustomNetworkButtonLabel));
+        TriggerAutoSave(debounce: false);
+    }
+
+    public void ApplyTemplateCustomNetwork(NetworkProfileConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        bool prevSuppress = _suppressAutoSave;
+        _suppressAutoSave = true;
+        try
+        {
+            TemplateCustomNetworkProfile = config;
+            TemplateNetworkMode = config.Mode;
+        }
+        finally
+        {
+            _suppressAutoSave = prevSuppress;
+        }
+
+        OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
+        TriggerAutoSave(debounce: false);
+    }
+
+    public void UpdateServiceConnection(bool connected)
+    {
+        IsServiceConnected = connected;
+    }
+
+    public void ToggleLightDarkTheme()
+    {
+        SelectedThemeMode = IsDarkThemeEffective ? AppThemeMode.Light : AppThemeMode.Dark;
+    }
+
+    public void RefreshLocalizedText()
+    {
+        for (int i = 0; i < LanguageOptions.Count; i++)
+        {
+            LanguageOptions[i].RefreshLocalizedText();
+        }
+
+        for (int i = 0; i < ToastPositionOptions.Count; i++)
+        {
+            ToastPositionOptions[i].RefreshLocalizedText();
+        }
+
+        for (int i = 0; i < ClipboardOptions.Count; i++)
+        {
+            ClipboardOptions[i].RefreshLocalizedText();
+        }
+
+        for (int i = 0; i < CpuOptions.Count; i++)
+        {
+            CpuOptions[i].RefreshLocalizedText();
+        }
+
+        for (int i = 0; i < MemoryGbOptions.Count; i++)
+        {
+            MemoryGbOptions[i].RefreshLocalizedText();
+        }
+
+        for (int i = 0; i < TemplateOptions.Count; i++)
+        {
+            TemplateOptions[i].RefreshLocalizedText();
+        }
+
+        OnPropertyChanged(nameof(ClassicMenuSubtitle));
+        OnPropertyChanged(nameof(GracePeriodDisplay));
+        OnPropertyChanged(nameof(ServiceStatusText));
+        OnPropertyChanged(nameof(DefaultCustomNetworkButtonLabel));
+        OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
+    }
+
+    public void Dispose()
+    {
+        if (_subscribedApp is not null)
+        {
+            _subscribedApp.ActualThemeVariantChanged -= OnApplicationActualThemeVariantChanged;
+            _subscribedApp = null;
+        }
+
+        bool disposeLockNow;
+        lock (_autoSaveSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _debounceCts?.Cancel();
+            _debounceCts?.Dispose();
+            _debounceCts = null;
+            _resaveRequested = false;
+            disposeLockNow = !_saveLoopRunning;
+        }
+
+        if (disposeLockNow)
+        {
+            _saveLock.Dispose();
+        }
+    }
+
+    public async Task WaitForPendingSaveAsync()
+    {
+        while (true)
+        {
+            Task debounceTask;
+            Task saveTask;
+            lock (_autoSaveSync)
+            {
+                debounceTask = _debounceTask;
+                saveTask = _saveLoopTask;
+                if (debounceTask.IsCompleted
+                    && saveTask.IsCompleted
+                    && !_saveLoopRunning
+                    && !_resaveRequested
+                    && _debounceCts is null)
+                {
+                    return;
+                }
+            }
+
+            await debounceTask;
+            await saveTask;
+        }
+    }
+
+    partial void OnSelectedThemeModeChanged(AppThemeMode value)
+    {
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
+        App.ApplyThemeMode(value);
+        OnPropertyChanged(nameof(IsDarkThemeEffective));
+        ThemeModeChanged?.Invoke();
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnSelectedLanguageOptionChanged(LanguageOptionItem? value)
+    {
+        if (_suppressAutoSave || value is null)
+        {
+            return;
+        }
+
+        SandvisorLocalizer.SetLanguage(value.Code);
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnSelectedToastPositionOptionChanged(ToastPositionOptionItem? value)
+    {
+        if (_suppressAutoSave || value is null)
+        {
+            return;
+        }
+
+        ToastPositionChanged?.Invoke();
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnEnableAnimationsChanged(bool value)
+    {
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
+        AnimationsChanged?.Invoke();
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnSelectedLogLevelChanged(string value)
+    {
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnEnableWarmStandbyChanged(bool value)
+    {
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnDefaultLifecycleModeChanged(LifecycleMode value)
+    {
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnDefaultNetworkModeChanged(NetworkIsolationMode value)
+    {
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnDefaultTemplateOptionChanged(TemplateOptionItem? value)
+    {
+        if (value is null)
+        {
+            return;
+        }
+
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnDefaultDropLocationChanged(string value)
+    {
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnSelectedCpuOptionChanged(CpuOptionItem? value)
+    {
+        if (_suppressAutoSave || value is null)
+        {
+            return;
+        }
+
+        if (DefaultProcessorCount != value.Value)
+        {
+            DefaultProcessorCount = value.Value;
+        }
+        else
+        {
+            TriggerAutoSave(debounce: false);
+        }
+    }
+
+    partial void OnDefaultProcessorCountChanged(int value)
+    {
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
+        CpuOptionItem nearest = FindNearestCpuOption(value);
+        if (!ReferenceEquals(SelectedCpuOption, nearest))
+        {
+            SelectedCpuOption = nearest;
+        }
+
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnSelectedMemoryGbOptionChanged(MemoryGbOptionItem? value)
+    {
+        if (_suppressAutoSave || value is null)
+        {
+            return;
+        }
+
+        if (DefaultMemoryGb != value.Value)
+        {
+            DefaultMemoryGb = value.Value;
+        }
+        else
+        {
+            TriggerAutoSave(debounce: false);
+        }
+    }
+
+    partial void OnDefaultMemoryGbChanged(int value)
+    {
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
+        MemoryGbOptionItem nearest = FindNearestMemoryOption(value);
+        if (!ReferenceEquals(SelectedMemoryGbOption, nearest))
+        {
+            SelectedMemoryGbOption = nearest;
+        }
+
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnDefaultGpuEnabledChanged(bool value)
+    {
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnSelectedDefaultClipboardChanged(ClipboardOptionItem? value)
+    {
+        if (value is null)
+        {
+            return;
+        }
+
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnDefaultBorderAccentHexChanged(string value)
+    {
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnTemplateCpuOptionChanged(CpuOptionItem? value)
+    {
+        if (_suppressAutoSave || value is null)
+        {
+            return;
+        }
+
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnTemplateMemoryGbOptionChanged(MemoryGbOptionItem? value)
+    {
+        if (_suppressAutoSave || value is null)
+        {
+            return;
+        }
+
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnTemplateGpuEnabledChanged(bool value)
+    {
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnTemplateNetworkModeChanged(NetworkIsolationMode value)
+    {
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnSelectedTemplateClipboardChanged(ClipboardOptionItem? value)
+    {
+        if (value is null)
+        {
+            return;
+        }
+
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnEnableBehaviorMonitoringChanged(bool value)
+    {
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnSelectedMaxTelemetryStorageChanged(TelemetryStorageQuotaOptionItem? value)
+    {
+        if (_suppressAutoSave || value is null)
+        {
+            return;
+        }
+
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnDataRootPathChanged(string value)
+    {
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnProcessExitGracePeriodSecondsChanged(double value)
+    {
+        TriggerAutoSave(debounce: true);
+    }
+
+    partial void OnIsClassicContextMenuInstalledChanged(bool value)
+    {
+        if (_suppressAutoSave || _suppressContextMenuSideEffects)
+        {
+            return;
+        }
+
+        try
+        {
+            if (value)
+            {
+                string appDir = AppContext.BaseDirectory;
+                string appExePath = Environment.ProcessPath ?? Path.Combine(appDir, "Sandvisor.App.exe");
+                string launcherPath = File.Exists(appExePath)
+                    ? appExePath
+                    : Path.Combine(appDir, "sandvisor-cli.exe");
+
+                _contextMenuRegistrar.Install(launcherPath, appExePath);
+                _showToast(Loc.Instance.SettingsExplorerMenuLabel, Loc.Instance.SettingsClassicMenuInstalledStatus);
+            }
+            else
+            {
+                _contextMenuRegistrar.Uninstall();
+                _showToast(Loc.Instance.SettingsExplorerMenuLabel, Loc.Instance.SettingsClassicMenuRemovedStatus);
+            }
+
+            TriggerAutoSave(debounce: false);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or ArgumentException)
+        {
+            _suppressContextMenuSideEffects = true;
+            try
+            {
+                IsClassicContextMenuInstalled = !value;
+            }
+            finally
+            {
+                _suppressContextMenuSideEffects = false;
+            }
+
+            _showErrorDialog(ex.Message);
+        }
+    }
+
+    [RelayCommand]
+    private void SetThemeSystem()
+    {
+        SelectedThemeMode = AppThemeMode.System;
+    }
+
+    [RelayCommand]
+    private void SetThemeLight()
+    {
+        SelectedThemeMode = AppThemeMode.Light;
+    }
+
+    [RelayCommand]
+    private void SetThemeDark()
+    {
+        SelectedThemeMode = AppThemeMode.Dark;
+    }
+
+    [RelayCommand]
+    private void SetDefaultNetworkOffline()
+    {
+        DefaultNetworkMode = NetworkIsolationMode.AirGapped;
+    }
+
+    [RelayCommand]
+    private void SetDefaultNetworkInternet()
+    {
+        DefaultNetworkMode = NetworkIsolationMode.InternetOnly;
+    }
+
+    [RelayCommand]
+    private async Task SetDefaultNetworkCustomAsync()
+    {
+        if (RequestOpenCustomNetworkDialog is not null)
+        {
+            await RequestOpenCustomNetworkDialog.Invoke(DefaultCustomNetworkProfile);
+        }
+    }
+
+    [RelayCommand]
+    private void SetDefaultLifecycleEphemeral()
+    {
+        DefaultLifecycleMode = LifecycleMode.Ephemeral;
+    }
+
+    [RelayCommand]
+    private void SetDefaultLifecyclePersistent()
+    {
+        DefaultLifecycleMode = LifecycleMode.Persistent;
+    }
+
+    [RelayCommand]
+    private void SetTemplateNetworkOffline()
+    {
+        TemplateNetworkMode = NetworkIsolationMode.AirGapped;
+    }
+
+    [RelayCommand]
+    private void SetTemplateNetworkInternet()
+    {
+        TemplateNetworkMode = NetworkIsolationMode.InternetOnly;
+    }
+
+    [RelayCommand]
+    private async Task SetTemplateNetworkCustomAsync()
+    {
+        if (RequestOpenTemplateCustomNetworkDialog is not null)
+        {
+            await RequestOpenTemplateCustomNetworkDialog.Invoke(TemplateCustomNetworkProfile);
+        }
+    }
+
+    [RelayCommand]
+    private void SetDropLocationDownloads()
+    {
+        DefaultDropLocation = "downloads";
+    }
+
+    [RelayCommand]
+    private void SetDropLocationDesktop()
+    {
+        DefaultDropLocation = "desktop";
+    }
+
+    [RelayCommand]
+    private void SetLogLevelStandard()
+    {
+        SelectedLogLevel = "standard";
+    }
+
+    [RelayCommand]
+    private void SetLogLevelDebug()
+    {
+        SelectedLogLevel = "debug";
+    }
+
+    [RelayCommand]
+    private async Task ExportDiagnosticsAsync()
+    {
+        if (IsExportingDiagnostics)
+        {
+            return;
+        }
+
+        IsExportingDiagnostics = true;
+        try
+        {
+            string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            if (string.IsNullOrWhiteSpace(desktopDir))
+            {
+                desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            }
+
+            string targetPath = Path.Combine(
+                desktopDir,
+                $"Sandvisor-Diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
+
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.ExportDiagnostics,
+                    Path: targetPath));
+
+            if (!response.Success)
+            {
+                _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            string savedPath = string.IsNullOrWhiteSpace(response.DiagnosticBundlePath)
+                ? targetPath
+                : response.DiagnosticBundlePath;
+            _showToast(
+                Loc.Instance.SettingsExportDiagnosticsTitle,
+                Loc.FormatApp("Settings.ExportDiagnosticsSuccessFormat", savedPath));
+        }
+        finally
+        {
+            IsExportingDiagnostics = false;
+        }
+    }
+
+    [RelayCommand]
+    private void SelectBorderColor(ColorSwatchItem? swatch)
+    {
+        if (swatch is null)
+        {
+            return;
+        }
+
+        ApplyBorderAccentSelection(swatch.Hex);
+    }
+
+    [RelayCommand]
+    private void OpenDataFolder()
+    {
+        string target = string.IsNullOrWhiteSpace(DataRootPath) ? SandvisorConstants.DefaultDataRoot : DataRootPath.Trim();
+        try
+        {
+            Directory.CreateDirectory(target);
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                Arguments = $"\"{target}\"",
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            _showErrorDialog(ex.Message);
+        }
+    }
+
+    internal static AppThemeMode ParseThemeMode(string? value)
+    {
+        if (string.Equals(value, "light", StringComparison.OrdinalIgnoreCase))
+        {
+            return AppThemeMode.Light;
+        }
+
+        if (string.Equals(value, "dark", StringComparison.OrdinalIgnoreCase))
+        {
+            return AppThemeMode.Dark;
+        }
+
+        return AppThemeMode.System;
+    }
+
+    internal static string NormalizeDropLocation(string? value)
+    {
+        return string.Equals(value, "desktop", StringComparison.OrdinalIgnoreCase)
+            ? "desktop"
+            : "downloads";
+    }
+
+    internal static string NormalizeToastPosition(string? value)
+    {
+        if (string.Equals(value, "top-right", StringComparison.OrdinalIgnoreCase))
+        {
+            return "top-right";
+        }
+
+        if (string.Equals(value, "bottom-left", StringComparison.OrdinalIgnoreCase))
+        {
+            return "bottom-left";
+        }
+
+        if (string.Equals(value, "top-left", StringComparison.OrdinalIgnoreCase))
+        {
+            return "top-left";
+        }
+
+        return "bottom-right";
+    }
+
+    internal static string NormalizeLogLevel(string? value)
+    {
+        return string.Equals(value, "debug", StringComparison.OrdinalIgnoreCase)
+            ? "debug"
+            : "standard";
+    }
+
+    internal static string SerializeThemeMode(AppThemeMode mode)
+    {
+        return mode switch
+        {
+            AppThemeMode.Light => "light",
+            AppThemeMode.Dark => "dark",
+            _ => "system",
+        };
+    }
+
+    internal static string FormatVersionDisplay(string? informationalVersion, Version? assemblyVersion)
+    {
+        if (!string.IsNullOrWhiteSpace(informationalVersion))
+        {
+            int plusIndex = informationalVersion.IndexOf('+');
+            string clean = (plusIndex >= 0 ? informationalVersion[..plusIndex] : informationalVersion).Trim();
+            if (clean.StartsWith('v') || clean.StartsWith('V'))
+            {
+                clean = clean[1..].TrimStart();
+            }
+
+            if (!string.IsNullOrWhiteSpace(clean))
+            {
+                return $"v{clean}";
+            }
+        }
+
+        if (assemblyVersion is not null
+            && (assemblyVersion.Major > 0 || assemblyVersion.Minor > 0 || assemblyVersion.Build > 0))
+        {
+            int major = Math.Max(0, assemblyVersion.Major);
+            int minor = Math.Max(0, assemblyVersion.Minor);
+            int build = Math.Max(0, assemblyVersion.Build);
+            return $"v{major}.{minor}.{build}";
+        }
+
+        return "v1.0.0";
+    }
+
+    private void TriggerAutoSave(bool debounce)
+    {
+        if (_suppressAutoSave || _disposed)
+        {
+            return;
+        }
+
+        lock (_autoSaveSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (debounce)
+            {
+                _debounceCts?.Cancel();
+                _debounceCts?.Dispose();
+                var cts = new CancellationTokenSource();
+                _debounceCts = cts;
+                _debounceTask = RunDebounceAsync(cts);
+                return;
+            }
+
+            if (_debounceCts is not null)
+            {
+                _debounceCts.Cancel();
+                _debounceCts.Dispose();
+                _debounceCts = null;
+            }
+
+            EnqueueSaveLoopLocked();
+        }
+    }
+
+    private void EnqueueSaveLoopLocked()
+    {
+        _resaveRequested = true;
+        if (!_saveLoopRunning)
+        {
+            _saveLoopRunning = true;
+            _saveLoopTask = RunCoalescedSaveLoopAsync();
+        }
+    }
+
+    private async Task RunDebounceAsync(CancellationTokenSource cts)
+    {
+        try
+        {
+            await Task.Delay(SliderDebounceDelayMs, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        lock (_autoSaveSync)
+        {
+            if (!ReferenceEquals(_debounceCts, cts) || _disposed)
+            {
+                return;
+            }
+
+            _debounceCts = null;
+            cts.Dispose();
+            EnqueueSaveLoopLocked();
+        }
+    }
+
+    private async Task RunCoalescedSaveLoopAsync()
+    {
+        await _saveLock.WaitAsync();
+        bool shouldDisposeLock = false;
+        try
+        {
+            while (true)
+            {
+                lock (_autoSaveSync)
+                {
+                    if (!_resaveRequested || _disposed)
+                    {
+                        _saveLoopRunning = false;
+                        shouldDisposeLock = _disposed;
+                        return;
+                    }
+
+                    _resaveRequested = false;
+                }
+
+                await PersistSettingsSnapshotAsync();
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            lock (_autoSaveSync)
+            {
+                _saveLoopRunning = false;
+                shouldDisposeLock = _disposed;
+            }
+
+            _showErrorDialog(ex.Message);
+        }
+        finally
+        {
+            _saveLock.Release();
+            if (shouldDisposeLock)
+            {
+                _saveLock.Dispose();
+            }
+        }
+    }
+
+    private async Task PersistSettingsSnapshotAsync()
+    {
+        SandvisorGlobalSettings snapshot = BuildSettingsSnapshot();
+        if (AreSettingsEquivalent(snapshot, _loadedSettings))
+        {
+            return;
+        }
+
+        IpcResponse response = await _backend.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.UpdateSettings, Settings: snapshot));
+
+        if (!response.Success)
+        {
+            RunOnUiThread(RevertToLoadedSettings);
+            _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+            return;
+        }
+
+        _loadedSettings = snapshot;
+        _hasSyncedSettings = true;
+
+        // Refresh only when no newer user edit is already queued, keeping warm standby status fresh.
+        bool morePending;
+        lock (_autoSaveSync)
+        {
+            morePending = _resaveRequested || _debounceCts is not null || _disposed;
+        }
+
+        if (!morePending)
+        {
+            await _refreshStateAsync();
+        }
+    }
+
+    private void RevertToLoadedSettings()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _suppressAutoSave = true;
+        try
+        {
+            ApplyLoadedSettingsToProperties(_loadedSettings);
+        }
+        finally
+        {
+            _suppressAutoSave = false;
+        }
+    }
+
+    private void ApplyLoadedSettingsToProperties(SandvisorGlobalSettings settings)
+    {
+        DataRootPath = string.IsNullOrWhiteSpace(settings.DataRootPath)
+            ? SandvisorConstants.DefaultDataRoot
+            : settings.DataRootPath;
+        EnableWarmStandby = settings.EnableWarmStandby;
+        DefaultCustomNetworkProfile = settings.DefaultCustomNetworkProfile;
+        DefaultNetworkMode = settings.DefaultNetworkMode;
+        DefaultLifecycleMode = settings.DefaultLifecycleMode;
+        DefaultTemplateOption = FindTemplateOption(settings.DefaultTemplateId);
+        DefaultDropLocation = NormalizeDropLocation(settings.DefaultDropLocation);
+
+        CpuOptionItem cpuOption = FindNearestCpuOption(settings.DefaultProcessorCount);
+        SelectedCpuOption = cpuOption;
+        DefaultProcessorCount = cpuOption.Value;
+
+        MemoryGbOptionItem memOption = FindNearestMemoryOption(Math.Max(2, settings.DefaultMemoryLimitMb / 1024));
+        SelectedMemoryGbOption = memOption;
+        DefaultMemoryGb = memOption.Value;
+
+        DefaultGpuEnabled = settings.DefaultGpuMode != GpuMode.Disabled;
+        SelectedDefaultClipboard = FindClipboardOption(settings.DefaultClipboardMode);
+        ApplyBorderAccentSelection(string.IsNullOrWhiteSpace(settings.DefaultBorderAccentHex) ? "#0066CC" : settings.DefaultBorderAccentHex);
+        ProcessExitGracePeriodSeconds = Math.Clamp(settings.ProcessExitGracePeriodSeconds, 10, 300);
+
+        TemplateCpuOption = FindNearestCpuOption(settings.TemplateProcessorCount);
+        TemplateMemoryGbOption = FindNearestMemoryOption(Math.Max(2, settings.TemplateMemoryLimitMb / 1024));
+        TemplateGpuEnabled = settings.TemplateGpuMode != GpuMode.Disabled;
+        TemplateCustomNetworkProfile = settings.TemplateCustomNetworkProfile;
+        TemplateNetworkMode = settings.TemplateNetworkMode;
+        SelectedTemplateClipboard = FindClipboardOption(settings.TemplateClipboardMode);
+
+        AppThemeMode parsedTheme = ParseThemeMode(settings.UiTheme);
+        SelectedThemeMode = parsedTheme;
+        App.ApplyThemeMode(parsedTheme);
+        OnPropertyChanged(nameof(IsDarkThemeEffective));
+        OnPropertyChanged(nameof(DefaultCustomNetworkButtonLabel));
+        OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
+        ThemeModeChanged?.Invoke();
+
+        SelectedToastPositionOption = FindToastPositionOption(settings.ToastPosition);
+        ToastPositionChanged?.Invoke();
+
+        EnableAnimations = settings.EnableAnimations;
+        AnimationsChanged?.Invoke();
+
+        EnableBehaviorMonitoring = settings.EnableBehaviorMonitoring;
+        SelectedMaxTelemetryStorage = FindNearestTelemetryStorageOption(settings.MaxTelemetryStorageMb);
+
+        SelectedLogLevel = NormalizeLogLevel(settings.LogLevel);
+
+        SandvisorLocalizer.SetLanguage(settings.UiLanguage);
+        SelectedLanguageOption = FindLanguageOption(SandvisorLocalizer.ConfiguredLanguage);
+    }
+
+    private SandvisorGlobalSettings BuildSettingsSnapshot()
+    {
+        string dataRoot = string.IsNullOrWhiteSpace(DataRootPath)
+            ? SandvisorConstants.DefaultDataRoot
+            : DataRootPath.Trim();
+
+        string uiLanguage = SelectedLanguageOption?.Code ?? SandvisorLocalizer.AutoLanguageCode;
+        string uiTheme = SerializeThemeMode(SelectedThemeMode);
+        int cpuCores = SelectedCpuOption?.Value ?? DefaultProcessorCount;
+        int memoryGb = SelectedMemoryGbOption?.Value ?? DefaultMemoryGb;
+        int templateCpuCores = TemplateCpuOption?.Value ?? 4;
+        int templateMemoryGb = TemplateMemoryGbOption?.Value ?? 4;
+
+        return _loadedSettings with
+        {
+            DataRootPath = dataRoot,
+            EnableWarmStandby = EnableWarmStandby,
+            DefaultTemplateId = DefaultTemplateOption?.TemplateId,
+            DefaultLifecycleMode = DefaultLifecycleMode,
+            DefaultNetworkMode = DefaultNetworkMode,
+            DefaultBorderAccentHex = string.IsNullOrWhiteSpace(DefaultBorderAccentHex) ? "#0066CC" : DefaultBorderAccentHex,
+            ClassicContextMenuInstalled = IsClassicContextMenuInstalled,
+            ProcessExitGracePeriodSeconds = Math.Clamp((int)Math.Round(ProcessExitGracePeriodSeconds), 10, 300),
+            UiLanguage = uiLanguage,
+            UiTheme = uiTheme,
+            DefaultProcessorCount = Math.Clamp(cpuCores, 1, Environment.ProcessorCount),
+            DefaultMemoryLimitMb = Math.Clamp(memoryGb, 2, 64) * 1024,
+            DefaultGpuMode = DefaultGpuEnabled ? GpuMode.Default : GpuMode.Disabled,
+            DefaultClipboardMode = SelectedDefaultClipboard?.Value ?? ClipboardMode.Disabled,
+            DefaultDropLocation = NormalizeDropLocation(DefaultDropLocation),
+            DefaultCustomNetworkProfile = DefaultCustomNetworkProfile,
+            ToastPosition = SelectedToastPosition,
+            LogLevel = NormalizeLogLevel(SelectedLogLevel),
+            EnableAnimations = EnableAnimations,
+            TemplateProcessorCount = Math.Clamp(templateCpuCores, 1, Environment.ProcessorCount),
+            TemplateMemoryLimitMb = Math.Clamp(templateMemoryGb, 2, 64) * 1024,
+            TemplateGpuMode = TemplateGpuEnabled ? GpuMode.Default : GpuMode.Disabled,
+            TemplateNetworkMode = TemplateNetworkMode,
+            TemplateCustomNetworkProfile = TemplateCustomNetworkProfile,
+            TemplateClipboardMode = SelectedTemplateClipboard?.Value ?? ClipboardMode.Bidirectional,
+            EnableBehaviorMonitoring = EnableBehaviorMonitoring,
+            MaxTelemetryStorageMb = SelectedMaxTelemetryStorage?.ValueMb ?? 1024,
+        };
+    }
+
+    private static bool AreSettingsEquivalent(SandvisorGlobalSettings left, SandvisorGlobalSettings right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        return string.Equals(left.DataRootPath, right.DataRootPath, StringComparison.Ordinal)
+            && left.EnableWarmStandby == right.EnableWarmStandby
+            && string.Equals(left.DefaultTemplateId, right.DefaultTemplateId, StringComparison.OrdinalIgnoreCase)
+            && left.DefaultLifecycleMode == right.DefaultLifecycleMode
+            && left.DefaultNetworkMode == right.DefaultNetworkMode
+            && string.Equals(left.DefaultBorderAccentHex, right.DefaultBorderAccentHex, StringComparison.OrdinalIgnoreCase)
+            && left.ClassicContextMenuInstalled == right.ClassicContextMenuInstalled
+            && left.ModernContextMenuInstalled == right.ModernContextMenuInstalled
+            && left.ProcessExitGracePeriodSeconds == right.ProcessExitGracePeriodSeconds
+            && string.Equals(left.UiLanguage, right.UiLanguage, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(left.UiTheme, right.UiTheme, StringComparison.OrdinalIgnoreCase)
+            && left.DefaultProcessorCount == right.DefaultProcessorCount
+            && left.DefaultMemoryLimitMb == right.DefaultMemoryLimitMb
+            && left.DefaultGpuMode == right.DefaultGpuMode
+            && left.DefaultClipboardMode == right.DefaultClipboardMode
+            && string.Equals(left.DefaultDropLocation, right.DefaultDropLocation, StringComparison.OrdinalIgnoreCase)
+            && left.OnboardingCompleted == right.OnboardingCompleted
+            && SandboxesViewModel.AreNetworksEquivalent(left.DefaultCustomNetworkProfile, right.DefaultCustomNetworkProfile)
+            && string.Equals(NormalizeToastPosition(left.ToastPosition), NormalizeToastPosition(right.ToastPosition), StringComparison.OrdinalIgnoreCase)
+            && string.Equals(NormalizeLogLevel(left.LogLevel), NormalizeLogLevel(right.LogLevel), StringComparison.OrdinalIgnoreCase)
+            && left.EnableAnimations == right.EnableAnimations
+            && left.TemplateProcessorCount == right.TemplateProcessorCount
+            && left.TemplateMemoryLimitMb == right.TemplateMemoryLimitMb
+            && left.TemplateGpuMode == right.TemplateGpuMode
+            && left.TemplateNetworkMode == right.TemplateNetworkMode
+            && SandboxesViewModel.AreNetworksEquivalent(left.TemplateCustomNetworkProfile, right.TemplateCustomNetworkProfile)
+            && left.TemplateClipboardMode == right.TemplateClipboardMode
+            && left.EnableBehaviorMonitoring == right.EnableBehaviorMonitoring
+            && left.MaxTelemetryStorageMb == right.MaxTelemetryStorageMb;
+    }
+
+    private static void RunOnUiThread(Action action)
+    {
+        if (Application.Current is null || Dispatcher.UIThread.CheckAccess())
+        {
+            action();
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(action);
+        }
+    }
+
+    private void ApplyBorderAccentSelection(string hex)
+    {
+        DefaultBorderAccentHex = hex;
+        for (int i = 0; i < BorderColorSwatches.Count; i++)
+        {
+            BorderColorSwatches[i].IsSelected = string.Equals(
+                BorderColorSwatches[i].Hex,
+                hex,
+                StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private CpuOptionItem FindNearestCpuOption(int target)
+    {
+        CpuOptionItem best = CpuOptions[0];
+        int bestDiff = Math.Abs(best.Value - target);
+        for (int i = 1; i < CpuOptions.Count; i++)
+        {
+            int diff = Math.Abs(CpuOptions[i].Value - target);
+            if (diff < bestDiff)
+            {
+                best = CpuOptions[i];
+                bestDiff = diff;
+            }
+        }
+
+        return best;
+    }
+
+    private MemoryGbOptionItem FindNearestMemoryOption(int target)
+    {
+        MemoryGbOptionItem best = MemoryGbOptions[0];
+        int bestDiff = Math.Abs(best.Value - target);
+        for (int i = 1; i < MemoryGbOptions.Count; i++)
+        {
+            int diff = Math.Abs(MemoryGbOptions[i].Value - target);
+            if (diff < bestDiff)
+            {
+                best = MemoryGbOptions[i];
+                bestDiff = diff;
+            }
+        }
+
+        return best;
+    }
+
+    private TelemetryStorageQuotaOptionItem FindNearestTelemetryStorageOption(int targetMb)
+    {
+        int clamped = targetMb <= 0 ? 1024 : targetMb;
+        TelemetryStorageQuotaOptionItem best = TelemetryStorageQuotaOptions[0];
+        int bestDiff = Math.Abs(best.ValueMb - clamped);
+        for (int i = 1; i < TelemetryStorageQuotaOptions.Count; i++)
+        {
+            int diff = Math.Abs(TelemetryStorageQuotaOptions[i].ValueMb - clamped);
+            if (diff < bestDiff)
+            {
+                best = TelemetryStorageQuotaOptions[i];
+                bestDiff = diff;
+            }
+        }
+
+        return best;
+    }
+
+    private ClipboardOptionItem FindClipboardOption(ClipboardMode mode)
+    {
+        for (int i = 0; i < ClipboardOptions.Count; i++)
+        {
+            if (ClipboardOptions[i].Value == mode)
+            {
+                return ClipboardOptions[i];
+            }
+        }
+
+        return ClipboardOptions[0];
+    }
+
+    private void SyncTemplateOptions(IReadOnlyList<SoftwareTemplateRecord> templates, string? persistedDefaultId)
+    {
+        List<TemplateOptionItem> desired = TemplateOptionItem.BuildDeduplicatedList(templates);
+        string? keepId = _hasSyncedSettings ? DefaultTemplateOption?.TemplateId : persistedDefaultId;
+
+        if (!TemplateOptionItem.ReconcileInPlace(TemplateOptions, desired) && DefaultTemplateOption is not null)
+        {
+            return;
+        }
+
+        DefaultTemplateOption = FindTemplateOption(keepId);
+    }
+
+    private TemplateOptionItem? FindTemplateOption(string? templateId)
+    {
+        if (string.IsNullOrWhiteSpace(templateId))
+        {
+            return TemplateOptions.Count > 0 ? TemplateOptions[0] : null;
+        }
+
+        for (int i = 0; i < TemplateOptions.Count; i++)
+        {
+            if (string.Equals(TemplateOptions[i].TemplateId, templateId, StringComparison.OrdinalIgnoreCase))
+            {
+                return TemplateOptions[i];
+            }
+        }
+
+        return TemplateOptions.Count > 0 ? TemplateOptions[0] : null;
+    }
+
+    private void RefreshClassicMenuStatus()
+    {
+        _suppressContextMenuSideEffects = true;
+        try
+        {
+            IsClassicContextMenuInstalled = _contextMenuRegistrar.IsInstalled();
+        }
+        catch (UnauthorizedAccessException)
+        {
+            IsClassicContextMenuInstalled = false;
+        }
+        finally
+        {
+            _suppressContextMenuSideEffects = false;
+        }
+    }
+
+    private LanguageOptionItem FindLanguageOption(string code)
+    {
+        for (int i = 0; i < LanguageOptions.Count; i++)
+        {
+            if (string.Equals(LanguageOptions[i].Code, code, StringComparison.OrdinalIgnoreCase))
+            {
+                return LanguageOptions[i];
+            }
+        }
+
+        return LanguageOptions[0];
+    }
+
+    private ToastPositionOptionItem FindToastPositionOption(string? value)
+    {
+        string normalized = NormalizeToastPosition(value);
+        for (int i = 0; i < ToastPositionOptions.Count; i++)
+        {
+            if (string.Equals(ToastPositionOptions[i].Value, normalized, StringComparison.OrdinalIgnoreCase))
+            {
+                return ToastPositionOptions[i];
+            }
+        }
+
+        return ToastPositionOptions[0];
+    }
+
+    private void OnApplicationActualThemeVariantChanged(object? sender, EventArgs e)
+    {
+        if (_disposed || SelectedThemeMode != AppThemeMode.System)
+        {
+            return;
+        }
+
+        RunOnUiThread(() =>
+        {
+            if (_disposed || SelectedThemeMode != AppThemeMode.System)
+            {
+                return;
+            }
+
+            OnPropertyChanged(nameof(IsDarkThemeEffective));
+            ThemeModeChanged?.Invoke();
+        });
+    }
+
+    private static string FormatCustomNetworkButtonLabel(
+        bool isCustomActive,
+        NetworkIsolationMode activeMode,
+        NetworkProfileConfig? customProfile)
+    {
+        if (!isCustomActive)
+        {
+            return Loc.Instance.HomePrefCustomNet;
+        }
+
+        NetworkIsolationMode customMode = customProfile?.Mode ?? activeMode;
+        string modeTag = customMode == NetworkIsolationMode.Transparent
+            ? Loc.Instance.HomeCustomNetSummaryBridge
+            : Loc.Instance.HomeCustomNetSummaryNat;
+        return $"{Loc.Instance.HomePrefCustomNet} ({modeTag})";
+    }
+
+    private static string ResolveAppVersionDisplay()
+    {
+        Assembly assembly = typeof(App).Assembly;
+        string? informational = assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+            ?.InformationalVersion;
+        return FormatVersionDisplay(informational, assembly.GetName().Version);
+    }
+}

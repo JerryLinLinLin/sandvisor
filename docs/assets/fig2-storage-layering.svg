@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 500" width="1080" height="500">
+  <defs>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif; }
+      .h1 { font-size: 17px; font-weight: 600; fill: #1D1D1F; }
+      .tier { font-size: 11px; font-weight: 600; fill: #6E6E73; letter-spacing: 0.4px; }
+      .node { font-size: 13px; font-weight: 600; fill: #1D1D1F; }
+      .node-c { font-size: 13px; font-weight: 600; fill: #1D1D1F; text-anchor: middle; }
+      .node-inv { font-size: 13px; font-weight: 600; fill: #FFFFFF; }
+      .node-inv-c { font-size: 12.5px; font-weight: 600; fill: #FFFFFF; text-anchor: middle; }
+      .meta { font-size: 11px; fill: #6E6E73; }
+      .meta-c { font-size: 11px; fill: #6E6E73; text-anchor: middle; }
+      .meta-inv { font-size: 11px; fill: #A1A1A6; }
+      .meta-inv-c { font-size: 11px; fill: #A1A1A6; text-anchor: middle; }
+      .edge { font-size: 10.5px; font-weight: 500; fill: #6E6E73; }
+      .num { font-size: 10.5px; font-weight: 700; fill: #FFFFFF; text-anchor: middle; dominant-baseline: central; }
+      .ic { fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="a-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#86868B"/>
+    </marker>
+    <marker id="a-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0071E3"/>
+    </marker>
+    <symbol id="i-drive" viewBox="0 0 24 24"><path d="M10 16h.01"/><path d="M2.212 11.577a2 2 0 0 0-.212.896V18a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5.527a2 2 0 0 0-.212-.896L18.55 5.11A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M21.946 12.013H2.054"/><path d="M6 16h.01"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+  </defs>
+
+  <rect width="1080" height="500" fill="#FFFFFF"/>
+  <text x="40" y="38" class="f h1">图 2  VHDX 多层差分磁盘链与写时复制模型</text>
+
+  <!-- Main Tree Canvas -->
+  <rect x="40" y="58" width="748" height="398" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+
+  <!-- Tier Labels -->
+  <text x="64" y="110" class="f tier">TIER 0</text>
+  <text x="64" y="126" class="f edge">基础母盘</text>
+
+  <text x="64" y="218" class="f tier">TIER 1</text>
+  <text x="64" y="234" class="f edge">软件模板</text>
+
+  <text x="64" y="326" class="f tier">TIER 2</text>
+  <text x="64" y="342" class="f edge">运行实例</text>
+
+  <text x="64" y="414" class="f tier">SNAPSHOT</text>
+  <text x="64" y="430" class="f edge">还原点链</text>
+
+  <!-- Tier 0: Base Image -->
+  <rect x="174" y="82" width="582" height="62" rx="8" fill="#1D1D1F"/>
+  <circle cx="198" cy="113" r="10" fill="#0071E3"/><text x="198" y="113" class="f num">1</text>
+  <use href="#i-drive" x="224" y="104" width="18" height="18" class="ic" stroke="#A1A1A6"/>
+  <text x="254" y="108" class="f node-inv">Base-Win11-Pro.vhdx</text>
+  <text x="254" y="128" class="f meta-inv">Immutable Read-Only Base</text>
+  <use href="#i-lock" x="720" y="105" width="16" height="16" class="ic" stroke="#86868B"/>
+
+  <!-- Connectors T0 -> T1 -->
+  <path d="M 314 144 L 314 186" fill="none" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <path d="M 616 144 L 616 186" fill="none" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+
+  <!-- Tier 1: Templates -->
+  <rect x="174" y="190" width="276" height="60" rx="8" fill="#FFFFFF" stroke="#D2D2D7" stroke-width="1.2"/>
+  <circle cx="196" cy="220" r="10" fill="#1D1D1F"/><text x="196" y="220" class="f num">2</text>
+  <use href="#i-layers" x="218" y="211" width="18" height="18" class="ic" stroke="#6E6E73"/>
+  <text x="246" y="216" class="f node">Template-Clean.vhdx</text>
+  <text x="246" y="234" class="f meta">Read-Only Template</text>
+
+  <rect x="480" y="190" width="276" height="60" rx="8" fill="#FFFFFF" stroke="#D2D2D7" stroke-width="1.2"/>
+  <circle cx="502" cy="220" r="10" fill="#1D1D1F"/><text x="502" y="220" class="f num">2</text>
+  <use href="#i-layers" x="524" y="211" width="18" height="18" class="ic" stroke="#6E6E73"/>
+  <text x="552" y="216" class="f node">Template-Dev.vhdx</text>
+  <text x="552" y="234" class="f meta">Read-Only Template</text>
+
+  <!-- Connectors T1 -> T2 -->
+  <path d="M 314 250 L 314 294" fill="none" stroke="#86868B" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#a-gray)"/>
+  <path d="M 616 250 L 616 294" fill="none" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
+
+  <!-- Tier 2 Left: Ephemeral -->
+  <rect x="174" y="298" width="276" height="62" rx="8" fill="#FFFFFF" stroke="#86868B" stroke-width="1.3" stroke-dasharray="5 3"/>
+  <circle cx="196" cy="329" r="10" fill="#6E6E73"/><text x="196" y="329" class="f num">3</text>
+  <use href="#i-trash" x="218" y="320" width="18" height="18" class="ic" stroke="#6E6E73"/>
+  <text x="246" y="324" class="f node">临时沙盒差分盘</text>
+  <text x="246" y="342" class="f meta">退出后物理删除</text>
+
+  <!-- Tier 2 Right: Persistent -->
+  <rect x="480" y="298" width="276" height="62" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.5"/>
+  <circle cx="502" cy="329" r="10" fill="#0071E3"/><text x="502" y="329" class="f num">4</text>
+  <use href="#i-save" x="524" y="320" width="18" height="18" class="ic" stroke="#0071E3"/>
+  <text x="552" y="324" class="f node">持久化沙盒差分盘</text>
+  <text x="552" y="342" class="f meta">跨运行保留状态</text>
+
+  <!-- Snapshot Sub-branch -->
+  <path d="M 616 360 L 616 388" fill="none" stroke="#0071E3" stroke-width="1.5" marker-end="url(#a-blue)"/>
+  <rect x="480" y="392" width="276" height="44" rx="7" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.2"/>
+  <use href="#i-clock" x="498" y="406" width="16" height="16" class="ic" stroke="#0071E3"/>
+  <text x="524" y="418" class="f meta" fill="#1D1D1F">Snapshot-N (只读)  →  Active-Diff</text>
+
+  <!-- Right Panel: Copy-on-Write Data Path -->
+  <rect x="812" y="58" width="228" height="398" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <circle cx="836" cy="88" r="10" fill="#1D1D1F"/><text x="836" y="88" class="f num">5</text>
+  <text x="854" y="92" class="f tier">COPY-ON-WRITE I/O</text>
+
+  <!-- Read Path -->
+  <rect x="832" y="114" width="188" height="148" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <text x="926" y="138" class="f node-c">扇区读取（Read）</text>
+
+  <rect x="852" y="152" width="148" height="24" rx="5" fill="#F5F5F7" stroke="#0071E3"/>
+  <text x="926" y="168" class="f meta-c">Active Diff Layer</text>
+
+  <line x1="926" y1="176" x2="926" y2="192" stroke="#86868B" stroke-width="1.2" marker-end="url(#a-gray)"/>
+
+  <rect x="852" y="194" width="148" height="24" rx="5" fill="#F5F5F7" stroke="#D2D2D7"/>
+  <text x="926" y="210" class="f meta-c">Template Layer</text>
+
+  <line x1="926" y1="218" x2="926" y2="232" stroke="#86868B" stroke-width="1.2" marker-end="url(#a-gray)"/>
+
+  <rect x="852" y="234" width="148" height="20" rx="4" fill="#1D1D1F"/>
+  <text x="926" y="248" class="f meta-inv-c">Base Image</text>
+
+  <!-- Write Path -->
+  <rect x="832" y="282" width="188" height="154" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <text x="926" y="308" class="f node-c">扇区写入（Write）</text>
+
+  <rect x="852" y="326" width="148" height="32" rx="5" fill="#0071E3"/>
+  <text x="926" y="346" class="f node-inv-c">仅写入顶层差分盘</text>
+
+  <line x1="926" y1="358" x2="926" y2="386" stroke="#86868B" stroke-width="1.2" stroke-dasharray="3 3"/>
+  <text x="926" y="376" class="f meta-c">✕ 禁止穿透</text>
+
+  <rect x="852" y="390" width="148" height="30" rx="5" fill="#F5F5F7" stroke="#D2D2D7"/>
+  <text x="926" y="409" class="f meta-c">父盘受只读锁保护</text>
+</svg>

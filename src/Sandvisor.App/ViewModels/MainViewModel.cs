@@ -1,0 +1,2859 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using Avalonia;
+using Avalonia.Layout;
+using Avalonia.Threading;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using Sandvisor.App.Localization;
+using Sandvisor.App.Rail;
+using Sandvisor.App.Services;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Shell;
+
+namespace Sandvisor.App.ViewModels;
+
+public sealed partial class MainViewModel : ObservableObject, IDisposable
+{
+    private readonly ISandvisorBackendClient _backend;
+    private readonly IRailSessionController _railController;
+    private readonly bool _ownsBackend;
+    private readonly bool _ownsRailController;
+
+    private SandvisorStateDocument? _lastState;
+    private IReadOnlyList<RunningSandboxInfo> _lastRunning = [];
+    private NetworkProfileConfig? _customHomeNetworkConfig;
+    private Action<NetworkProfileConfig>? _customNetworkApplyCallback;
+    private IReadOnlyList<string> _pendingHostInstallAdditionalPaths = [];
+    private string? _pendingHostInstallTargetSandboxId;
+    private LifecycleMode? _pendingHostInstallLifecycleOverride;
+    private readonly object _activationBatchSync = new();
+    private PendingActivationBatch? _pendingActivationBatch;
+    private bool _homeDefaultsInitialized;
+    private bool _onboardingDismissedThisSession;
+    private int _busyDepth;
+    private bool _disposed;
+
+    public event Action? RequestBrowseInstallerFile;
+
+    public event Action? RequestRestoreWindow;
+
+    public MainViewModel(
+        ISandvisorBackendClient? backend = null,
+        IRailSessionController? railController = null)
+    {
+        _ownsBackend = backend is null;
+        _ownsRailController = railController is null;
+        _backend = backend ?? new NamedPipeBackendClient();
+        _railController = railController ?? new OutOfProcessRailController();
+
+        CurrentSection = NavigationSection.Home;
+        IsSidebarExpanded = true;
+        TargetMode = HomeTargetMode.NewSandbox;
+        SelectedLifecycleMode = LifecycleMode.Ephemeral;
+        SelectedNetworkMode = NetworkIsolationMode.InternetOnly;
+        IsServiceConnected = _backend.IsServiceConnected;
+        WarmStandbyStatus = new WarmStandbyStatus(
+            Enabled: true,
+            Ready: false,
+            TemplateId: null,
+            TemplateName: null,
+            ComputeSystemId: null,
+            EstimatedMemoryMb: 0);
+
+        TemplateOptions.Add(new TemplateOptionItem(null, string.Empty, isCleanSystem: true));
+        SelectedTemplateOption = TemplateOptions[0];
+
+        Sandboxes = new SandboxesViewModel(
+            _backend,
+            _railController,
+            () => RefreshStateAsync(),
+            AttachRailForLaunchedSandboxAsync,
+            ShowToast,
+            ShowErrorDialog,
+            ShowDialog,
+            CloseDialog,
+            OpenNewSandboxWizard,
+            OpenSandboxInInspector);
+
+        Inspector = new InspectorViewModel(
+            _backend,
+            ShowToast,
+            ShowErrorDialog,
+            NavigateSettings,
+            NavigateHome,
+            OpenSandboxGeneralSettings);
+
+        Library = new LibraryViewModel(
+            _backend,
+            () => RefreshStateAsync(),
+            AttachRailForLaunchedSandboxAsync,
+            ResolveRedirectionSettings,
+            ShowToast,
+            ShowErrorDialog,
+            ShowDialog,
+            CloseDialog);
+
+        Settings = new SettingsViewModel(
+            _backend,
+            () => RefreshStateAsync(),
+            ShowToast,
+            ShowErrorDialog);
+
+        Activity = new ActivityViewModel(
+            _backend,
+            ShowToast);
+
+        CustomNetworkDialog = new CustomNetworkDialogViewModel(
+            OnCustomNetworkDialogApplied,
+            CloseCustomNetworkDialog);
+
+        NewSandboxWizard = new NewSandboxWizardViewModel(
+            CreateSandboxFromWizardAsync,
+            CloseWizard);
+
+        Onboarding = new OnboardingViewModel(
+            _backend,
+            () => RefreshStateAsync(),
+            CompleteOnboardingAsync,
+            () => Settings.ToggleLightDarkTheme(),
+            () => IsDarkTheme,
+            ShowErrorDialog);
+
+        _backend.ConnectionStateChanged += OnBackendConnectionStateChanged;
+        _railController.WindowCountChanged += OnRailWindowCountChanged;
+        _railController.SessionError += OnRailSessionError;
+        _railController.SessionDisconnected += OnRailSessionDisconnected;
+        SandvisorLocalizer.LanguageChanged += OnLanguageChanged;
+        Settings.ThemeModeChanged += OnThemeModeChanged;
+        Settings.ToastPositionChanged += OnToastPositionChanged;
+        Settings.AnimationsChanged += OnAnimationsChanged;
+        Settings.RequestOpenCustomNetworkDialog += OnSettingsRequestOpenCustomNetworkDialogAsync;
+        Settings.RequestOpenTemplateCustomNetworkDialog += OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
+        Library.ActivityStatusChanged += OnChildActivityStatusChanged;
+        Sandboxes.ActivityStatusChanged += OnChildActivityStatusChanged;
+    }
+
+    public SandboxesViewModel Sandboxes { get; }
+
+    public InspectorViewModel Inspector { get; }
+
+    public LibraryViewModel Library { get; }
+
+    public ActivityViewModel Activity { get; }
+
+    public SettingsViewModel Settings { get; }
+
+    public CustomNetworkDialogViewModel CustomNetworkDialog { get; }
+
+    public NewSandboxWizardViewModel NewSandboxWizard { get; }
+
+    public OnboardingViewModel Onboarding { get; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsWorkspaceVisible))]
+    public partial bool IsOnboardingActive { get; set; }
+
+    public bool IsWorkspaceVisible => !IsOnboardingActive;
+
+    public ObservableCollection<TemplateOptionItem> TemplateOptions { get; } = [];
+
+    public ObservableCollection<SandboxListItemViewModel> ExistingSandboxes { get; } = [];
+
+    public ObservableCollection<HomeSandboxRowViewModel> HomeSandboxes { get; } = [];
+
+    public ObservableCollection<HomeLaunchStepItem> HomeLaunchSteps { get; } = [];
+
+    public ObservableCollection<NotificationToastItem> Notifications { get; } = [];
+
+    public int HomeLaunchResetDelayMs { get; set; } = 380;
+
+    public int ActivationBatchDelayMs { get; set; } = 180;
+
+    internal TimeSpan LaunchReadinessTimeout { get; set; } = TimeSpan.FromSeconds(15);
+
+    internal TimeSpan WindowlessProcessGrace { get; set; } = TimeSpan.FromSeconds(3);
+
+    internal TimeSpan LaunchReadinessPollInterval { get; set; } = TimeSpan.FromMilliseconds(500);
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHomeIdle))]
+    public partial bool IsHomeLaunching { get; set; }
+
+    public bool IsHomeIdle => !IsHomeLaunching;
+
+    public bool HasHomeSandboxes => HomeSandboxes.Count > 0;
+
+    public bool HasNoHomeSandboxes => HomeSandboxes.Count == 0;
+
+    public bool HasExistingSandboxes => ExistingSandboxes.Count > 0;
+
+    public bool HasNoExistingSandboxes => ExistingSandboxes.Count == 0;
+
+    // ---------- Primary Navigation & Shell Chrome ----------
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHomeSelected))]
+    [NotifyPropertyChangedFor(nameof(IsSandboxesSelected))]
+    [NotifyPropertyChangedFor(nameof(IsInspectorSelected))]
+    [NotifyPropertyChangedFor(nameof(IsBaseImagesSelected))]
+    [NotifyPropertyChangedFor(nameof(IsTemplatesSelected))]
+    [NotifyPropertyChangedFor(nameof(IsActivitySelected))]
+    [NotifyPropertyChangedFor(nameof(IsSettingsSelected))]
+    [NotifyPropertyChangedFor(nameof(IsScrollableStageVisible))]
+    [NotifyPropertyChangedFor(nameof(CurrentPageTitle))]
+    public partial NavigationSection CurrentSection { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsSidebarCollapsed))]
+    [NotifyPropertyChangedFor(nameof(SidebarWidth))]
+    public partial bool IsSidebarExpanded { get; set; }
+
+    public bool IsSidebarCollapsed => !IsSidebarExpanded;
+
+    public double SidebarWidth => IsSidebarExpanded ? 204.0 : 58.0;
+
+    public bool IsHomeSelected => CurrentSection == NavigationSection.Home;
+
+    public bool IsSandboxesSelected => CurrentSection == NavigationSection.Sandboxes;
+
+    public bool IsInspectorSelected => CurrentSection == NavigationSection.Inspector;
+
+    public bool IsBaseImagesSelected => CurrentSection == NavigationSection.BaseImages;
+
+    public bool IsTemplatesSelected => CurrentSection == NavigationSection.Templates;
+
+    public bool IsActivitySelected => CurrentSection == NavigationSection.Activity;
+
+    public bool IsSettingsSelected => CurrentSection == NavigationSection.Settings;
+
+    public bool IsScrollableStageVisible => !IsSandboxesSelected && !IsInspectorSelected && !IsActivitySelected;
+
+    public bool EnableAnimations => Settings.EnableAnimations;
+
+    public HorizontalAlignment ToastHorizontalAlignment => Settings.SelectedToastPosition is "bottom-left" or "top-left"
+        ? HorizontalAlignment.Left
+        : HorizontalAlignment.Right;
+
+    public VerticalAlignment ToastVerticalAlignment => Settings.SelectedToastPosition is "top-right" or "top-left"
+        ? VerticalAlignment.Top
+        : VerticalAlignment.Bottom;
+
+    public Thickness ToastMargin => Settings.SelectedToastPosition switch
+    {
+        "top-right" => new Thickness(0, 58, 18, 0),
+        "bottom-left" => new Thickness(20, 0, 0, 20),
+        "top-left" => new Thickness(20, 58, 0, 0),
+        _ => new Thickness(0, 0, 20, 20),
+    };
+
+    public string CurrentPageTitle => CurrentSection switch
+    {
+        NavigationSection.Sandboxes => Loc.Instance.NavSandboxes,
+        NavigationSection.Inspector => Loc.Instance.NavInspector,
+        NavigationSection.BaseImages => Loc.Instance.NavBaseImages,
+        NavigationSection.Templates => Loc.Instance.NavTemplates,
+        NavigationSection.Activity => Loc.Instance.NavActivity,
+        NavigationSection.Settings => Loc.Instance.NavSettings,
+        _ => Loc.Instance.NavHome,
+    };
+
+    public bool IsDarkTheme => Settings.IsDarkThemeEffective;
+
+    public bool IsLightTheme => !IsDarkTheme;
+
+    // ---------- Home Side-by-Side Quick Launch Composer ----------
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsTargetNew))]
+    [NotifyPropertyChangedFor(nameof(IsTargetExisting))]
+    [NotifyPropertyChangedFor(nameof(HomeDropHeading))]
+    public partial HomeTargetMode TargetMode { get; set; }
+
+    public bool IsTargetNew => TargetMode == HomeTargetMode.NewSandbox;
+
+    public bool IsTargetExisting => TargetMode == HomeTargetMode.ExistingSandbox;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HomeDropHeading))]
+    [NotifyPropertyChangedFor(nameof(HasSelectedExistingSummary))]
+    [NotifyPropertyChangedFor(nameof(SelectedExistingSandboxSummary))]
+    public partial SandboxListItemViewModel? SelectedExistingSandbox { get; set; }
+
+    public string HomeDropHeading => IsTargetExisting && SelectedExistingSandbox is not null
+        ? Loc.FormatApp("Home.DropIntoFormat", SelectedExistingSandbox.Name)
+        : Loc.Instance.HomeDropTitle;
+
+    public bool HasSelectedExistingSummary => SelectedExistingSandbox is not null;
+
+    public string SelectedExistingSandboxSummary
+    {
+        get
+        {
+            if (SelectedExistingSandbox is null)
+            {
+                return string.Empty;
+            }
+
+            string lifecycle = SelectedExistingSandbox.LifecycleMode == LifecycleMode.Ephemeral
+                ? Loc.Instance.HomePrefAutoClean
+                : Loc.Instance.HomePrefKeepData;
+            string network = FormatHomeNetworkName(SelectedExistingSandbox.Profile.Network?.Mode ?? NetworkIsolationMode.InternetOnly);
+            string running = SelectedExistingSandbox.IsRunning
+                ? Loc.Instance.HomeExistingRunning
+                : Loc.Instance.HomeExistingStopped;
+            return Loc.FormatApp("Home.ExistingSummaryFormat", lifecycle, network, running);
+        }
+    }
+
+    public string HomeCustomNetworkButtonLabel
+    {
+        get
+        {
+            if (!IsNetworkCustom || _customHomeNetworkConfig is null)
+            {
+                return Loc.Instance.HomePrefCustomNet;
+            }
+
+            string modeTag = _customHomeNetworkConfig.Mode == NetworkIsolationMode.Transparent
+                ? Loc.Instance.HomeCustomNetSummaryBridge
+                : Loc.Instance.HomeCustomNetSummaryNat;
+            return $"{Loc.Instance.HomePrefCustomNet} ({modeTag})";
+        }
+    }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsEphemeralMode))]
+    [NotifyPropertyChangedFor(nameof(IsPersistentMode))]
+    public partial LifecycleMode SelectedLifecycleMode { get; set; }
+
+    public bool IsEphemeralMode => SelectedLifecycleMode == LifecycleMode.Ephemeral;
+
+    public bool IsPersistentMode => SelectedLifecycleMode == LifecycleMode.Persistent;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsNetworkOffline))]
+    [NotifyPropertyChangedFor(nameof(IsNetworkInternetOnly))]
+    [NotifyPropertyChangedFor(nameof(IsNetworkCustom))]
+    [NotifyPropertyChangedFor(nameof(HomeCustomNetworkButtonLabel))]
+    public partial NetworkIsolationMode SelectedNetworkMode { get; set; }
+
+    public bool IsNetworkOffline => SelectedNetworkMode == NetworkIsolationMode.AirGapped;
+
+    public bool IsNetworkInternetOnly => SelectedNetworkMode == NetworkIsolationMode.InternetOnly;
+
+    public bool IsNetworkCustom => SelectedNetworkMode is NetworkIsolationMode.StandardNat or NetworkIsolationMode.Transparent;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SelectedTemplateId))]
+    public partial TemplateOptionItem? SelectedTemplateOption { get; set; }
+
+    public string? SelectedTemplateId
+    {
+        get => SelectedTemplateOption?.TemplateId;
+        set
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                SelectedTemplateOption = TemplateOptions.Count > 0 ? TemplateOptions[0] : null;
+                return;
+            }
+
+            for (int i = 0; i < TemplateOptions.Count; i++)
+            {
+                if (string.Equals(TemplateOptions[i].TemplateId, value, StringComparison.OrdinalIgnoreCase))
+                {
+                    SelectedTemplateOption = TemplateOptions[i];
+                    return;
+                }
+            }
+        }
+    }
+
+    // ---------- Modal Dialogs & New Sandbox Wizard ----------
+
+    [ObservableProperty]
+    public partial bool IsWizardOpen { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsCustomNetworkDialogOpen { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasActiveDialog))]
+    public partial ModalDialogViewModel? ActiveDialog { get; set; }
+
+    public bool HasActiveDialog => ActiveDialog is not null;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasHostInstallWarning))]
+    public partial string? PendingHostInstallWarningPath { get; set; }
+
+    [ObservableProperty]
+    public partial string? PendingHostInstallWarningMessage { get; set; }
+
+    public bool HasHostInstallWarning => !string.IsNullOrWhiteSpace(PendingHostInstallWarningPath)
+        && ActiveDialog is { Kind: ModalDialogKind.HostInstalledWarning };
+
+    // ---------- Unified Live Sidebar Status Block (Positioned Above Settings) ----------
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsSidebarStatusBusy))]
+    [NotifyPropertyChangedFor(nameof(HasSidebarJumpTarget))]
+    [NotifyPropertyChangedFor(nameof(HasNoSidebarJumpTarget))]
+    [NotifyPropertyChangedFor(nameof(IsStandbyDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsStandbyDotBlue))]
+    [NotifyPropertyChangedFor(nameof(IsStandbyDotWarn))]
+    [NotifyPropertyChangedFor(nameof(IsStandbyDotOff))]
+    [NotifyPropertyChangedFor(nameof(StandbyStatusText))]
+    [NotifyPropertyChangedFor(nameof(StandbyTooltipText))]
+    public partial WarmStandbyStatus WarmStandbyStatus { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsSidebarStatusBusy))]
+    [NotifyPropertyChangedFor(nameof(HasSidebarJumpTarget))]
+    [NotifyPropertyChangedFor(nameof(HasNoSidebarJumpTarget))]
+    [NotifyPropertyChangedFor(nameof(IsStandbyDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsStandbyDotBlue))]
+    [NotifyPropertyChangedFor(nameof(IsStandbyDotWarn))]
+    [NotifyPropertyChangedFor(nameof(IsStandbyDotOff))]
+    [NotifyPropertyChangedFor(nameof(StandbyStatusText))]
+    [NotifyPropertyChangedFor(nameof(StandbyTooltipText))]
+    public partial bool IsServiceConnected { get; set; }
+
+    private bool HasBaseImageInstalled => _lastState is { BaseImages.Count: > 0 };
+
+    public bool HasSidebarJumpTarget => TryResolveActiveOperation(out _, out _, out _)
+        || (IsServiceConnected && _lastState is not null && !HasBaseImageInstalled);
+
+    public bool HasNoSidebarJumpTarget => !HasSidebarJumpTarget;
+
+    private int CountRunningUserSandboxes()
+    {
+        int count = 0;
+        for (int i = 0; i < _lastRunning.Count; i++)
+        {
+            if (_lastRunning[i].State != SandboxInstanceState.Maintenance)
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private bool TryResolveActiveOperation(
+        out string title,
+        out string subtitle,
+        out NavigationSection target)
+    {
+        if (IsHomeLaunching)
+        {
+            title = Loc.Instance.SidebarBusyLaunching;
+            subtitle = Loc.Instance.NavHome;
+            target = NavigationSection.Home;
+            return true;
+        }
+
+        if (Library.TryGetActiveStatus(out title, out subtitle, out target))
+        {
+            return true;
+        }
+
+        if (Sandboxes.TryGetActiveStatus(out title, out subtitle))
+        {
+            target = NavigationSection.Sandboxes;
+            return true;
+        }
+
+        title = string.Empty;
+        subtitle = string.Empty;
+        target = NavigationSection.Home;
+        return false;
+    }
+
+    public bool IsSidebarStatusBusy
+    {
+        get
+        {
+            if (TryResolveActiveOperation(out _, out _, out _))
+            {
+                return true;
+            }
+
+            return IsServiceConnected
+                && HasBaseImageInstalled
+                && WarmStandbyStatus is { Enabled: true, Ready: false };
+        }
+    }
+
+    public bool IsStandbyDotBlue => IsSidebarStatusBusy;
+
+    public bool IsStandbyDotWarn => !IsSidebarStatusBusy && IsServiceConnected && _lastState is not null && !HasBaseImageInstalled;
+
+    public bool IsStandbyDotOn => !IsSidebarStatusBusy && !IsStandbyDotWarn && IsServiceConnected && WarmStandbyStatus is { Enabled: true, Ready: true };
+
+    public bool IsStandbyDotOff => !IsSidebarStatusBusy && !IsStandbyDotWarn && !IsStandbyDotOn;
+
+    public string StandbyStatusText
+    {
+        get
+        {
+            if (TryResolveActiveOperation(out string activeTitle, out _, out _))
+            {
+                return activeTitle;
+            }
+
+            if (!IsServiceConnected)
+            {
+                return Loc.Instance.StandbyOffline;
+            }
+
+            if (_lastState is not null && !HasBaseImageInstalled)
+            {
+                return Loc.Instance.StandbyNoBaseImage;
+            }
+
+            if (!WarmStandbyStatus.Enabled)
+            {
+                return Loc.Instance.StandbyDisabled;
+            }
+
+            return WarmStandbyStatus.Ready ? Loc.Instance.StandbyReady : Loc.Instance.StandbyPreparing;
+        }
+    }
+
+    public string StandbyTooltipText
+    {
+        get
+        {
+            if (TryResolveActiveOperation(out string activeTitle, out string activeSub, out _))
+            {
+                return string.IsNullOrWhiteSpace(activeSub) ? activeTitle : $"{activeTitle} ({activeSub})";
+            }
+
+            if (!IsServiceConnected)
+            {
+                return Loc.Instance.StandbyOfflineTooltip;
+            }
+
+            if (_lastState is not null && !HasBaseImageInstalled)
+            {
+                return Loc.Instance.StandbyNoBaseImage;
+            }
+
+            int runningCount = CountRunningUserSandboxes();
+            string baseTooltip = !WarmStandbyStatus.Enabled
+                ? Loc.Instance.StandbyDisabledTooltip
+                : WarmStandbyStatus.Ready
+                    ? Loc.Instance.StandbyReadyTooltip
+                    : Loc.Instance.StandbyWarmingTooltip;
+
+            return runningCount > 0
+                ? $"{baseTooltip} ({Loc.FormatApp("Standby.RunningCountFormat", runningCount)})"
+                : baseTooltip;
+        }
+    }
+
+    [RelayCommand]
+    private void JumpToActiveSidebarOperation()
+    {
+        if (TryResolveActiveOperation(out _, out _, out NavigationSection target))
+        {
+            CurrentSection = target;
+            return;
+        }
+
+        if (IsServiceConnected && _lastState is not null && !HasBaseImageInstalled)
+        {
+            CurrentSection = NavigationSection.BaseImages;
+        }
+    }
+
+    [ObservableProperty]
+    public partial bool IsBusy { get; set; }
+
+    // ---------- Public Operations ----------
+
+    public async Task RefreshStateAsync(CancellationToken cancellationToken = default)
+    {
+        IpcResponse response = await _backend.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+            cancellationToken);
+
+        IsServiceConnected = _backend.IsServiceConnected;
+        Settings.UpdateServiceConnection(IsServiceConnected);
+
+        if (!response.Success)
+        {
+            ShowToast(Loc.Instance.CommonError, response.ErrorMessage ?? Loc.Instance.CommonError, isError: true);
+            return;
+        }
+
+        if (response.StandbyStatus is not null)
+        {
+            WarmStandbyStatus = response.StandbyStatus;
+        }
+
+        _lastRunning = response.RunningSandboxes ?? [];
+
+        var activeIds = new HashSet<string>(_lastRunning.Count, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < _lastRunning.Count; i++)
+        {
+            activeIds.Add(_lastRunning[i].SandboxId);
+        }
+
+        _ = _railController.ReconcileRunningSandboxesAsync(activeIds);
+
+        if (response.State is SandvisorStateDocument state)
+        {
+            _lastState = state;
+            UpdateTemplateDropdown(state);
+
+            if (!_homeDefaultsInitialized)
+            {
+                _homeDefaultsInitialized = true;
+                SelectedLifecycleMode = state.Settings.DefaultLifecycleMode;
+                _customHomeNetworkConfig = state.Settings.DefaultCustomNetworkProfile;
+                SelectedNetworkMode = state.Settings.DefaultNetworkMode;
+                if (!string.IsNullOrWhiteSpace(state.Settings.DefaultTemplateId))
+                {
+                    SelectedTemplateId = state.Settings.DefaultTemplateId;
+                }
+
+                OnPropertyChanged(nameof(HomeCustomNetworkButtonLabel));
+            }
+
+            RebuildHomeSandboxes(state, _lastRunning);
+            Sandboxes.UpdateFromState(state, _lastRunning, response.HostGpus ?? []);
+            Inspector.UpdateSandboxes(state, _lastRunning);
+            Library.UpdateFromState(state, _lastRunning);
+            Library.SyncLiveBuildProgress(response.BuildProgress);
+            Settings.UpdateFromState(state, IsServiceConnected);
+            Inspector.IsAnimationEnabled = Settings.EnableAnimations;
+
+            if (!IsOnboardingActive
+                && IsServiceConnected
+                && state.BaseImages.Count == 0
+                && !state.Settings.OnboardingCompleted
+                && !_onboardingDismissedThisSession)
+            {
+                IsOnboardingActive = true;
+            }
+
+            if (IsOnboardingActive)
+            {
+                Onboarding.SyncFromState(state, WarmStandbyStatus, response.BuildProgress);
+            }
+        }
+
+        NotifySidebarStatusChanged();
+        await Activity.RefreshFromServiceAsync(cancellationToken);
+
+        if (IsSandboxesSelected && Sandboxes.SelectedSandboxItem is not null && Sandboxes.IsTabStatus)
+        {
+            await Sandboxes.RefreshSelectedTelemetryAsync(cancellationToken);
+        }
+
+        if (IsInspectorSelected)
+        {
+            await Inspector.RefreshTelemetryAsync(cancellationToken);
+        }
+    }
+
+    public void NotifyStartupActivationArgs(IReadOnlyList<string> args)
+    {
+        if (ContainsSkipOnboardingActivationFlag(args))
+        {
+            _onboardingDismissedThisSession = true;
+            IsOnboardingActive = false;
+        }
+    }
+
+    public async Task HandleDroppedPathAsync(
+        string path,
+        string? targetSandboxId = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        await HandleDroppedPathsAsync([path], targetSandboxId, cancellationToken);
+    }
+
+    public async Task HandleDroppedPathsAsync(
+        IReadOnlyList<string> paths,
+        string? targetSandboxId = null,
+        CancellationToken cancellationToken = default)
+    {
+        await HandleDroppedPathsCoreAsync(paths, targetSandboxId, lifecycleOverride: null, cancellationToken);
+    }
+
+    private async Task HandleDroppedPathsCoreAsync(
+        IReadOnlyList<string> paths,
+        string? targetSandboxId,
+        LifecycleMode? lifecycleOverride,
+        CancellationToken cancellationToken)
+    {
+        if (paths is null || paths.Count == 0)
+        {
+            return;
+        }
+
+        string? effectiveTargetId = targetSandboxId;
+        if (string.IsNullOrWhiteSpace(effectiveTargetId)
+            && !lifecycleOverride.HasValue
+            && IsTargetExisting)
+        {
+            if (SelectedExistingSandbox is null)
+            {
+                ShowErrorDialog(Loc.Instance.HomeNoExistingSandboxes);
+                return;
+            }
+
+            effectiveTargetId = SelectedExistingSandbox.Id;
+        }
+
+        List<string> normalizedPaths = new(paths.Count);
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        PathAnalysisResult? hostInstallWarning = null;
+
+        for (int i = 0; i < paths.Count; i++)
+        {
+            string rawPath = paths[i];
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                continue;
+            }
+
+            PathAnalysisResult analysis;
+            try
+            {
+                analysis = PathSafetyAnalyzer.Analyze(rawPath);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                ShowErrorDialog(ex.Message);
+                return;
+            }
+
+            if (seen.Add(analysis.NormalizedPath))
+            {
+                normalizedPaths.Add(analysis.NormalizedPath);
+            }
+
+            if (hostInstallWarning is null && analysis.RequiresHostInstallWarning)
+            {
+                hostInstallWarning = analysis;
+            }
+        }
+
+        if (normalizedPaths.Count == 0)
+        {
+            return;
+        }
+
+        // Enforce F-05 host-installed warning for ALL entry points (Home drop well, Paste, Browse, Explorer context menu, AND existing sandbox rows).
+        if (hostInstallWarning is not null)
+        {
+            PendingHostInstallWarningPath = normalizedPaths[0];
+            PendingHostInstallWarningMessage = hostInstallWarning.WarningMessage;
+            _pendingHostInstallAdditionalPaths = normalizedPaths.Count > 1
+                ? normalizedPaths.GetRange(1, normalizedPaths.Count - 1)
+                : [];
+            _pendingHostInstallTargetSandboxId = effectiveTargetId;
+            _pendingHostInstallLifecycleOverride = lifecycleOverride;
+
+            ShowDialog(new ModalDialogViewModel(
+                kind: ModalDialogKind.HostInstalledWarning,
+                title: Loc.Instance.DialogHostInstalledTitle,
+                message: hostInstallWarning.WarningMessage ?? hostInstallWarning.NormalizedPath,
+                primaryLabel: Loc.Instance.DialogHostInstalledUseInstaller,
+                close: CloseDialog,
+                isPrimaryDanger: false,
+                secondaryLabel: Loc.Instance.DialogHostInstalledRunAnyway,
+                cancelLabel: Loc.Instance.CommonCancel,
+                onPrimaryAsync: () =>
+                {
+                    SwitchToPersistentInstaller();
+                    return Task.CompletedTask;
+                },
+                onSecondaryAsync: ConfirmRunHostInstalledAsync,
+                onCancel: ClearPendingHostInstallWarning));
+            return;
+        }
+
+        await LaunchPathsCoreAsync(
+            normalizedPaths,
+            effectiveTargetId,
+            forceHostInstalledRun: false,
+            cancellationToken,
+            lifecycleOverride);
+    }
+
+    public async Task PastePathFromClipboardAsync(
+        string? clipboardText,
+        IReadOnlyList<string>? clipboardFiles = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (clipboardFiles is not null && clipboardFiles.Count > 0)
+        {
+            List<string> validFiles = [];
+            for (int i = 0; i < clipboardFiles.Count; i++)
+            {
+                if (!string.IsNullOrWhiteSpace(clipboardFiles[i]))
+                {
+                    validFiles.Add(clipboardFiles[i]);
+                }
+            }
+
+            if (validFiles.Count > 0)
+            {
+                await HandleDroppedPathsAsync(validFiles, targetSandboxId: null, cancellationToken);
+                return;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(clipboardText))
+        {
+            string[] lines = clipboardText.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+            List<string> parsedPaths = [];
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string candidate = lines[i].Trim().Trim('"');
+                if (!string.IsNullOrWhiteSpace(candidate))
+                {
+                    parsedPaths.Add(candidate);
+                }
+            }
+
+            if (parsedPaths.Count > 0)
+            {
+                await HandleDroppedPathsAsync(parsedPaths, targetSandboxId: null, cancellationToken);
+                return;
+            }
+        }
+
+        ShowToast(Loc.Instance.HomePastePathTooltip, Loc.Instance.HomeClipboardEmpty, isError: true);
+    }
+
+    public async Task HandleStartupArgumentsAsync(
+        IReadOnlyList<string> args,
+        CancellationToken cancellationToken = default)
+    {
+        if (args.Count == 0)
+        {
+            return;
+        }
+
+        NotifyStartupActivationArgs(args);
+
+        for (int i = 0; i < args.Count; i++)
+        {
+            if (string.Equals(args[i], "--choose", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
+            {
+                string rawPath = args[++i];
+                await EnqueueBatchedActivationAsync(ActivationBatchKind.Choose, [rawPath], cancellationToken);
+                return;
+            }
+
+            if (string.Equals(args[i], "--attach", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
+            {
+                string sandboxId = args[++i];
+                await AttachToRunningSandboxAsync(sandboxId, cancellationToken);
+                return;
+            }
+
+            if (string.Equals(args[i], "--run-ephemeral", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
+            {
+                string rawPath = args[++i];
+                await EnqueueBatchedActivationAsync(ActivationBatchKind.RunEphemeral, [rawPath], cancellationToken);
+                return;
+            }
+
+            if (string.Equals(args[i], "--run-persistent", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
+            {
+                string rawPath = args[++i];
+                await EnqueueBatchedActivationAsync(ActivationBatchKind.RunPersistent, [rawPath], cancellationToken);
+                return;
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        lock (_activationBatchSync)
+        {
+            _disposed = true;
+            if (_pendingActivationBatch is { Sealed: false } pending)
+            {
+                pending.Sealed = true;
+                pending.DelayCts.Cancel();
+                pending.Completion.TrySetCanceled();
+                _pendingActivationBatch = null;
+            }
+        }
+
+        _backend.ConnectionStateChanged -= OnBackendConnectionStateChanged;
+        _railController.WindowCountChanged -= OnRailWindowCountChanged;
+        _railController.SessionError -= OnRailSessionError;
+        _railController.SessionDisconnected -= OnRailSessionDisconnected;
+        SandvisorLocalizer.LanguageChanged -= OnLanguageChanged;
+        Settings.ThemeModeChanged -= OnThemeModeChanged;
+        Settings.ToastPositionChanged -= OnToastPositionChanged;
+        Settings.AnimationsChanged -= OnAnimationsChanged;
+        Settings.RequestOpenCustomNetworkDialog -= OnSettingsRequestOpenCustomNetworkDialogAsync;
+        Settings.RequestOpenTemplateCustomNetworkDialog -= OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
+        Library.ActivityStatusChanged -= OnChildActivityStatusChanged;
+        Sandboxes.ActivityStatusChanged -= OnChildActivityStatusChanged;
+
+        Onboarding.Dispose();
+        Sandboxes.Dispose();
+        Inspector.Dispose();
+        Settings.Dispose();
+        Library.Dispose();
+
+        if (_ownsRailController)
+        {
+            _railController.Dispose();
+        }
+
+        if (_ownsBackend && _backend is IDisposable disposableBackend)
+        {
+            disposableBackend.Dispose();
+        }
+    }
+
+    // ---------- Navigation & Chrome Commands ----------
+
+    [RelayCommand]
+    private void NavigateHome()
+    {
+        CurrentSection = NavigationSection.Home;
+    }
+
+    [RelayCommand]
+    private void NavigateSandboxes()
+    {
+        CurrentSection = NavigationSection.Sandboxes;
+        if (Sandboxes.SelectedSandboxItem is not null)
+        {
+            _ = Sandboxes.RefreshSelectedTelemetryAsync();
+        }
+    }
+
+    [RelayCommand]
+    private void NavigateInspector()
+    {
+        CurrentSection = NavigationSection.Inspector;
+        _ = Inspector.RefreshTelemetryAsync();
+    }
+
+    private void OpenSandboxInInspector(string sandboxId)
+    {
+        CurrentSection = NavigationSection.Inspector;
+        Inspector.SelectSandboxById(sandboxId);
+    }
+
+    private void OpenSandboxGeneralSettings(string sandboxId)
+    {
+        CurrentSection = NavigationSection.Sandboxes;
+        Sandboxes.SelectSandboxGeneralTab(sandboxId);
+    }
+
+    [RelayCommand]
+    private void NavigateBaseImages()
+    {
+        CurrentSection = NavigationSection.BaseImages;
+    }
+
+    [RelayCommand]
+    private void NavigateTemplates()
+    {
+        CurrentSection = NavigationSection.Templates;
+    }
+
+    [RelayCommand]
+    private void NavigateActivity()
+    {
+        CurrentSection = NavigationSection.Activity;
+        _ = Activity.RefreshFromServiceAsync();
+    }
+
+    [RelayCommand]
+    private void NavigateSettings()
+    {
+        CurrentSection = NavigationSection.Settings;
+    }
+
+    [RelayCommand]
+    private void ToggleSidebar()
+    {
+        IsSidebarExpanded = !IsSidebarExpanded;
+    }
+
+    [RelayCommand]
+    private void ToggleTheme()
+    {
+        Settings.ToggleLightDarkTheme();
+    }
+
+    [RelayCommand]
+    private void OpenNewSandboxWizard()
+    {
+        IReadOnlyList<SoftwareTemplateRecord> templates = _lastState?.Templates ?? [];
+        SandvisorGlobalSettings? settings = _lastState?.Settings;
+
+        NewSandboxWizard.Reset(
+            templates,
+            Sandboxes.Sandboxes.Count,
+            settings?.DefaultTemplateId,
+            settings?.DefaultLifecycleMode ?? LifecycleMode.Persistent,
+            settings?.DefaultNetworkMode ?? NetworkIsolationMode.InternetOnly,
+            settings?.DefaultBorderAccentHex,
+            settings?.DefaultClipboardMode ?? ClipboardMode.Disabled,
+            settings?.EnableBehaviorMonitoring ?? true);
+
+        IsWizardOpen = true;
+    }
+
+    // ---------- Home Composer Commands ----------
+
+    [RelayCommand]
+    private void SetTargetNew()
+    {
+        TargetMode = HomeTargetMode.NewSandbox;
+    }
+
+    [RelayCommand]
+    private void SetTargetExisting()
+    {
+        if (!HasExistingSandboxes)
+        {
+            return;
+        }
+
+        TargetMode = HomeTargetMode.ExistingSandbox;
+        if (SelectedExistingSandbox is null && ExistingSandboxes.Count > 0)
+        {
+            SelectedExistingSandbox = ExistingSandboxes[0];
+        }
+    }
+
+    [RelayCommand]
+    private void SetLifecycleEphemeral()
+    {
+        SelectedLifecycleMode = LifecycleMode.Ephemeral;
+    }
+
+    [RelayCommand]
+    private void SetLifecyclePersistent()
+    {
+        SelectedLifecycleMode = LifecycleMode.Persistent;
+    }
+
+    [RelayCommand]
+    private void SetNetworkOffline()
+    {
+        SelectedNetworkMode = NetworkIsolationMode.AirGapped;
+    }
+
+    [RelayCommand]
+    private void SetNetworkInternetOnly()
+    {
+        SelectedNetworkMode = NetworkIsolationMode.InternetOnly;
+    }
+
+    [RelayCommand]
+    private async Task SetNetworkCustomAsync()
+    {
+        await OpenCustomNetworkDialogAsync(_customHomeNetworkConfig, ApplyCustomHomeNetwork);
+    }
+
+    private Task OnSettingsRequestOpenCustomNetworkDialogAsync(NetworkProfileConfig? currentProfile)
+    {
+        return OpenCustomNetworkDialogAsync(currentProfile, Settings.ApplyDefaultCustomNetwork);
+    }
+
+    private Task OnSettingsRequestOpenTemplateCustomNetworkDialogAsync(NetworkProfileConfig? currentProfile)
+    {
+        return OpenCustomNetworkDialogAsync(currentProfile, Settings.ApplyTemplateCustomNetwork);
+    }
+
+    private async Task OpenCustomNetworkDialogAsync(
+        NetworkProfileConfig? initialConfig,
+        Action<NetworkProfileConfig> onApply)
+    {
+        IReadOnlyList<string> adapters = [];
+        try
+        {
+            IpcResponse adapterResponse = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.EnumerateHostAdapters));
+            if (adapterResponse.Success && adapterResponse.HostNetworkAdapters is not null)
+            {
+                adapters = adapterResponse.HostNetworkAdapters;
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+        }
+
+        _customNetworkApplyCallback = onApply;
+        CustomNetworkDialog.LoadFrom(initialConfig, adapters);
+        IsCustomNetworkDialogOpen = true;
+    }
+
+    private void OnCustomNetworkDialogApplied(NetworkProfileConfig config)
+    {
+        Action<NetworkProfileConfig>? callback = _customNetworkApplyCallback;
+        _customNetworkApplyCallback = null;
+        callback?.Invoke(config);
+    }
+
+    private void ApplyCustomHomeNetwork(NetworkProfileConfig config)
+    {
+        _customHomeNetworkConfig = config;
+        SelectedNetworkMode = config.Mode;
+        OnPropertyChanged(nameof(HomeCustomNetworkButtonLabel));
+    }
+
+    private void CloseCustomNetworkDialog()
+    {
+        IsCustomNetworkDialogOpen = false;
+    }
+
+    [RelayCommand]
+    private async Task ConfirmRunHostInstalledAsync()
+    {
+        string? pendingPath = PendingHostInstallWarningPath;
+        IReadOnlyList<string> additionalPaths = _pendingHostInstallAdditionalPaths;
+        string? targetSandboxId = _pendingHostInstallTargetSandboxId;
+        LifecycleMode? lifecycleOverride = _pendingHostInstallLifecycleOverride;
+        ClearPendingHostInstallWarning();
+        CloseDialog();
+
+        if (string.IsNullOrWhiteSpace(pendingPath))
+        {
+            return;
+        }
+
+        List<string> allPaths = new(1 + additionalPaths.Count) { pendingPath };
+        for (int i = 0; i < additionalPaths.Count; i++)
+        {
+            allPaths.Add(additionalPaths[i]);
+        }
+
+        await LaunchPathsCoreAsync(
+            allPaths,
+            targetSandboxId,
+            forceHostInstalledRun: true,
+            CancellationToken.None,
+            lifecycleOverride);
+    }
+
+    [RelayCommand]
+    private void OpenSandboxRowInDetail(HomeSandboxRowViewModel? row)
+    {
+        if (row is null)
+        {
+            return;
+        }
+
+        Sandboxes.SelectSandboxById(row.SandboxId);
+        CurrentSection = NavigationSection.Sandboxes;
+    }
+
+    [RelayCommand]
+    private async Task LaunchSandboxRowAsync(HomeSandboxRowViewModel? row)
+    {
+        if (row is null || row.IsBusy)
+        {
+            return;
+        }
+
+        EnterBusy();
+        row.BusyAction = SandboxBusyAction.Starting;
+        Sandboxes.SetSandboxBusy(row.SandboxId, SandboxBusyAction.Starting);
+        try
+        {
+            DateTimeOffset launchStartedUtc = DateTimeOffset.UtcNow;
+            var launchRequest = new LaunchSandboxRequest(
+                TargetPath: null,
+                Arguments: null,
+                LifecycleMode: row.LifecycleMode,
+                SandboxId: row.SandboxId,
+                TemplateId: null,
+                NetworkOverride: null);
+
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.LaunchSandbox, Launch: launchRequest));
+
+            if (!response.Success || response.LaunchedSandbox is null)
+            {
+                ShowErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            bool attached = await AttachRailForLaunchedSandboxAsync(
+                response.LaunchedSandbox,
+                ResolveRedirectionSettings(response.LaunchedSandbox),
+                launchStartedUtc,
+                CancellationToken.None);
+
+            if (attached)
+            {
+                ShowToast(response.LaunchedSandbox.Name, SandvisorLocalizer.Format("Home.LaunchedStatus", response.LaunchedSandbox.Name));
+            }
+
+            await RefreshStateAsync();
+        }
+        finally
+        {
+            row.BusyAction = SandboxBusyAction.None;
+            Sandboxes.SetSandboxBusy(row.SandboxId, SandboxBusyAction.None);
+            ExitBusy();
+        }
+    }
+
+    [RelayCommand]
+    private async Task StopSandboxRowAsync(HomeSandboxRowViewModel? row)
+    {
+        if (row is null || row.IsBusy)
+        {
+            return;
+        }
+
+        EnterBusy();
+        row.BusyAction = SandboxBusyAction.Stopping;
+        Sandboxes.SetSandboxBusy(row.SandboxId, SandboxBusyAction.Stopping);
+        try
+        {
+            await _railController.DisconnectSandboxAsync(row.SandboxId);
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.StopSandbox, SandboxId: row.SandboxId));
+
+            if (!response.Success)
+            {
+                ShowErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            ShowToast(Loc.Instance.SandboxesStop, Loc.FormatApp("Sandboxes.StoppedStatus", row.Name));
+            await RefreshStateAsync();
+        }
+        finally
+        {
+            row.BusyAction = SandboxBusyAction.None;
+            Sandboxes.SetSandboxBusy(row.SandboxId, SandboxBusyAction.None);
+            ExitBusy();
+        }
+    }
+
+    [RelayCommand]
+    private async Task RefreshAsync()
+    {
+        await RefreshStateAsync();
+    }
+
+    [RelayCommand]
+    private void DismissToast(NotificationToastItem? toast)
+    {
+        if (toast is not null)
+        {
+            Notifications.Remove(toast);
+        }
+    }
+
+    // ---------- Core Launch, Wizard & Dialog Helpers ----------
+
+    private async Task CreateSandboxFromWizardAsync(SandboxProfile profile, bool launchImmediately)
+    {
+        EnterBusy();
+        try
+        {
+            IpcResponse saveResp = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.SaveSandbox, Profile: profile));
+
+            if (!saveResp.Success)
+            {
+                ShowErrorDialog(saveResp.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            string createdId = saveResp.Sandbox?.Id ?? profile.Id;
+            await RefreshStateAsync();
+            Sandboxes.SelectSandboxById(createdId);
+            CurrentSection = NavigationSection.Sandboxes;
+
+            ShowToast(Loc.Instance.WizardTitle, Loc.FormatApp("Sandboxes.CreatedStatus", profile.Name));
+
+            if (launchImmediately)
+            {
+                await Sandboxes.LaunchSelectedCommand.ExecuteAsync(null);
+            }
+        }
+        finally
+        {
+            ExitBusy();
+        }
+    }
+
+    private async Task LaunchPathsCoreAsync(
+        List<string> normalizedPaths,
+        string? targetSandboxId,
+        bool forceHostInstalledRun,
+        CancellationToken cancellationToken,
+        LifecycleMode? lifecycleOverride = null)
+    {
+        if (normalizedPaths.Count == 0)
+        {
+            return;
+        }
+
+        bool hasTargetSandbox = !string.IsNullOrWhiteSpace(targetSandboxId);
+        bool hasFilesToCopy = false;
+        bool hasDirectoriesToShare = false;
+        for (int i = 0; i < normalizedPaths.Count; i++)
+        {
+            if (Directory.Exists(normalizedPaths[i]))
+            {
+                hasDirectoriesToShare = true;
+            }
+            else
+            {
+                hasFilesToCopy = true;
+            }
+        }
+
+        bool isTargetAlreadyRunning = hasTargetSandbox && IsSandboxCurrentlyRunning(targetSandboxId!);
+
+        EnterBusy();
+        if (hasTargetSandbox)
+        {
+            Sandboxes.SetSandboxBusy(targetSandboxId!, SandboxBusyAction.Starting);
+        }
+
+        BeginHomeLaunchProgress(hasFilesToCopy, isTargetAlreadyRunning);
+        try
+        {
+            LifecycleMode lifecycle = lifecycleOverride
+                ?? (hasTargetSandbox
+                    ? ResolveLifecycleForSandbox(targetSandboxId!)
+                    : SelectedLifecycleMode);
+
+            NetworkProfileConfig? customNet = !hasTargetSandbox && IsNetworkCustom
+                ? (_customHomeNetworkConfig ?? new NetworkProfileConfig(NetworkIsolationMode.StandardNat))
+                : null;
+
+            IReadOnlyList<string>? additionalTargetPaths = normalizedPaths.Count > 1
+                ? normalizedPaths.Skip(1).ToList()
+                : null;
+
+            var launchRequest = new LaunchSandboxRequest(
+                TargetPath: normalizedPaths[0],
+                Arguments: null,
+                LifecycleMode: lifecycle,
+                SandboxId: hasTargetSandbox ? targetSandboxId : null,
+                TemplateId: hasTargetSandbox ? null : SelectedTemplateId,
+                NetworkOverride: hasTargetSandbox ? null : SelectedNetworkMode,
+                ForceHostInstalledRun: forceHostInstalledRun,
+                CustomNetworkProfile: customNet,
+                AdditionalTargetPaths: additionalTargetPaths);
+
+            DateTimeOffset launchStartedUtc = DateTimeOffset.UtcNow;
+            IpcResponse response;
+            if (hasFilesToCopy && !isTargetAlreadyRunning)
+            {
+                using var phaseCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                Task phaseMonitorTask = MonitorLaunchCopyPhaseAsync(phaseCts.Token);
+                try
+                {
+                    response = await _backend.SendAsync(
+                        new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.LaunchSandbox, Launch: launchRequest),
+                        cancellationToken);
+                }
+                finally
+                {
+                    await phaseCts.CancelAsync();
+                    try
+                    {
+                        await phaseMonitorTask;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                }
+            }
+            else
+            {
+                response = await _backend.SendAsync(
+                    new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.LaunchSandbox, Launch: launchRequest),
+                    cancellationToken);
+            }
+
+            if (!response.Success || response.LaunchedSandbox is null)
+            {
+                ShowErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            AdvanceHomeLaunchToAttaching(hasFilesToCopy, hasDirectoriesToShare);
+
+            bool attached = await AttachRailForLaunchedSandboxAsync(
+                response.LaunchedSandbox,
+                ResolveRedirectionSettings(response.LaunchedSandbox),
+                launchStartedUtc,
+                cancellationToken);
+
+            if (attached)
+            {
+                CompleteHomeLaunchSteps();
+                if (HomeLaunchResetDelayMs > 0 && !cancellationToken.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await Task.Delay(HomeLaunchResetDelayMs, cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                }
+
+                ShowToast(
+                    response.LaunchedSandbox.Name,
+                    SandvisorLocalizer.Format("Home.LaunchedStatus", response.LaunchedSandbox.Name));
+            }
+
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                await RefreshStateAsync(cancellationToken);
+            }
+        }
+        finally
+        {
+            EndHomeLaunchProgress();
+            if (hasTargetSandbox)
+            {
+                Sandboxes.SetSandboxBusy(targetSandboxId!, SandboxBusyAction.None);
+            }
+
+            ExitBusy();
+        }
+    }
+
+    private void EnterBusy()
+    {
+        if (Interlocked.Increment(ref _busyDepth) == 1)
+        {
+            RunOnUiThread(() => IsBusy = true);
+        }
+    }
+
+    private void ExitBusy()
+    {
+        if (Interlocked.Decrement(ref _busyDepth) <= 0)
+        {
+            Interlocked.Exchange(ref _busyDepth, 0);
+            RunOnUiThread(() => IsBusy = false);
+        }
+    }
+
+    private void BeginHomeLaunchProgress(bool hasFilesToCopy = false, bool isTargetAlreadyRunning = false)
+    {
+        RunOnUiThread(() =>
+        {
+            HomeLaunchSteps.Clear();
+            if (isTargetAlreadyRunning && hasFilesToCopy)
+            {
+                HomeLaunchSteps.Add(new HomeLaunchStepItem("Home.LaunchStepPreparing", isCompleted: true));
+                HomeLaunchSteps.Add(new HomeLaunchStepItem("Home.LaunchStepCopying", isCompleted: false));
+            }
+            else
+            {
+                HomeLaunchSteps.Add(new HomeLaunchStepItem("Home.LaunchStepPreparing", isCompleted: false));
+            }
+
+            IsHomeLaunching = true;
+            NotifySidebarStatusChanged();
+        });
+    }
+
+    private void AdvanceHomeLaunchToCopying()
+    {
+        RunOnUiThread(() =>
+        {
+            if (!IsHomeLaunching)
+            {
+                return;
+            }
+
+            for (int i = 0; i < HomeLaunchSteps.Count; i++)
+            {
+                if (string.Equals(HomeLaunchSteps[i].MessageKey, "Home.LaunchStepCopying", StringComparison.Ordinal))
+                {
+                    return;
+                }
+            }
+
+            for (int i = 0; i < HomeLaunchSteps.Count; i++)
+            {
+                HomeLaunchSteps[i].IsCompleted = true;
+            }
+
+            HomeLaunchSteps.Add(new HomeLaunchStepItem("Home.LaunchStepCopying", isCompleted: false));
+        });
+    }
+
+    private void AdvanceHomeLaunchToAttaching(bool hasFilesToCopy = false, bool hasDirectoriesToShare = true)
+    {
+        RunOnUiThread(() =>
+        {
+            bool hasCopyStep = false;
+            for (int i = 0; i < HomeLaunchSteps.Count; i++)
+            {
+                HomeLaunchSteps[i].IsCompleted = true;
+                if (string.Equals(HomeLaunchSteps[i].MessageKey, "Home.LaunchStepCopying", StringComparison.Ordinal))
+                {
+                    hasCopyStep = true;
+                }
+            }
+
+            if (hasFilesToCopy && !hasCopyStep)
+            {
+                HomeLaunchSteps.Add(new HomeLaunchStepItem("Home.LaunchStepCopying", isCompleted: true));
+            }
+
+            if (hasDirectoriesToShare || !hasFilesToCopy)
+            {
+                HomeLaunchSteps.Add(new HomeLaunchStepItem("Home.LaunchStepSharing", isCompleted: true));
+            }
+
+            HomeLaunchSteps.Add(new HomeLaunchStepItem("Home.LaunchStepLaunching", isCompleted: false));
+        });
+    }
+
+    private bool IsSandboxCurrentlyRunning(string sandboxId)
+    {
+        for (int i = 0; i < _lastRunning.Count; i++)
+        {
+            if (string.Equals(_lastRunning[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async Task MonitorLaunchCopyPhaseAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(150, cancellationToken);
+                IpcResponse status = await _backend.SendAsync(
+                    new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+                    cancellationToken);
+
+                if (status.Success
+                    && string.Equals(status.ActiveLaunchPhase, "Copying", StringComparison.OrdinalIgnoreCase))
+                {
+                    AdvanceHomeLaunchToCopying();
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException)
+        {
+        }
+    }
+
+    private void CompleteHomeLaunchSteps()
+    {
+        RunOnUiThread(() =>
+        {
+            for (int i = 0; i < HomeLaunchSteps.Count; i++)
+            {
+                HomeLaunchSteps[i].IsCompleted = true;
+            }
+        });
+    }
+
+    private void EndHomeLaunchProgress()
+    {
+        RunOnUiThread(() =>
+        {
+            IsHomeLaunching = false;
+            HomeLaunchSteps.Clear();
+            NotifySidebarStatusChanged();
+        });
+    }
+
+    private async Task AttachToRunningSandboxAsync(string sandboxId, CancellationToken cancellationToken)
+    {
+        await RefreshStateAsync(cancellationToken);
+
+        for (int i = 0; i < _lastRunning.Count; i++)
+        {
+            if (string.Equals(_lastRunning[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                bool attached = await AttachRailForLaunchedSandboxAsync(
+                    _lastRunning[i],
+                    ResolveRedirectionSettings(_lastRunning[i]),
+                    cancellationToken);
+                if (attached)
+                {
+                    ShowToast(_lastRunning[i].Name, SandvisorLocalizer.Format("Home.LaunchedStatus", _lastRunning[i].Name));
+                }
+
+                return;
+            }
+        }
+    }
+
+    private Task<bool> AttachRailForLaunchedSandboxAsync(
+        RunningSandboxInfo launched,
+        DeviceRedirectionSettings redirection,
+        CancellationToken cancellationToken)
+    {
+        return AttachRailForLaunchedSandboxAsync(launched, redirection, DateTimeOffset.UtcNow, cancellationToken);
+    }
+
+    private async Task<bool> AttachRailForLaunchedSandboxAsync(
+        RunningSandboxInfo launched,
+        DeviceRedirectionSettings redirection,
+        DateTimeOffset launchStartedUtc,
+        CancellationToken cancellationToken)
+    {
+        if (launched.LocalRdpTunnelPort <= 0)
+        {
+            return true;
+        }
+
+        GuestLaunchDescriptor? cmd = launched.LaunchCommand;
+        string connectTitleKey = launched.UseFullDesktopRdp
+            ? "AppActivity.OpeningFullDesktop"
+            : "AppActivity.ConnectingRail";
+
+        Activity.RecordClientEvent(
+            launched.UseFullDesktopRdp ? ActivityCategory.Template : ActivityCategory.Sandbox,
+            ActivitySeverity.Info,
+            Loc.FormatApp(connectTitleKey, launched.Name),
+            detail: null,
+            launched.SandboxId,
+            titleKey: connectTitleKey,
+            titleArgs: [launched.Name]);
+
+        string sandboxId = launched.SandboxId;
+        bool shouldWaitForReady = !launched.UseFullDesktopRdp && cmd is not null;
+        int baselineWindowCount = _railController.GetTrackedWindowCount(sandboxId);
+        var readyTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool earlySessionFailure = false;
+
+        void OnWindowCount(string id, int count)
+        {
+            if (shouldWaitForReady
+                && count > baselineWindowCount
+                && string.Equals(id, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                readyTcs.TrySetResult(true);
+            }
+        }
+
+        void OnDisconnected(string id, int disconnectReason, int extendedDisconnectReason)
+        {
+            if (string.Equals(id, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                earlySessionFailure = true;
+                readyTcs.TrySetResult(false);
+            }
+        }
+
+        void OnError(string id, string _)
+        {
+            if (string.Equals(id, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                earlySessionFailure = true;
+                readyTcs.TrySetResult(false);
+            }
+        }
+
+        _railController.WindowCountChanged += OnWindowCount;
+        _railController.SessionDisconnected += OnDisconnected;
+        _railController.SessionError += OnError;
+
+        try
+        {
+            int graceSeconds = Math.Clamp((int)Math.Round(Settings.ProcessExitGracePeriodSeconds), 10, 300);
+            await _railController.ConnectAndLaunchAsync(
+                launched,
+                redirection,
+                guestExecutablePath: cmd?.ExecutablePath,
+                guestFilePath: cmd?.FilePath,
+                guestWorkingDirectory: cmd?.WorkingDirectory,
+                arguments: cmd?.Arguments,
+                gracePeriodSeconds: graceSeconds,
+                cancellationToken: cancellationToken);
+
+            if (shouldWaitForReady)
+            {
+                return await WaitForRailApplicationReadyAsync(
+                    launched,
+                    baselineWindowCount,
+                    launchStartedUtc,
+                    readyTcs,
+                    cancellationToken);
+            }
+
+            return !earlySessionFailure;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException
+            or OperationCanceledException
+            or IOException
+            or UnauthorizedAccessException
+            or System.Runtime.InteropServices.COMException)
+        {
+            Activity.RecordClientEvent(
+                ActivityCategory.Sandbox,
+                ActivitySeverity.Error,
+                Loc.FormatApp("AppActivity.DisplayConnectionFailed", launched.Name),
+                ex.Message,
+                launched.SandboxId,
+                titleKey: "AppActivity.DisplayConnectionFailed",
+                titleArgs: [launched.Name]);
+            ShowErrorDialog(ex.Message);
+            return false;
+        }
+        finally
+        {
+            _railController.WindowCountChanged -= OnWindowCount;
+            _railController.SessionDisconnected -= OnDisconnected;
+            _railController.SessionError -= OnError;
+        }
+    }
+
+    private async Task<bool> WaitForRailApplicationReadyAsync(
+        RunningSandboxInfo launched,
+        int baselineWindowCount,
+        DateTimeOffset launchStartedUtc,
+        TaskCompletionSource<bool> readyTcs,
+        CancellationToken cancellationToken)
+    {
+        if (readyTcs.Task.IsCompleted)
+        {
+            return await readyTcs.Task;
+        }
+
+        if (LaunchReadinessTimeout <= TimeSpan.Zero)
+        {
+            return true;
+        }
+
+        string sandboxId = launched.SandboxId;
+
+        // Close any gap if the tracked window count already rose above baseline.
+        if (_railController.GetTrackedWindowCount(sandboxId) > baselineWindowCount)
+        {
+            return true;
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(LaunchReadinessTimeout);
+        CancellationToken waitToken = timeoutCts.Token;
+
+        long processDetectedTimestamp = 0;
+        DateTimeOffset recentProcessCutoffUtc = launchStartedUtc - TimeSpan.FromSeconds(2);
+        TimeSpan pollInterval = LaunchReadinessPollInterval > TimeSpan.Zero
+            ? LaunchReadinessPollInterval
+            : TimeSpan.FromMilliseconds(500);
+
+        while (!readyTcs.Task.IsCompleted && !waitToken.IsCancellationRequested)
+        {
+            TimeSpan waitDelay = pollInterval;
+            if (processDetectedTimestamp != 0)
+            {
+                TimeSpan remainingGrace = WindowlessProcessGrace - Stopwatch.GetElapsedTime(processDetectedTimestamp);
+                if (remainingGrace <= TimeSpan.Zero)
+                {
+                    break;
+                }
+
+                if (remainingGrace < waitDelay)
+                {
+                    waitDelay = remainingGrace;
+                }
+            }
+
+            try
+            {
+                return await readyTcs.Task.WaitAsync(waitDelay, waitToken);
+            }
+            catch (TimeoutException)
+            {
+            }
+            catch (OperationCanceledException)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                break;
+            }
+
+            if (readyTcs.Task.IsCompleted || waitToken.IsCancellationRequested)
+            {
+                break;
+            }
+
+            bool? sandboxRunning = null;
+            bool hasObservedProcess = false;
+
+            try
+            {
+                IpcResponse statusResp = await _backend.SendAsync(
+                    new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+                    waitToken);
+
+                if (statusResp.Success && statusResp.RunningSandboxes is not null)
+                {
+                    RunningSandboxInfo? match = null;
+                    for (int i = 0; i < statusResp.RunningSandboxes.Count; i++)
+                    {
+                        if (string.Equals(statusResp.RunningSandboxes[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            match = statusResp.RunningSandboxes[i];
+                            break;
+                        }
+                    }
+
+                    if (match is null)
+                    {
+                        // Silent CLI / short-lived process exited cleanly before any window appeared.
+                        break;
+                    }
+
+                    sandboxRunning = true;
+                    if (match.ActiveProcessCount > 0)
+                    {
+                        hasObservedProcess = true;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                break;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+            }
+
+            if (readyTcs.Task.IsCompleted || waitToken.IsCancellationRequested)
+            {
+                break;
+            }
+
+            if (!hasObservedProcess)
+            {
+                try
+                {
+                    IpcResponse telemetryResp = await _backend.SendAsync(
+                        new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetSandboxTelemetrySummary, SandboxId: sandboxId),
+                        waitToken);
+
+                    if (telemetryResp.Success && telemetryResp.TelemetrySummary is TelemetrySummaryResponse summary)
+                    {
+                        if (sandboxRunning is null && !summary.IsRunning)
+                        {
+                            break;
+                        }
+
+                        if (summary.ProcessCount > 0)
+                        {
+                            for (int i = 0; i < summary.GraphProcesses.Count; i++)
+                            {
+                                TelemetryProcessRecord proc = summary.GraphProcesses[i];
+                                if (proc.IsAlive || proc.StartedAtUtc >= recentProcessCutoffUtc)
+                                {
+                                    hasObservedProcess = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    break;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                }
+            }
+
+            if (hasObservedProcess)
+            {
+                long nowTicks = Stopwatch.GetTimestamp();
+                if (processDetectedTimestamp == 0)
+                {
+                    processDetectedTimestamp = nowTicks;
+                }
+
+                if (Stopwatch.GetElapsedTime(processDetectedTimestamp, nowTicks) >= WindowlessProcessGrace)
+                {
+                    break;
+                }
+            }
+        }
+
+        return readyTcs.Task.IsCompleted ? await readyTcs.Task : true;
+    }
+
+    private void PrepareChooseTargetDialog(IReadOnlyList<string> rawPaths)
+    {
+        if (rawPaths.Count == 0)
+        {
+            return;
+        }
+
+        List<string> normalizedPaths = new(rawPaths.Count);
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        bool requiresHostInstallWarning = false;
+
+        for (int i = 0; i < rawPaths.Count; i++)
+        {
+            if (string.IsNullOrWhiteSpace(rawPaths[i]))
+            {
+                continue;
+            }
+
+            PathAnalysisResult analysis;
+            try
+            {
+                analysis = PathSafetyAnalyzer.Analyze(rawPaths[i]);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                ShowErrorDialog(ex.Message);
+                return;
+            }
+
+            if (seen.Add(analysis.NormalizedPath))
+            {
+                normalizedPaths.Add(analysis.NormalizedPath);
+            }
+
+            if (analysis.RequiresHostInstallWarning)
+            {
+                requiresHostInstallWarning = true;
+            }
+        }
+
+        if (normalizedPaths.Count == 0)
+        {
+            return;
+        }
+
+        if (requiresHostInstallWarning)
+        {
+            _ = HandleDroppedPathsAsync(normalizedPaths);
+            return;
+        }
+
+        string displayTarget = normalizedPaths.Count == 1
+            ? normalizedPaths[0]
+            : $"{Path.GetFileName(normalizedPaths[0])} (+{normalizedPaths.Count - 1})";
+
+        ShowDialog(new ModalDialogViewModel(
+            kind: ModalDialogKind.PendingChooseTarget,
+            title: Loc.Instance.HomePendingTargetTitle,
+            message: Loc.FormatApp("Home.PendingTargetMessage", displayTarget),
+            primaryLabel: Loc.Instance.HomeLaunchSelectedTarget,
+            close: CloseDialog,
+            isPrimaryDanger: false,
+            cancelLabel: Loc.Instance.CommonCancel,
+            onPrimaryAsync: () => HandleDroppedPathsAsync(normalizedPaths)));
+    }
+
+    private void SwitchToPersistentInstaller()
+    {
+        ClearPendingHostInstallWarning();
+        TargetMode = HomeTargetMode.NewSandbox;
+        SelectedLifecycleMode = LifecycleMode.Persistent;
+        RequestBrowseInstallerFile?.Invoke();
+    }
+
+    private void ClearPendingHostInstallWarning()
+    {
+        PendingHostInstallWarningPath = null;
+        PendingHostInstallWarningMessage = null;
+        _pendingHostInstallAdditionalPaths = [];
+        _pendingHostInstallTargetSandboxId = null;
+        _pendingHostInstallLifecycleOverride = null;
+        OnPropertyChanged(nameof(HasHostInstallWarning));
+    }
+
+    private async Task EnqueueBatchedActivationAsync(
+        ActivationBatchKind kind,
+        IReadOnlyList<string> rawPaths,
+        CancellationToken cancellationToken)
+    {
+        if (rawPaths.Count == 0)
+        {
+            return;
+        }
+
+        if (ActivationBatchDelayMs <= 0)
+        {
+            await ExecuteActivationBatchCoreAsync(kind, rawPaths, cancellationToken);
+            return;
+        }
+
+        PendingActivationBatch batch;
+        CancellationTokenSource delayCts;
+        CancellationToken delayToken;
+        PendingActivationBatch? previousToFlush = null;
+
+        lock (_activationBatchSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (_pendingActivationBatch is { Sealed: false } existing)
+            {
+                if (existing.Kind == kind)
+                {
+                    batch = existing;
+                    CancellationTokenSource oldCts = batch.DelayCts;
+                    delayCts = new CancellationTokenSource();
+                    delayToken = delayCts.Token;
+                    batch.DelayCts = delayCts;
+                    oldCts.Cancel();
+                }
+                else
+                {
+                    existing.Sealed = true;
+                    existing.DelayCts.Cancel();
+                    previousToFlush = existing;
+
+                    delayCts = new CancellationTokenSource();
+                    delayToken = delayCts.Token;
+                    batch = new PendingActivationBatch { Kind = kind, DelayCts = delayCts };
+                    _pendingActivationBatch = batch;
+                }
+            }
+            else
+            {
+                delayCts = new CancellationTokenSource();
+                delayToken = delayCts.Token;
+                batch = new PendingActivationBatch { Kind = kind, DelayCts = delayCts };
+                _pendingActivationBatch = batch;
+            }
+
+            for (int i = 0; i < rawPaths.Count; i++)
+            {
+                string candidate = rawPaths[i];
+                if (!string.IsNullOrWhiteSpace(candidate) && batch.SeenPaths.Add(candidate))
+                {
+                    batch.Paths.Add(candidate);
+                }
+            }
+        }
+
+        if (previousToFlush is not null)
+        {
+            _ = ExecuteSealedBatchAsync(previousToFlush);
+        }
+
+        _ = FlushActivationBatchAfterDelayAsync(batch, delayCts, ActivationBatchDelayMs, delayToken);
+        await batch.Completion.Task.WaitAsync(cancellationToken);
+    }
+
+    private async Task FlushActivationBatchAfterDelayAsync(
+        PendingActivationBatch batch,
+        CancellationTokenSource delayCts,
+        int delayMs,
+        CancellationToken delayToken)
+    {
+        bool shouldExecute = false;
+        try
+        {
+            await Task.Delay(delayMs, delayToken);
+            lock (_activationBatchSync)
+            {
+                if (!_disposed && !batch.Sealed && ReferenceEquals(batch.DelayCts, delayCts))
+                {
+                    batch.Sealed = true;
+                    if (ReferenceEquals(_pendingActivationBatch, batch))
+                    {
+                        _pendingActivationBatch = null;
+                    }
+
+                    shouldExecute = true;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            lock (_activationBatchSync)
+            {
+                delayCts.Dispose();
+            }
+        }
+
+        if (shouldExecute)
+        {
+            await ExecuteSealedBatchAsync(batch);
+        }
+    }
+
+    private async Task ExecuteSealedBatchAsync(PendingActivationBatch batch)
+    {
+        try
+        {
+            await ExecuteActivationBatchCoreAsync(batch.Kind, batch.Paths, CancellationToken.None);
+            batch.Completion.TrySetResult();
+        }
+        catch (Exception ex)
+        {
+            batch.Completion.TrySetException(ex);
+        }
+    }
+
+    private async Task ExecuteActivationBatchCoreAsync(
+        ActivationBatchKind kind,
+        IReadOnlyList<string> rawPaths,
+        CancellationToken cancellationToken)
+    {
+        switch (kind)
+        {
+            case ActivationBatchKind.RunEphemeral:
+                await HandleDroppedPathsCoreAsync(
+                    rawPaths,
+                    targetSandboxId: null,
+                    lifecycleOverride: LifecycleMode.Ephemeral,
+                    cancellationToken);
+                break;
+
+            case ActivationBatchKind.RunPersistent:
+                await HandleDroppedPathsCoreAsync(
+                    rawPaths,
+                    targetSandboxId: null,
+                    lifecycleOverride: LifecycleMode.Persistent,
+                    cancellationToken);
+                break;
+
+            case ActivationBatchKind.Choose:
+                RunOnUiThread(() =>
+                {
+                    CurrentSection = NavigationSection.Home;
+                    PrepareChooseTargetDialog(rawPaths);
+                });
+                break;
+        }
+    }
+
+    private async Task CompleteOnboardingAsync(bool skipped)
+    {
+        _onboardingDismissedThisSession = true;
+        await Settings.WaitForPendingSaveAsync();
+
+        SandvisorGlobalSettings currentSettings = _lastState?.Settings
+            ?? new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot);
+        if (!currentSettings.OnboardingCompleted)
+        {
+            SandvisorGlobalSettings updated = currentSettings with { OnboardingCompleted = true };
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.UpdateSettings, Settings: updated));
+
+            if (!response.Success)
+            {
+                ShowErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            if (response.State is SandvisorStateDocument updatedState)
+            {
+                _lastState = updatedState;
+            }
+        }
+
+        IsOnboardingActive = false;
+        CurrentSection = NavigationSection.Home;
+        TargetMode = HomeTargetMode.NewSandbox;
+
+        await RefreshStateAsync();
+
+        if (!skipped)
+        {
+            ShowToast(Loc.Instance.OnboardingCompleteToastTitle, Loc.Instance.OnboardingCompleteToastBody);
+        }
+    }
+
+    private static bool ContainsSkipOnboardingActivationFlag(IReadOnlyList<string> args)
+    {
+        for (int i = 0; i < args.Count; i++)
+        {
+            string arg = args[i];
+            if (string.Equals(arg, "--choose", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--attach", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--run-ephemeral", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--run-persistent", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void CloseWizard()
+    {
+        IsWizardOpen = false;
+    }
+
+    private void ShowDialog(ModalDialogViewModel dialog)
+    {
+        RunOnUiThread(() =>
+        {
+            ActiveDialog = dialog;
+            OnPropertyChanged(nameof(HasHostInstallWarning));
+            RequestRestoreWindow?.Invoke();
+        });
+    }
+
+    private void CloseDialog()
+    {
+        RunOnUiThread(() =>
+        {
+            ActiveDialog = null;
+            OnPropertyChanged(nameof(HasHostInstallWarning));
+        });
+    }
+
+    private void ShowErrorDialog(string message)
+    {
+        ShowDialog(new ModalDialogViewModel(
+            kind: ModalDialogKind.Alert,
+            title: Loc.Instance.DialogErrorTitle,
+            message: message,
+            primaryLabel: Loc.Instance.DialogOk,
+            close: CloseDialog));
+    }
+
+    private void ShowToast(string title, string body)
+    {
+        ShowToast(title, body, isError: false);
+    }
+
+    private void ShowToast(string title, string body, bool isError)
+    {
+        RunOnUiThread(() =>
+        {
+            var toast = new NotificationToastItem(title, body, isError);
+            Notifications.Add(toast);
+            while (Notifications.Count > 4)
+            {
+                Notifications.RemoveAt(0);
+            }
+
+            _ = AutoDismissToastAsync(toast);
+        });
+    }
+
+    private async Task AutoDismissToastAsync(NotificationToastItem toast)
+    {
+        await Task.Delay(3400);
+        RunOnUiThread(() => Notifications.Remove(toast));
+    }
+
+    private static bool IsTemplateMaintenanceSession(RunningSandboxInfo launched)
+    {
+        return launched.UseFullDesktopRdp
+            || launched.State == SandboxInstanceState.Maintenance
+            || !string.IsNullOrWhiteSpace(launched.MaintenanceTemplateId);
+    }
+
+    private DeviceRedirectionSettings ResolveRedirectionSettings(RunningSandboxInfo launched)
+    {
+        if (IsTemplateMaintenanceSession(launched))
+        {
+            ClipboardMode templateClipboard = _lastState?.Settings.TemplateClipboardMode
+                ?? Settings.SelectedTemplateClipboard?.Value
+                ?? ClipboardMode.Bidirectional;
+            return new DeviceRedirectionSettings(Clipboard: templateClipboard);
+        }
+
+        ClipboardMode defaultClipboard = _lastState?.Settings.DefaultClipboardMode ?? ClipboardMode.Disabled;
+        if (_lastState is not null)
+        {
+            for (int i = 0; i < _lastState.Sandboxes.Count; i++)
+            {
+                if (string.Equals(_lastState.Sandboxes[i].Id, launched.SandboxId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return _lastState.Sandboxes[i].Redirection ?? new DeviceRedirectionSettings(Clipboard: defaultClipboard);
+                }
+            }
+        }
+
+        return new DeviceRedirectionSettings(Clipboard: defaultClipboard);
+    }
+
+    private LifecycleMode ResolveLifecycleForSandbox(string sandboxId)
+    {
+        if (_lastState is not null)
+        {
+            for (int i = 0; i < _lastState.Sandboxes.Count; i++)
+            {
+                if (string.Equals(_lastState.Sandboxes[i].Id, sandboxId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return _lastState.Sandboxes[i].LifecycleMode;
+                }
+            }
+        }
+
+        return SelectedLifecycleMode;
+    }
+
+    private void UpdateTemplateDropdown(SandvisorStateDocument state)
+    {
+        string? currentTemplateId = SelectedTemplateId;
+        List<TemplateOptionItem> deduped = TemplateOptionItem.BuildDeduplicatedList(state.Templates);
+
+        if (!TemplateOptionItem.ReconcileInPlace(TemplateOptions, deduped) && SelectedTemplateOption is not null)
+        {
+            return;
+        }
+
+        TemplateOptionItem? restored = TemplateOptions.Count > 0 ? TemplateOptions[0] : null;
+        if (currentTemplateId is not null)
+        {
+            for (int i = 0; i < TemplateOptions.Count; i++)
+            {
+                if (string.Equals(TemplateOptions[i].TemplateId, currentTemplateId, StringComparison.OrdinalIgnoreCase))
+                {
+                    restored = TemplateOptions[i];
+                    break;
+                }
+            }
+        }
+
+        if (!ReferenceEquals(SelectedTemplateOption, restored))
+        {
+            SelectedTemplateOption = restored;
+        }
+    }
+
+    private void RebuildHomeSandboxes(
+        SandvisorStateDocument state,
+        IReadOnlyList<RunningSandboxInfo> runningSandboxes)
+    {
+        Dictionary<string, SandboxProfile> profilesById = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < state.Sandboxes.Count; i++)
+        {
+            profilesById[state.Sandboxes[i].Id] = state.Sandboxes[i];
+        }
+
+        HashSet<string> runningIds = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < runningSandboxes.Count; i++)
+        {
+            runningIds.Add(runningSandboxes[i].SandboxId);
+        }
+
+        // Reconcile ExistingSandboxes IN PLACE so open dropdowns never flicker on 4s polling.
+        string? prevExistingId = SelectedExistingSandbox?.Id;
+        List<(SandboxProfile Profile, bool IsRunning, bool IsTemporary)> desiredExisting = [];
+        HashSet<string> addedExistingIds = new(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < runningSandboxes.Count; i++)
+        {
+            RunningSandboxInfo running = runningSandboxes[i];
+            if (running.State == SandboxInstanceState.Maintenance
+                || profilesById.ContainsKey(running.SandboxId)
+                || !addedExistingIds.Add(running.SandboxId))
+            {
+                continue;
+            }
+
+            SandboxProfile transient = SandboxesViewModel.CreateTransientDisplayProfile(running, state.Settings);
+            desiredExisting.Add((transient, true, true));
+        }
+
+        for (int i = 0; i < state.Sandboxes.Count; i++)
+        {
+            SandboxProfile p = state.Sandboxes[i];
+            if (!addedExistingIds.Add(p.Id))
+            {
+                continue;
+            }
+
+            desiredExisting.Add((p, runningIds.Contains(p.Id), false));
+        }
+
+        for (int i = ExistingSandboxes.Count - 1; i >= 0; i--)
+        {
+            if (!addedExistingIds.Contains(ExistingSandboxes[i].Id))
+            {
+                ExistingSandboxes.RemoveAt(i);
+            }
+        }
+
+        SandboxListItemViewModel? restoredExisting = null;
+        for (int i = 0; i < desiredExisting.Count; i++)
+        {
+            (SandboxProfile profile, bool isRunning, bool isTemp) = desiredExisting[i];
+            int existingIdx = FindExistingSandboxIndex(profile.Id);
+            SandboxListItemViewModel item;
+
+            if (existingIdx >= 0 && ExistingSandboxes[existingIdx].IsTemporaryEphemeral == isTemp)
+            {
+                item = ExistingSandboxes[existingIdx];
+                item.Profile = profile;
+                item.IsRunning = isRunning;
+                if (existingIdx != i)
+                {
+                    ExistingSandboxes.Move(existingIdx, i);
+                }
+            }
+            else
+            {
+                if (existingIdx >= 0)
+                {
+                    ExistingSandboxes.RemoveAt(existingIdx);
+                }
+
+                item = new SandboxListItemViewModel(profile, isRunning, isTemporaryEphemeral: isTemp);
+                ExistingSandboxes.Insert(i, item);
+            }
+
+            if (prevExistingId is not null
+                && string.Equals(item.Id, prevExistingId, StringComparison.OrdinalIgnoreCase))
+            {
+                restoredExisting = item;
+            }
+        }
+
+        SandboxListItemViewModel? nextExisting = restoredExisting ?? (ExistingSandboxes.Count > 0 ? ExistingSandboxes[0] : null);
+        if (!ReferenceEquals(SelectedExistingSandbox, nextExisting))
+        {
+            SelectedExistingSandbox = nextExisting;
+        }
+
+        if (TargetMode == HomeTargetMode.ExistingSandbox && ExistingSandboxes.Count == 0)
+        {
+            TargetMode = HomeTargetMode.NewSandbox;
+        }
+
+        OnPropertyChanged(nameof(HasExistingSandboxes));
+        OnPropertyChanged(nameof(HasNoExistingSandboxes));
+        OnPropertyChanged(nameof(HomeDropHeading));
+        OnPropertyChanged(nameof(HasSelectedExistingSummary));
+        OnPropertyChanged(nameof(SelectedExistingSandboxSummary));
+
+        // Reconcile flat HomeSandboxes list IN PLACE (running first, then pinned/persistent).
+        List<(string Id, string Name, LifecycleMode Lifecycle, NetworkIsolationMode NetMode, bool IsRunning, int Windows, long? DiskBytes, string BorderHex)> desiredHome = [];
+        HashSet<string> includedIds = new(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < runningSandboxes.Count; i++)
+        {
+            RunningSandboxInfo running = runningSandboxes[i];
+            if (running.State == SandboxInstanceState.Maintenance
+                || !includedIds.Add(running.SandboxId))
+            {
+                continue;
+            }
+
+            profilesById.TryGetValue(running.SandboxId, out SandboxProfile? profile);
+            NetworkIsolationMode netMode = profile?.Network?.Mode ?? running.NetworkMode;
+            long? diskSize = FileSizeHelper.TryReadFileSizeBytes(profile?.ActiveVhdxPath);
+            int trackedWindows = _railController.GetTrackedWindowCount(running.SandboxId);
+            int windowCount = Math.Max(running.ActiveWindowCount, trackedWindows);
+
+            desiredHome.Add((
+                running.SandboxId,
+                running.Name,
+                running.LifecycleMode,
+                netMode,
+                true,
+                windowCount,
+                diskSize,
+                running.BorderAccentHex));
+        }
+
+        for (int i = 0; i < state.Sandboxes.Count; i++)
+        {
+            SandboxProfile profile = state.Sandboxes[i];
+            if (!profile.PinnedOnHome && profile.LifecycleMode != LifecycleMode.Persistent)
+            {
+                continue;
+            }
+
+            if (!includedIds.Add(profile.Id))
+            {
+                continue;
+            }
+
+            long? diskSize = FileSizeHelper.TryReadFileSizeBytes(profile.ActiveVhdxPath);
+            desiredHome.Add((
+                profile.Id,
+                profile.Name,
+                profile.LifecycleMode,
+                profile.Network?.Mode ?? NetworkIsolationMode.InternetOnly,
+                false,
+                0,
+                diskSize,
+                profile.BorderAccentHex));
+        }
+
+        for (int i = HomeSandboxes.Count - 1; i >= 0; i--)
+        {
+            if (!includedIds.Contains(HomeSandboxes[i].SandboxId))
+            {
+                HomeSandboxes.RemoveAt(i);
+            }
+        }
+
+        for (int i = 0; i < desiredHome.Count; i++)
+        {
+            var entry = desiredHome[i];
+            SandboxBusyAction busyAction = Sandboxes.GetBusyAction(entry.Id);
+            int existingIdx = FindHomeSandboxIndex(entry.Id);
+            if (existingIdx >= 0)
+            {
+                HomeSandboxes[existingIdx].Update(
+                    entry.Name,
+                    entry.Lifecycle,
+                    entry.NetMode,
+                    entry.IsRunning,
+                    entry.Windows,
+                    entry.DiskBytes,
+                    entry.BorderHex);
+                HomeSandboxes[existingIdx].BusyAction = busyAction;
+                if (existingIdx != i)
+                {
+                    HomeSandboxes.Move(existingIdx, i);
+                }
+            }
+            else
+            {
+                var created = new HomeSandboxRowViewModel(
+                    entry.Id,
+                    entry.Name,
+                    entry.Lifecycle,
+                    entry.NetMode,
+                    entry.IsRunning,
+                    entry.Windows,
+                    entry.DiskBytes,
+                    entry.BorderHex)
+                {
+                    BusyAction = busyAction,
+                };
+                HomeSandboxes.Insert(i, created);
+            }
+        }
+
+        OnPropertyChanged(nameof(HasHomeSandboxes));
+        OnPropertyChanged(nameof(HasNoHomeSandboxes));
+    }
+
+    private int FindExistingSandboxIndex(string sandboxId)
+    {
+        for (int i = 0; i < ExistingSandboxes.Count; i++)
+        {
+            if (string.Equals(ExistingSandboxes[i].Id, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private int FindHomeSandboxIndex(string sandboxId)
+    {
+        for (int i = 0; i < HomeSandboxes.Count; i++)
+        {
+            if (string.Equals(HomeSandboxes[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private void OnBackendConnectionStateChanged(bool connected)
+    {
+        RunOnUiThread(() =>
+        {
+            IsServiceConnected = connected;
+            Settings.UpdateServiceConnection(connected);
+        });
+    }
+
+    private void OnRailWindowCountChanged(string sandboxId, int count)
+    {
+        RunOnUiThread(() =>
+        {
+            for (int i = 0; i < HomeSandboxes.Count; i++)
+            {
+                if (string.Equals(HomeSandboxes[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+                {
+                    HomeSandboxes[i].ActiveWindowCount = count;
+                    break;
+                }
+            }
+        });
+    }
+
+    private void OnRailSessionError(string sandboxId, string message)
+    {
+        RunOnUiThread(() =>
+        {
+            Activity.RecordClientEvent(
+                ActivityCategory.Sandbox,
+                ActivitySeverity.Error,
+                Loc.FormatApp("AppActivity.SessionError", sandboxId),
+                message,
+                sandboxId,
+                titleKey: "AppActivity.SessionError",
+                titleArgs: [sandboxId]);
+        });
+        ShowToast(sandboxId, message, isError: true);
+    }
+
+    private void OnRailSessionDisconnected(string sandboxId, int disconnectReason, int extendedDisconnectReason)
+    {
+        RunOnUiThread(() =>
+        {
+            Activity.RecordClientEvent(
+                ActivityCategory.Sandbox,
+                ActivitySeverity.Info,
+                Loc.FormatApp("AppActivity.DisplaySessionClosed", sandboxId),
+                null,
+                sandboxId,
+                titleKey: "AppActivity.DisplaySessionClosed",
+                titleArgs: [sandboxId]);
+            _ = HandleRailDisconnectedAsync(sandboxId, disconnectReason, extendedDisconnectReason);
+        });
+    }
+
+    private async Task HandleRailDisconnectedAsync(string sandboxId, int disconnectReason, int extendedDisconnectReason)
+    {
+        await RefreshStateAsync();
+
+        bool stillRunning = false;
+        for (int i = 0; i < _lastRunning.Count; i++)
+        {
+            if (string.Equals(_lastRunning[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                stillRunning = true;
+                break;
+            }
+        }
+
+        // When the user closes a Template Maintenance full-desktop window while the maintenance VM is still running,
+        // offer a clean one-click confirmation to seal and save the template immediately.
+        const string maintPrefix = "maint-";
+        if (sandboxId.StartsWith(maintPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            if (stillRunning)
+            {
+                string templateId = sandboxId[maintPrefix.Length..];
+                string templateName = templateId;
+                if (_lastState is not null)
+                {
+                    for (int i = 0; i < _lastState.Templates.Count; i++)
+                    {
+                        if (string.Equals(_lastState.Templates[i].Id, templateId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            templateName = _lastState.Templates[i].Name;
+                            break;
+                        }
+                    }
+                }
+
+                ShowDialog(new ModalDialogViewModel(
+                    kind: ModalDialogKind.Confirm,
+                    title: Loc.Instance.DialogMaintenanceClosedTitle,
+                    message: Loc.FormatApp("Dialog.MaintenanceClosedMessage", templateName),
+                    primaryLabel: Loc.Instance.DialogMaintenanceSealNow,
+                    close: CloseDialog,
+                    isPrimaryDanger: false,
+                    cancelLabel: Loc.Instance.DialogMaintenanceKeepRunning,
+                    onPrimaryAsync: () => Library.SealTemplateByIdAsync(templateId, templateName)));
+            }
+
+            return;
+        }
+
+        if (stillRunning && RailSessionManager.IsUnexpectedDisconnectReason(disconnectReason, extendedDisconnectReason))
+        {
+            string message = SandvisorLocalizer.Format("RailErr.DisconnectedUnexpectedly", disconnectReason);
+            Activity.RecordClientEvent(
+                ActivityCategory.Sandbox,
+                ActivitySeverity.Error,
+                Loc.FormatApp("AppActivity.SessionError", sandboxId),
+                message,
+                sandboxId,
+                titleKey: "AppActivity.SessionError",
+                titleArgs: [sandboxId]);
+            ShowToast(sandboxId, message, isError: true);
+        }
+    }
+
+    private static string FormatHomeNetworkName(NetworkIsolationMode mode)
+    {
+        return mode switch
+        {
+            NetworkIsolationMode.AirGapped => Loc.Instance.HomePrefOffline,
+            NetworkIsolationMode.InternetOnly => Loc.Instance.HomePrefInternetOnly,
+            NetworkIsolationMode.StandardNat => Loc.Instance.HomeCustomNetSummaryNat,
+            NetworkIsolationMode.Transparent => Loc.Instance.HomeCustomNetSummaryBridge,
+            _ => Loc.Instance.HomePrefInternetOnly,
+        };
+    }
+
+    private void OnThemeModeChanged()
+    {
+        RunOnUiThread(() =>
+        {
+            OnPropertyChanged(nameof(IsDarkTheme));
+            OnPropertyChanged(nameof(IsLightTheme));
+            Onboarding.NotifyThemeChanged();
+        });
+    }
+
+    private void OnToastPositionChanged()
+    {
+        RunOnUiThread(() =>
+        {
+            OnPropertyChanged(nameof(ToastHorizontalAlignment));
+            OnPropertyChanged(nameof(ToastVerticalAlignment));
+            OnPropertyChanged(nameof(ToastMargin));
+        });
+    }
+
+    private void OnAnimationsChanged()
+    {
+        RunOnUiThread(() =>
+        {
+            Inspector.IsAnimationEnabled = Settings.EnableAnimations;
+            OnPropertyChanged(nameof(EnableAnimations));
+        });
+    }
+
+    private void OnLanguageChanged()
+    {
+        RunOnUiThread(() =>
+        {
+            for (int i = 0; i < TemplateOptions.Count; i++)
+            {
+                TemplateOptions[i].RefreshLocalizedText();
+            }
+
+            for (int i = 0; i < ExistingSandboxes.Count; i++)
+            {
+                ExistingSandboxes[i].RefreshLocalizedText();
+            }
+
+            for (int i = 0; i < HomeSandboxes.Count; i++)
+            {
+                HomeSandboxes[i].RefreshLocalizedText();
+            }
+
+            for (int i = 0; i < HomeLaunchSteps.Count; i++)
+            {
+                HomeLaunchSteps[i].RefreshLocalizedText();
+            }
+
+            Sandboxes.RefreshLocalizedText();
+            Inspector.RefreshLocalizedText();
+            Library.RefreshLocalizedText();
+            Activity.RefreshLocalizedText();
+            Settings.RefreshLocalizedText();
+            NewSandboxWizard.RefreshLocalizedText();
+            Onboarding.RefreshLocalizedText();
+
+            OnPropertyChanged(nameof(CurrentPageTitle));
+            OnPropertyChanged(nameof(HomeDropHeading));
+            OnPropertyChanged(nameof(HomeCustomNetworkButtonLabel));
+            OnPropertyChanged(nameof(SelectedExistingSandboxSummary));
+            NotifySidebarStatusChanged();
+        });
+    }
+
+    private void OnChildActivityStatusChanged()
+    {
+        RunOnUiThread(() =>
+        {
+            for (int i = 0; i < HomeSandboxes.Count; i++)
+            {
+                HomeSandboxes[i].BusyAction = Sandboxes.GetBusyAction(HomeSandboxes[i].SandboxId);
+            }
+
+            NotifySidebarStatusChanged();
+        });
+    }
+
+    private void NotifySidebarStatusChanged()
+    {
+        OnPropertyChanged(nameof(IsSidebarStatusBusy));
+        OnPropertyChanged(nameof(HasSidebarJumpTarget));
+        OnPropertyChanged(nameof(HasNoSidebarJumpTarget));
+        OnPropertyChanged(nameof(IsStandbyDotOn));
+        OnPropertyChanged(nameof(IsStandbyDotBlue));
+        OnPropertyChanged(nameof(IsStandbyDotWarn));
+        OnPropertyChanged(nameof(IsStandbyDotOff));
+        OnPropertyChanged(nameof(StandbyStatusText));
+        OnPropertyChanged(nameof(StandbyTooltipText));
+    }
+
+    private static void RunOnUiThread(Action action)
+    {
+        if (Application.Current is null || Dispatcher.UIThread.CheckAccess())
+        {
+            action();
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(action);
+        }
+    }
+
+    private enum ActivationBatchKind
+    {
+        RunEphemeral,
+        RunPersistent,
+        Choose,
+    }
+
+    private sealed class PendingActivationBatch
+    {
+        public required ActivationBatchKind Kind { get; init; }
+
+        public List<string> Paths { get; } = [];
+
+        public HashSet<string> SeenPaths { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public required CancellationTokenSource DelayCts { get; set; }
+
+        public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool Sealed { get; set; }
+    }
+}

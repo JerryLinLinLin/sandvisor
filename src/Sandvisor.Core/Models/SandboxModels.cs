@@ -1,0 +1,351 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Sandvisor.Core.Models;
+
+public sealed class ResilientJsonStringEnumConverter<TEnum> : JsonConverter<TEnum>
+    where TEnum : struct, Enum
+{
+    public override TEnum Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            string? raw = reader.GetString();
+            if (!string.IsNullOrWhiteSpace(raw)
+                && Enum.TryParse<TEnum>(raw.Trim(), ignoreCase: true, out TEnum parsed)
+                && Enum.IsDefined(parsed))
+            {
+                return parsed;
+            }
+
+            return default;
+        }
+
+        if (reader.TokenType == JsonTokenType.Number)
+        {
+            if (reader.TryGetInt64(out long numericValue)
+                && Enum.TryParse<TEnum>(numericValue.ToString(CultureInfo.InvariantCulture), out TEnum parsed)
+                && Enum.IsDefined(parsed))
+            {
+                return parsed;
+            }
+
+            return default;
+        }
+
+        if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+        {
+            reader.Skip();
+        }
+
+        return default;
+    }
+
+    public override void Write(Utf8JsonWriter writer, TEnum value, JsonSerializerOptions options)
+    {
+        string? name = Enum.GetName(value);
+        writer.WriteStringValue(name ?? value.ToString());
+    }
+}
+
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<LifecycleMode>))]
+public enum LifecycleMode
+{
+    Ephemeral = 0,
+    Persistent = 1,
+}
+
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<NetworkIsolationMode>))]
+public enum NetworkIsolationMode
+{
+    AirGapped = 0,
+    InternetOnly = 1,
+    StandardNat = 2,
+    Transparent = 3,
+}
+
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<ClipboardMode>))]
+public enum ClipboardMode
+{
+    Disabled = 0,
+    HostToGuestOnly = 1,
+    Bidirectional = 2,
+}
+
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<GpuMode>))]
+public enum GpuMode
+{
+    Disabled = 0,
+    Default = 1,
+    SpecificDevice = 2,
+    MirrorAll = 3,
+}
+
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<SandboxInstanceState>))]
+public enum SandboxInstanceState
+{
+    Stopped = 0,
+    WarmStandby = 1,
+    Starting = 2,
+    Running = 3,
+    Draining = 4,
+    SavedState = 5,
+    Maintenance = 6,
+    Faulted = 7,
+}
+
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<ActivityCategory>))]
+public enum ActivityCategory
+{
+    System = 0,
+    Sandbox = 1,
+    Template = 2,
+    Image = 3,
+    Network = 4,
+    Standby = 5,
+}
+
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<ActivitySeverity>))]
+public enum ActivitySeverity
+{
+    Info = 0,
+    InProgress = 1,
+    Success = 2,
+    Warning = 3,
+    Error = 4,
+}
+
+public sealed record ActivityLogEntry(
+    long Id,
+    DateTimeOffset TimestampUtc,
+    ActivityCategory Category,
+    ActivitySeverity Severity,
+    string Title,
+    string? Detail = null,
+    string? TargetId = null,
+    bool IsInProgress = false,
+    string? TitleKey = null,
+    IReadOnlyList<string>? TitleArgs = null,
+    string? DetailKey = null,
+    IReadOnlyList<string>? DetailArgs = null,
+    string? DiagnosticTrace = null);
+
+public sealed record BuildStepProgress(
+    string StepKey,
+    string Label,
+    IReadOnlyList<string>? Args = null);
+
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<DropTargetKind>))]
+public enum DropTargetKind
+{
+    PortableExecutable = 0,
+    Installer = 1,
+    DocumentOrScript = 2,
+    Folder = 3,
+    HostInstalledExecutable = 4,
+}
+
+public sealed record SharedFolderRule(
+    string Id,
+    string HostPath,
+    string GuestMountPath,
+    bool ReadOnly,
+    bool UseSingleCopy = false);
+
+public sealed record NetworkWhitelistRule(
+    string Id,
+    string Description,
+    string RemoteAddressPrefix,
+    string Protocol,
+    string RemotePorts);
+
+public sealed record PortMappingRule(
+    string Protocol,
+    ushort InternalPort,
+    ushort ExternalPort);
+
+public sealed record NetworkProfileConfig(
+    NetworkIsolationMode Mode,
+    string? ExternalAdapterName = null,
+    IReadOnlyList<NetworkWhitelistRule>? WhitelistRules = null,
+    IReadOnlyList<PortMappingRule>? PortMappings = null);
+
+public sealed record GpuSettings(
+    GpuMode Mode,
+    string? DeviceInterfacePath = null,
+    bool EnableHostDriverStore = true);
+
+public sealed record DeviceRedirectionSettings(
+    ClipboardMode Clipboard = ClipboardMode.Disabled,
+    bool RedirectAudioOutput = true,
+    bool RedirectMicrophone = false,
+    bool RedirectPrinters = false,
+    bool RedirectComPorts = false);
+
+public sealed record ResourceQuotaSettings(
+    int ProcessorCount = 4,
+    int MemoryLimitMb = 4096,
+    bool AllowMemoryOvercommit = true,
+    bool EnableColdDiscardHint = true);
+
+public sealed record BaseImageRecord(
+    string Id,
+    string Name,
+    string EditionName,
+    string VhdxPath,
+    long VirtualSizeBytes,
+    long FileSizeBytes,
+    string GuestUsername,
+    string ProtectedPasswordBase64,
+    DateTimeOffset CreatedAtUtc,
+    string? GuestAgentExecutablePath = null,
+    string? GuestAgentServiceName = null);
+
+public sealed record SoftwareTemplateRecord(
+    string Id,
+    string Name,
+    string Description,
+    string BaseImageId,
+    string VhdxPath,
+    IReadOnlyList<string> InstalledSoftware,
+    bool IsSealedReadOnly,
+    DateTimeOffset CreatedAtUtc,
+    DateTimeOffset UpdatedAtUtc);
+
+public sealed record SnapshotRecord(
+    string Id,
+    string Name,
+    string FrozenVhdxPath,
+    DateTimeOffset CreatedAtUtc);
+
+public sealed record SandboxProfile(
+    string Id,
+    string Name,
+    string TemplateId,
+    LifecycleMode LifecycleMode,
+    string ActiveVhdxPath,
+    string? SavedStateFilePath,
+    ResourceQuotaSettings Resources,
+    GpuSettings Gpu,
+    NetworkProfileConfig Network,
+    DeviceRedirectionSettings Redirection,
+    IReadOnlyList<SharedFolderRule> SharedFolders,
+    IReadOnlyList<SnapshotRecord> Snapshots,
+    string BorderAccentHex,
+    bool PinnedOnHome,
+    DateTimeOffset CreatedAtUtc,
+    DateTimeOffset LastUsedAtUtc,
+    bool? EnableBehaviorMonitoring = null);
+
+public sealed record GuestLaunchDescriptor(
+    string? ExecutablePath = null,
+    string? FilePath = null,
+    string? WorkingDirectory = null,
+    string? Arguments = null);
+
+public sealed record RunningSandboxInfo(
+    string SandboxId,
+    string ComputeSystemId,
+    string Name,
+    LifecycleMode LifecycleMode,
+    SandboxInstanceState State,
+    int ActiveWindowCount,
+    int ActiveProcessCount,
+    int LocalRdpTunnelPort,
+    string BorderAccentHex,
+    string? GuestUsername,
+    string? ProtectedPasswordBase64,
+    DateTimeOffset StartedAtUtc,
+    GuestLaunchDescriptor? LaunchCommand = null,
+    bool UseFullDesktopRdp = false,
+    NetworkIsolationMode NetworkMode = NetworkIsolationMode.InternetOnly,
+    string? MaintenanceTemplateId = null,
+    string? TemplateId = null,
+    bool CanSaveState = false,
+    string? GuestAgentExecutablePath = null,
+    bool HasPlan9Device = false,
+    bool IsTelemetryEnabled = true,
+    NetworkProfileConfig? EffectiveNetwork = null,
+    IReadOnlyList<SharedFolderRule>? ActiveSharedFolders = null);
+
+public sealed record WarmStandbyStatus(
+    bool Enabled,
+    bool Ready,
+    string? TemplateId,
+    string? TemplateName,
+    string? ComputeSystemId,
+    int EstimatedMemoryMb);
+
+public sealed record HostGpuDeviceInfo(
+    string Name,
+    string DeviceInterfacePath,
+    string? DriverStoreFolderPath);
+
+public sealed record IsoEditionInfo(
+    int ImageIndex,
+    string ImageName,
+    long ImageSizeBytes,
+    bool IsSupportedForRail);
+
+public sealed record SandvisorGlobalSettings(
+    string DataRootPath,
+    bool EnableWarmStandby = true,
+    string? DefaultTemplateId = null,
+    LifecycleMode DefaultLifecycleMode = LifecycleMode.Ephemeral,
+    NetworkIsolationMode DefaultNetworkMode = NetworkIsolationMode.InternetOnly,
+    string DefaultBorderAccentHex = "#0066CC",
+    bool ClassicContextMenuInstalled = false,
+    bool ModernContextMenuInstalled = false,
+    int ProcessExitGracePeriodSeconds = 30,
+    string UiLanguage = "auto",
+    string UiTheme = "system",
+    int DefaultProcessorCount = 4,
+    int DefaultMemoryLimitMb = 4096,
+    GpuMode DefaultGpuMode = GpuMode.Default,
+    ClipboardMode DefaultClipboardMode = ClipboardMode.Disabled,
+    bool OnboardingCompleted = false,
+    string DefaultDropLocation = "downloads",
+    NetworkProfileConfig? DefaultCustomNetworkProfile = null,
+    string ToastPosition = "bottom-right",
+    string LogLevel = "standard",
+    bool EnableAnimations = true,
+    int TemplateProcessorCount = 4,
+    int TemplateMemoryLimitMb = 4096,
+    GpuMode TemplateGpuMode = GpuMode.Default,
+    NetworkIsolationMode TemplateNetworkMode = NetworkIsolationMode.InternetOnly,
+    ClipboardMode TemplateClipboardMode = ClipboardMode.Bidirectional,
+    bool EnableBehaviorMonitoring = true,
+    int MaxTelemetryStorageMb = 1024,
+    NetworkProfileConfig? TemplateCustomNetworkProfile = null);
+
+public sealed record SandvisorStateDocument(
+    int SchemaVersion,
+    SandvisorGlobalSettings Settings,
+    IReadOnlyList<BaseImageRecord> BaseImages,
+    IReadOnlyList<SoftwareTemplateRecord> Templates,
+    IReadOnlyList<SandboxProfile> Sandboxes);
+
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    WriteIndented = true,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    UseStringEnumConverter = true)]
+[JsonSerializable(typeof(SandvisorStateDocument))]
+[JsonSerializable(typeof(SandvisorGlobalSettings))]
+[JsonSerializable(typeof(BaseImageRecord))]
+[JsonSerializable(typeof(SoftwareTemplateRecord))]
+[JsonSerializable(typeof(SandboxProfile))]
+[JsonSerializable(typeof(GuestLaunchDescriptor))]
+[JsonSerializable(typeof(RunningSandboxInfo))]
+[JsonSerializable(typeof(WarmStandbyStatus))]
+[JsonSerializable(typeof(HostGpuDeviceInfo))]
+[JsonSerializable(typeof(IsoEditionInfo))]
+[JsonSerializable(typeof(ActivityLogEntry))]
+[JsonSerializable(typeof(IReadOnlyList<ActivityLogEntry>))]
+[JsonSerializable(typeof(BuildStepProgress))]
+[JsonSerializable(typeof(IReadOnlyList<BuildStepProgress>))]
+[JsonSerializable(typeof(IReadOnlyList<HostGpuDeviceInfo>))]
+[JsonSerializable(typeof(IReadOnlyList<IsoEditionInfo>))]
+[JsonSerializable(typeof(IReadOnlyList<RunningSandboxInfo>))]
+public sealed partial class SandvisorStateJsonContext : JsonSerializerContext;

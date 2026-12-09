@@ -1,0 +1,4105 @@
+using System.Diagnostics;
+using System.IO.Compression;
+using System.IO.Pipes;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.App.Services;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
+using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Storage;
+using Sandvisor.Core.Virtualization;
+using Sandvisor.GuestAgent;
+using Sandvisor.GuestAgent.Services;
+using Sandvisor.GuestAgent.WinFsp;
+using Sandvisor.Service.Ipc;
+using Sandvisor.Service.Orchestration;
+using Xunit;
+
+namespace Sandvisor.Tests.Integration;
+
+public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposable
+{
+    private const ulong TestVhdxVirtualSizeBytes = 16UL * 1024 * 1024;
+    private const uint TestVhdxBlockSizeBytes = 1 * 1024 * 1024;
+
+    private readonly string _tempRoot;
+    private readonly string _dataRoot;
+    private readonly string _clientOfflineRoot;
+    private readonly string _pipeName;
+    private readonly string _originalLanguage;
+
+    private readonly SandvisorConfigStore _configStore;
+    private readonly VhdxManager _vhdxManager;
+    private readonly SandboxOrchestrator _orchestrator;
+    private readonly NamedPipeIpcServer _ipcServer;
+    private readonly NamedPipeBackendClient _client;
+
+    public ServiceOrchestratorIntegrationTests()
+    {
+        _originalLanguage = SandvisorLocalizer.ConfiguredLanguage;
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorServiceTests_{Guid.NewGuid():N}");
+        _dataRoot = Path.Combine(_tempRoot, "data-root");
+        _clientOfflineRoot = Path.Combine(_tempRoot, "client-offline");
+        _pipeName = $"Sandvisor.Test.{Guid.NewGuid():N}";
+
+        Directory.CreateDirectory(_dataRoot);
+        Directory.CreateDirectory(_clientOfflineRoot);
+
+        _configStore = new SandvisorConfigStore(_dataRoot);
+        _vhdxManager = new VhdxManager();
+        var baseImageBuilder = new BaseImageBuilder(_vhdxManager);
+        var hcsComputeManager = new HcsComputeManager();
+        var hcnNetworkManager = new HcnNetworkManager();
+        var warmStandbyPool = new WarmStandbyPool(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager);
+
+        _orchestrator = new SandboxOrchestrator(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager,
+            baseImageBuilder,
+            warmStandbyPool,
+            ownsDependencies: true);
+
+        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        _ipcServer = new NamedPipeIpcServer(_orchestrator, _pipeName, allowedUserSid: currentUserSid);
+        _client = new NamedPipeBackendClient(_pipeName, _clientOfflineRoot);
+    }
+
+    [Fact]
+    public async Task GetStatusAndUpdateSettingsPersistAcrossNamedPipeCalls()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+
+        IpcResponse statusResponse = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+            ct);
+
+        Assert.True(statusResponse.Success, statusResponse.ErrorMessage);
+        Assert.True(_client.IsServiceConnected);
+        Assert.NotNull(statusResponse.State);
+        Assert.Empty(statusResponse.State.BaseImages);
+        Assert.Empty(statusResponse.State.Templates);
+        Assert.Empty(statusResponse.State.Sandboxes);
+        Assert.NotNull(statusResponse.RunningSandboxes);
+        Assert.Empty(statusResponse.RunningSandboxes);
+        Assert.NotNull(statusResponse.HostGpus);
+        Assert.Equal("downloads", statusResponse.State.Settings.DefaultDropLocation);
+        Assert.Equal("bottom-right", statusResponse.State.Settings.ToastPosition);
+        Assert.Equal("standard", statusResponse.State.Settings.LogLevel);
+        Assert.True(statusResponse.State.Settings.EnableAnimations);
+        Assert.Equal(4, statusResponse.State.Settings.TemplateProcessorCount);
+        Assert.Equal(4096, statusResponse.State.Settings.TemplateMemoryLimitMb);
+        Assert.Equal(GpuMode.Default, statusResponse.State.Settings.TemplateGpuMode);
+        Assert.Equal(NetworkIsolationMode.InternetOnly, statusResponse.State.Settings.TemplateNetworkMode);
+        Assert.Equal(ClipboardMode.Disabled, statusResponse.State.Settings.DefaultClipboardMode);
+        Assert.Equal(ClipboardMode.Bidirectional, statusResponse.State.Settings.TemplateClipboardMode);
+        Assert.Equal(30, statusResponse.State.Settings.ProcessExitGracePeriodSeconds);
+        Assert.True(statusResponse.State.Settings.EnableBehaviorMonitoring);
+        Assert.False(_orchestrator.ActivityLog.IsDebugEnabled);
+
+        SandvisorGlobalSettings updatedSettings = statusResponse.State.Settings with
+        {
+            UiLanguage = SandvisorLocalizer.SimplifiedChineseLanguageCode,
+            UiTheme = "dark",
+            EnableWarmStandby = false,
+            DefaultDropLocation = "desktop",
+            ToastPosition = "top-right",
+            LogLevel = "debug",
+            EnableAnimations = false,
+            TemplateProcessorCount = 6,
+            TemplateMemoryLimitMb = 8192,
+            TemplateGpuMode = GpuMode.MirrorAll,
+            TemplateNetworkMode = NetworkIsolationMode.AirGapped,
+            TemplateClipboardMode = ClipboardMode.HostToGuestOnly,
+            EnableBehaviorMonitoring = false,
+        };
+
+        IpcResponse updateResponse = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.UpdateSettings, Settings: updatedSettings),
+            ct);
+
+        Assert.True(updateResponse.Success, updateResponse.ErrorMessage);
+        Assert.True(_client.IsServiceConnected);
+        Assert.NotNull(updateResponse.State);
+        Assert.Equal("zh-CN", updateResponse.State.Settings.UiLanguage);
+        Assert.Equal("dark", updateResponse.State.Settings.UiTheme);
+        Assert.False(updateResponse.State.Settings.EnableWarmStandby);
+        Assert.Equal("desktop", updateResponse.State.Settings.DefaultDropLocation);
+        Assert.Equal("top-right", updateResponse.State.Settings.ToastPosition);
+        Assert.Equal("debug", updateResponse.State.Settings.LogLevel);
+        Assert.False(updateResponse.State.Settings.EnableAnimations);
+        Assert.Equal(6, updateResponse.State.Settings.TemplateProcessorCount);
+        Assert.Equal(8192, updateResponse.State.Settings.TemplateMemoryLimitMb);
+        Assert.Equal(GpuMode.MirrorAll, updateResponse.State.Settings.TemplateGpuMode);
+        Assert.Equal(NetworkIsolationMode.AirGapped, updateResponse.State.Settings.TemplateNetworkMode);
+        Assert.Equal(ClipboardMode.HostToGuestOnly, updateResponse.State.Settings.TemplateClipboardMode);
+        Assert.False(updateResponse.State.Settings.EnableBehaviorMonitoring);
+        Assert.True(_orchestrator.ActivityLog.IsDebugEnabled);
+
+        // Verify persistence across both another Named Pipe read and a fresh disk reload.
+        IpcResponse reReadResponse = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+            ct);
+
+        Assert.True(reReadResponse.Success, reReadResponse.ErrorMessage);
+        Assert.NotNull(reReadResponse.State);
+        Assert.Equal("zh-CN", reReadResponse.State.Settings.UiLanguage);
+        Assert.Equal("dark", reReadResponse.State.Settings.UiTheme);
+        Assert.False(reReadResponse.State.Settings.EnableWarmStandby);
+        Assert.Equal("desktop", reReadResponse.State.Settings.DefaultDropLocation);
+        Assert.Equal("top-right", reReadResponse.State.Settings.ToastPosition);
+        Assert.Equal("debug", reReadResponse.State.Settings.LogLevel);
+        Assert.False(reReadResponse.State.Settings.EnableAnimations);
+        Assert.Equal(6, reReadResponse.State.Settings.TemplateProcessorCount);
+        Assert.Equal(8192, reReadResponse.State.Settings.TemplateMemoryLimitMb);
+        Assert.Equal(GpuMode.MirrorAll, reReadResponse.State.Settings.TemplateGpuMode);
+        Assert.Equal(NetworkIsolationMode.AirGapped, reReadResponse.State.Settings.TemplateNetworkMode);
+        Assert.Equal(ClipboardMode.HostToGuestOnly, reReadResponse.State.Settings.TemplateClipboardMode);
+        Assert.False(reReadResponse.State.Settings.EnableBehaviorMonitoring);
+
+        SandvisorStateDocument diskState = await _configStore.ReloadAsync(ct);
+        Assert.Equal("zh-CN", diskState.Settings.UiLanguage);
+        Assert.Equal("dark", diskState.Settings.UiTheme);
+        Assert.False(diskState.Settings.EnableWarmStandby);
+        Assert.Equal("desktop", diskState.Settings.DefaultDropLocation);
+        Assert.Equal("top-right", diskState.Settings.ToastPosition);
+        Assert.Equal("debug", diskState.Settings.LogLevel);
+        Assert.False(diskState.Settings.EnableAnimations);
+        Assert.Equal(6, diskState.Settings.TemplateProcessorCount);
+        Assert.Equal(8192, diskState.Settings.TemplateMemoryLimitMb);
+        Assert.Equal(GpuMode.MirrorAll, diskState.Settings.TemplateGpuMode);
+        Assert.Equal(NetworkIsolationMode.AirGapped, diskState.Settings.TemplateNetworkMode);
+        Assert.Equal(ClipboardMode.HostToGuestOnly, diskState.Settings.TemplateClipboardMode);
+        Assert.False(diskState.Settings.EnableBehaviorMonitoring);
+
+        // Toggle EnableBehaviorMonitoring back to true and confirm persistence across IPC and disk reload.
+        IpcResponse reEnableMonitoringResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.UpdateSettings,
+                Settings: diskState.Settings with { EnableBehaviorMonitoring = true }),
+            ct);
+        Assert.True(reEnableMonitoringResp.Success, reEnableMonitoringResp.ErrorMessage);
+        Assert.NotNull(reEnableMonitoringResp.State);
+        Assert.True(reEnableMonitoringResp.State.Settings.EnableBehaviorMonitoring);
+
+        SandvisorStateDocument reloadedMonitoringState = await _configStore.ReloadAsync(ct);
+        Assert.True(reloadedMonitoringState.Settings.EnableBehaviorMonitoring);
+    }
+
+    [Fact]
+    public async Task NamedPipeStorageLifecycleManagesVhdxChainSnapshotsDeleteMergeCompactionAndGuards()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        await DisableWarmStandbyAsync(ct);
+
+        // 1. Seed a real dynamic base VHDX and register it in SandvisorConfigStore.
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-win11-pro", "Windows 11 Pro Test Base", ct);
+
+        // 2. Create two templates derived from the base image.
+        SoftwareTemplateRecord unsealedTemplate = await CreateTemplateViaPipeAsync("Dev Tools Template", baseImage.Id, ct);
+        SoftwareTemplateRecord alternateDraft = await CreateTemplateViaPipeAsync("Clean Alt Template", baseImage.Id, ct);
+
+        Assert.True(File.Exists(unsealedTemplate.VhdxPath));
+        Assert.Equal(
+            Path.GetFullPath(baseImage.VhdxPath),
+            _vhdxManager.GetParentPath(unsealedTemplate.VhdxPath),
+            StringComparer.OrdinalIgnoreCase);
+
+        // 2b. Creating a persistent sandbox against an unsealed draft template must be strictly rejected.
+        IpcResponse blockedUnsealedResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpsertSandbox,
+                Profile: new SandboxProfile(
+                    Id: "sbx-unsealed-reject",
+                    Name: "Rejected Sandbox",
+                    TemplateId: unsealedTemplate.Id,
+                    LifecycleMode: LifecycleMode.Persistent,
+                    ActiveVhdxPath: string.Empty,
+                    SavedStateFilePath: null,
+                    Resources: new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 2048),
+                    Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+                    Network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+                    Redirection: new DeviceRedirectionSettings(),
+                    SharedFolders: [],
+                    Snapshots: [],
+                    BorderAccentHex: "#0066CC",
+                    PinnedOnHome: false,
+                    CreatedAtUtc: DateTimeOffset.UtcNow,
+                    LastUsedAtUtc: DateTimeOffset.UtcNow),
+                ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+            ct);
+        Assert.False(blockedUnsealedResp.Success);
+        Assert.Contains("Finalize", blockedUnsealedResp.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        // Finalize both templates before creating sandboxes from them.
+        SoftwareTemplateRecord template = await SealTemplateViaPipeAsync(unsealedTemplate.Id, ct);
+        SoftwareTemplateRecord alternateTemplate = await SealTemplateViaPipeAsync(alternateDraft.Id, ct);
+
+        // 3. DeleteBaseImage must refuse deletion while dependent templates exist.
+        IpcResponse blockedDeleteBaseResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.DeleteBaseImage,
+                BaseImageId: baseImage.Id),
+            ct);
+
+        Assert.False(blockedDeleteBaseResp.Success);
+        Assert.False(string.IsNullOrWhiteSpace(blockedDeleteBaseResp.ErrorMessage));
+        Assert.True(File.Exists(baseImage.VhdxPath));
+
+        // 4. UpsertSandbox over Named Pipe -> verify real 3-level VHDX chain created.
+        SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync("sbx-persist-01", "Persistent Workspace", template.Id, ct);
+        Assert.True(File.Exists(sandbox.ActiveVhdxPath));
+
+        IReadOnlyList<string> threeLevelChain = _vhdxManager.ResolveParentChain(sandbox.ActiveVhdxPath);
+        Assert.Equal(3, threeLevelChain.Count);
+        Assert.Equal(Path.GetFullPath(sandbox.ActiveVhdxPath), threeLevelChain[0], StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(Path.GetFullPath(template.VhdxPath), threeLevelChain[1], StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(Path.GetFullPath(baseImage.VhdxPath), threeLevelChain[2], StringComparer.OrdinalIgnoreCase);
+
+        // 5. Create two snapshots (snap1 -> snap2 -> active).
+        SnapshotRecord snap1 = await CreateSnapshotViaPipeAsync(sandbox.Id, "Clean Baseline", ct);
+        Assert.Equal(4, _vhdxManager.ResolveParentChain(sandbox.ActiveVhdxPath).Count);
+
+        SnapshotRecord snap2 = await CreateSnapshotViaPipeAsync(sandbox.Id, "After Experiment", ct);
+        Assert.Equal(5, _vhdxManager.ResolveParentChain(sandbox.ActiveVhdxPath).Count);
+
+        // 6. DeleteSnapshot must refuse deleting snap1 while snap2 depends on it.
+        IpcResponse blockedDeleteSnap1 = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.DeleteSnapshot,
+                SandboxId: sandbox.Id,
+                SnapshotId: snap1.Id),
+            ct);
+        Assert.False(blockedDeleteSnap1.Success);
+        Assert.Contains(snap2.Name, blockedDeleteSnap1.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.True(File.Exists(snap1.FrozenVhdxPath));
+
+        // 7. Rollback to snap1 -> active now derives from snap1; snap2 is now an orphaned branch.
+        IpcResponse rollbackResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.RollbackSnapshot,
+                SandboxId: sandbox.Id,
+                SnapshotId: snap1.Id),
+            ct);
+        Assert.True(rollbackResp.Success, rollbackResp.ErrorMessage);
+        Assert.Equal(4, _vhdxManager.ResolveParentChain(sandbox.ActiveVhdxPath).Count);
+
+        // 8. DeleteSnapshot on orphaned branch snap2 deletes the file and removes metadata cleanly.
+        IpcResponse deleteOrphanSnap2 = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.DeleteSnapshot,
+                SandboxId: sandbox.Id,
+                SnapshotId: snap2.Id),
+            ct);
+        Assert.True(deleteOrphanSnap2.Success, deleteOrphanSnap2.ErrorMessage);
+        Assert.False(File.Exists(snap2.FrozenVhdxPath));
+        Assert.NotNull(deleteOrphanSnap2.Sandbox);
+        Assert.Single(deleteOrphanSnap2.Sandbox.Snapshots);
+
+        // 9. Switching TemplateId while snap1 still exists must be blocked to avoid corrupting VHDX parent chain.
+        IpcResponse blockedSwitchTemplate = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpsertSandbox,
+                Profile: deleteOrphanSnap2.Sandbox with { TemplateId = alternateTemplate.Id }),
+            ct);
+        Assert.False(blockedSwitchTemplate.Success);
+        Assert.Contains("snapshot", blockedSwitchTemplate.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        // 10. Create another snapshot (snap3 on top of snap1) and delete snap3 (direct parent of active.vhdx,
+        //     whose own parent is snap1 in snapshots/) -> verifies virtdisk.dll MergeIntoParent across directories.
+        SnapshotRecord snap3 = await CreateSnapshotViaPipeAsync(sandbox.Id, "Nested Snapshot", ct);
+        Assert.Equal(5, _vhdxManager.ResolveParentChain(sandbox.ActiveVhdxPath).Count);
+
+        IpcResponse deleteNestedDirectParentSnap3 = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.DeleteSnapshot,
+                SandboxId: sandbox.Id,
+                SnapshotId: snap3.Id),
+            ct);
+        Assert.True(deleteNestedDirectParentSnap3.Success, deleteNestedDirectParentSnap3.ErrorMessage);
+        Assert.False(File.Exists(snap3.FrozenVhdxPath));
+        IReadOnlyList<string> chainAfterSnap3Merge = _vhdxManager.ResolveParentChain(sandbox.ActiveVhdxPath);
+        Assert.Equal(4, chainAfterSnap3Merge.Count);
+        Assert.Equal(Path.GetFullPath(snap1.FrozenVhdxPath), chainAfterSnap3Merge[1], StringComparer.OrdinalIgnoreCase);
+
+        // 11. DeleteSnapshot on snap1 (now direct parent of active.vhdx) merges active into snap1 via virtdisk.dll!
+        IpcResponse deleteDirectParentSnap1 = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.DeleteSnapshot,
+                SandboxId: sandbox.Id,
+                SnapshotId: snap1.Id),
+            ct);
+        Assert.True(deleteDirectParentSnap1.Success, deleteDirectParentSnap1.ErrorMessage);
+        Assert.False(File.Exists(snap1.FrozenVhdxPath));
+        Assert.True(File.Exists(sandbox.ActiveVhdxPath));
+        Assert.NotNull(deleteDirectParentSnap1.Sandbox);
+        Assert.Empty(deleteDirectParentSnap1.Sandbox.Snapshots);
+
+        IReadOnlyList<string> mergedChain = _vhdxManager.ResolveParentChain(sandbox.ActiveVhdxPath);
+        Assert.Equal(3, mergedChain.Count);
+        Assert.Equal(Path.GetFullPath(sandbox.ActiveVhdxPath), mergedChain[0], StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(Path.GetFullPath(template.VhdxPath), mergedChain[1], StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(Path.GetFullPath(baseImage.VhdxPath), mergedChain[2], StringComparer.OrdinalIgnoreCase);
+
+        // 12. Now that snapshots are gone, switching TemplateId while stopped safely rebuilds active.vhdx.
+        IpcResponse switchTemplateResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpsertSandbox,
+                Profile: deleteDirectParentSnap1.Sandbox with { TemplateId = alternateTemplate.Id }),
+            ct);
+        Assert.True(switchTemplateResp.Success, switchTemplateResp.ErrorMessage);
+        IReadOnlyList<string> retargetedChain = _vhdxManager.ResolveParentChain(sandbox.ActiveVhdxPath);
+        Assert.Equal(3, retargetedChain.Count);
+        Assert.Equal(Path.GetFullPath(alternateTemplate.VhdxPath), retargetedChain[1], StringComparer.OrdinalIgnoreCase);
+
+        // 12b. CloneTemplate: cloning a finalized template while a persistent sandbox depends on it
+        //      creates an independent editable sibling VHDX deriving directly from baseImage.
+        IpcResponse cloneResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.CloneTemplate,
+                TemplateId: alternateTemplate.Id,
+                ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+            ct);
+        Assert.True(cloneResp.Success, cloneResp.ErrorMessage);
+        Assert.NotNull(cloneResp.Template);
+        SoftwareTemplateRecord clonedTemplate = cloneResp.Template;
+        Assert.False(clonedTemplate.IsSealedReadOnly);
+        Assert.Equal($"{alternateTemplate.Name} (Copy)", clonedTemplate.Name);
+        Assert.True(File.Exists(clonedTemplate.VhdxPath));
+        Assert.Equal(0, (int)(File.GetAttributes(clonedTemplate.VhdxPath) & FileAttributes.ReadOnly));
+
+        IReadOnlyList<string> cloneChain = _vhdxManager.ResolveParentChain(clonedTemplate.VhdxPath);
+        Assert.Equal(2, cloneChain.Count);
+        Assert.Equal(Path.GetFullPath(clonedTemplate.VhdxPath), cloneChain[0], StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(Path.GetFullPath(baseImage.VhdxPath), cloneChain[1], StringComparer.OrdinalIgnoreCase);
+
+        // Finalizing the cloned template locks it read-only cleanly while leaving the source template untouched.
+        SoftwareTemplateRecord sealedClone = await SealTemplateViaPipeAsync(clonedTemplate.Id, ct);
+        Assert.True(sealedClone.IsSealedReadOnly);
+        Assert.True((File.GetAttributes(sealedClone.VhdxPath) & FileAttributes.ReadOnly) != 0);
+
+        // 13. CompactSandboxDisk deletes stale SavedStateFilePath before invoking offline VHDX compaction.
+        string fakeSavedStatePath = Path.Combine(_configStore.SandboxesDirectory, sandbox.Id, "saved-state.vmrs");
+        await File.WriteAllBytesAsync(fakeSavedStatePath, [1, 2, 3, 4], ct);
+        await _configStore.UpdateSandboxAsync(
+            sandbox.Id,
+            p => p with { SavedStateFilePath = fakeSavedStatePath },
+            ct);
+
+        IpcResponse compactResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.CompactSandboxDisk,
+                SandboxId: sandbox.Id),
+            ct);
+
+        // Stale saved state must always be purged prior to AttachVirtualDisk/CompactVirtualDisk.
+        Assert.False(File.Exists(fakeSavedStatePath));
+        SandboxProfile? profileAfterCompact = await _configStore.GetSandboxAsync(sandbox.Id, ct);
+        Assert.NotNull(profileAfterCompact);
+        Assert.Null(profileAfterCompact.SavedStateFilePath);
+
+        if (HostEnvironmentService.IsRunningElevated())
+        {
+            Assert.True(compactResp.Success, compactResp.ErrorMessage);
+        }
+        else if (!compactResp.Success)
+        {
+            Assert.Contains("privilege", compactResp.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 14. Clean up sandbox -> original templates -> verify cloned template remains 100% intact -> clean up clone & base image.
+        IpcResponse deleteSandboxResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.DeleteSandbox, SandboxId: sandbox.Id),
+            ct);
+        Assert.True(deleteSandboxResp.Success, deleteSandboxResp.ErrorMessage);
+        Assert.False(File.Exists(sandbox.ActiveVhdxPath));
+
+        IpcResponse deleteTpl1 = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.DeleteTemplate, TemplateId: template.Id),
+            ct);
+        Assert.True(deleteTpl1.Success, deleteTpl1.ErrorMessage);
+
+        IpcResponse deleteTpl2 = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.DeleteTemplate, TemplateId: alternateTemplate.Id),
+            ct);
+        Assert.True(deleteTpl2.Success, deleteTpl2.ErrorMessage);
+        Assert.False(File.Exists(alternateTemplate.VhdxPath));
+
+        // Deleting the source template must leave the independent cloned template intact and readable.
+        Assert.True(File.Exists(sealedClone.VhdxPath));
+        IReadOnlyList<string> survivingCloneChain = _vhdxManager.ResolveParentChain(sealedClone.VhdxPath);
+        Assert.Equal(2, survivingCloneChain.Count);
+        Assert.Equal(Path.GetFullPath(sealedClone.VhdxPath), survivingCloneChain[0], StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(Path.GetFullPath(baseImage.VhdxPath), survivingCloneChain[1], StringComparer.OrdinalIgnoreCase);
+
+        IpcResponse deleteCloneResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.DeleteTemplate, TemplateId: sealedClone.Id),
+            ct);
+        Assert.True(deleteCloneResp.Success, deleteCloneResp.ErrorMessage);
+        Assert.False(File.Exists(sealedClone.VhdxPath));
+
+        IpcResponse deleteBaseResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.DeleteBaseImage, BaseImageId: baseImage.Id),
+            ct);
+        Assert.True(deleteBaseResp.Success, deleteBaseResp.ErrorMessage);
+        Assert.False(File.Exists(baseImage.VhdxPath));
+    }
+
+    [Fact]
+    public async Task EnumerateHostAdaptersReturnsPhysicalAdaptersOverNamedPipe()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+
+        IpcResponse response = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.EnumerateHostAdapters),
+            ct);
+
+        Assert.True(response.Success, response.ErrorMessage);
+        Assert.NotNull(response.HostNetworkAdapters);
+        foreach (string adapterName in response.HostNetworkAdapters)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(adapterName));
+            Assert.DoesNotContain("Loopback", adapterName, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("vEthernet", adapterName, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task RunningSandboxEnforcesLiveApplyRestartWarningsCallerSidAndTemplateLockGuards()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        await DisableWarmStandbyAsync(ct);
+
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-live-01", "Win11 Live Test", ct);
+        SoftwareTemplateRecord template1 = await SealTemplateViaPipeAsync((await CreateTemplateViaPipeAsync("Primary Template", baseImage.Id, ct)).Id, ct);
+        SoftwareTemplateRecord template2 = await SealTemplateViaPipeAsync((await CreateTemplateViaPipeAsync("Secondary Template", baseImage.Id, ct)).Id, ct);
+        SoftwareTemplateRecord maintTemplate = await SealTemplateViaPipeAsync((await CreateTemplateViaPipeAsync("Maintenance Template", baseImage.Id, ct)).Id, ct);
+        SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync("sbx-live-01", "Live Workspace", template1.Id, ct);
+
+        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+
+        // Register a live running persistent session (no Plan 9, GPU disabled -> CanSaveState=true).
+        ActiveSandboxSession persistentSession = CreateSyntheticRunningSession(
+            sandboxId: sandbox.Id,
+            name: sandbox.Name,
+            templateId: template1.Id,
+            lifecycleMode: LifecycleMode.Persistent,
+            vhdxPath: sandbox.ActiveVhdxPath,
+            network: sandbox.Network,
+            borderAccentHex: sandbox.BorderAccentHex,
+            ownerSid: currentUserSid,
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false,
+            canSaveVmState: HcsComputeManager.CanSaveVmState(sandbox));
+        _orchestrator.RegisterRunningSessionForTesting(persistentSession);
+
+        // Register a live running persistent session with Plan 9 attached (CanSaveState=false).
+        ActiveSandboxSession persistentPlan9Session = CreateSyntheticRunningSession(
+            sandboxId: "sbx-plan9-01",
+            name: "Persistent With Plan9",
+            templateId: template1.Id,
+            lifecycleMode: LifecycleMode.Persistent,
+            vhdxPath: sandbox.ActiveVhdxPath,
+            network: sandbox.Network,
+            borderAccentHex: sandbox.BorderAccentHex,
+            ownerSid: currentUserSid,
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: true,
+            canSaveVmState: false);
+        _orchestrator.RegisterRunningSessionForTesting(persistentPlan9Session);
+
+        // Register a live running ephemeral session against template2 (not in state.Sandboxes!).
+        ActiveSandboxSession ephemeralSession = CreateSyntheticRunningSession(
+            sandboxId: "eph-live-01",
+            name: "Ephemeral Notepad",
+            templateId: template2.Id,
+            lifecycleMode: LifecycleMode.Ephemeral,
+            vhdxPath: Path.Combine(_configStore.EphemeralDirectory, "eph-live-01.vhdx"),
+            network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            borderAccentHex: "#2563EB",
+            ownerSid: currentUserSid,
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: true,
+            canSaveVmState: false);
+        _orchestrator.RegisterRunningSessionForTesting(ephemeralSession);
+
+        // Register a live template maintenance session on maintTemplate.
+        ActiveSandboxSession maintSession = CreateSyntheticRunningSession(
+            sandboxId: SandboxRuntimeCoordinator.GetMaintenanceSandboxId(maintTemplate.Id),
+            name: $"{maintTemplate.Name} (Maintenance)",
+            templateId: maintTemplate.Id,
+            lifecycleMode: LifecycleMode.Persistent,
+            vhdxPath: maintTemplate.VhdxPath,
+            network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            borderAccentHex: "#FF9F0A",
+            ownerSid: currentUserSid,
+            isTemplateMaintenance: true,
+            maintenanceTemplateId: maintTemplate.Id,
+            hasPlan9Device: false,
+            canSaveVmState: false);
+        _orchestrator.RegisterRunningSessionForTesting(maintSession);
+
+        // 0. GetStatus exposes accurate TemplateId and CanSaveState on RunningSandboxInfo across Named Pipe IPC.
+        IpcResponse runningStatusResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+            ct);
+        Assert.True(runningStatusResp.Success, runningStatusResp.ErrorMessage);
+        Assert.NotNull(runningStatusResp.RunningSandboxes);
+
+        RunningSandboxInfo persistentRunningInfo = Assert.Single(
+            runningStatusResp.RunningSandboxes,
+            r => string.Equals(r.SandboxId, sandbox.Id, StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(template1.Id, persistentRunningInfo.TemplateId);
+        Assert.True(persistentRunningInfo.CanSaveState);
+
+        RunningSandboxInfo plan9RunningInfo = Assert.Single(
+            runningStatusResp.RunningSandboxes,
+            r => string.Equals(r.SandboxId, persistentPlan9Session.SandboxId, StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(template1.Id, plan9RunningInfo.TemplateId);
+        Assert.False(plan9RunningInfo.CanSaveState);
+
+        RunningSandboxInfo ephemeralRunningInfo = Assert.Single(
+            runningStatusResp.RunningSandboxes,
+            r => string.Equals(r.SandboxId, ephemeralSession.SandboxId, StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(template2.Id, ephemeralRunningInfo.TemplateId);
+        Assert.False(ephemeralRunningInfo.CanSaveState);
+
+        RunningSandboxInfo maintRunningInfo = Assert.Single(
+            runningStatusResp.RunningSandboxes,
+            r => string.Equals(r.SandboxId, maintSession.SandboxId, StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(maintTemplate.Id, maintRunningInfo.TemplateId);
+        Assert.Equal(maintTemplate.Id, maintRunningInfo.MaintenanceTemplateId);
+        Assert.False(maintRunningInfo.CanSaveState);
+
+        // 1. Live-only update (BorderAccentHex) succeeds with RequiresRestart=false and LiveAppliedChanges=["BorderAccent"].
+        IpcResponse liveBorderResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpsertSandbox,
+                Profile: sandbox with { BorderAccentHex = "#10B981" }),
+            ct);
+
+        Assert.True(liveBorderResp.Success, liveBorderResp.ErrorMessage);
+        Assert.False(liveBorderResp.RequiresRestart);
+        Assert.Null(liveBorderResp.WarningMessage);
+        Assert.NotNull(liveBorderResp.LiveAppliedChanges);
+        Assert.Contains("BorderAccent", liveBorderResp.LiveAppliedChanges);
+        Assert.Equal("#10B981", persistentSession.BorderAccentHex);
+
+        // 2. Updating Resources + Network topology (InternetOnly -> AirGapped) + SharedFolders (!HasPlan9Device)
+        //    must persist changes and accurately report RequiresRestart=true with WarningMessage.
+        SandboxProfile mutatedProfile = liveBorderResp.Sandbox! with
+        {
+            Resources = sandbox.Resources with { MemoryLimitMb = 6144 },
+            Network = new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            SharedFolders =
+            [
+                new SharedFolderRule("sf-1", _tempRoot, @"C:\SandvisorShares\Docs", ReadOnly: true),
+            ],
+        };
+
+        IpcResponse restartRequiredResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpsertSandbox,
+                Profile: mutatedProfile),
+            ct);
+
+        Assert.True(restartRequiredResp.Success, restartRequiredResp.ErrorMessage);
+        Assert.True(restartRequiredResp.RequiresRestart);
+        Assert.NotNull(restartRequiredResp.WarningMessage);
+        Assert.Contains("Network", restartRequiredResp.WarningMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("SharedFolders", restartRequiredResp.WarningMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Resources", restartRequiredResp.WarningMessage, StringComparison.OrdinalIgnoreCase);
+
+        // 3. UpdateNetworkAcl switching to AirGapped on a running sandbox saves config and flags RequiresRestart=true.
+        IpcResponse aclTopologyResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateNetworkAcl,
+                UpdateNetworkAcl: new UpdateNetworkAclRequest(
+                    sandbox.Id,
+                    new NetworkProfileConfig(NetworkIsolationMode.Transparent, ExternalAdapterName: "Ethernet"))),
+            ct);
+        Assert.True(aclTopologyResp.Success, aclTopologyResp.ErrorMessage);
+        Assert.True(aclTopologyResp.RequiresRestart);
+        Assert.False(string.IsNullOrWhiteSpace(aclTopologyResp.WarningMessage));
+
+        // 4. TemplateId change on a running sandbox must be rejected.
+        IpcResponse switchRunningTemplateResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpsertSandbox,
+                Profile: mutatedProfile with { TemplateId = template2.Id },
+                ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+            ct);
+        Assert.False(switchRunningTemplateResp.Success);
+        Assert.Contains("Stop sandbox", switchRunningTemplateResp.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        // 5. Template lock guards: DeleteTemplate and StartTemplateMaintenance must both detect running
+        //    ephemeral session on template2, with maintenance guiding the user to clone the template.
+        Assert.Equal("admin", SandvisorConstants.DefaultGuestUsername);
+
+        IpcResponse deleteBusyTemplateResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.DeleteTemplate, TemplateId: template2.Id),
+            ct);
+        Assert.False(deleteBusyTemplateResp.Success);
+        Assert.Contains("Ephemeral Notepad", deleteBusyTemplateResp.ErrorMessage ?? string.Empty, StringComparison.Ordinal);
+
+        IpcResponse maintBusyTemplateResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.StartTemplateMaintenance,
+                TemplateId: template2.Id,
+                ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+            ct);
+        Assert.False(maintBusyTemplateResp.Success);
+        Assert.Contains("Ephemeral Notepad", maintBusyTemplateResp.ErrorMessage ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("Clone", maintBusyTemplateResp.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        // 6. Launching or creating a sandbox against a template currently open for in-place editing must be blocked.
+        IpcResponse launchDuringMaintResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.LaunchSandbox,
+                Launch: new LaunchSandboxRequest(
+                    TargetPath: null,
+                    Arguments: null,
+                    LifecycleMode: LifecycleMode.Ephemeral,
+                    TemplateId: maintTemplate.Id),
+                ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+            ct);
+        Assert.False(launchDuringMaintResp.Success);
+        Assert.Contains("editor", launchDuringMaintResp.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        // 7. Caller SID enforcement: a different non-admin caller SID must be rejected on running sandbox operations.
+        var foreignCaller = new CallerIdentityInfo(ProcessId: 0, Sid: "S-1-5-21-1111111111-2222222222-3333333333-1099");
+
+        IpcResponse unauthorizedStop = await _orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.StopSandbox, SandboxId: sandbox.Id),
+            foreignCaller,
+            ct);
+        Assert.False(unauthorizedStop.Success);
+        Assert.Contains("different user SID", unauthorizedStop.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        IpcResponse unauthorizedRestart = await _orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.RestartSandbox, SandboxId: sandbox.Id),
+            foreignCaller,
+            ct);
+        Assert.False(unauthorizedRestart.Success);
+        Assert.Contains("different user SID", unauthorizedRestart.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        IpcResponse unauthorizedSave = await _orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.SaveSandboxState, SandboxId: sandbox.Id),
+            foreignCaller,
+            ct);
+        Assert.False(unauthorizedSave.Success);
+        Assert.Contains("different user SID", unauthorizedSave.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        // 7b. StartTemplateMaintenance re-attaches cleanly to an already-running maintenance session for the
+        //     owning caller SID, while still rejecting a foreign caller SID.
+        IpcResponse reattachMaintResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.StartTemplateMaintenance,
+                TemplateId: maintTemplate.Id,
+                ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+            ct);
+        Assert.True(reattachMaintResp.Success, reattachMaintResp.ErrorMessage);
+        Assert.NotNull(reattachMaintResp.LaunchedSandbox);
+        Assert.Equal(maintSession.SandboxId, reattachMaintResp.LaunchedSandbox.SandboxId);
+        Assert.Equal(maintTemplate.Id, reattachMaintResp.LaunchedSandbox.TemplateId);
+        Assert.Equal(maintTemplate.Id, reattachMaintResp.LaunchedSandbox.MaintenanceTemplateId);
+        Assert.True(reattachMaintResp.LaunchedSandbox.UseFullDesktopRdp);
+        Assert.False(reattachMaintResp.LaunchedSandbox.CanSaveState);
+        Assert.NotNull(reattachMaintResp.Template);
+        Assert.Equal(maintTemplate.Id, reattachMaintResp.Template.Id);
+
+        IpcResponse unauthorizedMaintReattach = await _orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.StartTemplateMaintenance,
+                TemplateId: maintTemplate.Id),
+            foreignCaller,
+            ct);
+        Assert.False(unauthorizedMaintReattach.Success);
+        Assert.Contains("different user SID", unauthorizedMaintReattach.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        // 7c. Changing a running persistent sandbox's persisted LifecycleMode to Ephemeral and requesting RestartSandbox
+        //     must reject with SandboxPersistentOnly WITHOUT stopping the running session.
+        SandboxProfile currentSandboxProfile = (await _configStore.GetSandboxAsync(sandbox.Id, ct))!;
+        IpcResponse switchToEphemeralResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpsertSandbox,
+                Profile: currentSandboxProfile with { LifecycleMode = LifecycleMode.Ephemeral },
+                ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+            ct);
+        Assert.True(switchToEphemeralResp.Success, switchToEphemeralResp.ErrorMessage);
+        Assert.True(switchToEphemeralResp.RequiresRestart);
+
+        IpcResponse restartAfterEphemeralToggle = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.RestartSandbox,
+                SandboxId: sandbox.Id,
+                ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+            ct);
+        Assert.False(restartAfterEphemeralToggle.Success);
+        Assert.Equal(
+            "Only persistent sandboxes support this action.",
+            restartAfterEphemeralToggle.ErrorMessage);
+
+        IpcResponse statusAfterRejectedRestart = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+            ct);
+        Assert.True(statusAfterRejectedRestart.Success, statusAfterRejectedRestart.ErrorMessage);
+        Assert.Contains(
+            statusAfterRejectedRestart.RunningSandboxes!,
+            r => string.Equals(r.SandboxId, sandbox.Id, StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(SandboxInstanceState.Running, persistentSession.State);
+
+        // 8. Unique localized Default Template naming prevents collisions when multiple base images exist.
+        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.EnglishLanguageCode))
+        {
+            string defaultTemplateName = SandvisorLocalizer.Get("Home.EnvCleanSystem");
+            Assert.Equal("Default Template", defaultTemplateName);
+            Assert.Equal(
+                defaultTemplateName,
+                BaseImageProvisioningService.ResolveCleanTemplateName([template1], "Windows 11 Pro"));
+            Assert.Equal(
+                $"{defaultTemplateName} (Win11 Enterprise)",
+                BaseImageProvisioningService.ResolveCleanTemplateName(
+                    [template1 with { Name = defaultTemplateName }],
+                    "Win11 Enterprise"));
+        }
+
+        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.SimplifiedChineseLanguageCode))
+        {
+            string zhDefaultName = SandvisorLocalizer.Get("Home.EnvCleanSystem");
+            Assert.Equal("默认模板", zhDefaultName);
+            Assert.Equal(
+                zhDefaultName,
+                BaseImageProvisioningService.ResolveCleanTemplateName([template1], "Windows 11 Pro"));
+            Assert.Equal(
+                $"{zhDefaultName} (Win11 Enterprise)",
+                BaseImageProvisioningService.ResolveCleanTemplateName(
+                    [template1 with { Name = zhDefaultName }],
+                    "Win11 Enterprise"));
+        }
+
+        // Stop synthetic sessions cleanly as the owner SID.
+        IpcResponse stopPersistent = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.StopSandbox, SandboxId: sandbox.Id),
+            ct);
+        Assert.True(stopPersistent.Success, stopPersistent.ErrorMessage);
+
+        IpcResponse stopPersistentPlan9 = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.StopSandbox, SandboxId: persistentPlan9Session.SandboxId),
+            ct);
+        Assert.True(stopPersistentPlan9.Success, stopPersistentPlan9.ErrorMessage);
+
+        IpcResponse stopEphemeral = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.StopSandbox, SandboxId: ephemeralSession.SandboxId),
+            ct);
+        Assert.True(stopEphemeral.Success, stopEphemeral.ErrorMessage);
+
+        IpcResponse stopMaint = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.StopSandbox, SandboxId: maintSession.SandboxId),
+            ct);
+        Assert.True(stopMaint.Success, stopMaint.ErrorMessage);
+    }
+
+    [Fact]
+    public async Task GuestAgentRailExecTracksInteractiveProcessTreeOverLocalNamedPipe()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. Verify CLI parsing for --rail-exec mode and explorer /separate folder wrapping.
+        GuestAgentOptions parsed = GuestAgentOptions.Parse(
+        [
+            "--rail-exec",
+            "--workdir", @"C:\SandvisorShares\Incoming",
+            "--exe", @"C:\Windows\explorer.exe",
+            "--args", "\"C:\\SandvisorShares\\Incoming\"",
+        ]);
+        Assert.NotNull(parsed.RailExec);
+        Assert.Equal(@"C:\SandvisorShares\Incoming", parsed.RailExec.WorkingDirectory);
+        Assert.Equal(@"C:\Windows\explorer.exe", parsed.RailExec.ExecutablePath);
+        Assert.Equal(
+            "/separate,\"C:\\SandvisorShares\\Incoming\"",
+            GuestProcessStarter.BuildSeparateExplorerArguments(parsed.RailExec.Arguments, parsed.RailExec.WorkingDirectory));
+
+        // 2. Start GuestControlServer with an isolated interactive RAIL tracker named pipe.
+        string trackerPipeName = $"Sandvisor.RailTracker.Test.{Guid.NewGuid():N}";
+        await using var mountManager = new Plan9MountManager(startWinFspDispatcher: false);
+        await using GuestControlServer controlServer = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            mountManager: mountManager,
+            ownsMountManager: false,
+            railTrackerPipeName: trackerPipeName);
+
+        controlServer.Start();
+        Assert.True(controlServer.IsRunning);
+        Assert.NotNull(controlServer.LocalListenPort);
+
+        using var controlClient = new TcpClient { NoDelay = true };
+        await controlClient.ConnectAsync(IPAddress.Loopback, controlServer.LocalListenPort.Value, ct);
+        NetworkStream controlStream = controlClient.GetStream();
+
+        GuestControlResponse beforeStatus = await SendGuestControlAsync(
+            controlStream,
+            new GuestControlRequest("before-1", GuestControlCommands.GetActiveProcesses),
+            ct);
+        Assert.True(beforeStatus.Success);
+        Assert.Equal(0, beforeStatus.ActiveProcessCount);
+        Assert.False(beforeStatus.ProcessTreeExited);
+
+        // 3. Launch a real process tree via RailProcessLauncher (--rail-exec) connected to the named pipe.
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        Task<int> railExecTask = Task.Run(
+            () => RailProcessLauncher.RunAsync(
+                new RailExecOptions(
+                    ExecutablePath: cmdPath,
+                    FilePath: null,
+                    WorkingDirectory: _tempRoot,
+                    Arguments: "/c ping -n 3 127.0.0.1 >nul",
+                    PipeName: trackerPipeName,
+                    GracePeriodSeconds: 1,
+                    MonitorInteractiveDesktopWindows: false),
+                ct),
+            ct);
+
+        // Confirm GuestControlServer observes active interactive RAIL process count >= 1 while running.
+        bool observedActive = false;
+        DateTimeOffset activeDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        int pollId = 0;
+        while (DateTimeOffset.UtcNow < activeDeadline)
+        {
+            GuestControlResponse activeStatus = await SendGuestControlAsync(
+                controlStream,
+                new GuestControlRequest($"active-{++pollId}", GuestControlCommands.GetActiveProcesses),
+                ct);
+            Assert.True(activeStatus.Success);
+
+            if ((activeStatus.ActiveProcessCount ?? 0) >= 1)
+            {
+                observedActive = true;
+                Assert.False(activeStatus.ProcessTreeExited);
+                break;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(100), ct);
+        }
+
+        Assert.True(observedActive, "GuestControlServer did not observe active RAIL process via local named pipe.");
+
+        // 4. Wait for RailProcessLauncher to complete after process tree exits, then confirm ProcessTreeExited=true.
+        int exitCode = await railExecTask.WaitAsync(TimeSpan.FromSeconds(15), ct);
+        Assert.Equal(0, exitCode);
+
+        GuestControlResponse? exitedStatus = null;
+        DateTimeOffset exitDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (DateTimeOffset.UtcNow < exitDeadline)
+        {
+            GuestControlResponse status = await SendGuestControlAsync(
+                controlStream,
+                new GuestControlRequest($"exit-{++pollId}", GuestControlCommands.GetActiveProcesses),
+                ct);
+            Assert.True(status.Success);
+
+            if (status.ProcessTreeExited == true)
+            {
+                exitedStatus = status;
+                break;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(150), ct);
+        }
+
+        Assert.NotNull(exitedStatus);
+        Assert.True(exitedStatus.ProcessTreeExited);
+        Assert.Equal(0, exitedStatus.ActiveProcessCount);
+
+        // 5. ReceiveFile creates missing parent directories and grants BUILTIN\Users Modify access on the received file.
+        string receivedFilePath = Path.Combine(_tempRoot, "received-drop", "notes.txt");
+        byte[] payloadBytes = "sandbox drop payload"u8.ToArray();
+        GuestControlResponse receiveResp = await SendGuestControlAsync(
+            controlStream,
+            new GuestControlRequest(
+                RequestId: "recv-1",
+                Command: GuestControlCommands.ReceiveFile,
+                DestinationPath: receivedFilePath,
+                ContentBase64: Convert.ToBase64String(payloadBytes),
+                FileOffset: 0,
+                IsFinalChunk: true),
+            ct);
+        Assert.True(receiveResp.Success, receiveResp.ErrorMessage);
+        Assert.True(File.Exists(receivedFilePath));
+        Assert.Equal("sandbox drop payload", await File.ReadAllTextAsync(receivedFilePath, ct));
+
+        var builtinUsersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, domainSid: null);
+        FileSecurity receivedSecurity = new FileInfo(receivedFilePath).GetAccessControl();
+        AuthorizationRuleCollection fileRules = receivedSecurity.GetAccessRules(
+            includeExplicit: true,
+            includeInherited: true,
+            typeof(SecurityIdentifier));
+        bool hasBuiltinUsersModify = false;
+        foreach (FileSystemAccessRule rule in fileRules)
+        {
+            if (rule.AccessControlType == AccessControlType.Allow
+                && builtinUsersSid.Equals(rule.IdentityReference)
+                && (rule.FileSystemRights & FileSystemRights.Modify) == FileSystemRights.Modify)
+            {
+                hasBuiltinUsersModify = true;
+                break;
+            }
+        }
+
+        Assert.True(hasBuiltinUsersModify, "Received file must grant BUILTIN\\Users Modify access.");
+    }
+
+    [Fact]
+    public async Task WatchSessionLifecycleAutoTeardownCompletesWithoutSelfDeadlockAndWaitsForTemplateUnlock()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-watch-01", "Win11 Watch Test", ct);
+        string ephemeralVhdxPath = Path.Combine(_configStore.EphemeralDirectory, "eph-watch-01.vhdx");
+        _vhdxManager.CreateDifferencingVhdx(ephemeralVhdxPath, baseImage.VhdxPath);
+        Assert.True(File.Exists(ephemeralVhdxPath));
+
+        int probeCount = 0;
+        var hcsComputeManager = new HcsComputeManager();
+        using var hcnNetworkManager = new HcnNetworkManager();
+        await using var warmStandbyPool = new WarmStandbyPool(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager);
+        var guestControlClient = new GuestControlClient();
+
+        var coordinator = new SandboxRuntimeCoordinator(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager,
+            warmStandbyPool,
+            guestControlClient,
+            NullLogger.Instance,
+            processPollInterval: TimeSpan.FromMilliseconds(50),
+            templateUnlockWaitTimeout: TimeSpan.FromMilliseconds(600),
+            probeActiveProcessesAsync: (_, _) =>
+            {
+                int current = Interlocked.Increment(ref probeCount);
+                GuestControlResponse response = current == 1
+                    ? new GuestControlResponse("probe-1", Success: true, ActiveProcessCount: 1, ProcessTreeExited: false)
+                    : new GuestControlResponse("probe-2", Success: true, ActiveProcessCount: 0, ProcessTreeExited: true);
+                return Task.FromResult<GuestControlResponse?>(response);
+            });
+
+        ActiveSandboxSession ephemeralSession = CreateSyntheticRunningSession(
+            sandboxId: "eph-watch-01",
+            name: "Ephemeral Watcher Test",
+            templateId: "tpl-watch-01",
+            lifecycleMode: LifecycleMode.Ephemeral,
+            vhdxPath: ephemeralVhdxPath,
+            network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            borderAccentHex: "#0071E3",
+            ownerSid: PipeSecurityHelper.GetCurrentUserSid(),
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false);
+
+        coordinator.RegisterRunningSessionInternal(ephemeralSession);
+        coordinator.StartSessionWatcherInternal(ephemeralSession);
+
+        Assert.NotNull(ephemeralSession.WatcherTask);
+        // Must complete promptly without deadlocking on awaiting itself inside StopWatcherAsync.
+        await ephemeralSession.WatcherTask.WaitAsync(TimeSpan.FromSeconds(2), ct);
+
+        Assert.False(coordinator.IsRunning(ephemeralSession.SandboxId));
+        Assert.Equal(SandboxInstanceState.Stopped, ephemeralSession.State);
+        Assert.True(ephemeralSession.HasLaunchedTargetProcess);
+        Assert.False(File.Exists(ephemeralVhdxPath));
+        Assert.True(Volatile.Read(ref probeCount) >= 2);
+
+        // Verify WaitForExclusiveVhdxAccessAsync polls until an existing shared read lock releases.
+        FileStream? sharedReader = new(baseImage.VhdxPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            Task releaseTask = Task.Run(
+                async () =>
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(220), ct).ConfigureAwait(false);
+                    await sharedReader.DisposeAsync().ConfigureAwait(false);
+                    sharedReader = null;
+                },
+                ct);
+
+            await coordinator.WaitForExclusiveVhdxAccessAsync(baseImage.VhdxPath, "Clean System", ct);
+            await releaseTask;
+        }
+        finally
+        {
+            if (sharedReader is not null)
+            {
+                await sharedReader.DisposeAsync();
+            }
+        }
+
+        // Verify WaitForExclusiveVhdxAccessAsync throws an actionable IOException when still locked past timeout.
+        await using (var persistentLock = new FileStream(baseImage.VhdxPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            using IDisposable enScope = SandvisorLocalizer.BeginScope(SandvisorLocalizer.EnglishLanguageCode);
+            IOException lockException = await Assert.ThrowsAsync<IOException>(
+                () => coordinator.WaitForExclusiveVhdxAccessAsync(baseImage.VhdxPath, "Clean System", ct));
+            Assert.Contains("Clean System", lockException.Message, StringComparison.Ordinal);
+            Assert.Contains("still in use", lockException.Message, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task IpcErrorsRespectClientLanguageAndActivityLogExposesStructuredKeys()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        await DisableWarmStandbyAsync(ct);
+
+        // 1. Request-scoped localization respects ClientLanguage on each Named Pipe IPC call.
+        IpcResponse enMissingSandbox = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.DeleteSandbox,
+                SandboxId: "sbx-missing-01",
+                ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+            ct);
+        Assert.False(enMissingSandbox.Success);
+        Assert.Equal("Sandbox 'sbx-missing-01' was not found.", enMissingSandbox.ErrorMessage);
+
+        IpcResponse zhMissingSandbox = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.DeleteSandbox,
+                SandboxId: "sbx-missing-01",
+                ClientLanguage: SandvisorLocalizer.SimplifiedChineseLanguageCode),
+            ct);
+        Assert.False(zhMissingSandbox.Success);
+        Assert.Equal("未找到沙盒“sbx-missing-01”。", zhMissingSandbox.ErrorMessage);
+
+        IpcResponse enUnsupported = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                "NoSuchCommand",
+                ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+            ct);
+        Assert.False(enUnsupported.Success);
+        Assert.Equal("Unsupported service command 'NoSuchCommand'.", enUnsupported.ErrorMessage);
+
+        IpcResponse zhUnsupported = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                "NoSuchCommand",
+                ClientLanguage: SandvisorLocalizer.SimplifiedChineseLanguageCode),
+            ct);
+        Assert.False(zhUnsupported.Success);
+        Assert.Equal("不支持的服务指令“NoSuchCommand”。", zhUnsupported.ErrorMessage);
+
+        // 2. GetActivityLog returns structured localization keys and supports incremental AfterActivityId + ClearActivityLog.
+        IpcResponse initialLogResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetActivityLog),
+            ct);
+        Assert.True(initialLogResp.Success, initialLogResp.ErrorMessage);
+        Assert.NotNull(initialLogResp.ActivityEntries);
+        ActivityLogEntry readyEntry = Assert.Single(
+            initialLogResp.ActivityEntries,
+            e => string.Equals(e.TitleKey, "Activity.ServiceReady", StringComparison.Ordinal));
+        Assert.Equal("Activity.ServiceReadyDetail", readyEntry.DetailKey);
+        Assert.NotNull(readyEntry.DetailArgs);
+        Assert.Equal(2, readyEntry.DetailArgs.Count);
+
+        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.SimplifiedChineseLanguageCode))
+        {
+            Assert.Equal(
+                "Sandvisor 后台服务已就绪",
+                SandvisorLocalizer.FormatOrFallback(readyEntry.TitleKey, readyEntry.TitleArgs, readyEntry.Title));
+        }
+
+        long cursorId = initialLogResp.ActivityEntries[^1].Id;
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-act-01", "Win11 Activity Base", ct);
+        SoftwareTemplateRecord template = await CreateTemplateViaPipeAsync("Activity Template", baseImage.Id, ct);
+
+        IpcResponse incrementalLogResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.GetActivityLog,
+                AfterActivityId: cursorId),
+            ct);
+        Assert.True(incrementalLogResp.Success, incrementalLogResp.ErrorMessage);
+        Assert.NotNull(incrementalLogResp.ActivityEntries);
+        ActivityLogEntry createdEntry = Assert.Single(
+            incrementalLogResp.ActivityEntries,
+            e => string.Equals(e.TitleKey, "Activity.TemplateCreated", StringComparison.Ordinal));
+        Assert.Equal([template.Name], createdEntry.TitleArgs);
+        Assert.Equal("Activity.TemplateCreatedDetail", createdEntry.DetailKey);
+        Assert.Equal([baseImage.Name], createdEntry.DetailArgs);
+
+        IpcResponse clearResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ClearActivityLog),
+            ct);
+        Assert.True(clearResp.Success, clearResp.ErrorMessage);
+        Assert.NotNull(clearResp.ActivityEntries);
+        Assert.Empty(clearResp.ActivityEntries);
+    }
+
+    [Fact]
+    public async Task WatchSessionLifecycleStaysAliveForTemplateMaintenanceUntilVmExitsAndResealsTemplate()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-maint-watch", "Win11 Maint Base", ct);
+        string templateVhdxPath = Path.Combine(_configStore.TemplatesDirectory, "tpl-maint-watch.vhdx");
+        _vhdxManager.CreateDifferencingVhdx(templateVhdxPath, baseImage.VhdxPath);
+        _vhdxManager.SetReadOnlyLock(templateVhdxPath, readOnly: false);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var template = new SoftwareTemplateRecord(
+            Id: "tpl-maint-watch",
+            Name: "Maint Watch Template",
+            Description: "Maintenance watcher test template",
+            BaseImageId: baseImage.Id,
+            VhdxPath: templateVhdxPath,
+            InstalledSoftware: [],
+            IsSealedReadOnly: false,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now);
+        await _configStore.UpsertTemplateAsync(template, ct);
+
+        var vmExitTcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var activityLog = new ActivityLogStore();
+        var hcsComputeManager = new HcsComputeManager();
+        using var hcnNetworkManager = new HcnNetworkManager();
+        await using var warmStandbyPool = new WarmStandbyPool(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager);
+
+        var coordinator = new SandboxRuntimeCoordinator(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager,
+            warmStandbyPool,
+            new GuestControlClient(),
+            NullLogger.Instance,
+            processPollInterval: TimeSpan.FromMilliseconds(40),
+            activityLog: activityLog,
+            waitForVmExitAsync: (_, token) => vmExitTcs.Task.WaitAsync(token));
+
+        ActiveSandboxSession maintSession = CreateSyntheticRunningSession(
+            sandboxId: SandboxRuntimeCoordinator.GetMaintenanceSandboxId(template.Id),
+            name: $"{template.Name} (Maintenance)",
+            templateId: template.Id,
+            lifecycleMode: LifecycleMode.Persistent,
+            vhdxPath: template.VhdxPath,
+            network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            borderAccentHex: "#FF9F0A",
+            ownerSid: PipeSecurityHelper.GetCurrentUserSid(),
+            isTemplateMaintenance: true,
+            maintenanceTemplateId: template.Id,
+            hasPlan9Device: false);
+
+        coordinator.RegisterRunningSessionInternal(maintSession);
+        coordinator.StartSessionWatcherInternal(maintSession);
+
+        Assert.NotNull(maintSession.WatcherTask);
+
+        // Must NOT exit after the first process poll interval (40ms) — wait >5x poll interval.
+        await Task.Delay(TimeSpan.FromMilliseconds(220), ct);
+        Assert.False(maintSession.WatcherTask.IsCompleted);
+        Assert.True(coordinator.IsRunning(maintSession.SandboxId));
+
+        // Simulate shutting down Windows inside the maintenance desktop VM.
+        vmExitTcs.TrySetResult(null);
+        await maintSession.WatcherTask.WaitAsync(TimeSpan.FromSeconds(2), ct);
+
+        Assert.False(coordinator.IsRunning(maintSession.SandboxId));
+        Assert.Equal(SandboxInstanceState.Stopped, maintSession.State);
+        Assert.True((File.GetAttributes(template.VhdxPath) & FileAttributes.ReadOnly) != 0);
+
+        SoftwareTemplateRecord? resealed = await _configStore.GetTemplateAsync(template.Id, ct);
+        Assert.NotNull(resealed);
+        Assert.True(resealed.IsSealedReadOnly);
+
+        IReadOnlyList<ActivityLogEntry> entries = activityLog.GetSnapshot();
+        Assert.Contains(entries, e => string.Equals(e.TitleKey, "Activity.MaintenanceStopped", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task GuestControlServerRailTrackerAttachPidTracksProcessTreeUntilExit()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string trackerPipeName = $"Sandvisor.RailAttach.Test.{Guid.NewGuid():N}";
+
+        await using var mountManager = new Plan9MountManager(startWinFspDispatcher: false);
+        await using GuestControlServer controlServer = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            mountManager: mountManager,
+            ownsMountManager: false,
+            railTrackerPipeName: trackerPipeName);
+
+        controlServer.Start();
+        Assert.NotNull(controlServer.LocalListenPort);
+
+        using var controlClient = new TcpClient { NoDelay = true };
+        await controlClient.ConnectAsync(IPAddress.Loopback, controlServer.LocalListenPort.Value, ct);
+        NetworkStream controlStream = controlClient.GetStream();
+
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        using var targetProcess = Process.Start(new ProcessStartInfo
+        {
+            FileName = cmdPath,
+            Arguments = "/c ping -n 3 127.0.0.1 >nul",
+            WorkingDirectory = _tempRoot,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        });
+        Assert.NotNull(targetProcess);
+
+        try
+        {
+            await using var pipeClient = new NamedPipeClientStream(
+                ".",
+                trackerPipeName,
+                PipeDirection.InOut,
+                PipeOptions.Asynchronous,
+                TokenImpersonationLevel.Identification);
+            await pipeClient.ConnectAsync(2500, ct);
+
+            await IpcFraming.SendAsync(
+                pipeClient,
+                new RailTrackerMessage(
+                    Action: RailTrackerActions.AttachPid,
+                    SessionId: "elevated-attach-1",
+                    ProcessId: targetProcess.Id,
+                    ActiveProcessCount: 1,
+                    GracePeriodSeconds: 1),
+                RailTrackerJsonContext.Default.RailTrackerMessage,
+                ct);
+
+            RailTrackerAck? attachAck = await IpcFraming.ReceiveAsync(
+                pipeClient,
+                RailTrackerJsonContext.Default.RailTrackerAck,
+                ct);
+            Assert.NotNull(attachAck);
+            Assert.True(attachAck.Success, attachAck.ErrorMessage);
+
+            GuestControlResponse activeStatus = await SendGuestControlAsync(
+                controlStream,
+                new GuestControlRequest("attach-active-1", GuestControlCommands.GetActiveProcesses),
+                ct);
+            Assert.True(activeStatus.Success);
+            Assert.True((activeStatus.ActiveProcessCount ?? 0) >= 1);
+            Assert.False(activeStatus.ProcessTreeExited);
+
+            await targetProcess.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
+
+            GuestControlResponse? exitedStatus = null;
+            DateTimeOffset exitDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
+            int pollId = 0;
+            while (DateTimeOffset.UtcNow < exitDeadline)
+            {
+                GuestControlResponse status = await SendGuestControlAsync(
+                    controlStream,
+                    new GuestControlRequest($"attach-exit-{++pollId}", GuestControlCommands.GetActiveProcesses),
+                    ct);
+                Assert.True(status.Success);
+
+                if (status.ProcessTreeExited == true)
+                {
+                    exitedStatus = status;
+                    break;
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(150), ct);
+            }
+
+            Assert.NotNull(exitedStatus);
+            Assert.True(exitedStatus.ProcessTreeExited);
+            Assert.Equal(0, exitedStatus.ActiveProcessCount);
+        }
+        finally
+        {
+            if (!targetProcess.HasExited)
+            {
+                targetProcess.Kill(entireProcessTree: true);
+            }
+        }
+
+        // Verify RailProcessLauncher logs launch failures cleanly and returns exit code 1.
+        string diagnosticLogPath = Path.Combine(_tempRoot, "sandvisor-rail-exec.log");
+        int failedExitCode = await RailProcessLauncher.RunAsync(
+            new RailExecOptions(
+                ExecutablePath: Path.Combine(_tempRoot, "nonexistent-installer.exe"),
+                FilePath: null,
+                WorkingDirectory: _tempRoot,
+                Arguments: null,
+                PipeName: trackerPipeName,
+                GracePeriodSeconds: 0,
+                DiagnosticLogPath: diagnosticLogPath),
+            ct);
+        Assert.Equal(1, failedExitCode);
+        Assert.True(File.Exists(diagnosticLogPath));
+        string logContent = await File.ReadAllTextAsync(diagnosticLogPath, ct);
+        Assert.Contains("LaunchTarget failed", logContent, StringComparison.Ordinal);
+        Assert.Contains("nonexistent-installer.exe", logContent, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task MultiPathLaunchPlansDropFolderDeliveryDeduplicatesNamesAndValidatesAdditionalPaths()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        await DisableWarmStandbyAsync(ct);
+
+        string batchRoot = Path.Combine(_tempRoot, "batch-drop");
+        string sourceDirA = Path.Combine(batchRoot, "A");
+        string sourceDirB = Path.Combine(batchRoot, "B");
+        string folderA = Path.Combine(sourceDirA, "Assets");
+        string folderB = Path.Combine(sourceDirB, "Assets");
+        Directory.CreateDirectory(folderA);
+        Directory.CreateDirectory(folderB);
+
+        string fileA = Path.Combine(sourceDirA, "report.txt");
+        string fileB = Path.Combine(sourceDirB, "report.txt");
+        await File.WriteAllTextAsync(fileA, "alpha", ct);
+        await File.WriteAllTextAsync(fileB, "beta", ct);
+
+        // 1. Named Pipe LaunchSandbox rejects missing paths inside AdditionalTargetPaths before booting any VM.
+        string missingPath = Path.Combine(batchRoot, "does-not-exist.txt");
+        IpcResponse missingAdditionalResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.LaunchSandbox,
+                Launch: new LaunchSandboxRequest(
+                    TargetPath: fileA,
+                    Arguments: null,
+                    LifecycleMode: LifecycleMode.Ephemeral,
+                    AdditionalTargetPaths: [missingPath]),
+                ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+            ct);
+        Assert.False(missingAdditionalResp.Success);
+        Assert.Contains("does-not-exist.txt", missingAdditionalResp.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        // 2. ResolveGuestDropFolder honors DefaultDropLocation ("downloads" vs "desktop") using Windows Public folders
+        //    so GuestAgent never pre-creates C:\Users\<user> before first RDP logon.
+        Assert.Equal(
+            @"C:\Users\Public\Downloads",
+            SandboxRuntimeCoordinator.ResolveGuestDropFolder("downloads"));
+        Assert.Equal(
+            @"C:\Users\Public\Desktop",
+            SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop"));
+
+        // 3. PlanDeliveryAndLaunch stages colliding files and mounts colliding folders into the drop folder,
+        //    then launches explorer.exe targeting the drop folder.
+        string desktopDrop = SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop");
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var profile = new SandboxProfile(
+            Id: "sbx-batch-plan",
+            Name: "Batch Plan",
+            TemplateId: "tpl-clean",
+            LifecycleMode: LifecycleMode.Ephemeral,
+            ActiveVhdxPath: string.Empty,
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(),
+            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#0071E3",
+            PinnedOnHome: false,
+            CreatedAtUtc: now,
+            LastUsedAtUtc: now);
+
+        List<SandboxRuntimeCoordinator.PlannedShareMount> plannedMounts = [];
+        List<SandboxRuntimeCoordinator.PlannedSingleCopyFile> plannedCopies = [];
+        IReadOnlyList<string> mixedBatch = [fileA, fileB, folderA, folderB];
+
+        GuestLaunchDescriptor launchDescriptor = SandboxRuntimeCoordinator.PlanDeliveryAndLaunch(
+            profile: profile,
+            targetPaths: mixedBatch,
+            arguments: null,
+            guestDropFolder: desktopDrop,
+            fromStandby: false,
+            restoringSavedState: false,
+            plannedMounts: plannedMounts,
+            plannedCopies: plannedCopies);
+
+        Assert.Equal(@"C:\Windows\explorer.exe", launchDescriptor.ExecutablePath);
+        Assert.Equal(desktopDrop, launchDescriptor.WorkingDirectory);
+        Assert.Equal($"\"{desktopDrop}\"", launchDescriptor.Arguments);
+        Assert.Equal("report.txt (+3)", SandboxRuntimeCoordinator.DeriveDisplayName(mixedBatch, "Clean System"));
+
+        Assert.Equal(2, plannedCopies.Count);
+        Assert.Equal(Path.Combine(desktopDrop, "report.txt"), plannedCopies[0].GuestDestinationPath);
+        Assert.Equal(Path.Combine(desktopDrop, "report (2).txt"), plannedCopies[1].GuestDestinationPath);
+
+        Assert.Equal(2, plannedMounts.Count);
+        Assert.All(plannedMounts, m => Assert.True(m.ReadOnly));
+        Assert.Equal(Path.Combine(desktopDrop, "Assets"), plannedMounts[0].GuestMountPoint);
+        Assert.Equal(Path.Combine(desktopDrop, "Assets (2)"), plannedMounts[1].GuestMountPoint);
+
+        // 4. Restoring from saved state rejects batches containing directories, while allowing file-only batches.
+        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.EnglishLanguageCode))
+        {
+            InvalidOperationException restoreDirEx = Assert.Throws<InvalidOperationException>(() =>
+                SandboxRuntimeCoordinator.PlanDeliveryAndLaunch(
+                    profile: profile,
+                    targetPaths: mixedBatch,
+                    arguments: null,
+                    guestDropFolder: desktopDrop,
+                    fromStandby: false,
+                    restoringSavedState: true,
+                    plannedMounts: [],
+                    plannedCopies: []));
+            Assert.Contains("saved state", restoreDirEx.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        List<SandboxRuntimeCoordinator.PlannedShareMount> savedStateMounts = [];
+        List<SandboxRuntimeCoordinator.PlannedSingleCopyFile> savedStateCopies = [];
+        GuestLaunchDescriptor fileOnlyDescriptor = SandboxRuntimeCoordinator.PlanDeliveryAndLaunch(
+            profile: profile,
+            targetPaths: [fileA, fileB],
+            arguments: null,
+            guestDropFolder: desktopDrop,
+            fromStandby: false,
+            restoringSavedState: true,
+            plannedMounts: savedStateMounts,
+            plannedCopies: savedStateCopies);
+
+        Assert.Empty(savedStateMounts);
+        Assert.Equal(2, savedStateCopies.Count);
+        Assert.Equal(desktopDrop, fileOnlyDescriptor.WorkingDirectory);
+
+        // 5. Strict per-sandbox copy isolation: EVERY single dropped file (.txt, .exe, .msix, .iso, .zip)
+        //    is copied into C:\SandvisorIncoming and NEVER mounts its host parent directory via Plan 9,
+        //    while dropping an explicit directory mounts ONLY that exact directory read-only.
+        string isolatedDir = Path.Combine(batchRoot, "secret-host-folder");
+        Directory.CreateDirectory(isolatedDir);
+        string[] singleDropFileNames = ["notes.txt", "tool.exe", "pkg.msix", "disc.iso", "archive.zip"];
+        foreach (string fileName in singleDropFileNames)
+        {
+            string hostFile = Path.Combine(isolatedDir, fileName);
+            await File.WriteAllTextAsync(hostFile, $"payload:{fileName}", ct);
+
+            List<SandboxRuntimeCoordinator.PlannedShareMount> singleMounts = [];
+            List<SandboxRuntimeCoordinator.PlannedSingleCopyFile> singleCopies = [];
+            GuestLaunchDescriptor singleDesc = SandboxRuntimeCoordinator.PlanDeliveryAndLaunch(
+                profile: profile,
+                targetPaths: [hostFile],
+                arguments: null,
+                guestDropFolder: desktopDrop,
+                fromStandby: false,
+                restoringSavedState: false,
+                plannedMounts: singleMounts,
+                plannedCopies: singleCopies);
+
+            Assert.Empty(singleMounts);
+            SandboxRuntimeCoordinator.PlannedSingleCopyFile copy = Assert.Single(singleCopies);
+            Assert.Equal(hostFile, copy.HostFilePath);
+            Assert.Equal(Path.Combine(@"C:\SandvisorIncoming", fileName), copy.GuestDestinationPath);
+            Assert.Equal(@"C:\SandvisorIncoming", singleDesc.WorkingDirectory);
+        }
+
+        List<SandboxRuntimeCoordinator.PlannedShareMount> dirMounts = [];
+        List<SandboxRuntimeCoordinator.PlannedSingleCopyFile> dirCopies = [];
+        GuestLaunchDescriptor dirDesc = SandboxRuntimeCoordinator.PlanDeliveryAndLaunch(
+            profile: profile,
+            targetPaths: [folderA],
+            arguments: null,
+            guestDropFolder: desktopDrop,
+            fromStandby: false,
+            restoringSavedState: false,
+            plannedMounts: dirMounts,
+            plannedCopies: dirCopies);
+
+        Assert.Empty(dirCopies);
+        SandboxRuntimeCoordinator.PlannedShareMount dirMount = Assert.Single(dirMounts);
+        Assert.Equal(folderA, dirMount.Share.Path);
+        Assert.True(dirMount.ReadOnly);
+        Assert.NotNull(dirDesc.ExecutablePath);
+    }
+
+    [Fact]
+    public async Task ActiveSandboxSessionAllocatesUniqueIncomingFileNamesWithoutCollisions()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string tempVhdx = Path.Combine(_tempRoot, "unique-names-test.vhdx");
+        await File.WriteAllBytesAsync(tempVhdx, [0], ct);
+
+        ActiveSandboxSession session = CreateSyntheticRunningSession(
+            sandboxId: "sbx-unique-drop",
+            name: "Unique Drop",
+            templateId: "tpl-clean",
+            lifecycleMode: LifecycleMode.Ephemeral,
+            vhdxPath: tempVhdx,
+            network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            borderAccentHex: "#0066CC",
+            ownerSid: "S-1-5-21-1-2-3-1000",
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false);
+
+        try
+        {
+            Assert.Equal("setup.exe", session.AllocateUniqueIncomingFileName("setup.exe"));
+            Assert.Equal("SETUP (2).EXE", session.AllocateUniqueIncomingFileName("SETUP.EXE"));
+            Assert.Equal("setup (3).exe", session.AllocateUniqueIncomingFileName("setup.exe"));
+            Assert.Equal("archive.zip", session.AllocateUniqueIncomingFileName("archive.zip"));
+        }
+        finally
+        {
+            await session.RdpTunnel.DisposeAsync();
+            session.SystemHandle.Dispose();
+            session.WatcherCts.Dispose();
+            session.SessionLock.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task ExportDiagnosticsCreatesRedactedZipBundleAndDebugLogLevelPopulatesDiagnosticTrace()
+    {
+        const string SeededSecretBlob = "AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA_TEST_DPAPI_SECRET_DO_NOT_LEAK==";
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        await DisableWarmStandbyAsync(ct);
+
+        Assert.False(_orchestrator.ActivityLog.IsDebugEnabled);
+
+        // 1. Toggle LogLevel to "debug" over Named Pipe and verify IsDebugEnabled tracks settings.
+        IpcResponse statusBefore = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            ct);
+        Assert.True(statusBefore.Success, statusBefore.ErrorMessage);
+        Assert.NotNull(statusBefore.State);
+
+        IpcResponse enableDebugResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: statusBefore.State.Settings with { LogLevel = "debug" }),
+            ct);
+        Assert.True(enableDebugResp.Success, enableDebugResp.ErrorMessage);
+        Assert.True(_orchestrator.ActivityLog.IsDebugEnabled);
+
+        // Verify toggling back to "standard" disables debug recording, then re-enable "debug".
+        IpcResponse disableDebugResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: enableDebugResp.State!.Settings with { LogLevel = "standard" }),
+            ct);
+        Assert.True(disableDebugResp.Success, disableDebugResp.ErrorMessage);
+        Assert.False(_orchestrator.ActivityLog.IsDebugEnabled);
+        Assert.Equal(0, _orchestrator.ActivityLog.RecordDebug(ActivityCategory.System, "Suppressed standard entry"));
+
+        IpcResponse reenableDebugResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: disableDebugResp.State!.Settings with { LogLevel = "debug" }),
+            ct);
+        Assert.True(reenableDebugResp.Success, reenableDebugResp.ErrorMessage);
+        Assert.True(_orchestrator.ActivityLog.IsDebugEnabled);
+
+        // 2. Seed a base image with a realistic DPAPI password blob and exercise key operations so DiagnosticTrace is populated.
+        BaseImageRecord baseImage = await SeedBaseImageAsync(
+            "base-diag-01",
+            "Win11 Diagnostics Base",
+            ct,
+            protectedPasswordBase64: SeededSecretBlob);
+        SoftwareTemplateRecord draftTemplate = await CreateTemplateViaPipeAsync("Diag Template", baseImage.Id, ct);
+        SoftwareTemplateRecord sealedTemplate = await SealTemplateViaPipeAsync(draftTemplate.Id, ct);
+
+        IpcResponse cloneResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.CloneTemplate,
+                TemplateId: sealedTemplate.Id,
+                Name: "Diag Template Clone"),
+            ct);
+        Assert.True(cloneResp.Success, cloneResp.ErrorMessage);
+
+        SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync(
+            "sbx-diag-01",
+            "Diag Workspace",
+            sealedTemplate.Id,
+            ct);
+
+        IpcResponse networkResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateNetworkAcl,
+                UpdateNetworkAcl: new UpdateNetworkAclRequest(
+                    sandbox.Id,
+                    new NetworkProfileConfig(NetworkIsolationMode.StandardNat))),
+            ct);
+        Assert.True(networkResp.Success, networkResp.ErrorMessage);
+
+        // 3. Verify ActivityLog entries over Named Pipe carry structured DiagnosticTrace metadata.
+        IpcResponse activityResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetActivityLog),
+            ct);
+        Assert.True(activityResp.Success, activityResp.ErrorMessage);
+        Assert.NotNull(activityResp.ActivityEntries);
+
+        ActivityLogEntry sealedEntry = Assert.Single(
+            activityResp.ActivityEntries,
+            e => string.Equals(e.TitleKey, "Activity.TemplateSealed", StringComparison.Ordinal));
+        Assert.False(string.IsNullOrWhiteSpace(sealedEntry.DiagnosticTrace));
+        Assert.Contains($"templateId={sealedTemplate.Id}", sealedEntry.DiagnosticTrace, StringComparison.Ordinal);
+        Assert.Contains("diskSize=", sealedEntry.DiagnosticTrace, StringComparison.Ordinal);
+
+        ActivityLogEntry clonedEntry = Assert.Single(
+            activityResp.ActivityEntries,
+            e => string.Equals(e.TitleKey, "Activity.TemplateCloned", StringComparison.Ordinal));
+        Assert.False(string.IsNullOrWhiteSpace(clonedEntry.DiagnosticTrace));
+        Assert.Contains($"sourceTemplateId={sealedTemplate.Id}", clonedEntry.DiagnosticTrace, StringComparison.Ordinal);
+
+        ActivityLogEntry networkEntry = Assert.Single(
+            activityResp.ActivityEntries,
+            e => string.Equals(e.TitleKey, "Activity.NetworkUpdated", StringComparison.Ordinal));
+        Assert.False(string.IsNullOrWhiteSpace(networkEntry.DiagnosticTrace));
+        Assert.Contains($"sandboxId={sandbox.Id}", networkEntry.DiagnosticTrace, StringComparison.Ordinal);
+        Assert.Contains("network=StandardNat", networkEntry.DiagnosticTrace, StringComparison.Ordinal);
+
+        Assert.Contains(
+            activityResp.ActivityEntries,
+            e => string.Equals(e.Title, "Settings updated", StringComparison.Ordinal)
+                && !string.IsNullOrWhiteSpace(e.DiagnosticTrace)
+                && e.DiagnosticTrace.Contains("logLevel=debug", StringComparison.Ordinal));
+        Assert.DoesNotContain(
+            activityResp.ActivityEntries,
+            e => string.Equals(e.Title, "Suppressed standard entry", StringComparison.Ordinal));
+
+        // 4. Seed sample logs under <DataRoot>\logs (including a non-log file that must be excluded).
+        string logsDirectory = Path.Combine(_dataRoot, "logs");
+        Directory.CreateDirectory(logsDirectory);
+        await File.WriteAllTextAsync(
+            Path.Combine(logsDirectory, "service.log"),
+            "2026-12-07T00:00:00Z INFO Sandvisor service started cleanly.\n",
+            ct);
+        await File.WriteAllBytesAsync(Path.Combine(logsDirectory, "ignored.bin"), [0x01, 0x02, 0x03], ct);
+
+        // 5. Export diagnostics with default path (Path: null) and verify bundle path & redacted contents.
+        IpcResponse defaultExportResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics),
+            ct);
+        Assert.True(defaultExportResp.Success, defaultExportResp.ErrorMessage);
+        Assert.False(string.IsNullOrWhiteSpace(defaultExportResp.DiagnosticBundlePath));
+        Assert.True(File.Exists(defaultExportResp.DiagnosticBundlePath));
+        Assert.StartsWith(
+            Path.Combine(_dataRoot, "diagnostics"),
+            defaultExportResp.DiagnosticBundlePath,
+            StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith(".zip", defaultExportResp.DiagnosticBundlePath, StringComparison.OrdinalIgnoreCase);
+
+        // Also verify exporting with a directory path lacking ".zip" appends Sandvisor-Diagnostics-*.zip inside it.
+        string customExportDir = Path.Combine(_tempRoot, "custom-diag-out");
+        IpcResponse dirExportResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics, Path: customExportDir),
+            ct);
+        Assert.True(dirExportResp.Success, dirExportResp.ErrorMessage);
+        Assert.False(string.IsNullOrWhiteSpace(dirExportResp.DiagnosticBundlePath));
+        Assert.True(File.Exists(dirExportResp.DiagnosticBundlePath));
+        Assert.Equal(
+            Path.GetFullPath(customExportDir),
+            Path.GetDirectoryName(dirExportResp.DiagnosticBundlePath),
+            StringComparer.OrdinalIgnoreCase);
+        Assert.StartsWith(
+            "Sandvisor-Diagnostics-",
+            Path.GetFileName(dirExportResp.DiagnosticBundlePath),
+            StringComparison.Ordinal);
+
+        // 6. Inspect the generated zip archive contents thoroughly.
+        using ZipArchive archive = ZipFile.OpenRead(defaultExportResp.DiagnosticBundlePath);
+
+        string environmentText = await ReadZipEntryTextAsync(archive, "environment.txt", ct);
+        Assert.Contains("SandvisorVersion:", environmentText, StringComparison.Ordinal);
+        Assert.Contains("OSVersion:", environmentText, StringComparison.Ordinal);
+        Assert.Contains("ProcessorCount:", environmentText, StringComparison.Ordinal);
+        Assert.Contains("TotalAvailableMemoryBytes:", environmentText, StringComparison.Ordinal);
+        Assert.Contains("LogLevel: debug", environmentText, StringComparison.Ordinal);
+        Assert.Contains("BaseImageCount: 1", environmentText, StringComparison.Ordinal);
+        Assert.Contains("TemplateCount: 2", environmentText, StringComparison.Ordinal);
+        Assert.Contains("WarmStandby:", environmentText, StringComparison.Ordinal);
+        Assert.DoesNotContain(SeededSecretBlob, environmentText, StringComparison.Ordinal);
+
+        string redactedStateJson = await ReadZipEntryTextAsync(archive, "state-redacted.json", ct);
+        Assert.Contains("[REDACTED]", redactedStateJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(SeededSecretBlob, redactedStateJson, StringComparison.Ordinal);
+
+        SandvisorStateDocument? deserializedRedactedState = JsonSerializer.Deserialize(
+            redactedStateJson,
+            SandvisorStateJsonContext.Default.SandvisorStateDocument);
+        Assert.NotNull(deserializedRedactedState);
+        BaseImageRecord redactedBaseImage = Assert.Single(deserializedRedactedState.BaseImages);
+        Assert.Equal("[REDACTED]", redactedBaseImage.ProtectedPasswordBase64);
+
+        string timelineText = await ReadZipEntryTextAsync(archive, "activity-timeline.txt", ct);
+        Assert.Contains("DiagnosticTrace:", timelineText, StringComparison.Ordinal);
+        Assert.Contains($"templateId={sealedTemplate.Id}", timelineText, StringComparison.Ordinal);
+        Assert.Contains("network=StandardNat", timelineText, StringComparison.Ordinal);
+
+        string timelineJson = await ReadZipEntryTextAsync(archive, "activity-timeline.json", ct);
+        IReadOnlyList<ActivityLogEntry>? deserializedTimeline = JsonSerializer.Deserialize(
+            timelineJson,
+            SandvisorStateJsonContext.Default.IReadOnlyListActivityLogEntry);
+        Assert.NotNull(deserializedTimeline);
+        Assert.Contains(deserializedTimeline, e => !string.IsNullOrWhiteSpace(e.DiagnosticTrace));
+
+        string serviceLogText = await ReadZipEntryTextAsync(archive, "logs/service.log", ct);
+        Assert.Contains("Sandvisor service started cleanly.", serviceLogText, StringComparison.Ordinal);
+        Assert.Null(archive.GetEntry("logs/ignored.bin"));
+    }
+
+    [Fact]
+    public async Task OfflineDifferAndTelemetryCoordinatorDiffFilesRealRegistryHivesAndExtractSafeArtifactZip()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        await DisableWarmStandbyAsync(ct);
+
+        // 1. Stage realistic template and active directory trees with created, modified, unchanged, and noisy files.
+        string diffRoot = Path.Combine(_tempRoot, "offline-diff");
+        string templateRoot = Path.Combine(diffRoot, "template");
+        string activeRoot = Path.Combine(diffRoot, "active");
+
+        string unchangedRelPath = Path.Combine("Program Files", "CommonApp", "readme.txt");
+        string modifiedRelPath = Path.Combine("Users", "admin", "Documents", "notes.txt");
+        string createdDesktopRelPath = Path.Combine("Users", "admin", "Desktop", "dropped.exe");
+        string createdProgramDataRelPath = Path.Combine("ProgramData", "AcmeTool", "settings.ini");
+
+        string noisyAgentRelPath = Path.Combine("ProgramData", "Microsoft", "Windows", "SvcHost", "wintasksvc-a1b2.exe");
+        string noisyDefenderRelPath = Path.Combine("ProgramData", "Microsoft", "Windows Defender", "scan.dat");
+        string noisyWebCacheRelPath = Path.Combine("Users", "admin", "AppData", "Local", "Microsoft", "Windows", "WebCache", "V01.log");
+        string noisyEtlRelPath = Path.Combine("Windows", "Temp", "trace.etl");
+
+        DateTime baselineTimestamp = new(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc);
+        await WriteTestFileAsync(Path.Combine(templateRoot, unchangedRelPath), "unchanged baseline content", baselineTimestamp, ct);
+        await WriteTestFileAsync(Path.Combine(activeRoot, unchangedRelPath), "unchanged baseline content", baselineTimestamp, ct);
+
+        await WriteTestFileAsync(Path.Combine(templateRoot, modifiedRelPath), "original notes", baselineTimestamp, ct);
+        byte[] modifiedBytes = "modified notes with extra payload data"u8.ToArray();
+        await WriteTestBytesAsync(Path.Combine(activeRoot, modifiedRelPath), modifiedBytes, baselineTimestamp.AddMinutes(5), ct);
+
+        byte[] droppedExeBytes = "MZ_SIMULATED_PE_ARTIFACT_PAYLOAD"u8.ToArray();
+        await WriteTestBytesAsync(Path.Combine(activeRoot, createdDesktopRelPath), droppedExeBytes, baselineTimestamp.AddMinutes(6), ct);
+
+        byte[] settingsBytes = "[agent]\nmode=isolated\n"u8.ToArray();
+        await WriteTestBytesAsync(Path.Combine(activeRoot, createdProgramDataRelPath), settingsBytes, baselineTimestamp.AddMinutes(7), ct);
+
+        // Seed noisy files in activeRoot that must be filtered out by VhdxOfflineDiffer.
+        await WriteTestFileAsync(Path.Combine(activeRoot, noisyAgentRelPath), "guest helper", baselineTimestamp.AddMinutes(8), ct);
+        await WriteTestFileAsync(Path.Combine(activeRoot, noisyDefenderRelPath), "defender cache", baselineTimestamp.AddMinutes(8), ct);
+        await WriteTestFileAsync(Path.Combine(activeRoot, noisyWebCacheRelPath), "webcache", baselineTimestamp.AddMinutes(8), ct);
+        await WriteTestFileAsync(Path.Combine(activeRoot, noisyEtlRelPath), "etl trace", baselineTimestamp.AddMinutes(8), ct);
+
+        // 2. Build two real Windows Registry hive files (NTUSER.DAT) via RegLoadAppKeyW (no elevation required!)
+        //    to verify real offline registry diffing + persistence flagging.
+        string templateNtUserPath = Path.Combine(templateRoot, "Users", "admin", "NTUSER.DAT");
+        string activeNtUserPath = Path.Combine(activeRoot, "Users", "admin", "NTUSER.DAT");
+        TestHiveWriter.CreateNtUserHive(
+            templateNtUserPath,
+            runValues: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["LegitApp"] = @"C:\Tools\legit.exe",
+            },
+            environmentValues: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["TEMP"] = @"C:\Users\admin\AppData\Local\Temp",
+            });
+        TestHiveWriter.CreateNtUserHive(
+            activeNtUserPath,
+            runValues: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["LegitApp"] = @"C:\Tools\legit.exe",
+                ["DropperPersist"] = @"C:\Users\admin\Desktop\dropped.exe",
+            },
+            environmentValues: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["TEMP"] = @"C:\Users\admin\AppData\Local\CustomTemp",
+            });
+
+        // 3. Run VhdxOfflineDiffer.DiffDirectories and verify file artifacts, SHA-256s, and noise filtering.
+        OfflineDiffResult diff = VhdxOfflineDiffer.DiffDirectories(
+            templateRoot,
+            activeRoot,
+            new DateTimeOffset(baselineTimestamp),
+            ct);
+
+        string expectedDroppedSha256 = Convert.ToHexStringLower(SHA256.HashData(droppedExeBytes));
+        string expectedModifiedSha256 = Convert.ToHexStringLower(SHA256.HashData(modifiedBytes));
+        string expectedSettingsSha256 = Convert.ToHexStringLower(SHA256.HashData(settingsBytes));
+
+        Assert.Equal(3, diff.Files.Count);
+
+        TelemetryFileEvent droppedEvent = Assert.Single(
+            diff.Files,
+            f => string.Equals(f.Path, @"C:\Users\admin\Desktop\dropped.exe", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal("Created", droppedEvent.Action);
+        Assert.Equal(droppedExeBytes.Length, droppedEvent.SizeBytes);
+        Assert.Equal(expectedDroppedSha256, droppedEvent.Sha256);
+        Assert.True(droppedEvent.CanExtract);
+        Assert.Equal(TelemetrySource.DiskDiff, droppedEvent.Source);
+
+        TelemetryFileEvent settingsEvent = Assert.Single(
+            diff.Files,
+            f => string.Equals(f.Path, @"C:\ProgramData\AcmeTool\settings.ini", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal("Created", settingsEvent.Action);
+        Assert.Equal(expectedSettingsSha256, settingsEvent.Sha256);
+
+        TelemetryFileEvent modifiedEvent = Assert.Single(
+            diff.Files,
+            f => string.Equals(f.Path, @"C:\Users\admin\Documents\notes.txt", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal("Modified", modifiedEvent.Action);
+        Assert.Equal(modifiedBytes.Length, modifiedEvent.SizeBytes);
+        Assert.Equal(expectedModifiedSha256, modifiedEvent.Sha256);
+
+        Assert.DoesNotContain(diff.Files, f => f.Path.Contains("readme.txt", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(diff.Files, f => f.Path.Contains("wintasksvc-", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(diff.Files, f => f.Path.Contains("Windows Defender", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(diff.Files, f => f.Path.Contains("WebCache", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(diff.Files, f => f.Path.EndsWith(".etl", StringComparison.OrdinalIgnoreCase));
+
+        // 4. Exercise SandboxTelemetryCoordinator merging live kernel telemetry + offline diff + ExtractArtifacts zip!
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-tel-01", "Win11 Telemetry Base", ct);
+        SoftwareTemplateRecord template = await SealTemplateViaPipeAsync(
+            (await CreateTemplateViaPipeAsync("Telemetry Template", baseImage.Id, ct)).Id,
+            ct);
+        SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync(
+            "sbx-tel-01",
+            "Malware Analysis Box",
+            template.Id,
+            ct);
+
+        var hcsComputeManager = new HcsComputeManager();
+        using var hcnNetworkManager = new HcnNetworkManager();
+        await using var warmStandbyPool = new WarmStandbyPool(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager);
+        var guestControlClient = new GuestControlClient();
+        var runtimeCoordinator = new SandboxRuntimeCoordinator(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager,
+            warmStandbyPool,
+            guestControlClient,
+            NullLogger.Instance);
+        var telemetryActivityLog = new ActivityLogStore();
+        using var telemetryCoordinator = new SandboxTelemetryCoordinator(
+            _configStore,
+            guestControlClient,
+            runtimeCoordinator,
+            new VhdxOfflineDiffer(),
+            telemetryActivityLog,
+            openOfflineVolumeAsync: (_, _) => Task.FromResult<IOfflineVolumeMount>(new DirectoryVolumeMount(activeRoot)));
+
+        DateTimeOffset liveStartUtc = DateTimeOffset.UtcNow.AddSeconds(-30);
+        telemetryCoordinator.MergeGuestBatch(
+            sandbox.Id,
+            sandbox.Name,
+            new GuestTelemetryBatch(
+                LastSequence: 12,
+                Processes:
+                [
+                    new TelemetryProcessRecord(
+                        ProcessId: 4040,
+                        ParentProcessId: 1020,
+                        ImageName: "dropped.exe",
+                        ImagePath: @"C:\Users\admin\Desktop\dropped.exe",
+                        CommandLine: "\"C:\\Users\\admin\\Desktop\\dropped.exe\" --silent",
+                        StartedAtUtc: liveStartUtc,
+                        IsAlive: true,
+                        IsTrackedRoot: true),
+                ],
+                Files:
+                [
+                    new TelemetryFileEvent(
+                        Sequence: 1,
+                        TimestampUtc: liveStartUtc.AddSeconds(2),
+                        Action: "Created",
+                        Path: @"C:\Users\admin\Desktop\dropped.exe",
+                        ProcessName: "dropped.exe",
+                        ProcessId: 4040,
+                        SizeBytes: droppedExeBytes.Length,
+                        Sha256: expectedDroppedSha256,
+                        CanExtract: true,
+                        Source: TelemetrySource.LiveKernel),
+                ],
+                Registry: [],
+                Network:
+                [
+                    new TelemetryNetworkEvent(
+                        Sequence: 2,
+                        TimestampUtc: liveStartUtc.AddSeconds(3),
+                        Protocol: "TCP",
+                        RemoteEndpoint: "93.184.216.34",
+                        DomainName: "example.com",
+                        RemotePort: 443,
+                        ProcessName: "dropped.exe",
+                        ProcessId: 4040,
+                        IsBlocked: false,
+                        BytesSent: 512,
+                        Source: TelemetrySource.LiveKernel),
+                ]));
+
+        telemetryCoordinator.MergeOfflineArtifacts(sandbox.Id, sandbox.Name, diff);
+
+        var caller = new CallerIdentityInfo(ProcessId: Environment.ProcessId, Sid: PipeSecurityHelper.GetCurrentUserSid());
+        IpcResponse telemetryResp = await telemetryCoordinator.HandleGetSandboxTelemetryAsync(
+            "tel-1",
+            sandbox.Id,
+            afterSequence: null,
+            caller,
+            ct);
+        Assert.True(telemetryResp.Success, telemetryResp.ErrorMessage);
+        Assert.NotNull(telemetryResp.Telemetry);
+        Assert.False(telemetryResp.Telemetry.IsRunning);
+        Assert.True(telemetryResp.Telemetry.CanOfflineScan);
+        Assert.True(telemetryResp.Telemetry.HasOfflineScan);
+        Assert.Single(telemetryResp.Telemetry.Processes);
+        Assert.Single(telemetryResp.Telemetry.Network);
+        // Offline scan writes ONLY to Artifacts (not to realtime Files or Registry timelines).
+        Assert.Single(telemetryResp.Telemetry.Files);
+        Assert.Empty(telemetryResp.Telemetry.Registry);
+
+        IpcResponse artifactPageResp = await telemetryCoordinator.HandleQuerySandboxTelemetryPageAsync(
+            "art-1",
+            new TelemetryPageQueryRequest(sandbox.Id, TelemetryPageTab.Artifacts, Page: 1, PageSize: 50),
+            caller,
+            ct);
+        Assert.True(artifactPageResp.Success, artifactPageResp.ErrorMessage);
+        Assert.Equal(3, artifactPageResp.TelemetryPage?.TotalCount);
+
+        string artifactZipPath = Path.Combine(_tempRoot, "extracted-artifacts.zip");
+        IpcResponse extractResp = await telemetryCoordinator.HandleExtractArtifactsAsync(
+            "ext-1",
+            new ExtractArtifactsRequest(
+                SandboxId: sandbox.Id,
+                GuestPaths: null,
+                OutputZipPath: artifactZipPath),
+            caller,
+            ct);
+
+        Assert.True(extractResp.Success, extractResp.ErrorMessage);
+        Assert.Equal(Path.GetFullPath(artifactZipPath), extractResp.ExtractedArtifactPath, StringComparer.OrdinalIgnoreCase);
+        Assert.True(File.Exists(artifactZipPath));
+
+        using (ZipArchive zip = ZipFile.OpenRead(artifactZipPath))
+        {
+            string manifestText = await ReadZipEntryTextAsync(zip, "manifest.txt", ct);
+            Assert.Contains(@"C:\Users\admin\Desktop\dropped.exe", manifestText, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(@"C:\Users\admin\Documents\notes.txt", manifestText, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(@"C:\ProgramData\AcmeTool\settings.ini", manifestText, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(expectedDroppedSha256, manifestText, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(expectedModifiedSha256, manifestText, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(expectedSettingsSha256, manifestText, StringComparison.OrdinalIgnoreCase);
+
+            List<ZipArchiveEntry> artifactEntries = [];
+            foreach (ZipArchiveEntry entry in zip.Entries)
+            {
+                if (entry.FullName.StartsWith("files/", StringComparison.Ordinal))
+                {
+                    artifactEntries.Add(entry);
+                }
+            }
+
+            Assert.Equal(3, artifactEntries.Count);
+            Assert.All(artifactEntries, e => Assert.EndsWith(".artifact", e.FullName, StringComparison.Ordinal));
+
+            ZipArchiveEntry droppedEntry = Assert.Single(
+                artifactEntries,
+                e => e.FullName.EndsWith("_dropped.exe.artifact", StringComparison.OrdinalIgnoreCase));
+            await using Stream droppedStream = droppedEntry.Open();
+            using var ms = new MemoryStream();
+            await droppedStream.CopyToAsync(ms, ct);
+            Assert.Equal(expectedDroppedSha256, Convert.ToHexStringLower(SHA256.HashData(ms.ToArray())));
+        }
+
+        // 5. Verify Named Pipe IPC routing for GetSandboxTelemetry, RunOfflineDiskScan guard on running sandbox,
+        //    and RunningSandboxInfo.GuestAgentExecutablePath propagation.
+        string customAgentPath = @"C:\ProgramData\Microsoft\Windows\SvcHost\wintasksvc-abcd.exe";
+        ActiveSandboxSession runningSession = CreateSyntheticRunningSession(
+            sandboxId: sandbox.Id,
+            name: sandbox.Name,
+            templateId: template.Id,
+            lifecycleMode: LifecycleMode.Persistent,
+            vhdxPath: sandbox.ActiveVhdxPath,
+            network: sandbox.Network,
+            borderAccentHex: sandbox.BorderAccentHex,
+            ownerSid: PipeSecurityHelper.GetCurrentUserSid(),
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false,
+            guestAgentExecutablePath: customAgentPath);
+        _orchestrator.RegisterRunningSessionForTesting(runningSession);
+
+        IpcResponse statusWithAgentPath = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            ct);
+        Assert.True(statusWithAgentPath.Success, statusWithAgentPath.ErrorMessage);
+        RunningSandboxInfo runningInfo = Assert.Single(
+            statusWithAgentPath.RunningSandboxes!,
+            r => string.Equals(r.SandboxId, sandbox.Id, StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(customAgentPath, runningInfo.GuestAgentExecutablePath);
+
+        IpcResponse pipeTelemetryResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.GetSandboxTelemetry,
+                SandboxId: sandbox.Id),
+            ct);
+        Assert.True(pipeTelemetryResp.Success, pipeTelemetryResp.ErrorMessage);
+        Assert.NotNull(pipeTelemetryResp.Telemetry);
+        Assert.True(pipeTelemetryResp.Telemetry.IsRunning);
+        Assert.False(pipeTelemetryResp.Telemetry.CanOfflineScan);
+
+        IpcResponse blockedScanEn = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.RunOfflineDiskScan,
+                SandboxId: sandbox.Id,
+                ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+            ct);
+        Assert.False(blockedScanEn.Success);
+        Assert.Contains("offline disk scan", blockedScanEn.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        IpcResponse blockedScanZh = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.RunOfflineDiskScan,
+                SandboxId: sandbox.Id,
+                ClientLanguage: SandvisorLocalizer.SimplifiedChineseLanguageCode),
+            ct);
+        Assert.False(blockedScanZh.Success);
+        Assert.Contains("离线磁盘扫描", blockedScanZh.ErrorMessage ?? string.Empty, StringComparison.Ordinal);
+
+        IpcResponse stopResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.StopSandbox, SandboxId: sandbox.Id),
+            ct);
+        Assert.True(stopResp.Success, stopResp.ErrorMessage);
+
+        IpcResponse dumpStoppedResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.DumpProcessMemory,
+                DumpProcessMemory: new DumpProcessMemoryRequest(sandbox.Id, ProcessId: 4040),
+                ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+            ct);
+        Assert.False(dumpStoppedResp.Success);
+        Assert.Contains("not currently running", dumpStoppedResp.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task OfflineTelemetryVolumeMappingDedupGpuMmioAndJunctionGuardsEnforced()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        await DisableWarmStandbyAsync(ct);
+
+        // 1. TryMapGuestPathIntoVolume must accept real mounted VHDX \\?\Volume{GUID}\ roots without doubling backslashes.
+        const string VolumeGuidRoot = @"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\";
+        string? mappedVolumePath = SandboxTelemetryCoordinator.TryMapGuestPathIntoVolume(
+            VolumeGuidRoot,
+            @"C:\Users\admin\Downloads\dropped.bin");
+        Assert.Equal(
+            @"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\Users\admin\Downloads\dropped.bin",
+            mappedVolumePath);
+        Assert.Null(
+            SandboxTelemetryCoordinator.TryMapGuestPathIntoVolume(
+                VolumeGuidRoot,
+                @"C:\Users\..\..\Windows\System32\cmd.exe"));
+
+        // 2. HcsComputeManager.CreateComputeSystemDocument reserves GPU-PV MMIO apertures when reserveGpuMmioSpace=true
+        //    even if GpuMode is Disabled (required for WarmStandbyPool runtime GPU-PV hot-attach).
+        var hcsComputeManager = new HcsComputeManager();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var disabledGpuProfile = new SandboxProfile(
+            Id: "sbx-mmio-check",
+            Name: "MMIO Check",
+            TemplateId: "tpl-mmio",
+            LifecycleMode: LifecycleMode.Ephemeral,
+            ActiveVhdxPath: Path.Combine(_tempRoot, "standby-mmio.vhdx"),
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 4096),
+            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#0071E3",
+            PinnedOnHome: false,
+            CreatedAtUtc: now,
+            LastUsedAtUtc: now);
+
+        HcsComputeSystemDocument withoutMmio = hcsComputeManager.CreateComputeSystemDocument(
+            disabledGpuProfile,
+            disabledGpuProfile.ActiveVhdxPath,
+            reserveGpuMmioSpace: false);
+        Assert.Null(withoutMmio.VirtualMachine.ComputeTopology.Memory.LowMmioGapInMB);
+        Assert.Null(withoutMmio.VirtualMachine.ComputeTopology.Memory.HighMmioBaseInMB);
+        Assert.Null(withoutMmio.VirtualMachine.ComputeTopology.Memory.HighMmioGapInMB);
+
+        HcsComputeSystemDocument withReservedMmio = hcsComputeManager.CreateComputeSystemDocument(
+            disabledGpuProfile,
+            disabledGpuProfile.ActiveVhdxPath,
+            reserveGpuMmioSpace: true);
+        Assert.True((withReservedMmio.VirtualMachine.ComputeTopology.Memory.LowMmioGapInMB ?? 0UL) > 0UL);
+        Assert.True((withReservedMmio.VirtualMachine.ComputeTopology.Memory.HighMmioBaseInMB ?? 0UL) > 0UL);
+        Assert.True((withReservedMmio.VirtualMachine.ComputeTopology.Memory.HighMmioGapInMB ?? 0UL) > 0UL);
+
+        // 2b. WarmStandbyPool boots GPU-PV cleanly at UEFI boot (matching Cold Boot), discovers HostDriverStore shares,
+        //     tracks GpuMode + HasGpuPv on ActiveVmHandle, and enforces GpuMode matching on claim.
+        var syntheticHostGpus = new HostGpuDeviceInfo[]
+        {
+            new(
+                Name: "Synthetic Partitionable GPU",
+                DeviceInterfacePath: @"\\?\PCI#VEN_10DE&DEV_2684#0000#{064092b3-625e-43bf-9eb5-dc845897dd59}\GPUPARAV",
+                DriverStoreFolderPath: @"C:\Windows\System32\DriverStore\FileRepository\nv_dispig.inf_amd64_test"),
+        };
+
+        var seedShare = new HcsPlan9Share(
+            Name: "sandvisor-standby-seed",
+            AccessName: "SandvisorSeed",
+            Path: _tempRoot,
+            Port: SandvisorConstants.Plan9Port,
+            Flags: (int)(HcsPlan9ShareFlags.ReadOnly | HcsPlan9ShareFlags.AllowSubPaths));
+
+        SandboxProfile gpuStandbyProfile = WarmStandbyPool.BuildStandbyProfile(
+            templateId: "tpl-standby-gpu",
+            vhdxPath: disabledGpuProfile.ActiveVhdxPath,
+            networkConfig: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            gpuMode: GpuMode.Default);
+        Assert.Equal(GpuMode.Default, gpuStandbyProfile.Gpu.Mode);
+        Assert.True(gpuStandbyProfile.Gpu.EnableHostDriverStore);
+        bool gpuStandbyHasGpuPv = HcsComputeManager.BuildGpuConfiguration(gpuStandbyProfile.Gpu, syntheticHostGpus) is not null;
+        Assert.True(gpuStandbyHasGpuPv);
+
+        HcsComputeSystemDocument gpuStandbyDoc = hcsComputeManager.CreateComputeSystemDocument(
+            profile: gpuStandbyProfile,
+            vhdxPath: gpuStandbyProfile.ActiveVhdxPath,
+            plan9Shares: [seedShare],
+            hostGpus: syntheticHostGpus,
+            reserveGpuMmioSpace: false);
+        Assert.True((gpuStandbyDoc.VirtualMachine.ComputeTopology.Memory.LowMmioGapInMB ?? 0UL) > 0UL);
+        Assert.True((gpuStandbyDoc.VirtualMachine.ComputeTopology.Memory.HighMmioBaseInMB ?? 0UL) > 0UL);
+        Assert.True((gpuStandbyDoc.VirtualMachine.ComputeTopology.Memory.HighMmioGapInMB ?? 0UL) > 0UL);
+
+        List<HcsPlan9Share> standbyDriverShares = SandboxRuntimeCoordinator.ExtractHostDriverStoreShares(gpuStandbyDoc);
+        HcsPlan9Share standbyDriverShare = Assert.Single(standbyDriverShares);
+        Assert.Equal(
+            @"C:\Windows\System32\HostDriverStore\FileRepository\nv_dispig.inf_amd64_test",
+            SandboxRuntimeCoordinator.ResolveHostDriverStoreMountPoint(standbyDriverShare));
+
+        SandboxProfile cpuStandbyProfile = WarmStandbyPool.BuildStandbyProfile(
+            templateId: "tpl-standby-gpu",
+            vhdxPath: disabledGpuProfile.ActiveVhdxPath,
+            networkConfig: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            gpuMode: GpuMode.Disabled);
+        Assert.Equal(GpuMode.Disabled, cpuStandbyProfile.Gpu.Mode);
+        Assert.False(cpuStandbyProfile.Gpu.EnableHostDriverStore);
+        Assert.Null(HcsComputeManager.BuildGpuConfiguration(cpuStandbyProfile.Gpu, syntheticHostGpus));
+
+        HcsComputeSystemDocument cpuStandbyDoc = hcsComputeManager.CreateComputeSystemDocument(
+            profile: cpuStandbyProfile,
+            vhdxPath: cpuStandbyProfile.ActiveVhdxPath,
+            plan9Shares: [seedShare],
+            hostGpus: null,
+            reserveGpuMmioSpace: false);
+        Assert.Null(cpuStandbyDoc.VirtualMachine.ComputeTopology.Memory.LowMmioGapInMB);
+        Assert.Empty(SandboxRuntimeCoordinator.ExtractHostDriverStoreShares(cpuStandbyDoc));
+
+        using var standbyDummyHandle = new SafeHcsSystemHandle();
+        var gpuStandbyHandle = new ActiveVmHandle(
+            computeSystemId: Guid.NewGuid().ToString("D"),
+            runtimeVmId: Guid.NewGuid(),
+            systemHandle: standbyDummyHandle,
+            templateId: "tpl-standby-gpu",
+            templateName: "GPU Standby Template",
+            baseImageId: "base-standby",
+            guestUsername: SandvisorConstants.DefaultGuestUsername,
+            protectedPasswordBase64: string.Empty,
+            ephemeralVhdxPath: disabledGpuProfile.ActiveVhdxPath,
+            vmgsPath: Path.ChangeExtension(disabledGpuProfile.ActiveVhdxPath, ".vmgs"),
+            networkEndpoint: null,
+            networkMode: NetworkIsolationMode.InternetOnly,
+            seedPlan9Share: seedShare,
+            bootedAtUtc: now,
+            guestAgentReady: true,
+            templateVhdxPath: disabledGpuProfile.ActiveVhdxPath,
+            gpuMode: GpuMode.Default,
+            hasGpuPv: gpuStandbyHasGpuPv);
+
+        Assert.Equal(GpuMode.Default, gpuStandbyHandle.GpuMode);
+        Assert.True(gpuStandbyHandle.HasGpuPv);
+        Assert.True(WarmStandbyPool.IsStandbyConfigurationMatch(
+            gpuStandbyHandle,
+            "tpl-standby-gpu",
+            NetworkIsolationMode.InternetOnly,
+            GpuMode.Default));
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationMatch(
+            gpuStandbyHandle,
+            "tpl-standby-gpu",
+            NetworkIsolationMode.InternetOnly,
+            GpuMode.Disabled));
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationMatch(
+            gpuStandbyHandle,
+            "tpl-standby-gpu",
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Default));
+
+        // 2c. BuildWatchLaunchPaths excludes explorer.exe, collects delivered files and extra mounts, and skips profile shares.
+        List<string> watchPaths = SandboxRuntimeCoordinator.BuildWatchLaunchPaths(
+            new GuestLaunchDescriptor(
+                ExecutablePath: @"C:\Windows\explorer.exe",
+                FilePath: @"C:\SandvisorIncoming\sample.pdf"),
+            [
+                new SandboxRuntimeCoordinator.PlannedSingleCopyFile(@"C:\host\sample.pdf", @"C:\SandvisorIncoming\sample.pdf"),
+                new SandboxRuntimeCoordinator.PlannedSingleCopyFile(@"C:\host\tool.exe", @"C:\Users\Public\Downloads\tool.exe"),
+            ],
+            [
+                new SandboxRuntimeCoordinator.PlannedShareMount(
+                    RuleId: null,
+                    Share: seedShare,
+                    GuestMountPoint: @"C:\SandvisorShares\Incoming",
+                    ReadOnly: true,
+                    AddAtRuntime: false,
+                    IsExtraShare: true),
+                new SandboxRuntimeCoordinator.PlannedShareMount(
+                    RuleId: "sf-profile",
+                    Share: seedShare,
+                    GuestMountPoint: @"C:\SandvisorShares\ProfileDocs",
+                    ReadOnly: true,
+                    AddAtRuntime: false,
+                    IsExtraShare: false),
+            ]);
+        Assert.DoesNotContain(watchPaths, p => p.Contains("explorer.exe", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(@"C:\SandvisorIncoming\sample.pdf", watchPaths);
+        Assert.Contains(@"C:\Users\Public\Downloads\tool.exe", watchPaths);
+        Assert.Contains(@"C:\SandvisorShares\Incoming", watchPaths);
+        Assert.DoesNotContain(@"C:\SandvisorShares\ProfileDocs", watchPaths);
+        Assert.Equal(3, watchPaths.Count);
+
+        // 3. MergeGuestBatch deduplicates overlapping and replayed sequence numbers across Files, Registry, and Network.
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-reg-01", "Win11 Regression Base", ct);
+        SoftwareTemplateRecord template = await SealTemplateViaPipeAsync(
+            (await CreateTemplateViaPipeAsync("Regression Template", baseImage.Id, ct)).Id,
+            ct);
+        SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync(
+            "sbx-reg-01",
+            "Regression Box",
+            template.Id,
+            ct);
+
+        string activeRoot = Path.Combine(_tempRoot, "junction-active");
+        string outsideHostDir = Path.Combine(_tempRoot, "outside-host-secret");
+        Directory.CreateDirectory(Path.Combine(activeRoot, "Users", "admin", "Desktop"));
+        Directory.CreateDirectory(Path.Combine(activeRoot, "Users", "admin", "Documents"));
+        Directory.CreateDirectory(outsideHostDir);
+
+        using var hcnNetworkManager = new HcnNetworkManager();
+        await using var warmStandbyPool = new WarmStandbyPool(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager);
+        var guestControlClient = new GuestControlClient();
+        var runtimeCoordinator = new SandboxRuntimeCoordinator(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager,
+            warmStandbyPool,
+            guestControlClient,
+            NullLogger.Instance);
+        using var telemetryCoordinator = new SandboxTelemetryCoordinator(
+            _configStore,
+            guestControlClient,
+            runtimeCoordinator,
+            new VhdxOfflineDiffer(),
+            openOfflineVolumeAsync: (_, _) => Task.FromResult<IOfflineVolumeMount>(new DirectoryVolumeMount(activeRoot)));
+
+        var firstBatch = new GuestTelemetryBatch(
+            LastSequence: 10,
+            Processes: [],
+            Files:
+            [
+                new TelemetryFileEvent(3, now, "Created", @"C:\Users\admin\Desktop\a.bin", "app.exe", 1001, 10, null, true),
+            ],
+            Registry:
+            [
+                new TelemetryRegistryEvent(5, now, "SetValue", @"HKCU\Environment", "A", "1", "app.exe", 1001),
+            ],
+            Network:
+            [
+                new TelemetryNetworkEvent(8, now, "TCP", "93.184.216.34", "example.com", 443, "app.exe", 1001),
+            ]);
+
+        var overlappingBatch = new GuestTelemetryBatch(
+            LastSequence: 12,
+            Processes: [],
+            Files:
+            [
+                new TelemetryFileEvent(3, now, "Created", @"C:\Users\admin\Desktop\a.bin", "app.exe", 1001, 10, null, true),
+                new TelemetryFileEvent(11, now.AddSeconds(1), "Created", @"C:\Users\admin\Desktop\b.bin", "app.exe", 1001, 20, null, true),
+            ],
+            Registry:
+            [
+                new TelemetryRegistryEvent(5, now, "SetValue", @"HKCU\Environment", "A", "1", "app.exe", 1001),
+                new TelemetryRegistryEvent(12, now.AddSeconds(1), "SetValue", @"HKCU\Environment", "B", "2", "app.exe", 1001),
+            ],
+            Network:
+            [
+                new TelemetryNetworkEvent(8, now, "TCP", "93.184.216.34", "example.com", 443, "app.exe", 1001),
+            ]);
+
+        telemetryCoordinator.MergeGuestBatch(sandbox.Id, sandbox.Name, firstBatch);
+        telemetryCoordinator.MergeGuestBatch(sandbox.Id, sandbox.Name, overlappingBatch);
+        telemetryCoordinator.MergeGuestBatch(sandbox.Id, sandbox.Name, firstBatch);
+
+        var caller = new CallerIdentityInfo(Environment.ProcessId, PipeSecurityHelper.GetCurrentUserSid());
+        IpcResponse dedupSnapshotResp = await telemetryCoordinator.HandleGetSandboxTelemetryAsync(
+            "dedup-1",
+            sandbox.Id,
+            afterSequence: null,
+            caller,
+            ct);
+        Assert.True(dedupSnapshotResp.Success, dedupSnapshotResp.ErrorMessage);
+        Assert.NotNull(dedupSnapshotResp.Telemetry);
+        Assert.Equal(2, dedupSnapshotResp.Telemetry.Files.Count);
+        Assert.Equal(2, dedupSnapshotResp.Telemetry.Registry.Count);
+        Assert.Single(dedupSnapshotResp.Telemetry.Network);
+
+        // 4. Real NTFS junctions pointing outside the sandbox root must be rejected by both VhdxOfflineDiffer
+        //    and SandboxTelemetryCoordinator.HandleExtractArtifactsAsync.
+        string legitFilePath = Path.Combine(activeRoot, "Users", "admin", "Desktop", "legit.bin");
+        byte[] legitBytes = "LEGIT_SANDBOX_ARTIFACT"u8.ToArray();
+        await File.WriteAllBytesAsync(legitFilePath, legitBytes, ct);
+
+        string outsideSecretPath = Path.Combine(outsideHostDir, "host-secret.txt");
+        await File.WriteAllTextAsync(outsideSecretPath, "HOST_SECRET_MUST_NOT_BE_EXTRACTED", ct);
+        TestHiveWriter.CreateNtUserHive(
+            Path.Combine(outsideHostDir, "NTUSER.DAT"),
+            runValues: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["HostSecretPersistence"] = @"C:\outside\evil.exe",
+            },
+            environmentValues: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+
+        string fileJunctionPath = Path.Combine(activeRoot, "Users", "admin", "Documents", "escaped-dir");
+        string userJunctionPath = Path.Combine(activeRoot, "Users", "escapeduser");
+        CreateNtfsJunction(fileJunctionPath, outsideHostDir);
+        CreateNtfsJunction(userJunctionPath, outsideHostDir);
+
+        try
+        {
+            Assert.False(VhdxOfflineDiffer.ContainsReparsePointInRelativePath(activeRoot, @"Users\admin\Desktop\legit.bin"));
+            Assert.True(VhdxOfflineDiffer.ContainsReparsePointInRelativePath(activeRoot, @"Users\admin\Documents\escaped-dir\host-secret.txt"));
+            Assert.True(VhdxOfflineDiffer.ContainsReparsePointInRelativePath(activeRoot, @"Users\escapeduser\NTUSER.DAT"));
+
+            OfflineDiffResult junctionDiff = VhdxOfflineDiffer.DiffDirectories(
+                templateRootDir: null,
+                activeRootDir: activeRoot,
+                createdAfterUtc: now.AddMinutes(-5),
+                cancellationToken: ct);
+
+            Assert.Contains(
+                junctionDiff.Files,
+                f => string.Equals(f.Path, @"C:\Users\admin\Desktop\legit.bin", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(
+                junctionDiff.Files,
+                f => f.Path.Contains("host-secret.txt", StringComparison.OrdinalIgnoreCase));
+
+            string blockedOnlyZipPath = Path.Combine(_tempRoot, "junction-blocked-only.zip");
+            IpcResponse blockedExtractResp = await telemetryCoordinator.HandleExtractArtifactsAsync(
+                "junc-1",
+                new ExtractArtifactsRequest(
+                    SandboxId: sandbox.Id,
+                    GuestPaths: [@"C:\Users\admin\Documents\escaped-dir\host-secret.txt"],
+                    OutputZipPath: blockedOnlyZipPath),
+                caller,
+                ct);
+            Assert.False(blockedExtractResp.Success);
+            Assert.False(File.Exists(blockedOnlyZipPath));
+
+            string mixedZipPath = Path.Combine(_tempRoot, "junction-mixed.zip");
+            IpcResponse mixedExtractResp = await telemetryCoordinator.HandleExtractArtifactsAsync(
+                "junc-2",
+                new ExtractArtifactsRequest(
+                    SandboxId: sandbox.Id,
+                    GuestPaths:
+                    [
+                        @"C:\Users\admin\Desktop\legit.bin",
+                        @"C:\Users\admin\Documents\escaped-dir\host-secret.txt",
+                    ],
+                    OutputZipPath: mixedZipPath),
+                caller,
+                ct);
+            Assert.True(mixedExtractResp.Success, mixedExtractResp.ErrorMessage);
+            Assert.True(File.Exists(mixedZipPath));
+
+            using ZipArchive mixedZip = ZipFile.OpenRead(mixedZipPath);
+            ZipArchiveEntry onlyArtifact = Assert.Single(
+                mixedZip.Entries,
+                e => e.FullName.StartsWith("files/", StringComparison.Ordinal));
+            Assert.EndsWith("_legit.bin.artifact", onlyArtifact.FullName, StringComparison.OrdinalIgnoreCase);
+
+            string mixedManifest = await ReadZipEntryTextAsync(mixedZip, "manifest.txt", ct);
+            Assert.Contains("host-secret.txt", mixedManifest, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("Blocked reparse point", mixedManifest, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            TryDeleteJunction(fileJunctionPath);
+            TryDeleteJunction(userJunctionPath);
+        }
+    }
+
+    [Fact]
+    public async Task GpuPvResolutionDegradesCleanlyOnZeroGpuHostsAndCoordinatorOwnsTelemetryState()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var hcsComputeManager = new HcsComputeManager();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        string testVhdxPath = Path.Combine(_tempRoot, "gpu-resolution-test.vhdx");
+
+        var seedShare = new HcsPlan9Share(
+            Name: "sandvisor-standby-seed",
+            AccessName: "SandvisorSeed",
+            Path: _tempRoot,
+            Port: SandvisorConstants.Plan9Port,
+            Flags: (int)(HcsPlan9ShareFlags.ReadOnly | HcsPlan9ShareFlags.AllowSubPaths));
+
+        // 1. On a 0-GPU host (empty list or null), GpuMode.Default / SpecificDevice / MirrorAll degrade cleanly
+        //    to Disabled with EnableHostDriverStore=false, 0 HostDriverStore Plan 9 shares, and CanSaveVmState=true.
+        IReadOnlyList<HostGpuDeviceInfo>?[] zeroGpuInputs = [[], null];
+        const string ExplicitGpuPath = @"\\?\PCI#VEN_10DE&DEV_2684#0000#{064092b3-625e-43bf-9eb5-dc845897dd59}\GPUPARAV";
+        GpuSettings[] requestedGpuVariants =
+        [
+            new(GpuMode.Default, EnableHostDriverStore: true),
+            new(GpuMode.SpecificDevice, DeviceInterfacePath: ExplicitGpuPath, EnableHostDriverStore: true),
+            new(GpuMode.SpecificDevice, DeviceInterfacePath: null, EnableHostDriverStore: true),
+            new(GpuMode.MirrorAll, EnableHostDriverStore: true),
+        ];
+
+        for (int g = 0; g < zeroGpuInputs.Length; g++)
+        {
+            IReadOnlyList<HostGpuDeviceInfo>? noHostGpus = zeroGpuInputs[g];
+            for (int r = 0; r < requestedGpuVariants.Length; r++)
+            {
+                (GpuSettings effectiveGpu, IReadOnlyList<HostGpuDeviceInfo>? effectiveHostGpus, bool hasGpuPv) =
+                    SandboxRuntimeCoordinator.ResolveEffectiveGpuSettings(requestedGpuVariants[r], noHostGpus);
+
+                Assert.Equal(GpuMode.Disabled, effectiveGpu.Mode);
+                Assert.False(effectiveGpu.EnableHostDriverStore);
+                Assert.Null(effectiveHostGpus);
+                Assert.False(hasGpuPv);
+
+                // Warm Standby profile with degraded GPU produces 0 HostDriverStore shares and no GPU MMIO reservation.
+                SandboxProfile standbyProfile = WarmStandbyPool.BuildStandbyProfile(
+                    templateId: "tpl-zero-gpu",
+                    vhdxPath: testVhdxPath,
+                    networkConfig: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+                    processorCount: 4,
+                    memoryLimitMb: 4096,
+                    gpuMode: effectiveGpu.Mode) with
+                {
+                    Gpu = effectiveGpu,
+                };
+
+                HcsComputeSystemDocument standbyDoc = hcsComputeManager.CreateComputeSystemDocument(
+                    profile: standbyProfile,
+                    vhdxPath: testVhdxPath,
+                    plan9Shares: [seedShare],
+                    hostGpus: effectiveHostGpus,
+                    reserveGpuMmioSpace: false);
+                Assert.Null(standbyDoc.VirtualMachine.ComputeTopology.Memory.LowMmioGapInMB);
+                Assert.Null(standbyDoc.VirtualMachine.ComputeTopology.Memory.HighMmioBaseInMB);
+                Assert.Null(standbyDoc.VirtualMachine.ComputeTopology.Memory.HighMmioGapInMB);
+                Assert.Empty(SandboxRuntimeCoordinator.ExtractHostDriverStoreShares(standbyDoc));
+
+                // Cold Boot persistent profile without Plan 9 folders preserves CanSaveVmState=true on 0-GPU hosts.
+                var persistentProfile = new SandboxProfile(
+                    Id: "sbx-zero-gpu-persist",
+                    Name: "Zero GPU Persistent",
+                    TemplateId: "tpl-zero-gpu",
+                    LifecycleMode: LifecycleMode.Persistent,
+                    ActiveVhdxPath: testVhdxPath,
+                    SavedStateFilePath: null,
+                    Resources: new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 2048),
+                    Gpu: requestedGpuVariants[r],
+                    Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                    Redirection: new DeviceRedirectionSettings(),
+                    SharedFolders: [],
+                    Snapshots: [],
+                    BorderAccentHex: "#0071E3",
+                    PinnedOnHome: false,
+                    CreatedAtUtc: now,
+                    LastUsedAtUtc: now);
+
+                SandboxProfile effectivePersistentProfile = persistentProfile with { Gpu = effectiveGpu };
+                HcsComputeSystemDocument coldDoc = hcsComputeManager.CreateComputeSystemDocument(
+                    profile: effectivePersistentProfile,
+                    vhdxPath: testVhdxPath,
+                    hostGpus: effectiveHostGpus);
+                Assert.Null(coldDoc.VirtualMachine.Devices.Plan9);
+                Assert.Empty(SandboxRuntimeCoordinator.ExtractHostDriverStoreShares(coldDoc));
+                Assert.Null(coldDoc.VirtualMachine.ComputeTopology.Memory.LowMmioGapInMB);
+                Assert.True(HcsComputeManager.CanSaveVmState(effectivePersistentProfile));
+            }
+        }
+
+        // Warm standby ActiveVmHandle tracks requested GpuMode=Default with HasGpuPv=false so claim & reconcile match without churn.
+        using var zeroGpuDummyHandle = new SafeHcsSystemHandle();
+        var degradedStandbyHandle = new ActiveVmHandle(
+            computeSystemId: Guid.NewGuid().ToString("D"),
+            runtimeVmId: Guid.NewGuid(),
+            systemHandle: zeroGpuDummyHandle,
+            templateId: "tpl-zero-gpu",
+            templateName: "Zero GPU Template",
+            baseImageId: "base-zero-gpu",
+            guestUsername: SandvisorConstants.DefaultGuestUsername,
+            protectedPasswordBase64: string.Empty,
+            ephemeralVhdxPath: testVhdxPath,
+            vmgsPath: Path.ChangeExtension(testVhdxPath, ".vmgs"),
+            networkEndpoint: null,
+            networkMode: NetworkIsolationMode.InternetOnly,
+            seedPlan9Share: seedShare,
+            bootedAtUtc: now,
+            guestAgentReady: true,
+            templateVhdxPath: testVhdxPath,
+            gpuMode: GpuMode.Default,
+            hasGpuPv: false);
+        Assert.Equal(GpuMode.Default, degradedStandbyHandle.GpuMode);
+        Assert.False(degradedStandbyHandle.HasGpuPv);
+        Assert.True(WarmStandbyPool.IsStandbyConfigurationMatch(
+            degradedStandbyHandle,
+            "tpl-zero-gpu",
+            NetworkIsolationMode.InternetOnly,
+            GpuMode.Default));
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationMatch(
+            degradedStandbyHandle,
+            "tpl-zero-gpu",
+            NetworkIsolationMode.InternetOnly,
+            GpuMode.Disabled));
+
+        // 2. When a partitionable host GPU is present, Default and SpecificDevice keep HasGpuPv=true and attach HostDriverStore.
+        HostGpuDeviceInfo[] syntheticHostGpus =
+        [
+            new(
+                Name: "Synthetic Partitionable GPU",
+                DeviceInterfacePath: ExplicitGpuPath,
+                DriverStoreFolderPath: @"C:\Windows\System32\DriverStore\FileRepository\nv_dispig.inf_amd64_test"),
+        ];
+
+        (GpuSettings defaultGpu, IReadOnlyList<HostGpuDeviceInfo>? defaultHostGpus, bool defaultHasGpuPv) =
+            SandboxRuntimeCoordinator.ResolveEffectiveGpuSettings(
+                new GpuSettings(GpuMode.Default, EnableHostDriverStore: true),
+                syntheticHostGpus);
+        Assert.Equal(GpuMode.Default, defaultGpu.Mode);
+        Assert.True(defaultGpu.EnableHostDriverStore);
+        Assert.Same(syntheticHostGpus, defaultHostGpus);
+        Assert.True(defaultHasGpuPv);
+
+        SandboxProfile activeGpuStandbyProfile = WarmStandbyPool.BuildStandbyProfile(
+            templateId: "tpl-with-gpu",
+            vhdxPath: testVhdxPath,
+            networkConfig: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            gpuMode: defaultGpu.Mode) with
+        {
+            Gpu = defaultGpu,
+        };
+        HcsComputeSystemDocument activeGpuDoc = hcsComputeManager.CreateComputeSystemDocument(
+            profile: activeGpuStandbyProfile,
+            vhdxPath: testVhdxPath,
+            plan9Shares: [seedShare],
+            hostGpus: defaultHostGpus);
+        HcsPlan9Share defaultDriverShare = Assert.Single(SandboxRuntimeCoordinator.ExtractHostDriverStoreShares(activeGpuDoc));
+        Assert.Equal(
+            @"C:\Windows\System32\HostDriverStore\FileRepository\nv_dispig.inf_amd64_test",
+            SandboxRuntimeCoordinator.ResolveHostDriverStoreMountPoint(defaultDriverShare));
+        Assert.True((activeGpuDoc.VirtualMachine.ComputeTopology.Memory.LowMmioGapInMB ?? 0UL) > 0UL);
+        Assert.False(HcsComputeManager.CanSaveVmState(activeGpuStandbyProfile));
+
+        (GpuSettings specificGpu, IReadOnlyList<HostGpuDeviceInfo>? specificHostGpus, bool specificHasGpuPv) =
+            SandboxRuntimeCoordinator.ResolveEffectiveGpuSettings(
+                new GpuSettings(GpuMode.SpecificDevice, DeviceInterfacePath: ExplicitGpuPath, EnableHostDriverStore: true),
+                syntheticHostGpus);
+        Assert.Equal(GpuMode.SpecificDevice, specificGpu.Mode);
+        Assert.Equal(ExplicitGpuPath, specificGpu.DeviceInterfacePath);
+        Assert.Same(syntheticHostGpus, specificHostGpus);
+        Assert.True(specificHasGpuPv);
+
+        HcsGpuConfiguration? specificHcsGpu = HcsComputeManager.BuildGpuConfiguration(specificGpu, specificHostGpus);
+        Assert.NotNull(specificHcsGpu);
+        Assert.Equal("List", specificHcsGpu.AssignmentMode);
+
+        SandboxProfile specificProfile = activeGpuStandbyProfile with { Gpu = specificGpu };
+        HcsComputeSystemDocument specificDoc = hcsComputeManager.CreateComputeSystemDocument(
+            profile: specificProfile,
+            vhdxPath: testVhdxPath,
+            plan9Shares: [seedShare],
+            hostGpus: specificHostGpus);
+        Assert.Single(SandboxRuntimeCoordinator.ExtractHostDriverStoreShares(specificDoc));
+
+        (GpuSettings disabledGpu, IReadOnlyList<HostGpuDeviceInfo>? disabledHostGpus, bool disabledHasGpuPv) =
+            SandboxRuntimeCoordinator.ResolveEffectiveGpuSettings(
+                new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+                syntheticHostGpus);
+        Assert.Equal(GpuMode.Disabled, disabledGpu.Mode);
+        Assert.Null(disabledHostGpus);
+        Assert.False(disabledHasGpuPv);
+
+        // 3. Per-sandbox telemetry state lives on ActiveSandboxSession.IsTelemetryEnabled (global toggle is default for new sandboxes only),
+        //    and WarmStandbyPool.ReconcileAsync serializes state reads under _gate.
+        using var hcnNetworkManager = new HcnNetworkManager();
+        await using var warmStandbyPool = new WarmStandbyPool(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager);
+        var guestControlClient = new GuestControlClient();
+        var runtimeCoordinator = new SandboxRuntimeCoordinator(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager,
+            warmStandbyPool,
+            guestControlClient,
+            NullLogger.Instance);
+
+        ActiveSandboxSession syntheticSession = CreateSyntheticRunningSession(
+            sandboxId: "sbx-telemetry-toggle",
+            name: "Telemetry Toggle Test",
+            templateId: "tpl-01",
+            lifecycleMode: LifecycleMode.Persistent,
+            vhdxPath: testVhdxPath,
+            network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            borderAccentHex: "#0066CC",
+            ownerSid: PipeSecurityHelper.GetCurrentUserSid(),
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false);
+        Assert.True(syntheticSession.IsTelemetryEnabled);
+        syntheticSession.IsTelemetryEnabled = false;
+        Assert.False(syntheticSession.IsTelemetryEnabled);
+
+        // Delivered drop paths track multi-file hot-drop files to prevent repeated same-name collisions.
+        syntheticSession.RecordDeliveredDropPath(@"C:\Users\admin\Downloads\setup.exe");
+        syntheticSession.RecordDeliveredDropPath(@"C:\Users\admin\Downloads\readme.txt");
+        IReadOnlyList<string> delivered = syntheticSession.GetDeliveredDropPathsSnapshot();
+        Assert.Contains(@"C:\Users\admin\Downloads\setup.exe", delivered);
+        Assert.Contains(@"C:\Users\admin\Downloads\readme.txt", delivered);
+
+        // Verify WarmStandbyPool.ReconcileAsync reflects serialized config updates cleanly without GetStatusAsync clobbering.
+        SandvisorGlobalSettings initialSettings = await _configStore.GetSettingsAsync(ct);
+        await _configStore.UpdateSettingsAsync(initialSettings with { EnableWarmStandby = true }, ct);
+        await warmStandbyPool.ReconcileAsync(ct);
+        Assert.True(warmStandbyPool.GetStatus().Enabled);
+
+        await _configStore.UpdateSettingsAsync(initialSettings with { EnableWarmStandby = false }, ct);
+        await Task.WhenAll(
+            warmStandbyPool.ReconcileAsync(ct),
+            warmStandbyPool.ReconcileAsync(ct),
+            warmStandbyPool.GetStatusAsync(ct));
+
+        WarmStandbyStatus disabledStatus = await warmStandbyPool.GetStatusAsync(ct);
+        Assert.False(disabledStatus.Enabled);
+        Assert.False(disabledStatus.Ready);
+        Assert.False(warmStandbyPool.GetStatus().Enabled);
+    }
+
+    [Fact]
+    public async Task SqliteTelemetryWalPaginationQuotaEvictionIconsAndPerSandboxLiveMonitoringWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        await DisableWarmStandbyAsync(ct);
+
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-r3-sqlite", "Win11 R3 Base", ct);
+        SoftwareTemplateRecord template = await SealTemplateViaPipeAsync(
+            (await CreateTemplateViaPipeAsync("R3 Template", baseImage.Id, ct)).Id,
+            ct);
+        SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync(
+            "sbx-r3-sqlite",
+            "SQLite Telemetry Box",
+            template.Id,
+            ct);
+
+        // 1. Direct real SQLite WAL persistence, DFS process tree + icons, multi-page LocateItemKey,
+        //    artifacts-only offline scan merge, rolling quota eviction, and DB cleanup.
+        string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, sandbox.Id);
+        DateTimeOffset t0 = DateTimeOffset.UtcNow.AddMinutes(-3);
+        string fakePngBase64 = Convert.ToBase64String(new byte[]
+        {
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        });
+
+        List<TelemetryFileEvent> files = new(130);
+        for (int i = 1; i <= 130; i++)
+        {
+            files.Add(new TelemetryFileEvent(
+                Sequence: i,
+                TimestampUtc: t0.AddSeconds(i),
+                Action: i == 120 ? "Created" : "Modified",
+                Path: i == 120
+                    ? @"C:\Users\admin\Downloads\target_payload.exe"
+                    : $@"C:\Users\admin\AppData\Local\Temp\trace-{i:000}.log",
+                ProcessName: i == 120 ? "child.exe" : "root.exe",
+                ProcessId: i == 120 ? 2002 : 1001,
+                SizeBytes: i == 120 ? 4096 : 128 * i,
+                Sha256: i == 120 ? "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222" : null,
+                CanExtract: i == 120,
+                Source: TelemetrySource.LiveKernel));
+        }
+
+        List<TelemetryRegistryEvent> regs = new(60);
+        for (int i = 1; i <= 60; i++)
+        {
+            regs.Add(new TelemetryRegistryEvent(
+                Sequence: 200 + i,
+                TimestampUtc: t0.AddSeconds(i),
+                Action: "SetValue",
+                KeyPath: i == 55 ? @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run" : $@"HKCU\Software\Test\K{i:00}",
+                ValueName: i == 55 ? "PersistEntry" : $"Val{i:00}",
+                ValueData: new string('X', 256),
+                ProcessName: "child.exe",
+                ProcessId: 2002,
+                IsPersistence: i == 55,
+                Source: TelemetrySource.LiveKernel));
+        }
+
+        List<TelemetryNetworkEvent> nets = new(60);
+        for (int i = 1; i <= 60; i++)
+        {
+            nets.Add(new TelemetryNetworkEvent(
+                Sequence: 300 + i,
+                TimestampUtc: t0.AddSeconds(i),
+                Protocol: "TCP",
+                RemoteEndpoint: $"203.0.113.{(i % 200) + 1}",
+                DomainName: $"host-{i:00}.example.net",
+                RemotePort: (ushort)(i == 52 ? 445 : 443),
+                ProcessName: "child.exe",
+                ProcessId: 2002,
+                IsBlocked: i == 52,
+                BytesSent: 512 * i,
+                Source: TelemetrySource.LiveKernel));
+        }
+
+        var batch = new GuestTelemetryBatch(
+            LastSequence: 400,
+            Processes:
+            [
+                new TelemetryProcessRecord(1001, 400, "root.exe", @"C:\Apps\root.exe", "\"C:\\Apps\\root.exe\"", t0, null, null, true, true),
+                new TelemetryProcessRecord(2002, 1001, "child.exe", @"C:\Apps\child.exe", "\"C:\\Apps\\child.exe\" /run", t0.AddSeconds(5), null, null, true, false),
+            ],
+            Files: files,
+            Registry: regs,
+            Network: nets,
+            ProcessIconsBase64: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                [@"C:\Apps\root.exe"] = fakePngBase64,
+                [@"C:\Apps\child.exe"] = fakePngBase64,
+            });
+
+        using (var db = new SandboxTelemetryDatabase(sandbox.Id, sandbox.Name, dbPath))
+        {
+            db.MergeGuestBatch(sandbox.Name, batch, maxStorageBytes: SandboxTelemetryDatabase.DefaultMaxStorageBytes);
+
+            // Offline scan adds ONLY to artifacts table (zero DiskDiff entries in file_events / registry_events).
+            db.MergeOfflineArtifacts(
+                sandbox.Name,
+                new OfflineDiffResult(
+                [
+                    new TelemetryFileEvent(
+                        Sequence: 0,
+                        TimestampUtc: t0.AddMinutes(2),
+                        Action: "Created",
+                        Path: @"C:\Users\admin\Desktop\offline_found.dll",
+                        ProcessName: "DiskDiff",
+                        ProcessId: 0,
+                        SizeBytes: 8192,
+                        Sha256: "bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222cccc3333",
+                        CanExtract: true,
+                        Source: TelemetrySource.DiskDiff),
+                ]),
+                DateTimeOffset.UtcNow);
+        }
+
+        Assert.True(File.Exists(dbPath));
+
+        // Reopen from disk to prove WAL durability and verify pagination + LocateItemKey + icons + quota eviction.
+        using (var reopened = new SandboxTelemetryDatabase(sandbox.Id, sandbox.Name, dbPath))
+        {
+            TelemetrySummaryResponse summary = reopened.GetSummary(
+                sandbox.Name,
+                isRunning: false,
+                isMonitoringEnabled: true,
+                canOfflineScan: true);
+            Assert.Equal(2, summary.ProcessCount);
+            Assert.Equal(130, summary.FileCount);
+            Assert.Equal(60, summary.RegistryCount);
+            Assert.Equal(60, summary.NetworkCount);
+            Assert.True(summary.HasOfflineScan);
+            Assert.True(summary.HasExtractableArtifacts);
+            Assert.True(summary.DatabaseSizeBytes > 0);
+
+            // ProcessTree returns DFS depths + cached PNG icons.
+            TelemetryPageResponse procPage = reopened.QueryPage(
+                new TelemetryPageQueryRequest(sandbox.Id, TelemetryPageTab.ProcessTree, Page: 1, PageSize: 50, IncludeIcons: true));
+            Assert.Equal(2, procPage.TotalCount);
+            Assert.Equal([0, 1], procPage.ProcessDepths);
+            Assert.NotNull(procPage.ProcessIconsBase64);
+            Assert.Equal(fakePngBase64, procPage.ProcessIconsBase64[@"C:\Apps\root.exe"]);
+
+            // Artifacts tab contains offline_found.dll with DiskDiff source, while Files tab has ZERO DiskDiff rows.
+            TelemetryPageResponse diskArtifacts = reopened.QueryPage(
+                new TelemetryPageQueryRequest(sandbox.Id, TelemetryPageTab.Artifacts, Page: 1, PageSize: 50, FilterKey: "DiskDiff"));
+            TelemetryArtifactRecord offlineArt = Assert.Single(diskArtifacts.Artifacts!);
+            Assert.Equal("offline_found.dll", offlineArt.FileName);
+            Assert.True(offlineArt.IsFromDiskScan);
+            Assert.Null(offlineArt.ProcessName);
+
+            TelemetryPageResponse filesSearchOffline = reopened.QueryPage(
+                new TelemetryPageQueryRequest(sandbox.Id, TelemetryPageTab.Files, Page: 1, PageSize: 50, SearchText: "offline_found.dll"));
+            Assert.Equal(0, filesSearchOffline.TotalCount);
+
+            // LocateItemKey jumps straight to Page 3 for File #120 (index 119 -> Page 3, row index 19) and provides process path!
+            TelemetryPageResponse locatedFile = reopened.QueryPage(
+                new TelemetryPageQueryRequest(
+                    sandbox.Id,
+                    TelemetryPageTab.Files,
+                    Page: 1,
+                    PageSize: 50,
+                    SortColumn: "Sequence",
+                    SortDescending: false,
+                    LocateItemKey: "file:120"));
+            Assert.Equal(3, locatedFile.Page);
+            Assert.Equal(19, locatedFile.LocatedRowIndexOnPage);
+            Assert.Equal(120, locatedFile.Files![19].Sequence);
+            Assert.NotNull(locatedFile.ProcessImagePathsByPid);
+            Assert.Equal(@"C:\Apps\child.exe", locatedFile.ProcessImagePathsByPid[2002]);
+
+            // Rolling quota eviction with tiny quota drops oldest ~15% from file/registry/network while preserving processes!
+            reopened.EnforceRollingQuotaNow(maxStorageBytes: 1024);
+            TelemetrySummaryResponse postEvict = reopened.GetSummary(sandbox.Name, isRunning: false, isMonitoringEnabled: true, canOfflineScan: true);
+            Assert.Equal(2, postEvict.ProcessCount);
+            Assert.True(postEvict.FileCount < 130, $"Expected file_events eviction (<130), got {postEvict.FileCount}");
+            Assert.True(postEvict.RegistryCount < 60, $"Expected registry_events eviction (<60), got {postEvict.RegistryCount}");
+            Assert.True(postEvict.NetworkCount < 60, $"Expected network_events eviction (<60), got {postEvict.NetworkCount}");
+        }
+
+        // 2. Named Pipe IPC: GetSandboxTelemetrySummary + QuerySandboxTelemetryPage + per-sandbox live BehaviorMonitoring toggle!
+        ActiveSandboxSession runningSession = CreateSyntheticRunningSession(
+            sandboxId: sandbox.Id,
+            name: sandbox.Name,
+            templateId: template.Id,
+            lifecycleMode: LifecycleMode.Persistent,
+            vhdxPath: sandbox.ActiveVhdxPath,
+            network: sandbox.Network,
+            borderAccentHex: sandbox.BorderAccentHex,
+            ownerSid: PipeSecurityHelper.GetCurrentUserSid(),
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false);
+        _orchestrator.RegisterRunningSessionForTesting(runningSession);
+
+        // Global EnableBehaviorMonitoring toggle MUST NOT overwrite existing running sandbox!
+        SandvisorGlobalSettings currentSettings = await _configStore.GetSettingsAsync(ct);
+        IpcResponse globalToggleOffResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.UpdateSettings,
+                Settings: currentSettings with { EnableBehaviorMonitoring = false, MaxTelemetryStorageMb = 2048 }),
+            ct);
+        Assert.True(globalToggleOffResp.Success, globalToggleOffResp.ErrorMessage);
+        Assert.Equal(2048, (await _configStore.GetSettingsAsync(ct)).MaxTelemetryStorageMb);
+        Assert.True(runningSession.IsTelemetryEnabled);
+
+        // Toggling per-sandbox EnableBehaviorMonitoring = false via SaveSandbox applies LIVE with zero restart!
+        IpcResponse liveDisableResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.SaveSandbox,
+                Profile: sandbox with { EnableBehaviorMonitoring = false }),
+            ct);
+        Assert.True(liveDisableResp.Success, liveDisableResp.ErrorMessage);
+        Assert.False(liveDisableResp.RequiresRestart);
+        Assert.NotNull(liveDisableResp.LiveAppliedChanges);
+        Assert.Contains("BehaviorMonitoring", liveDisableResp.LiveAppliedChanges);
+        Assert.False(runningSession.IsTelemetryEnabled);
+
+        IpcResponse pipeSummaryResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetSandboxTelemetrySummary, SandboxId: sandbox.Id),
+            ct);
+        Assert.True(pipeSummaryResp.Success, pipeSummaryResp.ErrorMessage);
+        Assert.NotNull(pipeSummaryResp.TelemetrySummary);
+        Assert.False(pipeSummaryResp.TelemetrySummary.IsMonitoringEnabled);
+        Assert.Equal(2, pipeSummaryResp.TelemetrySummary.ProcessCount);
+
+        IpcResponse pipePageResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.QuerySandboxTelemetryPage,
+                SandboxId: sandbox.Id,
+                TelemetryPageQuery: new TelemetryPageQueryRequest(sandbox.Id, TelemetryPageTab.ProcessTree, Page: 1, PageSize: 50)),
+            ct);
+        Assert.True(pipePageResp.Success, pipePageResp.ErrorMessage);
+        Assert.Equal(2, pipePageResp.TelemetryPage?.TotalCount);
+
+        // Deleting the sandbox closes SQLite connections cleanly and removes .db / -wal / -shm files!
+        IpcResponse stopResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.StopSandbox, SandboxId: sandbox.Id),
+            ct);
+        Assert.True(stopResp.Success, stopResp.ErrorMessage);
+
+        IpcResponse deleteResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.DeleteSandbox, SandboxId: sandbox.Id),
+            ct);
+        Assert.True(deleteResp.Success, deleteResp.ErrorMessage);
+        Assert.False(File.Exists(dbPath));
+        Assert.False(File.Exists(dbPath + "-wal"));
+        Assert.False(File.Exists(dbPath + "-shm"));
+    }
+
+    [Fact]
+    public async Task Round4TemporarySandboxLiveUpdatesScopedShellTrackingAndBaseImageTemplateFlagWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren scopes Mode C strictly to
+        //    folders, multi-target batches, and non-direct-executable documents/packages (.msix, .pdf).
+        Assert.False(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+            targetPaths: [],
+            new GuestLaunchDescriptor(ExecutablePath: @"C:\Windows\explorer.exe")));
+        Assert.False(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+            targetPaths: [@"C:\drop\sample.exe"],
+            new GuestLaunchDescriptor(ExecutablePath: @"C:\SandvisorIncoming\sample.exe")));
+        Assert.False(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+            targetPaths: [@"C:\drop\setup.msi"],
+            new GuestLaunchDescriptor(FilePath: @"C:\SandvisorIncoming\setup.msi")));
+        Assert.False(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+            targetPaths: [@"C:\drop\script.ps1"],
+            new GuestLaunchDescriptor(FilePath: @"C:\SandvisorIncoming\script.ps1")));
+
+        Assert.True(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+            targetPaths: [_tempRoot],
+            new GuestLaunchDescriptor(
+                ExecutablePath: @"C:\Windows\explorer.exe",
+                Arguments: "\"C:\\SandvisorShares\\Incoming\"")));
+        Assert.True(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+            targetPaths: [@"C:\drop\installer.msix"],
+            new GuestLaunchDescriptor(FilePath: @"C:\SandvisorIncoming\installer.msix")));
+        Assert.True(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+            targetPaths: [@"C:\drop\report.pdf"],
+            new GuestLaunchDescriptor(FilePath: @"C:\SandvisorIncoming\report.pdf")));
+        Assert.True(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+            targetPaths: [@"C:\drop\a.exe", @"C:\drop\b.exe"],
+            new GuestLaunchDescriptor(
+                ExecutablePath: @"C:\Windows\explorer.exe",
+                Arguments: "\"C:\\Users\\Public\\Downloads\"")));
+
+        // 2. BuildBaseImageRequest.CreateDefaultTemplate defaults to false and serializes accurately,
+        //    and BaseImageProvisioningService.ResolveCleanTemplateName uses localized Default Template naming.
+        var defaultBuildRequest = new BuildBaseImageRequest(
+            IsoPath: @"C:\ISOs\Win11.iso",
+            ImageIndex: 1,
+            Name: "Windows 11 LTSC");
+        Assert.False(defaultBuildRequest.CreateDefaultTemplate);
+
+        BuildBaseImageRequest optInBuildRequest = defaultBuildRequest with { CreateDefaultTemplate = true };
+        string serializedBuildRequest = JsonSerializer.Serialize(
+            optInBuildRequest,
+            SandvisorIpcJsonContext.Default.BuildBaseImageRequest);
+        BuildBaseImageRequest? deserializedBuildRequest = JsonSerializer.Deserialize(
+            serializedBuildRequest,
+            SandvisorIpcJsonContext.Default.BuildBaseImageRequest);
+        Assert.NotNull(deserializedBuildRequest);
+        Assert.True(deserializedBuildRequest.CreateDefaultTemplate);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var dummyTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-dummy",
+            Name: "Custom Tools",
+            Description: string.Empty,
+            BaseImageId: "base-1",
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-dummy.vhdx",
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now);
+
+        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.EnglishLanguageCode))
+        {
+            string expectedEn = SandvisorLocalizer.Get("Home.EnvCleanSystem");
+            Assert.Equal("Default Template", expectedEn);
+            Assert.Equal(
+                expectedEn,
+                BaseImageProvisioningService.ResolveCleanTemplateName([dummyTemplate], "Windows 11 LTSC"));
+            Assert.Equal(
+                $"{expectedEn} (Windows 11 LTSC)",
+                BaseImageProvisioningService.ResolveCleanTemplateName(
+                    [dummyTemplate with { Name = expectedEn }],
+                    "Windows 11 LTSC"));
+        }
+
+        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.SimplifiedChineseLanguageCode))
+        {
+            string expectedZh = SandvisorLocalizer.Get("Home.EnvCleanSystem");
+            Assert.Equal("默认模板", expectedZh);
+            Assert.Equal(
+                expectedZh,
+                BaseImageProvisioningService.ResolveCleanTemplateName([dummyTemplate], "Windows 11 LTSC"));
+            Assert.Equal(
+                $"{expectedZh} (Windows 11 LTSC)",
+                BaseImageProvisioningService.ResolveCleanTemplateName(
+                    [dummyTemplate with { Name = expectedZh }],
+                    "Windows 11 LTSC"));
+        }
+
+        // 3. ActiveSandboxSession.ToRunningInfo() exposes live runtime telemetry/network/Plan9 state,
+        //    and UpsertSandbox on a running temporary (ephemeral) sandbox applies BorderAccent and
+        //    BehaviorMonitoring live WITHOUT persisting the temporary sandbox into state.Sandboxes.
+        await StartServiceStackAsync(ct);
+        await DisableWarmStandbyAsync(ct);
+
+        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        string sharedHostDir = Path.Combine(_tempRoot, "ephemeral-share");
+        Directory.CreateDirectory(sharedHostDir);
+
+        var effectiveNetwork = new NetworkProfileConfig(
+            NetworkIsolationMode.InternetOnly,
+            WhitelistRules:
+            [
+                new NetworkWhitelistRule("wl-api", "Allow API", "93.184.216.34/32", "TCP", "443"),
+            ]);
+        var sharedFolderRule = new SharedFolderRule(
+            Id: "sf-docs",
+            HostPath: sharedHostDir,
+            GuestMountPath: @"C:\SandvisorShares\Docs",
+            ReadOnly: true,
+            UseSingleCopy: false);
+        HcsPlan9Share plan9Share = HcsComputeManager.CreatePlan9Share(sharedFolderRule, SandvisorConstants.Plan9Port);
+
+        ActiveSandboxSession ephemeralSession = CreateSyntheticRunningSession(
+            sandboxId: "eph-round4-live",
+            name: "Temporary Analysis Run",
+            templateId: "tpl-ephemeral-origin",
+            lifecycleMode: LifecycleMode.Ephemeral,
+            vhdxPath: Path.Combine(_configStore.EphemeralDirectory, "eph-round4-live.vhdx"),
+            network: effectiveNetwork,
+            borderAccentHex: "#2563EB",
+            ownerSid: currentUserSid,
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: true,
+            canSaveVmState: false);
+        ephemeralSession.AddProfilePlan9Mount(new ActivePlan9Mount(
+            RuleId: sharedFolderRule.Id,
+            HostPath: sharedFolderRule.HostPath,
+            GuestMountPoint: sharedFolderRule.GuestMountPath,
+            ReadOnly: sharedFolderRule.ReadOnly,
+            Share: plan9Share));
+        _orchestrator.RegisterRunningSessionForTesting(ephemeralSession);
+
+        try
+        {
+            RunningSandboxInfo directInfo = ephemeralSession.ToRunningInfo();
+            Assert.True(directInfo.HasPlan9Device);
+            Assert.True(directInfo.IsTelemetryEnabled);
+            Assert.NotNull(directInfo.EffectiveNetwork);
+            Assert.Equal(NetworkIsolationMode.InternetOnly, directInfo.EffectiveNetwork.Mode);
+            Assert.Single(directInfo.EffectiveNetwork.WhitelistRules!);
+            Assert.NotNull(directInfo.ActiveSharedFolders);
+            SharedFolderRule directFolder = Assert.Single(directInfo.ActiveSharedFolders);
+            Assert.Equal(sharedFolderRule.Id, directFolder.Id);
+            Assert.Equal(sharedHostDir, directFolder.HostPath);
+            Assert.Equal(@"C:\SandvisorShares\Docs", directFolder.GuestMountPath);
+            Assert.True(directFolder.ReadOnly);
+
+            // Verify the same fields travel cleanly over Named Pipe GetStatus.
+            IpcResponse statusBefore = await _client.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+                ct);
+            Assert.True(statusBefore.Success, statusBefore.ErrorMessage);
+            Assert.DoesNotContain(
+                statusBefore.State!.Sandboxes,
+                s => string.Equals(s.Id, ephemeralSession.SandboxId, StringComparison.OrdinalIgnoreCase));
+            RunningSandboxInfo pipeInfoBefore = Assert.Single(
+                statusBefore.RunningSandboxes!,
+                r => string.Equals(r.SandboxId, ephemeralSession.SandboxId, StringComparison.OrdinalIgnoreCase));
+            Assert.True(pipeInfoBefore.HasPlan9Device);
+            Assert.True(pipeInfoBefore.IsTelemetryEnabled);
+            Assert.Equal(NetworkIsolationMode.InternetOnly, pipeInfoBefore.EffectiveNetwork?.Mode);
+            Assert.Single(pipeInfoBefore.ActiveSharedFolders!);
+
+            // Live-update BorderAccent + BehaviorMonitoring on the unpersisted ephemeral sandbox via UpsertSandbox.
+            var transientUpdateProfile = new SandboxProfile(
+                Id: ephemeralSession.SandboxId,
+                Name: ephemeralSession.Name,
+                TemplateId: ephemeralSession.TemplateId,
+                LifecycleMode: LifecycleMode.Ephemeral,
+                ActiveVhdxPath: string.Empty,
+                SavedStateFilePath: null,
+                Resources: new ResourceQuotaSettings(),
+                Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+                Network: effectiveNetwork,
+                Redirection: new DeviceRedirectionSettings(),
+                SharedFolders: [sharedFolderRule],
+                Snapshots: [],
+                BorderAccentHex: "#F59E0B",
+                PinnedOnHome: false,
+                CreatedAtUtc: ephemeralSession.StartedAtUtc,
+                LastUsedAtUtc: DateTimeOffset.UtcNow,
+                EnableBehaviorMonitoring: false);
+
+            IpcResponse liveUpdateResp = await _client.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.UpsertSandbox,
+                    Profile: transientUpdateProfile),
+                ct);
+
+            Assert.True(liveUpdateResp.Success, liveUpdateResp.ErrorMessage);
+            Assert.False(liveUpdateResp.RequiresRestart);
+            Assert.NotNull(liveUpdateResp.LiveAppliedChanges);
+            Assert.Contains("BorderAccent", liveUpdateResp.LiveAppliedChanges);
+            Assert.Contains("BehaviorMonitoring", liveUpdateResp.LiveAppliedChanges);
+            Assert.Equal("#F59E0B", ephemeralSession.BorderAccentHex);
+            Assert.False(ephemeralSession.IsTelemetryEnabled);
+            Assert.NotNull(liveUpdateResp.Sandbox);
+            Assert.Equal("#F59E0B", liveUpdateResp.Sandbox.BorderAccentHex);
+            Assert.False(liveUpdateResp.Sandbox.EnableBehaviorMonitoring);
+
+            RunningSandboxInfo updatedInfo = ephemeralSession.ToRunningInfo();
+            Assert.Equal("#F59E0B", updatedInfo.BorderAccentHex);
+            Assert.False(updatedInfo.IsTelemetryEnabled);
+
+            // Temporary ephemeral sandbox MUST NOT be persisted into state.Sandboxes (memory or disk).
+            Assert.DoesNotContain(
+                liveUpdateResp.State!.Sandboxes,
+                s => string.Equals(s.Id, ephemeralSession.SandboxId, StringComparison.OrdinalIgnoreCase));
+            SandvisorStateDocument reloadedState = await _configStore.ReloadAsync(ct);
+            Assert.DoesNotContain(
+                reloadedState.Sandboxes,
+                s => string.Equals(s.Id, ephemeralSession.SandboxId, StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            IpcResponse stopResp = await _client.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.StopSandbox, SandboxId: ephemeralSession.SandboxId),
+                ct);
+            Assert.True(stopResp.Success, stopResp.ErrorMessage);
+        }
+    }
+
+    [Fact]
+    public void WarmStandbyPoolConfigurationMatchRejectsCpuAndMemoryMismatchAndAcceptsExactMatch()
+    {
+        using var dummyHandle = new SafeHcsSystemHandle();
+        var candidate = new ActiveVmHandle(
+            computeSystemId: "standby-vm-01",
+            runtimeVmId: Guid.NewGuid(),
+            systemHandle: dummyHandle,
+            templateId: "tpl-win11-base",
+            templateName: "Windows 11 Base",
+            baseImageId: "img-win11",
+            guestUsername: SandvisorConstants.DefaultGuestUsername,
+            protectedPasswordBase64: string.Empty,
+            ephemeralVhdxPath: Path.Combine(_tempRoot, "standby.vhdx"),
+            vmgsPath: Path.Combine(_tempRoot, "standby.vmgs"),
+            networkEndpoint: null,
+            networkMode: NetworkIsolationMode.InternetOnly,
+            seedPlan9Share: null,
+            bootedAtUtc: DateTimeOffset.UtcNow,
+            guestAgentReady: true,
+            gpuMode: GpuMode.Default,
+            hasGpuPv: true,
+            processorCount: 4,
+            memoryLimitMb: 4096);
+
+        // Exact match (including case-insensitive template ID) and unspecified optional bounds succeed.
+        Assert.True(WarmStandbyPool.IsStandbyConfigurationMatch(
+            candidate,
+            "TPL-WIN11-BASE",
+            NetworkIsolationMode.InternetOnly,
+            GpuMode.Default,
+            processorCount: 4,
+            memoryLimitMb: 4096));
+        Assert.True(WarmStandbyPool.IsStandbyConfigurationMatch(
+            candidate,
+            "tpl-win11-base",
+            NetworkIsolationMode.InternetOnly,
+            GpuMode.Default));
+
+        // CPU mismatch or Memory mismatch must reject reuse.
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationMatch(
+            candidate,
+            "tpl-win11-base",
+            NetworkIsolationMode.InternetOnly,
+            GpuMode.Default,
+            processorCount: 8,
+            memoryLimitMb: 4096));
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationMatch(
+            candidate,
+            "tpl-win11-base",
+            NetworkIsolationMode.InternetOnly,
+            GpuMode.Default,
+            processorCount: 4,
+            memoryLimitMb: 8192));
+
+        // Network, GPU, or Template mismatches must also reject reuse.
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationMatch(
+            candidate,
+            "tpl-win11-base",
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Default,
+            processorCount: 4,
+            memoryLimitMb: 4096));
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationMatch(
+            candidate,
+            "tpl-win11-base",
+            NetworkIsolationMode.InternetOnly,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096));
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationMatch(
+            candidate,
+            "tpl-other",
+            NetworkIsolationMode.InternetOnly,
+            GpuMode.Default,
+            processorCount: 4,
+            memoryLimitMb: 4096));
+    }
+
+    [Fact]
+    public void ResolveTemplateMaintenanceNetworkPreservesMatchingCustomProfileAndFallsBackOnModeMismatch()
+    {
+        var natCustomProfile = new NetworkProfileConfig(
+            Mode: NetworkIsolationMode.StandardNat,
+            WhitelistRules:
+            [
+                new NetworkWhitelistRule("wl-repo", "Internal Package Feed", "10.20.30.0/24", "TCP", "443,8443"),
+            ],
+            PortMappings:
+            [
+                new PortMappingRule("TCP", 80, 8080),
+            ]);
+
+        SandvisorGlobalSettings matchingNatSettings = new(
+            DataRootPath: _dataRoot,
+            TemplateNetworkMode: NetworkIsolationMode.StandardNat,
+            TemplateCustomNetworkProfile: natCustomProfile);
+        NetworkProfileConfig resolvedNat = SandboxRuntimeCoordinator.ResolveTemplateMaintenanceNetwork(matchingNatSettings);
+        Assert.Same(natCustomProfile, resolvedNat);
+        Assert.Equal("10.20.30.0/24", Assert.Single(resolvedNat.WhitelistRules!).RemoteAddressPrefix);
+
+        var bridgeCustomProfile = new NetworkProfileConfig(
+            Mode: NetworkIsolationMode.Transparent,
+            ExternalAdapterName: "Ethernet0");
+
+        SandvisorGlobalSettings matchingBridgeSettings = new(
+            DataRootPath: _dataRoot,
+            TemplateNetworkMode: NetworkIsolationMode.Transparent,
+            TemplateCustomNetworkProfile: bridgeCustomProfile);
+        NetworkProfileConfig resolvedBridge = SandboxRuntimeCoordinator.ResolveTemplateMaintenanceNetwork(matchingBridgeSettings);
+        Assert.Same(bridgeCustomProfile, resolvedBridge);
+        Assert.Equal("Ethernet0", resolvedBridge.ExternalAdapterName);
+
+        // Mode mismatch (Transparent requested while stored custom profile is StandardNat) must fall back cleanly.
+        SandvisorGlobalSettings mismatchedModeSettings = new(
+            DataRootPath: _dataRoot,
+            TemplateNetworkMode: NetworkIsolationMode.Transparent,
+            TemplateCustomNetworkProfile: natCustomProfile);
+        NetworkProfileConfig resolvedMismatch = SandboxRuntimeCoordinator.ResolveTemplateMaintenanceNetwork(mismatchedModeSettings);
+        Assert.Equal(NetworkIsolationMode.Transparent, resolvedMismatch.Mode);
+        Assert.Null(resolvedMismatch.ExternalAdapterName);
+        Assert.Null(resolvedMismatch.WhitelistRules);
+
+        // Non-custom mode (InternetOnly) ignores stale custom profiles.
+        SandvisorGlobalSettings nonCustomModeSettings = new(
+            DataRootPath: _dataRoot,
+            TemplateNetworkMode: NetworkIsolationMode.InternetOnly,
+            TemplateCustomNetworkProfile: natCustomProfile);
+        NetworkProfileConfig resolvedInternetOnly = SandboxRuntimeCoordinator.ResolveTemplateMaintenanceNetwork(nonCustomModeSettings);
+        Assert.Equal(NetworkIsolationMode.InternetOnly, resolvedInternetOnly.Mode);
+        Assert.Null(resolvedInternetOnly.WhitelistRules);
+    }
+
+    [Fact]
+    public async Task UpsertSandboxInvalidatesHibernatedVmrsOnHardwareOrNetworkChangeButPreservesOnCosmeticEdit()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        await DisableWarmStandbyAsync(ct);
+
+        BaseImageRecord baseImage = await SeedBaseImageAsync("img-vmrs-edit", "Win11 Vmrs Base", ct);
+        SoftwareTemplateRecord template = await CreateTemplateViaPipeAsync("Vmrs Edit Template", baseImage.Id, ct);
+        await SealTemplateViaPipeAsync(template.Id, ct);
+
+        SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync("sbx-vmrs-edit", "Hibernated Lab", template.Id, ct);
+        string vmrsPath = Path.Combine(Path.GetDirectoryName(sandbox.ActiveVhdxPath)!, "hibernated.vmrs");
+
+        async Task<SandboxProfile> SeedHibernatedStateAsync(SandboxProfile current)
+        {
+            await File.WriteAllBytesAsync(vmrsPath, [0x56, 0x4D, 0x52, 0x53, 0x01, 0x02], ct);
+            SandboxProfile withSavedState = current with { SavedStateFilePath = vmrsPath };
+            await _configStore.UpsertSandboxAsync(withSavedState, ct);
+            return withSavedState;
+        }
+
+        // 1. Cosmetic edit (name + accent color) must preserve the hibernated .vmrs file without warning.
+        sandbox = await SeedHibernatedStateAsync(sandbox);
+        IpcResponse cosmeticResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpsertSandbox,
+                Profile: sandbox with
+                {
+                    Name = "Hibernated Lab Renamed",
+                    BorderAccentHex = "#10B981",
+                    SavedStateFilePath = null,
+                }),
+            ct);
+        Assert.True(cosmeticResp.Success, cosmeticResp.ErrorMessage);
+        Assert.NotNull(cosmeticResp.Sandbox);
+        Assert.Equal(vmrsPath, cosmeticResp.Sandbox.SavedStateFilePath);
+        Assert.True(File.Exists(vmrsPath));
+        Assert.Null(cosmeticResp.WarningMessage);
+        sandbox = cosmeticResp.Sandbox;
+
+        // 2. CPU, Memory, GPU, and Network edits must each delete the .vmrs file, clear SavedStateFilePath, and warn.
+        Func<SandboxProfile, SandboxProfile>[] incompatibleEdits =
+        [
+            p => p with { Resources = p.Resources with { ProcessorCount = p.Resources.ProcessorCount + 2 } },
+            p => p with { Resources = p.Resources with { MemoryLimitMb = p.Resources.MemoryLimitMb + 2048 } },
+            p => p with { Gpu = new GpuSettings(GpuMode.Default, EnableHostDriverStore: true) },
+            p => p with
+            {
+                Network = new NetworkProfileConfig(
+                    NetworkIsolationMode.StandardNat,
+                    WhitelistRules:
+                    [
+                        new NetworkWhitelistRule("wl-1", "Local LAN", "10.0.0.0/24", "TCP", "443"),
+                    ]),
+            },
+        ];
+
+        foreach (Func<SandboxProfile, SandboxProfile> mutate in incompatibleEdits)
+        {
+            sandbox = await SeedHibernatedStateAsync(sandbox);
+            Assert.True(File.Exists(vmrsPath));
+
+            IpcResponse editResp = await _client.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.UpsertSandbox,
+                    Profile: mutate(sandbox)),
+                ct);
+
+            Assert.True(editResp.Success, editResp.ErrorMessage);
+            Assert.NotNull(editResp.Sandbox);
+            Assert.False(File.Exists(vmrsPath), "Incompatible hardware/network edit must delete stale .vmrs file.");
+            Assert.Null(editResp.Sandbox.SavedStateFilePath);
+            Assert.False(string.IsNullOrWhiteSpace(editResp.WarningMessage));
+
+            SandboxProfile? persisted = await _configStore.GetSandboxAsync(sandbox.Id, ct);
+            Assert.NotNull(persisted);
+            Assert.Null(persisted.SavedStateFilePath);
+            sandbox = editResp.Sandbox;
+        }
+    }
+
+    [Fact]
+    public async Task StateJsonMigrationBackupNullHydrationUnknownEnumAndCorruptRecoveryWorkCleanly()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // (a) Legacy schemaVersion: 0 with missing/null nested objects creates state.json.bak-v0,
+        //     hydrates safe defaults without NRE, and upgrades atomically to CurrentSchemaVersion.
+        string legacyDir = Path.Combine(_tempRoot, "state-legacy-v0");
+        Directory.CreateDirectory(legacyDir);
+        const string LegacyJson = """
+            {
+              "schemaVersion": 0,
+              "settings": {
+                "dataRootPath": "",
+                "defaultProcessorCount": 0,
+                "defaultMemoryLimitMb": 0,
+                "templateProcessorCount": 0,
+                "templateMemoryLimitMb": 0
+              },
+              "templates": [
+                {
+                  "id": "tpl-legacy",
+                  "name": "Legacy Template",
+                  "description": "",
+                  "baseImageId": "img-legacy",
+                  "vhdxPath": "C:\\Sandvisor\\tpl-legacy.vhdx",
+                  "installedSoftware": null,
+                  "isSealedReadOnly": true,
+                  "createdAtUtc": "2025-01-01T00:00:00Z",
+                  "updatedAtUtc": "2025-01-01T00:00:00Z"
+                }
+              ],
+              "sandboxes": [
+                {
+                  "id": "sbx-legacy",
+                  "name": "Legacy Sandbox",
+                  "templateId": "tpl-legacy",
+                  "lifecycleMode": "Persistent",
+                  "activeVhdxPath": "C:\\Sandvisor\\sbx-legacy.vhdx",
+                  "savedStateFilePath": null,
+                  "resources": null,
+                  "gpu": null,
+                  "network": null,
+                  "redirection": null,
+                  "sharedFolders": null,
+                  "snapshots": null,
+                  "borderAccentHex": "",
+                  "pinnedOnHome": true,
+                  "createdAtUtc": "2025-01-01T00:00:00Z",
+                  "lastUsedAtUtc": "2025-01-01T00:00:00Z"
+                }
+              ]
+            }
+            """;
+        await File.WriteAllTextAsync(Path.Combine(legacyDir, SandvisorConfigStore.StateFileName), LegacyJson, ct);
+
+        using (var legacyStore = new SandvisorConfigStore(legacyDir))
+        {
+            SandvisorStateDocument migrated = await legacyStore.GetStateAsync(ct);
+
+            string v0BackupPath = Path.Combine(legacyDir, $"{SandvisorConfigStore.StateFileName}.bak-v0");
+            Assert.True(File.Exists(v0BackupPath), "Expected state.json.bak-v0 to be created before forward migration.");
+            Assert.Equal(LegacyJson, await File.ReadAllTextAsync(v0BackupPath, ct));
+
+            Assert.Equal(SandvisorConfigStore.CurrentSchemaVersion, migrated.SchemaVersion);
+            Assert.Equal(Path.GetFullPath(legacyDir), migrated.Settings.DataRootPath);
+            Assert.Equal(4, migrated.Settings.DefaultProcessorCount);
+            Assert.Equal(4096, migrated.Settings.DefaultMemoryLimitMb);
+            Assert.Equal(4, migrated.Settings.TemplateProcessorCount);
+            Assert.Equal(4096, migrated.Settings.TemplateMemoryLimitMb);
+            Assert.NotNull(migrated.BaseImages);
+            Assert.Empty(migrated.BaseImages);
+
+            SoftwareTemplateRecord migratedTemplate = Assert.Single(migrated.Templates);
+            Assert.NotNull(migratedTemplate.InstalledSoftware);
+            Assert.Empty(migratedTemplate.InstalledSoftware);
+
+            SandboxProfile migratedSandbox = Assert.Single(migrated.Sandboxes);
+            Assert.NotNull(migratedSandbox.Resources);
+            Assert.NotNull(migratedSandbox.Gpu);
+            Assert.NotNull(migratedSandbox.Network);
+            Assert.NotNull(migratedSandbox.Redirection);
+            Assert.NotNull(migratedSandbox.SharedFolders);
+            Assert.NotNull(migratedSandbox.Snapshots);
+            Assert.False(string.IsNullOrWhiteSpace(migratedSandbox.BorderAccentHex));
+
+            SandvisorStateDocument persistedReload = await legacyStore.ReloadAsync(ct);
+            Assert.Equal(SandvisorConfigStore.CurrentSchemaVersion, persistedReload.SchemaVersion);
+        }
+
+        // (b) Future unknown enum string values and additive JSON fields deserialize cleanly to default enum values.
+        string futureEnumDir = Path.Combine(_tempRoot, "state-future-enum");
+        Directory.CreateDirectory(futureEnumDir);
+        const string FutureEnumJson = """
+            {
+              "schemaVersion": 1,
+              "futureTopLevelFlag": true,
+              "settings": {
+                "dataRootPath": "C:\\SandvisorFuture",
+                "defaultNetworkMode": "QuantumMesh",
+                "templateNetworkMode": "QuantumMesh",
+                "defaultGpuMode": "NeuralLink",
+                "networkMode": "QuantumMesh"
+              },
+              "baseImages": [],
+              "templates": [],
+              "sandboxes": [
+                {
+                  "id": "sbx-future",
+                  "name": "Future Sandbox",
+                  "templateId": "tpl-future",
+                  "lifecycleMode": "Immortal",
+                  "activeVhdxPath": "C:\\SandvisorFuture\\sbx-future.vhdx",
+                  "savedStateFilePath": null,
+                  "resources": { "processorCount": 4, "memoryLimitMb": 4096 },
+                  "gpu": { "mode": "QuantumGpu" },
+                  "network": { "mode": "QuantumMesh" },
+                  "redirection": { "clipboard": "Telepathy" },
+                  "sharedFolders": [],
+                  "snapshots": [],
+                  "borderAccentHex": "#0066CC",
+                  "pinnedOnHome": false,
+                  "createdAtUtc": "2026-01-01T00:00:00Z",
+                  "lastUsedAtUtc": "2026-01-01T00:00:00Z"
+                }
+              ]
+            }
+            """;
+        await File.WriteAllTextAsync(Path.Combine(futureEnumDir, SandvisorConfigStore.StateFileName), FutureEnumJson, ct);
+
+        using (var futureEnumStore = new SandvisorConfigStore(futureEnumDir))
+        {
+            SandvisorStateDocument loaded = await futureEnumStore.GetStateAsync(ct);
+            Assert.Equal(default(NetworkIsolationMode), loaded.Settings.DefaultNetworkMode);
+            Assert.Equal(default(NetworkIsolationMode), loaded.Settings.TemplateNetworkMode);
+            Assert.Equal(default(GpuMode), loaded.Settings.DefaultGpuMode);
+
+            SandboxProfile loadedSandbox = Assert.Single(loaded.Sandboxes);
+            Assert.Equal(default(LifecycleMode), loadedSandbox.LifecycleMode);
+            Assert.Equal(default(GpuMode), loadedSandbox.Gpu.Mode);
+            Assert.Equal(default(NetworkIsolationMode), loadedSandbox.Network.Mode);
+            Assert.Equal(default(ClipboardMode), loadedSandbox.Redirection.Clipboard);
+        }
+
+        // (c) Corrupt JSON creates a timestamped state.json.bak-* backup and recovers cleanly.
+        string corruptDir = Path.Combine(_tempRoot, "state-corrupt");
+        Directory.CreateDirectory(corruptDir);
+        const string CorruptJson = "{ \"schemaVersion\": 1, \"settings\": [CORRUPT_JSON!!!";
+        await File.WriteAllTextAsync(Path.Combine(corruptDir, SandvisorConfigStore.StateFileName), CorruptJson, ct);
+
+        using (var corruptStore = new SandvisorConfigStore(corruptDir))
+        {
+            SandvisorStateDocument recovered = await corruptStore.GetStateAsync(ct);
+            Assert.Equal(SandvisorConfigStore.CurrentSchemaVersion, recovered.SchemaVersion);
+            Assert.Equal(Path.GetFullPath(corruptDir), recovered.Settings.DataRootPath);
+            Assert.Empty(recovered.Sandboxes);
+
+            string[] backups = Directory.GetFiles(corruptDir, $"{SandvisorConfigStore.StateFileName}.bak-*");
+            string corruptBackupPath = Assert.Single(backups);
+            Assert.Equal(CorruptJson, await File.ReadAllTextAsync(corruptBackupPath, ct));
+
+            SandvisorStateDocument reloaded = await corruptStore.ReloadAsync(ct);
+            Assert.Equal(SandvisorConfigStore.CurrentSchemaVersion, reloaded.SchemaVersion);
+            Assert.Single(Directory.GetFiles(corruptDir, $"{SandvisorConfigStore.StateFileName}.bak-*"));
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            _client.Dispose();
+            await _ipcServer.DisposeAsync().ConfigureAwait(false);
+            await _orchestrator.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(_originalLanguage);
+            CleanupDirectory(_tempRoot);
+        }
+    }
+
+    private async Task StartServiceStackAsync(CancellationToken cancellationToken)
+    {
+        await _orchestrator.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        _ipcServer.Start();
+        Assert.True(_ipcServer.IsRunning);
+    }
+
+    private async Task DisableWarmStandbyAsync(CancellationToken cancellationToken)
+    {
+        IpcResponse initialStatus = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+            cancellationToken);
+        Assert.True(initialStatus.Success, initialStatus.ErrorMessage);
+        Assert.NotNull(initialStatus.State);
+
+        IpcResponse disableResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.UpdateSettings,
+                Settings: initialStatus.State.Settings with { EnableWarmStandby = false }),
+            cancellationToken);
+        Assert.True(disableResp.Success, disableResp.ErrorMessage);
+    }
+
+    private async Task<BaseImageRecord> SeedBaseImageAsync(
+        string id,
+        string name,
+        CancellationToken cancellationToken,
+        string protectedPasswordBase64 = "")
+    {
+        string baseVhdxPath = Path.Combine(_configStore.BaseImagesDirectory, $"{id}.vhdx");
+        _vhdxManager.CreateDynamicBaseVhdx(baseVhdxPath, TestVhdxVirtualSizeBytes, TestVhdxBlockSizeBytes);
+
+        var baseImage = new BaseImageRecord(
+            Id: id,
+            Name: name,
+            EditionName: "Windows 11 Pro",
+            VhdxPath: baseVhdxPath,
+            VirtualSizeBytes: (long)TestVhdxVirtualSizeBytes,
+            FileSizeBytes: new FileInfo(baseVhdxPath).Length,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: protectedPasswordBase64,
+            CreatedAtUtc: DateTimeOffset.UtcNow);
+
+        await _configStore.UpsertBaseImageAsync(baseImage, cancellationToken);
+        return baseImage;
+    }
+
+    private async Task<SoftwareTemplateRecord> CreateTemplateViaPipeAsync(
+        string name,
+        string baseImageId,
+        CancellationToken cancellationToken)
+    {
+        IpcResponse resp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.CreateTemplate,
+                CreateTemplate: new CreateTemplateRequest(
+                    Name: name,
+                    Description: "Integration test template",
+                    BaseImageId: baseImageId)),
+            cancellationToken);
+        Assert.True(resp.Success, resp.ErrorMessage);
+        Assert.NotNull(resp.Template);
+        return resp.Template;
+    }
+
+    private async Task<SoftwareTemplateRecord> SealTemplateViaPipeAsync(
+        string templateId,
+        CancellationToken cancellationToken)
+    {
+        IpcResponse resp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.SealTemplate,
+                TemplateId: templateId),
+            cancellationToken);
+        Assert.True(resp.Success, resp.ErrorMessage);
+        Assert.NotNull(resp.Template);
+        return resp.Template;
+    }
+
+    private async Task<SandboxProfile> CreatePersistentSandboxViaPipeAsync(
+        string id,
+        string name,
+        string templateId,
+        CancellationToken cancellationToken)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var request = new SandboxProfile(
+            Id: id,
+            Name: name,
+            TemplateId: templateId,
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: string.Empty,
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 2048),
+            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#0071E3",
+            PinnedOnHome: true,
+            CreatedAtUtc: now,
+            LastUsedAtUtc: now);
+
+        IpcResponse resp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.UpsertSandbox, Profile: request),
+            cancellationToken);
+        Assert.True(resp.Success, resp.ErrorMessage);
+        Assert.NotNull(resp.Sandbox);
+        return resp.Sandbox;
+    }
+
+    private async Task<SnapshotRecord> CreateSnapshotViaPipeAsync(
+        string sandboxId,
+        string name,
+        CancellationToken cancellationToken)
+    {
+        IpcResponse resp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.CreateSnapshot,
+                SandboxId: sandboxId,
+                Name: name),
+            cancellationToken);
+        Assert.True(resp.Success, resp.ErrorMessage);
+        Assert.NotNull(resp.Snapshot);
+        return resp.Snapshot;
+    }
+
+    private static ActiveSandboxSession CreateSyntheticRunningSession(
+        string sandboxId,
+        string name,
+        string templateId,
+        LifecycleMode lifecycleMode,
+        string vhdxPath,
+        NetworkProfileConfig network,
+        string borderAccentHex,
+        string ownerSid,
+        bool isTemplateMaintenance,
+        string? maintenanceTemplateId,
+        bool hasPlan9Device,
+        bool? canSaveVmState = null,
+        string? guestAgentExecutablePath = null)
+    {
+        var tunnel = new LoopbackHvSocketTunnel(
+            static _ => Task.FromResult<Stream>(new MemoryStream()),
+            authorizedUserSid: ownerSid);
+        _ = tunnel.Start();
+
+        bool effectiveCanSaveVmState = canSaveVmState
+            ?? (!isTemplateMaintenance && lifecycleMode == LifecycleMode.Persistent && !hasPlan9Device);
+
+        return new ActiveSandboxSession(
+            sandboxId: sandboxId,
+            computeSystemId: Guid.NewGuid().ToString("D"),
+            runtimeVmId: Guid.Empty,
+            name: name,
+            templateId: templateId,
+            lifecycleMode: lifecycleMode,
+            vhdxPath: vhdxPath,
+            vmgsPath: Path.ChangeExtension(vhdxPath, ".vmgs"),
+            systemHandle: new SafeHcsSystemHandle(),
+            rdpTunnel: tunnel,
+            networkEndpoint: null,
+            effectiveNetwork: network,
+            borderAccentHex: borderAccentHex,
+            guestUsername: SandvisorConstants.DefaultGuestUsername,
+            protectedPasswordBase64: string.Empty,
+            ownerSid: ownerSid,
+            isTemplateMaintenance: isTemplateMaintenance,
+            maintenanceTemplateId: maintenanceTemplateId,
+            hasPlan9Device: hasPlan9Device,
+            canSaveVmState: effectiveCanSaveVmState,
+            initialProfileMounts: null,
+            initialExtraShares: null,
+            initialState: isTemplateMaintenance ? SandboxInstanceState.Maintenance : SandboxInstanceState.Running,
+            startedAtUtc: DateTimeOffset.UtcNow,
+            guestAgentExecutablePath: guestAgentExecutablePath);
+    }
+
+    private static async Task<GuestControlResponse> SendGuestControlAsync(
+        Stream stream,
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        await IpcFraming.SendAsync(
+            stream,
+            request,
+            SandvisorIpcJsonContext.Default.GuestControlRequest,
+            cancellationToken).ConfigureAwait(false);
+
+        GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+            stream,
+            SandvisorIpcJsonContext.Default.GuestControlResponse,
+            cancellationToken).ConfigureAwait(false);
+
+        Assert.NotNull(response);
+        return response;
+    }
+
+    private static async Task<string> ReadZipEntryTextAsync(
+        ZipArchive archive,
+        string entryName,
+        CancellationToken cancellationToken)
+    {
+        ZipArchiveEntry? entry = archive.GetEntry(entryName);
+        Assert.NotNull(entry);
+        await using Stream stream = entry.Open();
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task WriteTestFileAsync(
+        string fullPath,
+        string content,
+        DateTime lastWriteUtc,
+        CancellationToken cancellationToken)
+    {
+        await WriteTestBytesAsync(fullPath, Encoding.UTF8.GetBytes(content), lastWriteUtc, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private static async Task WriteTestBytesAsync(
+        string fullPath,
+        byte[] content,
+        DateTime lastWriteUtc,
+        CancellationToken cancellationToken)
+    {
+        string? directory = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrWhiteSpace(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        await File.WriteAllBytesAsync(fullPath, content, cancellationToken).ConfigureAwait(false);
+        File.SetLastWriteTimeUtc(fullPath, lastWriteUtc);
+    }
+
+    private sealed class DirectoryVolumeMount(string volumeRootPath) : IOfflineVolumeMount
+    {
+        public string VolumeRootPath { get; } = volumeRootPath;
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private static partial class TestHiveWriter
+    {
+        private const uint KeyAllAccess = 0x000F003Fu;
+        private const uint RegProcessAppKey = 0x00000001u;
+        private const uint RegSz = 1u;
+
+        public static void CreateNtUserHive(
+            string hivePath,
+            Dictionary<string, string> runValues,
+            Dictionary<string, string> environmentValues)
+        {
+            CreateCustomHive(
+                hivePath,
+                [
+                    (@"Software\Microsoft\Windows\CurrentVersion\Run", runValues),
+                    ("Environment", environmentValues),
+                ]);
+        }
+
+        public static void CreateCustomHive(
+            string hivePath,
+            IReadOnlyList<(string SubKeyPath, Dictionary<string, string> Values)> keys)
+        {
+            string? directory = Path.GetDirectoryName(hivePath);
+            if (!string.IsNullOrWhiteSpace(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            if (File.Exists(hivePath))
+            {
+                File.Delete(hivePath);
+            }
+
+            int rc = RegLoadAppKeyW(hivePath, out nint rootKey, KeyAllAccess, RegProcessAppKey, reserved: 0);
+            Assert.Equal(0, rc);
+
+            try
+            {
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    WriteStringValues(rootKey, keys[i].SubKeyPath, keys[i].Values);
+                }
+
+                _ = RegFlushKey(rootKey);
+            }
+            finally
+            {
+                _ = RegCloseKey(rootKey);
+            }
+        }
+
+        private static unsafe void WriteStringValues(
+            nint rootKey,
+            string subKeyPath,
+            Dictionary<string, string> values)
+        {
+            int rc = RegCreateKeyExW(
+                rootKey,
+                subKeyPath,
+                reserved: 0,
+                lpClass: null,
+                dwOptions: 0,
+                KeyAllAccess,
+                lpSecurityAttributes: nint.Zero,
+                out nint subKey,
+                out _);
+            Assert.Equal(0, rc);
+
+            try
+            {
+                foreach (KeyValuePair<string, string> pair in values)
+                {
+                    byte[] utf16Bytes = Encoding.Unicode.GetBytes(pair.Value + '\0');
+                    fixed (byte* ptr = utf16Bytes)
+                    {
+                        int setRc = RegSetValueExW(
+                            subKey,
+                            pair.Key,
+                            reserved: 0,
+                            RegSz,
+                            ptr,
+                            (uint)utf16Bytes.Length);
+                        Assert.Equal(0, setRc);
+                    }
+                }
+
+                _ = RegFlushKey(subKey);
+            }
+            finally
+            {
+                _ = RegCloseKey(subKey);
+            }
+        }
+
+        [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static partial int RegLoadAppKeyW(
+            string lpFile,
+            out nint phkResult,
+            uint samDesired,
+            uint dwOptions,
+            uint reserved);
+
+        [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static partial int RegCreateKeyExW(
+            nint hKey,
+            string lpSubKey,
+            uint reserved,
+            string? lpClass,
+            uint dwOptions,
+            uint samDesired,
+            nint lpSecurityAttributes,
+            out nint phkResult,
+            out uint lpdwDisposition);
+
+        [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static unsafe partial int RegSetValueExW(
+            nint hKey,
+            string lpValueName,
+            uint reserved,
+            uint dwType,
+            byte* lpData,
+            uint cbData);
+
+        [LibraryImport("advapi32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static partial int RegFlushKey(nint hKey);
+
+        [LibraryImport("advapi32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static partial int RegCloseKey(nint hKey);
+    }
+
+    private static void CreateNtfsJunction(string junctionPath, string targetDirectory)
+    {
+        using Process? process = Process.Start(new ProcessStartInfo
+        {
+            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            Arguments = $"/c mklink /J \"{junctionPath}\" \"{targetDirectory}\"",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        });
+        Assert.NotNull(process);
+        process.WaitForExit(10_000);
+        Assert.Equal(0, process.ExitCode);
+    }
+
+    private static void TryDeleteJunction(string junctionPath)
+    {
+        try
+        {
+            if (Directory.Exists(junctionPath))
+            {
+                Directory.Delete(junctionPath, recursive: false);
+            }
+        }
+        catch (IOException)
+        {
+            // Best-effort junction cleanup.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort junction cleanup.
+        }
+    }
+
+    private static void CleanupDirectory(string directoryPath)
+    {
+        if (!Directory.Exists(directoryPath))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(directoryPath, "*", SearchOption.AllDirectories))
+            {
+                FileAttributes attributes = File.GetAttributes(file);
+                if ((attributes & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(file, attributes & ~FileAttributes.ReadOnly);
+                }
+            }
+
+            Directory.Delete(directoryPath, recursive: true);
+        }
+        catch (IOException)
+        {
+            // Best-effort cleanup.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort cleanup.
+        }
+    }
+}

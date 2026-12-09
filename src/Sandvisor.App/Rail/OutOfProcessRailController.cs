@@ -1,0 +1,821 @@
+using System.Collections.Concurrent;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO.Pipes;
+using System.Security.Principal;
+using System.Text.Json;
+using Sandvisor.App.Services;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
+
+namespace Sandvisor.App.Rail;
+
+/// <summary>
+/// Controls isolated per-sandbox RAIL worker processes (<c>Sandvisor.App.exe --rail-worker</c>)
+/// over per-user SID-authenticated Named Pipes so the main Sandvisor UI process never loads
+/// <c>mstscax.dll</c> or <c>Devolutions.MsRdpEx</c> in-process.
+/// </summary>
+public sealed class OutOfProcessRailController : IRailSessionController
+{
+    private const string WorkerPipePrefix = "Sandvisor.RailWorker.v1.";
+    private const string EphemeralSandboxPrefix = "eph-";
+    private const int DefaultGracePeriodSeconds = 30;
+    private static readonly TimeSpan s_workerConnectTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan s_disconnectCommandTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan s_disconnectExitTimeout = TimeSpan.FromSeconds(3);
+
+    private readonly string? _workerExecutableOverride;
+    private readonly ConcurrentDictionary<string, WorkerSession> _workers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _sandboxGates = new(StringComparer.OrdinalIgnoreCase);
+    private bool _disposed;
+
+    public event Action<string, int>? WindowCountChanged;
+
+    public event Action<string, string>? SessionError;
+
+    public event Action<string, int, int>? SessionDisconnected;
+
+    public OutOfProcessRailController(string? workerExecutablePath = null)
+    {
+        _workerExecutableOverride = workerExecutablePath;
+    }
+
+    public static string BuildWorkerPipeName()
+    {
+        return $"{WorkerPipePrefix}{Guid.NewGuid():N}";
+    }
+
+    public Task ConnectAndLaunchAsync(
+        RunningSandboxInfo sandbox,
+        DeviceRedirectionSettings redirection,
+        string? guestExecutablePath,
+        string? guestFilePath,
+        string? guestWorkingDirectory,
+        string? arguments,
+        CancellationToken cancellationToken = default)
+    {
+        return ConnectAndLaunchAsync(
+            sandbox,
+            redirection,
+            guestExecutablePath,
+            guestFilePath,
+            guestWorkingDirectory,
+            arguments,
+            DefaultGracePeriodSeconds,
+            cancellationToken);
+    }
+
+    public async Task ConnectAndLaunchAsync(
+        RunningSandboxInfo sandbox,
+        DeviceRedirectionSettings redirection,
+        string? guestExecutablePath,
+        string? guestFilePath,
+        string? guestWorkingDirectory,
+        string? arguments,
+        int gracePeriodSeconds,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(sandbox);
+        ArgumentNullException.ThrowIfNull(redirection);
+
+        int effectiveGraceSeconds = Math.Max(0, gracePeriodSeconds);
+        GuestLaunchDescriptor? launch = CreateLaunchDescriptor(
+            guestExecutablePath,
+            guestFilePath,
+            guestWorkingDirectory,
+            arguments);
+
+        SemaphoreSlim gate = _sandboxGates.GetOrAdd(sandbox.SandboxId, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            if (_workers.TryGetValue(sandbox.SandboxId, out WorkerSession? existing))
+            {
+                if (existing.IsAlive)
+                {
+                    if (launch is null)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        var launchCommand = new RailWorkerCommand(
+                            CommandId: Guid.NewGuid().ToString("N"),
+                            Kind: RailWorkerCommandKinds.Launch,
+                            Sandbox: sandbox,
+                            Redirection: redirection,
+                            Launch: launch,
+                            GracePeriodSeconds: effectiveGraceSeconds,
+                            UiLanguage: SandvisorLocalizer.EffectiveLanguage);
+
+                        RailWorkerEvent launchResult = await existing
+                            .SendCommandAndWaitAsync(launchCommand, cancellationToken)
+                            .ConfigureAwait(false);
+
+                        if (!launchResult.Success)
+                        {
+                            throw new InvalidOperationException(
+                                launchResult.ErrorMessage
+                                ?? SandvisorLocalizer.Format("RailErr.RemoteAppLaunchFailed", sandbox.Name, "error"));
+                        }
+
+                        return;
+                    }
+                    catch (IOException)
+                    {
+                        // Worker exited between check and send; clean up and respawn below.
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+
+                RemoveWorkerIfCurrent(sandbox.SandboxId, existing);
+                await existing.TerminateAndDisposeAsync().ConfigureAwait(false);
+            }
+
+            WorkerSession created = await SpawnAndInitializeWorkerAsync(
+                sandbox,
+                redirection,
+                launch,
+                effectiveGraceSeconds,
+                cancellationToken).ConfigureAwait(false);
+
+            _workers[sandbox.SandboxId] = created;
+        }
+        finally
+        {
+            gate.Release();
+            if (!_workers.ContainsKey(sandbox.SandboxId))
+            {
+                TryEvictEphemeralGate(sandbox.SandboxId, gate);
+            }
+        }
+    }
+
+    public async Task DisconnectSandboxAsync(string sandboxId)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return;
+        }
+
+        if (!_sandboxGates.TryGetValue(sandboxId, out SemaphoreSlim? gate))
+        {
+            if (_workers.TryRemove(sandboxId, out WorkerSession? untracked))
+            {
+                await untracked.DisconnectAndDisposeAsync().ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        await gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_workers.TryRemove(sandboxId, out WorkerSession? session))
+            {
+                await session.DisconnectAndDisposeAsync().ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            gate.Release();
+            if (!_workers.ContainsKey(sandboxId))
+            {
+                TryEvictEphemeralGate(sandboxId, gate);
+            }
+        }
+    }
+
+    public void UpdateBorderColor(string sandboxId, string accentColorHex, string? sandboxLabel = null)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(sandboxId) || string.IsNullOrWhiteSpace(accentColorHex))
+        {
+            return;
+        }
+
+        if (_workers.TryGetValue(sandboxId, out WorkerSession? session) && session.IsAlive)
+        {
+            var command = new RailWorkerCommand(
+                CommandId: Guid.NewGuid().ToString("N"),
+                Kind: RailWorkerCommandKinds.UpdateBorder,
+                BorderAccentHex: accentColorHex,
+                SandboxLabel: sandboxLabel);
+            _ = session.TrySendOneWayAsync(command);
+        }
+    }
+
+    public int GetTrackedWindowCount(string sandboxId)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return 0;
+        }
+
+        return _workers.TryGetValue(sandboxId, out WorkerSession? session) && session.IsAlive
+            ? session.TrackedWindowCount
+            : 0;
+    }
+
+    public async Task ReconcileRunningSandboxesAsync(IReadOnlySet<string> activeSandboxIds)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        List<string>? staleIds = null;
+        foreach (string sandboxId in _workers.Keys)
+        {
+            if (!activeSandboxIds.Contains(sandboxId))
+            {
+                staleIds ??= [];
+                staleIds.Add(sandboxId);
+            }
+        }
+
+        if (staleIds is null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < staleIds.Count; i++)
+        {
+            await DisconnectSandboxAsync(staleIds[i]).ConfigureAwait(false);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+
+        foreach (string sandboxId in _workers.Keys.ToArray())
+        {
+            if (_workers.TryRemove(sandboxId, out WorkerSession? session))
+            {
+                // Detach pipes without killing active workers so open sandbox apps remain
+                // usable if the user closes the Sandvisor dashboard window.
+                session.DetachAndDispose();
+            }
+        }
+
+        _sandboxGates.Clear();
+    }
+
+    private async Task<WorkerSession> SpawnAndInitializeWorkerAsync(
+        RunningSandboxInfo sandbox,
+        DeviceRedirectionSettings redirection,
+        GuestLaunchDescriptor? launch,
+        int gracePeriodSeconds,
+        CancellationToken cancellationToken)
+    {
+        string workerExePath = ResolveWorkerExecutablePath();
+        string pipeName = BuildWorkerPipeName();
+        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+
+        NamedPipeServerStream serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+            pipeName,
+            currentUserSid,
+            maxNumberOfServerInstances: 1);
+
+        Process? process = null;
+        WorkerSession? session = null;
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = workerExePath,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = AppContext.BaseDirectory,
+            };
+
+            startInfo.ArgumentList.Add(RailWorkerHost.WorkerFlag);
+            startInfo.ArgumentList.Add(RailWorkerHost.SandboxIdFlag);
+            startInfo.ArgumentList.Add(sandbox.SandboxId);
+            startInfo.ArgumentList.Add(RailWorkerHost.PipeFlag);
+            startInfo.ArgumentList.Add(pipeName);
+            startInfo.ArgumentList.Add(RailWorkerHost.ParentPidFlag);
+            startInfo.ArgumentList.Add(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+
+            process = Process.Start(startInfo)
+                ?? throw new InvalidOperationException(SandvisorLocalizer.Get("RailErr.WorkerStartFailed"));
+
+            await WaitForWorkerConnectionAsync(serverPipe, process, cancellationToken).ConfigureAwait(false);
+
+            CallerIdentityInfo caller = PipeSecurityHelper.VerifyClientCaller(serverPipe, currentUserSid);
+            if (caller.ProcessId != process.Id)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Rejected unexpected RAIL worker pipe caller PID {caller.ProcessId}; expected PID {process.Id}.");
+            }
+
+            session = new WorkerSession(
+                sandbox.SandboxId,
+                process,
+                serverPipe,
+                OnWorkerWindowCountChanged,
+                OnWorkerSessionError,
+                OnWorkerDisconnected);
+
+            // Ownership of serverPipe and process transferred to WorkerSession.
+            serverPipe = null!;
+            process = null;
+
+            session.StartEventPump();
+
+            var initCommand = new RailWorkerCommand(
+                CommandId: Guid.NewGuid().ToString("N"),
+                Kind: RailWorkerCommandKinds.Init,
+                Sandbox: sandbox,
+                Redirection: redirection,
+                Launch: launch,
+                GracePeriodSeconds: gracePeriodSeconds,
+                UiLanguage: SandvisorLocalizer.EffectiveLanguage);
+
+            RailWorkerEvent initResult = await session
+                .SendCommandAndWaitAsync(initCommand, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!initResult.Success)
+            {
+                throw new InvalidOperationException(
+                    initResult.ErrorMessage ?? SandvisorLocalizer.Get("RailErr.WorkerStartFailed"));
+            }
+
+            return session;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (session is not null)
+            {
+                await session.TerminateAndDisposeAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                serverPipe?.Dispose();
+                if (process is not null)
+                {
+                    TryKillProcess(process);
+                    process.Dispose();
+                }
+            }
+
+            if (ex is OperationCanceledException or InvalidOperationException or UnauthorizedAccessException)
+            {
+                throw;
+            }
+
+            throw new InvalidOperationException(SandvisorLocalizer.Get("RailErr.WorkerStartFailed"), ex);
+        }
+    }
+
+    private static async Task WaitForWorkerConnectionAsync(
+        NamedPipeServerStream serverPipe,
+        Process workerProcess,
+        CancellationToken cancellationToken)
+    {
+        using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        connectCts.CancelAfter(s_workerConnectTimeout);
+
+        Task connectTask = serverPipe.WaitForConnectionAsync(connectCts.Token);
+        Task exitTask = workerProcess.WaitForExitAsync(connectCts.Token);
+
+        Task completed = await Task.WhenAny(connectTask, exitTask).ConfigureAwait(false);
+        if (ReferenceEquals(completed, exitTask))
+        {
+            if (connectCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                throw new InvalidOperationException(SandvisorLocalizer.Get("RailErr.WorkerTimeout"));
+            }
+
+            connectCts.Cancel();
+            throw new InvalidOperationException(SandvisorLocalizer.Get("RailErr.WorkerExitedEarly"));
+        }
+
+        try
+        {
+            await connectTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new InvalidOperationException(SandvisorLocalizer.Get("RailErr.WorkerTimeout"));
+        }
+    }
+
+    private string ResolveWorkerExecutablePath()
+    {
+        string? candidate = _workerExecutableOverride ?? Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(candidate) || !File.Exists(candidate))
+        {
+            throw new InvalidOperationException(SandvisorLocalizer.Get("RailErr.WorkerStartFailed"));
+        }
+
+        return candidate;
+    }
+
+    private static GuestLaunchDescriptor? CreateLaunchDescriptor(
+        string? guestExecutablePath,
+        string? guestFilePath,
+        string? guestWorkingDirectory,
+        string? arguments)
+    {
+        if (string.IsNullOrWhiteSpace(guestExecutablePath) && string.IsNullOrWhiteSpace(guestFilePath))
+        {
+            return null;
+        }
+
+        return new GuestLaunchDescriptor(
+            ExecutablePath: guestExecutablePath,
+            FilePath: guestFilePath,
+            WorkingDirectory: guestWorkingDirectory,
+            Arguments: arguments);
+    }
+
+    private void RemoveWorkerIfCurrent(string sandboxId, WorkerSession session)
+    {
+        if (_workers.TryGetValue(sandboxId, out WorkerSession? current) && ReferenceEquals(current, session))
+        {
+            _workers.TryRemove(new KeyValuePair<string, WorkerSession>(sandboxId, session));
+        }
+    }
+
+    private void OnWorkerWindowCountChanged(string sandboxId, int count)
+    {
+        if (!_disposed)
+        {
+            WindowCountChanged?.Invoke(sandboxId, count);
+        }
+    }
+
+    private void OnWorkerSessionError(string sandboxId, string message)
+    {
+        if (!_disposed)
+        {
+            SessionError?.Invoke(sandboxId, message);
+        }
+    }
+
+    private void OnWorkerDisconnected(WorkerSession session, int disconnectReason, int extendedDisconnectReason)
+    {
+        RemoveWorkerIfCurrent(session.SandboxId, session);
+        if (!_workers.ContainsKey(session.SandboxId)
+            && _sandboxGates.TryGetValue(session.SandboxId, out SemaphoreSlim? gate)
+            && gate.CurrentCount > 0)
+        {
+            TryEvictEphemeralGate(session.SandboxId, gate);
+        }
+
+        if (!_disposed)
+        {
+            SessionDisconnected?.Invoke(session.SandboxId, disconnectReason, extendedDisconnectReason);
+        }
+    }
+
+    private void TryEvictEphemeralGate(string sandboxId, SemaphoreSlim expectedGate)
+    {
+        if (sandboxId.StartsWith(EphemeralSandboxPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            _sandboxGates.TryRemove(new KeyValuePair<string, SemaphoreSlim>(sandboxId, expectedGate));
+        }
+    }
+
+    private static void TryKillProcess(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+        {
+        }
+    }
+
+    private sealed class WorkerSession : IDisposable
+    {
+        private readonly string _sandboxId;
+        private readonly Process _process;
+        private readonly NamedPipeServerStream _pipe;
+        private readonly Action<string, int> _onWindowCountChanged;
+        private readonly Action<string, string> _onSessionError;
+        private readonly Action<WorkerSession, int, int> _onDisconnected;
+        private readonly SemaphoreSlim _writeLock = new(1, 1);
+        private readonly CancellationTokenSource _readCts = new();
+        private readonly ConcurrentDictionary<string, TaskCompletionSource<RailWorkerEvent>> _pendingCommands =
+            new(StringComparer.Ordinal);
+
+        private Task _pumpTask = Task.CompletedTask;
+        private int _trackedWindowCount;
+        private int _disconnectNotified;
+        private int _suppressDisconnectEvent;
+        private int _disposed;
+
+        public WorkerSession(
+            string sandboxId,
+            Process process,
+            NamedPipeServerStream pipe,
+            Action<string, int> onWindowCountChanged,
+            Action<string, string> onSessionError,
+            Action<WorkerSession, int, int> onDisconnected)
+        {
+            _sandboxId = sandboxId;
+            _process = process;
+            _pipe = pipe;
+            _onWindowCountChanged = onWindowCountChanged;
+            _onSessionError = onSessionError;
+            _onDisconnected = onDisconnected;
+        }
+
+        public string SandboxId => _sandboxId;
+
+        public int TrackedWindowCount => Volatile.Read(ref _trackedWindowCount);
+
+        public bool IsAlive
+        {
+            get
+            {
+                if (Volatile.Read(ref _disposed) != 0 || !_pipe.IsConnected)
+                {
+                    return false;
+                }
+
+                try
+                {
+                    return !_process.HasExited;
+                }
+                catch (InvalidOperationException)
+                {
+                    return false;
+                }
+            }
+        }
+
+        public void StartEventPump()
+        {
+            _pumpTask = Task.Run(PumpEventsLoopAsync);
+        }
+
+        public async Task<RailWorkerEvent> SendCommandAndWaitAsync(
+            RailWorkerCommand command,
+            CancellationToken cancellationToken)
+        {
+            var tcs = new TaskCompletionSource<RailWorkerEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _pendingCommands[command.CommandId] = tcs;
+
+            try
+            {
+                await SendFrameAsync(command, cancellationToken).ConfigureAwait(false);
+                using CancellationTokenRegistration cancelReg = cancellationToken.Register(
+                    static state => ((TaskCompletionSource<RailWorkerEvent>)state!).TrySetCanceled(),
+                    tcs);
+                return await tcs.Task.ConfigureAwait(false);
+            }
+            catch
+            {
+                _pendingCommands.TryRemove(command.CommandId, out _);
+                throw;
+            }
+        }
+
+        public async Task TrySendOneWayAsync(RailWorkerCommand command)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                using var timeoutCts = new CancellationTokenSource(s_disconnectCommandTimeout);
+                await SendFrameAsync(command, timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+            {
+            }
+        }
+
+        public async Task DisconnectAndDisposeAsync()
+        {
+            Volatile.Write(ref _suppressDisconnectEvent, 1);
+
+            if (IsAlive)
+            {
+                var disconnectCommand = new RailWorkerCommand(
+                    CommandId: Guid.NewGuid().ToString("N"),
+                    Kind: RailWorkerCommandKinds.Disconnect);
+                try
+                {
+                    using var commandCts = new CancellationTokenSource(s_disconnectCommandTimeout);
+                    _ = await SendCommandAndWaitAsync(disconnectCommand, commandCts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+                {
+                }
+            }
+
+            try
+            {
+                if (!_process.HasExited)
+                {
+                    using var exitCts = new CancellationTokenSource(s_disconnectExitTimeout);
+                    await _process.WaitForExitAsync(exitCts.Token).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException)
+            {
+            }
+
+            await TerminateAndDisposeAsync().ConfigureAwait(false);
+        }
+
+        public Task TerminateAndDisposeAsync()
+        {
+            Volatile.Write(ref _suppressDisconnectEvent, 1);
+            TryKillProcess(_process);
+            Dispose();
+            return Task.CompletedTask;
+        }
+
+        public void DetachAndDispose()
+        {
+            Volatile.Write(ref _suppressDisconnectEvent, 1);
+            Dispose();
+        }
+
+        public void Dispose()
+        {
+            DisposeCore(fromPumpLoop: false);
+        }
+
+        private async Task SendFrameAsync(RailWorkerCommand command, CancellationToken cancellationToken)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                if (!_pipe.IsConnected)
+                {
+                    throw new IOException("RAIL worker control pipe is not connected.");
+                }
+
+                await IpcFraming.SendAsync(
+                    _pipe,
+                    command,
+                    RailWorkerJsonContext.Default.RailWorkerCommand,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                try
+                {
+                    _writeLock.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+
+        private async Task PumpEventsLoopAsync()
+        {
+            CancellationToken readToken = _readCts.Token;
+            try
+            {
+                while (!readToken.IsCancellationRequested && _pipe.IsConnected)
+                {
+                    RailWorkerEvent? evt = await IpcFraming.ReceiveAsync(
+                        _pipe,
+                        RailWorkerJsonContext.Default.RailWorkerEvent,
+                        readToken).ConfigureAwait(false);
+
+                    if (evt is null)
+                    {
+                        break;
+                    }
+
+                    DispatchEvent(evt);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException or JsonException or InvalidDataException)
+            {
+            }
+            finally
+            {
+                FailPendingCommands(new IOException("RAIL worker control pipe closed."));
+                Volatile.Write(ref _trackedWindowCount, 0);
+
+                if (Volatile.Read(ref _suppressDisconnectEvent) == 0)
+                {
+                    // Worker pipe closed without an explicit SessionDisconnected frame (transport drop or worker exit).
+                    NotifyDisconnectedOnce(disconnectReason: 2308, extendedDisconnectReason: 0);
+                }
+
+                DisposeCore(fromPumpLoop: true);
+            }
+        }
+
+        private void DispatchEvent(RailWorkerEvent evt)
+        {
+            if (string.Equals(evt.Kind, RailWorkerEventKinds.CommandResult, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrWhiteSpace(evt.CommandId)
+                    && _pendingCommands.TryRemove(evt.CommandId, out TaskCompletionSource<RailWorkerEvent>? tcs))
+                {
+                    tcs.TrySetResult(evt);
+                }
+            }
+            else if (string.Equals(evt.Kind, RailWorkerEventKinds.WindowCountChanged, StringComparison.OrdinalIgnoreCase))
+            {
+                Volatile.Write(ref _trackedWindowCount, evt.WindowCount);
+                _onWindowCountChanged(evt.SandboxId, evt.WindowCount);
+            }
+            else if (string.Equals(evt.Kind, RailWorkerEventKinds.SessionError, StringComparison.OrdinalIgnoreCase))
+            {
+                _onSessionError(evt.SandboxId, evt.ErrorMessage ?? SandvisorLocalizer.Get("RailErr.SessionNotActive"));
+            }
+            else if (string.Equals(evt.Kind, RailWorkerEventKinds.SessionDisconnected, StringComparison.OrdinalIgnoreCase))
+            {
+                Volatile.Write(ref _trackedWindowCount, 0);
+                NotifyDisconnectedOnce(evt.DisconnectReason ?? 0, evt.ExtendedDisconnectReason ?? 0);
+            }
+        }
+
+        private void NotifyDisconnectedOnce(int disconnectReason, int extendedDisconnectReason)
+        {
+            if (Interlocked.Exchange(ref _disconnectNotified, 1) == 0)
+            {
+                _onDisconnected(this, disconnectReason, extendedDisconnectReason);
+            }
+        }
+
+        private void FailPendingCommands(Exception exception)
+        {
+            foreach (string commandId in _pendingCommands.Keys.ToArray())
+            {
+                if (_pendingCommands.TryRemove(commandId, out TaskCompletionSource<RailWorkerEvent>? tcs))
+                {
+                    tcs.TrySetException(exception);
+                }
+            }
+        }
+
+        private void DisposeCore(bool fromPumpLoop)
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                _readCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            FailPendingCommands(new ObjectDisposedException(nameof(WorkerSession)));
+            _pipe.Dispose();
+            _process.Dispose();
+
+            if (!fromPumpLoop)
+            {
+                try
+                {
+                    _pumpTask.Wait(TimeSpan.FromMilliseconds(200));
+                }
+                catch (AggregateException)
+                {
+                }
+            }
+
+            if (_writeLock.Wait(200))
+            {
+                _writeLock.Dispose();
+            }
+
+            _readCts.Dispose();
+        }
+    }
+}

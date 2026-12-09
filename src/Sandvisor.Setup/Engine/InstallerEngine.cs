@@ -1,0 +1,2027 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO.Compression;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+using Sandvisor.Setup.Interop;
+
+namespace Sandvisor.Setup.Engine;
+
+internal enum SetupStep
+{
+    ValidatingPayload,
+    ExtractingFiles,
+    VerifyingIntegrity,
+    StoppingProcesses,
+    StoppingActiveSandboxes,
+    StoppingService,
+    BackingUpPrevious,
+    DeployingFiles,
+    RegisteringService,
+    StartingService,
+    ConfiguringSystem,
+    CreatingShortcuts,
+    RegisteringContextMenu,
+    RollingBack,
+    RemovingService,
+    RemovingContextMenu,
+    RemovingShortcuts,
+    RemovingRegistry,
+    RemovingFiles,
+    RemovingData,
+    Completed,
+}
+
+internal sealed record SetupProgress(int Percent, SetupStep Step);
+
+internal sealed record InstalledVersionInfo(
+    bool IsInstalled,
+    string? InstalledVersion,
+    string? InstallLocation,
+    bool IsServiceInstalled);
+
+internal sealed record InstallRequest(
+    string InstallDirectory,
+    bool InstallService,
+    bool InstallContextMenu,
+    bool CreateShortcuts,
+    string? PayloadDirectory);
+
+internal sealed record UninstallRequest(
+    string InstallDirectory,
+    bool PurgeData);
+
+internal sealed class InstallerRollbackException : Exception
+{
+    public InstallerRollbackException(string message, Exception innerException, bool rollbackSucceeded)
+        : base(message, innerException)
+    {
+        RollbackSucceeded = rollbackSucceeded;
+    }
+
+    public bool RollbackSucceeded { get; }
+}
+
+internal sealed class InstallerEngine
+{
+    private readonly record struct SemanticVersion(Version NumericVersion, string[] PrereleaseIdentifiers)
+    {
+        public int CompareTo(SemanticVersion other)
+        {
+            int numericComparison = NumericVersion.CompareTo(other.NumericVersion);
+            if (numericComparison != 0)
+            {
+                return numericComparison;
+            }
+
+            bool leftHasPrerelease = PrereleaseIdentifiers.Length > 0;
+            bool rightHasPrerelease = other.PrereleaseIdentifiers.Length > 0;
+            if (!leftHasPrerelease && !rightHasPrerelease)
+            {
+                return 0;
+            }
+
+            if (!leftHasPrerelease)
+            {
+                return 1;
+            }
+
+            if (!rightHasPrerelease)
+            {
+                return -1;
+            }
+
+            int sharedLength = Math.Min(PrereleaseIdentifiers.Length, other.PrereleaseIdentifiers.Length);
+            for (int i = 0; i < sharedLength; i++)
+            {
+                int identifierComparison = ComparePrereleaseIdentifier(
+                    PrereleaseIdentifiers[i],
+                    other.PrereleaseIdentifiers[i]);
+                if (identifierComparison != 0)
+                {
+                    return identifierComparison;
+                }
+            }
+
+            return PrereleaseIdentifiers.Length.CompareTo(other.PrereleaseIdentifiers.Length);
+        }
+
+        private static int ComparePrereleaseIdentifier(string left, string right)
+        {
+            bool leftIsNumeric = IsAsciiDigits(left);
+            bool rightIsNumeric = IsAsciiDigits(right);
+
+            if (leftIsNumeric && rightIsNumeric)
+            {
+                ReadOnlySpan<char> leftTrimmed = left.AsSpan().TrimStart('0');
+                ReadOnlySpan<char> rightTrimmed = right.AsSpan().TrimStart('0');
+                int lengthComparison = leftTrimmed.Length.CompareTo(rightTrimmed.Length);
+                if (lengthComparison != 0)
+                {
+                    return lengthComparison;
+                }
+
+                return leftTrimmed.CompareTo(rightTrimmed, StringComparison.Ordinal);
+            }
+
+            if (leftIsNumeric != rightIsNumeric)
+            {
+                return leftIsNumeric ? -1 : 1;
+            }
+
+            return string.Compare(left, right, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsAsciiDigits(string value)
+        {
+            if (value.Length == 0)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < value.Length; i++)
+            {
+                if (!char.IsAsciiDigit(value[i]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+    }
+
+    private sealed class ProcessWaitHandle : WaitHandle
+    {
+        public ProcessWaitHandle(nint existingProcessHandle)
+        {
+            SafeWaitHandle = new SafeWaitHandle(existingProcessHandle, ownsHandle: true);
+        }
+    }
+
+    public const string ProductName = "Sandvisor";
+    public const string PublisherName = "Sandvisor";
+    public static string CurrentVersion { get; } = ResolveCurrentVersion();
+    public const string DefaultInstallDirectory = @"C:\Program Files\Sandvisor";
+    public const string DefaultDataRoot = @"C:\ProgramData\Sandvisor";
+    public const string EmbeddedPayloadResourceName = "Sandvisor.Setup.payload.zip";
+    public const string InstalledSetupFileName = "Sandvisor-Setup.exe";
+
+    private const string ManifestFileName = "manifest.sha256";
+    private const string UninstallRegistryPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Sandvisor";
+    private const string AppPathsBasePath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths";
+    private const string AutoStartRunRegistryPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    private const string MachineEnvironmentRegistryPath = @"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+    private const string TempUninstallPrefix = "Sandvisor-Uninstall-";
+
+    private static readonly TimeSpan s_serviceStopTimeout = TimeSpan.FromSeconds(45);
+
+    private static readonly string[] s_classicContextMenuSubKeys =
+    [
+        @"Software\Classes\*\shell\Sandvisor",
+        @"Software\Classes\Directory\shell\Sandvisor",
+        @"Software\Classes\Directory\Background\shell\Sandvisor",
+        @"Software\Classes\Sandvisor.ContextMenu",
+        @"Software\Classes\Sandvisor.ContextMenu.Background",
+    ];
+
+    private static string ResolveCurrentVersion()
+    {
+        Assembly assembly = typeof(InstallerEngine).Assembly;
+        string? informational = assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+            ?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(informational))
+        {
+            int plusIndex = informational.IndexOf('+');
+            string clean = (plusIndex >= 0 ? informational[..plusIndex] : informational).Trim();
+            if (!string.IsNullOrWhiteSpace(clean))
+            {
+                return clean;
+            }
+        }
+
+        Version? version = assembly.GetName().Version;
+        if (version is not null && (version.Major > 0 || version.Minor > 0 || version.Build > 0))
+        {
+            return $"{version.Major}.{version.Minor}.{Math.Max(0, version.Build)}";
+        }
+
+        return "1.0.0";
+    }
+
+    public static bool TryParseNormalizedVersion(string? rawVersion, out Version normalizedVersion)
+    {
+        normalizedVersion = new Version(0, 0, 0, 0);
+        if (string.IsNullOrWhiteSpace(rawVersion))
+        {
+            return false;
+        }
+
+        string candidate = rawVersion.Trim();
+        if (candidate.StartsWith('v') || candidate.StartsWith('V'))
+        {
+            candidate = candidate[1..];
+        }
+
+        int suffixIndex = candidate.IndexOfAny(['-', '+']);
+        if (suffixIndex >= 0)
+        {
+            candidate = candidate[..suffixIndex];
+        }
+
+        if (!Version.TryParse(candidate, out Version? parsed))
+        {
+            return false;
+        }
+
+        normalizedVersion = new Version(
+            Math.Max(0, parsed.Major),
+            Math.Max(0, parsed.Minor),
+            Math.Max(0, parsed.Build),
+            Math.Max(0, parsed.Revision));
+        return true;
+    }
+
+    public static bool TryCompareVersions(string? left, string? right, out int comparison)
+    {
+        if (TryParseSemanticVersion(left, out SemanticVersion leftParsed)
+            && TryParseSemanticVersion(right, out SemanticVersion rightParsed))
+        {
+            comparison = leftParsed.CompareTo(rightParsed);
+            return true;
+        }
+
+        comparison = 0;
+        return false;
+    }
+
+    public static int CompareVersions(string? left, string? right)
+    {
+        if (TryCompareVersions(left, right, out int comparison))
+        {
+            return comparison;
+        }
+
+        return StringComparer.OrdinalIgnoreCase.Compare(
+            left?.Trim() ?? string.Empty,
+            right?.Trim() ?? string.Empty);
+    }
+
+    private static bool TryParseSemanticVersion(string? rawVersion, out SemanticVersion semanticVersion)
+    {
+        semanticVersion = default;
+        if (string.IsNullOrWhiteSpace(rawVersion))
+        {
+            return false;
+        }
+
+        string candidate = rawVersion.Trim();
+        if (candidate.StartsWith('v') || candidate.StartsWith('V'))
+        {
+            candidate = candidate[1..];
+        }
+
+        int buildMetadataIndex = candidate.IndexOf('+');
+        if (buildMetadataIndex >= 0)
+        {
+            candidate = candidate[..buildMetadataIndex];
+        }
+
+        string numericPart = candidate;
+        string[] prereleaseIdentifiers = [];
+        int prereleaseIndex = candidate.IndexOf('-');
+        if (prereleaseIndex >= 0)
+        {
+            numericPart = candidate[..prereleaseIndex];
+            string prereleasePart = candidate[(prereleaseIndex + 1)..];
+            if (string.IsNullOrEmpty(prereleasePart))
+            {
+                return false;
+            }
+
+            prereleaseIdentifiers = prereleasePart.Split('.');
+            for (int i = 0; i < prereleaseIdentifiers.Length; i++)
+            {
+                if (string.IsNullOrEmpty(prereleaseIdentifiers[i]))
+                {
+                    return false;
+                }
+            }
+        }
+
+        if (!Version.TryParse(numericPart, out Version? parsed))
+        {
+            return false;
+        }
+
+        var normalized = new Version(
+            Math.Max(0, parsed.Major),
+            Math.Max(0, parsed.Minor),
+            Math.Max(0, parsed.Build),
+            Math.Max(0, parsed.Revision));
+
+        semanticVersion = new SemanticVersion(normalized, prereleaseIdentifiers);
+        return true;
+    }
+
+    public static InstalledVersionInfo DetectExistingInstallation()
+    {
+        bool isServiceInstalled = ServiceControlManager.ServiceExists();
+
+        using RegistryKey? key = Registry.LocalMachine.OpenSubKey(UninstallRegistryPath, writable: false);
+        if (key is null)
+        {
+            return new InstalledVersionInfo(
+                IsInstalled: false,
+                InstalledVersion: null,
+                InstallLocation: null,
+                IsServiceInstalled: isServiceInstalled);
+        }
+
+        string? version = key.GetValue("DisplayVersion") as string;
+        string? location = key.GetValue("InstallLocation") as string;
+
+        return new InstalledVersionInfo(
+            IsInstalled: true,
+            InstalledVersion: string.IsNullOrWhiteSpace(version) ? null : version.Trim(),
+            InstallLocation: string.IsNullOrWhiteSpace(location) ? DefaultInstallDirectory : location.Trim(),
+            IsServiceInstalled: isServiceInstalled);
+    }
+
+    public static bool HasEmbeddedPayload()
+    {
+        return typeof(InstallerEngine).Assembly.GetManifestResourceInfo(EmbeddedPayloadResourceName) is not null;
+    }
+
+    public static bool IsRunningFromDirectory(string directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            return false;
+        }
+
+        string? currentProcessPath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(currentProcessPath))
+        {
+            return false;
+        }
+
+        string normalizedProcess = Path.GetFullPath(currentProcessPath);
+        string normalizedDir = EnsureTrailingSeparator(Path.GetFullPath(directory.Trim().Trim('"')));
+        return normalizedProcess.StartsWith(normalizedDir, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static void SpawnTempUninstallWorker(
+        string installDir,
+        bool silent,
+        bool purgeData,
+        bool autoConfirm,
+        string? language,
+        string? theme)
+    {
+        string currentExe = Environment.ProcessPath
+            ?? throw new InvalidOperationException("Unable to determine current executable path for uninstall handoff.");
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"{TempUninstallPrefix}{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        string tempExe = Path.Combine(tempDir, InstalledSetupFileName);
+        File.Copy(currentExe, tempExe, overwrite: true);
+
+        string? sourceDir = Path.GetDirectoryName(currentExe);
+        if (!string.IsNullOrWhiteSpace(sourceDir))
+        {
+            IReadOnlyList<string> nativeDlls = RuntimeBootstrap.AvaloniaNativeLibraryNames;
+            for (int i = 0; i < nativeDlls.Count; i++)
+            {
+                string sourceDll = Path.Combine(sourceDir, nativeDlls[i]);
+                if (File.Exists(sourceDll))
+                {
+                    File.Copy(sourceDll, Path.Combine(tempDir, nativeDlls[i]), overwrite: true);
+                }
+            }
+        }
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = tempExe,
+            WorkingDirectory = tempDir,
+            UseShellExecute = false,
+        };
+
+        startInfo.ArgumentList.Add("--uninstall-worker");
+        startInfo.ArgumentList.Add(installDir);
+        startInfo.ArgumentList.Add("--wait-pid");
+        startInfo.ArgumentList.Add(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+
+        if (silent)
+        {
+            startInfo.ArgumentList.Add("--silent");
+        }
+
+        if (purgeData)
+        {
+            startInfo.ArgumentList.Add("--purge-data");
+        }
+
+        if (autoConfirm)
+        {
+            startInfo.ArgumentList.Add("--auto-confirm");
+        }
+
+        if (!string.IsNullOrWhiteSpace(language))
+        {
+            startInfo.ArgumentList.Add("--lang");
+            startInfo.ArgumentList.Add(language);
+        }
+
+        if (!string.IsNullOrWhiteSpace(theme))
+        {
+            startInfo.ArgumentList.Add("--theme");
+            startInfo.ArgumentList.Add(theme);
+        }
+
+        using Process? child = Process.Start(startInfo);
+        if (child is null)
+        {
+            throw new InvalidOperationException("Failed to launch temporary uninstall worker process.");
+        }
+    }
+
+    public static void WaitForParentProcessExit(int parentPid)
+    {
+        if (parentPid <= 0 || parentPid == Environment.ProcessId)
+        {
+            return;
+        }
+
+        try
+        {
+            using Process parent = Process.GetProcessById(parentPid);
+            _ = parent.WaitForExit(5000);
+        }
+        catch (ArgumentException)
+        {
+            // Parent process already exited.
+        }
+        catch (InvalidOperationException)
+        {
+            // Parent process already exited.
+        }
+    }
+
+    public static void ScheduleSelfTempCleanup()
+    {
+        string? currentExe = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(currentExe))
+        {
+            return;
+        }
+
+        string? tempDir = Path.GetDirectoryName(Path.GetFullPath(currentExe));
+        if (string.IsNullOrWhiteSpace(tempDir))
+        {
+            return;
+        }
+
+        string normalizedTempRoot = EnsureTrailingSeparator(Path.GetFullPath(Path.GetTempPath()));
+        string normalizedWorkerDir = Path.GetFullPath(tempDir);
+        string dirName = Path.GetFileName(normalizedWorkerDir.TrimEnd('\\', '/'));
+
+        if (!normalizedWorkerDir.StartsWith(normalizedTempRoot, StringComparison.OrdinalIgnoreCase)
+            || !dirName.StartsWith(TempUninstallPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        // Register reboot-time fallback deletion for every file inside temp worker dir
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(normalizedWorkerDir, "*", SearchOption.AllDirectories))
+            {
+                _ = Kernel32.MoveFileExW(file, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
+
+            _ = Kernel32.MoveFileExW(normalizedWorkerDir, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+        catch (IOException)
+        {
+            // Best-effort reboot fallback.
+        }
+
+        // Spawn quiet detached cmd cleanup to delete temp worker folder immediately after exit
+        try
+        {
+            string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+            var psi = new ProcessStartInfo
+            {
+                FileName = cmdPath,
+                Arguments = $"/c ping 127.0.0.1 -n 3 > nul & rd /s /q \"{normalizedWorkerDir}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden,
+            };
+
+            _ = Process.Start(psi);
+        }
+        catch (Win32Exception)
+        {
+            // Reboot fallback is already registered.
+        }
+    }
+
+    public static string ValidateInstallDirectory(string rawDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(rawDirectory))
+        {
+            throw new ArgumentException("Install location cannot be empty.");
+        }
+
+        string normalized = Path.GetFullPath(rawDirectory.Trim().Trim('"')).TrimEnd('\\', '/');
+        string? root = Path.GetPathRoot(normalized);
+        if (string.IsNullOrWhiteSpace(root)
+            || string.Equals(normalized, root.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException("Install location cannot be a drive root directory.");
+        }
+
+        string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\', '/');
+        string programFilesDir = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles).TrimEnd('\\', '/');
+        if (string.Equals(normalized, windowsDir, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, programFilesDir, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException("Please select a dedicated Sandvisor subdirectory for installation.");
+        }
+
+        return normalized;
+    }
+
+    public async Task InstallAsync(
+        InstallRequest request,
+        IProgress<SetupProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        string installDir = ValidateInstallDirectory(request.InstallDirectory);
+        InstalledVersionInfo existingInstall = DetectExistingInstallation();
+        string? previousInstallDir = existingInstall.IsInstalled
+            ? ResolveDifferentInstallLocation(existingInstall.InstallLocation, installDir)
+            : null;
+        string previousServiceExePath = Path.Combine(previousInstallDir ?? installDir, "Sandvisor.Service.exe");
+        Report(progress, 5, SetupStep.ValidatingPayload);
+
+        // Stage and verify payload BEFORE touching any running service or existing install
+        Directory.CreateDirectory(installDir);
+        string stagingDir = Path.Combine(installDir, $".staging-{Guid.NewGuid():N}");
+        string rollbackDir = Path.Combine(installDir, $".rollback-{Guid.NewGuid():N}");
+
+        var deployedRelativePaths = new List<string>();
+        var backedUpRelativePaths = new List<string>();
+        bool serviceExistedBefore = ServiceControlManager.ServiceExists();
+        bool serviceWasRunningBefore = serviceExistedBefore && ServiceControlManager.IsServiceRunning();
+        bool startedMutatingInstallDir = false;
+
+        try
+        {
+            Directory.CreateDirectory(stagingDir);
+
+            Report(progress, 15, SetupStep.ExtractingFiles);
+            IReadOnlyList<string> stagedRelativePaths = await StagePayloadAsync(
+                request.PayloadDirectory,
+                stagingDir,
+                cancellationToken).ConfigureAwait(false);
+
+            Report(progress, 32, SetupStep.VerifyingIntegrity);
+            await VerifyStagedPayloadAsync(stagingDir, request.PayloadDirectory, stagedRelativePaths, cancellationToken)
+                .ConfigureAwait(false);
+
+            Report(progress, 42, SetupStep.StoppingProcesses);
+            await StopRunningSandvisorProcessesAsync(installDir, previousInstallDir, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (ServiceControlManager.IsServiceActive())
+            {
+                Report(progress, 50, SetupStep.StoppingActiveSandboxes);
+            }
+            else
+            {
+                Report(progress, 50, SetupStep.StoppingService);
+            }
+
+            await ServiceControlManager.StopServiceAsync(s_serviceStopTimeout, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+
+            Report(progress, 60, SetupStep.BackingUpPrevious);
+            Directory.CreateDirectory(rollbackDir);
+            startedMutatingInstallDir = true;
+            BackupExistingBinaries(installDir, rollbackDir, stagedRelativePaths, backedUpRelativePaths);
+
+            Report(progress, 70, SetupStep.DeployingFiles);
+            DeployStagedFiles(stagingDir, installDir, stagedRelativePaths, deployedRelativePaths);
+            if (CopySelfToInstallDirectory(installDir))
+            {
+                deployedRelativePaths.Add(InstalledSetupFileName);
+            }
+
+            if (request.InstallService)
+            {
+                string serviceExePath = Path.Combine(installDir, "Sandvisor.Service.exe");
+                if (File.Exists(serviceExePath))
+                {
+                    Report(progress, 78, SetupStep.RegisteringService);
+                    await ServiceControlManager.InstallOrUpdateServiceAsync(serviceExePath, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    Report(progress, 85, SetupStep.StartingService);
+                    await ServiceControlManager.StartServiceAsync(
+                        TimeSpan.FromSeconds(15),
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            Report(progress, 90, SetupStep.ConfiguringSystem);
+            RegisterUninstallEntry(installDir);
+            RegisterAppPaths(installDir);
+            RegisterAutoStartRunEntry(installDir, isExistingInstall: existingInstall.IsInstalled);
+            UpdateMachinePath(installDir, previousInstallDir);
+
+            if (request.CreateShortcuts)
+            {
+                Report(progress, 94, SetupStep.CreatingShortcuts);
+                ShortcutHelper.CreateShortcuts(installDir);
+            }
+
+            if (request.InstallContextMenu)
+            {
+                Report(progress, 97, SetupStep.RegisteringContextMenu);
+                await RunContextMenuCommandAsync(installDir, install: true, cancellationToken).ConfigureAwait(false);
+            }
+
+            // Clean staging & rollback folders only after all installation steps have succeeded
+            TryDeleteDirectory(rollbackDir);
+            TryDeleteDirectory(stagingDir);
+
+            Report(progress, 100, SetupStep.Completed);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && ex is not OutOfMemoryException)
+        {
+            if (startedMutatingInstallDir)
+            {
+                Report(progress, 80, SetupStep.RollingBack);
+                bool rollbackSucceeded = await RollbackAsync(
+                    installDir,
+                    rollbackDir,
+                    deployedRelativePaths,
+                    backedUpRelativePaths,
+                    serviceExistedBefore,
+                    serviceWasRunningBefore,
+                    previousServiceExePath).ConfigureAwait(false);
+
+                TryDeleteDirectory(stagingDir);
+                TryDeleteDirectory(rollbackDir);
+                throw new InstallerRollbackException(ex.Message, ex, rollbackSucceeded);
+            }
+
+            TryDeleteDirectory(stagingDir);
+            TryDeleteDirectory(rollbackDir);
+            throw;
+        }
+    }
+
+    public async Task UninstallAsync(
+        UninstallRequest request,
+        IProgress<SetupProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        string installDir = ValidateInstallDirectory(request.InstallDirectory);
+
+        Report(progress, 10, SetupStep.StoppingProcesses);
+        await StopRunningSandvisorProcessesAsync(installDir, additionalInstallDir: null, cancellationToken)
+            .ConfigureAwait(false);
+
+        Report(progress, 25, SetupStep.RemovingService);
+        await ServiceControlManager.DeleteServiceAsync(
+            s_serviceStopTimeout,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        Report(progress, 42, SetupStep.RemovingContextMenu);
+        await RunContextMenuCommandAsync(installDir, install: false, cancellationToken).ConfigureAwait(false);
+        RemoveClassicContextMenuFallbackKeys();
+
+        Report(progress, 55, SetupStep.RemovingShortcuts);
+        ShortcutHelper.RemoveShortcuts();
+
+        Report(progress, 68, SetupStep.RemovingRegistry);
+        RemoveFromMachinePath(installDir);
+        UnregisterAutoStartRunEntry();
+        UnregisterAppPaths();
+        UnregisterUninstallEntry();
+
+        Report(progress, 82, SetupStep.RemovingFiles);
+        await DeleteDirectoryWithRetryAsync(installDir, allowRebootFallback: true, cancellationToken).ConfigureAwait(false);
+
+        if (request.PurgeData && Directory.Exists(DefaultDataRoot))
+        {
+            Report(progress, 92, SetupStep.RemovingData);
+            await DeleteDirectoryWithRetryAsync(DefaultDataRoot, allowRebootFallback: true, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        Report(progress, 100, SetupStep.Completed);
+    }
+
+    public static void LaunchInstalledApp(string installDir)
+    {
+        string appExe = Path.Combine(installDir, "Sandvisor.App.exe");
+        if (!File.Exists(appExe))
+        {
+            return;
+        }
+
+        LaunchDeElevated(appExe, installDir);
+    }
+
+    public static void LaunchDeElevated(string exePath, string? workingDirectory = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(exePath);
+
+        string resolvedWorkingDir = string.IsNullOrWhiteSpace(workingDirectory)
+            ? Path.GetDirectoryName(exePath) ?? string.Empty
+            : workingDirectory;
+
+        if (TryLaunchDeElevatedProcess(
+                exePath,
+                arguments: null,
+                resolvedWorkingDir,
+                hideWindow: false,
+                throwOnWin32Failure: true,
+                out ProcessWaitHandle? launchedProcess))
+        {
+            launchedProcess?.Dispose();
+            return;
+        }
+
+        // Fall back to direct Process.Start ONLY if no desktop shell window exists (e.g. headless session).
+        LaunchProcessDirect(exePath, resolvedWorkingDir);
+    }
+
+    private static unsafe bool TryLaunchDeElevatedProcess(
+        string exePath,
+        string? arguments,
+        string resolvedWorkingDir,
+        bool hideWindow,
+        bool throwOnWin32Failure,
+        out ProcessWaitHandle? launchedProcess)
+    {
+        launchedProcess = null;
+
+        nint shellHwnd = User32.GetShellWindow();
+        if (shellHwnd == nint.Zero)
+        {
+            return false;
+        }
+
+        _ = User32.GetWindowThreadProcessId(shellHwnd, out uint shellPid);
+        if (shellPid == 0)
+        {
+            return false;
+        }
+
+        TryEnableCurrentProcessPrivilege(Advapi32.SE_INCREASE_QUOTA_NAME);
+
+        nint rawShellProcess = Kernel32.OpenProcess(Kernel32.PROCESS_QUERY_INFORMATION, 0, shellPid);
+        if (rawShellProcess == nint.Zero)
+        {
+            if (throwOnWin32Failure)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                throw new Win32Exception(
+                    error,
+                    $"OpenProcess failed for desktop shell PID {shellPid} with Win32 error {error}.");
+            }
+
+            return false;
+        }
+
+        using var shellProcess = new SafeKernelHandle(rawShellProcess);
+
+        if (Advapi32.OpenProcessToken(
+                shellProcess.DangerousGetHandle(),
+                Advapi32.TOKEN_DUPLICATE,
+                out nint rawShellToken) == 0)
+        {
+            if (throwOnWin32Failure)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                throw new Win32Exception(
+                    error,
+                    $"OpenProcessToken failed for desktop shell PID {shellPid} with Win32 error {error}.");
+            }
+
+            return false;
+        }
+
+        using var shellToken = new SafeKernelHandle(rawShellToken);
+
+        const uint PrimaryTokenAccess = Advapi32.TOKEN_QUERY
+            | Advapi32.TOKEN_ASSIGN_PRIMARY
+            | Advapi32.TOKEN_DUPLICATE
+            | Advapi32.TOKEN_ADJUST_DEFAULT
+            | Advapi32.TOKEN_ADJUST_SESSIONID;
+
+        if (Advapi32.DuplicateTokenEx(
+                shellToken.DangerousGetHandle(),
+                PrimaryTokenAccess,
+                nint.Zero,
+                Advapi32.SecurityImpersonation,
+                Advapi32.TokenPrimary,
+                out nint rawPrimaryToken) == 0)
+        {
+            if (throwOnWin32Failure)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                throw new Win32Exception(error, $"DuplicateTokenEx failed with Win32 error {error}.");
+            }
+
+            return false;
+        }
+
+        using var primaryToken = new SafeKernelHandle(rawPrimaryToken);
+
+        string commandLine = string.IsNullOrWhiteSpace(arguments)
+            ? $"\"{exePath}\""
+            : $"\"{exePath}\" {arguments}";
+        char[] commandLineBuffer = new char[commandLine.Length + 1];
+        commandLine.CopyTo(commandLineBuffer);
+
+        var startupInfo = new Advapi32.STARTUPINFOW
+        {
+            cb = (uint)sizeof(Advapi32.STARTUPINFOW),
+            dwFlags = hideWindow ? Advapi32.STARTF_USESHOWWINDOW : 0u,
+            wShowWindow = hideWindow ? Advapi32.SW_HIDE : (ushort)0,
+        };
+
+        uint creationFlags = hideWindow ? Advapi32.CREATE_NO_WINDOW : 0u;
+
+        Advapi32.PROCESS_INFORMATION processInfo;
+        fixed (char* commandLinePtr = commandLineBuffer)
+        {
+            if (Advapi32.CreateProcessWithTokenW(
+                    primaryToken.DangerousGetHandle(),
+                    Advapi32.LOGON_WITH_PROFILE,
+                    exePath,
+                    commandLinePtr,
+                    dwCreationFlags: creationFlags,
+                    lpEnvironment: nint.Zero,
+                    lpCurrentDirectory: string.IsNullOrWhiteSpace(resolvedWorkingDir) ? null : resolvedWorkingDir,
+                    ref startupInfo,
+                    out processInfo) == 0)
+            {
+                if (throwOnWin32Failure)
+                {
+                    int error = Marshal.GetLastPInvokeError();
+                    throw new Win32Exception(
+                        error,
+                        $"CreateProcessWithTokenW failed for '{exePath}' with Win32 error {error}.");
+                }
+
+                return false;
+            }
+        }
+
+        using var launchedThread = new SafeKernelHandle(processInfo.hThread);
+        launchedProcess = new ProcessWaitHandle(processInfo.hProcess);
+        return true;
+    }
+
+    private static async Task<IReadOnlyList<string>> StagePayloadAsync(
+        string? payloadDirectory,
+        string stagingDir,
+        CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrWhiteSpace(payloadDirectory))
+        {
+            if (!Directory.Exists(payloadDirectory))
+            {
+                throw new DirectoryNotFoundException($"Payload directory '{payloadDirectory}' was not found.");
+            }
+
+            return await CopyPayloadDirectoryAsync(payloadDirectory, stagingDir, cancellationToken).ConfigureAwait(false);
+        }
+
+        using Stream? resourceStream = typeof(InstallerEngine).Assembly
+            .GetManifestResourceStream(EmbeddedPayloadResourceName);
+
+        if (resourceStream is null)
+        {
+            throw new InvalidOperationException(
+                "No embedded payload was found in this installer binary. Build with scripts/Build-Installer.ps1 or pass --payload <dir>.");
+        }
+
+        return await ExtractZipPayloadAsync(resourceStream, stagingDir, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<IReadOnlyList<string>> CopyPayloadDirectoryAsync(
+        string sourceDir,
+        string stagingDir,
+        CancellationToken cancellationToken)
+    {
+        var relativePaths = new List<string>();
+        string normalizedSource = Path.GetFullPath(sourceDir);
+
+        foreach (string sourceFile in Directory.EnumerateFiles(normalizedSource, "*", SearchOption.AllDirectories))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            string relativePath = Path.GetRelativePath(normalizedSource, sourceFile);
+            string destinationFile = Path.Combine(stagingDir, relativePath);
+            string? destinationParent = Path.GetDirectoryName(destinationFile);
+            if (!string.IsNullOrWhiteSpace(destinationParent))
+            {
+                Directory.CreateDirectory(destinationParent);
+            }
+
+            await CopyFileAsync(sourceFile, destinationFile, cancellationToken).ConfigureAwait(false);
+            if (!string.Equals(relativePath, ManifestFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                relativePaths.Add(relativePath);
+            }
+        }
+
+        if (relativePaths.Count == 0)
+        {
+            throw new InvalidOperationException($"Payload directory '{sourceDir}' contains no files to install.");
+        }
+
+        return relativePaths;
+    }
+
+    private static async Task<IReadOnlyList<string>> ExtractZipPayloadAsync(
+        Stream zipStream,
+        string stagingDir,
+        CancellationToken cancellationToken)
+    {
+        var relativePaths = new List<string>();
+        string normalizedStaging = EnsureTrailingSeparator(Path.GetFullPath(stagingDir));
+
+        using var archive = new ZipArchive(zipStream, ZipArchiveMode.Read, leaveOpen: false);
+        for (int i = 0; i < archive.Entries.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            ZipArchiveEntry entry = archive.Entries[i];
+            if (string.IsNullOrEmpty(entry.Name))
+            {
+                continue;
+            }
+
+            string normalizedRelative = entry.FullName.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
+            string destinationPath = Path.GetFullPath(Path.Combine(stagingDir, normalizedRelative));
+
+            // Zip Slip protection
+            if (!destinationPath.StartsWith(normalizedStaging, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException($"Payload archive contains an invalid path entry: '{entry.FullName}'.");
+            }
+
+            string? parentDir = Path.GetDirectoryName(destinationPath);
+            if (!string.IsNullOrWhiteSpace(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
+
+            await using Stream entryStream = await entry.OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using FileStream fileStream = File.Create(destinationPath);
+            await entryStream.CopyToAsync(fileStream, cancellationToken).ConfigureAwait(false);
+
+            if (!string.Equals(normalizedRelative, ManifestFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                relativePaths.Add(normalizedRelative);
+            }
+        }
+
+        if (relativePaths.Count == 0)
+        {
+            throw new InvalidDataException("Embedded payload archive contains no files.");
+        }
+
+        return relativePaths;
+    }
+
+    private static async Task VerifyStagedPayloadAsync(
+        string stagingDir,
+        string? sourcePayloadDirectory,
+        IReadOnlyList<string> stagedRelativePaths,
+        CancellationToken cancellationToken)
+    {
+        string manifestPath = Path.Combine(stagingDir, ManifestFileName);
+        if (File.Exists(manifestPath))
+        {
+            var expectedHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string[] lines = await File.ReadAllLinesAsync(manifestPath, cancellationToken).ConfigureAwait(false);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (string.IsNullOrEmpty(line))
+                {
+                    continue;
+                }
+
+                int splitIndex = line.IndexOf(' ', StringComparison.Ordinal);
+                if (splitIndex <= 0)
+                {
+                    throw new InvalidDataException($"Malformed SHA-256 manifest line: '{line}'.");
+                }
+
+                string expectedHash = line[..splitIndex].Trim().ToLowerInvariant();
+                string relativePath = line[splitIndex..].Trim().Replace('/', Path.DirectorySeparatorChar);
+                expectedHashes[relativePath] = expectedHash;
+            }
+
+            foreach (KeyValuePair<string, string> pair in expectedHashes)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string stagedFile = Path.Combine(stagingDir, pair.Key);
+                if (!File.Exists(stagedFile))
+                {
+                    throw new FileNotFoundException($"Expected payload file '{pair.Key}' is missing after extraction.", stagedFile);
+                }
+
+                string actualHash = await ComputeSha256HexAsync(stagedFile, cancellationToken).ConfigureAwait(false);
+                if (!string.Equals(actualHash, pair.Value, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidDataException(
+                        $"SHA-256 verification failed for '{pair.Key}' (expected {pair.Value}, got {actualHash}).");
+                }
+            }
+
+            return;
+        }
+
+        // For dev --payload <dir> without manifest.sha256, verify staged files match source hashes byte-for-byte
+        if (!string.IsNullOrWhiteSpace(sourcePayloadDirectory))
+        {
+            for (int i = 0; i < stagedRelativePaths.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string relativePath = stagedRelativePaths[i];
+                string sourceFile = Path.Combine(sourcePayloadDirectory, relativePath);
+                string stagedFile = Path.Combine(stagingDir, relativePath);
+                string sourceHash = await ComputeSha256HexAsync(sourceFile, cancellationToken).ConfigureAwait(false);
+                string stagedHash = await ComputeSha256HexAsync(stagedFile, cancellationToken).ConfigureAwait(false);
+                if (!string.Equals(sourceHash, stagedHash, StringComparison.Ordinal))
+                {
+                    throw new InvalidDataException($"SHA-256 verification failed while staging '{relativePath}'.");
+                }
+            }
+        }
+    }
+
+    private static async Task<string> ComputeSha256HexAsync(string filePath, CancellationToken cancellationToken)
+    {
+        await using FileStream stream = File.OpenRead(filePath);
+        byte[] hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
+        return Convert.ToHexStringLower(hash);
+    }
+
+    private static async Task StopRunningSandvisorProcessesAsync(
+        string installDir,
+        string? additionalInstallDir,
+        CancellationToken cancellationToken)
+    {
+        int currentPid = Environment.ProcessId;
+        string normalizedInstallDir = EnsureTrailingSeparator(Path.GetFullPath(installDir));
+
+        await StopProcessesByNameAsync("Sandvisor.App", currentPid, filterInstallDir: null, cancellationToken)
+            .ConfigureAwait(false);
+        await StopProcessesByNameAsync("sandvisor-cli", currentPid, filterInstallDir: normalizedInstallDir, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!string.IsNullOrWhiteSpace(additionalInstallDir))
+        {
+            string normalizedAdditionalDir = EnsureTrailingSeparator(Path.GetFullPath(additionalInstallDir));
+            if (!string.Equals(normalizedAdditionalDir, normalizedInstallDir, StringComparison.OrdinalIgnoreCase))
+            {
+                await StopProcessesByNameAsync(
+                    "sandvisor-cli",
+                    currentPid,
+                    filterInstallDir: normalizedAdditionalDir,
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static async Task StopProcessesByNameAsync(
+        string processName,
+        int excludePid,
+        string? filterInstallDir,
+        CancellationToken cancellationToken)
+    {
+        Process[] processes = Process.GetProcessesByName(processName);
+        var targets = new List<Process>();
+
+        try
+        {
+            for (int i = 0; i < processes.Length; i++)
+            {
+                Process proc = processes[i];
+                if (proc.Id == excludePid)
+                {
+                    proc.Dispose();
+                    continue;
+                }
+
+                if (filterInstallDir is not null)
+                {
+                    string? modulePath = TryGetMainModulePath(proc);
+                    if (modulePath is null || !modulePath.StartsWith(filterInstallDir, StringComparison.OrdinalIgnoreCase))
+                    {
+                        proc.Dispose();
+                        continue;
+                    }
+                }
+
+                targets.Add(proc);
+            }
+
+            // Ask GUI windows to close gracefully first
+            for (int i = 0; i < targets.Count; i++)
+            {
+                try
+                {
+                    _ = targets[i].CloseMainWindow();
+                }
+                catch (InvalidOperationException)
+                {
+                    // Process already exited.
+                }
+            }
+
+            if (targets.Count == 0)
+            {
+                return;
+            }
+
+            var stopwatch = Stopwatch.StartNew();
+            while (stopwatch.Elapsed < TimeSpan.FromSeconds(3))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                bool anyAlive = false;
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    if (!IsProcessExited(targets[i]))
+                    {
+                        anyAlive = true;
+                        break;
+                    }
+                }
+
+                if (!anyAlive)
+                {
+                    return;
+                }
+
+                await Task.Delay(150, cancellationToken).ConfigureAwait(false);
+            }
+
+            // Force terminate remaining instances
+            for (int i = 0; i < targets.Count; i++)
+            {
+                try
+                {
+                    if (!targets[i].HasExited)
+                    {
+                        targets[i].Kill(entireProcessTree: true);
+                        _ = targets[i].WaitForExit(3000);
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                    // Already exited.
+                }
+                catch (Win32Exception)
+                {
+                    // Terminating or inaccessible.
+                }
+            }
+        }
+        finally
+        {
+            for (int i = 0; i < targets.Count; i++)
+            {
+                targets[i].Dispose();
+            }
+        }
+    }
+
+    private static void BackupExistingBinaries(
+        string installDir,
+        string rollbackDir,
+        IReadOnlyList<string> stagedRelativePaths,
+        List<string> backedUpRelativePaths)
+    {
+        string? currentExe = Environment.ProcessPath is not null ? Path.GetFullPath(Environment.ProcessPath) : null;
+        var candidateRelativePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < stagedRelativePaths.Count; i++)
+        {
+            candidateRelativePaths.Add(stagedRelativePaths[i]);
+        }
+
+        candidateRelativePaths.Add(InstalledSetupFileName);
+
+        foreach (string relativePath in candidateRelativePaths)
+        {
+            string existingFile = Path.Combine(installDir, relativePath);
+            if (!File.Exists(existingFile))
+            {
+                continue;
+            }
+
+            string fullExisting = Path.GetFullPath(existingFile);
+            if (currentExe is not null && string.Equals(fullExisting, currentExe, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string backupDestination = Path.Combine(rollbackDir, relativePath);
+            string? backupParent = Path.GetDirectoryName(backupDestination);
+            if (!string.IsNullOrWhiteSpace(backupParent))
+            {
+                Directory.CreateDirectory(backupParent);
+            }
+
+            File.Move(existingFile, backupDestination, overwrite: true);
+            backedUpRelativePaths.Add(relativePath);
+        }
+    }
+
+    private static void DeployStagedFiles(
+        string stagingDir,
+        string installDir,
+        IReadOnlyList<string> stagedRelativePaths,
+        List<string> deployedRelativePaths)
+    {
+        string? currentExe = Environment.ProcessPath is not null ? Path.GetFullPath(Environment.ProcessPath) : null;
+
+        for (int i = 0; i < stagedRelativePaths.Count; i++)
+        {
+            string relativePath = stagedRelativePaths[i];
+            string sourcePath = Path.Combine(stagingDir, relativePath);
+            string destinationPath = Path.Combine(installDir, relativePath);
+
+            if (currentExe is not null
+                && string.Equals(Path.GetFullPath(destinationPath), currentExe, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string? parentDir = Path.GetDirectoryName(destinationPath);
+            if (!string.IsNullOrWhiteSpace(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
+
+            File.Move(sourcePath, destinationPath, overwrite: true);
+            deployedRelativePaths.Add(relativePath);
+        }
+    }
+
+    private static bool CopySelfToInstallDirectory(string installDir)
+    {
+        string? currentExe = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(currentExe) || !File.Exists(currentExe))
+        {
+            return false;
+        }
+
+        string destinationSetupExe = Path.Combine(installDir, InstalledSetupFileName);
+        if (string.Equals(
+            Path.GetFullPath(currentExe),
+            Path.GetFullPath(destinationSetupExe),
+            StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        File.Copy(currentExe, destinationSetupExe, overwrite: true);
+        return true;
+    }
+
+    private static async Task<bool> RollbackAsync(
+        string installDir,
+        string rollbackDir,
+        List<string> deployedRelativePaths,
+        List<string> backedUpRelativePaths,
+        bool serviceExistedBefore,
+        bool serviceWasRunningBefore,
+        string previousServiceExePath)
+    {
+        bool succeeded = true;
+
+        try
+        {
+            await ServiceControlManager.StopServiceAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is Win32Exception or TimeoutException)
+        {
+            succeeded = false;
+        }
+
+        for (int i = 0; i < deployedRelativePaths.Count; i++)
+        {
+            string deployedPath = Path.Combine(installDir, deployedRelativePaths[i]);
+            try
+            {
+                if (File.Exists(deployedPath))
+                {
+                    File.Delete(deployedPath);
+                }
+            }
+            catch (IOException)
+            {
+                succeeded = false;
+            }
+        }
+
+        for (int i = 0; i < backedUpRelativePaths.Count; i++)
+        {
+            string relativePath = backedUpRelativePaths[i];
+            string backupFile = Path.Combine(rollbackDir, relativePath);
+            string originalPath = Path.Combine(installDir, relativePath);
+            try
+            {
+                if (File.Exists(backupFile))
+                {
+                    string? originalParent = Path.GetDirectoryName(originalPath);
+                    if (!string.IsNullOrWhiteSpace(originalParent))
+                    {
+                        Directory.CreateDirectory(originalParent);
+                    }
+
+                    File.Move(backupFile, originalPath, overwrite: true);
+                }
+            }
+            catch (IOException)
+            {
+                succeeded = false;
+            }
+        }
+
+        if (serviceExistedBefore)
+        {
+            string serviceExe = File.Exists(previousServiceExePath)
+                ? previousServiceExePath
+                : Path.Combine(installDir, "Sandvisor.Service.exe");
+            try
+            {
+                if (File.Exists(serviceExe))
+                {
+                    await ServiceControlManager.InstallOrUpdateServiceAsync(serviceExe).ConfigureAwait(false);
+                }
+
+                if (serviceWasRunningBefore)
+                {
+                    await ServiceControlManager.StartServiceAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (ex is Win32Exception or TimeoutException or InvalidOperationException)
+            {
+                succeeded = false;
+            }
+        }
+
+        return succeeded;
+    }
+
+    private static void RegisterUninstallEntry(string installDir)
+    {
+        string setupExe = Path.Combine(installDir, InstalledSetupFileName);
+        int estimatedSizeKb = ComputeDirectorySizeKb(installDir);
+
+        using RegistryKey key = Registry.LocalMachine.CreateSubKey(UninstallRegistryPath, writable: true);
+        key.SetValue("DisplayName", ProductName, RegistryValueKind.String);
+        key.SetValue("DisplayVersion", CurrentVersion, RegistryValueKind.String);
+        key.SetValue("Publisher", PublisherName, RegistryValueKind.String);
+        key.SetValue("InstallLocation", installDir, RegistryValueKind.String);
+        key.SetValue("DisplayIcon", $"{setupExe},0", RegistryValueKind.String);
+        key.SetValue("UninstallString", $"\"{setupExe}\" --uninstall", RegistryValueKind.String);
+        key.SetValue("QuietUninstallString", $"\"{setupExe}\" --uninstall --silent", RegistryValueKind.String);
+        key.SetValue("EstimatedSize", estimatedSizeKb, RegistryValueKind.DWord);
+        key.SetValue("NoModify", 1, RegistryValueKind.DWord);
+    }
+
+    private static void UnregisterUninstallEntry()
+    {
+        Registry.LocalMachine.DeleteSubKeyTree(UninstallRegistryPath, throwOnMissingSubKey: false);
+    }
+
+    private static void RegisterAppPaths(string installDir)
+    {
+        RegisterSingleAppPath("sandvisor-cli.exe", Path.Combine(installDir, "sandvisor-cli.exe"), installDir);
+        RegisterSingleAppPath("Sandvisor.App.exe", Path.Combine(installDir, "Sandvisor.App.exe"), installDir);
+    }
+
+    private static void RegisterSingleAppPath(string executableName, string fullPath, string installDir)
+    {
+        using RegistryKey key = Registry.LocalMachine.CreateSubKey($@"{AppPathsBasePath}\{executableName}", writable: true);
+        key.SetValue(string.Empty, fullPath, RegistryValueKind.String);
+        key.SetValue("Path", installDir, RegistryValueKind.String);
+    }
+
+    private static void UnregisterAppPaths()
+    {
+        Registry.LocalMachine.DeleteSubKeyTree($@"{AppPathsBasePath}\sandvisor-cli.exe", throwOnMissingSubKey: false);
+        Registry.LocalMachine.DeleteSubKeyTree($@"{AppPathsBasePath}\Sandvisor.App.exe", throwOnMissingSubKey: false);
+    }
+
+    private static void RegisterAutoStartRunEntry(string installDir, bool isExistingInstall)
+    {
+        string appExePath = Path.Combine(installDir, "Sandvisor.App.exe");
+        string expectedValue = $"\"{appExePath}\" --tray";
+
+        if (isExistingInstall)
+        {
+            using RegistryKey? existingKey = Registry.LocalMachine.OpenSubKey(AutoStartRunRegistryPath, writable: true);
+            if (existingKey?.GetValue(ProductName) is not null)
+            {
+                existingKey.SetValue(ProductName, expectedValue, RegistryValueKind.String);
+            }
+
+            return;
+        }
+
+        using RegistryKey key = Registry.LocalMachine.CreateSubKey(AutoStartRunRegistryPath, writable: true);
+        key.SetValue(ProductName, expectedValue, RegistryValueKind.String);
+    }
+
+    private static void UnregisterAutoStartRunEntry()
+    {
+        using RegistryKey? key = Registry.LocalMachine.OpenSubKey(AutoStartRunRegistryPath, writable: true);
+        key?.DeleteValue(ProductName, throwOnMissingValue: false);
+    }
+
+    private static void UpdateMachinePath(string installDir, string? previousInstallDir)
+    {
+        using RegistryKey? key = Registry.LocalMachine.OpenSubKey(MachineEnvironmentRegistryPath, writable: true);
+        if (key is null)
+        {
+            return;
+        }
+
+        string currentPath = key.GetValue("Path", string.Empty, RegistryValueOptions.DoNotExpandEnvironmentNames) as string
+            ?? string.Empty;
+
+        string normalizedTarget = installDir.Trim().TrimEnd('\\', '/');
+        string? normalizedPrevious = string.IsNullOrWhiteSpace(previousInstallDir)
+            ? null
+            : previousInstallDir.Trim().TrimEnd('\\', '/');
+
+        string[] segments = currentPath.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var updatedSegments = new List<string>(segments.Length + 1);
+        bool targetPresent = false;
+        bool changed = false;
+
+        for (int i = 0; i < segments.Length; i++)
+        {
+            string trimmedSegment = segments[i].TrimEnd('\\', '/');
+            if (normalizedPrevious is not null
+                && !string.Equals(normalizedPrevious, normalizedTarget, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(trimmedSegment, normalizedPrevious, StringComparison.OrdinalIgnoreCase))
+            {
+                changed = true;
+                continue;
+            }
+
+            if (string.Equals(trimmedSegment, normalizedTarget, StringComparison.OrdinalIgnoreCase))
+            {
+                targetPresent = true;
+            }
+
+            updatedSegments.Add(segments[i]);
+        }
+
+        if (!targetPresent)
+        {
+            updatedSegments.Add(normalizedTarget);
+            changed = true;
+        }
+
+        if (!changed)
+        {
+            return;
+        }
+
+        key.SetValue("Path", string.Join(';', updatedSegments), RegistryValueKind.ExpandString);
+        BroadcastEnvironmentChange();
+    }
+
+    private static void RemoveFromMachinePath(string installDir)
+    {
+        using RegistryKey? key = Registry.LocalMachine.OpenSubKey(MachineEnvironmentRegistryPath, writable: true);
+        if (key is null)
+        {
+            return;
+        }
+
+        string currentPath = key.GetValue("Path", string.Empty, RegistryValueOptions.DoNotExpandEnvironmentNames) as string
+            ?? string.Empty;
+
+        string normalizedTarget = installDir.Trim().TrimEnd('\\', '/');
+        string[] segments = currentPath.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var kept = new List<string>(segments.Length);
+        bool removed = false;
+
+        for (int i = 0; i < segments.Length; i++)
+        {
+            if (string.Equals(segments[i].TrimEnd('\\', '/'), normalizedTarget, StringComparison.OrdinalIgnoreCase))
+            {
+                removed = true;
+                continue;
+            }
+
+            kept.Add(segments[i]);
+        }
+
+        if (!removed)
+        {
+            return;
+        }
+
+        key.SetValue("Path", string.Join(';', kept), RegistryValueKind.ExpandString);
+        BroadcastEnvironmentChange();
+    }
+
+    private static void BroadcastEnvironmentChange()
+    {
+        _ = User32.SendMessageTimeoutW(
+            User32.HWND_BROADCAST,
+            User32.WM_SETTINGCHANGE,
+            0,
+            "Environment",
+            User32.SMTO_ABORTIFHUNG,
+            3000,
+            out _);
+    }
+
+    private static async Task RunContextMenuCommandAsync(
+        string installDir,
+        bool install,
+        CancellationToken cancellationToken)
+    {
+        string cliExe = Path.Combine(installDir, "sandvisor-cli.exe");
+        if (!File.Exists(cliExe))
+        {
+            return;
+        }
+
+        var arguments = new List<string>(2);
+        if (install)
+        {
+            arguments.Add("install-menu");
+            string appExe = Path.Combine(installDir, "Sandvisor.App.exe");
+            string iconExe = File.Exists(appExe)
+                ? appExe
+                : Path.Combine(installDir, InstalledSetupFileName);
+            if (File.Exists(iconExe))
+            {
+                arguments.Add($"{iconExe},0");
+            }
+        }
+        else
+        {
+            arguments.Add("uninstall-menu");
+        }
+
+        TimeSpan timeout = TimeSpan.FromSeconds(10);
+
+        // Prefer launching de-elevated under the interactive desktop shell token so HKCU
+        // context menu entries target the desktop user rather than a separate UAC admin account.
+        string formattedArguments = FormatCommandLineArguments(arguments);
+        if (TryLaunchDeElevatedProcess(
+                cliExe,
+                formattedArguments,
+                installDir,
+                hideWindow: true,
+                throwOnWin32Failure: false,
+                out ProcessWaitHandle? deElevatedProcess))
+        {
+            using (deElevatedProcess)
+            {
+                if (deElevatedProcess is not null)
+                {
+                    await WaitForProcessHandleAsync(deElevatedProcess, timeout, cancellationToken)
+                        .ConfigureAwait(false);
+                    return;
+                }
+            }
+        }
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = cliExe,
+            WorkingDirectory = installDir,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WindowStyle = ProcessWindowStyle.Hidden,
+        };
+
+        for (int i = 0; i < arguments.Count; i++)
+        {
+            psi.ArgumentList.Add(arguments[i]);
+        }
+
+        try
+        {
+            using Process? process = Process.Start(psi);
+            if (process is not null)
+            {
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeoutCts.CancelAfter(timeout);
+                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+        }
+        catch (Win32Exception)
+        {
+            // Do not fail setup if optional CLI menu registration cannot run.
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Ignore timeout on optional context menu helper.
+        }
+    }
+
+    private static async Task WaitForProcessHandleAsync(
+        WaitHandle waitHandle,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        RegisteredWaitHandle? registration = null;
+        CancellationTokenRegistration cancellationRegistration = default;
+
+        try
+        {
+            registration = ThreadPool.RegisterWaitForSingleObject(
+                waitHandle,
+                static (state, timedOut) =>
+                {
+                    var completionSource = (TaskCompletionSource<bool>)state!;
+                    completionSource.TrySetResult(!timedOut);
+                },
+                tcs,
+                timeout,
+                executeOnlyOnce: true);
+
+            cancellationRegistration = cancellationToken.Register(
+                static state => ((TaskCompletionSource<bool>)state!).TrySetCanceled(),
+                tcs);
+
+            _ = await tcs.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            await cancellationRegistration.DisposeAsync().ConfigureAwait(false);
+            registration?.Unregister(waitObject: null);
+        }
+    }
+
+    private static string FormatCommandLineArguments(List<string> arguments)
+    {
+        var builder = new StringBuilder();
+        for (int i = 0; i < arguments.Count; i++)
+        {
+            if (i > 0)
+            {
+                builder.Append(' ');
+            }
+
+            AppendQuotedCommandLineArgument(builder, arguments[i]);
+        }
+
+        return builder.ToString();
+    }
+
+    private static void AppendQuotedCommandLineArgument(StringBuilder builder, string argument)
+    {
+        bool needsQuotes = argument.Length == 0;
+        for (int i = 0; i < argument.Length && !needsQuotes; i++)
+        {
+            char ch = argument[i];
+            if (char.IsWhiteSpace(ch) || ch == '"')
+            {
+                needsQuotes = true;
+            }
+        }
+
+        if (!needsQuotes)
+        {
+            builder.Append(argument);
+            return;
+        }
+
+        builder.Append('"');
+        int backslashCount = 0;
+        for (int i = 0; i < argument.Length; i++)
+        {
+            char ch = argument[i];
+            if (ch == '\\')
+            {
+                backslashCount++;
+                continue;
+            }
+
+            if (ch == '"')
+            {
+                builder.Append('\\', (backslashCount * 2) + 1);
+                builder.Append('"');
+                backslashCount = 0;
+                continue;
+            }
+
+            if (backslashCount > 0)
+            {
+                builder.Append('\\', backslashCount);
+                backslashCount = 0;
+            }
+
+            builder.Append(ch);
+        }
+
+        if (backslashCount > 0)
+        {
+            builder.Append('\\', backslashCount * 2);
+        }
+
+        builder.Append('"');
+    }
+
+    private static string? ResolveDifferentInstallLocation(string? existingLocation, string newInstallDir)
+    {
+        if (string.IsNullOrWhiteSpace(existingLocation))
+        {
+            return null;
+        }
+
+        try
+        {
+            string normalizedExisting = Path.GetFullPath(existingLocation.Trim().Trim('"')).TrimEnd('\\', '/');
+            if (string.Equals(normalizedExisting, newInstallDir, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            return normalizedExisting;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+    }
+
+    private static void RemoveClassicContextMenuFallbackKeys()
+    {
+        for (int i = 0; i < s_classicContextMenuSubKeys.Length; i++)
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(s_classicContextMenuSubKeys[i], throwOnMissingSubKey: false);
+        }
+    }
+
+    private static async Task DeleteDirectoryWithRetryAsync(
+        string path,
+        bool allowRebootFallback,
+        CancellationToken cancellationToken)
+    {
+        if (!Directory.Exists(path))
+        {
+            return;
+        }
+
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                ClearReadOnlyAttributes(path);
+                Directory.Delete(path, recursive: true);
+                return;
+            }
+            catch (IOException) when (attempt < 5)
+            {
+                await Task.Delay(400, cancellationToken).ConfigureAwait(false);
+            }
+            catch (UnauthorizedAccessException) when (attempt < 5)
+            {
+                await Task.Delay(400, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        if (!allowRebootFallback)
+        {
+            Directory.Delete(path, recursive: true);
+            return;
+        }
+
+        // Best-effort per-file cleanup + schedule stubborn locked files for deletion on reboot
+        foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+        {
+            try
+            {
+                File.SetAttributes(file, FileAttributes.Normal);
+                File.Delete(file);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _ = Kernel32.MoveFileExW(file, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
+        }
+
+        try
+        {
+            Directory.Delete(path, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _ = Kernel32.MoveFileExW(path, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+
+    private static void ClearReadOnlyAttributes(string directory)
+    {
+        foreach (string file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+        {
+            try
+            {
+                FileAttributes attrs = File.GetAttributes(file);
+                if ((attrs & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(file, attrs & ~FileAttributes.ReadOnly);
+                }
+            }
+            catch (IOException)
+            {
+                // Ignore transient file access issues during cleanup.
+            }
+        }
+    }
+
+    private static int ComputeDirectorySizeKb(string directory)
+    {
+        long totalBytes = 0;
+        foreach (string file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+        {
+            string relativePath = Path.GetRelativePath(directory, file);
+            if (relativePath.StartsWith(".staging-", StringComparison.OrdinalIgnoreCase)
+                || relativePath.StartsWith(".rollback-", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            try
+            {
+                totalBytes += new FileInfo(file).Length;
+            }
+            catch (IOException)
+            {
+                // Ignore transient file stats error.
+            }
+        }
+
+        long kb = (totalBytes + 1023) / 1024;
+        return (int)Math.Clamp(kb, 1, int.MaxValue);
+    }
+
+    private static async Task CopyFileAsync(string source, string destination, CancellationToken cancellationToken)
+    {
+        await using FileStream input = File.OpenRead(source);
+        await using FileStream output = File.Create(destination);
+        await input.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static string? TryGetMainModulePath(Process process)
+    {
+        try
+        {
+            return process.MainModule?.FileName;
+        }
+        catch (Win32Exception)
+        {
+            return null;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsProcessExited(Process process)
+    {
+        try
+        {
+            return process.HasExited;
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
+        }
+        catch (Win32Exception)
+        {
+            return true;
+        }
+    }
+
+    private static string EnsureTrailingSeparator(string path)
+    {
+        return path.EndsWith(Path.DirectorySeparatorChar)
+            ? path
+            : $"{path}{Path.DirectorySeparatorChar}";
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Schedule locked rollback remnants (e.g., self-mapped DLL during in-place Repair) for reboot cleanup.
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+                {
+                    _ = Kernel32.MoveFileExW(file, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+                }
+
+                _ = Kernel32.MoveFileExW(path, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
+            catch (IOException)
+            {
+                // Best-effort cleanup.
+            }
+        }
+    }
+
+    private static void LaunchProcessDirect(string exePath, string workingDirectory)
+    {
+        _ = Process.Start(new ProcessStartInfo
+        {
+            FileName = exePath,
+            WorkingDirectory = workingDirectory,
+            UseShellExecute = true,
+        });
+    }
+
+    private static unsafe void TryEnableCurrentProcessPrivilege(string privilegeName)
+    {
+        if (Advapi32.OpenProcessToken(
+                Kernel32.GetCurrentProcess(),
+                Advapi32.TOKEN_ADJUST_PRIVILEGES | Advapi32.TOKEN_QUERY,
+                out nint rawCurrentToken) == 0)
+        {
+            return;
+        }
+
+        using var currentToken = new SafeKernelHandle(rawCurrentToken);
+
+        if (Advapi32.LookupPrivilegeValueW(null, privilegeName, out Advapi32.LUID luid) == 0)
+        {
+            return;
+        }
+
+        var privileges = new Advapi32.TOKEN_PRIVILEGES
+        {
+            PrivilegeCount = 1,
+            Privilege = new Advapi32.LUID_AND_ATTRIBUTES
+            {
+                Luid = luid,
+                Attributes = Advapi32.SE_PRIVILEGE_ENABLED,
+            },
+        };
+
+        _ = Advapi32.AdjustTokenPrivileges(
+            currentToken.DangerousGetHandle(),
+            disableAllPrivileges: 0,
+            &privileges,
+            bufferLength: 0,
+            previousState: null,
+            returnLength: null);
+    }
+
+    private static void Report(IProgress<SetupProgress>? progress, int percent, SetupStep step)
+    {
+        progress?.Report(new SetupProgress(percent, step));
+    }
+}

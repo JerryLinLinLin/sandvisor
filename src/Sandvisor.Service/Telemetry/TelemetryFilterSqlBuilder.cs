@@ -1,0 +1,530 @@
+using System.Globalization;
+using System.Text;
+using Microsoft.Data.Sqlite;
+using Sandvisor.Core.Models;
+
+namespace Sandvisor.Service.Orchestration;
+
+/// <summary>
+/// Translates structured <see cref="TelemetryFilterGroup"/> predicates into allowlisted,
+/// fully parameterized SQLite <c>WHERE</c> fragments. Column expressions come exclusively
+/// from compile-time tables and user values are bound strictly as <see cref="SqliteParameter"/>s.
+/// </summary>
+internal static class TelemetryFilterSqlBuilder
+{
+    private enum FieldKind
+    {
+        Text = 0,
+        Integer = 1,
+        ByteSize = 2,
+        BooleanEnum = 3,
+        NetworkDestination = 4,
+    }
+
+    private enum BoolDomain
+    {
+        None = 0,
+        ProcessStatus = 1,
+        ArtifactSource = 2,
+        BooleanFlag = 3,
+        PersistenceFlag = 4,
+        NetworkStatus = 5,
+    }
+
+    private readonly record struct FieldSpec(
+        string ColumnExpression,
+        FieldKind Kind,
+        BoolDomain BoolDomain = BoolDomain.None);
+
+    private static readonly Dictionary<string, FieldSpec> s_processFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["pid"] = new("process_id", FieldKind.Integer),
+        ["ppid"] = new("parent_process_id", FieldKind.Integer),
+        ["name"] = new("image_name", FieldKind.Text),
+        ["imagename"] = new("image_name", FieldKind.Text),
+        ["path"] = new("image_path", FieldKind.Text),
+        ["imagepath"] = new("image_path", FieldKind.Text),
+        ["commandline"] = new("command_line", FieldKind.Text),
+        ["status"] = new("is_alive", FieldKind.BooleanEnum, BoolDomain.ProcessStatus),
+        ["method"] = new("creation_method", FieldKind.Text),
+        ["creationmethod"] = new("creation_method", FieldKind.Text),
+    };
+
+    private static readonly Dictionary<string, FieldSpec> s_artifactFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["name"] = new("file_name", FieldKind.Text),
+        ["filename"] = new("file_name", FieldKind.Text),
+        ["path"] = new("normalized_path", FieldKind.Text),
+        ["process"] = new("process_name", FieldKind.Text),
+        ["pid"] = new("process_id", FieldKind.Integer),
+        ["size"] = new("size_bytes", FieldKind.ByteSize),
+        ["action"] = new("initial_action", FieldKind.Text),
+        ["source"] = new("is_from_disk_scan", FieldKind.BooleanEnum, BoolDomain.ArtifactSource),
+        ["extractable"] = new("can_extract", FieldKind.BooleanEnum, BoolDomain.BooleanFlag),
+    };
+
+    private static readonly Dictionary<string, FieldSpec> s_fileFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["seq"] = new("sequence", FieldKind.Integer),
+        ["sequence"] = new("sequence", FieldKind.Integer),
+        ["action"] = new("action", FieldKind.Text),
+        ["path"] = new("path", FieldKind.Text),
+        ["process"] = new("process_name", FieldKind.Text),
+        ["pid"] = new("process_id", FieldKind.Integer),
+        ["size"] = new("size_bytes", FieldKind.ByteSize),
+        ["extractable"] = new("can_extract", FieldKind.BooleanEnum, BoolDomain.BooleanFlag),
+    };
+
+    private static readonly Dictionary<string, FieldSpec> s_registryFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["seq"] = new("sequence", FieldKind.Integer),
+        ["sequence"] = new("sequence", FieldKind.Integer),
+        ["action"] = new("action", FieldKind.Text),
+        ["key"] = new("key_path", FieldKind.Text),
+        ["keypath"] = new("key_path", FieldKind.Text),
+        ["valuename"] = new("value_name", FieldKind.Text),
+        ["valuedata"] = new("value_data", FieldKind.Text),
+        ["process"] = new("process_name", FieldKind.Text),
+        ["pid"] = new("process_id", FieldKind.Integer),
+        ["persistence"] = new("is_persistence", FieldKind.BooleanEnum, BoolDomain.PersistenceFlag),
+    };
+
+    private static readonly Dictionary<string, FieldSpec> s_networkFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["seq"] = new("sequence", FieldKind.Integer),
+        ["sequence"] = new("sequence", FieldKind.Integer),
+        ["protocol"] = new("protocol", FieldKind.Text),
+        ["destination"] = new("TRIM(COALESCE(domain_name, '') || ' ' || COALESCE(remote_endpoint, ''))", FieldKind.NetworkDestination),
+        ["endpoint"] = new("TRIM(COALESCE(domain_name, '') || ' ' || COALESCE(remote_endpoint, ''))", FieldKind.NetworkDestination),
+        ["port"] = new("remote_port", FieldKind.Integer),
+        ["process"] = new("process_name", FieldKind.Text),
+        ["pid"] = new("process_id", FieldKind.Integer),
+        ["status"] = new("is_blocked", FieldKind.BooleanEnum, BoolDomain.NetworkStatus),
+    };
+
+    /// <summary>
+    /// Attempts to build a parameterized parenthesized SQL predicate for <paramref name="filterGroup"/>.
+    /// Returns <see langword="false"/> when <paramref name="filterGroup"/> has no active conditions.
+    /// </summary>
+    public static bool TryBuildWhereFragment(
+        TelemetryPageTab tab,
+        TelemetryFilterGroup? filterGroup,
+        List<SqliteParameter> parameters,
+        out string sqlFragment)
+    {
+        sqlFragment = string.Empty;
+        if (filterGroup?.Conditions is null || filterGroup.Conditions.Count == 0)
+        {
+            return false;
+        }
+
+        Dictionary<string, FieldSpec>? allowlist = GetFieldAllowlist(tab);
+        if (allowlist is null)
+        {
+            return false;
+        }
+
+        var clauses = new List<string>(filterGroup.Conditions.Count);
+        int parameterIndex = 0;
+
+        for (int i = 0; i < filterGroup.Conditions.Count; i++)
+        {
+            TelemetryFilterCondition? condition = filterGroup.Conditions[i];
+            if (condition is null)
+            {
+                continue;
+            }
+
+            string field = condition.Field?.Trim() ?? string.Empty;
+            string value = condition.Value?.Trim() ?? string.Empty;
+            if (field.Length == 0 || value.Length == 0)
+            {
+                continue;
+            }
+
+            if (!allowlist.TryGetValue(field, out FieldSpec spec))
+            {
+                // Fail-closed for unknown or injected field names without touching SQL text.
+                clauses.Add("1 = 0");
+                continue;
+            }
+
+            string paramName = string.Create(CultureInfo.InvariantCulture, $"@fg{parameterIndex++}");
+            string clause = BuildConditionClause(spec, condition.Operator, value, paramName, parameters);
+            clauses.Add(clause);
+        }
+
+        if (clauses.Count == 0)
+        {
+            return false;
+        }
+
+        string joiner = filterGroup.Logic == TelemetryFilterLogic.Or ? " OR " : " AND ";
+        sqlFragment = "(" + string.Join(joiner, clauses) + ")";
+        return true;
+    }
+
+    internal static string EscapeLikeValue(string rawValue)
+    {
+        var sb = new StringBuilder(rawValue.Length + 4);
+        for (int i = 0; i < rawValue.Length; i++)
+        {
+            char c = rawValue[i];
+            if (c is '\\' or '%' or '_')
+            {
+                sb.Append('\\');
+            }
+
+            sb.Append(c);
+        }
+
+        return sb.ToString();
+    }
+
+    internal static bool TryParseByteSize(string rawValue, out long bytes)
+    {
+        bytes = 0;
+        if (string.IsNullOrWhiteSpace(rawValue))
+        {
+            return false;
+        }
+
+        string trimmed = rawValue.Trim();
+        if (long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long exactBytes))
+        {
+            bytes = exactBytes;
+            return true;
+        }
+
+        double multiplier = 1.0;
+        ReadOnlySpan<char> numericSpan = trimmed.AsSpan();
+
+        if (trimmed.EndsWith("GB", StringComparison.OrdinalIgnoreCase))
+        {
+            multiplier = 1024.0 * 1024.0 * 1024.0;
+            numericSpan = numericSpan[..^2].Trim();
+        }
+        else if (trimmed.EndsWith("MB", StringComparison.OrdinalIgnoreCase))
+        {
+            multiplier = 1024.0 * 1024.0;
+            numericSpan = numericSpan[..^2].Trim();
+        }
+        else if (trimmed.EndsWith("KB", StringComparison.OrdinalIgnoreCase))
+        {
+            multiplier = 1024.0;
+            numericSpan = numericSpan[..^2].Trim();
+        }
+        else if (trimmed.EndsWith("B", StringComparison.OrdinalIgnoreCase))
+        {
+            multiplier = 1.0;
+            numericSpan = numericSpan[..^1].Trim();
+        }
+        else if (trimmed.EndsWith("G", StringComparison.OrdinalIgnoreCase))
+        {
+            multiplier = 1024.0 * 1024.0 * 1024.0;
+            numericSpan = numericSpan[..^1].Trim();
+        }
+        else if (trimmed.EndsWith("M", StringComparison.OrdinalIgnoreCase))
+        {
+            multiplier = 1024.0 * 1024.0;
+            numericSpan = numericSpan[..^1].Trim();
+        }
+        else if (trimmed.EndsWith("K", StringComparison.OrdinalIgnoreCase))
+        {
+            multiplier = 1024.0;
+            numericSpan = numericSpan[..^1].Trim();
+        }
+
+        if (numericSpan.IsEmpty
+            || !double.TryParse(numericSpan, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed)
+            || !double.IsFinite(parsed))
+        {
+            return false;
+        }
+
+        double scaled = Math.Round(parsed * multiplier, MidpointRounding.AwayFromZero);
+        if (scaled < long.MinValue || scaled > long.MaxValue)
+        {
+            return false;
+        }
+
+        bytes = (long)scaled;
+        return true;
+    }
+
+    private static Dictionary<string, FieldSpec>? GetFieldAllowlist(TelemetryPageTab tab)
+    {
+        return tab switch
+        {
+            TelemetryPageTab.ProcessTree => s_processFields,
+            TelemetryPageTab.Artifacts => s_artifactFields,
+            TelemetryPageTab.Files => s_fileFields,
+            TelemetryPageTab.Registry => s_registryFields,
+            TelemetryPageTab.Network => s_networkFields,
+            _ => null,
+        };
+    }
+
+    private static string BuildConditionClause(
+        FieldSpec spec,
+        TelemetryFilterOperator op,
+        string value,
+        string paramName,
+        List<SqliteParameter> parameters)
+    {
+        return spec.Kind switch
+        {
+            FieldKind.Text => BuildTextClause(spec.ColumnExpression, op, value, paramName, parameters),
+            FieldKind.Integer => BuildNumericClause(spec.ColumnExpression, op, value, isByteSize: false, paramName, parameters),
+            FieldKind.ByteSize => BuildNumericClause(spec.ColumnExpression, op, value, isByteSize: true, paramName, parameters),
+            FieldKind.BooleanEnum => BuildBooleanEnumClause(spec.ColumnExpression, spec.BoolDomain, op, value, paramName, parameters),
+            FieldKind.NetworkDestination => BuildNetworkDestinationClause(spec.ColumnExpression, op, value, paramName, parameters),
+            _ => "1 = 0",
+        };
+    }
+
+    private static string BuildTextClause(
+        string column,
+        TelemetryFilterOperator op,
+        string value,
+        string paramName,
+        List<SqliteParameter> parameters)
+    {
+        string expr = $"COALESCE({column}, '')";
+        switch (op)
+        {
+            case TelemetryFilterOperator.Equals:
+                parameters.Add(new SqliteParameter(paramName, value));
+                return $"{expr} = {paramName} COLLATE NOCASE";
+
+            case TelemetryFilterOperator.NotEquals:
+                parameters.Add(new SqliteParameter(paramName, value));
+                return $"{expr} <> {paramName} COLLATE NOCASE";
+
+            case TelemetryFilterOperator.Contains:
+                parameters.Add(new SqliteParameter(paramName, EscapeLikeValue(value)));
+                return $"{expr} LIKE '%' || {paramName} || '%' ESCAPE '\\' COLLATE NOCASE";
+
+            case TelemetryFilterOperator.NotContains:
+                parameters.Add(new SqliteParameter(paramName, EscapeLikeValue(value)));
+                return $"{expr} NOT LIKE '%' || {paramName} || '%' ESCAPE '\\' COLLATE NOCASE";
+
+            case TelemetryFilterOperator.StartsWith:
+                parameters.Add(new SqliteParameter(paramName, EscapeLikeValue(value)));
+                return $"{expr} LIKE {paramName} || '%' ESCAPE '\\' COLLATE NOCASE";
+
+            case TelemetryFilterOperator.GreaterThan:
+                parameters.Add(new SqliteParameter(paramName, value));
+                return $"{expr} > {paramName} COLLATE NOCASE";
+
+            case TelemetryFilterOperator.LessThan:
+                parameters.Add(new SqliteParameter(paramName, value));
+                return $"{expr} < {paramName} COLLATE NOCASE";
+
+            default:
+                return "1 = 0";
+        }
+    }
+
+    private static string BuildNetworkDestinationClause(
+        string combinedExpr,
+        TelemetryFilterOperator op,
+        string value,
+        string paramName,
+        List<SqliteParameter> parameters)
+    {
+        switch (op)
+        {
+            case TelemetryFilterOperator.Equals:
+                parameters.Add(new SqliteParameter(paramName, value));
+                return $"(COALESCE(domain_name, '') = {paramName} COLLATE NOCASE OR COALESCE(remote_endpoint, '') = {paramName} COLLATE NOCASE OR {combinedExpr} = {paramName} COLLATE NOCASE)";
+
+            case TelemetryFilterOperator.NotEquals:
+                parameters.Add(new SqliteParameter(paramName, value));
+                return $"(COALESCE(domain_name, '') <> {paramName} COLLATE NOCASE AND COALESCE(remote_endpoint, '') <> {paramName} COLLATE NOCASE AND {combinedExpr} <> {paramName} COLLATE NOCASE)";
+
+            case TelemetryFilterOperator.Contains:
+                parameters.Add(new SqliteParameter(paramName, EscapeLikeValue(value)));
+                return $"{combinedExpr} LIKE '%' || {paramName} || '%' ESCAPE '\\' COLLATE NOCASE";
+
+            case TelemetryFilterOperator.NotContains:
+                parameters.Add(new SqliteParameter(paramName, EscapeLikeValue(value)));
+                return $"{combinedExpr} NOT LIKE '%' || {paramName} || '%' ESCAPE '\\' COLLATE NOCASE";
+
+            case TelemetryFilterOperator.StartsWith:
+                parameters.Add(new SqliteParameter(paramName, EscapeLikeValue(value)));
+                return $"(COALESCE(domain_name, '') LIKE {paramName} || '%' ESCAPE '\\' COLLATE NOCASE OR COALESCE(remote_endpoint, '') LIKE {paramName} || '%' ESCAPE '\\' COLLATE NOCASE)";
+
+            case TelemetryFilterOperator.GreaterThan:
+                parameters.Add(new SqliteParameter(paramName, value));
+                return $"{combinedExpr} > {paramName} COLLATE NOCASE";
+
+            case TelemetryFilterOperator.LessThan:
+                parameters.Add(new SqliteParameter(paramName, value));
+                return $"{combinedExpr} < {paramName} COLLATE NOCASE";
+
+            default:
+                return "1 = 0";
+        }
+    }
+
+    private static string BuildNumericClause(
+        string column,
+        TelemetryFilterOperator op,
+        string value,
+        bool isByteSize,
+        string paramName,
+        List<SqliteParameter> parameters)
+    {
+        if (op is TelemetryFilterOperator.Contains or TelemetryFilterOperator.NotContains or TelemetryFilterOperator.StartsWith)
+        {
+            parameters.Add(new SqliteParameter(paramName, EscapeLikeValue(value)));
+            return op switch
+            {
+                TelemetryFilterOperator.Contains => $"CAST({column} AS TEXT) LIKE '%' || {paramName} || '%' ESCAPE '\\'",
+                TelemetryFilterOperator.NotContains => $"CAST({column} AS TEXT) NOT LIKE '%' || {paramName} || '%' ESCAPE '\\'",
+                TelemetryFilterOperator.StartsWith => $"CAST({column} AS TEXT) LIKE {paramName} || '%' ESCAPE '\\'",
+                _ => "1 = 0",
+            };
+        }
+
+        bool parsed = isByteSize
+            ? TryParseByteSize(value, out long numericValue)
+            : long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out numericValue);
+
+        if (!parsed)
+        {
+            return op == TelemetryFilterOperator.NotEquals ? "1 = 1" : "1 = 0";
+        }
+
+        parameters.Add(new SqliteParameter(paramName, numericValue));
+        return op switch
+        {
+            TelemetryFilterOperator.Equals => $"{column} = {paramName}",
+            TelemetryFilterOperator.NotEquals => $"{column} <> {paramName}",
+            TelemetryFilterOperator.GreaterThan => $"{column} > {paramName}",
+            TelemetryFilterOperator.LessThan => $"{column} < {paramName}",
+            _ => "1 = 0",
+        };
+    }
+
+    private static string BuildBooleanEnumClause(
+        string column,
+        BoolDomain domain,
+        TelemetryFilterOperator op,
+        string value,
+        string paramName,
+        List<SqliteParameter> parameters)
+    {
+        if (!TryParseBoolDomainValue(domain, value, out int intValue))
+        {
+            return op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains
+                ? "1 = 1"
+                : "1 = 0";
+        }
+
+        parameters.Add(new SqliteParameter(paramName, intValue));
+        return op switch
+        {
+            TelemetryFilterOperator.Equals
+                or TelemetryFilterOperator.Contains
+                or TelemetryFilterOperator.StartsWith => $"{column} = {paramName}",
+            TelemetryFilterOperator.NotEquals
+                or TelemetryFilterOperator.NotContains => $"{column} <> {paramName}",
+            TelemetryFilterOperator.GreaterThan => $"{column} > {paramName}",
+            TelemetryFilterOperator.LessThan => $"{column} < {paramName}",
+            _ => "1 = 0",
+        };
+    }
+
+    private static bool TryParseBoolDomainValue(BoolDomain domain, string rawValue, out int intValue)
+    {
+        intValue = 0;
+        string normalized = rawValue.Trim().ToLowerInvariant();
+        if (normalized.Length == 0)
+        {
+            return false;
+        }
+
+        switch (domain)
+        {
+            case BoolDomain.ProcessStatus:
+                if (normalized is "alive" or "running" or "active" or "true" or "1")
+                {
+                    intValue = 1;
+                    return true;
+                }
+
+                if (normalized is "exited" or "stopped" or "terminated" or "dead" or "false" or "0")
+                {
+                    intValue = 0;
+                    return true;
+                }
+
+                return false;
+
+            case BoolDomain.ArtifactSource:
+                if (normalized is "diskdiff" or "diskscan" or "disk scan" or "offline" or "true" or "1")
+                {
+                    intValue = 1;
+                    return true;
+                }
+
+                if (normalized is "live" or "livekernel" or "realtime" or "false" or "0")
+                {
+                    intValue = 0;
+                    return true;
+                }
+
+                return false;
+
+            case BoolDomain.BooleanFlag:
+                if (normalized is "true" or "1" or "yes" or "extractable")
+                {
+                    intValue = 1;
+                    return true;
+                }
+
+                if (normalized is "false" or "0" or "no")
+                {
+                    intValue = 0;
+                    return true;
+                }
+
+                return false;
+
+            case BoolDomain.PersistenceFlag:
+                if (normalized is "true" or "1" or "yes" or "persistence" or "autorun")
+                {
+                    intValue = 1;
+                    return true;
+                }
+
+                if (normalized is "false" or "0" or "no")
+                {
+                    intValue = 0;
+                    return true;
+                }
+
+                return false;
+
+            case BoolDomain.NetworkStatus:
+                if (normalized is "blocked" or "denied" or "drop" or "dropped" or "true" or "1")
+                {
+                    intValue = 1;
+                    return true;
+                }
+
+                if (normalized is "allowed" or "permitted" or "pass" or "false" or "0")
+                {
+                    intValue = 0;
+                    return true;
+                }
+
+                return false;
+
+            default:
+                return false;
+        }
+    }
+}

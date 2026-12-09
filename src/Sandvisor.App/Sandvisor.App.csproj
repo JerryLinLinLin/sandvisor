@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <PublishAot>true</PublishAot>
+    <IsAotCompatible>true</IsAotCompatible>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <EnableAvaloniaXamlCompilation>true</EnableAvaloniaXamlCompilation>
+    <MsRdpExAvalonia>true</MsRdpExAvalonia>
+    <MsRdpExComInterop>Generated</MsRdpExComInterop>
+    <RootNamespace>Sandvisor.App</RootNamespace>
+    <ApplicationIcon>Assets\sandvisor.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Localization\AppLocales\*.json" />
+    <AvaloniaResource Include="Assets\sandvisor.ico" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Sandvisor.Core\Sandvisor.Core.csproj" />
+    <PackageReference Include="Avalonia" />
+    <PackageReference Include="Avalonia.Desktop" />
+    <PackageReference Include="Avalonia.Themes.Simple" />
+    <PackageReference Include="Avalonia.Fonts.Inter" />
+    <PackageReference Include="CommunityToolkit.Mvvm" />
+    <PackageReference Include="Devolutions.MsRdpEx" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Sandvisor.Tests" />
+  </ItemGroup>
+</Project>

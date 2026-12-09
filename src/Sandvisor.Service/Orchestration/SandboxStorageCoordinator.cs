@@ -1,0 +1,2091 @@
+using System.Globalization;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
+using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Storage;
+using Sandvisor.Core.Virtualization;
+
+namespace Sandvisor.Service.Orchestration;
+
+internal sealed class SandboxStorageCoordinator
+{
+    private const int CloneCopyBufferSizeBytes = 1024 * 1024;
+
+    private readonly SandvisorConfigStore _configStore;
+    private readonly VhdxManager _vhdxManager;
+    private readonly HcsComputeManager _hcsComputeManager;
+    private readonly HcnNetworkManager _hcnNetworkManager;
+    private readonly WarmStandbyPool _warmStandbyPool;
+    private readonly GuestControlClient _guestControlClient;
+    private readonly SandboxRuntimeCoordinator _runtime;
+    private readonly ActivityLogStore? _activityLog;
+    private Action<string>? _deleteSandboxTelemetry;
+
+    public SandboxStorageCoordinator(
+        SandvisorConfigStore configStore,
+        VhdxManager vhdxManager,
+        HcsComputeManager hcsComputeManager,
+        HcnNetworkManager hcnNetworkManager,
+        WarmStandbyPool warmStandbyPool,
+        GuestControlClient guestControlClient,
+        SandboxRuntimeCoordinator runtime,
+        ActivityLogStore? activityLog = null)
+    {
+        _configStore = configStore;
+        _vhdxManager = vhdxManager;
+        _hcsComputeManager = hcsComputeManager;
+        _hcnNetworkManager = hcnNetworkManager;
+        _warmStandbyPool = warmStandbyPool;
+        _guestControlClient = guestControlClient;
+        _runtime = runtime;
+        _activityLog = activityLog;
+    }
+
+    public void AttachTelemetryCleanup(Action<string> deleteSandboxTelemetry)
+    {
+        ArgumentNullException.ThrowIfNull(deleteSandboxTelemetry);
+        _deleteSandboxTelemetry = deleteSandboxTelemetry;
+    }
+
+    public async Task<IpcResponse> HandleDeleteBaseImageAsync(
+        string requestId,
+        string? baseImageId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(baseImageId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+        BaseImageRecord? baseImage = FindBaseImage(state, baseImageId);
+        if (baseImage is null)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", baseImageId));
+        }
+
+        List<string> dependentTemplates = [];
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            if (string.Equals(state.Templates[i].BaseImageId, baseImage.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                dependentTemplates.Add(state.Templates[i].Name);
+            }
+        }
+
+        if (dependentTemplates.Count > 0)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format(
+                    "ServiceErr.BaseImageDeleteDependentTemplates",
+                    baseImage.Name,
+                    string.Join(", ", dependentTemplates)));
+        }
+
+        if (File.Exists(baseImage.VhdxPath))
+        {
+            _vhdxManager.DeleteEphemeralDisk(baseImage.VhdxPath);
+        }
+
+        await _configStore.DeleteBaseImageAsync(baseImage.Id, cancellationToken).ConfigureAwait(false);
+        SandvisorStateDocument updated = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+        return new IpcResponse(requestId, Success: true, State: updated);
+    }
+
+    public async Task<IpcResponse> HandleCreateTemplateAsync(
+        string requestId,
+        CreateTemplateRequest? createRequest,
+        CancellationToken cancellationToken)
+    {
+        if (createRequest is null
+            || string.IsNullOrWhiteSpace(createRequest.Name)
+            || string.IsNullOrWhiteSpace(createRequest.BaseImageId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        BaseImageRecord? baseImage = await _configStore
+            .GetBaseImageAsync(createRequest.BaseImageId, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (baseImage is null)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", createRequest.BaseImageId));
+        }
+
+        if (!File.Exists(baseImage.VhdxPath))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateDiskMissing", baseImage.VhdxPath));
+        }
+
+        _configStore.EnsureDirectoryStructure();
+
+        string templateId = $"tpl-{Guid.NewGuid().ToString("N")[..12]}";
+        string templateVhdxPath = Path.Combine(_configStore.TemplatesDirectory, $"{templateId}.vhdx");
+
+        _vhdxManager.CreateDifferencingVhdx(templateVhdxPath, baseImage.VhdxPath);
+        HostEnvironmentService.TryGrantVmGroupAccess(baseImage.VhdxPath);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var template = new SoftwareTemplateRecord(
+            Id: templateId,
+            Name: createRequest.Name.Trim(),
+            Description: createRequest.Description?.Trim() ?? string.Empty,
+            BaseImageId: baseImage.Id,
+            VhdxPath: templateVhdxPath,
+            InstalledSoftware: [],
+            IsSealedReadOnly: false,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now);
+
+        await _configStore.UpsertTemplateAsync(template, cancellationToken).ConfigureAwait(false);
+        SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+        _activityLog?.Record(
+            ActivityCategory.Template,
+            ActivitySeverity.Success,
+            SandvisorLocalizer.Format("Activity.TemplateCreated", template.Name),
+            SandvisorLocalizer.Format("Activity.TemplateCreatedDetail", baseImage.Name),
+            template.Id,
+            titleKey: "Activity.TemplateCreated",
+            titleArgs: [template.Name],
+            detailKey: "Activity.TemplateCreatedDetail",
+            detailArgs: [baseImage.Name],
+            diagnosticTrace: string.Create(
+                CultureInfo.InvariantCulture,
+                $"templateId={template.Id}\nbaseImageId={baseImage.Id}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(template.VhdxPath)}\nvhdx={template.VhdxPath}"));
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            State: state,
+            Template: template);
+    }
+
+    public async Task<IpcResponse> HandleCloneTemplateAsync(
+        string requestId,
+        string? sourceTemplateId,
+        string? requestedName,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sourceTemplateId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedSourceId = sourceTemplateId.Trim();
+        SemaphoreSlim templateLock = _runtime.GetTemplateLock(trimmedSourceId);
+        await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            SoftwareTemplateRecord? sourceTemplate = await _configStore
+                .GetTemplateAsync(trimmedSourceId, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (sourceTemplate is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", trimmedSourceId));
+            }
+
+            if (_runtime.IsTemplateInMaintenance(sourceTemplate.Id))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", sourceTemplate.Name));
+            }
+
+            if (!sourceTemplate.IsSealedReadOnly)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFinalized", sourceTemplate.Name));
+            }
+
+            if (string.IsNullOrWhiteSpace(sourceTemplate.VhdxPath) || !File.Exists(sourceTemplate.VhdxPath))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateDiskMissing", sourceTemplate.VhdxPath ?? string.Empty));
+            }
+
+            string clonedName = !string.IsNullOrWhiteSpace(requestedName)
+                ? requestedName.Trim()
+                : SandvisorLocalizer.Format("Templates.CloneNameFormat", sourceTemplate.Name);
+
+            _configStore.EnsureDirectoryStructure();
+
+            string clonedTemplateId = $"tpl-{Guid.NewGuid().ToString("N")[..12]}";
+            string clonedVhdxPath = Path.Combine(_configStore.TemplatesDirectory, $"{clonedTemplateId}.vhdx");
+
+            SoftwareTemplateRecord clonedTemplate;
+            try
+            {
+                await CopyVhdxAsync(sourceTemplate.VhdxPath, clonedVhdxPath, cancellationToken).ConfigureAwait(false);
+                _vhdxManager.SetReadOnlyLock(clonedVhdxPath, readOnly: false);
+                _ = _vhdxManager.ResolveParentChain(clonedVhdxPath);
+
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                clonedTemplate = new SoftwareTemplateRecord(
+                    Id: clonedTemplateId,
+                    Name: clonedName,
+                    Description: sourceTemplate.Description,
+                    BaseImageId: sourceTemplate.BaseImageId,
+                    VhdxPath: clonedVhdxPath,
+                    InstalledSoftware: [.. sourceTemplate.InstalledSoftware],
+                    IsSealedReadOnly: false,
+                    CreatedAtUtc: now,
+                    UpdatedAtUtc: now);
+
+                await _configStore.UpsertTemplateAsync(clonedTemplate, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, clonedVhdxPath);
+                throw;
+            }
+
+            SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            _activityLog?.Record(
+                ActivityCategory.Template,
+                ActivitySeverity.Success,
+                SandvisorLocalizer.Format("Activity.TemplateCloned", clonedTemplate.Name),
+                SandvisorLocalizer.Format("Activity.TemplateClonedDetail", sourceTemplate.Name),
+                clonedTemplate.Id,
+                titleKey: "Activity.TemplateCloned",
+                titleArgs: [clonedTemplate.Name],
+                detailKey: "Activity.TemplateClonedDetail",
+                detailArgs: [sourceTemplate.Name],
+                diagnosticTrace: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"templateId={clonedTemplate.Id}\nsourceTemplateId={sourceTemplate.Id}\nbaseImageId={clonedTemplate.BaseImageId}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(clonedTemplate.VhdxPath)}\nvhdx={clonedTemplate.VhdxPath}"));
+
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: true,
+                State: updatedState,
+                Template: clonedTemplate);
+        }
+        finally
+        {
+            templateLock.Release();
+        }
+    }
+
+    public async Task<IpcResponse> HandleSealTemplateAsync(
+        string requestId,
+        string? templateId,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(templateId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedTemplateId = templateId.Trim();
+        SemaphoreSlim templateLock = _runtime.GetTemplateLock(trimmedTemplateId);
+        string maintenanceSandboxId = SandboxRuntimeCoordinator.GetMaintenanceSandboxId(trimmedTemplateId);
+        SemaphoreSlim maintenanceLock = _runtime.GetSandboxLock(maintenanceSandboxId);
+
+        await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await maintenanceLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                SoftwareTemplateRecord? template = await _configStore
+                    .GetTemplateAsync(trimmedTemplateId, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (template is null)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", trimmedTemplateId));
+                }
+
+                bool stoppedMaintenance = false;
+                if (_runtime.IsRunning(maintenanceSandboxId))
+                {
+                    await _runtime
+                        .StopSandboxLockedAsync(
+                            maintenanceSandboxId,
+                            caller,
+                            cancellationToken,
+                            reconcileWarmStandby: false,
+                            sealMaintenanceTemplate: false)
+                        .ConfigureAwait(false);
+                    stoppedMaintenance = true;
+                }
+
+                if (!File.Exists(template.VhdxPath))
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateDiskMissing", template.VhdxPath));
+                }
+
+                SoftwareTemplateRecord sealedTemplate = await _runtime
+                    .FinalizeTemplateDiskLockedAsync(
+                        template,
+                        forceCompactCheck: stoppedMaintenance,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(state.Settings.DefaultTemplateId))
+                {
+                    await _configStore.UpdateSettingsAsync(
+                        state.Settings with { DefaultTemplateId = sealedTemplate.Id },
+                        cancellationToken).ConfigureAwait(false);
+                    state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                if (HostEnvironmentService.IsRunningElevated())
+                {
+                    await _warmStandbyPool.ReconcileAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                _activityLog?.Record(
+                    ActivityCategory.Template,
+                    ActivitySeverity.Success,
+                    SandvisorLocalizer.Format("Activity.TemplateSealed", sealedTemplate.Name),
+                    SandvisorLocalizer.Get("Activity.TemplateSealedDetail"),
+                    sealedTemplate.Id,
+                    titleKey: "Activity.TemplateSealed",
+                    titleArgs: [sealedTemplate.Name],
+                    detailKey: "Activity.TemplateSealedDetail",
+                    diagnosticTrace: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"templateId={sealedTemplate.Id}\nbaseImageId={sealedTemplate.BaseImageId}\ncompacted={stoppedMaintenance}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(sealedTemplate.VhdxPath)}\nvhdx={sealedTemplate.VhdxPath}"));
+
+                return new IpcResponse(
+                    RequestId: requestId,
+                    Success: true,
+                    State: state,
+                    Template: sealedTemplate);
+            }
+            finally
+            {
+                maintenanceLock.Release();
+            }
+        }
+        finally
+        {
+            templateLock.Release();
+        }
+    }
+
+    public async Task<IpcResponse> HandleDeleteTemplateAsync(
+        string requestId,
+        string? templateId,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(templateId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedTemplateId = templateId.Trim();
+        SemaphoreSlim templateLock = _runtime.GetTemplateLock(trimmedTemplateId);
+        string maintenanceSandboxId = SandboxRuntimeCoordinator.GetMaintenanceSandboxId(trimmedTemplateId);
+        SemaphoreSlim maintenanceLock = _runtime.GetSandboxLock(maintenanceSandboxId);
+
+        await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await maintenanceLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                SoftwareTemplateRecord? template = FindTemplate(state, trimmedTemplateId);
+                if (template is null)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", trimmedTemplateId));
+                }
+
+                IReadOnlyList<string> dependents = _runtime.GetDependentSandboxNames(state, template.Id);
+                if (dependents.Count > 0)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format(
+                            "ServiceErr.TemplateDeleteDependentSandboxes",
+                            template.Name,
+                            string.Join(", ", dependents)));
+                }
+
+                if (_runtime.IsRunning(maintenanceSandboxId))
+                {
+                    await _runtime
+                        .StopSandboxLockedAsync(
+                            maintenanceSandboxId,
+                            caller,
+                            cancellationToken,
+                            reconcileWarmStandby: false,
+                            sealMaintenanceTemplate: false)
+                        .ConfigureAwait(false);
+                }
+
+                await _warmStandbyPool.InvalidateTemplateAsync(template.Id, cancellationToken).ConfigureAwait(false);
+
+                if (!string.IsNullOrWhiteSpace(template.VhdxPath) && File.Exists(template.VhdxPath))
+                {
+                    await _runtime
+                        .WaitForExclusiveVhdxAccessAsync(template.VhdxPath, template.Name, cancellationToken)
+                        .ConfigureAwait(false);
+                    _vhdxManager.DeleteEphemeralDisk(template.VhdxPath);
+                }
+
+                string vmgsPath = Path.ChangeExtension(template.VhdxPath, ".vmgs");
+                HostEnvironmentService.TryDeleteFileBestEffort(vmgsPath);
+
+                await _configStore.DeleteTemplateAsync(template.Id, cancellationToken).ConfigureAwait(false);
+
+                if (HostEnvironmentService.IsRunningElevated())
+                {
+                    await _warmStandbyPool.ReconcileAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                return new IpcResponse(RequestId: requestId, Success: true, State: updatedState);
+            }
+            finally
+            {
+                maintenanceLock.Release();
+            }
+        }
+        finally
+        {
+            templateLock.Release();
+        }
+    }
+
+    public async Task<IpcResponse> HandleUpsertSandboxAsync(
+        string requestId,
+        SandboxProfile? incomingProfile,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (incomingProfile is null || string.IsNullOrWhiteSpace(incomingProfile.Name))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string sandboxId = string.IsNullOrWhiteSpace(incomingProfile.Id)
+            ? $"sbx-{Guid.NewGuid().ToString("N")[..12]}"
+            : incomingProfile.Id.Trim();
+
+        // Fast-path for live-updating a running temporary (ephemeral) sandbox that is not persisted
+        // in state.Sandboxes: never persist it and never require template resolution.
+        if (_runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? peekSession)
+            && peekSession is not null
+            && peekSession.LifecycleMode == LifecycleMode.Ephemeral)
+        {
+            SemaphoreSlim ephemeralLock = _runtime.GetSandboxLock(sandboxId);
+            await ephemeralLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                if (FindSandbox(currentState, sandboxId) is null
+                    && _runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? liveEphemeral)
+                    && liveEphemeral is not null
+                    && liveEphemeral.LifecycleMode == LifecycleMode.Ephemeral)
+                {
+                    return await HandleLiveUpdateTransientSandboxLockedAsync(
+                        requestId,
+                        liveEphemeral,
+                        incomingProfile,
+                        currentState,
+                        caller,
+                        cancellationToken).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                ephemeralLock.Release();
+            }
+        }
+
+        // Maintain global lock order: templateLock BEFORE sandboxLock.
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            SandvisorStateDocument peekState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            SoftwareTemplateRecord? peekTemplate = ResolveTemplate(peekState, incomingProfile.TemplateId);
+            string? lockedTemplateId = peekTemplate?.Id;
+
+            SemaphoreSlim? templateLock = lockedTemplateId is not null ? _runtime.GetTemplateLock(lockedTemplateId) : null;
+            SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(sandboxId);
+
+            if (templateLock is not null)
+            {
+                await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            try
+            {
+                await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                    SoftwareTemplateRecord? template = ResolveTemplate(state, incomingProfile.TemplateId);
+                    if (template is null)
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", incomingProfile.TemplateId));
+                    }
+
+                    if (!string.Equals(template.Id, lockedTemplateId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    SandboxProfile? existing = FindSandbox(state, sandboxId);
+                    bool isRunning = _runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? runningSession)
+                        && runningSession is not null;
+
+                    if (isRunning)
+                    {
+                        HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession!);
+                    }
+
+                    if (existing is null
+                        && isRunning
+                        && runningSession is not null
+                        && runningSession.LifecycleMode == LifecycleMode.Ephemeral)
+                    {
+                        return await HandleLiveUpdateTransientSandboxLockedAsync(
+                            requestId,
+                            runningSession,
+                            incomingProfile,
+                            state,
+                            caller,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+
+                    bool templateChanged = existing is not null
+                        && !string.Equals(existing.TemplateId, template.Id, StringComparison.OrdinalIgnoreCase);
+
+                    if (templateChanged && isRunning)
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRunningStopFirst", existing!.Name));
+                    }
+
+                    if ((existing is null || templateChanged) && _runtime.IsTemplateInMaintenance(template.Id))
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name));
+                    }
+
+                    if ((existing is null || templateChanged) && !template.IsSealedReadOnly)
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFinalized", template.Name));
+                    }
+
+                    DateTimeOffset now = DateTimeOffset.UtcNow;
+                    string? resolvedSavedStatePath = existing is not null && incomingProfile.SavedStateFilePath is null
+                        ? existing.SavedStateFilePath
+                        : incomingProfile.SavedStateFilePath;
+                    bool clearedSavedStateForHardwareOrNetwork = false;
+
+                    string activeVhdxPath;
+                    if (existing is not null)
+                    {
+                        activeVhdxPath = string.IsNullOrWhiteSpace(incomingProfile.ActiveVhdxPath)
+                            ? existing.ActiveVhdxPath
+                            : incomingProfile.ActiveVhdxPath;
+
+                        if (templateChanged && incomingProfile.LifecycleMode == LifecycleMode.Persistent)
+                        {
+                            if (existing.Snapshots.Count > 0)
+                            {
+                                return new IpcResponse(
+                                    requestId,
+                                    Success: false,
+                                    ErrorMessage: "Cannot switch template while snapshots exist for this sandbox. Delete existing snapshots first.");
+                            }
+
+                            if (!File.Exists(template.VhdxPath))
+                            {
+                                return new IpcResponse(
+                                    requestId,
+                                    Success: false,
+                                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateDiskMissing", template.VhdxPath));
+                            }
+
+                            EnsureReadOnlyAttributes(template.VhdxPath);
+
+                            if (!string.IsNullOrWhiteSpace(existing.SavedStateFilePath))
+                            {
+                                HostEnvironmentService.TryDeleteFileBestEffort(existing.SavedStateFilePath);
+                            }
+
+                            resolvedSavedStatePath = null;
+
+                            if (string.IsNullOrWhiteSpace(activeVhdxPath))
+                            {
+                                activeVhdxPath = Path.Combine(_configStore.SandboxesDirectory, sandboxId, "active.vhdx");
+                            }
+
+                            HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, activeVhdxPath);
+                            HostEnvironmentService.TryDeleteFileBestEffort(Path.ChangeExtension(activeVhdxPath, ".vmgs"));
+                            _vhdxManager.CreateDifferencingVhdx(activeVhdxPath, template.VhdxPath);
+                        }
+                        else if (!isRunning
+                            && existing.LifecycleMode == LifecycleMode.Persistent
+                            && !string.IsNullOrWhiteSpace(resolvedSavedStatePath)
+                            && HasSavedStateIncompatibleConfigChange(existing, incomingProfile))
+                        {
+                            HostEnvironmentService.TryDeleteFileBestEffort(resolvedSavedStatePath);
+                            if (!string.IsNullOrWhiteSpace(existing.SavedStateFilePath)
+                                && !string.Equals(existing.SavedStateFilePath, resolvedSavedStatePath, StringComparison.OrdinalIgnoreCase))
+                            {
+                                HostEnvironmentService.TryDeleteFileBestEffort(existing.SavedStateFilePath);
+                            }
+
+                            resolvedSavedStatePath = null;
+                            clearedSavedStateForHardwareOrNetwork = true;
+                        }
+                    }
+                    else if (incomingProfile.LifecycleMode == LifecycleMode.Persistent)
+                    {
+                        activeVhdxPath = string.IsNullOrWhiteSpace(incomingProfile.ActiveVhdxPath)
+                            ? Path.Combine(_configStore.SandboxesDirectory, sandboxId, "active.vhdx")
+                            : Path.GetFullPath(incomingProfile.ActiveVhdxPath);
+
+                        if (!File.Exists(activeVhdxPath))
+                        {
+                            if (!File.Exists(template.VhdxPath))
+                            {
+                                return new IpcResponse(
+                                    requestId,
+                                    Success: false,
+                                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateDiskMissing", template.VhdxPath));
+                            }
+
+                            EnsureReadOnlyAttributes(template.VhdxPath);
+                            _vhdxManager.CreateDifferencingVhdx(activeVhdxPath, template.VhdxPath);
+                        }
+                    }
+                    else
+                    {
+                        activeVhdxPath = string.Empty;
+                    }
+
+                    SandboxProfile normalized = incomingProfile with
+                    {
+                        Id = sandboxId,
+                        Name = incomingProfile.Name.Trim(),
+                        TemplateId = template.Id,
+                        ActiveVhdxPath = activeVhdxPath,
+                        SavedStateFilePath = resolvedSavedStatePath,
+                        Snapshots = existing is not null && incomingProfile.Snapshots.Count == 0
+                            ? existing.Snapshots
+                            : incomingProfile.Snapshots,
+                        BorderAccentHex = string.IsNullOrWhiteSpace(incomingProfile.BorderAccentHex)
+                            ? state.Settings.DefaultBorderAccentHex
+                            : incomingProfile.BorderAccentHex.Trim(),
+                        CreatedAtUtc = existing?.CreatedAtUtc ?? now,
+                        LastUsedAtUtc = existing?.LastUsedAtUtc ?? now,
+                        EnableBehaviorMonitoring = incomingProfile.EnableBehaviorMonitoring
+                            ?? existing?.EnableBehaviorMonitoring
+                            ?? state.Settings.EnableBehaviorMonitoring,
+                    };
+
+                    await _configStore.UpsertSandboxAsync(normalized, cancellationToken).ConfigureAwait(false);
+
+                    List<string> liveApplied = [];
+                    List<string> restartRequiredFields = [];
+
+                    if (isRunning && runningSession is not null)
+                    {
+                        await ApplyRunningSandboxChangesAsync(
+                            runningSession,
+                            existing,
+                            normalized,
+                            liveApplied,
+                            restartRequiredFields,
+                            cancellationToken).ConfigureAwait(false);
+
+                        _activityLog?.RecordDebug(
+                            ActivityCategory.Sandbox,
+                            $"Applied running profile update ({normalized.Name})",
+                            string.Create(
+                                CultureInfo.InvariantCulture,
+                                $"live={liveApplied.Count}, restartRequired={restartRequiredFields.Count}"),
+                            normalized.Id,
+                            diagnosticTrace: string.Create(
+                                CultureInfo.InvariantCulture,
+                                $"sandboxId={normalized.Id}\nvmId={runningSession.ComputeSystemId}\ntemplateId={normalized.TemplateId}\nliveApplied={(liveApplied.Count > 0 ? string.Join(",", liveApplied) : "none")}\nrestartRequired={(restartRequiredFields.Count > 0 ? string.Join(",", restartRequiredFields) : "none")}"));
+                    }
+
+                    bool requiresRestart = restartRequiredFields.Count > 0;
+                    string? warningMessage = requiresRestart
+                        ? SandvisorLocalizer.Format(
+                            "ServiceErr.SettingsRestartWarning",
+                            string.Join(", ", restartRequiredFields))
+                        : clearedSavedStateForHardwareOrNetwork
+                            ? SandvisorLocalizer.Get("ServiceErr.SavedStateClearedConfigChanged")
+                            : null;
+
+                    SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                    return new IpcResponse(
+                        RequestId: requestId,
+                        Success: true,
+                        State: updatedState,
+                        Sandbox: normalized,
+                        RequiresRestart: requiresRestart,
+                        WarningMessage: warningMessage,
+                        LiveAppliedChanges: liveApplied.Count > 0 ? liveApplied : null);
+                }
+                finally
+                {
+                    sandboxLock.Release();
+                }
+            }
+            finally
+            {
+                templateLock?.Release();
+            }
+        }
+
+        return new IpcResponse(
+            requestId,
+            Success: false,
+            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", incomingProfile.TemplateId));
+    }
+
+    public async Task<IpcResponse> HandleDeleteSandboxAsync(
+        string requestId,
+        string? sandboxId,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedId = sandboxId.Trim();
+        SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedId);
+        await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            bool wasRunning = _runtime.IsRunning(trimmedId);
+            if (wasRunning)
+            {
+                await _runtime.StopSandboxLockedAsync(trimmedId, caller, cancellationToken).ConfigureAwait(false);
+            }
+
+            SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+            if (profile is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+            }
+
+            if (!string.IsNullOrWhiteSpace(profile.ActiveVhdxPath))
+            {
+                if (wasRunning && File.Exists(profile.ActiveVhdxPath))
+                {
+                    await _runtime
+                        .WaitForExclusiveVhdxAccessAsync(profile.ActiveVhdxPath, profile.Name, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                _vhdxManager.DeleteEphemeralDisk(profile.ActiveVhdxPath);
+                HostEnvironmentService.TryDeleteFileBestEffort(Path.ChangeExtension(profile.ActiveVhdxPath, ".vmgs"));
+            }
+
+            if (!string.IsNullOrWhiteSpace(profile.SavedStateFilePath))
+            {
+                HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath);
+            }
+
+            for (int i = 0; i < profile.Snapshots.Count; i++)
+            {
+                string frozenPath = profile.Snapshots[i].FrozenVhdxPath;
+                if (!string.IsNullOrWhiteSpace(frozenPath))
+                {
+                    _vhdxManager.DeleteEphemeralDisk(frozenPath);
+                }
+            }
+
+            HostEnvironmentService.TryDeleteDirectoryBestEffort(Path.Combine(_configStore.SandboxesDirectory, profile.Id));
+            HostEnvironmentService.TryDeleteDirectoryBestEffort(Path.Combine(_configStore.SnapshotsDirectory, profile.Id));
+
+            await _configStore.DeleteSandboxAsync(profile.Id, cancellationToken).ConfigureAwait(false);
+            _deleteSandboxTelemetry?.Invoke(profile.Id);
+            SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+
+            return new IpcResponse(RequestId: requestId, Success: true, State: state);
+        }
+        finally
+        {
+            sandboxLock.Release();
+        }
+    }
+
+    public async Task<IpcResponse> HandleCreateSnapshotAsync(
+        string requestId,
+        string? sandboxId,
+        string? snapshotName,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedId = sandboxId.Trim();
+        SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedId);
+        await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_runtime.IsRunning(trimmedId))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRunningStopFirst", trimmedId));
+            }
+
+            SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+            if (profile is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+            }
+
+            if (profile.LifecycleMode != LifecycleMode.Persistent)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.SandboxPersistentOnly"));
+            }
+
+            if (string.IsNullOrWhiteSpace(profile.ActiveVhdxPath) || !File.Exists(profile.ActiveVhdxPath))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateDiskMissing", profile.ActiveVhdxPath));
+            }
+
+            // Discard any saved VM memory state since disk chain is branching.
+            if (!string.IsNullOrWhiteSpace(profile.SavedStateFilePath))
+            {
+                HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath);
+                await _configStore.UpdateSandboxAsync(
+                    profile.Id,
+                    p => p with { SavedStateFilePath = null },
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            string snapshotId = $"snap-{Guid.NewGuid().ToString("N")[..10]}";
+            string effectiveName = string.IsNullOrWhiteSpace(snapshotName)
+                ? string.Create(CultureInfo.InvariantCulture, $"Snapshot {DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm}")
+                : snapshotName.Trim();
+
+            string frozenVhdxPath = Path.Combine(_configStore.SnapshotsDirectory, profile.Id, $"{snapshotId}.vhdx");
+            _vhdxManager.CreateSnapshot(profile.ActiveVhdxPath, frozenVhdxPath, profile.ActiveVhdxPath);
+            HostEnvironmentService.TryGrantVmGroupAccess(frozenVhdxPath);
+
+            var snapshotRecord = new SnapshotRecord(
+                Id: snapshotId,
+                Name: effectiveName,
+                FrozenVhdxPath: frozenVhdxPath,
+                CreatedAtUtc: DateTimeOffset.UtcNow);
+
+            await _configStore
+                .AddSnapshotAsync(profile.Id, snapshotRecord, profile.ActiveVhdxPath, cancellationToken)
+                .ConfigureAwait(false);
+
+            SandboxProfile? updatedProfile = await _configStore.GetSandboxAsync(profile.Id, cancellationToken).ConfigureAwait(false);
+            SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            _activityLog?.Record(
+                ActivityCategory.Sandbox,
+                ActivitySeverity.Success,
+                SandvisorLocalizer.Format("Activity.SnapshotCreated", snapshotRecord.Name),
+                SandvisorLocalizer.Format("Activity.SnapshotCreatedDetail", profile.Name),
+                profile.Id,
+                titleKey: "Activity.SnapshotCreated",
+                titleArgs: [snapshotRecord.Name],
+                detailKey: "Activity.SnapshotCreatedDetail",
+                detailArgs: [profile.Name],
+                diagnosticTrace: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"sandboxId={profile.Id}\nsnapshotId={snapshotRecord.Id}\ntemplateId={profile.TemplateId}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(snapshotRecord.FrozenVhdxPath)}\nfrozenVhdx={snapshotRecord.FrozenVhdxPath}"));
+
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: true,
+                State: state,
+                Sandbox: updatedProfile,
+                Snapshot: snapshotRecord);
+        }
+        finally
+        {
+            sandboxLock.Release();
+        }
+    }
+
+    public async Task<IpcResponse> HandleRollbackSnapshotAsync(
+        string requestId,
+        string? sandboxId,
+        string? snapshotId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || string.IsNullOrWhiteSpace(snapshotId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedSandboxId = sandboxId.Trim();
+        string trimmedSnapshotId = snapshotId.Trim();
+        SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedSandboxId);
+        await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_runtime.IsRunning(trimmedSandboxId))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRunningStopFirst", trimmedSandboxId));
+            }
+
+            SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedSandboxId, cancellationToken).ConfigureAwait(false);
+            if (profile is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedSandboxId));
+            }
+
+            SnapshotRecord? snapshot = await _configStore
+                .GetSnapshotAsync(trimmedSandboxId, trimmedSnapshotId, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (snapshot is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SnapshotNotFound", trimmedSnapshotId));
+            }
+
+            if (!string.IsNullOrWhiteSpace(profile.SavedStateFilePath))
+            {
+                HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath);
+            }
+
+            _vhdxManager.RollbackToSnapshot(
+                profile.ActiveVhdxPath,
+                snapshot.FrozenVhdxPath,
+                profile.ActiveVhdxPath);
+
+            SandboxProfile updatedProfile = await _configStore.UpdateSandboxAsync(
+                profile.Id,
+                p => p with
+                {
+                    SavedStateFilePath = null,
+                    LastUsedAtUtc = DateTimeOffset.UtcNow,
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            _activityLog?.Record(
+                ActivityCategory.Sandbox,
+                ActivitySeverity.Success,
+                SandvisorLocalizer.Format("Activity.SnapshotRolledBack", profile.Name, snapshot.Name),
+                null,
+                profile.Id,
+                titleKey: "Activity.SnapshotRolledBack",
+                titleArgs: [profile.Name, snapshot.Name],
+                diagnosticTrace: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"sandboxId={profile.Id}\nsnapshotId={snapshot.Id}\ntemplateId={profile.TemplateId}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(profile.ActiveVhdxPath)}\nactiveVhdx={profile.ActiveVhdxPath}"));
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: true,
+                State: state,
+                Sandbox: updatedProfile,
+                Snapshot: snapshot);
+        }
+        finally
+        {
+            sandboxLock.Release();
+        }
+    }
+
+    public async Task<IpcResponse> HandleDeleteSnapshotAsync(
+        string requestId,
+        string? sandboxId,
+        string? snapshotId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || string.IsNullOrWhiteSpace(snapshotId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedSandboxId = sandboxId.Trim();
+        string trimmedSnapshotId = snapshotId.Trim();
+        SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedSandboxId);
+        await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_runtime.IsRunning(trimmedSandboxId))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRunningStopFirst", trimmedSandboxId));
+            }
+
+            SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedSandboxId, cancellationToken).ConfigureAwait(false);
+            if (profile is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedSandboxId));
+            }
+
+            SnapshotRecord? targetSnapshot = await _configStore
+                .GetSnapshotAsync(trimmedSandboxId, trimmedSnapshotId, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (targetSnapshot is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SnapshotNotFound", trimmedSnapshotId));
+            }
+
+            string targetFullPath = Path.GetFullPath(targetSnapshot.FrozenVhdxPath);
+
+            // Guard: reject deletion if any other snapshot still derives from this frozen VHDX.
+            for (int i = 0; i < profile.Snapshots.Count; i++)
+            {
+                SnapshotRecord other = profile.Snapshots[i];
+                if (string.Equals(other.Id, targetSnapshot.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(other.FrozenVhdxPath) || !File.Exists(other.FrozenVhdxPath))
+                {
+                    continue;
+                }
+
+                IReadOnlyList<string> otherChain = _vhdxManager.ResolveParentChain(other.FrozenVhdxPath);
+                for (int j = 1; j < otherChain.Count; j++)
+                {
+                    if (string.Equals(otherChain[j], targetFullPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: $"Cannot delete snapshot '{targetSnapshot.Name}' because snapshot '{other.Name}' depends on it. Delete dependent snapshots first.");
+                    }
+                }
+            }
+
+            bool clearedSavedState = false;
+            if (File.Exists(targetFullPath))
+            {
+                if (!string.IsNullOrWhiteSpace(profile.ActiveVhdxPath) && File.Exists(profile.ActiveVhdxPath))
+                {
+                    IReadOnlyList<string> activeChain = _vhdxManager.ResolveParentChain(profile.ActiveVhdxPath);
+                    int targetIndexInActive = FindPathIndex(activeChain, targetFullPath);
+
+                    if (targetIndexInActive < 0)
+                    {
+                        // Orphaned snapshot branch: no active disk or other snapshot depends on it.
+                        _vhdxManager.DeleteEphemeralDisk(targetFullPath);
+                    }
+                    else if (targetIndexInActive == 1)
+                    {
+                        // Direct parent of active.vhdx: merge active.vhdx down into targetSnapshot,
+                        // replace active.vhdx with the merged VHDX, and refresh its parent locator.
+                        if (!string.IsNullOrWhiteSpace(profile.SavedStateFilePath))
+                        {
+                            HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath);
+                            clearedSavedState = true;
+                        }
+
+                        MergeDirectParentSnapshotIntoActive(profile.ActiveVhdxPath, targetFullPath);
+                    }
+                    else
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: $"Cannot delete snapshot '{targetSnapshot.Name}' because the active disk still depends on it through intermediate snapshot layers.");
+                    }
+                }
+                else
+                {
+                    _vhdxManager.DeleteEphemeralDisk(targetFullPath);
+                }
+            }
+
+            await _configStore.DeleteSnapshotAsync(profile.Id, targetSnapshot.Id, cancellationToken).ConfigureAwait(false);
+            if (clearedSavedState)
+            {
+                await _configStore.UpdateSandboxAsync(
+                    profile.Id,
+                    p => p with { SavedStateFilePath = null },
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            SandboxProfile? updatedProfile = await _configStore.GetSandboxAsync(profile.Id, cancellationToken).ConfigureAwait(false);
+            SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: true,
+                State: state,
+                Sandbox: updatedProfile,
+                Snapshot: targetSnapshot);
+        }
+        finally
+        {
+            sandboxLock.Release();
+        }
+    }
+
+    public async Task<IpcResponse> HandleCompactSandboxDiskAsync(
+        string requestId,
+        string? sandboxId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedId = sandboxId.Trim();
+        SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedId);
+        await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_runtime.IsRunning(trimmedId))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRunningStopFirst", trimmedId));
+            }
+
+            SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+            if (profile is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+            }
+
+            if (string.IsNullOrWhiteSpace(profile.ActiveVhdxPath) || !File.Exists(profile.ActiveVhdxPath))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateDiskMissing", profile.ActiveVhdxPath));
+            }
+
+            // Clear any stale saved VM memory state before compacting the backing VHDX.
+            if (!string.IsNullOrWhiteSpace(profile.SavedStateFilePath))
+            {
+                HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath);
+                profile = await _configStore.UpdateSandboxAsync(
+                    profile.Id,
+                    p => p with { SavedStateFilePath = null },
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            long savedBytes = await _vhdxManager
+                .CompactOfflineAsync(profile.ActiveVhdxPath, cancellationToken)
+                .ConfigureAwait(false);
+
+            string reclaimedMb = (savedBytes / (1024 * 1024)).ToString("N0", CultureInfo.InvariantCulture);
+            _activityLog?.Record(
+                ActivityCategory.Sandbox,
+                ActivitySeverity.Success,
+                SandvisorLocalizer.Format("Activity.DiskCompacted", profile.Name),
+                SandvisorLocalizer.Format("Activity.DiskCompactedDetail", reclaimedMb),
+                profile.Id,
+                titleKey: "Activity.DiskCompacted",
+                titleArgs: [profile.Name],
+                detailKey: "Activity.DiskCompactedDetail",
+                detailArgs: [reclaimedMb],
+                diagnosticTrace: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"sandboxId={profile.Id}\ntemplateId={profile.TemplateId}\nsavedBytes={savedBytes}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(profile.ActiveVhdxPath)}\nactiveVhdx={profile.ActiveVhdxPath}"));
+
+            SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: true,
+                State: state,
+                Sandbox: profile,
+                CompactedSavedBytes: savedBytes);
+        }
+        finally
+        {
+            sandboxLock.Release();
+        }
+    }
+
+    public async Task<IpcResponse> HandleUpdateNetworkAclAsync(
+        string requestId,
+        UpdateNetworkAclRequest? aclRequest,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (aclRequest is null || string.IsNullOrWhiteSpace(aclRequest.SandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string sandboxId = aclRequest.SandboxId.Trim();
+        SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(sandboxId);
+        await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? runningSession)
+                && runningSession is not null)
+            {
+                HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession);
+            }
+
+            SandboxProfile? existingProfile = await _configStore
+                .GetSandboxAsync(sandboxId, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (existingProfile is null && runningSession is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", sandboxId));
+            }
+
+            SandboxProfile? persistedProfile = null;
+            List<string> liveApplied = [];
+            bool requiresRestart = false;
+            string? warningMessage = null;
+
+            if (existingProfile is not null)
+            {
+                bool clearStaleSavedState = runningSession is null
+                    && existingProfile.LifecycleMode == LifecycleMode.Persistent
+                    && !string.IsNullOrWhiteSpace(existingProfile.SavedStateFilePath)
+                    && !AreNetworkConfigsEqual(existingProfile.Network, aclRequest.Network);
+
+                if (clearStaleSavedState)
+                {
+                    HostEnvironmentService.TryDeleteFileBestEffort(existingProfile.SavedStateFilePath!);
+                    warningMessage = SandvisorLocalizer.Get("ServiceErr.SavedStateClearedConfigChanged");
+                }
+
+                persistedProfile = await _configStore.UpdateSandboxAsync(
+                    sandboxId,
+                    p => clearStaleSavedState
+                        ? p with { Network = aclRequest.Network, SavedStateFilePath = null }
+                        : p with { Network = aclRequest.Network },
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            if (runningSession is not null)
+            {
+                await runningSession.SessionLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await ApplyNetworkChangeOnRunningSessionAsync(
+                        runningSession,
+                        aclRequest.Network,
+                        liveApplied,
+                        restartReason =>
+                        {
+                            requiresRestart = true;
+                            warningMessage = restartReason;
+                        },
+                        cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    runningSession.SessionLock.Release();
+                }
+            }
+
+            SandboxProfile updatedProfile = persistedProfile
+                ?? BuildTransientSandboxProfile(runningSession!, incomingProfile: null);
+
+            SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            string networkKey = ActivityLogStore.GetNetworkKey(updatedProfile.Network.Mode);
+            string detailKey = requiresRestart ? "Activity.NetworkUpdatedRestart" : "Activity.NetworkUpdatedLive";
+            _activityLog?.Record(
+                ActivityCategory.Network,
+                ActivitySeverity.Info,
+                SandvisorLocalizer.Format("Activity.NetworkUpdated", updatedProfile.Name),
+                SandvisorLocalizer.Format(detailKey, SandvisorLocalizer.Get(networkKey)),
+                updatedProfile.Id,
+                titleKey: "Activity.NetworkUpdated",
+                titleArgs: [updatedProfile.Name],
+                detailKey: detailKey,
+                detailArgs: [networkKey],
+                diagnosticTrace: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"sandboxId={updatedProfile.Id}\nvmId={runningSession?.ComputeSystemId ?? "stopped"}\ntemplateId={updatedProfile.TemplateId}\nmode={updatedProfile.LifecycleMode}\nnetwork={updatedProfile.Network.Mode}\nwhitelistRules={updatedProfile.Network.WhitelistRules?.Count ?? 0}\nportMappings={updatedProfile.Network.PortMappings?.Count ?? 0}\nrequiresRestart={requiresRestart}"));
+
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: true,
+                State: state,
+                Sandbox: updatedProfile,
+                RequiresRestart: requiresRestart,
+                WarningMessage: warningMessage,
+                LiveAppliedChanges: liveApplied.Count > 0 ? liveApplied : null);
+        }
+        finally
+        {
+            sandboxLock.Release();
+        }
+    }
+
+    private async Task<IpcResponse> HandleLiveUpdateTransientSandboxLockedAsync(
+        string requestId,
+        ActiveSandboxSession runningSession,
+        SandboxProfile incomingProfile,
+        SandvisorStateDocument state,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession);
+
+        SandboxProfile targetProfile = incomingProfile with
+        {
+            Id = runningSession.SandboxId,
+            Name = runningSession.Name,
+            TemplateId = runningSession.TemplateId,
+            LifecycleMode = runningSession.LifecycleMode,
+            BorderAccentHex = string.IsNullOrWhiteSpace(incomingProfile.BorderAccentHex)
+                ? runningSession.BorderAccentHex
+                : incomingProfile.BorderAccentHex.Trim(),
+            EnableBehaviorMonitoring = incomingProfile.EnableBehaviorMonitoring
+                ?? runningSession.IsTelemetryEnabled,
+            Network = incomingProfile.Network ?? runningSession.EffectiveNetwork,
+            SharedFolders = incomingProfile.SharedFolders ?? [],
+        };
+
+        List<string> liveApplied = [];
+        List<string> ignoredRestartFields = [];
+
+        await ApplyRunningSandboxChangesAsync(
+            runningSession,
+            previousProfile: null,
+            targetProfile,
+            liveApplied,
+            ignoredRestartFields,
+            cancellationToken).ConfigureAwait(false);
+
+        _activityLog?.RecordDebug(
+            ActivityCategory.Sandbox,
+            $"Applied transient running update ({runningSession.Name})",
+            string.Create(CultureInfo.InvariantCulture, $"live={liveApplied.Count}"),
+            runningSession.SandboxId,
+            diagnosticTrace: string.Create(
+                CultureInfo.InvariantCulture,
+                $"sandboxId={runningSession.SandboxId}\nvmId={runningSession.ComputeSystemId}\ntemplateId={runningSession.TemplateId}\nmode={runningSession.LifecycleMode}\nliveApplied={(liveApplied.Count > 0 ? string.Join(",", liveApplied) : "none")}"));
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            State: state,
+            Sandbox: BuildTransientSandboxProfile(runningSession, incomingProfile),
+            RequiresRestart: false,
+            LiveAppliedChanges: liveApplied.Count > 0 ? liveApplied : null);
+    }
+
+    private static SandboxProfile BuildTransientSandboxProfile(
+        ActiveSandboxSession session,
+        SandboxProfile? incomingProfile)
+    {
+        IReadOnlyList<ActivePlan9Mount> mounts = session.GetProfilePlan9MountsSnapshot();
+        List<SharedFolderRule> activeSharedFolders = new(mounts.Count);
+        for (int i = 0; i < mounts.Count; i++)
+        {
+            ActivePlan9Mount mount = mounts[i];
+            activeSharedFolders.Add(new SharedFolderRule(
+                Id: mount.RuleId,
+                HostPath: mount.HostPath,
+                GuestMountPath: mount.GuestMountPoint,
+                ReadOnly: mount.ReadOnly,
+                UseSingleCopy: false));
+        }
+
+        return new SandboxProfile(
+            Id: session.SandboxId,
+            Name: session.Name,
+            TemplateId: session.TemplateId,
+            LifecycleMode: session.LifecycleMode,
+            ActiveVhdxPath: string.Empty,
+            SavedStateFilePath: null,
+            Resources: incomingProfile?.Resources ?? new ResourceQuotaSettings(),
+            Gpu: incomingProfile?.Gpu ?? new GpuSettings(session.HasGpuPv ? GpuMode.Default : GpuMode.Disabled),
+            Network: session.EffectiveNetwork,
+            Redirection: incomingProfile?.Redirection ?? new DeviceRedirectionSettings(),
+            SharedFolders: activeSharedFolders,
+            Snapshots: [],
+            BorderAccentHex: session.BorderAccentHex,
+            PinnedOnHome: false,
+            CreatedAtUtc: session.StartedAtUtc,
+            LastUsedAtUtc: DateTimeOffset.UtcNow,
+            EnableBehaviorMonitoring: session.IsTelemetryEnabled);
+    }
+
+    private async Task ApplyRunningSandboxChangesAsync(
+        ActiveSandboxSession session,
+        SandboxProfile? previousProfile,
+        SandboxProfile updatedProfile,
+        List<string> liveApplied,
+        List<string> restartRequiredFields,
+        CancellationToken cancellationToken)
+    {
+        await session.SessionLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // 1. BorderAccentHex -> always live-applicable.
+            if (!string.Equals(session.BorderAccentHex, updatedProfile.BorderAccentHex, StringComparison.OrdinalIgnoreCase))
+            {
+                session.BorderAccentHex = updatedProfile.BorderAccentHex;
+                liveApplied.Add("BorderAccent");
+            }
+
+            // 2. Network -> live-apply compatible NAT ACL changes; flag restart for NIC topology changes.
+            if (!AreNetworkConfigsEqual(session.EffectiveNetwork, updatedProfile.Network))
+            {
+                await ApplyNetworkChangeOnRunningSessionAsync(
+                    session,
+                    updatedProfile.Network,
+                    liveApplied,
+                    _ => restartRequiredFields.Add("Network"),
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            // 3. SharedFolders -> live-diff Plan 9 shares when Plan 9 device is present; otherwise flag restart.
+            await ApplySharedFolderChangesOnRunningSessionAsync(
+                session,
+                previousProfile,
+                updatedProfile,
+                liveApplied,
+                restartRequiredFields,
+                cancellationToken).ConfigureAwait(false);
+
+            // 4. BehaviorMonitoring -> live-apply per-sandbox ETW telemetry toggle on running session.
+            bool desiredMonitoring = updatedProfile.EnableBehaviorMonitoring ?? true;
+            if (session.IsTelemetryEnabled != desiredMonitoring)
+            {
+                await _runtime
+                    .SetRunningSessionTelemetryEnabledAsync(session, desiredMonitoring, cancellationToken)
+                    .ConfigureAwait(false);
+                liveApplied.Add("BehaviorMonitoring");
+            }
+
+            // 5. Hardware/VM-boot fields that require restart to take effect.
+            if (previousProfile is not null)
+            {
+                if (previousProfile.Resources != updatedProfile.Resources)
+                {
+                    restartRequiredFields.Add("Resources");
+                }
+
+                if (previousProfile.Gpu != updatedProfile.Gpu)
+                {
+                    restartRequiredFields.Add("Gpu");
+                }
+
+                if (previousProfile.Redirection != updatedProfile.Redirection)
+                {
+                    restartRequiredFields.Add("Redirection");
+                }
+
+                if (previousProfile.LifecycleMode != updatedProfile.LifecycleMode)
+                {
+                    restartRequiredFields.Add("LifecycleMode");
+                }
+            }
+        }
+        finally
+        {
+            session.SessionLock.Release();
+        }
+    }
+
+    private async Task ApplyNetworkChangeOnRunningSessionAsync(
+        ActiveSandboxSession session,
+        NetworkProfileConfig nextNetwork,
+        List<string> liveApplied,
+        Action<string> reportRestartNeeded,
+        CancellationToken cancellationToken)
+    {
+        NetworkProfileConfig currentNetwork = session.EffectiveNetwork;
+        if (AreNetworkConfigsEqual(currentNetwork, nextNetwork))
+        {
+            return;
+        }
+
+        bool topologyCompatible = CanUpdateEndpointAclLive(currentNetwork, nextNetwork)
+            && session.NetworkEndpoint is not null
+            && session.NetworkEndpoint.EndpointId != Guid.Empty;
+
+        if (!topologyCompatible)
+        {
+            reportRestartNeeded(
+                SandvisorLocalizer.Format("ServiceErr.SettingsRestartWarning", "Network"));
+            return;
+        }
+
+        bool aclOrModeChanged = currentNetwork.Mode != nextNetwork.Mode
+            || !AreWhitelistRulesEqual(currentNetwork.WhitelistRules, nextNetwork.WhitelistRules);
+
+        if (aclOrModeChanged && currentNetwork.Mode != NetworkIsolationMode.Transparent)
+        {
+            await _hcnNetworkManager.UpdateEndpointAclAsync(
+                session.NetworkEndpoint!.EndpointId,
+                nextNetwork,
+                cancellationToken).ConfigureAwait(false);
+            session.EffectiveNetwork = nextNetwork;
+            liveApplied.Add("NetworkAcl");
+        }
+
+        if (!ArePortMappingsEqual(currentNetwork.PortMappings, nextNetwork.PortMappings))
+        {
+            reportRestartNeeded(
+                SandvisorLocalizer.Format("ServiceErr.SettingsRestartWarning", "PortMappings"));
+        }
+    }
+
+    private async Task ApplySharedFolderChangesOnRunningSessionAsync(
+        ActiveSandboxSession session,
+        SandboxProfile? previousProfile,
+        SandboxProfile updatedProfile,
+        List<string> liveApplied,
+        List<string> restartRequiredFields,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<ActivePlan9Mount> activeMounts = session.GetProfilePlan9MountsSnapshot();
+        List<SharedFolderRule> nextPlan9Rules = [];
+        for (int i = 0; i < updatedProfile.SharedFolders.Count; i++)
+        {
+            SharedFolderRule rule = updatedProfile.SharedFolders[i];
+            if (!rule.UseSingleCopy && !string.IsNullOrWhiteSpace(rule.HostPath))
+            {
+                nextPlan9Rules.Add(rule);
+            }
+        }
+
+        List<ActivePlan9Mount> toRemove = [];
+        for (int i = 0; i < activeMounts.Count; i++)
+        {
+            ActivePlan9Mount active = activeMounts[i];
+            if (!ContainsMatchingRule(nextPlan9Rules, active))
+            {
+                toRemove.Add(active);
+            }
+        }
+
+        List<SharedFolderRule> toAdd = [];
+        for (int i = 0; i < nextPlan9Rules.Count; i++)
+        {
+            SharedFolderRule next = nextPlan9Rules[i];
+            if (!ContainsMatchingMount(activeMounts, next))
+            {
+                toAdd.Add(next);
+            }
+        }
+
+        if (toRemove.Count > 0 || toAdd.Count > 0)
+        {
+            if (!session.HasPlan9Device)
+            {
+                restartRequiredFields.Add("SharedFolders");
+            }
+            else
+            {
+                for (int i = 0; i < toRemove.Count; i++)
+                {
+                    ActivePlan9Mount mount = toRemove[i];
+                    await _guestControlClient
+                        .UnmountPlan9ShareAsync(session.RuntimeVmId, mount.GuestMountPoint, cancellationToken)
+                        .ConfigureAwait(false);
+                    await _hcsComputeManager.RemovePlan9ShareRuntimeAsync(
+                        session.SystemHandle,
+                        mount.Share,
+                        session.ComputeSystemId,
+                        cancellationToken).ConfigureAwait(false);
+                    session.RemoveProfilePlan9Mount(mount);
+                }
+
+                for (int i = 0; i < toAdd.Count; i++)
+                {
+                    SharedFolderRule rule = toAdd[i];
+                    if (!Directory.Exists(rule.HostPath))
+                    {
+                        continue;
+                    }
+
+                    HcsPlan9Share share = HcsComputeManager.CreatePlan9Share(rule, SandvisorConstants.Plan9Port);
+                    string mountPoint = SandboxRuntimeCoordinator.ResolveGuestMountPoint(rule, share);
+
+                    await _hcsComputeManager.AddPlan9ShareRuntimeAsync(
+                        session.SystemHandle,
+                        share,
+                        session.ComputeSystemId,
+                        cancellationToken).ConfigureAwait(false);
+                    await _guestControlClient.MountPlan9ShareAsync(
+                        session.RuntimeVmId,
+                        share.AccessName,
+                        mountPoint,
+                        rule.ReadOnly,
+                        share.Port,
+                        cancellationToken).ConfigureAwait(false);
+
+                    session.AddProfilePlan9Mount(new ActivePlan9Mount(
+                        RuleId: rule.Id,
+                        HostPath: rule.HostPath,
+                        GuestMountPoint: mountPoint,
+                        ReadOnly: rule.ReadOnly,
+                        Share: share));
+                }
+
+                liveApplied.Add("SharedFolders");
+            }
+        }
+
+        if (previousProfile is not null
+            && !AreSingleCopyRulesEqual(previousProfile.SharedFolders, updatedProfile.SharedFolders)
+            && !restartRequiredFields.Contains("SharedFolders", StringComparer.Ordinal))
+        {
+            restartRequiredFields.Add("SharedFolders");
+        }
+    }
+
+    private void MergeDirectParentSnapshotIntoActive(string activeVhdxPath, string snapshotFullPath)
+    {
+        string fullActivePath = Path.GetFullPath(activeVhdxPath);
+
+        _vhdxManager.SetReadOnlyLock(snapshotFullPath, readOnly: false);
+        try
+        {
+            // Merge active.vhdx writes down into snapshotFullPath (mergeDepth = 1).
+            _vhdxManager.MergeIntoParent(fullActivePath);
+        }
+        catch
+        {
+            // Preserve read-only protection if merge failed before modifying active.vhdx.
+            if (File.Exists(snapshotFullPath))
+            {
+                _vhdxManager.SetReadOnlyLock(snapshotFullPath, readOnly: true);
+            }
+
+            throw;
+        }
+
+        if (File.Exists(fullActivePath))
+        {
+            FileAttributes activeAttrs = File.GetAttributes(fullActivePath);
+            if ((activeAttrs & FileAttributes.ReadOnly) != 0)
+            {
+                File.SetAttributes(fullActivePath, activeAttrs & ~FileAttributes.ReadOnly);
+            }
+        }
+
+        File.Move(snapshotFullPath, fullActivePath, overwrite: true);
+
+        // Validate the merged chain opens cleanly through Windows virtdisk.dll.
+        _ = _vhdxManager.ResolveParentChain(fullActivePath);
+    }
+
+    private void EnsureReadOnlyAttributes(string vhdxPath)
+    {
+        _vhdxManager.SetReadOnlyLock(vhdxPath, readOnly: true);
+        HostEnvironmentService.TryGrantVmGroupAccess(vhdxPath);
+    }
+
+    private static async Task CopyVhdxAsync(
+        string sourcePath,
+        string destinationPath,
+        CancellationToken cancellationToken)
+    {
+        await using var sourceStream = new FileStream(
+            sourcePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite,
+            bufferSize: CloneCopyBufferSizeBytes,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+        await using var destinationStream = new FileStream(
+            destinationPath,
+            FileMode.CreateNew,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: CloneCopyBufferSizeBytes,
+            FileOptions.Asynchronous);
+
+        await sourceStream
+            .CopyToAsync(destinationStream, CloneCopyBufferSizeBytes, cancellationToken)
+            .ConfigureAwait(false);
+        await destinationStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool CanUpdateEndpointAclLive(
+        NetworkProfileConfig current,
+        NetworkProfileConfig next)
+    {
+        if (current.Mode == NetworkIsolationMode.AirGapped || next.Mode == NetworkIsolationMode.AirGapped)
+        {
+            return false;
+        }
+
+        bool currentIsNat = current.Mode is NetworkIsolationMode.InternetOnly or NetworkIsolationMode.StandardNat;
+        bool nextIsNat = next.Mode is NetworkIsolationMode.InternetOnly or NetworkIsolationMode.StandardNat;
+        if (currentIsNat != nextIsNat)
+        {
+            return false;
+        }
+
+        if (current.Mode == NetworkIsolationMode.Transparent
+            && !string.Equals(
+                current.ExternalAdapterName?.Trim() ?? string.Empty,
+                next.ExternalAdapterName?.Trim() ?? string.Empty,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool HasSavedStateIncompatibleConfigChange(SandboxProfile existing, SandboxProfile incoming)
+    {
+        if (existing.Resources.ProcessorCount != incoming.Resources.ProcessorCount
+            || existing.Resources.MemoryLimitMb != incoming.Resources.MemoryLimitMb
+            || existing.Resources.AllowMemoryOvercommit != incoming.Resources.AllowMemoryOvercommit
+            || existing.Resources.EnableColdDiscardHint != incoming.Resources.EnableColdDiscardHint)
+        {
+            return true;
+        }
+
+        if (existing.Gpu != incoming.Gpu)
+        {
+            return true;
+        }
+
+        return !AreNetworkConfigsEqual(existing.Network, incoming.Network);
+    }
+
+    private static bool AreNetworkConfigsEqual(NetworkProfileConfig left, NetworkProfileConfig right)
+    {
+        return left.Mode == right.Mode
+            && string.Equals(
+                left.ExternalAdapterName?.Trim() ?? string.Empty,
+                right.ExternalAdapterName?.Trim() ?? string.Empty,
+                StringComparison.OrdinalIgnoreCase)
+            && AreWhitelistRulesEqual(left.WhitelistRules, right.WhitelistRules)
+            && ArePortMappingsEqual(left.PortMappings, right.PortMappings);
+    }
+
+    private static bool AreWhitelistRulesEqual(
+        IReadOnlyList<NetworkWhitelistRule>? left,
+        IReadOnlyList<NetworkWhitelistRule>? right)
+    {
+        int leftCount = left?.Count ?? 0;
+        int rightCount = right?.Count ?? 0;
+        if (leftCount != rightCount)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < leftCount; i++)
+        {
+            if (left![i] != right![i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool ArePortMappingsEqual(
+        IReadOnlyList<PortMappingRule>? left,
+        IReadOnlyList<PortMappingRule>? right)
+    {
+        int leftCount = left?.Count ?? 0;
+        int rightCount = right?.Count ?? 0;
+        if (leftCount != rightCount)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < leftCount; i++)
+        {
+            if (left![i] != right![i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AreSingleCopyRulesEqual(
+        IReadOnlyList<SharedFolderRule> left,
+        IReadOnlyList<SharedFolderRule> right)
+    {
+        List<SharedFolderRule> leftSingle = [];
+        for (int i = 0; i < left.Count; i++)
+        {
+            if (left[i].UseSingleCopy)
+            {
+                leftSingle.Add(left[i]);
+            }
+        }
+
+        List<SharedFolderRule> rightSingle = [];
+        for (int i = 0; i < right.Count; i++)
+        {
+            if (right[i].UseSingleCopy)
+            {
+                rightSingle.Add(right[i]);
+            }
+        }
+
+        if (leftSingle.Count != rightSingle.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < leftSingle.Count; i++)
+        {
+            if (leftSingle[i] != rightSingle[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool ContainsMatchingRule(List<SharedFolderRule> rules, ActivePlan9Mount mount)
+    {
+        string normalizedMountHost = NormalizePathForCompare(mount.HostPath);
+        string normalizedMountGuest = mount.GuestMountPoint.Trim();
+
+        for (int i = 0; i < rules.Count; i++)
+        {
+            SharedFolderRule rule = rules[i];
+            HcsPlan9Share planned = HcsComputeManager.CreatePlan9Share(rule, SandvisorConstants.Plan9Port);
+            string guestPoint = SandboxRuntimeCoordinator.ResolveGuestMountPoint(rule, planned);
+            if (string.Equals(NormalizePathForCompare(rule.HostPath), normalizedMountHost, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(guestPoint, normalizedMountGuest, StringComparison.OrdinalIgnoreCase)
+                && rule.ReadOnly == mount.ReadOnly)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsMatchingMount(IReadOnlyList<ActivePlan9Mount> mounts, SharedFolderRule rule)
+    {
+        string normalizedRuleHost = NormalizePathForCompare(rule.HostPath);
+        HcsPlan9Share planned = HcsComputeManager.CreatePlan9Share(rule, SandvisorConstants.Plan9Port);
+        string ruleGuestPoint = SandboxRuntimeCoordinator.ResolveGuestMountPoint(rule, planned);
+
+        for (int i = 0; i < mounts.Count; i++)
+        {
+            ActivePlan9Mount mount = mounts[i];
+            if (string.Equals(NormalizePathForCompare(mount.HostPath), normalizedRuleHost, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(mount.GuestMountPoint.Trim(), ruleGuestPoint, StringComparison.OrdinalIgnoreCase)
+                && mount.ReadOnly == rule.ReadOnly)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string NormalizePathForCompare(string rawPath)
+    {
+        string trimmed = rawPath.Trim().Trim('"');
+        return string.IsNullOrWhiteSpace(trimmed)
+            ? string.Empty
+            : Path.TrimEndingDirectorySeparator(Path.GetFullPath(trimmed));
+    }
+
+    private static int FindPathIndex(IReadOnlyList<string> chain, string fullPath)
+    {
+        for (int i = 0; i < chain.Count; i++)
+        {
+            if (string.Equals(chain[i], fullPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static BaseImageRecord? FindBaseImage(SandvisorStateDocument state, string baseImageId)
+    {
+        for (int i = 0; i < state.BaseImages.Count; i++)
+        {
+            if (string.Equals(state.BaseImages[i].Id, baseImageId, StringComparison.OrdinalIgnoreCase))
+            {
+                return state.BaseImages[i];
+            }
+        }
+
+        return null;
+    }
+
+    private static SoftwareTemplateRecord? FindTemplate(SandvisorStateDocument state, string templateId)
+    {
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            if (string.Equals(state.Templates[i].Id, templateId, StringComparison.OrdinalIgnoreCase))
+            {
+                return state.Templates[i];
+            }
+        }
+
+        return null;
+    }
+
+    private static SoftwareTemplateRecord? ResolveTemplate(SandvisorStateDocument state, string? requestedTemplateId)
+    {
+        if (!string.IsNullOrWhiteSpace(requestedTemplateId))
+        {
+            return FindTemplate(state, requestedTemplateId);
+        }
+
+        if (!string.IsNullOrWhiteSpace(state.Settings.DefaultTemplateId))
+        {
+            SoftwareTemplateRecord? defaultTemplate = FindTemplate(state, state.Settings.DefaultTemplateId);
+            if (defaultTemplate is not null && defaultTemplate.IsSealedReadOnly)
+            {
+                return defaultTemplate;
+            }
+        }
+
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            if (state.Templates[i].IsSealedReadOnly)
+            {
+                return state.Templates[i];
+            }
+        }
+
+        return null;
+    }
+
+    private static SandboxProfile? FindSandbox(SandvisorStateDocument state, string sandboxId)
+    {
+        for (int i = 0; i < state.Sandboxes.Count; i++)
+        {
+            if (string.Equals(state.Sandboxes[i].Id, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                return state.Sandboxes[i];
+            }
+        }
+
+        return null;
+    }
+}

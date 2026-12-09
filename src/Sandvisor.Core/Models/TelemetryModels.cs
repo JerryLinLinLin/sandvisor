@@ -1,0 +1,176 @@
+namespace Sandvisor.Core.Models;
+
+public enum TelemetrySource
+{
+    LiveKernel = 0,
+    HostNetwork = 1,
+    DiskDiff = 2,
+}
+
+public enum TelemetryPageTab
+{
+    ProcessTree = 0,
+    Artifacts = 1,
+    Files = 2,
+    Registry = 3,
+    Network = 4,
+}
+
+public sealed record TelemetryProcessRecord(
+    int ProcessId,
+    int ParentProcessId,
+    string ImageName,
+    string? ImagePath,
+    string? CommandLine,
+    DateTimeOffset StartedAtUtc,
+    DateTimeOffset? ExitedAtUtc = null,
+    int? ExitCode = null,
+    bool IsAlive = true,
+    bool IsTrackedRoot = false,
+    TelemetrySource Source = TelemetrySource.LiveKernel,
+    ulong ProcessStartKey = 0,
+    ulong ParentProcessStartKey = 0,
+    int CreatorProcessId = 0,
+    string? CreationMethod = null);
+
+public sealed record TelemetryArtifactRecord(
+    string ItemKey,
+    string FileName,
+    string NormalizedPath,
+    string InitialAction,
+    long FirstSequence,
+    long LatestSequence,
+    DateTimeOffset LastWriteUtc,
+    long SizeBytes,
+    string? Sha256,
+    string? ProcessName,
+    int ProcessId,
+    bool CanExtract,
+    TelemetrySource Source,
+    bool IsFromDiskScan);
+
+public sealed record TelemetryFileEvent(
+    long Sequence,
+    DateTimeOffset TimestampUtc,
+    string Action,
+    string Path,
+    string? ProcessName,
+    int ProcessId,
+    long SizeBytes = 0,
+    string? Sha256 = null,
+    bool CanExtract = false,
+    TelemetrySource Source = TelemetrySource.LiveKernel);
+
+public sealed record TelemetryRegistryEvent(
+    long Sequence,
+    DateTimeOffset TimestampUtc,
+    string Action,
+    string KeyPath,
+    string? ValueName,
+    string? ValueData,
+    string? ProcessName,
+    int ProcessId,
+    bool IsPersistence = false,
+    TelemetrySource Source = TelemetrySource.LiveKernel);
+
+public sealed record TelemetryNetworkEvent(
+    long Sequence,
+    DateTimeOffset TimestampUtc,
+    string Protocol,
+    string RemoteEndpoint,
+    string? DomainName,
+    ushort RemotePort,
+    string? ProcessName,
+    int ProcessId,
+    bool IsBlocked = false,
+    long BytesSent = 0,
+    TelemetrySource Source = TelemetrySource.LiveKernel);
+
+public sealed record SandboxTelemetrySnapshot(
+    string SandboxId,
+    string SandboxName,
+    bool IsRunning,
+    bool CanOfflineScan,
+    bool HasOfflineScan,
+    DateTimeOffset? LastOfflineScanUtc,
+    IReadOnlyList<TelemetryProcessRecord> Processes,
+    IReadOnlyList<TelemetryFileEvent> Files,
+    IReadOnlyList<TelemetryRegistryEvent> Registry,
+    IReadOnlyList<TelemetryNetworkEvent> Network,
+    long LastSequence,
+    IReadOnlyList<TelemetryArtifactRecord>? OfflineArtifacts = null,
+    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
+    long DatabaseSizeBytes = 0,
+    bool IsMonitoringEnabled = true);
+
+public sealed record TelemetrySummaryResponse(
+    string SandboxId,
+    string SandboxName,
+    bool IsRunning,
+    bool IsMonitoringEnabled,
+    bool CanOfflineScan,
+    bool HasOfflineScan,
+    DateTimeOffset? LastOfflineScanUtc,
+    long LastSequence,
+    long DatabaseSizeBytes,
+    int ProcessCount,
+    int ArtifactCount,
+    int FileCount,
+    int RegistryCount,
+    int NetworkCount,
+    bool HasExtractableArtifacts,
+    IReadOnlyList<TelemetryProcessRecord> GraphProcesses,
+    IReadOnlyList<TelemetryFileEvent> GraphFiles,
+    IReadOnlyList<TelemetryRegistryEvent> GraphRegistry,
+    IReadOnlyList<TelemetryNetworkEvent> GraphNetwork,
+    IReadOnlyDictionary<int, string>? GraphProcessImagePathsByPid = null,
+    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null);
+
+public sealed record TelemetryPageQueryRequest(
+    string SandboxId,
+    TelemetryPageTab Tab,
+    int Page = 1,
+    int PageSize = 50,
+    string? SearchText = null,
+    string? FilterKey = null,
+    string? SortColumn = null,
+    bool SortDescending = false,
+    string? LocateItemKey = null,
+    bool IncludeIcons = true,
+    TelemetryFilterGroup? FilterGroup = null);
+
+public sealed record TelemetryPageResponse(
+    string SandboxId,
+    TelemetryPageTab Tab,
+    int Page,
+    int PageSize,
+    int TotalCount,
+    int TotalPages,
+    long LastSequence,
+    int? LocatedRowIndexOnPage = null,
+    IReadOnlyList<TelemetryProcessRecord>? Processes = null,
+    IReadOnlyList<int>? ProcessDepths = null,
+    IReadOnlyList<TelemetryArtifactRecord>? Artifacts = null,
+    IReadOnlyList<TelemetryFileEvent>? Files = null,
+    IReadOnlyList<TelemetryRegistryEvent>? Registry = null,
+    IReadOnlyList<TelemetryNetworkEvent>? Network = null,
+    IReadOnlyDictionary<int, string>? ProcessImagePathsByPid = null,
+    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null);
+
+public sealed record GuestTelemetryBatch(
+    long LastSequence,
+    IReadOnlyList<TelemetryProcessRecord> Processes,
+    IReadOnlyList<TelemetryFileEvent> Files,
+    IReadOnlyList<TelemetryRegistryEvent> Registry,
+    IReadOnlyList<TelemetryNetworkEvent> Network,
+    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null);
+
+public sealed record ExtractArtifactsRequest(
+    string SandboxId,
+    IReadOnlyList<string>? GuestPaths = null,
+    string? OutputZipPath = null);
+
+public sealed record DumpProcessMemoryRequest(
+    string SandboxId,
+    int ProcessId,
+    string? OutputFilePath = null);

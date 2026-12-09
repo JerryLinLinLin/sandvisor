@@ -1,0 +1,375 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Markup.Xaml;
+using Avalonia.Platform;
+using Avalonia.Styling;
+using Avalonia.Threading;
+using Sandvisor.App.Rail;
+using Sandvisor.App.Services;
+using Sandvisor.App.ViewModels;
+using Sandvisor.App.Views;
+
+namespace Sandvisor.App;
+
+public enum AppThemeMode
+{
+    System = 0,
+    Light = 1,
+    Dark = 2,
+}
+
+public sealed partial class App : Application, IDisposable
+{
+    private static SingleInstanceActivationServer? s_activationServer;
+
+    private readonly ISandvisorBackendClient? _injectedBackend;
+    private readonly IRailSessionController? _injectedRailController;
+    private readonly bool _enableBackgroundPolling;
+
+    private IClassicDesktopStyleApplicationLifetime? _desktopLifetime;
+    private MainWindow? _mainWindow;
+    private Win32TrayIcon? _trayIcon;
+    private TrayMenuWindow? _trayMenuWindow;
+    private bool _activationHandlerAttached;
+
+    public static Func<ISandvisorBackendClient>? BackendClientFactory { get; set; }
+
+    public static Func<IRailSessionController>? RailControllerFactory { get; set; }
+
+    public static MainViewModel? CurrentMainViewModel { get; private set; }
+
+    public App()
+        : this(backendClient: null, railController: null, enableBackgroundPolling: true)
+    {
+    }
+
+    public App(
+        ISandvisorBackendClient? backendClient,
+        IRailSessionController? railController = null,
+        bool enableBackgroundPolling = true)
+    {
+        _injectedBackend = backendClient;
+        _injectedRailController = railController;
+        _enableBackgroundPolling = enableBackgroundPolling;
+    }
+
+    public static void AttachActivationServer(SingleInstanceActivationServer server)
+    {
+        s_activationServer = server;
+        if (Current is App app && app._mainWindow is not null && !app._activationHandlerAttached)
+        {
+            app._activationHandlerAttached = true;
+            server.AttachHandler(app.OnExternalActivationReceived);
+        }
+    }
+
+    public static void DetachActivationServer(SingleInstanceActivationServer server)
+    {
+        if (Current is App app && app._activationHandlerAttached)
+        {
+            app._activationHandlerAttached = false;
+            server.DetachHandler(app.OnExternalActivationReceived);
+        }
+
+        if (ReferenceEquals(s_activationServer, server))
+        {
+            s_activationServer = null;
+        }
+    }
+
+    public static void ApplyThemeMode(AppThemeMode mode)
+    {
+        if (Current is App app)
+        {
+            app.RequestedThemeVariant = mode switch
+            {
+                AppThemeMode.Light => ThemeVariant.Light,
+                AppThemeMode.Dark => ThemeVariant.Dark,
+                _ => ThemeVariant.Default,
+            };
+        }
+    }
+
+    public override void Initialize()
+    {
+        AvaloniaXamlLoader.Load(this);
+    }
+
+    public override void OnFrameworkInitializationCompleted()
+    {
+        if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+        {
+            _desktopLifetime = desktop;
+            desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+
+            ISandvisorBackendClient? backend = _injectedBackend ?? BackendClientFactory?.Invoke();
+            IRailSessionController? rail = _injectedRailController ?? RailControllerFactory?.Invoke();
+            OutOfProcessRailController? ownedRailController = null;
+            if (rail is null)
+            {
+                ownedRailController = new OutOfProcessRailController();
+                rail = ownedRailController;
+            }
+
+            var mainViewModel = new MainViewModel(backend, rail);
+            CurrentMainViewModel = mainViewModel;
+            mainViewModel.RequestRestoreWindow += OnRequestRestoreWindow;
+
+            IReadOnlyList<string> args = desktop.Args is { Length: > 0 } ? desktop.Args : [];
+            _mainWindow = new MainWindow(
+                mainViewModel,
+                args,
+                ownsViewModel: true,
+                enableBackgroundPolling: _enableBackgroundPolling)
+            {
+                HideToTrayOnClose = true,
+            };
+
+            InitializeTrayIcon();
+
+            if (ShouldStartSilentlyInTray(args))
+            {
+                _ = _mainWindow.InitializeAsync();
+            }
+            else
+            {
+                desktop.MainWindow = _mainWindow;
+            }
+
+            if (s_activationServer is not null && !_activationHandlerAttached)
+            {
+                _activationHandlerAttached = true;
+                s_activationServer.AttachHandler(OnExternalActivationReceived);
+            }
+
+            desktop.Exit += (_, _) =>
+            {
+                mainViewModel.RequestRestoreWindow -= OnRequestRestoreWindow;
+
+                if (s_activationServer is not null && _activationHandlerAttached)
+                {
+                    _activationHandlerAttached = false;
+                    s_activationServer.DetachHandler(OnExternalActivationReceived);
+                }
+
+                DisposeTrayIcon();
+                _mainWindow?.CleanupOnShutdown();
+                ownedRailController?.Dispose();
+
+                if (ReferenceEquals(CurrentMainViewModel, mainViewModel))
+                {
+                    CurrentMainViewModel = null;
+                }
+
+                _mainWindow = null;
+                _desktopLifetime = null;
+            };
+        }
+
+        base.OnFrameworkInitializationCompleted();
+    }
+
+    public void Dispose()
+    {
+        DisposeTrayIcon();
+    }
+
+    internal static bool ShouldStartSilentlyInTray(IReadOnlyList<string> args)
+    {
+        bool hasTrayFlag = false;
+        for (int i = 0; i < args.Count; i++)
+        {
+            string arg = args[i];
+            if (string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase))
+            {
+                hasTrayFlag = true;
+            }
+            else if (string.Equals(arg, "--choose", StringComparison.OrdinalIgnoreCase)
+                || arg.StartsWith("--run-", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return hasTrayFlag;
+    }
+
+    internal static bool IsBackgroundContextMenuActivation(IReadOnlyList<string> args)
+    {
+        if (args.Count == 0)
+        {
+            return false;
+        }
+
+        bool hasBackgroundRun = false;
+        for (int i = 0; i < args.Count; i++)
+        {
+            string arg = args[i];
+            if (string.Equals(arg, "--choose", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (string.Equals(arg, "--run-ephemeral", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--run-persistent", StringComparison.OrdinalIgnoreCase))
+            {
+                hasBackgroundRun = true;
+                i++;
+            }
+        }
+
+        return hasBackgroundRun;
+    }
+
+    private void InitializeTrayIcon()
+    {
+        _trayIcon = new Win32TrayIcon(
+            "Sandvisor",
+            () => AssetLoader.Open(new Uri("avares://Sandvisor.App/Assets/sandvisor.ico")));
+        _trayIcon.LeftClicked += OnTrayIconLeftClicked;
+        _trayIcon.RightClicked += OnTrayIconRightClicked;
+    }
+
+    private void DisposeTrayIcon()
+    {
+        if (_trayIcon is not null)
+        {
+            _trayIcon.LeftClicked -= OnTrayIconLeftClicked;
+            _trayIcon.RightClicked -= OnTrayIconRightClicked;
+            _trayIcon.Dispose();
+            _trayIcon = null;
+        }
+
+        if (_trayMenuWindow is not null)
+        {
+            _trayMenuWindow.OpenRequested -= OnTrayOpenRequested;
+            _trayMenuWindow.ExitRequested -= OnTrayExitRequested;
+            _trayMenuWindow.AllowClose = true;
+            _trayMenuWindow.Close();
+            _trayMenuWindow = null;
+        }
+    }
+
+    private void RestoreMainWindow()
+    {
+        if (_mainWindow is null)
+        {
+            return;
+        }
+
+        if (_trayMenuWindow is { IsVisible: true })
+        {
+            _trayMenuWindow.Hide();
+        }
+
+        if (_desktopLifetime is not null && _desktopLifetime.MainWindow is null)
+        {
+            _desktopLifetime.MainWindow = _mainWindow;
+        }
+
+        _mainWindow.RestoreFromTray();
+    }
+
+    private void OnRequestRestoreWindow()
+    {
+        if (_mainWindow is null)
+        {
+            return;
+        }
+
+        if (!_mainWindow.IsVisible || _mainWindow.WindowState == WindowState.Minimized)
+        {
+            RestoreMainWindow();
+        }
+        else
+        {
+            _mainWindow.Activate();
+        }
+    }
+
+    private void OnTrayIconLeftClicked()
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            RestoreMainWindow();
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(RestoreMainWindow);
+        }
+    }
+
+    private void OnTrayIconRightClicked(int screenX, int screenY)
+    {
+        void ShowMenu()
+        {
+            if (_trayMenuWindow is null)
+            {
+                _trayMenuWindow = new TrayMenuWindow();
+                _trayMenuWindow.OpenRequested += OnTrayOpenRequested;
+                _trayMenuWindow.ExitRequested += OnTrayExitRequested;
+            }
+
+            _trayMenuWindow.ShowAt(screenX, screenY);
+        }
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            ShowMenu();
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(ShowMenu);
+        }
+    }
+
+    private void OnTrayOpenRequested()
+    {
+        RestoreMainWindow();
+    }
+
+    private void OnTrayExitRequested()
+    {
+        if (_mainWindow is not null)
+        {
+            _mainWindow.AllowExit = true;
+        }
+
+        DisposeTrayIcon();
+        _desktopLifetime?.Shutdown();
+    }
+
+    private void OnExternalActivationReceived(IReadOnlyList<string> args)
+    {
+        Dispatcher.UIThread.Post(() => _ = HandleExternalActivationAsync(args));
+    }
+
+    private async Task HandleExternalActivationAsync(IReadOnlyList<string> args)
+    {
+        if (_mainWindow is null)
+        {
+            return;
+        }
+
+        if (IsBackgroundContextMenuActivation(args))
+        {
+            await _mainWindow.WaitForStateReadyAsync();
+            await _mainWindow.ViewModel.HandleStartupArgumentsAsync(args);
+            return;
+        }
+
+        if (ShouldStartSilentlyInTray(args))
+        {
+            return;
+        }
+
+        RestoreMainWindow();
+
+        if (args.Count > 0)
+        {
+            await _mainWindow.WaitForStateReadyAsync();
+            await _mainWindow.ViewModel.HandleStartupArgumentsAsync(args);
+        }
+    }
+}

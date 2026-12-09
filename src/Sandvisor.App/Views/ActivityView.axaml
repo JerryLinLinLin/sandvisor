@@ -1,0 +1,316 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.ActivityView"
+             x:DataType="vm:ActivityViewModel">
+
+  <Grid ColumnDefinitions="*,Auto"
+        VerticalAlignment="Stretch"
+        HorizontalAlignment="Stretch">
+    <!-- LEFT: ACTIVITY TIMELINE LIST (INDEPENDENT SCROLL) -->
+    <ScrollViewer Grid.Column="0"
+                  HorizontalScrollBarVisibility="Disabled"
+                  VerticalScrollBarVisibility="Auto">
+      <Border Padding="32,26,32,32">
+        <StackPanel Spacing="16">
+          <!-- TOOLBAR: FILTER SEGMENTED CONTROL + ACTIONS -->
+          <Grid ColumnDefinitions="Auto,*,Auto">
+            <Border Grid.Column="0" Classes="SegTrack">
+              <StackPanel Orientation="Horizontal" Spacing="2">
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsFilterAll}"
+                        Command="{Binding SetFilterAllCommand}"
+                        Content="{Binding ActivityFilterAll, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsFilterInProgress}"
+                        Command="{Binding SetFilterInProgressCommand}"
+                        Content="{Binding ActivityFilterActive, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsFilterIssues}"
+                        Command="{Binding SetFilterIssuesCommand}"
+                        Content="{Binding ActivityFilterIssues, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+            </Border>
+
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <Button Classes="IconBtn"
+                      Click="OnCopyLogClick"
+                      IsEnabled="{Binding HasEntries}"
+                      ToolTip.Tip="{Binding ActivityCopy, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Copy" IconSize="15" />
+              </Button>
+              <Button Classes="IconBtn"
+                      Command="{Binding RefreshCommand}"
+                      ToolTip.Tip="{Binding CommonRefresh, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Refresh" IconSize="15" />
+              </Button>
+              <Button Classes="BtnQuiet"
+                      Command="{Binding ClearCommand}"
+                      Content="{Binding ActivityClear, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+          </Grid>
+
+          <!-- EMPTY STATE -->
+          <TextBlock Text="{Binding ActivityEmpty, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="13"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     TextWrapping="Wrap"
+                     Padding="4,24"
+                     IsVisible="{Binding HasNoEntries}" />
+
+          <!-- ICON-LED ACTIVITY FEED -->
+          <Border Classes="FlatListHeader" IsVisible="{Binding HasEntries}">
+            <ItemsControl ItemsSource="{Binding VisibleEntries}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:ActivityTimelineItemViewModel">
+                  <Border Classes="FlatRow ActivityRow"
+                          Classes.Selected="{Binding IsSelected}"
+                          PointerPressed="OnActivityRowPointerPressed">
+                    <Grid ColumnDefinitions="36,*,Auto">
+                      <!-- Col 0: Category Icon Badge -->
+                      <Border Grid.Column="0"
+                              Classes="ActivityIconBox"
+                              Classes.Active="{Binding IsIconActive}"
+                              Classes.Error="{Binding IsIconError}"
+                              Classes.Warn="{Binding IsIconWarn}"
+                              HorizontalAlignment="Left"
+                              VerticalAlignment="Center"
+                              ToolTip.Tip="{Binding CategoryLabel}">
+                        <controls:SvgIcon Kind="{Binding CategoryIcon}"
+                                          IconSize="14"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center" />
+                      </Border>
+
+                      <!-- Col 1: Title (+ Pulsing Dot ONLY When In Progress) + Quiet Detail -->
+                      <StackPanel Grid.Column="1"
+                                  Spacing="2"
+                                  Margin="4,0,16,0"
+                                  VerticalAlignment="Center">
+                        <Grid ColumnDefinitions="Auto,*">
+                          <Panel Grid.Column="0"
+                                 Width="15"
+                                 Height="15"
+                                 Margin="0,2,7,0"
+                                 VerticalAlignment="Top"
+                                 IsVisible="{Binding IsInProgress}">
+                            <Ellipse Classes="StatusPulseRing" />
+                            <Ellipse Classes="StatusDot Blue" />
+                          </Panel>
+                          <TextBlock Grid.Column="1"
+                                     Text="{Binding Title}"
+                                     FontSize="13.5"
+                                     FontWeight="Medium"
+                                     TextWrapping="Wrap"
+                                     VerticalAlignment="Center" />
+                        </Grid>
+
+                        <TextBlock Text="{Binding Detail}"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource InkMutedBrush}"
+                                   TextWrapping="Wrap"
+                                   IsVisible="{Binding HasDetail}" />
+                      </StackPanel>
+
+                      <!-- Col 2: Right-Aligned Monospace Timestamp -->
+                      <TextBlock Grid.Column="2"
+                                 Text="{Binding LocalTimeText}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11.5"
+                                 Foreground="{DynamicResource InkMutedBrush}"
+                                 VerticalAlignment="Center" />
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Border>
+        </StackPanel>
+      </Border>
+    </ScrollViewer>
+
+    <!-- RIGHT: 1/3 EVENT DETAIL DRAWER (360px, EDGE-TO-EDGE) -->
+    <Border x:Name="ActivityDetailDrawer"
+            Grid.Column="1"
+            Width="360"
+            Classes="ActivityDrawer"
+            IsVisible="{Binding HasSelectedEntry}"
+            Background="{DynamicResource MainBgBrush}"
+            BorderBrush="{DynamicResource LineBrush}"
+            BorderThickness="1,0,0,0"
+            BoxShadow="{DynamicResource DrawerShadow}"
+            VerticalAlignment="Stretch">
+      <Grid RowDefinitions="Auto,*">
+        <!-- Drawer Header -->
+        <Border Grid.Row="0"
+                Padding="20,16,14,14"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0"
+                        Orientation="Horizontal"
+                        Spacing="10"
+                        VerticalAlignment="Center">
+              <Border Classes="ActivityIconBox"
+                      Classes.Active="{Binding SelectedEntry.IsIconActive, FallbackValue=False}"
+                      Classes.Error="{Binding SelectedEntry.IsIconError, FallbackValue=False}"
+                      Classes.Warn="{Binding SelectedEntry.IsIconWarn, FallbackValue=False}"
+                      VerticalAlignment="Center">
+                <controls:SvgIcon Kind="{Binding SelectedEntry.CategoryIcon, FallbackValue=Info}"
+                                  IconSize="14"
+                                  HorizontalAlignment="Center"
+                                  VerticalAlignment="Center" />
+              </Border>
+              <TextBlock Text="{Binding ActivityDetailTitle, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="14.5"
+                         FontWeight="SemiBold"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="1"
+                        Orientation="Horizontal"
+                        Spacing="4"
+                        VerticalAlignment="Center">
+              <Button Classes="IconBtn"
+                      Command="{Binding CopySelectedDetailCommand}"
+                      ToolTip.Tip="{Binding ActivityDetailCopyTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Copy" IconSize="15" />
+              </Button>
+              <Button Classes="IconBtn"
+                      Command="{Binding CloseDetailDrawerCommand}"
+                      ToolTip.Tip="{Binding ActivityDetailCloseTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Close" IconSize="15" />
+              </Button>
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- Drawer Body -->
+        <ScrollViewer Grid.Row="1"
+                      HorizontalScrollBarVisibility="Disabled"
+                      VerticalScrollBarVisibility="Auto">
+          <StackPanel Spacing="16" Margin="20,18,20,24">
+            <SelectableTextBlock Text="{Binding SelectedEntry.Title, FallbackValue=''}"
+                                 FontSize="15"
+                                 FontWeight="SemiBold"
+                                 TextWrapping="Wrap" />
+
+            <!-- Structured Metadata Key-Value List -->
+            <Border Classes="FlatListHeader">
+              <StackPanel Spacing="0">
+                <Border BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="0,9">
+                  <Grid ColumnDefinitions="84,*">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropSub"
+                               Text="{Binding ActivityDetailTimeLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <SelectableTextBlock Grid.Column="1"
+                                         Text="{Binding SelectedEntry.FullTimestampText, FallbackValue=''}"
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="12"
+                                         Foreground="{DynamicResource InkBrush}"
+                                         VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+
+                <Border BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="0,9">
+                  <Grid ColumnDefinitions="84,*">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropSub"
+                               Text="{Binding ActivityDetailCategoryLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding SelectedEntry.CategoryLabel, FallbackValue=''}"
+                               FontSize="12.5"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+
+                <Border BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="0,9">
+                  <Grid ColumnDefinitions="84,*">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropSub"
+                               Text="{Binding ActivityDetailSeverityLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1"
+                                Orientation="Horizontal"
+                                Spacing="7"
+                                VerticalAlignment="Center">
+                      <Ellipse Classes="StatusDot"
+                               Classes.On="{Binding SelectedEntry.IsDotGreen, FallbackValue=False}"
+                               Classes.Blue="{Binding SelectedEntry.IsDotBlue, FallbackValue=False}"
+                               Classes.Warn="{Binding SelectedEntry.IsDotWarn, FallbackValue=False}"
+                               Classes.Danger="{Binding SelectedEntry.IsDotDanger, FallbackValue=False}"
+                               Classes.Off="{Binding SelectedEntry.IsDotNeutral, FallbackValue=True}" />
+                      <TextBlock Text="{Binding SelectedEntry.SeverityLabel, FallbackValue=''}"
+                                 FontSize="12.5"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Grid>
+                </Border>
+
+                <Border BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="0,9"
+                        IsVisible="{Binding SelectedEntry.HasTargetId, FallbackValue=False}">
+                  <Grid ColumnDefinitions="84,*">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropSub"
+                               Text="{Binding ActivityDetailTargetLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <SelectableTextBlock Grid.Column="1"
+                                         Text="{Binding SelectedEntry.TargetId, FallbackValue=''}"
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="12"
+                                         Foreground="{DynamicResource InkBrush}"
+                                         TextWrapping="Wrap"
+                                         VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+              </StackPanel>
+            </Border>
+
+            <!-- Summary Detail -->
+            <StackPanel Spacing="6"
+                        IsVisible="{Binding SelectedEntry.HasDetail, FallbackValue=False}">
+              <TextBlock Classes="SecTitle"
+                         Text="{Binding ActivityDetailSummaryLabel, Source={x:Static loc:Loc.Instance}}" />
+              <SelectableTextBlock Text="{Binding SelectedEntry.Detail, FallbackValue=''}"
+                                   FontSize="13"
+                                   LineHeight="20"
+                                   Foreground="{DynamicResource InkSecondaryBrush}"
+                                   TextWrapping="Wrap" />
+            </StackPanel>
+
+            <!-- Monospace Diagnostic Trace -->
+            <StackPanel Spacing="6"
+                        IsVisible="{Binding SelectedEntry.HasDiagnosticTrace, FallbackValue=False}">
+              <TextBlock Classes="SecTitle"
+                         Text="{Binding ActivityDetailDiagnosticLabel, Source={x:Static loc:Loc.Instance}}" />
+              <Border Background="{DynamicResource SubtleBgBrush}"
+                      BorderBrush="{DynamicResource LineBrush}"
+                      BorderThickness="1"
+                      CornerRadius="8"
+                      Padding="12,10">
+                <SelectableTextBlock Text="{Binding SelectedEntry.DiagnosticTrace, FallbackValue=''}"
+                                     FontFamily="{StaticResource MonoFontFamily}"
+                                     FontSize="11.5"
+                                     LineHeight="17"
+                                     Foreground="{DynamicResource InkSecondaryBrush}"
+                                     TextWrapping="Wrap" />
+              </Border>
+            </StackPanel>
+          </StackPanel>
+        </ScrollViewer>
+      </Grid>
+    </Border>
+  </Grid>
+</UserControl>

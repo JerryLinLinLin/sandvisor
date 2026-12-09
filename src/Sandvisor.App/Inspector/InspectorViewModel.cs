@@ -1,0 +1,2536 @@
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.Text;
+using Avalonia;
+using Avalonia.Threading;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using Sandvisor.App.Controls;
+using Sandvisor.App.Localization;
+using Sandvisor.App.Services;
+using Sandvisor.Core.Models;
+
+namespace Sandvisor.App.ViewModels;
+
+public sealed partial class InspectorViewModel : ObservableObject, IDisposable
+{
+    public const int PageSize = 50;
+    public const int ProcessTreePageSize = 200;
+
+    private readonly ISandvisorBackendClient _backend;
+    private readonly Action<string, string, bool> _showToast;
+    private readonly Action<string> _showErrorDialog;
+    private readonly Action? _openSettings;
+    private readonly Action? _openHome;
+    private readonly Action<string>? _openSelectedSandboxGeneral;
+    private readonly ProcessIconCache _iconCache = new();
+    private readonly Dictionary<int, string> _processImagePathsByPid = [];
+
+    private TelemetrySummaryResponse? _summary;
+    private object? _selectedDetailSourceRecord;
+    private string? _highlightedRowKey;
+    private string? _loadedPageSandboxId;
+    private InspectorTab? _loadedPageTab;
+    private long _loadedPageSequence = -1;
+    private bool _graphDirty;
+    private bool _suppressSelectionFetch;
+    private bool _suppressTableQuery;
+    private bool _suppressTabSwitchQuery;
+    private bool _preserveHighlightOnTabChange;
+    private bool _processExplicitSort;
+    private bool _disposed;
+    private int _inFlightLocateQueries;
+
+    private CancellationTokenSource? _pageQueryCts;
+    private CancellationTokenSource? _searchDebounceCts;
+    private Task _activePageQueryTask = Task.CompletedTask;
+
+    private int _processPage = 1;
+    private int _processTotalCount;
+    private int _processTotalPages = 1;
+
+    private int _artifactPage = 1;
+    private int _artifactTotalCount;
+    private int _artifactTotalPages = 1;
+
+    private int _filePage = 1;
+    private int _fileTotalCount;
+    private int _fileTotalPages = 1;
+
+    private int _registryPage = 1;
+    private int _registryTotalCount;
+    private int _registryTotalPages = 1;
+
+    private int _networkPage = 1;
+    private int _networkTotalCount;
+    private int _networkTotalPages = 1;
+
+    public InspectorViewModel(
+        ISandvisorBackendClient backend,
+        Action<string, string, bool> showToast,
+        Action<string> showErrorDialog,
+        Action? openSettings = null,
+        Action? openHome = null,
+        Action<string>? openSelectedSandboxGeneral = null)
+    {
+        _backend = backend;
+        _showToast = showToast;
+        _showErrorDialog = showErrorDialog;
+        _openSettings = openSettings;
+        _openHome = openHome;
+        _openSelectedSandboxGeneral = openSelectedSandboxGeneral;
+
+        ProcessColumns = new InspectorTableColumnWidths(
+            new InspectorColumnSpec(96, 78, 0),
+            new InspectorColumnSpec(280, 180, 2.2),
+            new InspectorColumnSpec(114, 86, 0),
+            new InspectorColumnSpec(136, 98, 0),
+            new InspectorColumnSpec(92, 68, 0));
+
+        ArtifactColumns = new InspectorTableColumnWidths(
+            new InspectorColumnSpec(185, 120, 1.5),
+            new InspectorColumnSpec(250, 140, 1.8),
+            new InspectorColumnSpec(155, 110, 1.1),
+            new InspectorColumnSpec(98, 78, 0),
+            new InspectorColumnSpec(76, 62, 0),
+            new InspectorColumnSpec(102, 84, 0));
+
+        FileColumns = new InspectorTableColumnWidths(
+            new InspectorColumnSpec(48, 38, 0),
+            new InspectorColumnSpec(70, 58, 0),
+            new InspectorColumnSpec(98, 82, 0),
+            new InspectorColumnSpec(300, 150, 2.5),
+            new InspectorColumnSpec(160, 110, 1.2),
+            new InspectorColumnSpec(98, 78, 0));
+
+        RegistryColumns = new InspectorTableColumnWidths(
+            new InspectorColumnSpec(54, 40, 0),
+            new InspectorColumnSpec(74, 58, 0),
+            new InspectorColumnSpec(114, 88, 0),
+            new InspectorColumnSpec(330, 150, 2.4),
+            new InspectorColumnSpec(160, 110, 1.1));
+
+        NetworkColumns = new InspectorTableColumnWidths(
+            new InspectorColumnSpec(54, 40, 0),
+            new InspectorColumnSpec(74, 58, 0),
+            new InspectorColumnSpec(102, 84, 0),
+            new InspectorColumnSpec(270, 140, 2.0),
+            new InspectorColumnSpec(160, 110, 1.1),
+            new InspectorColumnSpec(110, 86, 0));
+
+        SelectedTab = InspectorTab.Graph;
+        GraphModel = BehaviorGraphModel.Empty;
+        GraphZoomScale = 1.0;
+        ShowGraphProcesses = true;
+        ShowGraphFiles = true;
+        ShowGraphRegistry = true;
+        ShowGraphNetwork = true;
+        IsAnimationEnabled = true;
+        IsMonitoringEnabled = true;
+
+        ProcessSearchText = string.Empty;
+        ArtifactSearchText = string.Empty;
+        FileSearchText = string.Empty;
+        RegistrySearchText = string.Empty;
+        NetworkSearchText = string.Empty;
+
+        ProcessSortColumn = ProcessSortColumn.StartedAt;
+        ArtifactSortColumn = ArtifactSortColumn.Name;
+        FileSortColumn = FileSortColumn.Sequence;
+        RegistrySortColumn = RegistrySortColumn.Sequence;
+        NetworkSortColumn = NetworkSortColumn.Sequence;
+
+        ColumnFilterTitle = string.Empty;
+        ColumnFilterValueText = string.Empty;
+        InitializeFilteringMetadata();
+    }
+
+    internal TimeSpan SearchDebounceDelay { get; set; } = TimeSpan.FromMilliseconds(150);
+
+    public Func<string, Task>? CopyTextToClipboardAsync { get; set; }
+
+    public event Action<InspectorTab, int>? ScrollToTableRowRequested;
+
+    public InspectorTableColumnWidths ProcessColumns { get; }
+
+    public InspectorTableColumnWidths ArtifactColumns { get; }
+
+    public InspectorTableColumnWidths FileColumns { get; }
+
+    public InspectorTableColumnWidths RegistryColumns { get; }
+
+    public InspectorTableColumnWidths NetworkColumns { get; }
+
+    public ObservableCollection<InspectorSandboxOption> Sandboxes { get; } = [];
+
+    public ObservableCollection<InspectorProcessRow> PagedProcesses { get; } = [];
+
+    public ObservableCollection<InspectorArtifactRow> PagedArtifacts { get; } = [];
+
+    public ObservableCollection<InspectorFileRow> PagedFiles { get; } = [];
+
+    public ObservableCollection<InspectorRegistryRow> PagedRegistry { get; } = [];
+
+    public ObservableCollection<InspectorNetworkRow> PagedNetwork { get; } = [];
+
+    public Task WaitForPendingPageQueryAsync() => _activePageQueryTask;
+
+    // ---------- Top Bar & Sandbox Selection ----------
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasSelectedSandbox))]
+    [NotifyPropertyChangedFor(nameof(ShowMonitoringDisabledBanner))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedRunning))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedStopped))]
+    [NotifyPropertyChangedFor(nameof(SelectedStatusLabel))]
+    [NotifyPropertyChangedFor(nameof(CanOfflineScan))]
+    [NotifyPropertyChangedFor(nameof(CanRunOfflineScan))]
+    [NotifyPropertyChangedFor(nameof(OfflineScanTooltip))]
+    [NotifyPropertyChangedFor(nameof(CanExtractAllArtifacts))]
+    [NotifyCanExecuteChangedFor(nameof(ExtractSingleArtifactRowCommand))]
+    public partial InspectorSandboxOption? SelectedSandbox { get; set; }
+
+    public bool HasSandboxes => Sandboxes.Count > 0;
+
+    public bool HasNoSandboxes => Sandboxes.Count == 0;
+
+    public bool HasSelectedSandbox => SelectedSandbox is not null;
+
+    public bool IsSelectedRunning => _summary?.IsRunning ?? SelectedSandbox?.IsRunning ?? false;
+
+    public bool IsSelectedStopped => HasSelectedSandbox && !IsSelectedRunning;
+
+    public string SelectedStatusLabel => IsSelectedRunning
+        ? Loc.Instance.SandboxesStatusRunning
+        : Loc.Instance.SandboxesStatusSaved;
+
+    public bool CanOfflineScan => _summary?.CanOfflineScan ?? SelectedSandbox?.CanOfflineScan ?? false;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRunOfflineScan))]
+    [NotifyPropertyChangedFor(nameof(OfflineScanButtonLabel))]
+    public partial bool IsScanningOffline { get; set; }
+
+    public bool CanRunOfflineScan => SelectedSandbox is not null
+        && !IsSelectedRunning
+        && CanOfflineScan
+        && !IsScanningOffline;
+
+    public string OfflineScanButtonLabel => IsScanningOffline
+        ? Loc.Instance.InspectorOfflineScanning
+        : Loc.Instance.InspectorOfflineScan;
+
+    public string OfflineScanTooltip => IsSelectedRunning
+        ? Loc.Instance.InspectorOfflineScanStopFirstTooltip
+        : !CanOfflineScan
+            ? Loc.Instance.InspectorOfflineScanUnavailableTooltip
+            : Loc.Instance.InspectorOfflineScanTooltip;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanExtractAllArtifacts))]
+    [NotifyPropertyChangedFor(nameof(ExportAllTooltip))]
+    public partial bool HasExtractableFiles { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanExtractAllArtifacts))]
+    [NotifyPropertyChangedFor(nameof(CanExtractSelectedArtifact))]
+    [NotifyCanExecuteChangedFor(nameof(ExtractSingleArtifactRowCommand))]
+    public partial bool IsExtracting { get; set; }
+
+    public bool CanExtractAllArtifacts => SelectedSandbox is not null && HasExtractableFiles && !IsExtracting;
+
+    public string ExportAllTooltip => HasExtractableFiles
+        ? Loc.Instance.InspectorExportAllTooltip
+        : Loc.Instance.InspectorNoExtractableArtifactsTooltip;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanDumpSelectedProcess))]
+    public partial bool IsDumpingMemory { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsMonitoringDisabled))]
+    [NotifyPropertyChangedFor(nameof(ShowMonitoringDisabledBanner))]
+    public partial bool IsMonitoringEnabled { get; set; }
+
+    public bool IsMonitoringDisabled => !IsMonitoringEnabled;
+
+    public bool ShowMonitoringDisabledBanner => HasSelectedSandbox && !IsMonitoringEnabled;
+
+    // ---------- 6 Tabs (EXACT Order: Graph, Process Tree, Artifacts, Files, Registry, Network) ----------
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsTabGraph))]
+    [NotifyPropertyChangedFor(nameof(IsTabProcessTree))]
+    [NotifyPropertyChangedFor(nameof(IsTabArtifacts))]
+    [NotifyPropertyChangedFor(nameof(IsTabFiles))]
+    [NotifyPropertyChangedFor(nameof(IsTabRegistry))]
+    [NotifyPropertyChangedFor(nameof(IsTabNetwork))]
+    [NotifyPropertyChangedFor(nameof(IsTableTabActive))]
+    [NotifyPropertyChangedFor(nameof(CanJumpToSelectedDetailTable))]
+    [NotifyPropertyChangedFor(nameof(ActivePage))]
+    [NotifyPropertyChangedFor(nameof(ActiveTotalPages))]
+    [NotifyPropertyChangedFor(nameof(ActiveTotalCount))]
+    [NotifyPropertyChangedFor(nameof(ActivePageSummaryText))]
+    [NotifyPropertyChangedFor(nameof(ActivePageIndicatorText))]
+    [NotifyPropertyChangedFor(nameof(CanGoPreviousPage))]
+    [NotifyPropertyChangedFor(nameof(CanGoNextPage))]
+    public partial InspectorTab SelectedTab { get; set; }
+
+    public bool IsTabGraph => SelectedTab == InspectorTab.Graph;
+
+    public bool IsTabProcessTree => SelectedTab == InspectorTab.ProcessTree;
+
+    public bool IsTabArtifacts => SelectedTab == InspectorTab.Artifacts;
+
+    public bool IsTabFiles => SelectedTab == InspectorTab.Files;
+
+    public bool IsTabRegistry => SelectedTab == InspectorTab.Registry;
+
+    public bool IsTabNetwork => SelectedTab == InspectorTab.Network;
+
+    public bool IsTableTabActive => !IsTabGraph;
+
+    // ---------- Graph Properties ----------
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasGraphNodes))]
+    [NotifyPropertyChangedFor(nameof(HasNoGraphNodes))]
+    public partial BehaviorGraphModel GraphModel { get; set; }
+
+    public bool HasGraphNodes => GraphModel.Nodes.Count > 0;
+
+    public bool HasNoGraphNodes => GraphModel.Nodes.Count == 0;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ZoomDisplayText))]
+    public partial double GraphZoomScale { get; set; }
+
+    public string ZoomDisplayText => $"{(int)Math.Round(GraphZoomScale * 100.0)}%";
+
+    [ObservableProperty]
+    public partial string? SelectedGraphNodeId { get; set; }
+
+    [ObservableProperty]
+    public partial bool ShowGraphProcesses { get; set; }
+
+    [ObservableProperty]
+    public partial bool ShowGraphFiles { get; set; }
+
+    [ObservableProperty]
+    public partial bool ShowGraphRegistry { get; set; }
+
+    [ObservableProperty]
+    public partial bool ShowGraphNetwork { get; set; }
+
+    [ObservableProperty]
+    public partial int GraphLayoutResetVersion { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsAnimationEnabled { get; set; }
+
+    // ---------- Search & Sort State ----------
+
+    [ObservableProperty]
+    public partial string ProcessSearchText { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsProcSortPid))]
+    [NotifyPropertyChangedFor(nameof(IsProcSortName))]
+    [NotifyPropertyChangedFor(nameof(IsProcSortParent))]
+    [NotifyPropertyChangedFor(nameof(IsProcSortStatus))]
+    [NotifyPropertyChangedFor(nameof(IsProcSortStarted))]
+    [NotifyPropertyChangedFor(nameof(ProcHeaderPid))]
+    [NotifyPropertyChangedFor(nameof(ProcHeaderName))]
+    [NotifyPropertyChangedFor(nameof(ProcHeaderParent))]
+    [NotifyPropertyChangedFor(nameof(ProcHeaderStatus))]
+    [NotifyPropertyChangedFor(nameof(ProcHeaderStarted))]
+    public partial ProcessSortColumn ProcessSortColumn { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ProcHeaderPid))]
+    [NotifyPropertyChangedFor(nameof(ProcHeaderName))]
+    [NotifyPropertyChangedFor(nameof(ProcHeaderParent))]
+    [NotifyPropertyChangedFor(nameof(ProcHeaderStatus))]
+    [NotifyPropertyChangedFor(nameof(ProcHeaderStarted))]
+    public partial bool ProcessSortDescending { get; set; }
+
+    public bool IsProcSortPid => _processExplicitSort && ProcessSortColumn == ProcessSortColumn.Pid;
+
+    public bool IsProcSortName => _processExplicitSort && ProcessSortColumn == ProcessSortColumn.ImageName;
+
+    public bool IsProcSortParent => _processExplicitSort && ProcessSortColumn == ProcessSortColumn.ParentPid;
+
+    public bool IsProcSortStatus => _processExplicitSort && ProcessSortColumn == ProcessSortColumn.Status;
+
+    public bool IsProcSortStarted => _processExplicitSort && ProcessSortColumn == ProcessSortColumn.StartedAt;
+
+    public string ProcHeaderPid => FormatSortHeader(Loc.Instance.InspectorColPid, IsProcSortPid, ProcessSortDescending);
+
+    public string ProcHeaderName => FormatSortHeader(Loc.Instance.InspectorColProcessName, IsProcSortName, ProcessSortDescending);
+
+    public string ProcHeaderParent => FormatSortHeader(Loc.Instance.InspectorColParentPid, IsProcSortParent, ProcessSortDescending);
+
+    public string ProcHeaderStatus => FormatSortHeader(Loc.Instance.InspectorColStatus, IsProcSortStatus, ProcessSortDescending);
+
+    public string ProcHeaderStarted => FormatSortHeader(Loc.Instance.InspectorColStartedAt, IsProcSortStarted, ProcessSortDescending);
+
+    public bool HasPagedProcesses => PagedProcesses.Count > 0;
+
+    public bool HasNoPagedProcesses => PagedProcesses.Count == 0;
+
+    [ObservableProperty]
+    public partial string ArtifactSearchText { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsArtifactSortName))]
+    [NotifyPropertyChangedFor(nameof(IsArtifactSortPath))]
+    [NotifyPropertyChangedFor(nameof(IsArtifactSortProcess))]
+    [NotifyPropertyChangedFor(nameof(IsArtifactSortSize))]
+    [NotifyPropertyChangedFor(nameof(IsArtifactSortLastWrite))]
+    [NotifyPropertyChangedFor(nameof(IsArtifactSortAction))]
+    [NotifyPropertyChangedFor(nameof(ArtifactHeaderName))]
+    [NotifyPropertyChangedFor(nameof(ArtifactHeaderPath))]
+    [NotifyPropertyChangedFor(nameof(ArtifactHeaderProcess))]
+    [NotifyPropertyChangedFor(nameof(ArtifactHeaderSize))]
+    [NotifyPropertyChangedFor(nameof(ArtifactHeaderLastWrite))]
+    [NotifyPropertyChangedFor(nameof(ArtifactHeaderAction))]
+    public partial ArtifactSortColumn ArtifactSortColumn { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ArtifactHeaderName))]
+    [NotifyPropertyChangedFor(nameof(ArtifactHeaderPath))]
+    [NotifyPropertyChangedFor(nameof(ArtifactHeaderProcess))]
+    [NotifyPropertyChangedFor(nameof(ArtifactHeaderSize))]
+    [NotifyPropertyChangedFor(nameof(ArtifactHeaderLastWrite))]
+    [NotifyPropertyChangedFor(nameof(ArtifactHeaderAction))]
+    public partial bool ArtifactSortDescending { get; set; }
+
+    public bool IsArtifactSortName => ArtifactSortColumn == ArtifactSortColumn.Name;
+
+    public bool IsArtifactSortPath => ArtifactSortColumn == ArtifactSortColumn.Path;
+
+    public bool IsArtifactSortProcess => ArtifactSortColumn == ArtifactSortColumn.Process;
+
+    public bool IsArtifactSortSize => ArtifactSortColumn == ArtifactSortColumn.Size;
+
+    public bool IsArtifactSortLastWrite => ArtifactSortColumn == ArtifactSortColumn.LastWrite;
+
+    public bool IsArtifactSortAction => ArtifactSortColumn == ArtifactSortColumn.Action;
+
+    public string ArtifactHeaderName => FormatSortHeader(Loc.Instance.InspectorColFileName, IsArtifactSortName, ArtifactSortDescending);
+
+    public string ArtifactHeaderPath => FormatSortHeader(Loc.Instance.InspectorColPath, IsArtifactSortPath, ArtifactSortDescending);
+
+    public string ArtifactHeaderProcess => FormatSortHeader(Loc.Instance.InspectorColSourceProcess, IsArtifactSortProcess, ArtifactSortDescending);
+
+    public string ArtifactHeaderSize => FormatSortHeader(Loc.Instance.InspectorColSize, IsArtifactSortSize, ArtifactSortDescending);
+
+    public string ArtifactHeaderLastWrite => FormatSortHeader(Loc.Instance.InspectorColLastWrite, IsArtifactSortLastWrite, ArtifactSortDescending);
+
+    public string ArtifactHeaderAction => FormatSortHeader(Loc.Instance.InspectorColExtractAction, IsArtifactSortAction, ArtifactSortDescending);
+
+    public bool HasPagedArtifacts => PagedArtifacts.Count > 0;
+
+    public bool HasNoPagedArtifacts => PagedArtifacts.Count == 0;
+
+    [ObservableProperty]
+    public partial string FileSearchText { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsFileSortSeq))]
+    [NotifyPropertyChangedFor(nameof(IsFileSortTime))]
+    [NotifyPropertyChangedFor(nameof(IsFileSortAction))]
+    [NotifyPropertyChangedFor(nameof(IsFileSortPath))]
+    [NotifyPropertyChangedFor(nameof(IsFileSortProcess))]
+    [NotifyPropertyChangedFor(nameof(IsFileSortSize))]
+    [NotifyPropertyChangedFor(nameof(FileHeaderSeq))]
+    [NotifyPropertyChangedFor(nameof(FileHeaderTime))]
+    [NotifyPropertyChangedFor(nameof(FileHeaderAction))]
+    [NotifyPropertyChangedFor(nameof(FileHeaderPath))]
+    [NotifyPropertyChangedFor(nameof(FileHeaderProcess))]
+    [NotifyPropertyChangedFor(nameof(FileHeaderSize))]
+    public partial FileSortColumn FileSortColumn { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(FileHeaderSeq))]
+    [NotifyPropertyChangedFor(nameof(FileHeaderTime))]
+    [NotifyPropertyChangedFor(nameof(FileHeaderAction))]
+    [NotifyPropertyChangedFor(nameof(FileHeaderPath))]
+    [NotifyPropertyChangedFor(nameof(FileHeaderProcess))]
+    [NotifyPropertyChangedFor(nameof(FileHeaderSize))]
+    public partial bool FileSortDescending { get; set; }
+
+    public bool IsFileSortSeq => FileSortColumn == FileSortColumn.Sequence;
+
+    public bool IsFileSortTime => FileSortColumn == FileSortColumn.Timestamp;
+
+    public bool IsFileSortAction => FileSortColumn == FileSortColumn.Action;
+
+    public bool IsFileSortPath => FileSortColumn == FileSortColumn.Path;
+
+    public bool IsFileSortProcess => FileSortColumn == FileSortColumn.Process;
+
+    public bool IsFileSortSize => FileSortColumn == FileSortColumn.Size;
+
+    public string FileHeaderSeq => FormatSortHeader(Loc.Instance.InspectorColSeq, IsFileSortSeq, FileSortDescending);
+
+    public string FileHeaderTime => FormatSortHeader(Loc.Instance.InspectorColTime, IsFileSortTime, FileSortDescending);
+
+    public string FileHeaderAction => FormatSortHeader(Loc.Instance.InspectorColAction, IsFileSortAction, FileSortDescending);
+
+    public string FileHeaderPath => FormatSortHeader(Loc.Instance.InspectorColPath, IsFileSortPath, FileSortDescending);
+
+    public string FileHeaderProcess => FormatSortHeader(Loc.Instance.InspectorColSourceProcess, IsFileSortProcess, FileSortDescending);
+
+    public string FileHeaderSize => FormatSortHeader(Loc.Instance.InspectorColSize, IsFileSortSize, FileSortDescending);
+
+    public bool HasPagedFiles => PagedFiles.Count > 0;
+
+    public bool HasNoPagedFiles => PagedFiles.Count == 0;
+
+    [ObservableProperty]
+    public partial string RegistrySearchText { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsRegSortSeq))]
+    [NotifyPropertyChangedFor(nameof(IsRegSortTime))]
+    [NotifyPropertyChangedFor(nameof(IsRegSortAction))]
+    [NotifyPropertyChangedFor(nameof(IsRegSortKey))]
+    [NotifyPropertyChangedFor(nameof(IsRegSortProcess))]
+    [NotifyPropertyChangedFor(nameof(RegHeaderSeq))]
+    [NotifyPropertyChangedFor(nameof(RegHeaderTime))]
+    [NotifyPropertyChangedFor(nameof(RegHeaderAction))]
+    [NotifyPropertyChangedFor(nameof(RegHeaderKey))]
+    [NotifyPropertyChangedFor(nameof(RegHeaderProcess))]
+    public partial RegistrySortColumn RegistrySortColumn { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(RegHeaderSeq))]
+    [NotifyPropertyChangedFor(nameof(RegHeaderTime))]
+    [NotifyPropertyChangedFor(nameof(RegHeaderAction))]
+    [NotifyPropertyChangedFor(nameof(RegHeaderKey))]
+    [NotifyPropertyChangedFor(nameof(RegHeaderProcess))]
+    public partial bool RegistrySortDescending { get; set; }
+
+    public bool IsRegSortSeq => RegistrySortColumn == RegistrySortColumn.Sequence;
+
+    public bool IsRegSortTime => RegistrySortColumn == RegistrySortColumn.Timestamp;
+
+    public bool IsRegSortAction => RegistrySortColumn == RegistrySortColumn.Action;
+
+    public bool IsRegSortKey => RegistrySortColumn == RegistrySortColumn.KeyPath;
+
+    public bool IsRegSortProcess => RegistrySortColumn == RegistrySortColumn.Process;
+
+    public string RegHeaderSeq => FormatSortHeader(Loc.Instance.InspectorColSeq, IsRegSortSeq, RegistrySortDescending);
+
+    public string RegHeaderTime => FormatSortHeader(Loc.Instance.InspectorColTime, IsRegSortTime, RegistrySortDescending);
+
+    public string RegHeaderAction => FormatSortHeader(Loc.Instance.InspectorColAction, IsRegSortAction, RegistrySortDescending);
+
+    public string RegHeaderKey => FormatSortHeader(Loc.Instance.InspectorColRegistryKey, IsRegSortKey, RegistrySortDescending);
+
+    public string RegHeaderProcess => FormatSortHeader(Loc.Instance.InspectorColSourceProcess, IsRegSortProcess, RegistrySortDescending);
+
+    public bool HasPagedRegistry => PagedRegistry.Count > 0;
+
+    public bool HasNoPagedRegistry => PagedRegistry.Count == 0;
+
+    [ObservableProperty]
+    public partial string NetworkSearchText { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsNetSortSeq))]
+    [NotifyPropertyChangedFor(nameof(IsNetSortTime))]
+    [NotifyPropertyChangedFor(nameof(IsNetSortProtocol))]
+    [NotifyPropertyChangedFor(nameof(IsNetSortDestination))]
+    [NotifyPropertyChangedFor(nameof(IsNetSortProcess))]
+    [NotifyPropertyChangedFor(nameof(IsNetSortStatus))]
+    [NotifyPropertyChangedFor(nameof(NetHeaderSeq))]
+    [NotifyPropertyChangedFor(nameof(NetHeaderTime))]
+    [NotifyPropertyChangedFor(nameof(NetHeaderProtocol))]
+    [NotifyPropertyChangedFor(nameof(NetHeaderDestination))]
+    [NotifyPropertyChangedFor(nameof(NetHeaderProcess))]
+    [NotifyPropertyChangedFor(nameof(NetHeaderStatus))]
+    public partial NetworkSortColumn NetworkSortColumn { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NetHeaderSeq))]
+    [NotifyPropertyChangedFor(nameof(NetHeaderTime))]
+    [NotifyPropertyChangedFor(nameof(NetHeaderProtocol))]
+    [NotifyPropertyChangedFor(nameof(NetHeaderDestination))]
+    [NotifyPropertyChangedFor(nameof(NetHeaderProcess))]
+    [NotifyPropertyChangedFor(nameof(NetHeaderStatus))]
+    public partial bool NetworkSortDescending { get; set; }
+
+    public bool IsNetSortSeq => NetworkSortColumn == NetworkSortColumn.Sequence;
+
+    public bool IsNetSortTime => NetworkSortColumn == NetworkSortColumn.Timestamp;
+
+    public bool IsNetSortProtocol => NetworkSortColumn == NetworkSortColumn.Protocol;
+
+    public bool IsNetSortDestination => NetworkSortColumn == NetworkSortColumn.Destination;
+
+    public bool IsNetSortProcess => NetworkSortColumn == NetworkSortColumn.Process;
+
+    public bool IsNetSortStatus => NetworkSortColumn == NetworkSortColumn.Status;
+
+    public string NetHeaderSeq => FormatSortHeader(Loc.Instance.InspectorColSeq, IsNetSortSeq, NetworkSortDescending);
+
+    public string NetHeaderTime => FormatSortHeader(Loc.Instance.InspectorColTime, IsNetSortTime, NetworkSortDescending);
+
+    public string NetHeaderProtocol => FormatSortHeader(Loc.Instance.InspectorColProtocol, IsNetSortProtocol, NetworkSortDescending);
+
+    public string NetHeaderDestination => FormatSortHeader(Loc.Instance.InspectorColDestination, IsNetSortDestination, NetworkSortDescending);
+
+    public string NetHeaderProcess => FormatSortHeader(Loc.Instance.InspectorColSourceProcess, IsNetSortProcess, NetworkSortDescending);
+
+    public string NetHeaderStatus => FormatSortHeader(Loc.Instance.InspectorColStatus, IsNetSortStatus, NetworkSortDescending);
+
+    public bool HasPagedNetwork => PagedNetwork.Count > 0;
+
+    public bool HasNoPagedNetwork => PagedNetwork.Count == 0;
+
+    // ---------- Active Table Pagination ----------
+
+    public int ActivePage => SelectedTab switch
+    {
+        InspectorTab.ProcessTree => _processPage,
+        InspectorTab.Artifacts => _artifactPage,
+        InspectorTab.Files => _filePage,
+        InspectorTab.Registry => _registryPage,
+        InspectorTab.Network => _networkPage,
+        _ => 1,
+    };
+
+    public int ActiveTotalPages => SelectedTab switch
+    {
+        InspectorTab.ProcessTree => _processTotalPages,
+        InspectorTab.Artifacts => _artifactTotalPages,
+        InspectorTab.Files => _fileTotalPages,
+        InspectorTab.Registry => _registryTotalPages,
+        InspectorTab.Network => _networkTotalPages,
+        _ => 1,
+    };
+
+    public int ActiveTotalCount => SelectedTab switch
+    {
+        InspectorTab.ProcessTree => _processTotalCount,
+        InspectorTab.Artifacts => _artifactTotalCount,
+        InspectorTab.Files => _fileTotalCount,
+        InspectorTab.Registry => _registryTotalCount,
+        InspectorTab.Network => _networkTotalCount,
+        _ => 0,
+    };
+
+    public string ActivePageSummaryText
+    {
+        get
+        {
+            int total = ActiveTotalCount;
+            if (total <= 0)
+            {
+                return Loc.Instance.InspectorPageEmpty;
+            }
+
+            int effectivePageSize = SelectedTab == InspectorTab.ProcessTree ? ProcessTreePageSize : PageSize;
+            int start = ((ActivePage - 1) * effectivePageSize) + 1;
+            int end = Math.Min(ActivePage * effectivePageSize, total);
+            return Loc.FormatApp("Inspector.PageSummaryFormat", start, end, total);
+        }
+    }
+
+    public string ActivePageIndicatorText => $"{ActivePage} / {ActiveTotalPages}";
+
+    public bool CanGoPreviousPage => ActivePage > 1;
+
+    public bool CanGoNextPage => ActivePage < ActiveTotalPages;
+
+    // ---------- Right-Side 1/3 Detail Drawer ----------
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasDetailDrawer))]
+    [NotifyPropertyChangedFor(nameof(CanJumpToSelectedDetailTable))]
+    [NotifyPropertyChangedFor(nameof(CanDumpSelectedProcess))]
+    [NotifyPropertyChangedFor(nameof(CanExtractSelectedArtifact))]
+    public partial InspectorDetailViewModel? SelectedDetail { get; set; }
+
+    public bool HasDetailDrawer => SelectedDetail is not null;
+
+    public bool CanJumpToSelectedDetailTable => IsTabGraph
+        && SelectedDetail is { Kind: BehaviorGraphNodeKind.Process
+            or BehaviorGraphNodeKind.File
+            or BehaviorGraphNodeKind.Registry
+            or BehaviorGraphNodeKind.Network };
+
+    public bool CanDumpSelectedProcess => SelectedDetail is { CanDumpMemory: true } && !IsDumpingMemory;
+
+    public bool CanExtractSelectedArtifact => SelectedDetail is { CanExtractArtifact: true } && !IsExtracting;
+
+    // ---------- Public Synchronization & Entry Points ----------
+
+    public void UpdateSandboxes(
+        SandvisorStateDocument state,
+        IReadOnlyList<RunningSandboxInfo> runningSandboxes)
+    {
+        HashSet<string> runningIds = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < runningSandboxes.Count; i++)
+        {
+            if (runningSandboxes[i].State != SandboxInstanceState.Maintenance)
+            {
+                runningIds.Add(runningSandboxes[i].SandboxId);
+            }
+        }
+
+        List<(string Id, string Name, bool IsRunning, bool CanOfflineScan)> desired = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < runningSandboxes.Count; i++)
+        {
+            RunningSandboxInfo r = runningSandboxes[i];
+            if (r.State == SandboxInstanceState.Maintenance || !seen.Add(r.SandboxId))
+            {
+                continue;
+            }
+
+            bool hasProfileDisk = false;
+            for (int j = 0; j < state.Sandboxes.Count; j++)
+            {
+                if (string.Equals(state.Sandboxes[j].Id, r.SandboxId, StringComparison.OrdinalIgnoreCase))
+                {
+                    hasProfileDisk = !string.IsNullOrWhiteSpace(state.Sandboxes[j].ActiveVhdxPath);
+                    break;
+                }
+            }
+
+            desired.Add((r.SandboxId, r.Name, true, hasProfileDisk));
+        }
+
+        for (int i = 0; i < state.Sandboxes.Count; i++)
+        {
+            SandboxProfile p = state.Sandboxes[i];
+            if (!seen.Add(p.Id))
+            {
+                continue;
+            }
+
+            bool isRunning = runningIds.Contains(p.Id);
+            bool canScan = !string.IsNullOrWhiteSpace(p.ActiveVhdxPath);
+            desired.Add((p.Id, p.Name, isRunning, canScan));
+        }
+
+        string? previousSelectedId = SelectedSandbox?.SandboxId;
+        _suppressSelectionFetch = true;
+        try
+        {
+            for (int i = Sandboxes.Count - 1; i >= 0; i--)
+            {
+                if (!seen.Contains(Sandboxes[i].SandboxId))
+                {
+                    Sandboxes.RemoveAt(i);
+                }
+            }
+
+            for (int i = 0; i < desired.Count; i++)
+            {
+                var entry = desired[i];
+                int existingIdx = FindSandboxOptionIndex(entry.Id);
+                if (existingIdx >= 0)
+                {
+                    InspectorSandboxOption item = Sandboxes[existingIdx];
+                    item.Name = entry.Name;
+                    item.IsRunning = entry.IsRunning;
+                    item.CanOfflineScan = entry.CanOfflineScan;
+                    if (existingIdx != i)
+                    {
+                        Sandboxes.Move(existingIdx, i);
+                    }
+                }
+                else
+                {
+                    Sandboxes.Insert(i, new InspectorSandboxOption(entry.Id, entry.Name, entry.IsRunning, entry.CanOfflineScan));
+                }
+            }
+
+            InspectorSandboxOption? next = previousSelectedId is not null
+                ? FindSandboxOption(previousSelectedId)
+                : null;
+            next ??= Sandboxes.Count > 0 ? Sandboxes[0] : null;
+
+            if (!ReferenceEquals(SelectedSandbox, next))
+            {
+                SelectedSandbox = next;
+            }
+        }
+        finally
+        {
+            _suppressSelectionFetch = false;
+        }
+
+        NotifySelectedSandboxRuntimeProperties();
+    }
+
+    public void SelectSandboxById(string sandboxId)
+    {
+        InspectorSandboxOption? match = FindSandboxOption(sandboxId);
+        if (match is null)
+        {
+            return;
+        }
+
+        if (ReferenceEquals(SelectedSandbox, match))
+        {
+            _ = RefreshTelemetryAsync();
+        }
+        else
+        {
+            SelectedSandbox = match;
+        }
+    }
+
+    public async Task RefreshTelemetryAsync(CancellationToken cancellationToken = default)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        string? sandboxId = SelectedSandbox?.SandboxId;
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            ClearTelemetryViews();
+            return;
+        }
+
+        IpcResponse response = await _backend.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetSandboxTelemetrySummary, SandboxId: sandboxId),
+            cancellationToken);
+
+        if (_disposed || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (response.Success && response.TelemetrySummary is TelemetrySummaryResponse summary)
+        {
+            await ApplySummaryAsync(summary, forcePageRefresh: false, cancellationToken);
+        }
+        else if (!response.Success
+            && _summary is not null
+            && !string.Equals(_summary.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+        {
+            ClearTelemetryViews();
+        }
+    }
+
+    public void UpdateGraphZoom(double zoomScale)
+    {
+        GraphZoomScale = Math.Clamp(zoomScale, BehaviorGraphCanvas.MinZoom, BehaviorGraphCanvas.MaxZoom);
+    }
+
+    public void RefreshLocalizedText()
+    {
+        RefreshFilteringLocalizedText();
+
+        for (int i = 0; i < PagedProcesses.Count; i++)
+        {
+            PagedProcesses[i].RefreshLocalizedText();
+        }
+
+        for (int i = 0; i < PagedArtifacts.Count; i++)
+        {
+            PagedArtifacts[i].RefreshLocalizedText();
+        }
+
+        for (int i = 0; i < PagedFiles.Count; i++)
+        {
+            PagedFiles[i].RefreshLocalizedText();
+        }
+
+        for (int i = 0; i < PagedRegistry.Count; i++)
+        {
+            PagedRegistry[i].RefreshLocalizedText();
+        }
+
+        for (int i = 0; i < PagedNetwork.Count; i++)
+        {
+            PagedNetwork[i].RefreshLocalizedText();
+        }
+
+        NotifySelectedSandboxRuntimeProperties();
+        NotifyAllSortHeaders();
+        NotifyPaginationChanged();
+        if (SelectedTab == InspectorTab.Graph)
+        {
+            RebuildGraphModel();
+            _graphDirty = false;
+        }
+        else
+        {
+            _graphDirty = true;
+        }
+
+        RebuildSelectedDetailIfOpen();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        CancelPendingPageQuery();
+        CancelPendingSearchDebounce();
+        _iconCache.Dispose();
+    }
+
+    // ---------- Partial Property Change Hooks ----------
+
+    partial void OnSelectedSandboxChanged(InspectorSandboxOption? oldValue, InspectorSandboxOption? newValue)
+    {
+        if (!string.Equals(oldValue?.SandboxId, newValue?.SandboxId, StringComparison.OrdinalIgnoreCase))
+        {
+            CancelPendingPageQuery();
+            CancelPendingSearchDebounce();
+            _processPage = 1;
+            _artifactPage = 1;
+            _filePage = 1;
+            _registryPage = 1;
+            _networkPage = 1;
+            _highlightedRowKey = null;
+            _selectedDetailSourceRecord = null;
+            SelectedDetail = null;
+            SelectedGraphNodeId = null;
+            IsMonitoringEnabled = true;
+            GraphZoomScale = 1.0;
+            GraphLayoutResetVersion++;
+            ResetProcessTreeCollapseState();
+            CloseColumnFilterPopover();
+            CloseGlobalFilterDialog();
+            ClearTelemetryViews();
+        }
+
+        if (!_suppressSelectionFetch)
+        {
+            _ = RefreshTelemetryAsync();
+        }
+    }
+
+    partial void OnSelectedTabChanged(InspectorTab oldValue, InspectorTab newValue)
+    {
+        SelectedDetail = null;
+        _selectedDetailSourceRecord = null;
+        SelectedGraphNodeId = null;
+        CloseColumnFilterPopover();
+        CloseGlobalFilterDialog();
+
+        if (!_preserveHighlightOnTabChange)
+        {
+            _highlightedRowKey = null;
+        }
+
+        UpdateRowSelectionFlags();
+        SyncActiveTabFilterState();
+
+        if (newValue == InspectorTab.Graph)
+        {
+            if (_graphDirty)
+            {
+                RebuildGraphModel();
+                _graphDirty = false;
+            }
+        }
+        else if (!_suppressTabSwitchQuery)
+        {
+            _activePageQueryTask = LoadActivePageAsync();
+        }
+    }
+
+    partial void OnShowGraphProcessesChanged(bool value) => RebuildGraphModel();
+
+    partial void OnShowGraphFilesChanged(bool value) => RebuildGraphModel();
+
+    partial void OnShowGraphRegistryChanged(bool value) => RebuildGraphModel();
+
+    partial void OnShowGraphNetworkChanged(bool value) => RebuildGraphModel();
+
+    partial void OnProcessSearchTextChanged(string value)
+    {
+        if (_suppressTableQuery)
+        {
+            return;
+        }
+
+        _processPage = 1;
+        ScheduleDebouncedPageQuery(InspectorTab.ProcessTree);
+    }
+
+    partial void OnArtifactSearchTextChanged(string value)
+    {
+        if (_suppressTableQuery)
+        {
+            return;
+        }
+
+        _artifactPage = 1;
+        ScheduleDebouncedPageQuery(InspectorTab.Artifacts);
+    }
+
+    partial void OnFileSearchTextChanged(string value)
+    {
+        if (_suppressTableQuery)
+        {
+            return;
+        }
+
+        _filePage = 1;
+        ScheduleDebouncedPageQuery(InspectorTab.Files);
+    }
+
+    partial void OnRegistrySearchTextChanged(string value)
+    {
+        if (_suppressTableQuery)
+        {
+            return;
+        }
+
+        _registryPage = 1;
+        ScheduleDebouncedPageQuery(InspectorTab.Registry);
+    }
+
+    partial void OnNetworkSearchTextChanged(string value)
+    {
+        if (_suppressTableQuery)
+        {
+            return;
+        }
+
+        _networkPage = 1;
+        ScheduleDebouncedPageQuery(InspectorTab.Network);
+    }
+
+    // ---------- Tab Commands ----------
+
+    [RelayCommand]
+    private void SelectTabGraph() => SelectedTab = InspectorTab.Graph;
+
+    [RelayCommand]
+    private void SelectTabProcessTree() => SelectedTab = InspectorTab.ProcessTree;
+
+    [RelayCommand]
+    private void SelectTabArtifacts() => SelectedTab = InspectorTab.Artifacts;
+
+    [RelayCommand]
+    private void SelectTabFiles() => SelectedTab = InspectorTab.Files;
+
+    [RelayCommand]
+    private void SelectTabRegistry() => SelectedTab = InspectorTab.Registry;
+
+    [RelayCommand]
+    private void SelectTabNetwork() => SelectedTab = InspectorTab.Network;
+
+    [RelayCommand]
+    private void OpenSettings() => _openSettings?.Invoke();
+
+    [RelayCommand]
+    private void OpenSelectedSandboxSettings()
+    {
+        if (SelectedSandbox is not null && _openSelectedSandboxGeneral is not null)
+        {
+            _openSelectedSandboxGeneral(SelectedSandbox.SandboxId);
+            return;
+        }
+
+        _openSettings?.Invoke();
+    }
+
+    [RelayCommand]
+    private void GoToHome() => _openHome?.Invoke();
+
+    public InspectorTableColumnWidths? GetColumnWidths(InspectorTab tab)
+    {
+        return tab switch
+        {
+            InspectorTab.ProcessTree => ProcessColumns,
+            InspectorTab.Artifacts => ArtifactColumns,
+            InspectorTab.Files => FileColumns,
+            InspectorTab.Registry => RegistryColumns,
+            InspectorTab.Network => NetworkColumns,
+            _ => null,
+        };
+    }
+
+    public void AutoFitTableColumns(InspectorTab tab, double viewportWidth)
+    {
+        GetColumnWidths(tab)?.AutoFit(viewportWidth);
+    }
+
+    public void ResizeTableColumn(InspectorTab tab, int columnIndex, double delta)
+    {
+        GetColumnWidths(tab)?.ResizeColumn(columnIndex, delta);
+    }
+
+    public void ResetTableColumns(InspectorTab tab)
+    {
+        GetColumnWidths(tab)?.ResetToAutoFit();
+    }
+
+    [RelayCommand]
+    private async Task ViewSelectedDetailInTableAsync()
+    {
+        string? sandboxId = SelectedSandbox?.SandboxId;
+        InspectorDetailViewModel? detail = SelectedDetail;
+        if (detail is null || string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return;
+        }
+
+        InspectorTab? targetTab = detail.Kind switch
+        {
+            BehaviorGraphNodeKind.Process => InspectorTab.ProcessTree,
+            BehaviorGraphNodeKind.File => InspectorTab.Files,
+            BehaviorGraphNodeKind.Registry => InspectorTab.Registry,
+            BehaviorGraphNodeKind.Network => InspectorTab.Network,
+            _ => null,
+        };
+
+        if (!targetTab.HasValue)
+        {
+            return;
+        }
+
+        string itemKey = detail.ItemKey;
+        CancelPendingSearchDebounce();
+
+        _suppressTableQuery = true;
+        try
+        {
+            ClearTabFilterStateSilent(targetTab.Value);
+            switch (targetTab.Value)
+            {
+                case InspectorTab.ProcessTree:
+                    ProcessSearchText = string.Empty;
+                    _processPage = 1;
+                    break;
+
+                case InspectorTab.Files:
+                    FileSearchText = string.Empty;
+                    _filePage = 1;
+                    break;
+
+                case InspectorTab.Registry:
+                    RegistrySearchText = string.Empty;
+                    _registryPage = 1;
+                    break;
+
+                case InspectorTab.Network:
+                    NetworkSearchText = string.Empty;
+                    _networkPage = 1;
+                    break;
+            }
+        }
+        finally
+        {
+            _suppressTableQuery = false;
+        }
+
+        Interlocked.Increment(ref _inFlightLocateQueries);
+        try
+        {
+            _highlightedRowKey = itemKey;
+            _preserveHighlightOnTabChange = true;
+            _suppressTabSwitchQuery = true;
+            try
+            {
+                if (SelectedTab == targetTab.Value)
+                {
+                    SelectedDetail = null;
+                    _selectedDetailSourceRecord = null;
+                    SelectedGraphNodeId = null;
+                    SyncActiveTabFilterState();
+                }
+                else
+                {
+                    SelectedTab = targetTab.Value;
+                }
+            }
+            finally
+            {
+                _preserveHighlightOnTabChange = false;
+                _suppressTabSwitchQuery = false;
+            }
+
+            Task queryTask = QueryPageCoreAsync(
+                sandboxId,
+                targetTab.Value,
+                pageOverride: 1,
+                locateItemKey: itemKey,
+                isBackgroundRefresh: false,
+                CancellationToken.None);
+            _activePageQueryTask = queryTask;
+            await queryTask;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _inFlightLocateQueries);
+        }
+    }
+
+    // ---------- Graph Overlay Commands ----------
+
+    [RelayCommand]
+    private void ToggleGraphProcesses() => ShowGraphProcesses = !ShowGraphProcesses;
+
+    [RelayCommand]
+    private void ToggleGraphFiles() => ShowGraphFiles = !ShowGraphFiles;
+
+    [RelayCommand]
+    private void ToggleGraphRegistry() => ShowGraphRegistry = !ShowGraphRegistry;
+
+    [RelayCommand]
+    private void ToggleGraphNetwork() => ShowGraphNetwork = !ShowGraphNetwork;
+
+    [RelayCommand]
+    private void ResetGraphLayout()
+    {
+        GraphZoomScale = 1.0;
+        GraphLayoutResetVersion++;
+    }
+
+    // ---------- Column Sort Commands ----------
+
+    [RelayCommand]
+    private void SortProcessesBy(string? columnName)
+    {
+        if (!Enum.TryParse(columnName, ignoreCase: true, out ProcessSortColumn column))
+        {
+            return;
+        }
+
+        if (_processExplicitSort && ProcessSortColumn == column)
+        {
+            ProcessSortDescending = !ProcessSortDescending;
+        }
+        else
+        {
+            _processExplicitSort = true;
+            ProcessSortColumn = column;
+            ProcessSortDescending = false;
+        }
+
+        _processPage = 1;
+        NotifyProcessSortHeaders();
+        _activePageQueryTask = LoadTabPageAsync(InspectorTab.ProcessTree);
+    }
+
+    [RelayCommand]
+    private void SortArtifactsBy(string? columnName)
+    {
+        if (!Enum.TryParse(columnName, ignoreCase: true, out ArtifactSortColumn column))
+        {
+            return;
+        }
+
+        if (ArtifactSortColumn == column)
+        {
+            ArtifactSortDescending = !ArtifactSortDescending;
+        }
+        else
+        {
+            ArtifactSortColumn = column;
+            ArtifactSortDescending = false;
+        }
+
+        _artifactPage = 1;
+        _activePageQueryTask = LoadTabPageAsync(InspectorTab.Artifacts);
+    }
+
+    [RelayCommand]
+    private void SortFilesBy(string? columnName)
+    {
+        if (!Enum.TryParse(columnName, ignoreCase: true, out FileSortColumn column))
+        {
+            return;
+        }
+
+        if (FileSortColumn == column)
+        {
+            FileSortDescending = !FileSortDescending;
+        }
+        else
+        {
+            FileSortColumn = column;
+            FileSortDescending = false;
+        }
+
+        _filePage = 1;
+        _activePageQueryTask = LoadTabPageAsync(InspectorTab.Files);
+    }
+
+    [RelayCommand]
+    private void SortRegistryBy(string? columnName)
+    {
+        if (!Enum.TryParse(columnName, ignoreCase: true, out RegistrySortColumn column))
+        {
+            return;
+        }
+
+        if (RegistrySortColumn == column)
+        {
+            RegistrySortDescending = !RegistrySortDescending;
+        }
+        else
+        {
+            RegistrySortColumn = column;
+            RegistrySortDescending = false;
+        }
+
+        _registryPage = 1;
+        _activePageQueryTask = LoadTabPageAsync(InspectorTab.Registry);
+    }
+
+    [RelayCommand]
+    private void SortNetworkBy(string? columnName)
+    {
+        if (!Enum.TryParse(columnName, ignoreCase: true, out NetworkSortColumn column))
+        {
+            return;
+        }
+
+        if (NetworkSortColumn == column)
+        {
+            NetworkSortDescending = !NetworkSortDescending;
+        }
+        else
+        {
+            NetworkSortColumn = column;
+            NetworkSortDescending = false;
+        }
+
+        _networkPage = 1;
+        _activePageQueryTask = LoadTabPageAsync(InspectorTab.Network);
+    }
+
+    // ---------- Pagination Commands ----------
+
+    [RelayCommand]
+    private void PreviousPage()
+    {
+        switch (SelectedTab)
+        {
+            case InspectorTab.ProcessTree when _processPage > 1:
+                _processPage--;
+                _activePageQueryTask = LoadTabPageAsync(InspectorTab.ProcessTree);
+                break;
+
+            case InspectorTab.Artifacts when _artifactPage > 1:
+                _artifactPage--;
+                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Artifacts);
+                break;
+
+            case InspectorTab.Files when _filePage > 1:
+                _filePage--;
+                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Files);
+                break;
+
+            case InspectorTab.Registry when _registryPage > 1:
+                _registryPage--;
+                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Registry);
+                break;
+
+            case InspectorTab.Network when _networkPage > 1:
+                _networkPage--;
+                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Network);
+                break;
+        }
+    }
+
+    [RelayCommand]
+    private void NextPage()
+    {
+        switch (SelectedTab)
+        {
+            case InspectorTab.ProcessTree when _processPage < _processTotalPages:
+                _processPage++;
+                _activePageQueryTask = LoadTabPageAsync(InspectorTab.ProcessTree);
+                break;
+
+            case InspectorTab.Artifacts when _artifactPage < _artifactTotalPages:
+                _artifactPage++;
+                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Artifacts);
+                break;
+
+            case InspectorTab.Files when _filePage < _fileTotalPages:
+                _filePage++;
+                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Files);
+                break;
+
+            case InspectorTab.Registry when _registryPage < _registryTotalPages:
+                _registryPage++;
+                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Registry);
+                break;
+
+            case InspectorTab.Network when _networkPage < _networkTotalPages:
+                _networkPage++;
+                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Network);
+                break;
+        }
+    }
+
+    // ---------- Row Selection & Detail Drawer Commands ----------
+
+    [RelayCommand]
+    private void SelectProcessRow(InspectorProcessRow? row)
+    {
+        if (row is null)
+        {
+            return;
+        }
+
+        _highlightedRowKey = row.NodeKey;
+        OpenProcessDetail(row.Record, setGraphSelection: false);
+    }
+
+    [RelayCommand]
+    private void SelectArtifactRow(InspectorArtifactRow? row)
+    {
+        if (row is null)
+        {
+            return;
+        }
+
+        _highlightedRowKey = row.ItemKey;
+        OpenArtifactDetail(row.Item);
+    }
+
+    [RelayCommand]
+    private void SelectFileRow(InspectorFileRow? row)
+    {
+        if (row is null)
+        {
+            return;
+        }
+
+        _highlightedRowKey = $"file:{row.Sequence}";
+        OpenFileDetail(row.Record, setGraphSelection: false);
+    }
+
+    [RelayCommand]
+    private void SelectRegistryRow(InspectorRegistryRow? row)
+    {
+        if (row is null)
+        {
+            return;
+        }
+
+        _highlightedRowKey = $"reg:{row.Sequence}";
+        OpenRegistryDetail(row.Record, setGraphSelection: false);
+    }
+
+    [RelayCommand]
+    private void SelectNetworkRow(InspectorNetworkRow? row)
+    {
+        if (row is null)
+        {
+            return;
+        }
+
+        _highlightedRowKey = $"net:{row.Sequence}";
+        OpenNetworkDetail(row.Record, setGraphSelection: false);
+    }
+
+    [RelayCommand]
+    private void CloseDetailDrawer()
+    {
+        SelectedDetail = null;
+        _selectedDetailSourceRecord = null;
+        SelectedGraphNodeId = null;
+        _highlightedRowKey = null;
+        UpdateRowSelectionFlags();
+    }
+
+    [RelayCommand]
+    private async Task CopySelectedDetailAsync()
+    {
+        if (SelectedDetail is null)
+        {
+            return;
+        }
+
+        string text = SelectedDetail.FormatForClipboard();
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return;
+        }
+
+        if (CopyTextToClipboardAsync is not null)
+        {
+            await CopyTextToClipboardAsync(text);
+        }
+
+        _showToast(SelectedDetail.HeaderTitle, Loc.Instance.InspectorDetailCopiedToast, false);
+    }
+
+    // ---------- Top-Bar & Drawer Forensic Action Commands ----------
+
+    [RelayCommand]
+    private async Task RefreshTelemetryActionAsync()
+    {
+        _loadedPageTab = null;
+        await RefreshTelemetryAsync();
+    }
+
+    [RelayCommand]
+    private async Task OfflineScanAsync()
+    {
+        if (SelectedSandbox is null || !CanRunOfflineScan)
+        {
+            return;
+        }
+
+        string sandboxId = SelectedSandbox.SandboxId;
+        string sandboxName = SelectedSandbox.Name;
+        IsScanningOffline = true;
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.RunOfflineDiskScan, SandboxId: sandboxId));
+
+            if (!response.Success)
+            {
+                _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            if (string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                _loadedPageTab = null;
+                if (response.TelemetrySummary is TelemetrySummaryResponse updatedSummary)
+                {
+                    await ApplySummaryAsync(updatedSummary, forcePageRefresh: true, CancellationToken.None);
+                }
+                else
+                {
+                    await RefreshTelemetryAsync();
+                }
+            }
+
+            _showToast(
+                Loc.Instance.InspectorOfflineScan,
+                Loc.FormatApp("Inspector.OfflineScanCompletedToast", sandboxName),
+                false);
+        }
+        finally
+        {
+            IsScanningOffline = false;
+        }
+    }
+
+    [RelayCommand]
+    private async Task ExtractAllArtifactsAsync()
+    {
+        if (SelectedSandbox is null || !CanExtractAllArtifacts)
+        {
+            return;
+        }
+
+        string sandboxId = SelectedSandbox.SandboxId;
+        string targetPath = Path.Combine(
+            ResolveDesktopDirectory(),
+            $"Sandvisor-Artifacts-{SanitizeFileName(SelectedSandbox.Name)}-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
+
+        IsExtracting = true;
+        try
+        {
+            var req = new ExtractArtifactsRequest(
+                SandboxId: sandboxId,
+                GuestPaths: null,
+                OutputZipPath: targetPath);
+
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.ExtractArtifacts, ExtractArtifacts: req));
+
+            if (!response.Success)
+            {
+                _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            string savedPath = string.IsNullOrWhiteSpace(response.ExtractedArtifactPath)
+                ? targetPath
+                : response.ExtractedArtifactPath;
+
+            _showToast(
+                Loc.Instance.InspectorExportArtifactsTitle,
+                Loc.FormatApp("Inspector.ExportSavedFormat", savedPath),
+                false);
+        }
+        finally
+        {
+            IsExtracting = false;
+        }
+    }
+
+    [RelayCommand]
+    private async Task ExtractSingleArtifactAsync()
+    {
+        if (SelectedSandbox is null
+            || SelectedDetail is null
+            || !SelectedDetail.CanExtractArtifact
+            || string.IsNullOrWhiteSpace(SelectedDetail.TargetGuestPath)
+            || IsExtracting)
+        {
+            return;
+        }
+
+        await ExtractGuestPathCoreAsync(SelectedDetail.TargetGuestPath);
+    }
+
+    private bool CanExecuteExtractSingleArtifactRow(InspectorArtifactRow? row)
+    {
+        return row is { CanExtract: true }
+            && !string.IsNullOrWhiteSpace(row.Path)
+            && !IsExtracting
+            && SelectedSandbox is not null;
+    }
+
+    [RelayCommand(CanExecute = nameof(CanExecuteExtractSingleArtifactRow))]
+    private async Task ExtractSingleArtifactRowAsync(InspectorArtifactRow? row)
+    {
+        if (!CanExecuteExtractSingleArtifactRow(row))
+        {
+            return;
+        }
+
+        await ExtractGuestPathCoreAsync(row!.Path);
+    }
+
+    private async Task ExtractGuestPathCoreAsync(string guestPath)
+    {
+        if (SelectedSandbox is null || IsExtracting)
+        {
+            return;
+        }
+
+        string fileName = Path.GetFileName(guestPath);
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            fileName = "artifact";
+        }
+
+        string targetPath = Path.Combine(
+            ResolveDesktopDirectory(),
+            $"Sandvisor-Artifact-{SanitizeFileName(fileName)}-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
+
+        IsExtracting = true;
+        try
+        {
+            var req = new ExtractArtifactsRequest(
+                SandboxId: SelectedSandbox.SandboxId,
+                GuestPaths: [guestPath],
+                OutputZipPath: targetPath);
+
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.ExtractArtifacts, ExtractArtifacts: req));
+
+            if (!response.Success)
+            {
+                _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            string savedPath = string.IsNullOrWhiteSpace(response.ExtractedArtifactPath)
+                ? targetPath
+                : response.ExtractedArtifactPath;
+
+            _showToast(
+                Loc.Instance.InspectorExportArtifactsTitle,
+                Loc.FormatApp("Inspector.ExportSavedFormat", savedPath),
+                false);
+        }
+        finally
+        {
+            IsExtracting = false;
+        }
+    }
+
+    [RelayCommand]
+    private async Task DumpProcessMemoryAsync()
+    {
+        if (SelectedSandbox is null
+            || SelectedDetail is null
+            || !SelectedDetail.CanDumpMemory
+            || !SelectedDetail.TargetProcessId.HasValue
+            || IsDumpingMemory)
+        {
+            return;
+        }
+
+        int pid = SelectedDetail.TargetProcessId.Value;
+        string procName = string.IsNullOrWhiteSpace(SelectedDetail.TargetProcessName)
+            ? $"pid-{pid}"
+            : SelectedDetail.TargetProcessName;
+
+        string targetPath = Path.Combine(
+            ResolveDesktopDirectory(),
+            $"Sandvisor-Dump-{SanitizeFileName(procName)}-PID{pid}-{DateTime.Now:yyyyMMdd-HHmmss}.dmp");
+
+        IsDumpingMemory = true;
+        try
+        {
+            var req = new DumpProcessMemoryRequest(
+                SandboxId: SelectedSandbox.SandboxId,
+                ProcessId: pid,
+                OutputFilePath: targetPath);
+
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.DumpProcessMemory, DumpProcessMemory: req));
+
+            if (!response.Success)
+            {
+                _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            string savedPath = string.IsNullOrWhiteSpace(response.MemoryDumpPath)
+                ? targetPath
+                : response.MemoryDumpPath;
+
+            _showToast(
+                Loc.Instance.InspectorDumpMemoryTitle,
+                Loc.FormatApp("Inspector.ExportSavedFormat", savedPath),
+                false);
+        }
+        finally
+        {
+            IsDumpingMemory = false;
+        }
+    }
+
+    // ---------- Internal Telemetry Summary & Paginated SQL Querying ----------
+
+    internal static bool AreSummariesEquivalent(TelemetrySummaryResponse? left, TelemetrySummaryResponse? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left is null || right is null)
+        {
+            return false;
+        }
+
+        if (!string.Equals(left.SandboxId, right.SandboxId, StringComparison.OrdinalIgnoreCase)
+            || left.IsRunning != right.IsRunning
+            || left.IsMonitoringEnabled != right.IsMonitoringEnabled
+            || left.CanOfflineScan != right.CanOfflineScan
+            || left.HasOfflineScan != right.HasOfflineScan
+            || left.LastOfflineScanUtc != right.LastOfflineScanUtc
+            || left.LastSequence != right.LastSequence
+            || left.ProcessCount != right.ProcessCount
+            || left.ArtifactCount != right.ArtifactCount
+            || left.FileCount != right.FileCount
+            || left.RegistryCount != right.RegistryCount
+            || left.NetworkCount != right.NetworkCount
+            || left.HasExtractableArtifacts != right.HasExtractableArtifacts
+            || left.GraphProcesses.Count != right.GraphProcesses.Count
+            || (left.ProcessIconsBase64?.Count ?? 0) != (right.ProcessIconsBase64?.Count ?? 0))
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.GraphProcesses.Count; i++)
+        {
+            TelemetryProcessRecord lp = left.GraphProcesses[i];
+            TelemetryProcessRecord rp = right.GraphProcesses[i];
+            if (lp.ProcessId != rp.ProcessId
+                || lp.ParentProcessId != rp.ParentProcessId
+                || lp.IsAlive != rp.IsAlive
+                || lp.ExitCode != rp.ExitCode
+                || lp.ExitedAtUtc != rp.ExitedAtUtc
+                || !string.Equals(lp.ImageName, rp.ImageName, StringComparison.Ordinal)
+                || !string.Equals(lp.CreationMethod, rp.CreationMethod, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private async Task ApplySummaryAsync(
+        TelemetrySummaryResponse summary,
+        bool forcePageRefresh,
+        CancellationToken cancellationToken)
+    {
+        bool sameSummary = AreSummariesEquivalent(_summary, summary);
+        bool activeTableAlreadyLoaded = SelectedTab == InspectorTab.Graph
+            || (!forcePageRefresh
+                && _loadedPageTab == SelectedTab
+                && string.Equals(_loadedPageSandboxId, summary.SandboxId, StringComparison.OrdinalIgnoreCase)
+                && _loadedPageSequence == summary.LastSequence);
+
+        if (sameSummary && activeTableAlreadyLoaded)
+        {
+            return;
+        }
+
+        if (summary.ProcessIconsBase64 is { Count: > 0 } icons)
+        {
+            _iconCache.IngestIcons(icons);
+        }
+
+        bool summaryChanged = !sameSummary;
+        _summary = summary;
+
+        RunOnUiThread(() =>
+        {
+            MergeProcessImagePaths(summary.GraphProcessImagePathsByPid, summary.GraphProcesses);
+            HasExtractableFiles = summary.HasExtractableArtifacts;
+            IsMonitoringEnabled = summary.IsMonitoringEnabled;
+            NotifySelectedSandboxRuntimeProperties();
+
+            if (summaryChanged)
+            {
+                if (SelectedTab == InspectorTab.Graph)
+                {
+                    RebuildGraphModel();
+                    _graphDirty = false;
+                }
+                else
+                {
+                    _graphDirty = true;
+                }
+            }
+        });
+
+        if (SelectedTab != InspectorTab.Graph
+            && (forcePageRefresh || Volatile.Read(ref _inFlightLocateQueries) == 0))
+        {
+            Task pageTask = LoadActivePageAsync(isBackgroundRefresh: !forcePageRefresh, cancellationToken);
+            _activePageQueryTask = pageTask;
+            await pageTask;
+        }
+    }
+
+    private void ClearTelemetryViews()
+    {
+        _summary = null;
+        _loadedPageSandboxId = null;
+        _loadedPageTab = null;
+        _loadedPageSequence = -1;
+        _graphDirty = false;
+        _processImagePathsByPid.Clear();
+        ClearRawProcessPageCache();
+
+        RunOnUiThread(() =>
+        {
+            HasExtractableFiles = false;
+            GraphModel = BehaviorGraphModel.Empty;
+            PagedProcesses.Clear();
+            PagedArtifacts.Clear();
+            PagedFiles.Clear();
+            PagedRegistry.Clear();
+            PagedNetwork.Clear();
+            _processTotalCount = 0;
+            _processTotalPages = 1;
+            _artifactTotalCount = 0;
+            _artifactTotalPages = 1;
+            _fileTotalCount = 0;
+            _fileTotalPages = 1;
+            _registryTotalCount = 0;
+            _registryTotalPages = 1;
+            _networkTotalCount = 0;
+            _networkTotalPages = 1;
+            NotifyTableEmptinessChanged();
+            NotifyPaginationChanged();
+            NotifyProcessTreeControlsChanged();
+            NotifySelectedSandboxRuntimeProperties();
+        });
+    }
+
+    private void ScheduleDebouncedPageQuery(InspectorTab tab)
+    {
+        if (SelectedTab != tab || _disposed)
+        {
+            return;
+        }
+
+        CancelPendingSearchDebounce();
+        if (SearchDebounceDelay <= TimeSpan.Zero)
+        {
+            _activePageQueryTask = LoadTabPageAsync(tab);
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        _searchDebounceCts = cts;
+        _activePageQueryTask = RunDebouncedPageQueryAsync(tab, cts);
+    }
+
+    private async Task RunDebouncedPageQueryAsync(InspectorTab tab, CancellationTokenSource cts)
+    {
+        try
+        {
+            await Task.Delay(SearchDebounceDelay, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (_disposed || cts.IsCancellationRequested || SelectedTab != tab)
+        {
+            return;
+        }
+
+        await LoadTabPageAsync(tab);
+    }
+
+    private Task LoadActivePageAsync(bool isBackgroundRefresh = false, CancellationToken cancellationToken = default)
+    {
+        return LoadTabPageAsync(SelectedTab, isBackgroundRefresh, cancellationToken);
+    }
+
+    private Task LoadTabPageAsync(
+        InspectorTab tab,
+        bool isBackgroundRefresh = false,
+        CancellationToken cancellationToken = default)
+    {
+        string? sandboxId = SelectedSandbox?.SandboxId;
+        if (_disposed || tab == InspectorTab.Graph || string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return Task.CompletedTask;
+        }
+
+        return QueryPageCoreAsync(
+            sandboxId,
+            tab,
+            pageOverride: null,
+            locateItemKey: null,
+            isBackgroundRefresh: isBackgroundRefresh,
+            cancellationToken);
+    }
+
+    private async Task QueryPageCoreAsync(
+        string sandboxId,
+        InspectorTab tab,
+        int? pageOverride,
+        string? locateItemKey,
+        bool isBackgroundRefresh,
+        CancellationToken externalToken)
+    {
+        if (_disposed
+            || tab == InspectorTab.Graph
+            || (isBackgroundRefresh && Volatile.Read(ref _inFlightLocateQueries) > 0))
+        {
+            return;
+        }
+
+        var linkedCts = externalToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(externalToken)
+            : new CancellationTokenSource();
+        ReplacePendingPageQueryCts(linkedCts);
+        CancellationToken ct = linkedCts.Token;
+
+        TelemetryPageQueryRequest query = BuildPageQueryRequest(sandboxId, tab, pageOverride, locateItemKey);
+
+        IpcResponse response;
+        try
+        {
+            response = await _backend.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.QuerySandboxTelemetryPage,
+                    SandboxId: sandboxId,
+                    TelemetryPageQuery: query),
+                ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (_disposed
+            || ct.IsCancellationRequested
+            || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase)
+            || SelectedTab != tab)
+        {
+            return;
+        }
+
+        if (!response.Success || response.TelemetryPage is not TelemetryPageResponse page)
+        {
+            return;
+        }
+
+        if (page.ProcessIconsBase64 is { Count: > 0 } pageIcons)
+        {
+            _iconCache.IngestIcons(pageIcons);
+        }
+
+        _loadedPageSandboxId = sandboxId;
+        _loadedPageTab = tab;
+        _loadedPageSequence = page.LastSequence;
+
+        RunOnUiThread(() =>
+        {
+            if (_disposed
+                || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase)
+                || SelectedTab != tab)
+            {
+                return;
+            }
+
+            MergeProcessImagePaths(page.ProcessImagePathsByPid, page.Processes);
+            int? scrollIndex = ApplyPageResponseOnUiThread(tab, page, locateItemKey);
+
+            if (!string.IsNullOrWhiteSpace(locateItemKey) && scrollIndex is int rowIdx)
+            {
+                ScrollToTableRowRequested?.Invoke(tab, rowIdx);
+            }
+        });
+    }
+
+    private TelemetryPageQueryRequest BuildPageQueryRequest(
+        string sandboxId,
+        InspectorTab tab,
+        int? pageOverride,
+        string? locateItemKey)
+    {
+        TelemetryFilterGroup? filterGroup = GetTabFilterGroup(tab);
+
+        return tab switch
+        {
+            InspectorTab.ProcessTree => new TelemetryPageQueryRequest(
+                SandboxId: sandboxId,
+                Tab: TelemetryPageTab.ProcessTree,
+                Page: Math.Max(1, pageOverride ?? _processPage),
+                PageSize: ProcessTreePageSize,
+                SearchText: ProcessSearchText.Trim(),
+                FilterKey: "All",
+                SortColumn: _processExplicitSort ? ProcessSortColumn.ToString() : null,
+                SortDescending: ProcessSortDescending,
+                LocateItemKey: locateItemKey,
+                IncludeIcons: true,
+                FilterGroup: filterGroup),
+
+            InspectorTab.Artifacts => new TelemetryPageQueryRequest(
+                SandboxId: sandboxId,
+                Tab: TelemetryPageTab.Artifacts,
+                Page: Math.Max(1, pageOverride ?? _artifactPage),
+                PageSize: PageSize,
+                SearchText: ArtifactSearchText.Trim(),
+                FilterKey: "All",
+                SortColumn: ArtifactSortColumn.ToString(),
+                SortDescending: ArtifactSortDescending,
+                LocateItemKey: locateItemKey,
+                IncludeIcons: false,
+                FilterGroup: filterGroup),
+
+            InspectorTab.Files => new TelemetryPageQueryRequest(
+                SandboxId: sandboxId,
+                Tab: TelemetryPageTab.Files,
+                Page: Math.Max(1, pageOverride ?? _filePage),
+                PageSize: PageSize,
+                SearchText: FileSearchText.Trim(),
+                FilterKey: "All",
+                SortColumn: FileSortColumn.ToString(),
+                SortDescending: FileSortDescending,
+                LocateItemKey: locateItemKey,
+                IncludeIcons: false,
+                FilterGroup: filterGroup),
+
+            InspectorTab.Registry => new TelemetryPageQueryRequest(
+                SandboxId: sandboxId,
+                Tab: TelemetryPageTab.Registry,
+                Page: Math.Max(1, pageOverride ?? _registryPage),
+                PageSize: PageSize,
+                SearchText: RegistrySearchText.Trim(),
+                FilterKey: "All",
+                SortColumn: RegistrySortColumn.ToString(),
+                SortDescending: RegistrySortDescending,
+                LocateItemKey: locateItemKey,
+                IncludeIcons: false,
+                FilterGroup: filterGroup),
+
+            _ => new TelemetryPageQueryRequest(
+                SandboxId: sandboxId,
+                Tab: TelemetryPageTab.Network,
+                Page: Math.Max(1, pageOverride ?? _networkPage),
+                PageSize: PageSize,
+                SearchText: NetworkSearchText.Trim(),
+                FilterKey: "All",
+                SortColumn: NetworkSortColumn.ToString(),
+                SortDescending: NetworkSortDescending,
+                LocateItemKey: locateItemKey,
+                IncludeIcons: false,
+                FilterGroup: filterGroup),
+        };
+    }
+
+    private int? ApplyPageResponseOnUiThread(
+        InspectorTab tab,
+        TelemetryPageResponse page,
+        string? locateItemKey)
+    {
+        string? activeSelectionKey = SelectedDetail?.ItemKey ?? _highlightedRowKey;
+        int safeTotalPages = Math.Max(1, page.TotalPages);
+        int safePage = Math.Clamp(page.Page, 1, safeTotalPages);
+        int? locatedRowIndex = page.LocatedRowIndexOnPage;
+
+        switch (tab)
+        {
+            case InspectorTab.ProcessTree:
+            {
+                _processTotalCount = page.TotalCount;
+                _processTotalPages = safeTotalPages;
+                _processPage = safePage;
+                locatedRowIndex = ApplyProcessTreePage(page.Processes ?? [], activeSelectionKey, locateItemKey)
+                    ?? locatedRowIndex;
+                break;
+            }
+
+            case InspectorTab.Artifacts:
+            {
+                _artifactTotalCount = page.TotalCount;
+                _artifactTotalPages = safeTotalPages;
+                _artifactPage = safePage;
+
+                PagedArtifacts.Clear();
+                IReadOnlyList<TelemetryArtifactRecord> items = page.Artifacts ?? [];
+                for (int i = 0; i < items.Count; i++)
+                {
+                    TelemetryArtifactRecord artifact = items[i];
+                    var row = new InspectorArtifactRow(artifact)
+                    {
+                        IsSelected = string.Equals(artifact.ItemKey, activeSelectionKey, StringComparison.Ordinal),
+                    };
+                    PagedArtifacts.Add(row);
+                }
+
+                if (SelectedDetail is not null
+                    && SelectedDetail.ItemKey.StartsWith("artifact:", StringComparison.Ordinal)
+                    && !PagedArtifacts.Any(r => string.Equals(r.ItemKey, SelectedDetail.ItemKey, StringComparison.Ordinal)))
+                {
+                    SelectedDetail = null;
+                    _selectedDetailSourceRecord = null;
+                    _highlightedRowKey = null;
+                }
+
+                OnPropertyChanged(nameof(HasPagedArtifacts));
+                OnPropertyChanged(nameof(HasNoPagedArtifacts));
+                break;
+            }
+
+            case InspectorTab.Files:
+            {
+                _fileTotalCount = page.TotalCount;
+                _fileTotalPages = safeTotalPages;
+                _filePage = safePage;
+
+                PagedFiles.Clear();
+                IReadOnlyList<TelemetryFileEvent> items = page.Files ?? [];
+                for (int i = 0; i < items.Count; i++)
+                {
+                    TelemetryFileEvent ev = items[i];
+                    var row = new InspectorFileRow(ev)
+                    {
+                        IsSelected = string.Equals($"file:{ev.Sequence}", activeSelectionKey, StringComparison.Ordinal),
+                    };
+                    PagedFiles.Add(row);
+                }
+
+                OnPropertyChanged(nameof(HasPagedFiles));
+                OnPropertyChanged(nameof(HasNoPagedFiles));
+                break;
+            }
+
+            case InspectorTab.Registry:
+            {
+                _registryTotalCount = page.TotalCount;
+                _registryTotalPages = safeTotalPages;
+                _registryPage = safePage;
+
+                PagedRegistry.Clear();
+                IReadOnlyList<TelemetryRegistryEvent> items = page.Registry ?? [];
+                for (int i = 0; i < items.Count; i++)
+                {
+                    TelemetryRegistryEvent ev = items[i];
+                    var row = new InspectorRegistryRow(ev)
+                    {
+                        IsSelected = string.Equals($"reg:{ev.Sequence}", activeSelectionKey, StringComparison.Ordinal),
+                    };
+                    PagedRegistry.Add(row);
+                }
+
+                OnPropertyChanged(nameof(HasPagedRegistry));
+                OnPropertyChanged(nameof(HasNoPagedRegistry));
+                break;
+            }
+
+            case InspectorTab.Network:
+            {
+                _networkTotalCount = page.TotalCount;
+                _networkTotalPages = safeTotalPages;
+                _networkPage = safePage;
+
+                PagedNetwork.Clear();
+                IReadOnlyList<TelemetryNetworkEvent> items = page.Network ?? [];
+                for (int i = 0; i < items.Count; i++)
+                {
+                    TelemetryNetworkEvent ev = items[i];
+                    var row = new InspectorNetworkRow(ev)
+                    {
+                        IsSelected = string.Equals($"net:{ev.Sequence}", activeSelectionKey, StringComparison.Ordinal),
+                    };
+                    PagedNetwork.Add(row);
+                }
+
+                OnPropertyChanged(nameof(HasPagedNetwork));
+                OnPropertyChanged(nameof(HasNoPagedNetwork));
+                break;
+            }
+        }
+
+        NotifyPaginationChanged();
+        return locatedRowIndex;
+    }
+
+    private void ResetPageForTab(InspectorTab tab)
+    {
+        switch (tab)
+        {
+            case InspectorTab.ProcessTree:
+                _processPage = 1;
+                break;
+            case InspectorTab.Artifacts:
+                _artifactPage = 1;
+                break;
+            case InspectorTab.Files:
+                _filePage = 1;
+                break;
+            case InspectorTab.Registry:
+                _registryPage = 1;
+                break;
+            case InspectorTab.Network:
+                _networkPage = 1;
+                break;
+        }
+    }
+
+    // ---------- Static Formatting Helpers ----------
+
+    internal static string FormatCreationMethod(string? method)
+    {
+        if (string.IsNullOrWhiteSpace(method))
+        {
+            return string.Empty;
+        }
+
+        return method.Trim().ToUpperInvariant() switch
+        {
+            "REMOTETHREAD" => Loc.Instance.InspectorProvRemoteThread,
+            "WMI" => Loc.Instance.InspectorProvWmi,
+            "SERVICE" => Loc.Instance.InspectorProvService,
+            "SCHEDULEDTASK" => Loc.Instance.InspectorProvScheduledTask,
+            "PPIDSPOOFED" => Loc.Instance.InspectorProvPpidSpoofed,
+            _ => string.Empty,
+        };
+    }
+
+    internal static string FormatFileAction(string? action)
+    {
+        if (string.IsNullOrWhiteSpace(action))
+        {
+            return "—";
+        }
+
+        return action.Trim().ToUpperInvariant() switch
+        {
+            "CREATED" or "CREATE" => Loc.Instance.InspectorFileActionCreated,
+            "MODIFIED" or "MODIFY" or "WRITE" => Loc.Instance.InspectorFileActionModified,
+            "DELETED" or "DELETE" => Loc.Instance.InspectorFileActionDeleted,
+            "RENAMED" or "RENAME" => Loc.Instance.InspectorFileActionRenamed,
+            _ => action,
+        };
+    }
+
+    internal static string FormatRegistryAction(string? action)
+    {
+        if (string.IsNullOrWhiteSpace(action))
+        {
+            return "—";
+        }
+
+        return action.Trim().ToUpperInvariant() switch
+        {
+            "SETVALUE" => Loc.Instance.InspectorRegActionSetValue,
+            "CREATEKEY" => Loc.Instance.InspectorRegActionCreateKey,
+            "DELETEVALUE" => Loc.Instance.InspectorRegActionDeleteValue,
+            "DELETEKEY" => Loc.Instance.InspectorRegActionDeleteKey,
+            "CREATED" or "CREATE" => Loc.Instance.InspectorFileActionCreated,
+            "MODIFIED" or "MODIFY" => Loc.Instance.InspectorFileActionModified,
+            "DELETED" or "DELETE" => Loc.Instance.InspectorFileActionDeleted,
+            _ => action,
+        };
+    }
+
+    internal static string FormatSourceProcess(
+        string? processName,
+        int processId,
+        TelemetrySource source = TelemetrySource.LiveKernel)
+    {
+        if (processId <= 0
+            && (source == TelemetrySource.DiskDiff || string.Equals(processName, "DiskDiff", StringComparison.OrdinalIgnoreCase))
+            && (string.IsNullOrWhiteSpace(processName) || string.Equals(processName, "DiskDiff", StringComparison.OrdinalIgnoreCase)))
+        {
+            return Loc.Instance.InspectorFilterDiskScan;
+        }
+
+        if (!string.IsNullOrWhiteSpace(processName))
+        {
+            return processId > 0 ? $"{processName} ({processId})" : processName;
+        }
+
+        return processId > 0 ? $"PID {processId}" : "—";
+    }
+
+    internal static string FormatNetworkDestination(TelemetryNetworkEvent net)
+    {
+        string host = !string.IsNullOrWhiteSpace(net.DomainName)
+            ? net.DomainName
+            : net.RemoteEndpoint;
+        return net.RemotePort > 0 ? $"{host}:{net.RemotePort}" : host;
+    }
+
+    internal static string FormatByteSize(long bytes)
+    {
+        if (bytes < 1024)
+        {
+            return $"{bytes} B";
+        }
+
+        double kb = bytes / 1024.0;
+        if (kb < 1024.0)
+        {
+            return $"{kb:0.#} KB";
+        }
+
+        double mb = kb / 1024.0;
+        if (mb < 1024.0)
+        {
+            return $"{mb:0.#} MB";
+        }
+
+        return $"{mb / 1024.0:0.##} GB";
+    }
+
+    private static string FormatSortHeader(string label, bool isActive, bool descending)
+    {
+        if (!isActive)
+        {
+            return label;
+        }
+
+        return descending ? $"{label} ↓" : $"{label} ↑";
+    }
+
+    private static string ResolveDesktopDirectory()
+    {
+        string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        if (!string.IsNullOrWhiteSpace(desktopDir))
+        {
+            return desktopDir;
+        }
+
+        return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    }
+
+    private static string SanitizeFileName(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return "sandbox";
+        }
+
+        char[] invalid = Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(raw.Length);
+        for (int i = 0; i < raw.Length; i++)
+        {
+            char c = raw[i];
+            if (c == ' ' || Array.IndexOf(invalid, c) >= 0)
+            {
+                sb.Append('-');
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+
+        string cleaned = sb.ToString().Trim('-');
+        return string.IsNullOrWhiteSpace(cleaned) ? "sandbox" : cleaned;
+    }
+
+    private void CancelPendingPageQuery()
+    {
+        ReplacePendingPageQueryCts(null);
+    }
+
+    private void ReplacePendingPageQueryCts(CancellationTokenSource? next)
+    {
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _pageQueryCts, next);
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    private void CancelPendingSearchDebounce()
+    {
+        CancellationTokenSource? cts = _searchDebounceCts;
+        _searchDebounceCts = null;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    private int FindSandboxOptionIndex(string sandboxId)
+    {
+        for (int i = 0; i < Sandboxes.Count; i++)
+        {
+            if (string.Equals(Sandboxes[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private InspectorSandboxOption? FindSandboxOption(string sandboxId)
+    {
+        int idx = FindSandboxOptionIndex(sandboxId);
+        return idx >= 0 ? Sandboxes[idx] : null;
+    }
+
+    private void NotifySelectedSandboxRuntimeProperties()
+    {
+        OnPropertyChanged(nameof(HasSandboxes));
+        OnPropertyChanged(nameof(HasNoSandboxes));
+        OnPropertyChanged(nameof(HasSelectedSandbox));
+        OnPropertyChanged(nameof(ShowMonitoringDisabledBanner));
+        OnPropertyChanged(nameof(IsSelectedRunning));
+        OnPropertyChanged(nameof(IsSelectedStopped));
+        OnPropertyChanged(nameof(SelectedStatusLabel));
+        OnPropertyChanged(nameof(CanOfflineScan));
+        OnPropertyChanged(nameof(CanRunOfflineScan));
+        OnPropertyChanged(nameof(OfflineScanButtonLabel));
+        OnPropertyChanged(nameof(OfflineScanTooltip));
+        OnPropertyChanged(nameof(CanExtractAllArtifacts));
+        OnPropertyChanged(nameof(ExportAllTooltip));
+        OnPropertyChanged(nameof(CanDumpSelectedProcess));
+        OnPropertyChanged(nameof(CanExtractSelectedArtifact));
+        OnPropertyChanged(nameof(CanJumpToSelectedDetailTable));
+    }
+
+    private void NotifyTableEmptinessChanged()
+    {
+        OnPropertyChanged(nameof(HasPagedProcesses));
+        OnPropertyChanged(nameof(HasNoPagedProcesses));
+        OnPropertyChanged(nameof(HasPagedArtifacts));
+        OnPropertyChanged(nameof(HasNoPagedArtifacts));
+        OnPropertyChanged(nameof(HasPagedFiles));
+        OnPropertyChanged(nameof(HasNoPagedFiles));
+        OnPropertyChanged(nameof(HasPagedRegistry));
+        OnPropertyChanged(nameof(HasNoPagedRegistry));
+        OnPropertyChanged(nameof(HasPagedNetwork));
+        OnPropertyChanged(nameof(HasNoPagedNetwork));
+    }
+
+    private void NotifyProcessSortHeaders()
+    {
+        OnPropertyChanged(nameof(IsProcSortPid));
+        OnPropertyChanged(nameof(IsProcSortName));
+        OnPropertyChanged(nameof(IsProcSortParent));
+        OnPropertyChanged(nameof(IsProcSortStatus));
+        OnPropertyChanged(nameof(IsProcSortStarted));
+        OnPropertyChanged(nameof(ProcHeaderPid));
+        OnPropertyChanged(nameof(ProcHeaderName));
+        OnPropertyChanged(nameof(ProcHeaderParent));
+        OnPropertyChanged(nameof(ProcHeaderStatus));
+        OnPropertyChanged(nameof(ProcHeaderStarted));
+    }
+
+    private void NotifyAllSortHeaders()
+    {
+        NotifyProcessSortHeaders();
+        OnPropertyChanged(nameof(ArtifactHeaderName));
+        OnPropertyChanged(nameof(ArtifactHeaderPath));
+        OnPropertyChanged(nameof(ArtifactHeaderProcess));
+        OnPropertyChanged(nameof(ArtifactHeaderSize));
+        OnPropertyChanged(nameof(ArtifactHeaderLastWrite));
+        OnPropertyChanged(nameof(ArtifactHeaderAction));
+        OnPropertyChanged(nameof(FileHeaderSeq));
+        OnPropertyChanged(nameof(FileHeaderTime));
+        OnPropertyChanged(nameof(FileHeaderAction));
+        OnPropertyChanged(nameof(FileHeaderPath));
+        OnPropertyChanged(nameof(FileHeaderProcess));
+        OnPropertyChanged(nameof(FileHeaderSize));
+        OnPropertyChanged(nameof(RegHeaderSeq));
+        OnPropertyChanged(nameof(RegHeaderTime));
+        OnPropertyChanged(nameof(RegHeaderAction));
+        OnPropertyChanged(nameof(RegHeaderKey));
+        OnPropertyChanged(nameof(RegHeaderProcess));
+        OnPropertyChanged(nameof(NetHeaderSeq));
+        OnPropertyChanged(nameof(NetHeaderTime));
+        OnPropertyChanged(nameof(NetHeaderProtocol));
+        OnPropertyChanged(nameof(NetHeaderDestination));
+        OnPropertyChanged(nameof(NetHeaderProcess));
+        OnPropertyChanged(nameof(NetHeaderStatus));
+    }
+
+    private void NotifyPaginationChanged()
+    {
+        OnPropertyChanged(nameof(ActivePage));
+        OnPropertyChanged(nameof(ActiveTotalPages));
+        OnPropertyChanged(nameof(ActiveTotalCount));
+        OnPropertyChanged(nameof(ActivePageSummaryText));
+        OnPropertyChanged(nameof(ActivePageIndicatorText));
+        OnPropertyChanged(nameof(CanGoPreviousPage));
+        OnPropertyChanged(nameof(CanGoNextPage));
+    }
+
+    private static void RunOnUiThread(Action action)
+    {
+        if (Application.Current is null || Dispatcher.UIThread.CheckAccess())
+        {
+            action();
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(action);
+        }
+    }
+}

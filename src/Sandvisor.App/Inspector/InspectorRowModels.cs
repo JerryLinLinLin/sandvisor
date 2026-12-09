@@ -1,0 +1,806 @@
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.Text;
+using Avalonia;
+using Avalonia.Media.Imaging;
+using CommunityToolkit.Mvvm.ComponentModel;
+using Sandvisor.App.Controls;
+using Sandvisor.App.Localization;
+using Sandvisor.Core.Models;
+
+namespace Sandvisor.App.ViewModels;
+
+public enum ProcessSortColumn
+{
+    Pid = 0,
+    ImageName = 1,
+    ParentPid = 2,
+    Status = 3,
+    StartedAt = 4,
+}
+
+public enum FileSortColumn
+{
+    Sequence = 0,
+    Timestamp = 1,
+    Action = 2,
+    Path = 3,
+    Process = 4,
+    Size = 5,
+}
+
+public enum ArtifactSortColumn
+{
+    Name = 0,
+    Path = 1,
+    Process = 2,
+    Size = 3,
+    LastWrite = 4,
+    Action = 5,
+}
+
+public enum RegistrySortColumn
+{
+    Sequence = 0,
+    Timestamp = 1,
+    Action = 2,
+    KeyPath = 3,
+    Process = 4,
+}
+
+public enum NetworkSortColumn
+{
+    Sequence = 0,
+    Timestamp = 1,
+    Protocol = 2,
+    Destination = 3,
+    Process = 4,
+    Status = 5,
+}
+
+public enum InspectorFilterFieldKind
+{
+    Text = 0,
+    Numeric = 1,
+    Enum = 2,
+}
+
+public sealed partial class InspectorSandboxOption : ObservableObject
+{
+    public InspectorSandboxOption(
+        string sandboxId,
+        string name,
+        bool isRunning,
+        bool canOfflineScan)
+    {
+        SandboxId = sandboxId;
+        Name = name;
+        IsRunning = isRunning;
+        CanOfflineScan = canOfflineScan;
+    }
+
+    public string SandboxId { get; }
+
+    [ObservableProperty]
+    public partial string Name { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsRunning { get; set; }
+
+    [ObservableProperty]
+    public partial bool CanOfflineScan { get; set; }
+
+    public override string ToString()
+    {
+        return Name;
+    }
+}
+
+public sealed partial class InspectorProcessRow : ObservableObject
+{
+    public InspectorProcessRow(
+        TelemetryProcessRecord record,
+        int depth,
+        Bitmap? iconBitmap = null,
+        string? nodeKey = null,
+        bool isLastSibling = false,
+        ulong ancestorContinuesMask = 0UL,
+        bool hasChildren = false,
+        bool isCollapsed = false,
+        int hiddenDescendantCount = 0,
+        bool showTreeToggleSlot = false)
+    {
+        Record = record;
+        Depth = depth;
+        IconBitmap = iconBitmap;
+        NodeKey = !string.IsNullOrWhiteSpace(nodeKey)
+            ? nodeKey
+            : InspectorViewModel.GetProcessItemKey(record);
+        IsLastSibling = isLastSibling;
+        AncestorContinuesMask = ancestorContinuesMask;
+        HasChildren = hasChildren;
+        IsCollapsed = isCollapsed;
+        HiddenDescendantCount = hiddenDescendantCount;
+        ShowTreeToggleSlot = showTreeToggleSlot;
+    }
+
+    public TelemetryProcessRecord Record { get; }
+
+    public string NodeKey { get; }
+
+    public int ProcessId => Record.ProcessId;
+
+    public int ParentProcessId => Record.ParentProcessId;
+
+    public string PidText => Record.ProcessId.ToString(CultureInfo.InvariantCulture);
+
+    public string ParentPidText => Record.ParentProcessId > 0
+        ? Record.ParentProcessId.ToString(CultureInfo.InvariantCulture)
+        : "—";
+
+    public string ImageName => Record.ImageName;
+
+    public int Depth { get; }
+
+    public bool IsLastSibling { get; }
+
+    public ulong AncestorContinuesMask { get; }
+
+    public bool HasChildren { get; }
+
+    public bool ShowTreeToggleSlot { get; }
+
+    public bool IsCollapsed { get; }
+
+    public bool IsExpanded => HasChildren && !IsCollapsed;
+
+    public int HiddenDescendantCount { get; }
+
+    public bool HasCollapsedDescendants => IsCollapsed && HiddenDescendantCount > 0;
+
+    public string CollapsedCountBadgeText => $"+{HiddenDescendantCount}";
+
+    public string TreeToggleTooltip => IsCollapsed
+        ? Loc.Instance.InspectorTreeExpandNodeTooltip
+        : Loc.Instance.InspectorTreeCollapseNodeTooltip;
+
+    public string CollapsedDescendantsTooltip => Loc.FormatApp(
+        "Inspector.TreeCollapsedCountFormat",
+        HiddenDescendantCount);
+
+    public string? CreationMethod => Record.CreationMethod;
+
+    public string ProvenanceLabel => InspectorViewModel.FormatCreationMethod(Record.CreationMethod);
+
+    public bool HasProvenance => !string.IsNullOrEmpty(ProvenanceLabel);
+
+    public bool IsProvenanceDanger =>
+        string.Equals(Record.CreationMethod, "RemoteThread", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(Record.CreationMethod, "PpidSpoofed", StringComparison.OrdinalIgnoreCase);
+
+    public bool IsProvenanceWarn =>
+        string.Equals(Record.CreationMethod, "Wmi", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(Record.CreationMethod, "ScheduledTask", StringComparison.OrdinalIgnoreCase);
+
+    public bool IsProvenanceInfo =>
+        string.Equals(Record.CreationMethod, "Service", StringComparison.OrdinalIgnoreCase);
+
+    public string ProvenanceTooltip => !HasProvenance
+        ? string.Empty
+        : Record.CreatorProcessId > 0
+            ? Loc.FormatApp("Inspector.ProvTooltipFormat", ProvenanceLabel, Record.CreatorProcessId)
+            : Loc.FormatApp("Inspector.ProvTooltipNoPidFormat", ProvenanceLabel);
+
+    public Bitmap? IconBitmap { get; }
+
+    public bool HasIcon => IconBitmap is not null;
+
+    public bool HasNoIcon => IconBitmap is null;
+
+    public Thickness IndentMargin => new(Math.Min(Depth, 6) * 14.0, 0, 0, 0);
+
+    public bool IsAlive => Record.IsAlive;
+
+    public bool IsExited => !Record.IsAlive;
+
+    public string StatusText => Record.IsAlive
+        ? Loc.Instance.InspectorProcessRunning
+        : Record.ExitCode.HasValue
+            ? Loc.FormatApp("Inspector.ProcessExitedCodeFormat", Record.ExitCode.Value)
+            : Loc.Instance.InspectorProcessExited;
+
+    public string StartedAtText => Record.StartedAtUtc.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+
+    public DateTimeOffset StartedAtUtc => Record.StartedAtUtc;
+
+    [ObservableProperty]
+    public partial bool IsSelected { get; set; }
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(StatusText));
+        OnPropertyChanged(nameof(TreeToggleTooltip));
+        OnPropertyChanged(nameof(CollapsedDescendantsTooltip));
+        OnPropertyChanged(nameof(ProvenanceLabel));
+        OnPropertyChanged(nameof(ProvenanceTooltip));
+    }
+}
+
+public sealed partial class InspectorArtifactRow : ObservableObject
+{
+    public InspectorArtifactRow(TelemetryArtifactRecord item)
+    {
+        Item = item;
+    }
+
+    public TelemetryArtifactRecord Item { get; }
+
+    public string ItemKey => Item.ItemKey;
+
+    public string FileName => Item.FileName;
+
+    public string Path => Item.NormalizedPath;
+
+    public string InitialAction => Item.InitialAction;
+
+    public string ActionDisplay => InspectorViewModel.FormatFileAction(Item.InitialAction);
+
+    public string ProcessDisplay => InspectorViewModel.FormatSourceProcess(Item.ProcessName, Item.ProcessId, Item.Source);
+
+    public long SizeBytes => Item.SizeBytes;
+
+    public string SizeText => Item.SizeBytes > 0
+        ? InspectorViewModel.FormatByteSize(Item.SizeBytes)
+        : "—";
+
+    public DateTimeOffset LastWriteUtc => Item.LastWriteUtc;
+
+    public string LastWriteText => Item.LastWriteUtc.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+
+    public string? Sha256 => Item.Sha256;
+
+    public bool CanExtract => Item.CanExtract;
+
+    public TelemetrySource Source => Item.Source;
+
+    public bool IsFromDiskScan => Item.IsFromDiskScan;
+
+    [ObservableProperty]
+    public partial bool IsSelected { get; set; }
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(ActionDisplay));
+        OnPropertyChanged(nameof(ProcessDisplay));
+    }
+}
+
+public sealed partial class InspectorFileRow : ObservableObject
+{
+    public InspectorFileRow(TelemetryFileEvent record)
+    {
+        Record = record;
+    }
+
+    public TelemetryFileEvent Record { get; }
+
+    public long Sequence => Record.Sequence;
+
+    public string SequenceText => Record.Sequence.ToString(CultureInfo.InvariantCulture);
+
+    public DateTimeOffset TimestampUtc => Record.TimestampUtc;
+
+    public string TimeText => Record.TimestampUtc.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+
+    public string RawAction => Record.Action;
+
+    public string ActionDisplay => InspectorViewModel.FormatFileAction(Record.Action);
+
+    public bool IsDeleted => string.Equals(Record.Action, "Deleted", StringComparison.OrdinalIgnoreCase);
+
+    public string Path => Record.Path;
+
+    public string ProcessDisplay => InspectorViewModel.FormatSourceProcess(Record.ProcessName, Record.ProcessId, Record.Source);
+
+    public long SizeBytes => Record.SizeBytes;
+
+    public string SizeText => Record.SizeBytes > 0
+        ? InspectorViewModel.FormatByteSize(Record.SizeBytes)
+        : "—";
+
+    public bool CanExtract => Record.CanExtract;
+
+    public string ArtifactText => Record.CanExtract
+        ? Loc.Instance.InspectorArtifactExtractable
+        : Loc.Instance.InspectorArtifactUnavailable;
+
+    [ObservableProperty]
+    public partial bool IsSelected { get; set; }
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(ActionDisplay));
+        OnPropertyChanged(nameof(ProcessDisplay));
+        OnPropertyChanged(nameof(ArtifactText));
+    }
+}
+
+public sealed partial class InspectorRegistryRow : ObservableObject
+{
+    public InspectorRegistryRow(TelemetryRegistryEvent record)
+    {
+        Record = record;
+    }
+
+    public TelemetryRegistryEvent Record { get; }
+
+    public long Sequence => Record.Sequence;
+
+    public string SequenceText => Record.Sequence.ToString(CultureInfo.InvariantCulture);
+
+    public DateTimeOffset TimestampUtc => Record.TimestampUtc;
+
+    public string TimeText => Record.TimestampUtc.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+
+    public string RawAction => Record.Action;
+
+    public string ActionDisplay => InspectorViewModel.FormatRegistryAction(Record.Action);
+
+    public string KeyPath => Record.KeyPath;
+
+    public string DisplayKeyPath => string.IsNullOrWhiteSpace(Record.ValueName)
+        ? Record.KeyPath
+        : $"{Record.KeyPath}\\{Record.ValueName}";
+
+    public bool IsPersistence => Record.IsPersistence;
+
+    public string ProcessDisplay => InspectorViewModel.FormatSourceProcess(Record.ProcessName, Record.ProcessId, Record.Source);
+
+    [ObservableProperty]
+    public partial bool IsSelected { get; set; }
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(ActionDisplay));
+        OnPropertyChanged(nameof(ProcessDisplay));
+    }
+}
+
+public sealed partial class InspectorNetworkRow : ObservableObject
+{
+    public InspectorNetworkRow(TelemetryNetworkEvent record)
+    {
+        Record = record;
+    }
+
+    public TelemetryNetworkEvent Record { get; }
+
+    public long Sequence => Record.Sequence;
+
+    public string SequenceText => Record.Sequence.ToString(CultureInfo.InvariantCulture);
+
+    public DateTimeOffset TimestampUtc => Record.TimestampUtc;
+
+    public string TimeText => Record.TimestampUtc.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+
+    public string Protocol => Record.Protocol;
+
+    public string DestinationDisplay => InspectorViewModel.FormatNetworkDestination(Record);
+
+    public string ProcessDisplay => InspectorViewModel.FormatSourceProcess(Record.ProcessName, Record.ProcessId, Record.Source);
+
+    public bool IsBlocked => Record.IsBlocked;
+
+    public bool IsAllowed => !Record.IsBlocked;
+
+    public string StatusText => Record.IsBlocked
+        ? Loc.Instance.InspectorNetworkBlocked
+        : Loc.Instance.InspectorNetworkAllowed;
+
+    [ObservableProperty]
+    public partial bool IsSelected { get; set; }
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(StatusText));
+        OnPropertyChanged(nameof(ProcessDisplay));
+    }
+}
+
+public sealed record InspectorDetailField(string Label, string Value, bool IsMonospace = false);
+
+public sealed class InspectorDetailViewModel
+{
+    public required BehaviorGraphNodeKind Kind { get; init; }
+
+    public required string ItemKey { get; init; }
+
+    public required string HeaderTitle { get; init; }
+
+    public required string Title { get; init; }
+
+    public required IconKind HeaderIcon { get; init; }
+
+    public bool IsIconActive { get; init; }
+
+    public bool IsIconWarn { get; init; }
+
+    public bool IsIconError { get; init; }
+
+    public required IReadOnlyList<InspectorDetailField> Metadata { get; init; }
+
+    public string? MonospaceLabel { get; init; }
+
+    public string? MonospaceText { get; init; }
+
+    public bool HasMonospaceBlock => !string.IsNullOrWhiteSpace(MonospaceText);
+
+    public bool CanDumpMemory { get; init; }
+
+    public int? TargetProcessId { get; init; }
+
+    public string? TargetProcessName { get; init; }
+
+    public bool CanExtractArtifact { get; init; }
+
+    public string? TargetGuestPath { get; init; }
+
+    public string FormatForClipboard()
+    {
+        var sb = new StringBuilder(256);
+        sb.AppendLine(Title);
+        for (int i = 0; i < Metadata.Count; i++)
+        {
+            sb.Append(Metadata[i].Label).Append(": ").AppendLine(Metadata[i].Value);
+        }
+
+        if (HasMonospaceBlock)
+        {
+            sb.AppendLine();
+            if (!string.IsNullOrWhiteSpace(MonospaceLabel))
+            {
+                sb.AppendLine(MonospaceLabel);
+            }
+
+            sb.AppendLine(MonospaceText);
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+}
+
+public sealed partial class InspectorFilterEnumOption : ObservableObject
+{
+    private readonly Func<string> _labelFactory;
+
+    public InspectorFilterEnumOption(string value, Func<string> labelFactory)
+    {
+        Value = value;
+        _labelFactory = labelFactory;
+    }
+
+    public string Value { get; }
+
+    public string Label => _labelFactory();
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+    }
+
+    public override string ToString() => Label;
+}
+
+public sealed partial class InspectorFilterOperatorOption : ObservableObject
+{
+    private readonly Func<string> _labelFactory;
+
+    public InspectorFilterOperatorOption(TelemetryFilterOperator op, Func<string> labelFactory)
+    {
+        Operator = op;
+        _labelFactory = labelFactory;
+    }
+
+    public TelemetryFilterOperator Operator { get; }
+
+    public string Label => _labelFactory();
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+    }
+
+    public override string ToString() => Label;
+}
+
+public sealed partial class InspectorFilterFieldOption : ObservableObject
+{
+    private readonly Func<string> _labelFactory;
+
+    public InspectorFilterFieldOption(
+        string fieldKey,
+        InspectorFilterFieldKind kind,
+        Func<string> labelFactory,
+        IReadOnlyList<InspectorFilterEnumOption>? enumOptions = null)
+    {
+        FieldKey = fieldKey;
+        Kind = kind;
+        _labelFactory = labelFactory;
+        EnumOptions = enumOptions ?? [];
+    }
+
+    public string FieldKey { get; }
+
+    public InspectorFilterFieldKind Kind { get; }
+
+    public IReadOnlyList<InspectorFilterEnumOption> EnumOptions { get; }
+
+    public bool IsEnum => Kind == InspectorFilterFieldKind.Enum;
+
+    public bool IsTextOrNumeric => !IsEnum;
+
+    public string Label => _labelFactory();
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+        for (int i = 0; i < EnumOptions.Count; i++)
+        {
+            EnumOptions[i].RefreshLocalizedText();
+        }
+    }
+
+    public override string ToString() => Label;
+}
+
+public sealed partial class InspectorColumnPopoverCheckItem : ObservableObject
+{
+    private readonly Func<string> _labelFactory;
+
+    public InspectorColumnPopoverCheckItem(string value, Func<string> labelFactory, bool isChecked)
+    {
+        Value = value;
+        _labelFactory = labelFactory;
+        IsChecked = isChecked;
+    }
+
+    public string Value { get; }
+
+    public string Label => _labelFactory();
+
+    [ObservableProperty]
+    public partial bool IsChecked { get; set; }
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+    }
+}
+
+public sealed partial class InspectorFilterRuleRow : ObservableObject
+{
+    private readonly Func<InspectorFilterFieldKind, IReadOnlyList<InspectorFilterOperatorOption>> _operatorResolver;
+
+    public InspectorFilterRuleRow(
+        IReadOnlyList<InspectorFilterFieldOption> availableFields,
+        Func<InspectorFilterFieldKind, IReadOnlyList<InspectorFilterOperatorOption>> operatorResolver,
+        TelemetryFilterCondition? initialCondition = null)
+    {
+        AvailableFields = availableFields;
+        _operatorResolver = operatorResolver;
+        ValueText = string.Empty;
+
+        InspectorFilterFieldOption? field = null;
+        if (initialCondition is not null)
+        {
+            for (int i = 0; i < availableFields.Count; i++)
+            {
+                if (string.Equals(availableFields[i].FieldKey, initialCondition.Field, StringComparison.OrdinalIgnoreCase))
+                {
+                    field = availableFields[i];
+                    break;
+                }
+            }
+        }
+
+        field ??= availableFields.Count > 0 ? availableFields[0] : null;
+        SelectedField = field;
+
+        if (initialCondition is not null && field is not null)
+        {
+            for (int i = 0; i < AvailableOperators.Count; i++)
+            {
+                if (AvailableOperators[i].Operator == initialCondition.Operator)
+                {
+                    SelectedOperator = AvailableOperators[i];
+                    break;
+                }
+            }
+
+            if (field.IsEnum)
+            {
+                for (int i = 0; i < EnumOptions.Count; i++)
+                {
+                    if (string.Equals(EnumOptions[i].Value, initialCondition.Value, StringComparison.OrdinalIgnoreCase))
+                    {
+                        SelectedEnumOption = EnumOptions[i];
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                ValueText = initialCondition.Value;
+            }
+        }
+    }
+
+    public IReadOnlyList<InspectorFilterFieldOption> AvailableFields { get; }
+
+    public ObservableCollection<InspectorFilterOperatorOption> AvailableOperators { get; } = [];
+
+    public ObservableCollection<InspectorFilterEnumOption> EnumOptions { get; } = [];
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsEnumField))]
+    [NotifyPropertyChangedFor(nameof(IsTextField))]
+    public partial InspectorFilterFieldOption? SelectedField { get; set; }
+
+    public bool IsEnumField => SelectedField is { IsEnum: true };
+
+    public bool IsTextField => !IsEnumField;
+
+    [ObservableProperty]
+    public partial InspectorFilterOperatorOption? SelectedOperator { get; set; }
+
+    [ObservableProperty]
+    public partial InspectorFilterEnumOption? SelectedEnumOption { get; set; }
+
+    [ObservableProperty]
+    public partial string ValueText { get; set; }
+
+    partial void OnSelectedFieldChanged(InspectorFilterFieldOption? value)
+    {
+        AvailableOperators.Clear();
+        EnumOptions.Clear();
+
+        if (value is null)
+        {
+            SelectedOperator = null;
+            SelectedEnumOption = null;
+            return;
+        }
+
+        IReadOnlyList<InspectorFilterOperatorOption> ops = _operatorResolver(value.Kind);
+        for (int i = 0; i < ops.Count; i++)
+        {
+            AvailableOperators.Add(ops[i]);
+        }
+
+        SelectedOperator = AvailableOperators.Count > 0 ? AvailableOperators[0] : null;
+
+        if (value.IsEnum)
+        {
+            for (int i = 0; i < value.EnumOptions.Count; i++)
+            {
+                EnumOptions.Add(value.EnumOptions[i]);
+            }
+
+            SelectedEnumOption = EnumOptions.Count > 0 ? EnumOptions[0] : null;
+        }
+        else
+        {
+            SelectedEnumOption = null;
+        }
+    }
+
+    public TelemetryFilterCondition? ToCondition()
+    {
+        if (SelectedField is null || SelectedOperator is null)
+        {
+            return null;
+        }
+
+        if (SelectedField.IsEnum)
+        {
+            if (SelectedEnumOption is null)
+            {
+                return null;
+            }
+
+            return new TelemetryFilterCondition(
+                SelectedField.FieldKey,
+                SelectedOperator.Operator,
+                SelectedEnumOption.Value);
+        }
+
+        string trimmed = ValueText.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return null;
+        }
+
+        return new TelemetryFilterCondition(
+            SelectedField.FieldKey,
+            SelectedOperator.Operator,
+            trimmed);
+    }
+
+    public void RefreshLocalizedText()
+    {
+        for (int i = 0; i < AvailableOperators.Count; i++)
+        {
+            AvailableOperators[i].RefreshLocalizedText();
+        }
+
+        for (int i = 0; i < EnumOptions.Count; i++)
+        {
+            EnumOptions[i].RefreshLocalizedText();
+        }
+    }
+}
+
+public sealed partial class InspectorActiveFilterChip : ObservableObject
+{
+    public InspectorActiveFilterChip(
+        int index,
+        InspectorTab tab,
+        TelemetryFilterCondition condition,
+        string displayText,
+        string logicLabel)
+    {
+        Index = index;
+        Tab = tab;
+        Condition = condition;
+        DisplayText = displayText;
+        LogicLabel = logicLabel;
+    }
+
+    public int Index { get; }
+
+    public InspectorTab Tab { get; }
+
+    public TelemetryFilterCondition Condition { get; }
+
+    public bool ShowLogicSeparator => Index > 0;
+
+    [ObservableProperty]
+    public partial string DisplayText { get; set; }
+
+    [ObservableProperty]
+    public partial string LogicLabel { get; set; }
+}
+
+public sealed partial class InspectorFilterPresetItem : ObservableObject
+{
+    private readonly Func<string> _labelFactory;
+
+    public InspectorFilterPresetItem(
+        string key,
+        IconKind icon,
+        Func<string> labelFactory,
+        TelemetryFilterLogic logic,
+        IReadOnlyList<TelemetryFilterCondition> conditions)
+    {
+        Key = key;
+        Icon = icon;
+        _labelFactory = labelFactory;
+        Logic = logic;
+        Conditions = conditions;
+    }
+
+    public string Key { get; }
+
+    public IconKind Icon { get; }
+
+    public TelemetryFilterLogic Logic { get; }
+
+    public IReadOnlyList<TelemetryFilterCondition> Conditions { get; }
+
+    public string Label => _labelFactory();
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+    }
+}

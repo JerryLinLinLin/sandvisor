@@ -1,0 +1,649 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.OnboardingView"
+             x:DataType="vm:OnboardingViewModel">
+
+  <Grid RowDefinitions="48,Auto,*,58"
+        Background="{DynamicResource MainBgBrush}">
+    <!-- CLEAN BORDERLESS TOP CHROME (48px, Matching MainWindow) -->
+    <Border Grid.Row="0"
+            Height="48"
+            Padding="20,0,14,0"
+            Background="{DynamicResource MainBgBrush}"
+            PointerPressed="OnTopBarPointerPressed"
+            DoubleTapped="OnTopBarDoubleTapped">
+      <Grid ColumnDefinitions="*,Auto">
+        <StackPanel Grid.Column="0"
+                    Orientation="Horizontal"
+                    Spacing="9"
+                    VerticalAlignment="Center">
+          <controls:BrandLogo Width="24" Height="24" VerticalAlignment="Center" />
+          <TextBlock Text="{Binding AppTitle, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="14.5"
+                     FontWeight="SemiBold"
+                     VerticalAlignment="Center" />
+        </StackPanel>
+
+        <StackPanel Grid.Column="1"
+                    Orientation="Horizontal"
+                    Spacing="4"
+                    VerticalAlignment="Center">
+          <Button Classes="IconBtn"
+                  Command="{Binding ToggleThemeCommand}"
+                  ToolTip.Tip="{Binding SettingsToggleThemeTooltip, Source={x:Static loc:Loc.Instance}}">
+            <Panel>
+              <controls:SvgIcon Kind="Moon" IconSize="16" IsVisible="{Binding IsLightTheme}" />
+              <controls:SvgIcon Kind="Sun" IconSize="16" IsVisible="{Binding IsDarkTheme}" />
+            </Panel>
+          </Button>
+
+          <Border Width="1"
+                  Height="16"
+                  Margin="6,0"
+                  Background="{DynamicResource LineBrush}"
+                  VerticalAlignment="Center" />
+
+          <Button Classes="IconBtn"
+                  Click="OnMinimizeClick"
+                  ToolTip.Tip="{Binding TopbarMinimize, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Minimize" IconSize="15" />
+          </Button>
+
+          <Button Classes="IconBtn"
+                  Click="OnMaximizeClick"
+                  ToolTip.Tip="{Binding TopbarMaximize, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Maximize" IconSize="14" />
+          </Button>
+
+          <Button Classes="IconBtn Danger"
+                  Click="OnCloseClick"
+                  ToolTip.Tip="{Binding TopbarClose, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Close" IconSize="15" />
+          </Button>
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <!-- SOLID CIRCULAR NUMBERED PROGRESS INDICATOR (1 — 2 — 3) -->
+    <StackPanel Grid.Row="1"
+                Orientation="Horizontal"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Spacing="0"
+                Margin="0,12,0,4">
+      <Border Classes="StepCircle"
+              Classes.Active="{Binding IsSeg1Active}"
+              Classes.Done="{Binding IsSeg1Done}">
+        <TextBlock Text="1" />
+      </Border>
+      <Border Classes="StepConnector"
+              Classes.Done="{Binding IsSeg1Done}" />
+      <Border Classes="StepCircle"
+              Classes.Active="{Binding IsSeg2Active}"
+              Classes.Done="{Binding IsSeg2Done}">
+        <TextBlock Text="2" />
+      </Border>
+      <Border Classes="StepConnector"
+              Classes.Done="{Binding IsSeg2Done}" />
+      <Border Classes="StepCircle"
+              Classes.Active="{Binding IsSeg3Active}"
+              Classes.Done="{Binding IsSeg3Done}">
+        <TextBlock Text="3" />
+      </Border>
+    </StackPanel>
+
+    <!-- CENTERED RESPONSIVE ONBOARDING STAGE -->
+    <ScrollViewer Grid.Row="2"
+                  HorizontalScrollBarVisibility="Disabled"
+                  VerticalScrollBarVisibility="Auto">
+      <Grid HorizontalAlignment="Stretch"
+            VerticalAlignment="Center"
+            MaxWidth="660"
+            Margin="32,16,32,24">
+
+        <!-- STEP 1a: SELECT WINDOWS 11 ISO -->
+        <StackPanel IsVisible="{Binding IsStepSelectIso}" Spacing="0">
+          <TextBlock Text="{Binding OnboardingStep1Title, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="24"
+                     FontWeight="SemiBold"
+                     Margin="0,0,0,8" />
+          <TextBlock Text="{Binding OnboardingStep1Subtitle, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="13.5"
+                     LineHeight="22"
+                     Foreground="{DynamicResource InkSecondaryBrush}"
+                     TextWrapping="Wrap"
+                     Margin="0,0,0,24" />
+
+          <Border x:Name="IsoDropBox"
+                  Classes="IsoDropBox"
+                  DragDrop.AllowDrop="True"
+                  PointerPressed="OnIsoDropBoxPointerPressed">
+            <Panel>
+              <Rectangle Classes="DropDashOutline"
+                         RadiusX="12"
+                         RadiusY="12"
+                         StrokeThickness="1.5"
+                         StrokeDashArray="5,4"
+                         Fill="Transparent"
+                         IsHitTestVisible="False" />
+
+              <StackPanel HorizontalAlignment="Center"
+                          VerticalAlignment="Center"
+                          Spacing="0"
+                          Margin="24,36">
+                <Panel Width="32"
+                       Height="32"
+                       HorizontalAlignment="Center"
+                       Margin="0,0,0,12">
+                  <controls:SvgIcon Kind="Disc"
+                                    IconSize="32"
+                                    Foreground="{DynamicResource AccentTextBrush}"
+                                    IsVisible="{Binding IsNotInspecting}" />
+                  <Panel Width="24"
+                         Height="24"
+                         HorizontalAlignment="Center"
+                         VerticalAlignment="Center"
+                         IsVisible="{Binding IsInspecting}">
+                    <Ellipse Width="24"
+                             Height="24"
+                             Stroke="{DynamicResource LineStrongBrush}"
+                             StrokeThickness="2.2" />
+                    <Arc Classes="OnboardingSpinner"
+                         Width="24"
+                         Height="24"
+                         StartAngle="0"
+                         SweepAngle="100"
+                         Stroke="{DynamicResource AccentTextBrush}"
+                         StrokeThickness="2.2"
+                         StrokeLineCap="Round" />
+                  </Panel>
+                </Panel>
+
+                <TextBlock Text="{Binding OnboardingDropIsoTitle, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="15"
+                           FontWeight="SemiBold"
+                           HorizontalAlignment="Center"
+                           TextAlignment="Center"
+                           Margin="0,0,0,6"
+                           IsVisible="{Binding IsNotInspecting}" />
+                <TextBlock Text="{Binding OnboardingInspectingIso, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="15"
+                           FontWeight="SemiBold"
+                           HorizontalAlignment="Center"
+                           TextAlignment="Center"
+                           Margin="0,0,0,6"
+                           IsVisible="{Binding IsInspecting}" />
+
+                <TextBlock Text="{Binding OnboardingDropIsoSubtitle, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource InkMutedBrush}"
+                           HorizontalAlignment="Center"
+                           TextAlignment="Center"
+                           Margin="0,0,0,18" />
+
+                <Button Classes="BtnPrimary"
+                        Height="34"
+                        Padding="16,0"
+                        HorizontalAlignment="Center"
+                        IsEnabled="{Binding IsNotInspecting}"
+                        Click="OnBrowseIsoClick"
+                        Content="{Binding OnboardingBrowseIsoButton, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+            </Panel>
+          </Border>
+        </StackPanel>
+
+        <!-- STEP 1b: ISO INSPECTED -> PICK EDITION -->
+        <StackPanel IsVisible="{Binding IsStepPickEdition}" Spacing="0">
+          <TextBlock Text="{Binding OnboardingStep1ReadyTitle, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="24"
+                     FontWeight="SemiBold"
+                     Margin="0,0,0,8" />
+          <TextBlock Text="{Binding OnboardingStep1ReadySubtitle, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="13.5"
+                     LineHeight="22"
+                     Foreground="{DynamicResource InkSecondaryBrush}"
+                     TextWrapping="Wrap"
+                     Margin="0,0,0,20" />
+
+          <Grid ColumnDefinitions="*,8,Auto">
+            <TextBox Grid.Column="0"
+                     Classes="Field"
+                     Height="36"
+                     IsReadOnly="True"
+                     Text="{Binding IsoPath}" />
+            <Button Grid.Column="2"
+                    Classes="BtnSecondary"
+                    Height="36"
+                    Command="{Binding ChangeIsoCommand}"
+                    Content="{Binding OnboardingChangeIsoButton, Source={x:Static loc:Loc.Instance}}" />
+          </Grid>
+
+          <StackPanel Spacing="5" Margin="0,14,0,0">
+            <TextBlock Text="{Binding OnboardingImageNameLabel, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource InkSecondaryBrush}" />
+            <TextBox Classes="Field"
+                     Height="36"
+                     PlaceholderText="{Binding DefaultImageNamePlaceholder}"
+                     Text="{Binding ImageName}" />
+          </StackPanel>
+
+          <Border Classes="FlatListHeader" Margin="0,16,0,0">
+            <ScrollViewer MaxHeight="205"
+                          HorizontalScrollBarVisibility="Disabled"
+                          VerticalScrollBarVisibility="Auto">
+              <ItemsControl ItemsSource="{Binding IsoEditions}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:IsoEditionItemViewModel">
+                    <Border Classes="EditionRowHost"
+                            Classes.Selectable="{Binding IsSupportedForRail}"
+                            Classes.Selected="{Binding IsSelected}"
+                            Classes.Disabled="{Binding IsUnsupportedForRail}"
+                            PointerPressed="OnEditionRowPointerPressed">
+                      <Grid ColumnDefinitions="*,Auto">
+                        <StackPanel Grid.Column="0"
+                                    Classes="EditionContent"
+                                    Orientation="Horizontal"
+                                    Spacing="11"
+                                    VerticalAlignment="Center"
+                                    IsEnabled="{Binding IsSupportedForRail}">
+                          <Border Classes="RadioDot"
+                                  Classes.Selected="{Binding IsSelected}"
+                                  VerticalAlignment="Center">
+                            <Ellipse Width="8"
+                                     Height="8"
+                                     Fill="{DynamicResource AccentTextBrush}"
+                                     HorizontalAlignment="Center"
+                                     VerticalAlignment="Center"
+                                     IsVisible="{Binding IsSelected}" />
+                          </Border>
+                          <StackPanel Spacing="2" VerticalAlignment="Center">
+                            <TextBlock Classes="RowName" Text="{Binding ImageName}" />
+                            <TextBlock Classes="PropSub" Text="{Binding OnboardingSubtitleText}" />
+                          </StackPanel>
+                        </StackPanel>
+
+                        <controls:InfoTip Grid.Column="1"
+                                          Margin="8,0,0,0"
+                                          IsVisible="{Binding IsUnsupportedForRail}"
+                                          Tip="{Binding SupportTooltipText}" />
+                      </Grid>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </ScrollViewer>
+          </Border>
+
+          <StackPanel Orientation="Horizontal"
+                      HorizontalAlignment="Right"
+                      Margin="0,20,0,0">
+            <Button Classes="BtnPrimary"
+                    Height="34"
+                    Padding="16,0"
+                    IsEnabled="{Binding CanStartBuild}"
+                    Command="{Binding StartBuildCommand}"
+                    Content="{Binding OnboardingStartBuildButton, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+        </StackPanel>
+
+        <!-- STEP 2: BUILDING BASE IMAGE (LIVE PROGRESSIVE CHECKLIST — ONLY COMPLETED + ACTIVE) -->
+        <StackPanel IsVisible="{Binding IsStepBuilding}" Spacing="0">
+          <TextBlock Text="{Binding OnboardingStep2Title, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="24"
+                     FontWeight="SemiBold"
+                     Margin="0,0,0,8" />
+          <TextBlock Text="{Binding OnboardingStep2Subtitle, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="13.5"
+                     LineHeight="22"
+                     Foreground="{DynamicResource InkSecondaryBrush}"
+                     TextWrapping="Wrap"
+                     Margin="0,0,0,24" />
+
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  CornerRadius="12"
+                  Padding="24,22">
+            <StackPanel Spacing="0">
+              <TextBlock Text="{Binding EffectiveImageName}"
+                         FontSize="13.5"
+                         FontWeight="SemiBold"
+                         Margin="0,0,0,14" />
+
+              <ProgressBar Classes="FlatProgress"
+                           Height="4"
+                           MinHeight="4"
+                           CornerRadius="2"
+                           Minimum="0"
+                           Maximum="100"
+                           Value="{Binding BuildProgressPercent}"
+                           Margin="0,0,0,20" />
+
+              <ItemsControl x:Name="BuildStepsList"
+                            ItemsSource="{Binding BuildSteps}"
+                            MinHeight="170">
+                <ItemsControl.ItemsPanel>
+                  <ItemsPanelTemplate>
+                    <StackPanel Spacing="13" />
+                  </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:OnboardingBuildStepItem">
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="11"
+                                VerticalAlignment="Center">
+                      <Panel Width="18" Height="18" VerticalAlignment="Center">
+                        <!-- Completed Step: Green Checkmark -->
+                        <controls:SvgIcon Kind="Check"
+                                          IconSize="16"
+                                          StrokeThickness="2.4"
+                                          Foreground="{DynamicResource DotOnBrush}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"
+                                          IsVisible="{Binding IsCompleted}" />
+
+                        <!-- Active Step: Apple Pro Blue Rotating Spinner -->
+                        <Panel Width="15"
+                               Height="15"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               IsVisible="{Binding IsActive}">
+                          <Ellipse Width="15"
+                                   Height="15"
+                                   Stroke="{DynamicResource LineStrongBrush}"
+                                   StrokeThickness="2" />
+                          <Arc Classes="OnboardingSpinner"
+                               Width="15"
+                               Height="15"
+                               StartAngle="0"
+                               SweepAngle="100"
+                               Stroke="{DynamicResource AccentTextBrush}"
+                               StrokeThickness="2"
+                               StrokeLineCap="Round" />
+                        </Panel>
+                      </Panel>
+
+                      <TextBlock Text="{Binding DisplayText}"
+                                 FontSize="13.5"
+                                 FontWeight="Normal"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 VerticalAlignment="Center"
+                                 TextTrimming="CharacterEllipsis"
+                                 IsVisible="{Binding IsCompleted}" />
+                      <TextBlock Text="{Binding DisplayText}"
+                                 FontSize="13.5"
+                                 FontWeight="Medium"
+                                 Foreground="{DynamicResource InkBrush}"
+                                 VerticalAlignment="Center"
+                                 TextTrimming="CharacterEllipsis"
+                                 IsVisible="{Binding IsActive}" />
+                    </StackPanel>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+
+        <!-- STEP 3: SOFTWARE TEMPLATE TEACHING & OPTIONAL CREATION -->
+        <StackPanel IsVisible="{Binding IsStepTemplateGuide}" Spacing="0">
+          <TextBlock Text="{Binding OnboardingStep3Title, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="24"
+                     FontWeight="SemiBold"
+                     Margin="0,0,0,8" />
+          <TextBlock Text="{Binding OnboardingStep3Subtitle, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="13.5"
+                     LineHeight="22"
+                     Foreground="{DynamicResource InkSecondaryBrush}"
+                     TextWrapping="Wrap"
+                     Margin="0,0,0,20" />
+
+          <!-- Concept Callout Card -->
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  CornerRadius="10"
+                  Padding="16,14"
+                  Margin="0,0,0,20">
+            <Grid ColumnDefinitions="Auto,12,*">
+              <controls:SvgIcon Grid.Column="0"
+                                Kind="Layers"
+                                IconSize="18"
+                                Foreground="{DynamicResource AccentTextBrush}"
+                                VerticalAlignment="Top"
+                                Margin="0,2,0,0" />
+              <TextBlock Grid.Column="2"
+                         FontSize="13"
+                         LineHeight="20"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         TextWrapping="Wrap">
+                <Run Text="{Binding OnboardingTemplateConceptLead, Source={x:Static loc:Loc.Instance}}"
+                     FontWeight="SemiBold"
+                     Foreground="{DynamicResource InkBrush}" />
+                <Run Text="{Binding OnboardingTemplateConceptBody, Source={x:Static loc:Loc.Instance}}" />
+              </TextBlock>
+            </Grid>
+          </Border>
+
+          <!-- Two Flat Choice Cards -->
+          <Grid ColumnDefinitions="*,12,*" Margin="0,0,0,18">
+            <Button Grid.Column="0"
+                    Classes="ChoiceCard"
+                    Classes.Selected="{Binding IsCleanTemplateChoice}"
+                    Padding="16"
+                    CornerRadius="10"
+                    Command="{Binding SelectCleanTemplateChoiceCommand}">
+              <StackPanel Spacing="6">
+                <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                  <Ellipse Classes="StatusDot On" />
+                  <TextBlock Text="{Binding OnboardingTemplateCleanTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13.5"
+                             FontWeight="SemiBold" />
+                </StackPanel>
+                <TextBlock Text="{Binding OnboardingTemplateCleanDesc, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12.5"
+                           LineHeight="18.5"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextWrapping="Wrap" />
+              </StackPanel>
+            </Button>
+
+            <Button Grid.Column="2"
+                    Classes="ChoiceCard"
+                    Classes.Selected="{Binding IsCustomTemplateChoice}"
+                    Padding="16"
+                    CornerRadius="10"
+                    Command="{Binding SelectCustomTemplateChoiceCommand}">
+              <StackPanel Spacing="6">
+                <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                  <controls:SvgIcon Kind="Plus"
+                                    IconSize="15"
+                                    Foreground="{DynamicResource AccentTextBrush}" />
+                  <TextBlock Text="{Binding OnboardingTemplateCustomTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13.5"
+                             FontWeight="SemiBold" />
+                </StackPanel>
+                <TextBlock Text="{Binding OnboardingTemplateCustomDesc, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12.5"
+                           LineHeight="18.5"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextWrapping="Wrap" />
+              </StackPanel>
+            </Button>
+          </Grid>
+
+          <!-- Optional Inline Custom Template Form -->
+          <Border IsVisible="{Binding IsCustomTemplateChoice}"
+                  Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  CornerRadius="10"
+                  Padding="16,14"
+                  Margin="0,0,0,4">
+            <StackPanel Spacing="10">
+              <StackPanel Spacing="4">
+                <TextBlock Text="{Binding OnboardingTemplateNameLabel, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12"
+                           FontWeight="Medium"
+                           Foreground="{DynamicResource InkSecondaryBrush}" />
+                <TextBox Classes="Field"
+                         Height="36"
+                         Text="{Binding CustomTemplateName}"
+                         PlaceholderText="{Binding DefaultCustomTemplateNamePlaceholder}" />
+              </StackPanel>
+              <StackPanel Spacing="4">
+                <TextBlock Text="{Binding OnboardingTemplateDescLabel, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12"
+                           FontWeight="Medium"
+                           Foreground="{DynamicResource InkSecondaryBrush}" />
+                <TextBox Classes="Field"
+                         Height="36"
+                         Text="{Binding CustomTemplateDescription}"
+                         PlaceholderText="{Binding OnboardingTemplateDescPlaceholder, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+            </StackPanel>
+          </Border>
+
+          <StackPanel Orientation="Horizontal"
+                      HorizontalAlignment="Right"
+                      Margin="0,18,0,0">
+            <Button Classes="BtnPrimary"
+                    Height="34"
+                    Padding="16,0"
+                    IsEnabled="{Binding IsNotCreatingTemplate}"
+                    Command="{Binding ContinueFromTemplateStepCommand}"
+                    Content="{Binding TemplateStepContinueLabel}" />
+          </StackPanel>
+        </StackPanel>
+
+        <!-- STEP 4: ALL SET / READY -->
+        <StackPanel IsVisible="{Binding IsStepReady}"
+                    MaxWidth="460"
+                    HorizontalAlignment="Center"
+                    Spacing="0">
+          <Border Width="52"
+                  Height="52"
+                  CornerRadius="26"
+                  Background="{DynamicResource ActiveBgBrush}"
+                  HorizontalAlignment="Center"
+                  Margin="0,0,0,18">
+            <controls:SvgIcon Kind="Check"
+                              IconSize="26"
+                              StrokeThickness="2.2"
+                              Foreground="{DynamicResource AccentTextBrush}"
+                              HorizontalAlignment="Center"
+                              VerticalAlignment="Center" />
+          </Border>
+
+          <TextBlock Text="{Binding OnboardingStep4Title, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="24"
+                     FontWeight="SemiBold"
+                     HorizontalAlignment="Center"
+                     TextAlignment="Center"
+                     Margin="0,0,0,8" />
+
+          <TextBlock Text="{Binding OnboardingStep4Subtitle, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="13.5"
+                     LineHeight="22"
+                     Foreground="{DynamicResource InkSecondaryBrush}"
+                     TextAlignment="Center"
+                     TextWrapping="Wrap" />
+
+          <Border Classes="FlatListHeader" Margin="0,22,0,26">
+            <StackPanel Spacing="0">
+              <Border BorderBrush="{DynamicResource LineBrush}"
+                      BorderThickness="0,0,0,1"
+                      Padding="4,11">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Grid.Column="0"
+                             Text="{Binding OnboardingSummaryBaseImage, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             VerticalAlignment="Center" />
+                  <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                    <Ellipse Classes="StatusDot On" />
+                    <TextBlock Text="{Binding SummaryBaseImageName}"
+                               FontSize="13"
+                               FontWeight="Medium"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                </Grid>
+              </Border>
+
+              <Border BorderBrush="{DynamicResource LineBrush}"
+                      BorderThickness="0,0,0,1"
+                      Padding="4,11">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Grid.Column="0"
+                             Text="{Binding OnboardingSummaryDefaultTemplate, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             VerticalAlignment="Center" />
+                  <TextBlock Grid.Column="1"
+                             Text="{Binding SummaryDefaultTemplateName}"
+                             FontSize="13"
+                             FontWeight="Medium"
+                             VerticalAlignment="Center" />
+                </Grid>
+              </Border>
+
+              <Border BorderBrush="{DynamicResource LineBrush}"
+                      BorderThickness="0,0,0,1"
+                      Padding="4,11">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Grid.Column="0"
+                             Text="{Binding OnboardingSummaryWarmStandby, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             VerticalAlignment="Center" />
+                  <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                    <Ellipse Classes="StatusDot"
+                             Classes.On="{Binding IsStandbyDotOn}"
+                             Classes.Blue="{Binding IsStandbyDotBlue}"
+                             Classes.Off="{Binding IsStandbyDotOff}" />
+                    <TextBlock Text="{Binding SummaryStandbyText}"
+                               FontSize="13"
+                               FontWeight="Medium"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                </Grid>
+              </Border>
+            </StackPanel>
+          </Border>
+
+          <Button Classes="BtnPrimary"
+                  Height="38"
+                  Padding="24,0"
+                  FontSize="13.5"
+                  HorizontalAlignment="Center"
+                  Command="{Binding FinishOnboardingCommand}"
+                  Content="{Binding OnboardingEnterHomeButton, Source={x:Static loc:Loc.Instance}}" />
+        </StackPanel>
+
+      </Grid>
+    </ScrollViewer>
+
+    <!-- BOTTOM FOOTER WITH QUIET SKIP BUTTON ANCHORED AT BOTTOM-RIGHT -->
+    <Border Grid.Row="3"
+            Height="58"
+            Padding="28,0"
+            Background="{DynamicResource MainBgBrush}"
+            BorderBrush="{DynamicResource LineBrush}"
+            BorderThickness="0,1,0,0">
+      <Grid ColumnDefinitions="*,Auto">
+        <Button Grid.Column="1"
+                Classes="BtnQuiet"
+                Height="34"
+                Command="{Binding SkipOnboardingCommand}"
+                Content="{Binding OnboardingSkipButton, Source={x:Static loc:Loc.Instance}}"
+                VerticalAlignment="Center" />
+      </Grid>
+    </Border>
+  </Grid>
+</UserControl>

@@ -1,0 +1,1402 @@
+using System.Buffers.Binary;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+using Sandvisor.Core.Models;
+
+namespace Sandvisor.Core.Networking;
+
+public sealed class WfpOperationException : Exception
+{
+    public WfpOperationException()
+        : base("A Windows Filtering Platform operation failed.")
+    {
+        OperationName = string.Empty;
+    }
+
+    public WfpOperationException(string message)
+        : base(message)
+    {
+        OperationName = string.Empty;
+    }
+
+    public WfpOperationException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+        OperationName = string.Empty;
+    }
+
+    public WfpOperationException(string operationName, uint errorCode)
+        : base(FormatMessage(operationName, errorCode))
+    {
+        OperationName = operationName;
+        ErrorCode = errorCode;
+        HResult = unchecked((int)errorCode);
+    }
+
+    public string OperationName { get; }
+
+    public uint ErrorCode { get; }
+
+    private static string FormatMessage(string operationName, uint errorCode)
+    {
+        string knownName = errorCode switch
+        {
+            0x00000005 => "ERROR_ACCESS_DENIED",
+            0x80320003 => "FWP_E_FILTER_NOT_FOUND",
+            0x80320007 => "FWP_E_SUBLAYER_NOT_FOUND",
+            0x80320009 => "FWP_E_ALREADY_EXISTS",
+            0x8032000A => "FWP_E_IN_USE",
+            0x8032000B => "FWP_E_DYNAMIC_SESSION_IN_PROGRESS",
+            0x8032000C => "FWP_E_WRONG_SESSION",
+            0x8032001D => "FWP_E_INVALID_ENUMERATOR",
+            0x8032001E => "FWP_E_INVALID_FLAGS",
+            0x8032001F => "FWP_E_INVALID_NET_MASK",
+            0x80320020 => "FWP_E_INVALID_RANGE",
+            0x80320023 => "FWP_E_NULL_DISPLAY_NAME",
+            0x80320024 => "FWP_E_INVALID_ACTION_TYPE",
+            0x80320025 => "FWP_E_INVALID_WEIGHT",
+            0x80320026 => "FWP_E_MATCH_TYPE_MISMATCH",
+            0x80320027 => "FWP_E_INCOMPATIBLE_LAYER",
+            _ => string.Empty,
+        };
+
+        return string.IsNullOrEmpty(knownName)
+            ? string.Create(CultureInfo.InvariantCulture, $"WFP operation '{operationName}' failed with error 0x{errorCode:X8}.")
+            : string.Create(CultureInfo.InvariantCulture, $"WFP operation '{operationName}' failed with {knownName} (0x{errorCode:X8}).");
+    }
+}
+
+public sealed partial class WfpIsolationManager : IDisposable
+{
+    public static readonly Guid DefaultSubLayerKey = new("6c4a8d2f-3b7e-4e91-9a5c-1d8f4b2e6a73");
+
+    public const byte WeightAllowEssentialServices = 15;
+    public const byte WeightAllowWhitelist = 12;
+    public const byte WeightBlockIsolation = 10;
+
+    private const uint ErrorSuccess = 0;
+    private const uint RpcCAuthnDefault = 0xFFFF_FFFF;
+    private const uint FwpmSessionFlagDynamic = 0x0000_0001;
+    private const uint FwpmFilterFlagNone = 0x0000_0000;
+    private const uint FwpErrorFilterNotFound = 0x8032_0003;
+    private const uint FwpErrorSubLayerNotFound = 0x8032_0007;
+    private const uint FwpErrorInUse = 0x8032_000A;
+
+    private const ushort SubLayerMaxWeight = 0xFFFF;
+    private const ushort DnsPort = 53;
+    private const ushort DhcpServerPort = 67;
+    private const byte ProtocolIcmpV4 = 1;
+    private const byte ProtocolTcp = 6;
+    private const byte ProtocolUdp = 17;
+
+    private const uint FwpDataTypeUint8 = 1;
+    private const uint FwpDataTypeUint16 = 2;
+    private const uint FwpDataTypeV4AddrMask = 0x100;
+    private const uint FwpDataTypeRange = 0x102;
+
+    private const uint FwpMatchEqual = 0;
+    private const uint FwpMatchRange = 5;
+
+    private const uint FwpActionBlock = 0x0000_1001;
+    private const uint FwpActionPermit = 0x0000_1002;
+
+    private const string SessionDisplayName = "Sandvisor Network Isolation Session";
+    private const string SessionDisplayDescription = "Dynamic WFP session managing per-sandbox kernel network isolation filters.";
+    private const string SubLayerDisplayName = "Sandvisor Sandbox Isolation";
+    private const string SubLayerDisplayDescription = "Kernel-mode network isolation sublayer for Sandvisor sandboxes.";
+
+    // Verified against Windows SDK 10.0.26100.0 um/fwpmu.h.
+    private static readonly Guid s_layerInboundIpPacketV4 = new("c86fd1bf-21cd-497e-a0bb-17425c885c58");
+    private static readonly Guid s_layerAleAuthRecvAcceptV4 = new("e1cd9fe7-f4b5-4273-96c0-592e487b8650");
+    private static readonly Guid s_layerInboundTransportV4 = new("5926dfc8-e3cf-4426-a283-dc393f5d0f9d");
+    private static readonly Guid s_layerIpForwardV4 = new("a82acc24-4ee1-4ee1-b465-fd1d25cb10a4");
+    private static readonly Guid[] s_hostInboundLayers = [s_layerAleAuthRecvAcceptV4, s_layerInboundTransportV4];
+
+    private static readonly Guid s_conditionIpLocalAddress = new("d9ee00de-c1ef-4617-bfe3-ffd8f5a08957");
+    private static readonly Guid s_conditionIpRemoteAddress = new("b235ae9a-1d64-49b8-a44c-5ff3d9095045");
+    private static readonly Guid s_conditionIpSourceAddress = new("ae96897e-2e94-4bc9-b313-b27ee80e574d");
+    private static readonly Guid s_conditionIpDestinationAddress = new("2d79133b-b390-45c6-8699-acaceaafed33");
+    private static readonly Guid s_conditionIpProtocol = new("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7");
+    private static readonly Guid s_conditionIpLocalPort = new("0c1ba1af-5765-453f-af22-a8f791ac775b");
+
+    private static readonly Ipv4Cidr[] s_privateAndLinkLocalCidrs =
+    [
+        new(0x0A00_0000u, 0xFF00_0000u, 8),  // 10.0.0.0/8
+        new(0xAC10_0000u, 0xFFF0_0000u, 12), // 172.16.0.0/12 (also covers all peer ICS subnets)
+        new(0xC0A8_0000u, 0xFFFF_0000u, 16), // 192.168.0.0/16
+        new(0xA9FE_0000u, 0xFFFF_0000u, 16), // 169.254.0.0/16
+    ];
+
+    private readonly Lock _sync = new();
+    private readonly Guid _subLayerKey;
+    private readonly Dictionary<Guid, List<ulong>> _endpointFilters = [];
+    private SafeWfpEngineHandle? _engineHandle;
+    private bool _disposed;
+
+    public WfpIsolationManager(Guid? subLayerKey = null)
+    {
+        if (subLayerKey.HasValue && subLayerKey.Value == Guid.Empty)
+        {
+            throw new ArgumentException("Sublayer key must be a non-empty GUID.", nameof(subLayerKey));
+        }
+
+        _subLayerKey = subLayerKey ?? DefaultSubLayerKey;
+    }
+
+    public Guid SubLayerKey => _subLayerKey;
+
+    public void ApplySandboxPolicy(
+        Guid endpointId,
+        string sandboxSubnetCidr,
+        string gatewayIpv4,
+        NetworkProfileConfig config,
+        IReadOnlyCollection<string>? hostIpv4Override = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (endpointId == Guid.Empty)
+        {
+            throw new ArgumentException("Endpoint ID must be a non-empty GUID.", nameof(endpointId));
+        }
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(sandboxSubnetCidr);
+        ArgumentException.ThrowIfNullOrWhiteSpace(gatewayIpv4);
+        ArgumentNullException.ThrowIfNull(config);
+
+        if (config.Mode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.Transparent)
+        {
+            RemoveSandboxPolicy(endpointId);
+            return;
+        }
+
+        if (!TryParseIpv4Cidr(sandboxSubnetCidr, out Ipv4Cidr sandboxSubnet) || sandboxSubnet.PrefixLength == 0)
+        {
+            throw new ArgumentException(
+                $"Invalid IPv4 sandbox subnet CIDR '{sandboxSubnetCidr}'.",
+                nameof(sandboxSubnetCidr));
+        }
+
+        if (!TryParseIpv4HostAddress(gatewayIpv4, out Ipv4Cidr gatewayHost))
+        {
+            throw new ArgumentException(
+                $"Invalid IPv4 gateway address '{gatewayIpv4}'.",
+                nameof(gatewayIpv4));
+        }
+
+        List<ParsedWhitelistEntry> whitelistEntries = config.Mode == NetworkIsolationMode.StandardNat
+            ? ParseWhitelistRules(config.WhitelistRules)
+            : [];
+
+        List<Ipv4Cidr> blockedForwardCidrs = BuildBlockedForwardCidrs(hostIpv4Override);
+        string endpointTag = endpointId.ToString("D");
+
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            SafeWfpEngineHandle engineHandle = EnsureEngineAndSubLayerLocked();
+            nint rawHandle = engineHandle.DangerousGetHandle();
+
+            ThrowIfWfpError(nameof(NativeMethods.FwpmTransactionBegin0), NativeMethods.FwpmTransactionBegin0(rawHandle, 0));
+            bool committed = false;
+
+            try
+            {
+                if (_endpointFilters.TryGetValue(endpointId, out List<ulong>? previousFilterIds))
+                {
+                    foreach (ulong oldFilterId in previousFilterIds)
+                    {
+                        uint deleteStatus = NativeMethods.FwpmFilterDeleteById0(rawHandle, oldFilterId);
+                        if (deleteStatus != ErrorSuccess && deleteStatus != FwpErrorFilterNotFound)
+                        {
+                            throw new WfpOperationException(nameof(NativeMethods.FwpmFilterDeleteById0), deleteStatus);
+                        }
+                    }
+                }
+
+                var newFilterIds = new List<ulong>(16);
+
+                // Layer A: FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4 + FWPM_LAYER_INBOUND_TRANSPORT_V4 (sandbox -> host).
+                foreach (Guid inboundLayer in s_hostInboundLayers)
+                {
+                    // Weight 15: Permit gateway DNS (UDP 53 and TCP 53) and DHCP renewals (UDP 67).
+                    newFilterIds.Add(
+                        AddHostInboundFilter(
+                            rawHandle,
+                            inboundLayer,
+                            name: "Sandvisor Allow Gateway DNS (UDP)",
+                            description: $"Allow UDP/53 DNS from {sandboxSubnetCidr} to gateway {gatewayIpv4} (endpoint {endpointTag}).",
+                            actionType: FwpActionPermit,
+                            weight: WeightAllowEssentialServices,
+                            remoteSubnet: sandboxSubnet,
+                            localTarget: gatewayHost,
+                            protocol: ProtocolUdp,
+                            localPortRange: new PortRange(DnsPort, DnsPort)));
+
+                    newFilterIds.Add(
+                        AddHostInboundFilter(
+                            rawHandle,
+                            inboundLayer,
+                            name: "Sandvisor Allow Gateway DNS (TCP)",
+                            description: $"Allow TCP/53 DNS from {sandboxSubnetCidr} to gateway {gatewayIpv4} (endpoint {endpointTag}).",
+                            actionType: FwpActionPermit,
+                            weight: WeightAllowEssentialServices,
+                            remoteSubnet: sandboxSubnet,
+                            localTarget: gatewayHost,
+                            protocol: ProtocolTcp,
+                            localPortRange: new PortRange(DnsPort, DnsPort)));
+
+                    newFilterIds.Add(
+                        AddHostInboundFilter(
+                            rawHandle,
+                            inboundLayer,
+                            name: "Sandvisor Allow DHCP Server",
+                            description: $"Allow UDP/67 DHCP renewals from {sandboxSubnetCidr} (endpoint {endpointTag}).",
+                            actionType: FwpActionPermit,
+                            weight: WeightAllowEssentialServices,
+                            remoteSubnet: sandboxSubnet,
+                            localTarget: null,
+                            protocol: ProtocolUdp,
+                            localPortRange: new PortRange(DhcpServerPort, DhcpServerPort)));
+
+                    // Weight 12: Permit StandardNat whitelist rules to host services.
+                    foreach (ParsedWhitelistEntry entry in whitelistEntries)
+                    {
+                        foreach (Ipv4Cidr target in entry.Targets)
+                        {
+                            Ipv4Cidr? localTarget = target.PrefixLength > 0 ? target : null;
+                            foreach (byte? protocol in entry.Protocols)
+                            {
+                                bool allowPortMatch = protocol is null or ProtocolTcp or ProtocolUdp;
+                                if (!allowPortMatch || entry.PortRanges.Count == 0)
+                                {
+                                    newFilterIds.Add(
+                                        AddHostInboundFilter(
+                                            rawHandle,
+                                            inboundLayer,
+                                            name: $"Sandvisor Allow Whitelist ({entry.RuleLabel})",
+                                            description: $"Permit whitelisted host traffic from {sandboxSubnetCidr} (endpoint {endpointTag}).",
+                                            actionType: FwpActionPermit,
+                                            weight: WeightAllowWhitelist,
+                                            remoteSubnet: sandboxSubnet,
+                                            localTarget: localTarget,
+                                            protocol: protocol,
+                                            localPortRange: null));
+                                }
+                                else
+                                {
+                                    foreach (PortRange portRange in entry.PortRanges)
+                                    {
+                                        newFilterIds.Add(
+                                            AddHostInboundFilter(
+                                                rawHandle,
+                                                inboundLayer,
+                                                name: $"Sandvisor Allow Whitelist ({entry.RuleLabel})",
+                                                description: $"Permit whitelisted host port traffic from {sandboxSubnetCidr} (endpoint {endpointTag}).",
+                                                actionType: FwpActionPermit,
+                                                weight: WeightAllowWhitelist,
+                                                remoteSubnet: sandboxSubnet,
+                                                localTarget: localTarget,
+                                                protocol: protocol,
+                                                localPortRange: portRange));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Weight 10: Hard-block all remaining inbound connections from this sandbox subnet to any host IP/port.
+                    newFilterIds.Add(
+                        AddHostInboundFilter(
+                            rawHandle,
+                            inboundLayer,
+                            name: "Sandvisor Block Host Inbound",
+                            description: $"Block all non-exempt traffic from {sandboxSubnetCidr} to local host endpoints (endpoint {endpointTag}).",
+                            actionType: FwpActionBlock,
+                            weight: WeightBlockIsolation,
+                            remoteSubnet: sandboxSubnet,
+                            localTarget: null,
+                            protocol: null,
+                            localPortRange: null));
+                }
+
+                // Layer B: FWPM_LAYER_IPFORWARD_V4 (sandbox -> private LAN & peer sandbox subnets).
+                // Weight 12: Permit StandardNat whitelist IP destinations on the forwarding path.
+                var permittedForwardTargets = new HashSet<Ipv4Cidr>();
+                foreach (ParsedWhitelistEntry entry in whitelistEntries)
+                {
+                    foreach (Ipv4Cidr target in entry.Targets)
+                    {
+                        if (!permittedForwardTargets.Add(target))
+                        {
+                            continue;
+                        }
+
+                        Ipv4Cidr? destinationTarget = target.PrefixLength > 0 ? target : null;
+                        newFilterIds.Add(
+                            AddIpForwardFilter(
+                                rawHandle,
+                                name: $"Sandvisor Allow Forward Whitelist ({entry.RuleLabel})",
+                                description: $"Permit whitelisted forwarded traffic from {sandboxSubnetCidr} (endpoint {endpointTag}).",
+                                actionType: FwpActionPermit,
+                                weight: WeightAllowWhitelist,
+                                sourceSubnet: sandboxSubnet,
+                                destinationTarget: destinationTarget));
+                    }
+                }
+
+                // Weight 10: Hard-block forwarded traffic to RFC1918, link-local, peer ICS subnets, and non-RFC1918 host IPs.
+                foreach (Ipv4Cidr blockedDestination in blockedForwardCidrs)
+                {
+                    newFilterIds.Add(
+                        AddIpForwardFilter(
+                            rawHandle,
+                            name: "Sandvisor Block Private And Peer Forward",
+                            description: $"Block forwarded traffic from {sandboxSubnetCidr} to {FormatIpv4Cidr(blockedDestination)} (endpoint {endpointTag}).",
+                            actionType: FwpActionBlock,
+                            weight: WeightBlockIsolation,
+                            sourceSubnet: sandboxSubnet,
+                            destinationTarget: blockedDestination));
+                }
+
+                // Layer C: FWPM_LAYER_INBOUND_IPPACKET_V4 (pre-NAT L3 drop for guest -> host LAN IPs,
+                // because Windows ICS ipnat.sys SNATs traffic to host LAN IPs before transport/ALE layers).
+                // Gateway DNS/DHCP (gatewayHost) is deliberately excluded so guest DHCP/DNS is never interrupted.
+                foreach (Ipv4Cidr permittedTarget in permittedForwardTargets)
+                {
+                    if (permittedTarget.PrefixLength > 0)
+                    {
+                        newFilterIds.Add(
+                            AddHostInboundFilter(
+                                rawHandle,
+                                s_layerInboundIpPacketV4,
+                                name: "Sandvisor Allow Pre-NAT Host Whitelist",
+                                description: $"Permit pre-NAT inbound IP packet from {sandboxSubnetCidr} to whitelisted {FormatIpv4Cidr(permittedTarget)} (endpoint {endpointTag}).",
+                                actionType: FwpActionPermit,
+                                weight: WeightAllowWhitelist,
+                                remoteSubnet: sandboxSubnet,
+                                localTarget: permittedTarget,
+                                protocol: null,
+                                localPortRange: null));
+                    }
+                }
+
+                IReadOnlyCollection<string> hostIpsForPreNat = hostIpv4Override ?? HcnNetworkManager.DetectHostIpv4Addresses();
+                var preNatBlockedHosts = new HashSet<Ipv4Cidr>();
+                foreach (string rawHostIp in hostIpsForPreNat)
+                {
+                    if (TryParseIpv4Cidr(rawHostIp, out Ipv4Cidr hostCidr)
+                        && hostCidr != gatewayHost
+                        && preNatBlockedHosts.Add(hostCidr))
+                    {
+                        newFilterIds.Add(
+                            AddHostInboundFilter(
+                                rawHandle,
+                                s_layerInboundIpPacketV4,
+                                name: "Sandvisor Block Pre-NAT Host IP",
+                                description: $"Block pre-NAT packets from {sandboxSubnetCidr} to host IP {FormatIpv4Cidr(hostCidr)} (endpoint {endpointTag}).",
+                                actionType: FwpActionBlock,
+                                weight: WeightBlockIsolation,
+                                remoteSubnet: sandboxSubnet,
+                                localTarget: hostCidr,
+                                protocol: null,
+                                localPortRange: null));
+                    }
+                }
+
+                ThrowIfWfpError(nameof(NativeMethods.FwpmTransactionCommit0), NativeMethods.FwpmTransactionCommit0(rawHandle));
+                committed = true;
+                _endpointFilters[endpointId] = newFilterIds;
+            }
+            finally
+            {
+                if (!committed)
+                {
+                    _ = NativeMethods.FwpmTransactionAbort0(rawHandle);
+                }
+            }
+        }
+    }
+
+    public void RemoveSandboxPolicy(Guid endpointId)
+    {
+        if (endpointId == Guid.Empty)
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            if (_disposed
+                || _engineHandle is null
+                || _engineHandle.IsInvalid
+                || !_endpointFilters.TryGetValue(endpointId, out List<ulong>? filterIds))
+            {
+                return;
+            }
+
+            if (filterIds.Count == 0)
+            {
+                _endpointFilters.Remove(endpointId);
+                return;
+            }
+
+            nint rawHandle = _engineHandle.DangerousGetHandle();
+            ThrowIfWfpError(nameof(NativeMethods.FwpmTransactionBegin0), NativeMethods.FwpmTransactionBegin0(rawHandle, 0));
+            bool committed = false;
+
+            try
+            {
+                foreach (ulong filterId in filterIds)
+                {
+                    uint status = NativeMethods.FwpmFilterDeleteById0(rawHandle, filterId);
+                    if (status != ErrorSuccess && status != FwpErrorFilterNotFound)
+                    {
+                        throw new WfpOperationException(nameof(NativeMethods.FwpmFilterDeleteById0), status);
+                    }
+                }
+
+                ThrowIfWfpError(nameof(NativeMethods.FwpmTransactionCommit0), NativeMethods.FwpmTransactionCommit0(rawHandle));
+                committed = true;
+                _endpointFilters.Remove(endpointId);
+            }
+            finally
+            {
+                if (!committed)
+                {
+                    _ = NativeMethods.FwpmTransactionAbort0(rawHandle);
+                }
+            }
+        }
+    }
+
+    public IReadOnlyList<ulong> GetActiveFilterIds(Guid endpointId)
+    {
+        lock (_sync)
+        {
+            if (!_endpointFilters.TryGetValue(endpointId, out List<ulong>? filterIds) || filterIds.Count == 0)
+            {
+                return [];
+            }
+
+            return [.. filterIds];
+        }
+    }
+
+    public unsafe bool IsFilterActiveInKernel(ulong filterId)
+    {
+        if (filterId == 0)
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            if (_disposed || _engineHandle is null || _engineHandle.IsInvalid)
+            {
+                return false;
+            }
+
+            uint status = NativeMethods.FwpmFilterGetById0(
+                _engineHandle.DangerousGetHandle(),
+                filterId,
+                out nint filterPtr);
+
+            if (status == FwpErrorFilterNotFound)
+            {
+                return false;
+            }
+
+            ThrowIfWfpError(nameof(NativeMethods.FwpmFilterGetById0), status);
+
+            if (filterPtr != nint.Zero)
+            {
+                NativeMethods.FwpmFreeMemory0(&filterPtr);
+            }
+
+            return true;
+        }
+    }
+
+    public unsafe void Dispose()
+    {
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+
+            if (_engineHandle is { IsInvalid: false })
+            {
+                nint rawHandle = _engineHandle.DangerousGetHandle();
+
+                if (_endpointFilters.Count > 0
+                    && NativeMethods.FwpmTransactionBegin0(rawHandle, 0) == ErrorSuccess)
+                {
+                    bool committed = false;
+                    try
+                    {
+                        foreach (List<ulong> filterIds in _endpointFilters.Values)
+                        {
+                            foreach (ulong filterId in filterIds)
+                            {
+                                _ = NativeMethods.FwpmFilterDeleteById0(rawHandle, filterId);
+                            }
+                        }
+
+                        if (NativeMethods.FwpmTransactionCommit0(rawHandle) == ErrorSuccess)
+                        {
+                            committed = true;
+                        }
+                    }
+                    finally
+                    {
+                        if (!committed)
+                        {
+                            _ = NativeMethods.FwpmTransactionAbort0(rawHandle);
+                        }
+                    }
+                }
+
+                Guid subLayerKey = _subLayerKey;
+                uint deleteSubLayerStatus = NativeMethods.FwpmSubLayerDeleteByKey0(rawHandle, &subLayerKey);
+                if (deleteSubLayerStatus != ErrorSuccess
+                    && deleteSubLayerStatus != FwpErrorSubLayerNotFound
+                    && deleteSubLayerStatus != FwpErrorInUse)
+                {
+                    // Dynamic session close below unconditionally reclaims any remaining dynamic objects.
+                }
+
+                _engineHandle.Dispose();
+                _engineHandle = null;
+            }
+
+            _endpointFilters.Clear();
+        }
+    }
+
+    internal static unsafe void VerifyNativeStructLayouts()
+    {
+        if (nint.Size != 8)
+        {
+            return;
+        }
+
+        if (sizeof(FwpmDisplayData0) != 16
+            || sizeof(FwpByteBlob) != 16
+            || sizeof(FwpV4AddrAndMask) != 8
+            || sizeof(FwpValue0) != 16
+            || sizeof(FwpRange0) != 32
+            || sizeof(FwpmSession0) != 72
+            || sizeof(FwpmSubLayer0) != 72
+            || sizeof(FwpmAction0) != 20
+            || sizeof(FwpmFilterCondition0) != 40
+            || sizeof(FwpmFilter0) != 200)
+        {
+            throw new InvalidOperationException("WFP native structure sizes do not match the Windows x64 ABI.");
+        }
+
+        FwpmFilter0 sample = default;
+        nint contextOffset = Unsafe.ByteOffset(ref Unsafe.As<FwpmFilter0, byte>(ref sample), ref Unsafe.As<FwpmFilterContextUnion, byte>(ref sample.Context));
+        nint reservedOffset = Unsafe.ByteOffset(ref Unsafe.As<FwpmFilter0, byte>(ref sample), ref Unsafe.As<nint, byte>(ref sample.Reserved));
+        nint filterIdOffset = Unsafe.ByteOffset(ref Unsafe.As<FwpmFilter0, byte>(ref sample), ref Unsafe.As<ulong, byte>(ref sample.FilterId));
+        nint effectiveWeightOffset = Unsafe.ByteOffset(ref Unsafe.As<FwpmFilter0, byte>(ref sample), ref Unsafe.As<FwpValue0, byte>(ref sample.EffectiveWeight));
+
+        if (contextOffset != 152 || reservedOffset != 168 || filterIdOffset != 176 || effectiveWeightOffset != 184)
+        {
+            throw new InvalidOperationException("FWPM_FILTER0 field offsets do not match the Windows x64 ABI.");
+        }
+    }
+
+    private unsafe SafeWfpEngineHandle EnsureEngineAndSubLayerLocked()
+    {
+        if (_engineHandle is { IsInvalid: false })
+        {
+            return _engineHandle;
+        }
+
+        VerifyNativeStructLayouts();
+
+        nint rawHandle;
+        fixed (char* sessionNamePtr = SessionDisplayName)
+        fixed (char* sessionDescPtr = SessionDisplayDescription)
+        {
+            var session = new FwpmSession0
+            {
+                DisplayData = new FwpmDisplayData0
+                {
+                    Name = (nint)sessionNamePtr,
+                    Description = (nint)sessionDescPtr,
+                },
+                Flags = FwpmSessionFlagDynamic,
+            };
+
+            uint openStatus = NativeMethods.FwpmEngineOpen0(
+                serverName: null,
+                authnService: RpcCAuthnDefault,
+                authIdentity: nint.Zero,
+                session: &session,
+                engineHandle: out rawHandle);
+
+            ThrowIfWfpError(nameof(NativeMethods.FwpmEngineOpen0), openStatus);
+        }
+
+        var handle = new SafeWfpEngineHandle(rawHandle);
+        try
+        {
+            fixed (char* subLayerNamePtr = SubLayerDisplayName)
+            fixed (char* subLayerDescPtr = SubLayerDisplayDescription)
+            {
+                var subLayer = new FwpmSubLayer0
+                {
+                    SubLayerKey = _subLayerKey,
+                    DisplayData = new FwpmDisplayData0
+                    {
+                        Name = (nint)subLayerNamePtr,
+                        Description = (nint)subLayerDescPtr,
+                    },
+                    Flags = 0,
+                    ProviderKey = nint.Zero,
+                    ProviderData = default,
+                    Weight = SubLayerMaxWeight,
+                };
+
+                uint addSubLayerStatus = NativeMethods.FwpmSubLayerAdd0(
+                    handle.DangerousGetHandle(),
+                    &subLayer,
+                    securityDescriptor: nint.Zero);
+
+                ThrowIfWfpError(nameof(NativeMethods.FwpmSubLayerAdd0), addSubLayerStatus);
+            }
+
+            _engineHandle = handle;
+            return handle;
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    private unsafe ulong AddHostInboundFilter(
+        nint engineHandle,
+        Guid layerKey,
+        string name,
+        string description,
+        uint actionType,
+        byte weight,
+        Ipv4Cidr remoteSubnet,
+        Ipv4Cidr? localTarget,
+        byte? protocol,
+        PortRange? localPortRange)
+    {
+        FwpV4AddrAndMask remoteAddrMask = new()
+        {
+            Addr = remoteSubnet.Address,
+            Mask = remoteSubnet.Mask,
+        };
+
+        FwpV4AddrAndMask localAddrMask = default;
+        if (localTarget.HasValue)
+        {
+            localAddrMask = new FwpV4AddrAndMask
+            {
+                Addr = localTarget.Value.Address,
+                Mask = localTarget.Value.Mask,
+            };
+        }
+
+        FwpRange0 portRangeStruct = default;
+        if (localPortRange.HasValue && localPortRange.Value.Low != localPortRange.Value.High)
+        {
+            portRangeStruct = new FwpRange0
+            {
+                ValueLow = CreateUint16Value(localPortRange.Value.Low),
+                ValueHigh = CreateUint16Value(localPortRange.Value.High),
+            };
+        }
+
+        FwpmFilterCondition0* conditions = stackalloc FwpmFilterCondition0[4];
+        int conditionCount = 0;
+
+        conditions[conditionCount++] = new FwpmFilterCondition0
+        {
+            FieldKey = s_conditionIpRemoteAddress,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreatePointerValue(FwpDataTypeV4AddrMask, (nint)(&remoteAddrMask)),
+        };
+
+        if (localTarget.HasValue)
+        {
+            conditions[conditionCount++] = new FwpmFilterCondition0
+            {
+                FieldKey = s_conditionIpLocalAddress,
+                MatchType = FwpMatchEqual,
+                ConditionValue = CreatePointerValue(FwpDataTypeV4AddrMask, (nint)(&localAddrMask)),
+            };
+        }
+
+        if (protocol.HasValue)
+        {
+            conditions[conditionCount++] = new FwpmFilterCondition0
+            {
+                FieldKey = s_conditionIpProtocol,
+                MatchType = FwpMatchEqual,
+                ConditionValue = CreateUint8Value(protocol.Value),
+            };
+        }
+
+        if (localPortRange.HasValue)
+        {
+            if (localPortRange.Value.Low == localPortRange.Value.High)
+            {
+                conditions[conditionCount++] = new FwpmFilterCondition0
+                {
+                    FieldKey = s_conditionIpLocalPort,
+                    MatchType = FwpMatchEqual,
+                    ConditionValue = CreateUint16Value(localPortRange.Value.Low),
+                };
+            }
+            else
+            {
+                conditions[conditionCount++] = new FwpmFilterCondition0
+                {
+                    FieldKey = s_conditionIpLocalPort,
+                    MatchType = FwpMatchRange,
+                    ConditionValue = CreatePointerValue(FwpDataTypeRange, (nint)(&portRangeStruct)),
+                };
+            }
+        }
+
+        return AddFilterCore(
+            engineHandle,
+            layerKey,
+            name,
+            description,
+            actionType,
+            weight,
+            conditions,
+            (uint)conditionCount);
+    }
+
+    private unsafe ulong AddIpForwardFilter(
+        nint engineHandle,
+        string name,
+        string description,
+        uint actionType,
+        byte weight,
+        Ipv4Cidr sourceSubnet,
+        Ipv4Cidr? destinationTarget)
+    {
+        FwpV4AddrAndMask sourceAddrMask = new()
+        {
+            Addr = sourceSubnet.Address,
+            Mask = sourceSubnet.Mask,
+        };
+
+        FwpV4AddrAndMask destinationAddrMask = default;
+        if (destinationTarget.HasValue)
+        {
+            destinationAddrMask = new FwpV4AddrAndMask
+            {
+                Addr = destinationTarget.Value.Address,
+                Mask = destinationTarget.Value.Mask,
+            };
+        }
+
+        FwpmFilterCondition0* conditions = stackalloc FwpmFilterCondition0[2];
+        int conditionCount = 0;
+
+        conditions[conditionCount++] = new FwpmFilterCondition0
+        {
+            FieldKey = s_conditionIpSourceAddress,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreatePointerValue(FwpDataTypeV4AddrMask, (nint)(&sourceAddrMask)),
+        };
+
+        if (destinationTarget.HasValue)
+        {
+            conditions[conditionCount++] = new FwpmFilterCondition0
+            {
+                FieldKey = s_conditionIpDestinationAddress,
+                MatchType = FwpMatchEqual,
+                ConditionValue = CreatePointerValue(FwpDataTypeV4AddrMask, (nint)(&destinationAddrMask)),
+            };
+        }
+
+        return AddFilterCore(
+            engineHandle,
+            s_layerIpForwardV4,
+            name,
+            description,
+            actionType,
+            weight,
+            conditions,
+            (uint)conditionCount);
+    }
+
+    private unsafe ulong AddFilterCore(
+        nint engineHandle,
+        Guid layerKey,
+        string name,
+        string description,
+        uint actionType,
+        byte weight,
+        FwpmFilterCondition0* conditions,
+        uint conditionCount)
+    {
+        fixed (char* namePtr = name)
+        fixed (char* descPtr = description)
+        {
+            var filter = new FwpmFilter0
+            {
+                FilterKey = Guid.NewGuid(),
+                DisplayData = new FwpmDisplayData0
+                {
+                    Name = (nint)namePtr,
+                    Description = (nint)descPtr,
+                },
+                Flags = FwpmFilterFlagNone,
+                ProviderKey = nint.Zero,
+                ProviderData = default,
+                LayerKey = layerKey,
+                SubLayerKey = _subLayerKey,
+                Weight = CreateUint8Value(weight),
+                NumFilterConditions = conditionCount,
+                FilterCondition = (nint)conditions,
+                Action = new FwpmAction0
+                {
+                    Type = actionType,
+                    FilterTypeOrCalloutKey = Guid.Empty,
+                },
+                Context = default,
+                Reserved = nint.Zero,
+                FilterId = 0,
+                EffectiveWeight = default,
+            };
+
+            uint status = NativeMethods.FwpmFilterAdd0(
+                engineHandle,
+                &filter,
+                securityDescriptor: nint.Zero,
+                out ulong filterId);
+
+            ThrowIfWfpError(nameof(NativeMethods.FwpmFilterAdd0), status);
+            return filterId;
+        }
+    }
+
+    private static List<Ipv4Cidr> BuildBlockedForwardCidrs(IReadOnlyCollection<string>? hostIpv4Override)
+    {
+        var seen = new HashSet<Ipv4Cidr>();
+        var result = new List<Ipv4Cidr>(s_privateAndLinkLocalCidrs.Length + 4);
+
+        for (int i = 0; i < s_privateAndLinkLocalCidrs.Length; i++)
+        {
+            Ipv4Cidr cidr = s_privateAndLinkLocalCidrs[i];
+            if (seen.Add(cidr))
+            {
+                result.Add(cidr);
+            }
+        }
+
+        IReadOnlyCollection<string> hostAddresses = hostIpv4Override ?? HcnNetworkManager.DetectHostIpv4Addresses();
+        foreach (string rawAddress in hostAddresses)
+        {
+            if (string.IsNullOrWhiteSpace(rawAddress) || !TryParseIpv4Cidr(rawAddress, out Ipv4Cidr parsed))
+            {
+                continue;
+            }
+
+            if (parsed.PrefixLength == 32 && IsCoveredByPrivateOrLinkLocal(parsed.Address))
+            {
+                continue;
+            }
+
+            if (seen.Add(parsed))
+            {
+                result.Add(parsed);
+            }
+        }
+
+        return result;
+    }
+
+    private static List<ParsedWhitelistEntry> ParseWhitelistRules(IReadOnlyList<NetworkWhitelistRule>? rules)
+    {
+        var parsedEntries = new List<ParsedWhitelistEntry>();
+        if (rules is null || rules.Count == 0)
+        {
+            return parsedEntries;
+        }
+
+        for (int index = 0; index < rules.Count; index++)
+        {
+            NetworkWhitelistRule rule = rules[index];
+            if (string.IsNullOrWhiteSpace(rule.RemoteAddressPrefix))
+            {
+                continue;
+            }
+
+            List<Ipv4Cidr> targets = ParseIpv4CidrList(rule.RemoteAddressPrefix);
+            if (targets.Count == 0)
+            {
+                continue;
+            }
+
+            List<PortRange> portRanges = ParsePortRanges(rule.RemotePorts);
+            List<byte?> protocols = ParseProtocols(rule.Protocol, hasPortConstraint: portRanges.Count > 0);
+            string label = string.IsNullOrWhiteSpace(rule.Id)
+                ? string.Create(CultureInfo.InvariantCulture, $"rule-{index}")
+                : rule.Id.Trim();
+
+            parsedEntries.Add(new ParsedWhitelistEntry(label, targets, protocols, portRanges));
+        }
+
+        return parsedEntries;
+    }
+
+    private static List<Ipv4Cidr> ParseIpv4CidrList(string rawPrefixList)
+    {
+        var targets = new List<Ipv4Cidr>();
+        string[] tokens = rawPrefixList.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        foreach (string token in tokens)
+        {
+            if (TryParseIpv4Cidr(token, out Ipv4Cidr cidr))
+            {
+                targets.Add(cidr);
+            }
+        }
+
+        return targets;
+    }
+
+    private static List<byte?> ParseProtocols(string? rawProtocol, bool hasPortConstraint)
+    {
+        if (string.IsNullOrWhiteSpace(rawProtocol))
+        {
+            return hasPortConstraint ? [ProtocolTcp, ProtocolUdp] : [null];
+        }
+
+        string normalized = rawProtocol.Trim().ToUpperInvariant();
+        if (normalized is "ANY" or "ALL" or "*")
+        {
+            return hasPortConstraint ? [ProtocolTcp, ProtocolUdp] : [null];
+        }
+
+        if (normalized is "BOTH")
+        {
+            return [ProtocolTcp, ProtocolUdp];
+        }
+
+        var protocols = new List<byte?>();
+        string[] tokens = normalized.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        foreach (string token in tokens)
+        {
+            byte? parsed = token switch
+            {
+                "TCP" => ProtocolTcp,
+                "UDP" => ProtocolUdp,
+                "ICMP" or "ICMPV4" => ProtocolIcmpV4,
+                _ => byte.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out byte numericProtocol)
+                    ? numericProtocol
+                    : null,
+            };
+
+            if (parsed.HasValue && !protocols.Contains(parsed))
+            {
+                protocols.Add(parsed);
+            }
+        }
+
+        if (protocols.Count == 0)
+        {
+            return hasPortConstraint ? [ProtocolTcp, ProtocolUdp] : [null];
+        }
+
+        return protocols;
+    }
+
+    private static List<PortRange> ParsePortRanges(string? rawPorts)
+    {
+        var ranges = new List<PortRange>();
+        if (string.IsNullOrWhiteSpace(rawPorts))
+        {
+            return ranges;
+        }
+
+        string trimmed = rawPorts.Trim();
+        if (trimmed is "*" or "ANY" or "any")
+        {
+            return ranges;
+        }
+
+        string[] tokens = trimmed.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (string token in tokens)
+        {
+            int dashIndex = token.IndexOf('-', StringComparison.Ordinal);
+            if (dashIndex < 0)
+            {
+                if (!ushort.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out ushort port) || port == 0)
+                {
+                    throw new ArgumentException($"Invalid port '{token}' in whitelist specification '{rawPorts}'.", nameof(rawPorts));
+                }
+
+                ranges.Add(new PortRange(port, port));
+                continue;
+            }
+
+            ReadOnlySpan<char> lowSpan = token.AsSpan(0, dashIndex).Trim();
+            ReadOnlySpan<char> highSpan = token.AsSpan(dashIndex + 1).Trim();
+
+            if (!ushort.TryParse(lowSpan, NumberStyles.None, CultureInfo.InvariantCulture, out ushort low)
+                || !ushort.TryParse(highSpan, NumberStyles.None, CultureInfo.InvariantCulture, out ushort high)
+                || low == 0
+                || low > high)
+            {
+                throw new ArgumentException($"Invalid port range '{token}' in whitelist specification '{rawPorts}'.", nameof(rawPorts));
+            }
+
+            ranges.Add(new PortRange(low, high));
+        }
+
+        return ranges;
+    }
+
+    internal static bool TryParseIpv4Cidr(string rawValue, out Ipv4Cidr cidr)
+    {
+        cidr = default;
+        if (string.IsNullOrWhiteSpace(rawValue))
+        {
+            return false;
+        }
+
+        string trimmed = rawValue.Trim();
+        int slashIndex = trimmed.IndexOf('/', StringComparison.Ordinal);
+
+        string addressPart;
+        int prefixLength;
+
+        if (slashIndex < 0)
+        {
+            addressPart = trimmed;
+            prefixLength = 32;
+        }
+        else
+        {
+            addressPart = trimmed[..slashIndex].Trim();
+            string prefixPart = trimmed[(slashIndex + 1)..].Trim();
+            if (!int.TryParse(prefixPart, NumberStyles.None, CultureInfo.InvariantCulture, out prefixLength)
+                || prefixLength < 0
+                || prefixLength > 32)
+            {
+                return false;
+            }
+        }
+
+        if (!IPAddress.TryParse(addressPart, out IPAddress? ipAddress)
+            || ipAddress.AddressFamily != AddressFamily.InterNetwork)
+        {
+            return false;
+        }
+
+        Span<byte> bytes = stackalloc byte[4];
+        if (!ipAddress.TryWriteBytes(bytes, out int written) || written != 4)
+        {
+            return false;
+        }
+
+        uint hostOrderAddress = BinaryPrimitives.ReadUInt32BigEndian(bytes);
+        uint mask = prefixLength switch
+        {
+            0 => 0u,
+            32 => 0xFFFF_FFFFu,
+            _ => 0xFFFF_FFFFu << (32 - prefixLength),
+        };
+
+        cidr = new Ipv4Cidr(hostOrderAddress & mask, mask, prefixLength);
+        return true;
+    }
+
+    private static bool TryParseIpv4HostAddress(string rawAddress, out Ipv4Cidr hostCidr)
+    {
+        if (TryParseIpv4Cidr(rawAddress, out Ipv4Cidr parsed) && parsed.PrefixLength == 32)
+        {
+            hostCidr = parsed;
+            return true;
+        }
+
+        hostCidr = default;
+        return false;
+    }
+
+    private static bool IsCoveredByPrivateOrLinkLocal(uint hostOrderAddress)
+    {
+        for (int i = 0; i < s_privateAndLinkLocalCidrs.Length; i++)
+        {
+            Ipv4Cidr privateRange = s_privateAndLinkLocalCidrs[i];
+            if ((hostOrderAddress & privateRange.Mask) == privateRange.Address)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string FormatIpv4Cidr(Ipv4Cidr cidr)
+    {
+        Span<byte> bytes = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(bytes, cidr.Address);
+        var address = new IPAddress(bytes);
+        return string.Create(CultureInfo.InvariantCulture, $"{address}/{cidr.PrefixLength}");
+    }
+
+    private static FwpValue0 CreateUint8Value(byte value)
+    {
+        return new FwpValue0
+        {
+            Type = FwpDataTypeUint8,
+            Value = new FwpValueUnion { Uint8 = value },
+        };
+    }
+
+    private static FwpValue0 CreateUint16Value(ushort value)
+    {
+        return new FwpValue0
+        {
+            Type = FwpDataTypeUint16,
+            Value = new FwpValueUnion { Uint16 = value },
+        };
+    }
+
+    private static FwpValue0 CreatePointerValue(uint dataType, nint pointer)
+    {
+        return new FwpValue0
+        {
+            Type = dataType,
+            Value = new FwpValueUnion { Pointer = pointer },
+        };
+    }
+
+    private static void ThrowIfWfpError(string operationName, uint status)
+    {
+        if (status != ErrorSuccess)
+        {
+            throw new WfpOperationException(operationName, status);
+        }
+    }
+
+    internal readonly record struct Ipv4Cidr(uint Address, uint Mask, int PrefixLength);
+
+    private readonly record struct PortRange(ushort Low, ushort High);
+
+    private sealed record ParsedWhitelistEntry(
+        string RuleLabel,
+        IReadOnlyList<Ipv4Cidr> Targets,
+        IReadOnlyList<byte?> Protocols,
+        IReadOnlyList<PortRange> PortRanges);
+
+    private sealed class SafeWfpEngineHandle : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        internal SafeWfpEngineHandle(nint handle)
+            : base(ownsHandle: true)
+        {
+            SetHandle(handle);
+        }
+
+        protected override bool ReleaseHandle()
+        {
+            return NativeMethods.FwpmEngineClose0(handle) == ErrorSuccess;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpmDisplayData0
+    {
+        public nint Name;
+        public nint Description;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpByteBlob
+    {
+        public uint Size;
+        public nint Data;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpV4AddrAndMask
+    {
+        public uint Addr;
+        public uint Mask;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct FwpValueUnion
+    {
+        [FieldOffset(0)]
+        public byte Uint8;
+
+        [FieldOffset(0)]
+        public ushort Uint16;
+
+        [FieldOffset(0)]
+        public uint Uint32;
+
+        [FieldOffset(0)]
+        public nint Pointer;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpValue0
+    {
+        public uint Type;
+        public FwpValueUnion Value;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpRange0
+    {
+        public FwpValue0 ValueLow;
+        public FwpValue0 ValueHigh;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpmSession0
+    {
+        public Guid SessionKey;
+        public FwpmDisplayData0 DisplayData;
+        public uint Flags;
+        public uint TxnWaitTimeoutInMSec;
+        public uint ProcessId;
+        public nint Sid;
+        public nint Username;
+        public int KernelMode;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpmSubLayer0
+    {
+        public Guid SubLayerKey;
+        public FwpmDisplayData0 DisplayData;
+        public uint Flags;
+        public nint ProviderKey;
+        public FwpByteBlob ProviderData;
+        public ushort Weight;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpmAction0
+    {
+        public uint Type;
+        public Guid FilterTypeOrCalloutKey;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpmFilterCondition0
+    {
+        public Guid FieldKey;
+        public uint MatchType;
+        public FwpValue0 ConditionValue;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct FwpmFilterContextUnion
+    {
+        [FieldOffset(0)]
+        public ulong RawContext;
+
+        [FieldOffset(0)]
+        public Guid ProviderContextKey;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpmFilter0
+    {
+        public Guid FilterKey;
+        public FwpmDisplayData0 DisplayData;
+        public uint Flags;
+        public nint ProviderKey;
+        public FwpByteBlob ProviderData;
+        public Guid LayerKey;
+        public Guid SubLayerKey;
+        public FwpValue0 Weight;
+        public uint NumFilterConditions;
+        public nint FilterCondition;
+        public FwpmAction0 Action;
+        public FwpmFilterContextUnion Context;
+        public nint Reserved;
+        public ulong FilterId;
+        public FwpValue0 EffectiveWeight;
+    }
+
+    private static partial class NativeMethods
+    {
+        private const string FwpuclntDll = "fwpuclnt.dll";
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmEngineOpen0")]
+        internal static unsafe partial uint FwpmEngineOpen0(
+            char* serverName,
+            uint authnService,
+            nint authIdentity,
+            FwpmSession0* session,
+            out nint engineHandle);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmEngineClose0")]
+        internal static partial uint FwpmEngineClose0(nint engineHandle);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmSubLayerAdd0")]
+        internal static unsafe partial uint FwpmSubLayerAdd0(
+            nint engineHandle,
+            FwpmSubLayer0* subLayer,
+            nint securityDescriptor);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmSubLayerDeleteByKey0")]
+        internal static unsafe partial uint FwpmSubLayerDeleteByKey0(
+            nint engineHandle,
+            Guid* key);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmTransactionBegin0")]
+        internal static partial uint FwpmTransactionBegin0(
+            nint engineHandle,
+            uint flags);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmTransactionCommit0")]
+        internal static partial uint FwpmTransactionCommit0(nint engineHandle);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmTransactionAbort0")]
+        internal static partial uint FwpmTransactionAbort0(nint engineHandle);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmFilterAdd0")]
+        internal static unsafe partial uint FwpmFilterAdd0(
+            nint engineHandle,
+            FwpmFilter0* filter,
+            nint securityDescriptor,
+            out ulong filterId);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmFilterDeleteById0")]
+        internal static partial uint FwpmFilterDeleteById0(
+            nint engineHandle,
+            ulong filterId);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmFilterGetById0")]
+        internal static unsafe partial uint FwpmFilterGetById0(
+            nint engineHandle,
+            ulong filterId,
+            out nint filter);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmFreeMemory0")]
+        internal static unsafe partial void FwpmFreeMemory0(nint* memory);
+    }
+}

@@ -1,0 +1,3120 @@
+using System.Collections.Concurrent;
+using System.ComponentModel;
+using System.IO.Pipes;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text.Json;
+using Microsoft.Extensions.Hosting.WindowsServices;
+using Microsoft.Extensions.Logging;
+using Microsoft.Win32;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
+using Sandvisor.GuestAgent.WinFsp;
+
+namespace Sandvisor.GuestAgent.Services;
+
+public sealed class GuestControlServer : IAsyncDisposable
+{
+    private sealed class OwnedControlTcpStream : Stream
+    {
+        private readonly TcpClient _client;
+        private readonly NetworkStream _inner;
+        private int _disposed;
+
+        public OwnedControlTcpStream(TcpClient client)
+        {
+            _client = client;
+            _inner = client.GetStream();
+        }
+
+        public override bool CanRead => _inner.CanRead;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => _inner.CanWrite;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => _inner.Flush();
+
+        public override Task FlushAsync(CancellationToken cancellationToken) =>
+            _inner.FlushAsync(cancellationToken);
+
+        public override int Read(byte[] buffer, int offset, int count) =>
+            _inner.Read(buffer, offset, count);
+
+        public override int Read(Span<byte> buffer) =>
+            _inner.Read(buffer);
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            _inner.ReadAsync(buffer, offset, count, cancellationToken);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            _inner.ReadAsync(buffer, cancellationToken);
+
+        public override void Write(byte[] buffer, int offset, int count) =>
+            _inner.Write(buffer, offset, count);
+
+        public override void Write(ReadOnlySpan<byte> buffer) =>
+            _inner.Write(buffer);
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            _inner.WriteAsync(buffer, offset, count, cancellationToken);
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            _inner.WriteAsync(buffer, cancellationToken);
+
+        public override long Seek(long offset, SeekOrigin origin) =>
+            throw new NotSupportedException();
+
+        public override void SetLength(long value) =>
+            throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0 && disposing)
+            {
+                _inner.Dispose();
+                _client.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class InteractiveRailSession
+    {
+        public InteractiveRailSession(int activeProcessCount, TimeSpan gracePeriod)
+        {
+            ActiveProcessCount = Math.Max(1, activeProcessCount);
+            GracePeriod = gracePeriod;
+        }
+
+        public int ActiveProcessCount { get; set; }
+
+        public TimeSpan GracePeriod { get; set; }
+    }
+
+    private const string FallbackAgentVersion = "1.4.0";
+    private const int MaxReadFileChunkBytes = 1024 * 1024;
+    private const uint TokenQuery = 0x0008u;
+    private const uint TokenAdjustPrivileges = 0x0020u;
+    private const uint SePrivilegeEnabled = 0x00000002u;
+    private const uint ShutdownReasonPlannedApplication = 0x80040000u;
+    private const int ErrorAccessDenied = 5;
+    private const int ErrorNotAllAssigned = 1300;
+    private const string SeShutdownPrivilegeName = "SeShutdownPrivilege";
+    private const string SeDebugPrivilegeName = "SeDebugPrivilege";
+    private const string SystemPoliciesSubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+    private const string TerminalServicesPoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services";
+    private const string RunOnceSubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce";
+    private const string RunSubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    private const string SynchronizeTimeZoneTaskName = @"\Microsoft\Windows\Time Zone\SynchronizeTimeZone";
+
+    private static readonly TimeSpan s_telemetryExitSafetyTimeout = TimeSpan.FromSeconds(2);
+    private static readonly SecurityIdentifier s_builtinUsersSid = new(
+        WellKnownSidType.BuiltinUsersSid,
+        domainSid: null);
+
+    private readonly Plan9MountManager _mountManager;
+    private readonly bool _ownsMountManager;
+    private readonly KernelTelemetryCollector _telemetryCollector;
+    private readonly bool _ownsTelemetryCollector;
+    private readonly Func<CancellationToken, Task> _shutdownAction;
+    private readonly Action<string> _scheduleServiceRestartAction;
+    private readonly Func<CancellationToken, Task<Stream?>>? _customAcceptAsync;
+    private readonly Action? _customStop;
+    private readonly string? _railTrackerPipeName;
+    private readonly bool _applyGuestSessionHardening;
+    private readonly ILogger<GuestControlServer>? _logger;
+    private readonly CancellationTokenSource _shutdownCts = new();
+    private readonly ConcurrentDictionary<long, Task> _activeClients = new();
+    private readonly ConcurrentDictionary<long, Task> _activeRailPipeClients = new();
+    private readonly Dictionary<string, InteractiveRailSession> _interactiveRailSessions =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Lock _processLock = new();
+
+    private HvSocketListener? _hvSocketListener;
+    private TcpListener? _tcpListener;
+    private bool _ownsTcpListener;
+    private Task? _acceptLoopTask;
+    private Task? _railTrackerAcceptLoopTask;
+    private ProcessTreeJobTracker? _jobTracker;
+    private ProcessTreeJobTracker? _monitoredJobTracker;
+    private TimeSpan _latestJobGracePeriod = TimeSpan.FromSeconds(30);
+    private CancellationTokenSource? _monitorCts;
+    private Task? _monitorTask;
+    private CancellationTokenSource? _exitGraceCts;
+    private Task? _exitGraceTask;
+    private long _monitorGeneration;
+    private long _exitGraceGeneration;
+    private bool _hasLaunchedProcess;
+    private bool _processTreeExited;
+    private long _nextClientId;
+    private int _started;
+    private int _disposed;
+
+    public GuestControlServer(
+        Plan9MountManager? mountManager = null,
+        bool ownsMountManager = true,
+        Func<CancellationToken, Task>? shutdownAction = null,
+        ILogger<GuestControlServer>? logger = null,
+        string? railTrackerPipeName = SandvisorConstants.GuestRailTrackerPipeName,
+        KernelTelemetryCollector? telemetryCollector = null,
+        bool ownsTelemetryCollector = true,
+        Action<string>? scheduleServiceRestartAction = null,
+        bool applyGuestSessionHardening = false)
+    {
+        _mountManager = mountManager ?? new Plan9MountManager();
+        _ownsMountManager = mountManager is null || ownsMountManager;
+        _telemetryCollector = telemetryCollector ?? new KernelTelemetryCollector();
+        _ownsTelemetryCollector = telemetryCollector is null || ownsTelemetryCollector;
+        _shutdownAction = shutdownAction ?? InitiateWindowsShutdownAsync;
+        _scheduleServiceRestartAction = scheduleServiceRestartAction ?? ScheduleDetachedServiceRestart;
+        _logger = logger;
+        _applyGuestSessionHardening = applyGuestSessionHardening;
+        _railTrackerPipeName = string.IsNullOrWhiteSpace(railTrackerPipeName)
+            ? null
+            : railTrackerPipeName.Trim();
+    }
+
+    public GuestControlServer(
+        TcpListener tcpListener,
+        Plan9MountManager? mountManager = null,
+        bool ownsListener = true,
+        bool ownsMountManager = true,
+        Func<CancellationToken, Task>? shutdownAction = null,
+        ILogger<GuestControlServer>? logger = null,
+        string? railTrackerPipeName = null,
+        KernelTelemetryCollector? telemetryCollector = null,
+        bool ownsTelemetryCollector = true,
+        Action<string>? scheduleServiceRestartAction = null)
+        : this(
+            mountManager,
+            ownsMountManager,
+            shutdownAction,
+            logger,
+            railTrackerPipeName,
+            telemetryCollector ?? new KernelTelemetryCollector(enableEtwSession: false),
+            telemetryCollector is null || ownsTelemetryCollector,
+            scheduleServiceRestartAction)
+    {
+        ArgumentNullException.ThrowIfNull(tcpListener);
+        _tcpListener = tcpListener;
+        _ownsTcpListener = ownsListener;
+    }
+
+    public GuestControlServer(
+        Func<CancellationToken, Task<Stream?>> acceptClientStreamAsync,
+        Plan9MountManager? mountManager = null,
+        Action? onStop = null,
+        bool ownsMountManager = true,
+        Func<CancellationToken, Task>? shutdownAction = null,
+        ILogger<GuestControlServer>? logger = null,
+        string? railTrackerPipeName = null,
+        KernelTelemetryCollector? telemetryCollector = null,
+        bool ownsTelemetryCollector = true,
+        Action<string>? scheduleServiceRestartAction = null)
+        : this(
+            mountManager,
+            ownsMountManager,
+            shutdownAction,
+            logger,
+            railTrackerPipeName,
+            telemetryCollector ?? new KernelTelemetryCollector(enableEtwSession: false),
+            telemetryCollector is null || ownsTelemetryCollector,
+            scheduleServiceRestartAction)
+    {
+        ArgumentNullException.ThrowIfNull(acceptClientStreamAsync);
+        _customAcceptAsync = acceptClientStreamAsync;
+        _customStop = onStop;
+    }
+
+    public static string AgentVersion { get; } = ResolveAgentVersion();
+
+    public static string AgentSha256 { get; } = ComputeCurrentExecutableSha256BestEffort();
+
+    public Plan9MountManager MountManager => _mountManager;
+
+    public KernelTelemetryCollector TelemetryCollector => _telemetryCollector;
+
+    public int? LocalListenPort { get; private set; }
+
+    public string? RailTrackerPipeName => _railTrackerPipeName;
+
+    public bool IsRunning => Volatile.Read(ref _started) != 0 && Volatile.Read(ref _disposed) == 0;
+
+    public int ActiveClientCount => _activeClients.Count;
+
+    public static GuestControlServer CreateForTcpLoopback(
+        int listenPort = 0,
+        Plan9MountManager? mountManager = null,
+        bool ownsMountManager = true,
+        Func<CancellationToken, Task>? shutdownAction = null,
+        ILogger<GuestControlServer>? logger = null,
+        string? railTrackerPipeName = null,
+        KernelTelemetryCollector? telemetryCollector = null,
+        bool ownsTelemetryCollector = true,
+        Action<string>? scheduleServiceRestartAction = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(listenPort);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(listenPort, ushort.MaxValue);
+
+        var listener = new TcpListener(IPAddress.Loopback, listenPort);
+        return new GuestControlServer(
+            listener,
+            mountManager,
+            ownsListener: true,
+            ownsMountManager: ownsMountManager,
+            shutdownAction: shutdownAction,
+            logger: logger,
+            railTrackerPipeName: railTrackerPipeName,
+            telemetryCollector: telemetryCollector,
+            ownsTelemetryCollector: ownsTelemetryCollector,
+            scheduleServiceRestartAction: scheduleServiceRestartAction);
+    }
+
+    internal static void ApplyGuestSessionHardeningBestEffort(ILogger? logger = null)
+    {
+        if (!OperatingSystem.IsWindows() || !WindowsServiceHelpers.IsWindowsService())
+        {
+            return;
+        }
+
+        try
+        {
+            using RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            ApplyGuestSessionHardeningToHive(hklm, disableTimeZoneScheduledTask: true);
+            if (logger is not null)
+            {
+                GuestControlServerLog.GuestSessionHardeningApplied(logger);
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort guest policy hardening.
+        }
+        catch (SecurityException)
+        {
+            // Best-effort guest policy hardening.
+        }
+        catch (IOException)
+        {
+            // Best-effort guest policy hardening.
+        }
+    }
+
+    internal static void ApplyGuestSessionHardeningToHive(
+        RegistryKey rootHive,
+        bool disableTimeZoneScheduledTask)
+    {
+        ArgumentNullException.ThrowIfNull(rootHive);
+
+        // Keep UAC consent.exe on the interactive desktop so RAIL captures prompts cleanly.
+        EnsureRegistryDwordBestEffort(rootHive, SystemPoliciesSubKey, "PromptOnSecureDesktop", 0);
+
+        // Suppress RDP timezone redirection so tzsync.exe does not flash a console window on logon.
+        EnsureRegistryDwordBestEffort(rootHive, TerminalServicesPoliciesSubKey, "fEnableTimeZoneRedirection", 0);
+
+        // Remove legacy tzsync autorun entries left on existing base images.
+        RemoveMatchingRegistryValuesBestEffort(rootHive, RunOnceSubKey, "tzsync");
+        RemoveMatchingRegistryValuesBestEffort(rootHive, RunSubKey, "tzsync");
+
+        if (disableTimeZoneScheduledTask)
+        {
+            ScheduleDisableTimeZoneSyncTaskBestEffort();
+        }
+    }
+
+    internal static void TryDeletePreviousBinaryLeftover(string? currentExecutablePath = null)
+    {
+        string? exePath = string.IsNullOrWhiteSpace(currentExecutablePath)
+            ? Environment.ProcessPath
+            : currentExecutablePath.Trim();
+
+        if (string.IsNullOrWhiteSpace(exePath))
+        {
+            return;
+        }
+
+        string directPrev = $"{exePath}.prev";
+        string changedPrev = Path.ChangeExtension(exePath, ".exe.prev");
+
+        TryDeleteFileBestEffort(directPrev);
+        if (!string.Equals(changedPrev, directPrev, StringComparison.OrdinalIgnoreCase))
+        {
+            TryDeleteFileBestEffort(changedPrev);
+        }
+    }
+
+    internal static void TryResetToInheritedAcl(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        {
+            return;
+        }
+
+        try
+        {
+            var fileInfo = new FileInfo(filePath);
+            FileSecurity security = fileInfo.GetAccessControl(AccessControlSections.Access);
+            security.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+
+            AuthorizationRuleCollection explicitRules = security.GetAccessRules(
+                includeExplicit: true,
+                includeInherited: false,
+                typeof(SecurityIdentifier));
+
+            foreach (AuthorizationRule rule in explicitRules)
+            {
+                security.PurgeAccessRules(rule.IdentityReference);
+            }
+
+            fileInfo.SetAccessControl(security);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort ACL reset to inherited parent directory DACL.
+        }
+        catch (IOException)
+        {
+            // Best-effort ACL reset to inherited parent directory DACL.
+        }
+        catch (IdentityNotMappedException)
+        {
+            // Best-effort ACL reset to inherited parent directory DACL.
+        }
+        catch (InvalidOperationException)
+        {
+            // Best-effort ACL reset to inherited parent directory DACL.
+        }
+        catch (PlatformNotSupportedException)
+        {
+            // Best-effort ACL reset to inherited parent directory DACL.
+        }
+    }
+
+    internal static bool IsAllowedTempDumpDeletionPath(string fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            return false;
+        }
+
+        string normalizedPath;
+        try
+        {
+            normalizedPath = Path.GetFullPath(fullPath);
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+        catch (NotSupportedException)
+        {
+            return false;
+        }
+        catch (PathTooLongException)
+        {
+            return false;
+        }
+
+        if (!normalizedPath.EndsWith(".dmp", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // Reject NTFS Alternate Data Streams (e.g., "file.txt:stream.dmp").
+        if (normalizedPath.IndexOf(':', 2) >= 0)
+        {
+            return false;
+        }
+
+        if (IsPathWithinDirectory(normalizedPath, Path.GetTempPath()))
+        {
+            return true;
+        }
+
+        string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        string windowsTempDir = string.IsNullOrWhiteSpace(windowsDir)
+            ? @"C:\Windows\Temp"
+            : Path.Combine(windowsDir, "Temp");
+
+        return IsPathWithinDirectory(normalizedPath, windowsTempDir);
+    }
+
+    public void Start()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        if (Interlocked.CompareExchange(ref _started, 1, 0) != 0)
+        {
+            throw new InvalidOperationException("GuestControlServer has already been started.");
+        }
+
+        NamedPipeServerStream? initialRailPipe = null;
+        try
+        {
+            if (_tcpListener is not null)
+            {
+                _tcpListener.Start();
+                if (_tcpListener.LocalEndpoint is IPEndPoint endPoint)
+                {
+                    LocalListenPort = endPoint.Port;
+                }
+
+                if (_logger is not null)
+                {
+                    GuestControlServerLog.StartedTcpListener(_logger, LocalListenPort ?? 0);
+                }
+            }
+            else if (_customAcceptAsync is null)
+            {
+                _hvSocketListener = new HvSocketListener(
+                    HvSocket.HvGuidWildcard,
+                    SandvisorConstants.ControlChannelServiceId);
+
+                if (_logger is not null)
+                {
+                    GuestControlServerLog.StartedHvSocketListener(_logger, SandvisorConstants.ControlChannelServiceId);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(_railTrackerPipeName))
+            {
+                initialRailPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+                    _railTrackerPipeName,
+                    allowedUserSid: null);
+
+                if (_logger is not null)
+                {
+                    GuestControlServerLog.StartedRailTrackerPipe(_logger, _railTrackerPipeName);
+                }
+
+                NamedPipeServerStream firstPipe = initialRailPipe;
+                initialRailPipe = null;
+                _railTrackerAcceptLoopTask = Task.Run(
+                    () => AcceptRailTrackerPipeLoopAsync(firstPipe, _shutdownCts.Token),
+                    CancellationToken.None);
+            }
+
+            if (_applyGuestSessionHardening
+                && OperatingSystem.IsWindows()
+                && WindowsServiceHelpers.IsWindowsService())
+            {
+                ApplyGuestSessionHardeningBestEffort(_logger);
+            }
+
+            _telemetryCollector.Start();
+            _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_shutdownCts.Token), CancellationToken.None);
+        }
+        catch
+        {
+            initialRailPipe?.Dispose();
+            _hvSocketListener?.Dispose();
+            _hvSocketListener = null;
+            Volatile.Write(ref _started, 0);
+            throw;
+        }
+    }
+
+    public async Task ServeClientStreamAsync(Stream stream, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token, cancellationToken);
+        CancellationToken effectiveToken = linkedCts.Token;
+
+        var openReceiveStreams = new Dictionary<string, FileStream>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            while (!effectiveToken.IsCancellationRequested)
+            {
+                GuestControlRequest? request = await IpcFraming.ReceiveAsync(
+                    stream,
+                    SandvisorIpcJsonContext.Default.GuestControlRequest,
+                    effectiveToken).ConfigureAwait(false);
+
+                if (request is null)
+                {
+                    break;
+                }
+
+                GuestControlResponse response = await HandleRequestCoreAsync(
+                    request,
+                    openReceiveStreams,
+                    effectiveToken).ConfigureAwait(false);
+
+                await IpcFraming.SendAsync(
+                    stream,
+                    response,
+                    SandvisorIpcJsonContext.Default.GuestControlResponse,
+                    effectiveToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            foreach (FileStream openStream in openReceiveStreams.Values)
+            {
+                await openStream.DisposeAsync().ConfigureAwait(false);
+            }
+
+            openReceiveStreams.Clear();
+        }
+    }
+
+    public Task<GuestControlResponse> HandleRequestAsync(
+        GuestControlRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        return HandleRequestCoreAsync(request, openReceiveStreams: null, cancellationToken);
+    }
+
+    private async Task<GuestControlResponse> HandleRequestCoreAsync(
+        GuestControlRequest request,
+        Dictionary<string, FileStream>? openReceiveStreams,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        string requestId = request.RequestId ?? string.Empty;
+        string command = request.Command?.Trim() ?? string.Empty;
+
+        if (_logger is not null)
+        {
+            GuestControlServerLog.HandlingCommand(_logger, command, requestId);
+        }
+
+        try
+        {
+            return command switch
+            {
+                string c when c.Equals(GuestControlCommands.Ping, StringComparison.OrdinalIgnoreCase) =>
+                    HandlePing(requestId),
+                string c when c.Equals(GuestControlCommands.MountPlan9Share, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleMountPlan9ShareAsync(request, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.UnmountPlan9Share, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleUnmountPlan9ShareAsync(request, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.ReceiveFile, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleReceiveFileAsync(request, openReceiveStreams, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.ReadFile, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleReadFileAsync(request, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.LaunchProcess, StringComparison.OrdinalIgnoreCase) =>
+                    HandleLaunchProcess(request),
+                string c when c.Equals(GuestControlCommands.GetActiveProcesses, StringComparison.OrdinalIgnoreCase) =>
+                    HandleGetActiveProcesses(requestId),
+                string c when c.Equals(GuestControlCommands.GetTelemetry, StringComparison.OrdinalIgnoreCase) =>
+                    HandleGetTelemetry(request),
+                string c when c.Equals(GuestControlCommands.ConfigureTelemetry, StringComparison.OrdinalIgnoreCase) =>
+                    HandleConfigureTelemetry(request),
+                string c when c.Equals(GuestControlCommands.DumpProcessMemory, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleDumpProcessMemoryAsync(request, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.FlushVolumes, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleFlushVolumesAsync(requestId, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.UpgradeAgent, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleUpgradeAgentAsync(request, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.ShutdownGuest, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleShutdownGuestAsync(requestId, cancellationToken).ConfigureAwait(false),
+                _ => new GuestControlResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: $"Unsupported guest control command '{command}'."),
+            };
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is ArgumentException
+            or InvalidOperationException
+            or IOException
+            or Win32Exception
+            or UnauthorizedAccessException
+            or FormatException
+            or TimeoutException
+            or SocketException
+            or NotSupportedException)
+        {
+            if (_logger is not null)
+            {
+                GuestControlServerLog.CommandFailed(_logger, command, requestId, ex);
+            }
+
+            return new GuestControlResponse(requestId, Success: false, ErrorMessage: ex.Message);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        await _shutdownCts.CancelAsync().ConfigureAwait(false);
+
+        _hvSocketListener?.Dispose();
+        _hvSocketListener = null;
+
+        if (_tcpListener is not null)
+        {
+            _tcpListener.Stop();
+            if (_ownsTcpListener)
+            {
+                _tcpListener.Dispose();
+            }
+
+            _tcpListener = null;
+        }
+
+        _customStop?.Invoke();
+
+        await AwaitTaskIgnoreShutdownErrorsAsync(_acceptLoopTask).ConfigureAwait(false);
+        await AwaitTaskIgnoreShutdownErrorsAsync(_railTrackerAcceptLoopTask).ConfigureAwait(false);
+
+        Task[] pendingClients = [.. _activeClients.Values, .. _activeRailPipeClients.Values];
+        if (pendingClients.Length > 0)
+        {
+            await Task.WhenAll(pendingClients).ConfigureAwait(false);
+        }
+
+        CancellationTokenSource? monitorCts;
+        Task? monitorTask;
+        CancellationTokenSource? exitGraceCts;
+        Task? exitGraceTask;
+        ProcessTreeJobTracker? tracker;
+
+        lock (_processLock)
+        {
+            monitorCts = _monitorCts;
+            monitorTask = _monitorTask;
+            exitGraceCts = _exitGraceCts;
+            exitGraceTask = _exitGraceTask;
+            tracker = _jobTracker;
+            _monitorCts = null;
+            _monitorTask = null;
+            _exitGraceCts = null;
+            _exitGraceTask = null;
+            _jobTracker = null;
+            _monitoredJobTracker = null;
+            _interactiveRailSessions.Clear();
+        }
+
+        if (monitorCts is not null)
+        {
+            await monitorCts.CancelAsync().ConfigureAwait(false);
+        }
+
+        if (exitGraceCts is not null)
+        {
+            await exitGraceCts.CancelAsync().ConfigureAwait(false);
+        }
+
+        await AwaitTaskIgnoreShutdownErrorsAsync(monitorTask).ConfigureAwait(false);
+        await AwaitTaskIgnoreShutdownErrorsAsync(exitGraceTask).ConfigureAwait(false);
+
+        monitorCts?.Dispose();
+        exitGraceCts?.Dispose();
+        if (tracker is not null)
+        {
+            tracker.ProcessAdded -= OnJobTrackerProcessAdded;
+            await tracker.DisposeAsync().ConfigureAwait(false);
+        }
+
+        if (_ownsTelemetryCollector)
+        {
+            _telemetryCollector.Dispose();
+        }
+
+        if (_ownsMountManager)
+        {
+            await _mountManager.DisposeAsync().ConfigureAwait(false);
+        }
+
+        _shutdownCts.Dispose();
+
+        if (_logger is not null)
+        {
+            GuestControlServerLog.Stopped(_logger);
+        }
+    }
+
+    private GuestControlResponse HandlePing(string requestId)
+    {
+        (int activeCount, bool exited) = ReadProcessState();
+        return new GuestControlResponse(
+            RequestId: requestId,
+            Success: true,
+            ActiveProcessCount: activeCount,
+            ProcessTreeExited: exited,
+            GuestAgentVersion: AgentVersion,
+            AgentSha256: AgentSha256);
+    }
+
+    private async Task<GuestControlResponse> HandleMountPlan9ShareAsync(
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(request.ShareAccessName))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "ShareAccessName is required for MountPlan9Share.");
+        }
+
+        if (string.IsNullOrWhiteSpace(request.MountPoint))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "MountPoint is required for MountPlan9Share.");
+        }
+
+        uint port = request.Plan9Port == 0 ? SandvisorConstants.Plan9Port : request.Plan9Port;
+        Plan9MountEntry mount = await _mountManager.MountAsync(
+            request.ShareAccessName,
+            request.MountPoint,
+            request.ReadOnly,
+            port,
+            cancellationToken).ConfigureAwait(false);
+
+        _telemetryCollector.RegisterLiveMountPoint(mount.MountPoint);
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            ResolvedGuestPath: mount.MountPoint);
+    }
+
+    private async Task<GuestControlResponse> HandleUnmountPlan9ShareAsync(
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        string? shareOrMount = !string.IsNullOrWhiteSpace(request.ShareAccessName)
+            ? request.ShareAccessName
+            : request.MountPoint;
+
+        if (string.IsNullOrWhiteSpace(shareOrMount))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "ShareAccessName or MountPoint is required for UnmountPlan9Share.");
+        }
+
+        string? mountPointToUnregister = !string.IsNullOrWhiteSpace(request.MountPoint)
+            ? request.MountPoint
+            : null;
+
+        if (mountPointToUnregister is null)
+        {
+            IReadOnlyList<Plan9MountEntry> activeMounts = await _mountManager
+                .GetActiveMountsAsync(cancellationToken)
+                .ConfigureAwait(false);
+            for (int i = 0; i < activeMounts.Count; i++)
+            {
+                if (string.Equals(activeMounts[i].ShareAccessName, shareOrMount, StringComparison.OrdinalIgnoreCase))
+                {
+                    mountPointToUnregister = activeMounts[i].MountPoint;
+                    break;
+                }
+            }
+        }
+
+        bool unmounted = await _mountManager.UnmountAsync(shareOrMount, cancellationToken).ConfigureAwait(false);
+        if (!unmounted)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: $"Plan 9 share '{shareOrMount}' is not currently mounted.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(mountPointToUnregister))
+        {
+            _telemetryCollector.UnregisterMountPoint(mountPointToUnregister);
+        }
+
+        return new GuestControlResponse(request.RequestId, Success: true);
+    }
+
+    private static async Task<GuestControlResponse> HandleReceiveFileAsync(
+        GuestControlRequest request,
+        Dictionary<string, FileStream>? openReceiveStreams,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(request.DestinationPath))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "DestinationPath is required for ReceiveFile.");
+        }
+
+        if (request.FileOffset < 0)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "FileOffset cannot be negative.");
+        }
+
+        string destinationPath = Path.GetFullPath(request.DestinationPath.Trim().Trim('"'));
+        byte[] payload = string.IsNullOrEmpty(request.ContentBase64)
+            ? []
+            : Convert.FromBase64String(request.ContentBase64);
+
+        if (openReceiveStreams is not null)
+        {
+            FileStream? fileStream = null;
+            if (openReceiveStreams.TryGetValue(destinationPath, out FileStream? existingStream))
+            {
+                if (request.FileOffset == 0)
+                {
+                    openReceiveStreams.Remove(destinationPath);
+                    await existingStream.DisposeAsync().ConfigureAwait(false);
+                }
+                else
+                {
+                    fileStream = existingStream;
+                }
+            }
+
+            if (fileStream is null)
+            {
+                string? parentDir = Path.GetDirectoryName(destinationPath);
+                if (!string.IsNullOrEmpty(parentDir))
+                {
+                    EnsureParentDirectory(parentDir, request.GrantUserAccess);
+                }
+
+                FileMode fileMode = request.FileOffset == 0 ? FileMode.Create : FileMode.OpenOrCreate;
+                fileStream = new FileStream(
+                    destinationPath,
+                    fileMode,
+                    FileAccess.Write,
+                    FileShare.Read,
+                    bufferSize: 65536,
+                    FileOptions.Asynchronous);
+                openReceiveStreams[destinationPath] = fileStream;
+            }
+
+            try
+            {
+                if (fileStream.Position != request.FileOffset)
+                {
+                    fileStream.Seek(request.FileOffset, SeekOrigin.Begin);
+                }
+
+                if (payload.Length > 0)
+                {
+                    await fileStream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (request.IsFinalChunk)
+                {
+                    await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    fileStream.Flush(flushToDisk: true);
+                    openReceiveStreams.Remove(destinationPath);
+                    await fileStream.DisposeAsync().ConfigureAwait(false);
+                    if (request.GrantUserAccess)
+                    {
+                        TryGrantInteractiveUsersFileAccess(destinationPath);
+                    }
+                }
+            }
+            catch
+            {
+                openReceiveStreams.Remove(destinationPath);
+                await fileStream.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+        else
+        {
+            string? parentDir = Path.GetDirectoryName(destinationPath);
+            if (!string.IsNullOrEmpty(parentDir))
+            {
+                EnsureParentDirectory(parentDir, request.GrantUserAccess);
+            }
+
+            FileMode fileMode = request.FileOffset == 0 ? FileMode.Create : FileMode.OpenOrCreate;
+            await using (var fileStream = new FileStream(
+                destinationPath,
+                fileMode,
+                FileAccess.Write,
+                FileShare.Read,
+                bufferSize: 65536,
+                FileOptions.Asynchronous))
+            {
+                if (request.FileOffset > 0)
+                {
+                    fileStream.Seek(request.FileOffset, SeekOrigin.Begin);
+                }
+
+                if (payload.Length > 0)
+                {
+                    await fileStream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+                }
+
+                await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                if (request.IsFinalChunk)
+                {
+                    fileStream.Flush(flushToDisk: true);
+                }
+            }
+
+            if (request.IsFinalChunk && request.GrantUserAccess)
+            {
+                TryGrantInteractiveUsersFileAccess(destinationPath);
+            }
+        }
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            ResolvedGuestPath: destinationPath);
+    }
+
+    private static void EnsureParentDirectory(string parentDir, bool grantUserAccess)
+    {
+        if (Directory.Exists(parentDir))
+        {
+            return;
+        }
+
+        if (!grantUserAccess)
+        {
+            Directory.CreateDirectory(parentDir);
+            return;
+        }
+
+        EnsureParentDirectoryWithUserAccess(parentDir);
+    }
+
+    private static void EnsureParentDirectoryWithUserAccess(string parentDir)
+    {
+        if (Directory.Exists(parentDir))
+        {
+            return;
+        }
+
+        var directoriesToCreate = new Stack<string>();
+        string? cursor = parentDir;
+        while (!string.IsNullOrEmpty(cursor) && !Directory.Exists(cursor))
+        {
+            directoriesToCreate.Push(cursor);
+            string? next = Path.GetDirectoryName(cursor);
+            if (string.Equals(next, cursor, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            cursor = next;
+        }
+
+        while (directoriesToCreate.Count > 0)
+        {
+            string segment = directoriesToCreate.Pop();
+            Directory.CreateDirectory(segment);
+            TryGrantInteractiveUsersDirectoryAccess(segment);
+        }
+    }
+
+    private static void TryGrantInteractiveUsersDirectoryAccess(string directoryPath)
+    {
+        try
+        {
+            var directoryInfo = new DirectoryInfo(directoryPath);
+            DirectorySecurity security = directoryInfo.GetAccessControl();
+            security.AddAccessRule(
+                new FileSystemAccessRule(
+                    s_builtinUsersSid,
+                    FileSystemRights.Modify,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+            directoryInfo.SetAccessControl(security);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort ACL sync for newly created drop directories.
+        }
+        catch (IOException)
+        {
+            // Best-effort ACL sync for newly created drop directories.
+        }
+        catch (IdentityNotMappedException)
+        {
+            // Best-effort ACL sync for newly created drop directories.
+        }
+        catch (PlatformNotSupportedException)
+        {
+            // Best-effort ACL sync for newly created drop directories.
+        }
+    }
+
+    private static void TryGrantInteractiveUsersFileAccess(string filePath)
+    {
+        try
+        {
+            var fileInfo = new FileInfo(filePath);
+            FileSecurity security = fileInfo.GetAccessControl();
+            security.AddAccessRule(
+                new FileSystemAccessRule(
+                    s_builtinUsersSid,
+                    FileSystemRights.Modify,
+                    AccessControlType.Allow));
+            fileInfo.SetAccessControl(security);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort ACL sync for received files.
+        }
+        catch (IOException)
+        {
+            // Best-effort ACL sync for received files.
+        }
+        catch (IdentityNotMappedException)
+        {
+            // Best-effort ACL sync for received files.
+        }
+        catch (PlatformNotSupportedException)
+        {
+            // Best-effort ACL sync for received files.
+        }
+    }
+
+    private GuestControlResponse HandleLaunchProcess(GuestControlRequest request)
+    {
+        bool hasExecutable = !string.IsNullOrWhiteSpace(request.ExecutablePath);
+        bool hasFile = !string.IsNullOrWhiteSpace(request.FilePath);
+
+        if (!hasExecutable && !hasFile)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "ExecutablePath or FilePath is required for LaunchProcess.");
+        }
+
+        string targetPath = hasExecutable ? request.ExecutablePath!.Trim() : request.FilePath!.Trim();
+        TimeSpan gracePeriod = TimeSpan.FromSeconds(Math.Max(0, request.GracePeriodSeconds));
+
+        _telemetryCollector.AddWatchedLaunchPaths([targetPath]);
+        bool isExplorerOrDirTarget = IsExplorerOrDirectoryTarget(targetPath);
+        bool shouldTrackRoot = ShouldTrackTargetAsRoot(targetPath);
+        ResolveTelemetryLaunchMetadata(
+            hasExecutable ? request.ExecutablePath : null,
+            targetPath,
+            request.Arguments,
+            out string? telemetryImagePath,
+            out string? telemetryCommandLine);
+
+        Action<int>? onCreatedSuspended = shouldTrackRoot
+            ? pid =>
+            {
+                if (IsExplorerOrDirectoryTarget(targetPath, pid))
+                {
+                    _telemetryCollector.RegisterExplorerProcess(pid);
+                }
+                else if (ShouldTrackRailProcessAsRoot(targetPath, pid))
+                {
+                    _telemetryCollector.RegisterTrackedRootProcess(pid, telemetryImagePath, telemetryCommandLine);
+                }
+            }
+            : (isExplorerOrDirTarget ? pid => _telemetryCollector.RegisterExplorerProcess(pid) : null);
+
+        ProcessTreeJobTracker? retiredTracker = null;
+        CancellationTokenSource? previousMonitorCts = null;
+        CancellationTokenSource? previousGraceCts = null;
+        int launchedPid;
+        int totalActiveCount;
+
+        try
+        {
+            lock (_processLock)
+            {
+                if (_jobTracker is not null && _processTreeExited && _jobTracker.GetActiveProcessCount() == 0)
+                {
+                    retiredTracker = _jobTracker;
+                    _jobTracker = null;
+                }
+
+                _jobTracker ??= CreateAndWireJobTrackerLocked();
+                ProcessTreeJobTracker tracker = _jobTracker;
+
+                using GuestProcessLaunchResult launch = GuestProcessStarter.LaunchTarget(
+                    tracker,
+                    request.ExecutablePath,
+                    request.FilePath,
+                    request.WorkingDirectory,
+                    request.Arguments,
+                    forceSeparateExplorer: false,
+                    onProcessCreatedSuspended: onCreatedSuspended);
+                launchedPid = launch.ProcessId;
+
+                if (launchedPid > 0 && launchedPid != Environment.ProcessId)
+                {
+                    if (IsExplorerOrDirectoryTarget(targetPath, launchedPid))
+                    {
+                        _telemetryCollector.RegisterExplorerProcess(launchedPid);
+                    }
+                    else if (shouldTrackRoot
+                        && ShouldTrackRailProcessAsRoot(targetPath, launchedPid)
+                        && !_telemetryCollector.IsPidTracked(launchedPid))
+                    {
+                        _telemetryCollector.RegisterTrackedRootProcess(
+                            launchedPid,
+                            telemetryImagePath,
+                            telemetryCommandLine);
+                    }
+                }
+
+                _telemetryCollector.ReconcileJobTrackedProcesses(tracker.GetActiveProcessIds());
+
+                _hasLaunchedProcess = true;
+                _processTreeExited = false;
+
+                previousGraceCts = CancelExitGraceLocked();
+                previousMonitorCts = EnsureJobTrackerMonitorStartedLocked(tracker, gracePeriod);
+
+                totalActiveCount = ComputeTotalActiveProcessesLocked();
+            }
+        }
+        finally
+        {
+            DisposeCancellationSourceBestEffort(previousMonitorCts);
+            DisposeCancellationSourceBestEffort(previousGraceCts);
+            if (retiredTracker is not null)
+            {
+                retiredTracker.ProcessAdded -= OnJobTrackerProcessAdded;
+                retiredTracker.Dispose();
+            }
+        }
+
+        if (_logger is not null)
+        {
+            GuestControlServerLog.ProcessLaunched(_logger, targetPath, launchedPid, totalActiveCount);
+        }
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            LaunchedProcessId: launchedPid > 0 ? launchedPid : null,
+            ActiveProcessCount: totalActiveCount,
+            ProcessTreeExited: false,
+            ResolvedGuestPath: targetPath);
+    }
+
+    private GuestControlResponse HandleGetActiveProcesses(string requestId)
+    {
+        (int activeCount, bool exited) = ReadProcessState();
+        return new GuestControlResponse(
+            RequestId: requestId,
+            Success: true,
+            ActiveProcessCount: activeCount,
+            ProcessTreeExited: exited);
+    }
+
+    private GuestControlResponse HandleGetTelemetry(GuestControlRequest request)
+    {
+        int[]? activeJobPids = null;
+        lock (_processLock)
+        {
+            if (_jobTracker is not null)
+            {
+                activeJobPids = _jobTracker.GetActiveProcessIds();
+            }
+        }
+
+        if (activeJobPids is { Length: > 0 })
+        {
+            _telemetryCollector.ReconcileJobTrackedProcesses(activeJobPids);
+        }
+
+        long afterSequence = Math.Max(0L, request.AfterSequence ?? 0L);
+        GuestTelemetryBatch batch = _telemetryCollector.DrainOrGetSince(afterSequence);
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            Telemetry: batch);
+    }
+
+    private GuestControlResponse HandleConfigureTelemetry(GuestControlRequest request)
+    {
+        if (request.WatchLaunchPaths is { Count: > 0 })
+        {
+            _telemetryCollector.AddWatchedLaunchPaths(request.WatchLaunchPaths);
+        }
+
+        if (request.TrackInteractiveShellChildren.HasValue)
+        {
+            _telemetryCollector.SetTrackInteractiveShellChildren(request.TrackInteractiveShellChildren.Value);
+        }
+
+        if (request.TelemetryEnabled.HasValue)
+        {
+            _telemetryCollector.SetTelemetryEnabled(request.TelemetryEnabled.Value);
+        }
+
+        if (_logger is not null)
+        {
+            GuestControlServerLog.TelemetryConfigured(
+                _logger,
+                _telemetryCollector.IsTelemetryEnabled,
+                _telemetryCollector.TrackInteractiveShellChildren,
+                request.WatchLaunchPaths?.Count ?? 0);
+        }
+
+        return new GuestControlResponse(request.RequestId, Success: true);
+    }
+
+    private static async Task<GuestControlResponse> HandleReadFileAsync(
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(request.FilePath))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "FilePath is required for ReadFile.");
+        }
+
+        if (request.FileOffset < 0)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "FileOffset cannot be negative.");
+        }
+
+        string resolvedPath = Path.GetFullPath(request.FilePath.Trim().Trim('"'));
+        if (!File.Exists(resolvedPath))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: $"File not found: '{resolvedPath}'.");
+        }
+
+        int requestedChunk = request.MaxChunkBytes is > 0 ? request.MaxChunkBytes.Value : MaxReadFileChunkBytes;
+        int chunkSize = Math.Min(requestedChunk, MaxReadFileChunkBytes);
+
+        long totalFileBytes;
+        string contentBase64;
+        bool isEndOfFile;
+
+        await using (var fileStream = new FileStream(
+            resolvedPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: Math.Min(chunkSize, 65536),
+            FileOptions.Asynchronous))
+        {
+            totalFileBytes = fileStream.Length;
+            if (request.FileOffset >= totalFileBytes)
+            {
+                contentBase64 = string.Empty;
+                isEndOfFile = true;
+            }
+            else
+            {
+                fileStream.Seek(request.FileOffset, SeekOrigin.Begin);
+                int bytesToRead = (int)Math.Min(chunkSize, totalFileBytes - request.FileOffset);
+                byte[] buffer = new byte[bytesToRead];
+
+                int totalRead = 0;
+                bool reachedStreamEnd = false;
+                while (totalRead < bytesToRead)
+                {
+                    int read = await fileStream.ReadAsync(
+                        buffer.AsMemory(totalRead, bytesToRead - totalRead),
+                        cancellationToken).ConfigureAwait(false);
+                    if (read == 0)
+                    {
+                        reachedStreamEnd = true;
+                        break;
+                    }
+
+                    totalRead += read;
+                }
+
+                contentBase64 = totalRead > 0 ? Convert.ToBase64String(buffer, 0, totalRead) : string.Empty;
+                isEndOfFile = reachedStreamEnd || request.FileOffset + totalRead >= totalFileBytes;
+            }
+        }
+
+        if (isEndOfFile && request.DeleteAfterRead && IsAllowedTempDumpDeletionPath(resolvedPath))
+        {
+            TryDeleteFileBestEffort(resolvedPath);
+        }
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            ResolvedGuestPath: resolvedPath,
+            ContentBase64: contentBase64,
+            TotalFileBytes: totalFileBytes,
+            IsEndOfFile: isEndOfFile);
+    }
+
+    private static bool IsPathWithinDirectory(string normalizedFilePath, string directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(directoryPath))
+        {
+            return false;
+        }
+
+        string normalizedDir = Path.GetFullPath(directoryPath);
+        if (!normalizedDir.EndsWith(Path.DirectorySeparatorChar)
+            && !normalizedDir.EndsWith(Path.AltDirectorySeparatorChar))
+        {
+            normalizedDir += Path.DirectorySeparatorChar;
+        }
+
+        return normalizedFilePath.StartsWith(normalizedDir, StringComparison.OrdinalIgnoreCase)
+            && normalizedFilePath.Length > normalizedDir.Length;
+    }
+
+    private async Task<GuestControlResponse> HandleDumpProcessMemoryAsync(
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request.ProcessId is not int processId || processId <= 0)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "A positive ProcessId is required for DumpProcessMemory.");
+        }
+
+        (string dumpPath, long totalBytes) = await Task.Run(
+            () => CreateProcessMemoryDump(processId),
+            cancellationToken).ConfigureAwait(false);
+
+        if (_logger is not null)
+        {
+            GuestControlServerLog.MemoryDumpCreated(_logger, processId, dumpPath, totalBytes);
+        }
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            ResolvedGuestPath: dumpPath,
+            TotalFileBytes: totalBytes);
+    }
+
+    private async Task<GuestControlResponse> HandleFlushVolumesAsync(
+        string requestId,
+        CancellationToken cancellationToken)
+    {
+        await _mountManager.FlushAllAsync(cancellationToken).ConfigureAwait(false);
+        await Task.Run(FlushSystemVolumeAndRegistryBestEffort, cancellationToken).ConfigureAwait(false);
+
+        if (_logger is not null)
+        {
+            GuestControlServerLog.VolumesFlushed(_logger);
+        }
+
+        return new GuestControlResponse(requestId, Success: true);
+    }
+
+    private async Task<GuestControlResponse> HandleUpgradeAgentAsync(
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(request.FilePath))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "FilePath is required for UpgradeAgent.");
+        }
+
+        if (string.IsNullOrWhiteSpace(request.ExpectedSha256))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "ExpectedSha256 is required for UpgradeAgent.");
+        }
+
+        string stagedPath = Path.GetFullPath(request.FilePath.Trim().Trim('"'));
+        if (!File.Exists(stagedPath))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: $"Staged upgrade binary not found: '{stagedPath}'.");
+        }
+
+        string expectedHash = request.ExpectedSha256.Trim().Replace("-", string.Empty, StringComparison.Ordinal);
+        string actualHash = await ComputeFileSha256HexAsync(stagedPath, cancellationToken).ConfigureAwait(false);
+        if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: $"Staged binary SHA-256 mismatch (expected '{expectedHash}', actual '{actualHash}').");
+        }
+
+        string serviceName = string.IsNullOrWhiteSpace(request.ServiceName)
+            ? SandvisorConstants.GuestAgentServiceName
+            : request.ServiceName.Trim();
+
+        if (!IsValidServiceName(serviceName))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: $"Invalid Windows service name '{serviceName}'.");
+        }
+
+        string? currentExePath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(currentExePath) || !File.Exists(currentExePath))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "Unable to resolve current GuestAgent executable path.");
+        }
+
+        string normalizedCurrentExe = Path.GetFullPath(currentExePath);
+        if (string.Equals(stagedPath, normalizedCurrentExe, StringComparison.OrdinalIgnoreCase))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "Staged upgrade binary path cannot match the running executable path.");
+        }
+
+        // Strip any explicit user-writable ACEs before promoting so the LocalSystem binary
+        // strictly inherits its target directory DACL without any writable window.
+        TryResetToInheritedAcl(stagedPath);
+
+        string previousExePath = $"{normalizedCurrentExe}.prev";
+        if (!GuestSystemNative.MoveFileExW(
+                normalizedCurrentExe,
+                previousExePath,
+                GuestSystemNative.MoveFileReplaceExisting))
+        {
+            int error = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(
+                error,
+                $"Failed to move current GuestAgent binary to '{previousExePath}' (Win32 error {error}).");
+        }
+
+        if (!GuestSystemNative.MoveFileExW(
+                stagedPath,
+                normalizedCurrentExe,
+                GuestSystemNative.MoveFileReplaceExisting | GuestSystemNative.MoveFileCopyAllowed))
+        {
+            int moveError = Marshal.GetLastPInvokeError();
+            _ = GuestSystemNative.MoveFileExW(
+                previousExePath,
+                normalizedCurrentExe,
+                GuestSystemNative.MoveFileReplaceExisting);
+            throw new Win32Exception(
+                moveError,
+                $"Failed to promote staged binary '{stagedPath}' to '{normalizedCurrentExe}' (Win32 error {moveError}).");
+        }
+
+        TryResetToInheritedAcl(normalizedCurrentExe);
+
+        if (_logger is not null)
+        {
+            GuestControlServerLog.UpgradeScheduled(_logger, normalizedCurrentExe, serviceName);
+        }
+
+        _ = Task.Run(
+            async () =>
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(350), CancellationToken.None).ConfigureAwait(false);
+                _scheduleServiceRestartAction(serviceName);
+            },
+            CancellationToken.None);
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            GuestAgentVersion: AgentVersion,
+            ResolvedGuestPath: normalizedCurrentExe,
+            AgentSha256: AgentSha256);
+    }
+
+    private static string ResolveAgentVersion()
+    {
+        string? raw = typeof(GuestControlServer).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+            ?.InformationalVersion;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return FallbackAgentVersion;
+        }
+
+        int plusIndex = raw.IndexOf('+', StringComparison.Ordinal);
+        string stripped = (plusIndex >= 0 ? raw[..plusIndex] : raw).Trim();
+        return string.IsNullOrEmpty(stripped) ? FallbackAgentVersion : stripped;
+    }
+
+    private static string ComputeCurrentExecutableSha256BestEffort()
+    {
+        string? processPath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(processPath) || !File.Exists(processPath))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            using var stream = new FileStream(
+                processPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 65536,
+                FileOptions.SequentialScan);
+
+            byte[] hash = SHA256.HashData(stream);
+            return Convert.ToHexStringLower(hash);
+        }
+        catch (IOException)
+        {
+            return string.Empty;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return string.Empty;
+        }
+    }
+
+    private static (string DumpPath, long TotalBytes) CreateProcessMemoryDump(int processId)
+    {
+        _ = TryEnablePrivilege(SeDebugPrivilegeName);
+
+        SafeKernelHandle processHandle = GuestSystemNative.OpenProcess(
+            GuestSystemNative.ProcessQueryInformation
+                | GuestSystemNative.ProcessVmRead
+                | GuestSystemNative.ProcessDupHandle,
+            inheritHandle: false,
+            (uint)processId);
+
+        if (processHandle.IsInvalid)
+        {
+            processHandle.Dispose();
+            processHandle = GuestSystemNative.OpenProcess(
+                GuestSystemNative.ProcessQueryInformation | GuestSystemNative.ProcessVmRead,
+                inheritHandle: false,
+                (uint)processId);
+        }
+
+        if (processHandle.IsInvalid)
+        {
+            int openError = Marshal.GetLastPInvokeError();
+            processHandle.Dispose();
+            throw new Win32Exception(
+                openError,
+                $"OpenProcess failed for PID {processId} with Win32 error {openError}.");
+        }
+
+        string dumpPath = Path.Combine(Path.GetTempPath(), $"proc-{processId}-{Guid.NewGuid():N}.dmp");
+        bool dumpSucceeded = false;
+        try
+        {
+            using (processHandle)
+            using (var dumpFile = new FileStream(
+                dumpPath,
+                FileMode.CreateNew,
+                FileAccess.ReadWrite,
+                FileShare.None))
+            {
+                const int HResultBadLength = unchecked((int)0x80070018);
+                const int HResultPartialCopy = unchecked((int)0x8007012B);
+                const uint DumpFlags = GuestSystemNative.MiniDumpWithFullMemory
+                    | GuestSystemNative.MiniDumpIgnoreInaccessibleMemory;
+
+                int lastHresult = 0;
+                bool wroteDump = false;
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    if (attempt > 0)
+                    {
+                        dumpFile.SetLength(0);
+                        dumpFile.Position = 0;
+                        Thread.Sleep(50 * attempt);
+                    }
+
+                    if (GuestSystemNative.MiniDumpWriteDump(
+                            processHandle,
+                            (uint)processId,
+                            dumpFile.SafeFileHandle,
+                            DumpFlags,
+                            exceptionParam: nint.Zero,
+                            userStreamParam: nint.Zero,
+                            callbackParam: nint.Zero))
+                    {
+                        wroteDump = true;
+                        break;
+                    }
+
+                    lastHresult = Marshal.GetLastPInvokeError();
+                    if (lastHresult is not (HResultBadLength or HResultPartialCopy))
+                    {
+                        break;
+                    }
+                }
+
+                if (!wroteDump)
+                {
+                    throw new IOException(
+                        $"MiniDumpWriteDump failed for PID {processId} with error 0x{lastHresult:X8}.");
+                }
+
+                dumpFile.Flush(flushToDisk: true);
+                dumpSucceeded = true;
+            }
+
+            long totalBytes = new FileInfo(dumpPath).Length;
+            return (dumpPath, totalBytes);
+        }
+        finally
+        {
+            if (!dumpSucceeded)
+            {
+                TryDeleteFileBestEffort(dumpPath);
+            }
+        }
+    }
+
+    private static void FlushSystemVolumeAndRegistryBestEffort()
+    {
+        SafeKernelHandle volumeHandle = GuestSystemNative.CreateFileW(
+            @"\\.\C:",
+            GuestSystemNative.GenericWrite,
+            GuestSystemNative.FileShareRead | GuestSystemNative.FileShareWrite,
+            securityAttributes: nint.Zero,
+            GuestSystemNative.OpenExisting,
+            flagsAndAttributes: 0u,
+            templateFile: nint.Zero);
+
+        if (volumeHandle.IsInvalid)
+        {
+            volumeHandle.Dispose();
+            volumeHandle = GuestSystemNative.CreateFileW(
+                @"\\.\C:",
+                GuestSystemNative.FileWriteData,
+                GuestSystemNative.FileShareRead | GuestSystemNative.FileShareWrite,
+                securityAttributes: nint.Zero,
+                GuestSystemNative.OpenExisting,
+                flagsAndAttributes: 0u,
+                templateFile: nint.Zero);
+        }
+
+        using (volumeHandle)
+        {
+            if (!volumeHandle.IsInvalid)
+            {
+                _ = GuestSystemNative.FlushFileBuffers(volumeHandle);
+            }
+        }
+
+        _ = GuestSystemNative.RegFlushKey(GuestSystemNative.s_hkeyLocalMachine);
+        _ = GuestSystemNative.RegFlushKey(GuestSystemNative.s_hkeyUsers);
+    }
+
+    private static async Task<string> ComputeFileSha256HexAsync(string filePath, CancellationToken cancellationToken)
+    {
+        await using var stream = new FileStream(
+            filePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 65536,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+        byte[] hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
+        return Convert.ToHexString(hash);
+    }
+
+    private static bool IsValidServiceName(string serviceName)
+    {
+        if (string.IsNullOrWhiteSpace(serviceName) || serviceName.Length > 256)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < serviceName.Length; i++)
+        {
+            char ch = serviceName[i];
+            if (!char.IsAsciiLetterOrDigit(ch) && ch is not ('_' or '-' or '.'))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static unsafe void ScheduleDetachedServiceRestart(string serviceName)
+    {
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        string commandLine =
+            $"\"{cmdPath}\" /c ping -n 2 127.0.0.1 >nul & sc stop \"{serviceName}\" >nul 2>&1 & for /L %i in (1,1,15) do @(ping -n 2 127.0.0.1 >nul & sc start \"{serviceName}\" >nul 2>&1 && exit /b 0)";
+
+        char[] commandLineBuffer = new char[commandLine.Length + 1];
+        commandLine.CopyTo(commandLineBuffer);
+
+        GuestSystemNative.StartupInfoW startupInfo = default;
+        startupInfo.Cb = (uint)sizeof(GuestSystemNative.StartupInfoW);
+
+        fixed (char* commandLinePtr = commandLineBuffer)
+        {
+            uint flags = GuestSystemNative.CreateNoWindow | GuestSystemNative.CreateBreakawayFromJob;
+            if (!GuestSystemNative.CreateProcessW(
+                    applicationName: null,
+                    commandLine: commandLinePtr,
+                    processAttributes: nint.Zero,
+                    threadAttributes: nint.Zero,
+                    inheritHandles: false,
+                    creationFlags: flags,
+                    environment: nint.Zero,
+                    currentDirectory: Environment.SystemDirectory,
+                    ref startupInfo,
+                    out GuestSystemNative.ProcessInformation processInfo))
+            {
+                if (!GuestSystemNative.CreateProcessW(
+                        applicationName: null,
+                        commandLine: commandLinePtr,
+                        processAttributes: nint.Zero,
+                        threadAttributes: nint.Zero,
+                        inheritHandles: false,
+                        creationFlags: GuestSystemNative.CreateNoWindow,
+                        environment: nint.Zero,
+                        currentDirectory: Environment.SystemDirectory,
+                        ref startupInfo,
+                        out processInfo))
+                {
+                    return;
+                }
+            }
+
+            using var processHandle = new SafeKernelHandle(processInfo.ProcessHandle, ownsHandle: true);
+            using var threadHandle = new SafeKernelHandle(processInfo.ThreadHandle, ownsHandle: true);
+        }
+    }
+
+    private static void TryDeleteFileBestEffort(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        {
+            return;
+        }
+
+        try
+        {
+            File.Delete(filePath);
+        }
+        catch (IOException)
+        {
+            // Best-effort cleanup.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort cleanup.
+        }
+    }
+
+    private async Task<GuestControlResponse> HandleShutdownGuestAsync(
+        string requestId,
+        CancellationToken cancellationToken)
+    {
+        if (_logger is not null)
+        {
+            GuestControlServerLog.ShutdownRequested(_logger);
+        }
+
+        await _mountManager.FlushAllAsync(cancellationToken).ConfigureAwait(false);
+        await _mountManager.UnmountAllAsync(cancellationToken).ConfigureAwait(false);
+        await _shutdownAction(cancellationToken).ConfigureAwait(false);
+
+        return new GuestControlResponse(requestId, Success: true);
+    }
+
+    private (int ActiveCount, bool ProcessTreeExited) ReadProcessState()
+    {
+        lock (_processLock)
+        {
+            int activeCount = ComputeTotalActiveProcessesLocked();
+            bool exited = _hasLaunchedProcess && activeCount == 0 && _processTreeExited;
+            return (activeCount, exited);
+        }
+    }
+
+    private int ComputeTotalActiveProcessesLocked()
+    {
+        int jobActive = _jobTracker is not null ? _jobTracker.GetActiveProcessCount() : 0;
+        int interactiveActive = 0;
+        foreach (InteractiveRailSession session in _interactiveRailSessions.Values)
+        {
+            interactiveActive += session.ActiveProcessCount;
+        }
+
+        int trackedChainActive = _telemetryCollector.ActiveTrackedProcessCount;
+        return Math.Max(jobActive + interactiveActive, trackedChainActive);
+    }
+
+    private CancellationTokenSource? CancelExitGraceLocked()
+    {
+        _exitGraceGeneration++;
+        CancellationTokenSource? previous = _exitGraceCts;
+        _exitGraceCts = null;
+        return previous;
+    }
+
+    private CancellationTokenSource? ScheduleExitGraceIfIdleLocked(TimeSpan gracePeriod)
+    {
+        int jobActive = _jobTracker is not null ? _jobTracker.GetActiveProcessCount() : 0;
+        if (!_hasLaunchedProcess || jobActive > 0 || _interactiveRailSessions.Count > 0)
+        {
+            return null;
+        }
+
+        CancellationTokenSource? previous = _exitGraceCts;
+        long generation = ++_exitGraceGeneration;
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
+        _exitGraceCts = cts;
+        _exitGraceTask = CompleteExitGracePeriodAsync(generation, gracePeriod, cts.Token);
+        return previous;
+    }
+
+    private CancellationTokenSource? EnsureJobTrackerMonitorStartedLocked(
+        ProcessTreeJobTracker tracker,
+        TimeSpan gracePeriod)
+    {
+        _latestJobGracePeriod = gracePeriod;
+
+        // Guarantee at most one IOCP waiter loop per ProcessTreeJobTracker instance.
+        if (ReferenceEquals(_monitoredJobTracker, tracker) && _monitorTask is { IsCompleted: false })
+        {
+            return null;
+        }
+
+        CancellationTokenSource? previousMonitorCts = _monitorCts;
+        long generation = ++_monitorGeneration;
+        var newMonitorCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
+        _monitorCts = newMonitorCts;
+        _monitoredJobTracker = tracker;
+        _monitorTask = MonitorJobTrackerExitAsync(tracker, generation, newMonitorCts.Token);
+        return previousMonitorCts;
+    }
+
+    private async Task MonitorJobTrackerExitAsync(
+        ProcessTreeJobTracker tracker,
+        long generation,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                await tracker.WaitForAllProcessesExitedAsync(TimeSpan.Zero, cancellationToken).ConfigureAwait(false);
+
+                CancellationTokenSource? previousGraceCts = null;
+                bool shouldExit = false;
+
+                lock (_processLock)
+                {
+                    if (generation != _monitorGeneration || !ReferenceEquals(_jobTracker, tracker))
+                    {
+                        shouldExit = true;
+                    }
+                    else if (tracker.GetActiveProcessCount() == 0)
+                    {
+                        previousGraceCts = ScheduleExitGraceIfIdleLocked(_latestJobGracePeriod);
+                        _monitoredJobTracker = null;
+                        shouldExit = true;
+                    }
+                }
+
+                DisposeCancellationSourceBestEffort(previousGraceCts);
+                if (shouldExit)
+                {
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by tracker retirement or server shutdown.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Tracker disposed during shutdown.
+        }
+        finally
+        {
+            lock (_processLock)
+            {
+                if (generation == _monitorGeneration && ReferenceEquals(_monitoredJobTracker, tracker))
+                {
+                    _monitoredJobTracker = null;
+                }
+            }
+        }
+    }
+
+    private async Task CompleteExitGracePeriodAsync(
+        long generation,
+        TimeSpan gracePeriod,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                while (_telemetryCollector.ActiveTrackedProcessCount > 0)
+                {
+                    await _telemetryCollector.WaitForActiveTrackedZeroAsync(
+                        s_telemetryExitSafetyTimeout,
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                if (gracePeriod > TimeSpan.Zero)
+                {
+                    await Task.Delay(gracePeriod, cancellationToken).ConfigureAwait(false);
+                }
+
+                bool markedExited = false;
+                bool keepWaitingForTelemetryChain = false;
+
+                lock (_processLock)
+                {
+                    if (generation != _exitGraceGeneration || !_hasLaunchedProcess || _interactiveRailSessions.Count > 0)
+                    {
+                        return;
+                    }
+
+                    int jobActive = _jobTracker is not null ? _jobTracker.GetActiveProcessCount() : 0;
+                    if (jobActive > 0)
+                    {
+                        return;
+                    }
+
+                    if (_telemetryCollector.ActiveTrackedProcessCount > 0)
+                    {
+                        keepWaitingForTelemetryChain = true;
+                    }
+                    else
+                    {
+                        _processTreeExited = true;
+                        markedExited = true;
+                    }
+                }
+
+                if (markedExited)
+                {
+                    if (_logger is not null)
+                    {
+                        GuestControlServerLog.ProcessTreeExited(_logger, (int)gracePeriod.TotalSeconds);
+                    }
+
+                    return;
+                }
+
+                if (!keepWaitingForTelemetryChain)
+                {
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // New process launched during grace period or server stopping.
+        }
+    }
+
+    private async Task AcceptRailTrackerPipeLoopAsync(
+        NamedPipeServerStream? initialPipe,
+        CancellationToken cancellationToken)
+    {
+        NamedPipeServerStream? pendingPipe = initialPipe;
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested && !string.IsNullOrWhiteSpace(_railTrackerPipeName))
+            {
+                NamedPipeServerStream serverPipe = pendingPipe
+                    ?? PipeSecurityHelper.CreateAuthenticatedServerPipe(
+                        _railTrackerPipeName,
+                        allowedUserSid: null);
+                pendingPipe = null;
+
+                bool handoffSucceeded = false;
+                try
+                {
+                    await serverPipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
+
+                    long clientId = Interlocked.Increment(ref _nextClientId);
+                    Task clientTask = Task.Run(
+                        () => HandleRailTrackerClientAsync(clientId, serverPipe, cancellationToken),
+                        CancellationToken.None);
+
+                    handoffSucceeded = true;
+                    if (!clientTask.IsCompleted)
+                    {
+                        _activeRailPipeClients[clientId] = clientTask;
+                        if (clientTask.IsCompleted)
+                        {
+                            _activeRailPipeClients.TryRemove(clientId, out _);
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (IOException)
+                {
+                    // Transient named pipe error; create next server instance.
+                }
+                finally
+                {
+                    if (!handoffSucceeded)
+                    {
+                        await serverPipe.DisposeAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (pendingPipe is not null)
+            {
+                await pendingPipe.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task HandleRailTrackerClientAsync(
+        long clientId,
+        NamedPipeServerStream pipe,
+        CancellationToken cancellationToken)
+    {
+        var ownedSessions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        TimeSpan lastGracePeriod = TimeSpan.FromSeconds(30);
+
+        try
+        {
+            await using (pipe.ConfigureAwait(false))
+            {
+                try
+                {
+                    _ = PipeSecurityHelper.VerifyClientCaller(pipe, expectedUserSid: null);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    return;
+                }
+                catch (Win32Exception)
+                {
+                    return;
+                }
+
+                while (!cancellationToken.IsCancellationRequested && pipe.IsConnected)
+                {
+                    RailTrackerMessage? message;
+                    try
+                    {
+                        message = await IpcFraming.ReceiveAsync(
+                            pipe,
+                            RailTrackerJsonContext.Default.RailTrackerMessage,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (EndOfStreamException)
+                    {
+                        break;
+                    }
+                    catch (IOException)
+                    {
+                        break;
+                    }
+                    catch (InvalidDataException)
+                    {
+                        break;
+                    }
+                    catch (JsonException)
+                    {
+                        break;
+                    }
+
+                    if (message is null)
+                    {
+                        break;
+                    }
+
+                    lastGracePeriod = TimeSpan.FromSeconds(Math.Max(0, message.GracePeriodSeconds));
+                    RailTrackerAck ack = ProcessRailTrackerMessage(message, ownedSessions, lastGracePeriod);
+
+                    try
+                    {
+                        await IpcFraming.SendAsync(
+                            pipe,
+                            ack,
+                            RailTrackerJsonContext.Default.RailTrackerAck,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (IOException)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected during server shutdown.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Pipe closed during teardown.
+        }
+        finally
+        {
+            if (ownedSessions.Count > 0)
+            {
+                CancellationTokenSource? previousGraceCts = null;
+                lock (_processLock)
+                {
+                    foreach (string sessionId in ownedSessions)
+                    {
+                        _interactiveRailSessions.Remove(sessionId);
+                    }
+
+                    previousGraceCts = ScheduleExitGraceIfIdleLocked(lastGracePeriod);
+                }
+
+                DisposeCancellationSourceBestEffort(previousGraceCts);
+            }
+
+            _activeRailPipeClients.TryRemove(clientId, out _);
+        }
+    }
+
+    private RailTrackerAck ProcessRailTrackerMessage(
+        RailTrackerMessage message,
+        HashSet<string> ownedSessions,
+        TimeSpan gracePeriod)
+    {
+        string action = message.Action?.Trim() ?? string.Empty;
+        string sessionId = string.IsNullOrWhiteSpace(message.SessionId)
+            ? $"pid-{message.ProcessId}"
+            : message.SessionId.Trim();
+
+        if (action.Equals(RailTrackerActions.PreLaunch, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.IsNullOrWhiteSpace(message.TargetPath))
+            {
+                _telemetryCollector.AddWatchedLaunchPaths([message.TargetPath]);
+            }
+
+            CancellationTokenSource? preLaunchPreviousGraceCts = null;
+            int preLaunchSession0Active;
+            lock (_processLock)
+            {
+                // Reserve a pending interactive RAIL session before LaunchTarget so blocking
+                // ShellExecuteExW("runas") UAC prompts cannot race with an active exit-grace timer
+                // and cancelled UAC prompts still trigger clean idle teardown on disconnect/exit.
+                _interactiveRailSessions[sessionId] = new InteractiveRailSession(1, gracePeriod);
+                ownedSessions.Add(sessionId);
+                _hasLaunchedProcess = true;
+                _processTreeExited = false;
+                preLaunchPreviousGraceCts = CancelExitGraceLocked();
+                preLaunchSession0Active = _jobTracker is not null ? _jobTracker.GetActiveProcessCount() : 0;
+            }
+
+            DisposeCancellationSourceBestEffort(preLaunchPreviousGraceCts);
+
+            if (_logger is not null)
+            {
+                GuestControlServerLog.RailTrackerEvent(_logger, action, sessionId, message.ProcessId, preLaunchSession0Active);
+            }
+
+            return new RailTrackerAck(Success: true, Session0ActiveProcessCount: preLaunchSession0Active);
+        }
+
+        if (action.Equals(RailTrackerActions.AttachPid, StringComparison.OrdinalIgnoreCase))
+        {
+            return AttachExistingProcessToJobTracker(message.ProcessId, sessionId, gracePeriod, message.TargetPath);
+        }
+
+        CancellationTokenSource? previousGraceCts = null;
+        CancellationTokenSource? previousMonitorCts = null;
+        ProcessTreeJobTracker? retiredJobTracker = null;
+        int totalActive;
+        int session0Active;
+
+        lock (_processLock)
+        {
+            if (action.Equals(RailTrackerActions.Start, StringComparison.OrdinalIgnoreCase)
+                || action.Equals(RailTrackerActions.Register, StringComparison.OrdinalIgnoreCase)
+                || action.Equals(RailTrackerActions.RegisterSuspended, StringComparison.OrdinalIgnoreCase))
+            {
+                int count = Math.Max(1, message.ActiveProcessCount);
+                _interactiveRailSessions[sessionId] = new InteractiveRailSession(count, gracePeriod);
+                ownedSessions.Add(sessionId);
+
+                if (!string.IsNullOrWhiteSpace(message.TargetPath))
+                {
+                    _telemetryCollector.AddWatchedLaunchPaths([message.TargetPath]);
+                }
+
+                if (message.ProcessId > 0 && message.ProcessId != Environment.ProcessId)
+                {
+                    if (IsExplorerOrDirectoryTarget(message.TargetPath, message.ProcessId))
+                    {
+                        _telemetryCollector.RegisterExplorerProcess(message.ProcessId);
+                    }
+                    else if (ShouldTrackRailProcessAsRoot(message.TargetPath, message.ProcessId)
+                        && !_telemetryCollector.IsPidTracked(message.ProcessId))
+                    {
+                        ResolveTelemetryLaunchMetadata(
+                            explicitExecutablePath: null,
+                            message.TargetPath,
+                            rawArguments: null,
+                            out string? rootImagePath,
+                            out string? rootCommandLine);
+                        _telemetryCollector.RegisterTrackedRootProcess(
+                            message.ProcessId,
+                            rootImagePath,
+                            rootCommandLine);
+                    }
+                }
+
+                _hasLaunchedProcess = true;
+                _processTreeExited = false;
+                previousGraceCts = CancelExitGraceLocked();
+                totalActive = ComputeTotalActiveProcessesLocked();
+            }
+            else if (action.Equals(RailTrackerActions.Update, StringComparison.OrdinalIgnoreCase))
+            {
+                int count = Math.Max(0, message.ActiveProcessCount);
+                if (_interactiveRailSessions.TryGetValue(sessionId, out InteractiveRailSession? existing))
+                {
+                    existing.ActiveProcessCount = count;
+                    existing.GracePeriod = gracePeriod;
+                }
+                else if (count > 0)
+                {
+                    _interactiveRailSessions[sessionId] = new InteractiveRailSession(count, gracePeriod);
+                    ownedSessions.Add(sessionId);
+                    _hasLaunchedProcess = true;
+                }
+
+                totalActive = ComputeTotalActiveProcessesLocked();
+                if (totalActive > 0)
+                {
+                    _processTreeExited = false;
+                    previousGraceCts = CancelExitGraceLocked();
+                }
+            }
+            else if (action.Equals(RailTrackerActions.Exited, StringComparison.OrdinalIgnoreCase))
+            {
+                _interactiveRailSessions.Remove(sessionId);
+                ownedSessions.Remove(sessionId);
+
+                if (message.TerminateOrphanedElevated
+                    && _interactiveRailSessions.Count == 0
+                    && _jobTracker is not null)
+                {
+                    // When the interactive RAIL desktop stays permanently disconnected, retire the
+                    // Session 0 Job Object (killOnClose: true) so elevated processes attached via
+                    // attach-pid cannot orphan an ephemeral sandbox indefinitely.
+                    retiredJobTracker = _jobTracker;
+                    _jobTracker = null;
+                    _monitoredJobTracker = null;
+                    _monitorGeneration++;
+                    previousMonitorCts = _monitorCts;
+                    _monitorCts = null;
+                }
+
+                previousGraceCts = ScheduleExitGraceIfIdleLocked(gracePeriod);
+                totalActive = ComputeTotalActiveProcessesLocked();
+            }
+            else
+            {
+                return new RailTrackerAck(Success: false, ErrorMessage: $"Unknown RAIL tracker action '{action}'.");
+            }
+
+            session0Active = _jobTracker is not null ? _jobTracker.GetActiveProcessCount() : 0;
+        }
+
+        DisposeCancellationSourceBestEffort(previousMonitorCts);
+        DisposeCancellationSourceBestEffort(previousGraceCts);
+        if (retiredJobTracker is not null)
+        {
+            retiredJobTracker.ProcessAdded -= OnJobTrackerProcessAdded;
+            retiredJobTracker.Dispose();
+        }
+
+        if (_logger is not null)
+        {
+            GuestControlServerLog.RailTrackerEvent(_logger, action, sessionId, message.ProcessId, totalActive);
+        }
+
+        return new RailTrackerAck(Success: true, Session0ActiveProcessCount: session0Active);
+    }
+
+    private RailTrackerAck AttachExistingProcessToJobTracker(
+        int processId,
+        string sessionId,
+        TimeSpan gracePeriod,
+        string? targetPath)
+    {
+        if (processId <= 0)
+        {
+            return new RailTrackerAck(
+                Success: false,
+                ErrorMessage: "ProcessId must be positive for attach-pid.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(targetPath))
+        {
+            _telemetryCollector.AddWatchedLaunchPaths([targetPath]);
+        }
+
+        ProcessTreeJobTracker? retiredTracker = null;
+        CancellationTokenSource? previousMonitorCts = null;
+        CancellationTokenSource? previousGraceCts = null;
+        int totalActive;
+        int session0Active;
+
+        try
+        {
+            lock (_processLock)
+            {
+                if (_jobTracker is not null && _processTreeExited && _jobTracker.GetActiveProcessCount() == 0)
+                {
+                    retiredTracker = _jobTracker;
+                    _jobTracker = null;
+                }
+
+                _jobTracker ??= CreateAndWireJobTrackerLocked();
+                ProcessTreeJobTracker tracker = _jobTracker;
+
+                try
+                {
+                    tracker.AssignProcess(processId);
+                }
+                catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorAccessDenied
+                    && TryEnablePrivilege(SeDebugPrivilegeName))
+                {
+                    tracker.AssignProcess(processId);
+                }
+
+                if (processId != Environment.ProcessId)
+                {
+                    if (IsExplorerOrDirectoryTarget(targetPath, processId))
+                    {
+                        _telemetryCollector.RegisterExplorerProcess(processId);
+                    }
+                    else if (ShouldTrackRailProcessAsRoot(targetPath, processId))
+                    {
+                        ResolveTelemetryLaunchMetadata(
+                            explicitExecutablePath: null,
+                            targetPath,
+                            rawArguments: null,
+                            out string? rootImagePath,
+                            out string? rootCommandLine);
+                        _telemetryCollector.RegisterTrackedRootProcess(processId, rootImagePath, rootCommandLine);
+                    }
+                }
+
+                _telemetryCollector.ReconcileJobTrackedProcesses(tracker.GetActiveProcessIds());
+
+                _hasLaunchedProcess = true;
+                _processTreeExited = false;
+
+                previousGraceCts = CancelExitGraceLocked();
+                previousMonitorCts = EnsureJobTrackerMonitorStartedLocked(tracker, gracePeriod);
+
+                session0Active = tracker.GetActiveProcessCount();
+                totalActive = ComputeTotalActiveProcessesLocked();
+            }
+        }
+        catch (Win32Exception ex)
+        {
+            return new RailTrackerAck(Success: false, ErrorMessage: ex.Message);
+        }
+        catch (ObjectDisposedException ex)
+        {
+            return new RailTrackerAck(Success: false, ErrorMessage: ex.Message);
+        }
+        finally
+        {
+            DisposeCancellationSourceBestEffort(previousMonitorCts);
+            DisposeCancellationSourceBestEffort(previousGraceCts);
+            if (retiredTracker is not null)
+            {
+                retiredTracker.ProcessAdded -= OnJobTrackerProcessAdded;
+                retiredTracker.Dispose();
+            }
+        }
+
+        if (_logger is not null)
+        {
+            GuestControlServerLog.ElevatedProcessAttached(_logger, sessionId, processId, totalActive);
+        }
+
+        return new RailTrackerAck(Success: true, Session0ActiveProcessCount: session0Active);
+    }
+
+    private ProcessTreeJobTracker CreateAndWireJobTrackerLocked()
+    {
+        var tracker = new ProcessTreeJobTracker(killOnClose: true);
+        tracker.ProcessAdded += OnJobTrackerProcessAdded;
+        return tracker;
+    }
+
+    private void OnJobTrackerProcessAdded(int processId)
+    {
+        _telemetryCollector.RegisterJobTrackedProcess(processId);
+    }
+
+    private static unsafe Task InitiateWindowsShutdownAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        EnablePrivilege(SeShutdownPrivilegeName);
+
+        if (!GuestSystemNative.InitiateSystemShutdownExW(
+                machineName: null,
+                message: "Sandvisor guest shutdown requested.",
+                timeoutSeconds: 0,
+                forceAppsClosed: true,
+                rebootAfterShutdown: false,
+                reason: ShutdownReasonPlannedApplication))
+        {
+            int error = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(
+                error,
+                $"InitiateSystemShutdownExW failed with Win32 error {error}.");
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private static bool TryEnablePrivilege(string privilegeName)
+    {
+        try
+        {
+            EnablePrivilege(privilegeName);
+            return true;
+        }
+        catch (Win32Exception)
+        {
+            return false;
+        }
+    }
+
+    private static unsafe void EnablePrivilege(string privilegeName)
+    {
+        nint currentProcess = GuestSystemNative.GetCurrentProcess();
+        if (!GuestSystemNative.OpenProcessToken(
+                currentProcess,
+                TokenAdjustPrivileges | TokenQuery,
+                out SafeKernelHandle tokenHandle))
+        {
+            int error = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(error, $"OpenProcessToken failed with Win32 error {error}.");
+        }
+
+        using (tokenHandle)
+        {
+            if (!GuestSystemNative.LookupPrivilegeValueW(null, privilegeName, out GuestSystemNative.Luid luid))
+            {
+                int error = Marshal.GetLastPInvokeError();
+                throw new Win32Exception(
+                    error,
+                    $"LookupPrivilegeValueW('{privilegeName}') failed with Win32 error {error}.");
+            }
+
+            var privileges = new GuestSystemNative.TokenPrivileges
+            {
+                PrivilegeCount = 1,
+                Privilege = new GuestSystemNative.LuidAndAttributes
+                {
+                    Luid = luid,
+                    Attributes = SePrivilegeEnabled,
+                },
+            };
+
+            if (!GuestSystemNative.AdjustTokenPrivileges(
+                    tokenHandle,
+                    disableAllPrivileges: false,
+                    &privileges,
+                    bufferLength: 0,
+                    previousState: null,
+                    returnLength: null))
+            {
+                int error = Marshal.GetLastPInvokeError();
+                throw new Win32Exception(error, $"AdjustTokenPrivileges failed with Win32 error {error}.");
+            }
+
+            int lastError = Marshal.GetLastPInvokeError();
+            if (lastError == ErrorNotAllAssigned)
+            {
+                throw new Win32Exception(
+                    lastError,
+                    $"Process token does not hold '{privilegeName}'.");
+            }
+        }
+    }
+
+    private async Task AcceptLoopAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            Stream? clientStream;
+            try
+            {
+                clientStream = await AcceptNextClientStreamAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (SocketException ex)
+            {
+                if (cancellationToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+                {
+                    break;
+                }
+
+                if (_logger is not null)
+                {
+                    GuestControlServerLog.AcceptFailed(_logger, ex.SocketErrorCode, ex);
+                }
+
+                continue;
+            }
+
+            if (clientStream is null)
+            {
+                break;
+            }
+
+            long clientId = Interlocked.Increment(ref _nextClientId);
+            Task clientTask = RunClientSessionAsync(clientId, clientStream, cancellationToken);
+            if (!clientTask.IsCompleted)
+            {
+                _activeClients[clientId] = clientTask;
+                if (clientTask.IsCompleted)
+                {
+                    _activeClients.TryRemove(clientId, out _);
+                }
+            }
+        }
+    }
+
+    private async Task<Stream?> AcceptNextClientStreamAsync(CancellationToken cancellationToken)
+    {
+        if (_hvSocketListener is not null)
+        {
+            return await _hvSocketListener.AcceptAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (_tcpListener is not null)
+        {
+            TcpClient accepted = await _tcpListener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
+            accepted.NoDelay = true;
+            return new OwnedControlTcpStream(accepted);
+        }
+
+        if (_customAcceptAsync is not null)
+        {
+            return await _customAcceptAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return null;
+    }
+
+    private async Task RunClientSessionAsync(
+        long clientId,
+        Stream clientStream,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using (clientStream.ConfigureAwait(false))
+            {
+                await ServeClientStreamAsync(clientStream, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected during server shutdown.
+        }
+        catch (IOException)
+        {
+            // Client disconnected.
+        }
+        catch (SocketException)
+        {
+            // HvSocket or TCP transport closed.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Stream closed during teardown.
+        }
+        finally
+        {
+            _activeClients.TryRemove(clientId, out _);
+        }
+    }
+
+    private static void EnsureRegistryDwordBestEffort(
+        RegistryKey rootHive,
+        string subKeyPath,
+        string valueName,
+        int desiredValue)
+    {
+        try
+        {
+            using RegistryKey? key = rootHive.CreateSubKey(subKeyPath, writable: true);
+            if (key is null)
+            {
+                return;
+            }
+
+            if (key.GetValue(valueName) is not int current || current != desiredValue)
+            {
+                key.SetValue(valueName, desiredValue, RegistryValueKind.DWord);
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort guest policy hardening.
+        }
+        catch (SecurityException)
+        {
+            // Best-effort guest policy hardening.
+        }
+        catch (IOException)
+        {
+            // Best-effort guest policy hardening.
+        }
+    }
+
+    private static void RemoveMatchingRegistryValuesBestEffort(
+        RegistryKey rootHive,
+        string subKeyPath,
+        string needle)
+    {
+        try
+        {
+            using RegistryKey? key = rootHive.OpenSubKey(subKeyPath, writable: true);
+            if (key is null)
+            {
+                return;
+            }
+
+            string[] valueNames = key.GetValueNames();
+            for (int i = 0; i < valueNames.Length; i++)
+            {
+                string valueName = valueNames[i];
+                bool matches = valueName.Contains(needle, StringComparison.OrdinalIgnoreCase);
+                if (!matches)
+                {
+                    object? rawValue = key.GetValue(
+                        valueName,
+                        defaultValue: null,
+                        RegistryValueOptions.DoNotExpandEnvironmentNames);
+
+                    if (rawValue is string stringValue)
+                    {
+                        matches = stringValue.Contains(needle, StringComparison.OrdinalIgnoreCase);
+                    }
+                    else if (rawValue is string[] multiStringValue)
+                    {
+                        for (int j = 0; j < multiStringValue.Length; j++)
+                        {
+                            if (multiStringValue[j].Contains(needle, StringComparison.OrdinalIgnoreCase))
+                            {
+                                matches = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (matches)
+                {
+                    key.DeleteValue(valueName, throwOnMissingValue: false);
+                }
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort guest policy hardening.
+        }
+        catch (SecurityException)
+        {
+            // Best-effort guest policy hardening.
+        }
+        catch (IOException)
+        {
+            // Best-effort guest policy hardening.
+        }
+    }
+
+    private static unsafe void ScheduleDisableTimeZoneSyncTaskBestEffort()
+    {
+        string schtasksPath = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
+        if (!File.Exists(schtasksPath))
+        {
+            return;
+        }
+
+        string commandLine = $"\"{schtasksPath}\" /Change /TN \"{SynchronizeTimeZoneTaskName}\" /DISABLE";
+        char[] commandLineBuffer = new char[commandLine.Length + 1];
+        commandLine.CopyTo(commandLineBuffer);
+
+        GuestSystemNative.StartupInfoW startupInfo = default;
+        startupInfo.Cb = (uint)sizeof(GuestSystemNative.StartupInfoW);
+
+        fixed (char* commandLinePtr = commandLineBuffer)
+        {
+            if (!GuestSystemNative.CreateProcessW(
+                    applicationName: schtasksPath,
+                    commandLine: commandLinePtr,
+                    processAttributes: nint.Zero,
+                    threadAttributes: nint.Zero,
+                    inheritHandles: false,
+                    creationFlags: GuestSystemNative.CreateNoWindow,
+                    environment: nint.Zero,
+                    currentDirectory: Environment.SystemDirectory,
+                    ref startupInfo,
+                    out GuestSystemNative.ProcessInformation processInfo))
+            {
+                return;
+            }
+
+            using var processHandle = new SafeKernelHandle(processInfo.ProcessHandle, ownsHandle: true);
+            using var threadHandle = new SafeKernelHandle(processInfo.ThreadHandle, ownsHandle: true);
+        }
+    }
+
+    private static bool IsExplorerOrDirectoryTarget(string? targetPath, int processId = 0)
+    {
+        if (!string.IsNullOrWhiteSpace(targetPath))
+        {
+            string trimmed = targetPath.Trim().Trim('"');
+            if (GuestProcessStarter.IsExplorerExecutable(trimmed) || Directory.Exists(trimmed))
+            {
+                return true;
+            }
+        }
+
+        if (processId > 0)
+        {
+            string? liveFileName = TryQueryLiveProcessFileName(processId);
+            if (!string.IsNullOrWhiteSpace(liveFileName)
+                && string.Equals(liveFileName, "explorer.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void ResolveTelemetryLaunchMetadata(
+        string? explicitExecutablePath,
+        string? targetPath,
+        string? rawArguments,
+        out string? imagePath,
+        out string? commandLine)
+    {
+        string? trimmedArgs = string.IsNullOrWhiteSpace(rawArguments) ? null : rawArguments.Trim();
+        if (!string.IsNullOrWhiteSpace(explicitExecutablePath))
+        {
+            imagePath = explicitExecutablePath.Trim();
+            commandLine = trimmedArgs;
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(targetPath))
+        {
+            imagePath = null;
+            commandLine = trimmedArgs;
+            return;
+        }
+
+        string trimmedTarget = targetPath.Trim();
+        if (KernelTelemetryCollector.IsDirectExecutableImagePath(trimmedTarget))
+        {
+            imagePath = trimmedTarget;
+            commandLine = trimmedArgs;
+            return;
+        }
+
+        imagePath = null;
+        commandLine = trimmedArgs is null
+            ? trimmedTarget
+            : $"{trimmedTarget} {trimmedArgs}";
+    }
+
+    private static bool ShouldTrackTargetAsRoot(string? targetPath)
+    {
+        if (string.IsNullOrWhiteSpace(targetPath))
+        {
+            return false;
+        }
+
+        string trimmed = targetPath.Trim().Trim('"');
+        if (GuestProcessStarter.IsExplorerExecutable(trimmed) || Directory.Exists(trimmed))
+        {
+            return false;
+        }
+
+        string fileName = Path.GetFileName(trimmed);
+        return !string.Equals(fileName, "Sandvisor.GuestAgent.exe", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ShouldTrackRailProcessAsRoot(string? targetPath, int processId)
+    {
+        if (!string.IsNullOrWhiteSpace(targetPath) && !ShouldTrackTargetAsRoot(targetPath))
+        {
+            return false;
+        }
+
+        string? liveFileName = TryQueryLiveProcessFileName(processId);
+        if (!string.IsNullOrWhiteSpace(liveFileName)
+            && (string.Equals(liveFileName, "explorer.exe", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(liveFileName, "Sandvisor.GuestAgent.exe", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static unsafe string? TryQueryLiveProcessFileName(int processId)
+    {
+        if (processId <= 0)
+        {
+            return null;
+        }
+
+        using SafeKernelHandle handle = GuestSystemNative.OpenProcess(
+            GuestSystemNative.ProcessQueryLimitedInformation,
+            inheritHandle: false,
+            (uint)processId);
+
+        if (handle.IsInvalid)
+        {
+            return null;
+        }
+
+        const uint BufferChars = 512;
+        char* pathBuffer = stackalloc char[(int)BufferChars];
+        uint size = BufferChars;
+        if (!GuestSystemNative.QueryFullProcessImageNameW(handle, 0u, pathBuffer, ref size) || size == 0)
+        {
+            return null;
+        }
+
+        string fullPath = new(pathBuffer, 0, (int)size);
+        return Path.GetFileName(fullPath);
+    }
+
+    private static void DisposeCancellationSourceBestEffort(CancellationTokenSource? cts)
+    {
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed.
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    private static async Task AwaitTaskIgnoreShutdownErrorsAsync(Task? task)
+    {
+        if (task is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected during shutdown.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Expected when listener stops.
+        }
+        catch (SocketException)
+        {
+            // Expected when listener socket closes.
+        }
+    }
+}
+
+internal static partial class GuestControlServerLog
+{
+    [LoggerMessage(
+        EventId = 3001,
+        Level = LogLevel.Information,
+        Message = "Guest control server listening on HvSocket service '{ServiceId}'.")]
+    internal static partial void StartedHvSocketListener(ILogger logger, Guid serviceId);
+
+    [LoggerMessage(
+        EventId = 3002,
+        Level = LogLevel.Information,
+        Message = "Guest control server listening on 127.0.0.1:{ListenPort}.")]
+    internal static partial void StartedTcpListener(ILogger logger, int listenPort);
+
+    [LoggerMessage(
+        EventId = 3003,
+        Level = LogLevel.Debug,
+        Message = "Handling guest control command '{Command}' (RequestId={RequestId}).")]
+    internal static partial void HandlingCommand(ILogger logger, string command, string requestId);
+
+    [LoggerMessage(
+        EventId = 3004,
+        Level = LogLevel.Warning,
+        Message = "Guest control command '{Command}' (RequestId={RequestId}) failed.")]
+    internal static partial void CommandFailed(ILogger logger, string command, string requestId, Exception exception);
+
+    [LoggerMessage(
+        EventId = 3005,
+        Level = LogLevel.Information,
+        Message = "Launched tracked process '{TargetPath}' (PID={ProcessId}, ActiveProcesses={ActiveProcessCount}).")]
+    internal static partial void ProcessLaunched(ILogger logger, string targetPath, int processId, int activeProcessCount);
+
+    [LoggerMessage(
+        EventId = 3006,
+        Level = LogLevel.Information,
+        Message = "Tracked process tree exited cleanly after {GracePeriodSeconds}s grace period.")]
+    internal static partial void ProcessTreeExited(ILogger logger, int gracePeriodSeconds);
+
+    [LoggerMessage(
+        EventId = 3007,
+        Level = LogLevel.Information,
+        Message = "Guest shutdown requested; flushing and unmounting active Plan 9 shares.")]
+    internal static partial void ShutdownRequested(ILogger logger);
+
+    [LoggerMessage(
+        EventId = 3008,
+        Level = LogLevel.Warning,
+        Message = "Guest control server accept error ({SocketError}).")]
+    internal static partial void AcceptFailed(ILogger logger, SocketError socketError, Exception exception);
+
+    [LoggerMessage(
+        EventId = 3009,
+        Level = LogLevel.Information,
+        Message = "Guest control server stopped.")]
+    internal static partial void Stopped(ILogger logger);
+
+    [LoggerMessage(
+        EventId = 3010,
+        Level = LogLevel.Information,
+        Message = "Guest RAIL tracker listening on local named pipe '{PipeName}'.")]
+    internal static partial void StartedRailTrackerPipe(ILogger logger, string pipeName);
+
+    [LoggerMessage(
+        EventId = 3011,
+        Level = LogLevel.Debug,
+        Message = "RAIL tracker event '{Action}' (SessionId={SessionId}, PID={ProcessId}, TotalActive={TotalActive}).")]
+    internal static partial void RailTrackerEvent(
+        ILogger logger,
+        string action,
+        string sessionId,
+        int processId,
+        int totalActive);
+
+    [LoggerMessage(
+        EventId = 3012,
+        Level = LogLevel.Information,
+        Message = "Attached elevated RAIL process PID={ProcessId} (SessionId={SessionId}) to Session 0 Job Object (TotalActive={TotalActive}).")]
+    internal static partial void ElevatedProcessAttached(
+        ILogger logger,
+        string sessionId,
+        int processId,
+        int totalActive);
+
+    [LoggerMessage(
+        EventId = 3013,
+        Level = LogLevel.Information,
+        Message = "Created full memory dump for PID={ProcessId} at '{DumpPath}' ({TotalBytes} bytes).")]
+    internal static partial void MemoryDumpCreated(ILogger logger, int processId, string dumpPath, long totalBytes);
+
+    [LoggerMessage(
+        EventId = 3014,
+        Level = LogLevel.Information,
+        Message = "Flushed guest volume buffers and registry hives.")]
+    internal static partial void VolumesFlushed(ILogger logger);
+
+    [LoggerMessage(
+        EventId = 3015,
+        Level = LogLevel.Information,
+        Message = "Promoted updated GuestAgent binary '{ExecutablePath}' and scheduled restart of service '{ServiceName}'.")]
+    internal static partial void UpgradeScheduled(ILogger logger, string executablePath, string serviceName);
+
+    [LoggerMessage(
+        EventId = 3016,
+        Level = LogLevel.Information,
+        Message = "Updated telemetry configuration (Enabled={Enabled}, TrackInteractiveShellChildren={TrackInteractiveShellChildren}, AddedWatchPaths={AddedWatchPaths}).")]
+    internal static partial void TelemetryConfigured(
+        ILogger logger,
+        bool enabled,
+        bool trackInteractiveShellChildren,
+        int addedWatchPaths);
+
+    [LoggerMessage(
+        EventId = 3017,
+        Level = LogLevel.Information,
+        Message = "Applied legacy guest session policy hardening (UAC non-secure desktop and tzsync suppression).")]
+    internal static partial void GuestSessionHardeningApplied(ILogger logger);
+}

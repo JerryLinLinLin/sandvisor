@@ -1,0 +1,7418 @@
+using System.Globalization;
+using System.IO.Pipes;
+using System.Reflection;
+using System.Security.Principal;
+using System.Text.Json;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Headless;
+using Avalonia.Headless.XUnit;
+using Avalonia.Input;
+using Avalonia.Input.Raw;
+using Avalonia.Layout;
+using Avalonia.Media.Imaging;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using Sandvisor.App;
+using Sandvisor.App.Controls;
+using Sandvisor.App.Localization;
+using Sandvisor.App.Rail;
+using Sandvisor.App.Services;
+using Sandvisor.App.ViewModels;
+using Sandvisor.App.Views;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
+using Sandvisor.GuestAgent.Services;
+using Xunit;
+
+namespace Sandvisor.Tests.Integration;
+
+public sealed class AvaloniaHeadlessUiIntegrationTests : IDisposable
+{
+    private sealed class RecordingBackendClient : ISandvisorBackendClient
+    {
+        private SandvisorStateDocument _state;
+        private readonly List<RunningSandboxInfo> _running = [];
+        private readonly Dictionary<string, SandboxTelemetrySnapshot> _telemetryBySandboxId = new(StringComparer.OrdinalIgnoreCase);
+
+        public event Action<bool>? ConnectionStateChanged;
+
+        public RecordingBackendClient(SandvisorStateDocument initialState, IEnumerable<RunningSandboxInfo>? initialRunning = null)
+        {
+            _state = initialState;
+            if (initialRunning is not null)
+            {
+                _running.AddRange(initialRunning);
+            }
+        }
+
+        public void SetTelemetry(string sandboxId, SandboxTelemetrySnapshot snapshot)
+        {
+            _telemetryBySandboxId[sandboxId] = snapshot;
+        }
+
+        private bool _isServiceConnected = true;
+
+        public bool IsServiceConnected
+        {
+            get => _isServiceConnected;
+            set
+            {
+                _isServiceConnected = value;
+                ConnectionStateChanged?.Invoke(value);
+            }
+        }
+
+        public bool ReturnRequiresRestartOnUpsert { get; set; }
+
+        public IReadOnlyList<IsoEditionInfo>? CustomIsoEditions { get; set; }
+
+        public Queue<BuildProgressInfo> BuildProgressSequence { get; } = new();
+
+        public List<IpcRequest> SentRequests { get; } = [];
+
+        public IReadOnlyList<SandboxProfile> PersistedSandboxes => _state.Sandboxes;
+
+        public IReadOnlyList<RunningSandboxInfo> RunningSandboxes => _running;
+
+        public Func<IpcRequest, CancellationToken, Task<IpcResponse?>>? CustomHandler { get; set; }
+
+        public async Task<IpcResponse> SendAsync(IpcRequest request, CancellationToken cancellationToken = default)
+        {
+            SentRequests.Add(request);
+
+            if (CustomHandler is not null)
+            {
+                IpcResponse? custom = await CustomHandler(request, cancellationToken);
+                if (custom is not null)
+                {
+                    return custom;
+                }
+            }
+
+            IpcResponse response = request.Command switch
+            {
+                IpcCommands.GetStatus => new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    State: _state,
+                    RunningSandboxes: [.. _running],
+                    StandbyStatus: new WarmStandbyStatus(
+                        Enabled: _state.Settings.EnableWarmStandby,
+                        Ready: _state.BaseImages.Count > 0,
+                        TemplateId: _state.Settings.DefaultTemplateId,
+                        TemplateName: "Clean System",
+                        ComputeSystemId: _state.BaseImages.Count > 0 ? "standby-test" : null,
+                        EstimatedMemoryMb: _state.BaseImages.Count > 0 ? 128 : 0),
+                    HostGpus:
+                    [
+                        new HostGpuDeviceInfo("NVIDIA GeForce RTX 4080", @"\\?\PCI#VEN_10DE", null),
+                    ]),
+
+                IpcCommands.EnumerateHostAdapters => new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    HostNetworkAdapters: ["Ethernet", "Wi-Fi"]),
+
+                IpcCommands.GetActivityLog => new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    ActivityEntries:
+                    [
+                        new ActivityLogEntry(
+                            1,
+                            DateTimeOffset.UtcNow.AddSeconds(-30),
+                            ActivityCategory.System,
+                            ActivitySeverity.Success,
+                            "Sandvisor service ready",
+                            "Templates: 2, Sandboxes: 1",
+                            TitleKey: "Activity.ServiceReady",
+                            DetailKey: "Activity.ServiceReadyDetail",
+                            DetailArgs: ["2", "1"]),
+                        new ActivityLogEntry(
+                            2,
+                            DateTimeOffset.UtcNow.AddSeconds(-10),
+                            ActivityCategory.Standby,
+                            ActivitySeverity.Success,
+                            "Warm standby ready (Clean System)",
+                            "Network: Internet only",
+                            TitleKey: "Activity.StandbyReady",
+                            TitleArgs: ["Clean System"],
+                            DetailKey: "Activity.StandbyReadyDetail",
+                            DetailArgs: ["Enum.Network.InternetOnly"],
+                            DiagnosticTrace: "ComputeSystemId: standby-test\nHvSocketPort: 50001\nPreBootLatencyMs: 412"),
+                    ]),
+
+                IpcCommands.ClearActivityLog => new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    ActivityEntries: []),
+
+                IpcCommands.ExportDiagnostics => new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    DiagnosticBundlePath: request.Path ?? @"C:\Users\Test\Desktop\Sandvisor-Diagnostics.zip"),
+
+                IpcCommands.GetSandboxTelemetry => HandleGetSandboxTelemetry(request),
+
+                IpcCommands.GetSandboxTelemetrySummary => HandleGetSandboxTelemetrySummary(request),
+
+                IpcCommands.QuerySandboxTelemetryPage => HandleQuerySandboxTelemetryPage(request),
+
+                IpcCommands.RunOfflineDiskScan => HandleRunOfflineDiskScan(request),
+
+                IpcCommands.ExtractArtifacts => new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    ExtractedArtifactPath: request.ExtractArtifacts?.OutputZipPath ?? @"C:\Users\Test\Desktop\Sandvisor-Artifacts.zip"),
+
+                IpcCommands.DumpProcessMemory => new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    MemoryDumpPath: request.DumpProcessMemory?.OutputFilePath ?? @"C:\Users\Test\Desktop\Sandvisor-Dump.dmp"),
+
+                IpcCommands.InspectIso => new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    IsoEditions: CustomIsoEditions ??
+                    [
+                        new IsoEditionInfo(1, "Windows 11 Home", 15L * 1024 * 1024 * 1024, IsSupportedForRail: false),
+                        new IsoEditionInfo(6, "Windows 11 Pro", 16L * 1024 * 1024 * 1024, IsSupportedForRail: true),
+                        new IsoEditionInfo(7, "Windows 11 Enterprise", 16L * 1024 * 1024 * 1024, IsSupportedForRail: true),
+                    ]),
+
+                IpcCommands.BuildBaseImage when request.BuildBaseImage is not null => HandleBuildBaseImage(request),
+
+                IpcCommands.GetBuildProgress => HandleGetBuildProgress(request),
+
+                IpcCommands.CreateTemplate when request.CreateTemplate is not null => HandleCreateTemplate(request),
+
+                IpcCommands.CloneTemplate when !string.IsNullOrWhiteSpace(request.TemplateId) => HandleCloneTemplate(request),
+
+                IpcCommands.StartTemplateMaintenance when !string.IsNullOrWhiteSpace(request.TemplateId) => HandleStartTemplateMaintenance(request),
+
+                IpcCommands.SaveSandbox when request.Profile is not null => HandleSaveSandbox(request),
+
+                IpcCommands.LaunchSandbox when request.Launch is not null => HandleLaunchSandbox(request),
+
+                IpcCommands.RestartSandbox when !string.IsNullOrWhiteSpace(request.SandboxId) => new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    State: _state,
+                    LaunchedSandbox: new RunningSandboxInfo(
+                        SandboxId: request.SandboxId,
+                        ComputeSystemId: Guid.NewGuid().ToString("D"),
+                        Name: _state.Sandboxes.FirstOrDefault(s => s.Id == request.SandboxId)?.Name ?? "Sandbox",
+                        LifecycleMode: LifecycleMode.Persistent,
+                        State: SandboxInstanceState.Running,
+                        ActiveWindowCount: 1,
+                        ActiveProcessCount: 1,
+                        LocalRdpTunnelPort: 54321,
+                        BorderAccentHex: "#0066CC",
+                        GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                        ProtectedPasswordBase64: null,
+                        StartedAtUtc: DateTimeOffset.UtcNow,
+                        LaunchCommand: new GuestLaunchDescriptor(ExecutablePath: @"C:\Windows\explorer.exe"))),
+
+                IpcCommands.UpdateSettings when request.Settings is not null => HandleUpdateSettings(request),
+
+                _ => new IpcResponse(request.RequestId, Success: true, State: _state),
+            };
+
+            return response;
+        }
+
+        private IpcResponse HandleSaveSandbox(IpcRequest request)
+        {
+            SandboxProfile incoming = request.Profile!;
+            List<SandboxProfile> updated = [.. _state.Sandboxes];
+            int idx = updated.FindIndex(s => string.Equals(s.Id, incoming.Id, StringComparison.OrdinalIgnoreCase));
+            int runningIdx = _running.FindIndex(r => string.Equals(r.SandboxId, incoming.Id, StringComparison.OrdinalIgnoreCase));
+
+            // Running temporary ephemeral sandbox (absent from _state.Sandboxes): apply live changes in _running WITHOUT persisting!
+            if (idx < 0 && runningIdx >= 0)
+            {
+                RunningSandboxInfo currentRunning = _running[runningIdx];
+                string nextBorder = string.IsNullOrWhiteSpace(incoming.BorderAccentHex)
+                    ? currentRunning.BorderAccentHex
+                    : incoming.BorderAccentHex.Trim();
+                bool nextTelemetry = incoming.EnableBehaviorMonitoring ?? currentRunning.IsTelemetryEnabled;
+                NetworkProfileConfig currentNet = currentRunning.EffectiveNetwork
+                    ?? new NetworkProfileConfig(currentRunning.NetworkMode);
+                NetworkProfileConfig nextNet = currentNet;
+                if (currentNet.Mode is NetworkIsolationMode.InternetOnly or NetworkIsolationMode.StandardNat
+                    && incoming.Network is { Mode: NetworkIsolationMode.InternetOnly or NetworkIsolationMode.StandardNat } incomingNet)
+                {
+                    nextNet = incomingNet;
+                }
+
+                IReadOnlyList<SharedFolderRule> currentShares = currentRunning.ActiveSharedFolders ?? [];
+                IReadOnlyList<SharedFolderRule> nextShares = currentRunning.HasPlan9Device
+                    ? (incoming.SharedFolders ?? [])
+                    : currentShares;
+
+                List<string> tempLiveChanges = [];
+                if (!string.Equals(currentRunning.BorderAccentHex, nextBorder, StringComparison.OrdinalIgnoreCase))
+                {
+                    tempLiveChanges.Add("BorderAccent");
+                }
+
+                if (currentRunning.IsTelemetryEnabled != nextTelemetry)
+                {
+                    tempLiveChanges.Add("BehaviorMonitoring");
+                }
+
+                if (!SandboxesViewModel.AreNetworksEquivalent(currentNet, nextNet))
+                {
+                    tempLiveChanges.Add("NetworkAcl");
+                }
+
+                if (currentRunning.HasPlan9Device && !currentShares.SequenceEqual(nextShares))
+                {
+                    tempLiveChanges.Add("SharedFolders");
+                }
+
+                RunningSandboxInfo nextRunning = currentRunning with
+                {
+                    BorderAccentHex = nextBorder,
+                    IsTelemetryEnabled = nextTelemetry,
+                    EffectiveNetwork = nextNet,
+                    NetworkMode = nextNet.Mode,
+                    ActiveSharedFolders = nextShares,
+                };
+                _running[runningIdx] = nextRunning;
+
+                if (_telemetryBySandboxId.TryGetValue(incoming.Id, out SandboxTelemetrySnapshot? existingSnap))
+                {
+                    _telemetryBySandboxId[incoming.Id] = existingSnap with { IsMonitoringEnabled = nextTelemetry };
+                }
+
+                SandboxProfile transientProfile = SandboxesViewModel.CreateTransientDisplayProfile(nextRunning, _state.Settings);
+                return new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    State: _state,
+                    Sandbox: transientProfile,
+                    RequiresRestart: false,
+                    LiveAppliedChanges: tempLiveChanges.Count > 0 ? tempLiveChanges : null);
+            }
+
+            SandboxProfile? previous = idx >= 0 ? updated[idx] : null;
+            if (idx >= 0)
+            {
+                updated[idx] = incoming;
+            }
+            else
+            {
+                updated.Add(incoming);
+            }
+
+            _state = _state with { Sandboxes = updated };
+
+            bool isRunning = runningIdx >= 0;
+            List<string>? liveChanges = null;
+            if (ReturnRequiresRestartOnUpsert)
+            {
+                liveChanges = ["Network ACL"];
+            }
+            else if (isRunning
+                && previous is not null
+                && (previous.EnableBehaviorMonitoring ?? _state.Settings.EnableBehaviorMonitoring)
+                    != (incoming.EnableBehaviorMonitoring ?? _state.Settings.EnableBehaviorMonitoring))
+            {
+                liveChanges = ["BehaviorMonitoring"];
+            }
+
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                State: _state,
+                Sandbox: incoming,
+                RequiresRestart: ReturnRequiresRestartOnUpsert,
+                WarningMessage: ReturnRequiresRestartOnUpsert
+                    ? "CPU and memory changes will apply after restarting."
+                    : null,
+                LiveAppliedChanges: liveChanges);
+        }
+
+        private IpcResponse HandleLaunchSandbox(IpcRequest request)
+        {
+            LaunchSandboxRequest launch = request.Launch!;
+            string sandboxId = launch.SandboxId ?? $"eph-{Guid.NewGuid().ToString("N")[..8]}";
+            string targetFile = launch.TargetPath ?? @"C:\Windows\explorer.exe";
+            var launched = new RunningSandboxInfo(
+                SandboxId: sandboxId,
+                ComputeSystemId: Guid.NewGuid().ToString("D"),
+                Name: Path.GetFileName(targetFile),
+                LifecycleMode: launch.LifecycleMode,
+                State: SandboxInstanceState.Running,
+                ActiveWindowCount: 1,
+                ActiveProcessCount: 1,
+                LocalRdpTunnelPort: 54320,
+                BorderAccentHex: "#0066CC",
+                GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                ProtectedPasswordBase64: null,
+                StartedAtUtc: DateTimeOffset.UtcNow,
+                LaunchCommand: new GuestLaunchDescriptor(
+                    ExecutablePath: targetFile,
+                    WorkingDirectory: Path.GetDirectoryName(targetFile)),
+                NetworkMode: launch.CustomNetworkProfile?.Mode ?? launch.NetworkOverride ?? NetworkIsolationMode.InternetOnly,
+                TemplateId: launch.TemplateId,
+                CanSaveState: launch.LifecycleMode == LifecycleMode.Persistent);
+
+            _running.RemoveAll(r => string.Equals(r.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase));
+            _running.Add(launched);
+
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                LaunchedSandbox: launched);
+        }
+
+        private IpcResponse HandleUpdateSettings(IpcRequest request)
+        {
+            _state = _state with { Settings = request.Settings! };
+            ConnectionStateChanged?.Invoke(true);
+            return new IpcResponse(request.RequestId, Success: true, State: _state);
+        }
+
+        private IpcResponse HandleGetSandboxTelemetry(IpcRequest request)
+        {
+            return new IpcResponse(request.RequestId, Success: true, Telemetry: ResolveSnapshot(request.SandboxId ?? string.Empty));
+        }
+
+        private IpcResponse HandleGetSandboxTelemetrySummary(IpcRequest request)
+        {
+            SandboxTelemetrySnapshot snap = ResolveSnapshot(request.SandboxId ?? string.Empty);
+            return new IpcResponse(request.RequestId, Success: true, TelemetrySummary: BuildSummary(snap));
+        }
+
+        private IpcResponse HandleQuerySandboxTelemetryPage(IpcRequest request)
+        {
+            TelemetryPageQueryRequest query = request.TelemetryPageQuery
+                ?? new TelemetryPageQueryRequest(request.SandboxId ?? string.Empty, TelemetryPageTab.ProcessTree);
+            SandboxTelemetrySnapshot snap = ResolveSnapshot(query.SandboxId);
+            return new IpcResponse(request.RequestId, Success: true, TelemetryPage: ExecutePageQuery(snap, query));
+        }
+
+        private SandboxTelemetrySnapshot ResolveSnapshot(string sandboxId)
+        {
+            if (_telemetryBySandboxId.TryGetValue(sandboxId, out SandboxTelemetrySnapshot? existing))
+            {
+                return existing;
+            }
+
+            SandboxProfile? profile = _state.Sandboxes.FirstOrDefault(
+                s => string.Equals(s.Id, sandboxId, StringComparison.OrdinalIgnoreCase));
+            RunningSandboxInfo? running = _running.FirstOrDefault(
+                r => string.Equals(r.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase));
+
+            return new SandboxTelemetrySnapshot(
+                SandboxId: sandboxId,
+                SandboxName: profile?.Name ?? running?.Name ?? sandboxId,
+                IsRunning: running is not null,
+                CanOfflineScan: !string.IsNullOrWhiteSpace(profile?.ActiveVhdxPath),
+                HasOfflineScan: false,
+                LastOfflineScanUtc: null,
+                Processes: [],
+                Files: [],
+                Registry: [],
+                Network: [],
+                LastSequence: 0,
+                IsMonitoringEnabled: profile?.EnableBehaviorMonitoring
+                    ?? running?.IsTelemetryEnabled
+                    ?? _state.Settings.EnableBehaviorMonitoring);
+        }
+
+        private TelemetrySummaryResponse BuildSummary(SandboxTelemetrySnapshot snap)
+        {
+            SandboxProfile? profile = _state.Sandboxes.FirstOrDefault(
+                s => string.Equals(s.Id, snap.SandboxId, StringComparison.OrdinalIgnoreCase));
+            RunningSandboxInfo? running = _running.FirstOrDefault(
+                r => string.Equals(r.SandboxId, snap.SandboxId, StringComparison.OrdinalIgnoreCase));
+            bool isMonitoringEnabled = profile?.EnableBehaviorMonitoring
+                ?? running?.IsTelemetryEnabled
+                ?? _state.Settings.EnableBehaviorMonitoring;
+
+            List<TelemetryArtifactRecord> artifacts = BuildTestArtifacts(snap);
+            bool hasExtractable = artifacts.Any(static a => a.CanExtract);
+
+            List<TelemetryProcessRecord> graphProcs = snap.Processes.Take(12).ToList();
+
+            List<TelemetryFileEvent> graphFiles = [.. snap.Files];
+            graphFiles.Sort(static (a, b) =>
+            {
+                int extCmp = b.CanExtract.CompareTo(a.CanExtract);
+                if (extCmp != 0)
+                {
+                    return extCmp;
+                }
+
+                bool aDel = string.Equals(a.Action, "Deleted", StringComparison.OrdinalIgnoreCase);
+                bool bDel = string.Equals(b.Action, "Deleted", StringComparison.OrdinalIgnoreCase);
+                int delCmp = bDel.CompareTo(aDel);
+                return delCmp != 0 ? delCmp : a.Sequence.CompareTo(b.Sequence);
+            });
+            graphFiles = graphFiles.Take(5).ToList();
+
+            List<TelemetryRegistryEvent> graphReg = [.. snap.Registry];
+            graphReg.Sort(static (a, b) =>
+            {
+                int pCmp = b.IsPersistence.CompareTo(a.IsPersistence);
+                return pCmp != 0 ? pCmp : a.Sequence.CompareTo(b.Sequence);
+            });
+            graphReg = graphReg.Take(4).ToList();
+
+            List<TelemetryNetworkEvent> graphNet = [.. snap.Network];
+            graphNet.Sort(static (a, b) =>
+            {
+                int bCmp = b.IsBlocked.CompareTo(a.IsBlocked);
+                return bCmp != 0 ? bCmp : a.Sequence.CompareTo(b.Sequence);
+            });
+            graphNet = graphNet.Take(5).ToList();
+
+            Dictionary<int, string> imagePathsByPid = [];
+            for (int i = 0; i < snap.Processes.Count; i++)
+            {
+                TelemetryProcessRecord proc = snap.Processes[i];
+                if (proc.ProcessId > 0 && !string.IsNullOrWhiteSpace(proc.ImagePath))
+                {
+                    imagePathsByPid[proc.ProcessId] = proc.ImagePath.Trim();
+                }
+            }
+
+            return new TelemetrySummaryResponse(
+                SandboxId: snap.SandboxId,
+                SandboxName: snap.SandboxName,
+                IsRunning: snap.IsRunning,
+                IsMonitoringEnabled: isMonitoringEnabled,
+                CanOfflineScan: snap.CanOfflineScan,
+                HasOfflineScan: snap.HasOfflineScan,
+                LastOfflineScanUtc: snap.LastOfflineScanUtc,
+                LastSequence: snap.LastSequence,
+                DatabaseSizeBytes: snap.DatabaseSizeBytes > 0 ? snap.DatabaseSizeBytes : 65536,
+                ProcessCount: snap.Processes.Count,
+                ArtifactCount: artifacts.Count,
+                FileCount: snap.Files.Count,
+                RegistryCount: snap.Registry.Count,
+                NetworkCount: snap.Network.Count,
+                HasExtractableArtifacts: hasExtractable,
+                GraphProcesses: graphProcs,
+                GraphFiles: graphFiles,
+                GraphRegistry: graphReg,
+                GraphNetwork: graphNet,
+                GraphProcessImagePathsByPid: imagePathsByPid.Count > 0 ? imagePathsByPid : null,
+                ProcessIconsBase64: snap.ProcessIconsBase64);
+        }
+
+        private enum FilterBoolDomain
+        {
+            ProcessStatus = 0,
+            ArtifactSource = 1,
+            BooleanFlag = 2,
+            PersistenceFlag = 3,
+            NetworkStatus = 4,
+        }
+
+        private static TelemetryPageResponse ExecutePageQuery(SandboxTelemetrySnapshot snap, TelemetryPageQueryRequest query)
+        {
+            int maxPageSize = query.Tab == TelemetryPageTab.ProcessTree ? 500 : 200;
+            int pageSize = Math.Clamp(query.PageSize <= 0 ? 50 : query.PageSize, 1, maxPageSize);
+            string search = query.SearchText?.Trim() ?? string.Empty;
+            string filter = string.IsNullOrWhiteSpace(query.FilterKey) ? "All" : query.FilterKey.Trim();
+            string? sortCol = string.IsNullOrWhiteSpace(query.SortColumn) ? null : query.SortColumn.Trim();
+            bool desc = query.SortDescending;
+            bool hasFilterGroup = HasActiveFilterGroup(query.FilterGroup);
+
+            Dictionary<int, string> imagePathsByPid = [];
+            for (int i = 0; i < snap.Processes.Count; i++)
+            {
+                TelemetryProcessRecord proc = snap.Processes[i];
+                if (proc.ProcessId > 0 && !string.IsNullOrWhiteSpace(proc.ImagePath))
+                {
+                    imagePathsByPid[proc.ProcessId] = proc.ImagePath.Trim();
+                }
+            }
+
+            switch (query.Tab)
+            {
+                case TelemetryPageTab.ProcessTree:
+                {
+                    List<(TelemetryProcessRecord Proc, int Depth)> rows;
+                    if (string.IsNullOrEmpty(sortCol) && string.IsNullOrEmpty(search) && filter == "All" && !hasFilterGroup)
+                    {
+                        rows = BuildIndentedProcesses(snap.Processes);
+                    }
+                    else
+                    {
+                        rows = [];
+                        for (int i = 0; i < snap.Processes.Count; i++)
+                        {
+                            TelemetryProcessRecord p = snap.Processes[i];
+                            bool matchesFilter = filter switch
+                            {
+                                "Alive" => p.IsAlive,
+                                "Exited" => !p.IsAlive,
+                                _ => true,
+                            };
+                            bool matchesQuery = string.IsNullOrEmpty(search)
+                                || p.ImageName.Contains(search, StringComparison.OrdinalIgnoreCase)
+                                || p.ProcessId.ToString(CultureInfo.InvariantCulture).Contains(search, StringComparison.OrdinalIgnoreCase)
+                                || p.ParentProcessId.ToString(CultureInfo.InvariantCulture).Contains(search, StringComparison.OrdinalIgnoreCase)
+                                || (p.CommandLine?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                                || (p.ImagePath?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false);
+                            bool matchesGroup = EvaluateFilterGroup(p, query.FilterGroup, MatchesProcessCondition);
+                            if (matchesFilter && matchesQuery && matchesGroup)
+                            {
+                                rows.Add((p, 0));
+                            }
+                        }
+
+                        if (!string.IsNullOrEmpty(sortCol))
+                        {
+                            int dir = desc ? -1 : 1;
+                            rows.Sort((a, b) =>
+                            {
+                                int cmp = sortCol.ToUpperInvariant() switch
+                                {
+                                    "PID" => a.Proc.ProcessId.CompareTo(b.Proc.ProcessId),
+                                    "IMAGENAME" => StringComparer.OrdinalIgnoreCase.Compare(a.Proc.ImageName, b.Proc.ImageName),
+                                    "PARENTPID" => a.Proc.ParentProcessId.CompareTo(b.Proc.ParentProcessId),
+                                    "STATUS" => b.Proc.IsAlive.CompareTo(a.Proc.IsAlive),
+                                    _ => a.Proc.StartedAtUtc.CompareTo(b.Proc.StartedAtUtc),
+                                };
+                                return (cmp == 0 ? a.Proc.ProcessId.CompareTo(b.Proc.ProcessId) : cmp) * dir;
+                            });
+                        }
+                    }
+
+                    int? locateIdx = null;
+                    if (!string.IsNullOrWhiteSpace(query.LocateItemKey)
+                        && query.LocateItemKey.StartsWith("proc:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ReadOnlySpan<char> payload = query.LocateItemKey.AsSpan(5).Trim();
+                        int found = -1;
+                        if (payload.StartsWith("k:", StringComparison.OrdinalIgnoreCase)
+                            && ulong.TryParse(payload[2..], NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong targetStartKey))
+                        {
+                            found = rows.FindIndex(r => r.Proc.ProcessStartKey == targetStartKey);
+                        }
+                        else
+                        {
+                            int colonIdx = payload.IndexOf(':');
+                            if (colonIdx > 0
+                                && int.TryParse(payload[..colonIdx], NumberStyles.Integer, CultureInfo.InvariantCulture, out int pidWithTicks)
+                                && long.TryParse(payload[(colonIdx + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out long ticks))
+                            {
+                                found = rows.FindIndex(r => r.Proc.ProcessId == pidWithTicks && r.Proc.StartedAtUtc.UtcTicks == ticks);
+                            }
+                            else if (int.TryParse(payload, NumberStyles.Integer, CultureInfo.InvariantCulture, out int targetPid))
+                            {
+                                found = rows.FindIndex(r => r.Proc.ProcessId == targetPid);
+                            }
+                        }
+
+                        if (found >= 0)
+                        {
+                            locateIdx = found;
+                        }
+                    }
+
+                    (int page, int totalPages, int skip, int take, int? rowOnPage) = ComputeSlice(rows.Count, query.Page, pageSize, locateIdx);
+                    List<TelemetryProcessRecord> slicedProcs = new(take);
+                    List<int> slicedDepths = new(take);
+                    for (int i = 0; i < take; i++)
+                    {
+                        slicedProcs.Add(rows[skip + i].Proc);
+                        slicedDepths.Add(rows[skip + i].Depth);
+                    }
+
+                    return new TelemetryPageResponse(
+                        snap.SandboxId,
+                        TelemetryPageTab.ProcessTree,
+                        page,
+                        pageSize,
+                        rows.Count,
+                        totalPages,
+                        snap.LastSequence,
+                        rowOnPage,
+                        Processes: slicedProcs,
+                        ProcessDepths: slicedDepths,
+                        ProcessImagePathsByPid: imagePathsByPid,
+                        ProcessIconsBase64: query.IncludeIcons ? snap.ProcessIconsBase64 : null);
+                }
+
+                case TelemetryPageTab.Artifacts:
+                {
+                    List<TelemetryArtifactRecord> all = BuildTestArtifacts(snap);
+                    List<TelemetryArtifactRecord> rows = [];
+                    for (int i = 0; i < all.Count; i++)
+                    {
+                        TelemetryArtifactRecord a = all[i];
+                        bool matchesFilter = filter switch
+                        {
+                            "Extractable" => a.CanExtract,
+                            "DiskDiff" => a.IsFromDiskScan,
+                            _ => true,
+                        };
+                        string procDisplay = InspectorViewModel.FormatSourceProcess(a.ProcessName, a.ProcessId, a.Source);
+                        bool matchesQuery = string.IsNullOrEmpty(search)
+                            || a.FileName.Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || a.NormalizedPath.Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || procDisplay.Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || (a.Sha256?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false);
+                        bool matchesGroup = EvaluateFilterGroup(a, query.FilterGroup, MatchesArtifactCondition);
+                        if (matchesFilter && matchesQuery && matchesGroup)
+                        {
+                            rows.Add(a);
+                        }
+                    }
+
+                    int dir = desc ? -1 : 1;
+                    rows.Sort((a, b) =>
+                    {
+                        int cmp = (sortCol ?? "NAME").ToUpperInvariant() switch
+                        {
+                            "PATH" => StringComparer.OrdinalIgnoreCase.Compare(a.NormalizedPath, b.NormalizedPath),
+                            "PROCESS" => StringComparer.OrdinalIgnoreCase.Compare(
+                                InspectorViewModel.FormatSourceProcess(a.ProcessName, a.ProcessId, a.Source),
+                                InspectorViewModel.FormatSourceProcess(b.ProcessName, b.ProcessId, b.Source)),
+                            "SIZE" => a.SizeBytes.CompareTo(b.SizeBytes),
+                            "LASTWRITE" => a.LastWriteUtc.CompareTo(b.LastWriteUtc),
+                            "ACTION" => a.CanExtract.CompareTo(b.CanExtract),
+                            _ => StringComparer.OrdinalIgnoreCase.Compare(a.FileName, b.FileName),
+                        };
+                        if (cmp == 0)
+                        {
+                            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.FileName, b.FileName);
+                        }
+
+                        return cmp * dir;
+                    });
+
+                    int? locateIdx = null;
+                    if (!string.IsNullOrWhiteSpace(query.LocateItemKey))
+                    {
+                        int found = rows.FindIndex(r => string.Equals(r.ItemKey, query.LocateItemKey, StringComparison.Ordinal));
+                        if (found >= 0)
+                        {
+                            locateIdx = found;
+                        }
+                    }
+
+                    (int page, int totalPages, int skip, int take, int? rowOnPage) = ComputeSlice(rows.Count, query.Page, pageSize, locateIdx);
+                    return new TelemetryPageResponse(
+                        snap.SandboxId,
+                        TelemetryPageTab.Artifacts,
+                        page,
+                        pageSize,
+                        rows.Count,
+                        totalPages,
+                        snap.LastSequence,
+                        rowOnPage,
+                        Artifacts: rows.GetRange(skip, take),
+                        ProcessImagePathsByPid: imagePathsByPid);
+                }
+
+                case TelemetryPageTab.Files:
+                {
+                    List<TelemetryFileEvent> rows = [];
+                    for (int i = 0; i < snap.Files.Count; i++)
+                    {
+                        TelemetryFileEvent ev = snap.Files[i];
+                        bool matchesFilter = filter switch
+                        {
+                            "Created" => string.Equals(ev.Action, "Created", StringComparison.OrdinalIgnoreCase),
+                            "Modified" => string.Equals(ev.Action, "Modified", StringComparison.OrdinalIgnoreCase),
+                            "Deleted" => string.Equals(ev.Action, "Deleted", StringComparison.OrdinalIgnoreCase),
+                            "Extractable" => ev.CanExtract,
+                            _ => true,
+                        };
+                        string procDisplay = InspectorViewModel.FormatSourceProcess(ev.ProcessName, ev.ProcessId, ev.Source);
+                        bool matchesQuery = string.IsNullOrEmpty(search)
+                            || ev.Path.Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || ev.Action.Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || InspectorViewModel.FormatFileAction(ev.Action).Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || procDisplay.Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || (ev.Sha256?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false);
+                        bool matchesGroup = EvaluateFilterGroup(ev, query.FilterGroup, MatchesFileCondition);
+                        if (matchesFilter && matchesQuery && matchesGroup)
+                        {
+                            rows.Add(ev);
+                        }
+                    }
+
+                    int dir = desc ? -1 : 1;
+                    rows.Sort((a, b) =>
+                    {
+                        int cmp = (sortCol ?? "SEQUENCE").ToUpperInvariant() switch
+                        {
+                            "TIMESTAMP" => a.TimestampUtc.CompareTo(b.TimestampUtc),
+                            "ACTION" => StringComparer.OrdinalIgnoreCase.Compare(a.Action, b.Action),
+                            "PATH" => StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path),
+                            "PROCESS" => StringComparer.OrdinalIgnoreCase.Compare(
+                                InspectorViewModel.FormatSourceProcess(a.ProcessName, a.ProcessId, a.Source),
+                                InspectorViewModel.FormatSourceProcess(b.ProcessName, b.ProcessId, b.Source)),
+                            "SIZE" => a.SizeBytes.CompareTo(b.SizeBytes),
+                            _ => a.Sequence.CompareTo(b.Sequence),
+                        };
+                        return (cmp == 0 ? a.Sequence.CompareTo(b.Sequence) : cmp) * dir;
+                    });
+
+                    int? locateIdx = null;
+                    if (!string.IsNullOrWhiteSpace(query.LocateItemKey)
+                        && query.LocateItemKey.StartsWith("file:", StringComparison.Ordinal)
+                        && long.TryParse(query.LocateItemKey.AsSpan(5), NumberStyles.Integer, CultureInfo.InvariantCulture, out long targetSeq))
+                    {
+                        int found = rows.FindIndex(r => r.Sequence == targetSeq);
+                        if (found >= 0)
+                        {
+                            locateIdx = found;
+                        }
+                    }
+
+                    (int page, int totalPages, int skip, int take, int? rowOnPage) = ComputeSlice(rows.Count, query.Page, pageSize, locateIdx);
+                    return new TelemetryPageResponse(
+                        snap.SandboxId,
+                        TelemetryPageTab.Files,
+                        page,
+                        pageSize,
+                        rows.Count,
+                        totalPages,
+                        snap.LastSequence,
+                        rowOnPage,
+                        Files: rows.GetRange(skip, take),
+                        ProcessImagePathsByPid: imagePathsByPid);
+                }
+
+                case TelemetryPageTab.Registry:
+                {
+                    List<TelemetryRegistryEvent> rows = [];
+                    for (int i = 0; i < snap.Registry.Count; i++)
+                    {
+                        TelemetryRegistryEvent ev = snap.Registry[i];
+                        bool matchesFilter = filter switch
+                        {
+                            "Persistence" => ev.IsPersistence,
+                            "SetValue" => string.Equals(ev.Action, "SetValue", StringComparison.OrdinalIgnoreCase),
+                            "CreateKey" => string.Equals(ev.Action, "CreateKey", StringComparison.OrdinalIgnoreCase),
+                            "Delete" => ev.Action.Contains("Delete", StringComparison.OrdinalIgnoreCase),
+                            _ => true,
+                        };
+                        string procDisplay = InspectorViewModel.FormatSourceProcess(ev.ProcessName, ev.ProcessId, ev.Source);
+                        bool matchesQuery = string.IsNullOrEmpty(search)
+                            || ev.KeyPath.Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || ev.Action.Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || (ev.ValueName?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                            || (ev.ValueData?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                            || procDisplay.Contains(search, StringComparison.OrdinalIgnoreCase);
+                        bool matchesGroup = EvaluateFilterGroup(ev, query.FilterGroup, MatchesRegistryCondition);
+                        if (matchesFilter && matchesQuery && matchesGroup)
+                        {
+                            rows.Add(ev);
+                        }
+                    }
+
+                    int dir = desc ? -1 : 1;
+                    rows.Sort((a, b) =>
+                    {
+                        int cmp = (sortCol ?? "SEQUENCE").ToUpperInvariant() switch
+                        {
+                            "TIMESTAMP" => a.TimestampUtc.CompareTo(b.TimestampUtc),
+                            "ACTION" => StringComparer.OrdinalIgnoreCase.Compare(a.Action, b.Action),
+                            "KEYPATH" => StringComparer.OrdinalIgnoreCase.Compare(a.KeyPath, b.KeyPath),
+                            "PROCESS" => StringComparer.OrdinalIgnoreCase.Compare(
+                                InspectorViewModel.FormatSourceProcess(a.ProcessName, a.ProcessId, a.Source),
+                                InspectorViewModel.FormatSourceProcess(b.ProcessName, b.ProcessId, b.Source)),
+                            _ => a.Sequence.CompareTo(b.Sequence),
+                        };
+                        return (cmp == 0 ? a.Sequence.CompareTo(b.Sequence) : cmp) * dir;
+                    });
+
+                    int? locateIdx = null;
+                    if (!string.IsNullOrWhiteSpace(query.LocateItemKey)
+                        && query.LocateItemKey.StartsWith("reg:", StringComparison.Ordinal)
+                        && long.TryParse(query.LocateItemKey.AsSpan(4), NumberStyles.Integer, CultureInfo.InvariantCulture, out long targetSeq))
+                    {
+                        int found = rows.FindIndex(r => r.Sequence == targetSeq);
+                        if (found >= 0)
+                        {
+                            locateIdx = found;
+                        }
+                    }
+
+                    (int page, int totalPages, int skip, int take, int? rowOnPage) = ComputeSlice(rows.Count, query.Page, pageSize, locateIdx);
+                    return new TelemetryPageResponse(
+                        snap.SandboxId,
+                        TelemetryPageTab.Registry,
+                        page,
+                        pageSize,
+                        rows.Count,
+                        totalPages,
+                        snap.LastSequence,
+                        rowOnPage,
+                        Registry: rows.GetRange(skip, take),
+                        ProcessImagePathsByPid: imagePathsByPid);
+                }
+
+                default:
+                {
+                    List<TelemetryNetworkEvent> rows = [];
+                    for (int i = 0; i < snap.Network.Count; i++)
+                    {
+                        TelemetryNetworkEvent ev = snap.Network[i];
+                        bool matchesFilter = filter switch
+                        {
+                            "Blocked" => ev.IsBlocked,
+                            "Allowed" => !ev.IsBlocked,
+                            "TCP" => string.Equals(ev.Protocol, "TCP", StringComparison.OrdinalIgnoreCase),
+                            "UDP" => string.Equals(ev.Protocol, "UDP", StringComparison.OrdinalIgnoreCase),
+                            "DNS" => string.Equals(ev.Protocol, "DNS", StringComparison.OrdinalIgnoreCase),
+                            _ => true,
+                        };
+                        string procDisplay = InspectorViewModel.FormatSourceProcess(ev.ProcessName, ev.ProcessId, ev.Source);
+                        bool matchesQuery = string.IsNullOrEmpty(search)
+                            || ev.RemoteEndpoint.Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || (ev.DomainName?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                            || ev.Protocol.Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || ev.RemotePort.ToString(CultureInfo.InvariantCulture).Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || procDisplay.Contains(search, StringComparison.OrdinalIgnoreCase);
+                        bool matchesGroup = EvaluateFilterGroup(ev, query.FilterGroup, MatchesNetworkCondition);
+                        if (matchesFilter && matchesQuery && matchesGroup)
+                        {
+                            rows.Add(ev);
+                        }
+                    }
+
+                    int dir = desc ? -1 : 1;
+                    rows.Sort((a, b) =>
+                    {
+                        int cmp = (sortCol ?? "SEQUENCE").ToUpperInvariant() switch
+                        {
+                            "TIMESTAMP" => a.TimestampUtc.CompareTo(b.TimestampUtc),
+                            "PROTOCOL" => StringComparer.OrdinalIgnoreCase.Compare(a.Protocol, b.Protocol),
+                            "DESTINATION" => StringComparer.OrdinalIgnoreCase.Compare(
+                                InspectorViewModel.FormatNetworkDestination(a),
+                                InspectorViewModel.FormatNetworkDestination(b)),
+                            "PROCESS" => StringComparer.OrdinalIgnoreCase.Compare(
+                                InspectorViewModel.FormatSourceProcess(a.ProcessName, a.ProcessId, a.Source),
+                                InspectorViewModel.FormatSourceProcess(b.ProcessName, b.ProcessId, b.Source)),
+                            "STATUS" => a.IsBlocked.CompareTo(b.IsBlocked),
+                            _ => a.Sequence.CompareTo(b.Sequence),
+                        };
+                        return (cmp == 0 ? a.Sequence.CompareTo(b.Sequence) : cmp) * dir;
+                    });
+
+                    int? locateIdx = null;
+                    if (!string.IsNullOrWhiteSpace(query.LocateItemKey)
+                        && query.LocateItemKey.StartsWith("net:", StringComparison.Ordinal)
+                        && long.TryParse(query.LocateItemKey.AsSpan(4), NumberStyles.Integer, CultureInfo.InvariantCulture, out long targetSeq))
+                    {
+                        int found = rows.FindIndex(r => r.Sequence == targetSeq);
+                        if (found >= 0)
+                        {
+                            locateIdx = found;
+                        }
+                    }
+
+                    (int page, int totalPages, int skip, int take, int? rowOnPage) = ComputeSlice(rows.Count, query.Page, pageSize, locateIdx);
+                    return new TelemetryPageResponse(
+                        snap.SandboxId,
+                        TelemetryPageTab.Network,
+                        page,
+                        pageSize,
+                        rows.Count,
+                        totalPages,
+                        snap.LastSequence,
+                        rowOnPage,
+                        Network: rows.GetRange(skip, take),
+                        ProcessImagePathsByPid: imagePathsByPid);
+                }
+            }
+        }
+
+        private static bool HasActiveFilterGroup(TelemetryFilterGroup? group)
+        {
+            if (group?.Conditions is null || group.Conditions.Count == 0)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < group.Conditions.Count; i++)
+            {
+                TelemetryFilterCondition? c = group.Conditions[i];
+                if (c is not null && !string.IsNullOrWhiteSpace(c.Field) && !string.IsNullOrWhiteSpace(c.Value))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool EvaluateFilterGroup<TRow>(
+            TRow row,
+            TelemetryFilterGroup? group,
+            Func<TRow, string, TelemetryFilterOperator, string, bool> predicate)
+        {
+            if (group?.Conditions is null || group.Conditions.Count == 0)
+            {
+                return true;
+            }
+
+            bool isOr = group.Logic == TelemetryFilterLogic.Or;
+            bool sawCondition = false;
+
+            for (int i = 0; i < group.Conditions.Count; i++)
+            {
+                TelemetryFilterCondition? c = group.Conditions[i];
+                if (c is null)
+                {
+                    continue;
+                }
+
+                string field = c.Field?.Trim() ?? string.Empty;
+                string value = c.Value?.Trim() ?? string.Empty;
+                if (field.Length == 0 || value.Length == 0)
+                {
+                    continue;
+                }
+
+                sawCondition = true;
+                bool matched = predicate(row, field, c.Operator, value);
+                if (isOr && matched)
+                {
+                    return true;
+                }
+
+                if (!isOr && !matched)
+                {
+                    return false;
+                }
+            }
+
+            return !sawCondition || !isOr;
+        }
+
+        private static bool MatchesProcessCondition(TelemetryProcessRecord p, string field, TelemetryFilterOperator op, string value)
+        {
+            return field.ToLowerInvariant() switch
+            {
+                "pid" => EvaluateNumericFilter(p.ProcessId, op, value, isByteSize: false),
+                "ppid" => EvaluateNumericFilter(p.ParentProcessId, op, value, isByteSize: false),
+                "name" or "imagename" => EvaluateTextFilter(p.ImageName, op, value),
+                "path" or "imagepath" => EvaluateTextFilter(p.ImagePath, op, value),
+                "commandline" => EvaluateTextFilter(p.CommandLine, op, value),
+                "status" => EvaluateBoolEnumFilter(p.IsAlive, FilterBoolDomain.ProcessStatus, op, value),
+                "method" or "creationmethod" => EvaluateTextFilter(p.CreationMethod, op, value),
+                _ => false,
+            };
+        }
+
+        private static bool MatchesArtifactCondition(TelemetryArtifactRecord a, string field, TelemetryFilterOperator op, string value)
+        {
+            return field.ToLowerInvariant() switch
+            {
+                "name" or "filename" => EvaluateTextFilter(a.FileName, op, value),
+                "path" => EvaluateTextFilter(a.NormalizedPath, op, value),
+                "process" => EvaluateTextFilter(a.ProcessName, op, value),
+                "pid" => EvaluateNumericFilter(a.ProcessId, op, value, isByteSize: false),
+                "size" => EvaluateNumericFilter(a.SizeBytes, op, value, isByteSize: true),
+                "action" => EvaluateTextFilter(a.InitialAction, op, value),
+                "source" => EvaluateBoolEnumFilter(a.IsFromDiskScan, FilterBoolDomain.ArtifactSource, op, value),
+                "extractable" => EvaluateBoolEnumFilter(a.CanExtract, FilterBoolDomain.BooleanFlag, op, value),
+                _ => false,
+            };
+        }
+
+        private static bool MatchesFileCondition(TelemetryFileEvent ev, string field, TelemetryFilterOperator op, string value)
+        {
+            return field.ToLowerInvariant() switch
+            {
+                "seq" or "sequence" => EvaluateNumericFilter(ev.Sequence, op, value, isByteSize: false),
+                "action" => EvaluateTextFilter(ev.Action, op, value),
+                "path" => EvaluateTextFilter(ev.Path, op, value),
+                "process" => EvaluateTextFilter(ev.ProcessName, op, value),
+                "pid" => EvaluateNumericFilter(ev.ProcessId, op, value, isByteSize: false),
+                "size" => EvaluateNumericFilter(ev.SizeBytes, op, value, isByteSize: true),
+                "extractable" => EvaluateBoolEnumFilter(ev.CanExtract, FilterBoolDomain.BooleanFlag, op, value),
+                _ => false,
+            };
+        }
+
+        private static bool MatchesRegistryCondition(TelemetryRegistryEvent ev, string field, TelemetryFilterOperator op, string value)
+        {
+            return field.ToLowerInvariant() switch
+            {
+                "seq" or "sequence" => EvaluateNumericFilter(ev.Sequence, op, value, isByteSize: false),
+                "action" => EvaluateTextFilter(ev.Action, op, value),
+                "key" or "keypath" => EvaluateTextFilter(ev.KeyPath, op, value),
+                "valuename" => EvaluateTextFilter(ev.ValueName, op, value),
+                "valuedata" => EvaluateTextFilter(ev.ValueData, op, value),
+                "process" => EvaluateTextFilter(ev.ProcessName, op, value),
+                "pid" => EvaluateNumericFilter(ev.ProcessId, op, value, isByteSize: false),
+                "persistence" => EvaluateBoolEnumFilter(ev.IsPersistence, FilterBoolDomain.PersistenceFlag, op, value),
+                _ => false,
+            };
+        }
+
+        private static bool MatchesNetworkCondition(TelemetryNetworkEvent ev, string field, TelemetryFilterOperator op, string value)
+        {
+            return field.ToLowerInvariant() switch
+            {
+                "seq" or "sequence" => EvaluateNumericFilter(ev.Sequence, op, value, isByteSize: false),
+                "protocol" => EvaluateTextFilter(ev.Protocol, op, value),
+                "destination" or "endpoint" => EvaluateNetworkDestinationFilter(ev, op, value),
+                "port" => EvaluateNumericFilter(ev.RemotePort, op, value, isByteSize: false),
+                "process" => EvaluateTextFilter(ev.ProcessName, op, value),
+                "pid" => EvaluateNumericFilter(ev.ProcessId, op, value, isByteSize: false),
+                "status" => EvaluateBoolEnumFilter(ev.IsBlocked, FilterBoolDomain.NetworkStatus, op, value),
+                _ => false,
+            };
+        }
+
+        private static bool EvaluateTextFilter(string? raw, TelemetryFilterOperator op, string value)
+        {
+            string text = raw ?? string.Empty;
+            return op switch
+            {
+                TelemetryFilterOperator.Equals => string.Equals(text, value, StringComparison.OrdinalIgnoreCase),
+                TelemetryFilterOperator.NotEquals => !string.Equals(text, value, StringComparison.OrdinalIgnoreCase),
+                TelemetryFilterOperator.Contains => text.Contains(value, StringComparison.OrdinalIgnoreCase),
+                TelemetryFilterOperator.NotContains => !text.Contains(value, StringComparison.OrdinalIgnoreCase),
+                TelemetryFilterOperator.StartsWith => text.StartsWith(value, StringComparison.OrdinalIgnoreCase),
+                TelemetryFilterOperator.GreaterThan => StringComparer.OrdinalIgnoreCase.Compare(text, value) > 0,
+                TelemetryFilterOperator.LessThan => StringComparer.OrdinalIgnoreCase.Compare(text, value) < 0,
+                _ => false,
+            };
+        }
+
+        private static bool EvaluateNetworkDestinationFilter(TelemetryNetworkEvent ev, TelemetryFilterOperator op, string value)
+        {
+            string domain = ev.DomainName ?? string.Empty;
+            string endpoint = ev.RemoteEndpoint ?? string.Empty;
+            string combined = $"{domain} {endpoint}".Trim();
+            return op switch
+            {
+                TelemetryFilterOperator.Equals =>
+                    string.Equals(domain, value, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(endpoint, value, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(combined, value, StringComparison.OrdinalIgnoreCase),
+                TelemetryFilterOperator.NotEquals =>
+                    !string.Equals(domain, value, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(endpoint, value, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(combined, value, StringComparison.OrdinalIgnoreCase),
+                TelemetryFilterOperator.Contains => combined.Contains(value, StringComparison.OrdinalIgnoreCase),
+                TelemetryFilterOperator.NotContains => !combined.Contains(value, StringComparison.OrdinalIgnoreCase),
+                TelemetryFilterOperator.StartsWith =>
+                    domain.StartsWith(value, StringComparison.OrdinalIgnoreCase)
+                    || endpoint.StartsWith(value, StringComparison.OrdinalIgnoreCase),
+                TelemetryFilterOperator.GreaterThan => StringComparer.OrdinalIgnoreCase.Compare(combined, value) > 0,
+                TelemetryFilterOperator.LessThan => StringComparer.OrdinalIgnoreCase.Compare(combined, value) < 0,
+                _ => false,
+            };
+        }
+
+        private static bool EvaluateNumericFilter(long actual, TelemetryFilterOperator op, string value, bool isByteSize)
+        {
+            if (op is TelemetryFilterOperator.Contains or TelemetryFilterOperator.NotContains or TelemetryFilterOperator.StartsWith)
+            {
+                string actualText = actual.ToString(CultureInfo.InvariantCulture);
+                return op switch
+                {
+                    TelemetryFilterOperator.Contains => actualText.Contains(value, StringComparison.Ordinal),
+                    TelemetryFilterOperator.NotContains => !actualText.Contains(value, StringComparison.Ordinal),
+                    TelemetryFilterOperator.StartsWith => actualText.StartsWith(value, StringComparison.Ordinal),
+                    _ => false,
+                };
+            }
+
+            bool parsed = isByteSize
+                ? TryParseFilterByteSize(value, out long target)
+                : long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out target);
+
+            if (!parsed)
+            {
+                return op == TelemetryFilterOperator.NotEquals;
+            }
+
+            return op switch
+            {
+                TelemetryFilterOperator.Equals => actual == target,
+                TelemetryFilterOperator.NotEquals => actual != target,
+                TelemetryFilterOperator.GreaterThan => actual > target,
+                TelemetryFilterOperator.LessThan => actual < target,
+                _ => false,
+            };
+        }
+
+        private static bool TryParseFilterByteSize(string rawValue, out long bytes)
+        {
+            bytes = 0;
+            if (string.IsNullOrWhiteSpace(rawValue))
+            {
+                return false;
+            }
+
+            string trimmed = rawValue.Trim();
+            if (long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long exactBytes))
+            {
+                bytes = exactBytes;
+                return true;
+            }
+
+            double multiplier = 1.0;
+            ReadOnlySpan<char> numericSpan = trimmed.AsSpan();
+            if (trimmed.EndsWith("GB", StringComparison.OrdinalIgnoreCase))
+            {
+                multiplier = 1024.0 * 1024.0 * 1024.0;
+                numericSpan = numericSpan[..^2].Trim();
+            }
+            else if (trimmed.EndsWith("MB", StringComparison.OrdinalIgnoreCase))
+            {
+                multiplier = 1024.0 * 1024.0;
+                numericSpan = numericSpan[..^2].Trim();
+            }
+            else if (trimmed.EndsWith("KB", StringComparison.OrdinalIgnoreCase))
+            {
+                multiplier = 1024.0;
+                numericSpan = numericSpan[..^2].Trim();
+            }
+            else if (trimmed.EndsWith("B", StringComparison.OrdinalIgnoreCase))
+            {
+                numericSpan = numericSpan[..^1].Trim();
+            }
+            else if (trimmed.EndsWith("G", StringComparison.OrdinalIgnoreCase))
+            {
+                multiplier = 1024.0 * 1024.0 * 1024.0;
+                numericSpan = numericSpan[..^1].Trim();
+            }
+            else if (trimmed.EndsWith("M", StringComparison.OrdinalIgnoreCase))
+            {
+                multiplier = 1024.0 * 1024.0;
+                numericSpan = numericSpan[..^1].Trim();
+            }
+            else if (trimmed.EndsWith("K", StringComparison.OrdinalIgnoreCase))
+            {
+                multiplier = 1024.0;
+                numericSpan = numericSpan[..^1].Trim();
+            }
+
+            if (numericSpan.IsEmpty
+                || !double.TryParse(numericSpan, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed)
+                || !double.IsFinite(parsed))
+            {
+                return false;
+            }
+
+            double scaled = Math.Round(parsed * multiplier, MidpointRounding.AwayFromZero);
+            if (scaled < long.MinValue || scaled > long.MaxValue)
+            {
+                return false;
+            }
+
+            bytes = (long)scaled;
+            return true;
+        }
+
+        private static bool EvaluateBoolEnumFilter(bool actualFlag, FilterBoolDomain domain, TelemetryFilterOperator op, string value)
+        {
+            if (!TryParseBoolDomain(domain, value, out int target))
+            {
+                return op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains;
+            }
+
+            int actual = actualFlag ? 1 : 0;
+            return op switch
+            {
+                TelemetryFilterOperator.Equals
+                    or TelemetryFilterOperator.Contains
+                    or TelemetryFilterOperator.StartsWith => actual == target,
+                TelemetryFilterOperator.NotEquals
+                    or TelemetryFilterOperator.NotContains => actual != target,
+                TelemetryFilterOperator.GreaterThan => actual > target,
+                TelemetryFilterOperator.LessThan => actual < target,
+                _ => false,
+            };
+        }
+
+        private static bool TryParseBoolDomain(FilterBoolDomain domain, string rawValue, out int intValue)
+        {
+            intValue = 0;
+            string normalized = rawValue.Trim().ToLowerInvariant();
+            if (normalized.Length == 0)
+            {
+                return false;
+            }
+
+            switch (domain)
+            {
+                case FilterBoolDomain.ProcessStatus:
+                    if (normalized is "alive" or "running" or "active" or "true" or "1")
+                    {
+                        intValue = 1;
+                        return true;
+                    }
+
+                    if (normalized is "exited" or "stopped" or "terminated" or "dead" or "false" or "0")
+                    {
+                        intValue = 0;
+                        return true;
+                    }
+
+                    return false;
+
+                case FilterBoolDomain.ArtifactSource:
+                    if (normalized is "diskdiff" or "diskscan" or "disk scan" or "offline" or "true" or "1")
+                    {
+                        intValue = 1;
+                        return true;
+                    }
+
+                    if (normalized is "live" or "livekernel" or "realtime" or "false" or "0")
+                    {
+                        intValue = 0;
+                        return true;
+                    }
+
+                    return false;
+
+                case FilterBoolDomain.BooleanFlag:
+                    if (normalized is "true" or "1" or "yes" or "extractable")
+                    {
+                        intValue = 1;
+                        return true;
+                    }
+
+                    if (normalized is "false" or "0" or "no")
+                    {
+                        intValue = 0;
+                        return true;
+                    }
+
+                    return false;
+
+                case FilterBoolDomain.PersistenceFlag:
+                    if (normalized is "true" or "1" or "yes" or "persistence" or "autorun")
+                    {
+                        intValue = 1;
+                        return true;
+                    }
+
+                    if (normalized is "false" or "0" or "no")
+                    {
+                        intValue = 0;
+                        return true;
+                    }
+
+                    return false;
+
+                case FilterBoolDomain.NetworkStatus:
+                    if (normalized is "blocked" or "denied" or "drop" or "dropped" or "true" or "1")
+                    {
+                        intValue = 1;
+                        return true;
+                    }
+
+                    if (normalized is "allowed" or "permitted" or "pass" or "false" or "0")
+                    {
+                        intValue = 0;
+                        return true;
+                    }
+
+                    return false;
+
+                default:
+                    return false;
+            }
+        }
+
+        private static (int Page, int TotalPages, int Skip, int Take, int? RowOnPage) ComputeSlice(
+            int totalCount,
+            int requestedPage,
+            int pageSize,
+            int? locatedGlobalIndex)
+        {
+            int totalPages = Math.Max(1, (totalCount + pageSize - 1) / pageSize);
+            int page = locatedGlobalIndex.HasValue
+                ? (locatedGlobalIndex.Value / pageSize) + 1
+                : Math.Clamp(requestedPage, 1, totalPages);
+            int skip = (page - 1) * pageSize;
+            int take = Math.Min(pageSize, Math.Max(0, totalCount - skip));
+            int? rowOnPage = locatedGlobalIndex.HasValue ? locatedGlobalIndex.Value % pageSize : null;
+            return (page, totalPages, skip, take, rowOnPage);
+        }
+
+        private static List<(TelemetryProcessRecord Proc, int Depth)> BuildIndentedProcesses(IReadOnlyList<TelemetryProcessRecord> processes)
+        {
+            Dictionary<string, TelemetryProcessRecord> byKey = new(processes.Count, StringComparer.Ordinal);
+            Dictionary<ulong, string> keyByStartKey = new(processes.Count);
+            Dictionary<int, string> keyByPid = new(processes.Count);
+            for (int i = 0; i < processes.Count; i++)
+            {
+                TelemetryProcessRecord p = processes[i];
+                string key = InspectorViewModel.GetProcessItemKey(p);
+                byKey[key] = p;
+                if (p.ProcessStartKey != 0)
+                {
+                    keyByStartKey[p.ProcessStartKey] = key;
+                }
+
+                if (p.ProcessId > 0)
+                {
+                    keyByPid[p.ProcessId] = key;
+                }
+            }
+
+            Dictionary<string, List<TelemetryProcessRecord>> children = new(StringComparer.Ordinal);
+            List<TelemetryProcessRecord> roots = [];
+
+            for (int i = 0; i < processes.Count; i++)
+            {
+                TelemetryProcessRecord p = processes[i];
+                string selfKey = InspectorViewModel.GetProcessItemKey(p);
+                string? parentKey = null;
+                if (p.ParentProcessStartKey != 0
+                    && p.ParentProcessStartKey != p.ProcessStartKey
+                    && keyByStartKey.TryGetValue(p.ParentProcessStartKey, out string? pskParent))
+                {
+                    parentKey = pskParent;
+                }
+                else if (p.ParentProcessId > 0
+                    && p.ParentProcessId != p.ProcessId
+                    && keyByPid.TryGetValue(p.ParentProcessId, out string? pidParent))
+                {
+                    parentKey = pidParent;
+                }
+
+                if (parentKey is not null
+                    && !string.Equals(parentKey, selfKey, StringComparison.Ordinal)
+                    && byKey.ContainsKey(parentKey))
+                {
+                    if (!children.TryGetValue(parentKey, out List<TelemetryProcessRecord>? kids))
+                    {
+                        kids = [];
+                        children[parentKey] = kids;
+                    }
+
+                    kids.Add(p);
+                }
+                else
+                {
+                    roots.Add(p);
+                }
+            }
+
+            static int Cmp(TelemetryProcessRecord a, TelemetryProcessRecord b)
+            {
+                int r = b.IsTrackedRoot.CompareTo(a.IsTrackedRoot);
+                if (r != 0)
+                {
+                    return r;
+                }
+
+                int t = a.StartedAtUtc.CompareTo(b.StartedAtUtc);
+                return t != 0 ? t : a.ProcessId.CompareTo(b.ProcessId);
+            }
+
+            roots.Sort(Cmp);
+            foreach (List<TelemetryProcessRecord> kids in children.Values)
+            {
+                kids.Sort(Cmp);
+            }
+
+            List<(TelemetryProcessRecord, int)> result = new(processes.Count);
+            HashSet<string> visited = new(StringComparer.Ordinal);
+            void Visit(TelemetryProcessRecord node, int depth)
+            {
+                string key = InspectorViewModel.GetProcessItemKey(node);
+                if (!visited.Add(key))
+                {
+                    return;
+                }
+
+                result.Add((node, depth));
+                if (children.TryGetValue(key, out List<TelemetryProcessRecord>? kids))
+                {
+                    for (int i = 0; i < kids.Count; i++)
+                    {
+                        Visit(kids[i], depth + 1);
+                    }
+                }
+            }
+
+            for (int i = 0; i < roots.Count; i++)
+            {
+                Visit(roots[i], 0);
+            }
+
+            return result;
+        }
+
+        private static List<TelemetryArtifactRecord> BuildTestArtifacts(SandboxTelemetrySnapshot snap)
+        {
+            Dictionary<string, TelemetryArtifactRecord> byPath = new(StringComparer.OrdinalIgnoreCase);
+            List<TelemetryFileEvent> ordered = [.. snap.Files];
+            ordered.Sort(static (a, b) => a.Sequence.CompareTo(b.Sequence));
+
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                TelemetryFileEvent ev = ordered[i];
+                if (string.IsNullOrWhiteSpace(ev.Path) || ev.Path.Length < 4 || ev.Path[1] != ':')
+                {
+                    continue;
+                }
+
+                string normalized = char.ToUpperInvariant(ev.Path[0]) + ev.Path[1..].Trim().Replace('/', '\\');
+                string action = ev.Action.Trim().ToUpperInvariant();
+                if (action is "DELETED" or "DELETE")
+                {
+                    byPath.Remove(normalized);
+                    continue;
+                }
+
+                if (action is not ("CREATED" or "CREATE" or "MODIFIED" or "MODIFY" or "WRITE" or "RENAMED" or "RENAME"))
+                {
+                    continue;
+                }
+
+                bool genericDiskDiff = ev.Source == TelemetrySource.DiskDiff && ev.ProcessId <= 0;
+                string? incomingProc = genericDiskDiff && string.Equals(ev.ProcessName, "DiskDiff", StringComparison.OrdinalIgnoreCase)
+                    ? null
+                    : ev.ProcessName;
+
+                if (byPath.TryGetValue(normalized, out TelemetryArtifactRecord? existing))
+                {
+                    bool hasAttr = existing.ProcessId > 0 || !string.IsNullOrWhiteSpace(existing.ProcessName);
+                    string? nextProcName = (!genericDiskDiff || !hasAttr) && (!string.IsNullOrWhiteSpace(incomingProc) || ev.ProcessId > 0)
+                        ? incomingProc
+                        : existing.ProcessName;
+                    int nextProcId = (!genericDiskDiff || !hasAttr) && (!string.IsNullOrWhiteSpace(incomingProc) || ev.ProcessId > 0)
+                        ? ev.ProcessId
+                        : existing.ProcessId;
+                    string? nextSha = !string.IsNullOrWhiteSpace(ev.Sha256)
+                        ? ev.Sha256
+                        : (ev.Source != TelemetrySource.DiskDiff && action is "MODIFIED" or "MODIFY" or "WRITE" or "CREATED" or "CREATE"
+                            ? null
+                            : existing.Sha256);
+
+                    byPath[normalized] = existing with
+                    {
+                        LatestSequence = Math.Max(existing.LatestSequence, ev.Sequence),
+                        LastWriteUtc = ev.TimestampUtc >= existing.LastWriteUtc ? ev.TimestampUtc : existing.LastWriteUtc,
+                        SizeBytes = ev.SizeBytes > 0 ? ev.SizeBytes : existing.SizeBytes,
+                        Sha256 = nextSha,
+                        ProcessName = nextProcName,
+                        ProcessId = nextProcId,
+                        CanExtract = existing.CanExtract || ev.CanExtract,
+                        Source = ev.Source,
+                        IsFromDiskScan = existing.IsFromDiskScan || ev.Source == TelemetrySource.DiskDiff,
+                    };
+                }
+                else
+                {
+                    string fileName = Path.GetFileName(normalized);
+                    if (string.IsNullOrWhiteSpace(fileName))
+                    {
+                        continue;
+                    }
+
+                    string initialAction = action switch
+                    {
+                        "CREATED" or "CREATE" => "Created",
+                        "RENAMED" or "RENAME" => "Renamed",
+                        _ => "Modified",
+                    };
+                    byPath[normalized] = new TelemetryArtifactRecord(
+                        ItemKey: $"artifact:{normalized.ToUpperInvariant()}",
+                        FileName: fileName,
+                        NormalizedPath: normalized,
+                        InitialAction: initialAction,
+                        FirstSequence: ev.Sequence,
+                        LatestSequence: ev.Sequence,
+                        LastWriteUtc: ev.TimestampUtc,
+                        SizeBytes: ev.SizeBytes,
+                        Sha256: string.IsNullOrWhiteSpace(ev.Sha256) ? null : ev.Sha256,
+                        ProcessName: incomingProc,
+                        ProcessId: ev.ProcessId,
+                        CanExtract: ev.CanExtract,
+                        Source: ev.Source,
+                        IsFromDiskScan: ev.Source == TelemetrySource.DiskDiff);
+                }
+            }
+
+            if (snap.OfflineArtifacts is { Count: > 0 } offline)
+            {
+                for (int i = 0; i < offline.Count; i++)
+                {
+                    TelemetryArtifactRecord art = offline[i];
+                    if (!byPath.ContainsKey(art.NormalizedPath))
+                    {
+                        byPath[art.NormalizedPath] = art;
+                    }
+                }
+            }
+
+            return [.. byPath.Values];
+        }
+
+        private IpcResponse HandleRunOfflineDiskScan(IpcRequest request)
+        {
+            string sandboxId = request.SandboxId ?? string.Empty;
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            SandboxTelemetrySnapshot baseSnapshot = ResolveSnapshot(sandboxId);
+
+            long nextSeq = baseSnapshot.LastSequence + 1;
+            const string droppedPath = @"C:\Users\admin\AppData\Roaming\OfflineDrop\dropped_agent.bin";
+            List<TelemetryArtifactRecord> offlineArtifacts =
+            [
+                .. (baseSnapshot.OfflineArtifacts ?? []),
+                new TelemetryArtifactRecord(
+                    ItemKey: $"artifact:{droppedPath.ToUpperInvariant()}",
+                    FileName: "dropped_agent.bin",
+                    NormalizedPath: droppedPath,
+                    InitialAction: "Created",
+                    FirstSequence: 0,
+                    LatestSequence: 0,
+                    LastWriteUtc: now,
+                    SizeBytes: 65536,
+                    Sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    ProcessName: null,
+                    ProcessId: 0,
+                    CanExtract: true,
+                    Source: TelemetrySource.DiskDiff,
+                    IsFromDiskScan: true),
+            ];
+
+            SandboxTelemetrySnapshot updated = baseSnapshot with
+            {
+                HasOfflineScan = true,
+                LastOfflineScanUtc = now,
+                OfflineArtifacts = offlineArtifacts,
+                LastSequence = nextSeq,
+            };
+            _telemetryBySandboxId[sandboxId] = updated;
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                Telemetry: updated,
+                TelemetrySummary: BuildSummary(updated));
+        }
+
+        private IpcResponse HandleBuildBaseImage(IpcRequest request)
+        {
+            BuildProgressInfo progress = BuildProgressSequence.Count > 0
+                ? BuildProgressSequence.Dequeue()
+                : new BuildProgressInfo(
+                    OperationId: "op-build-1",
+                    Stage: "Base OS image and Clean System template are ready",
+                    PercentComplete: 100,
+                    IsCompleted: true,
+                    StageKey: "BuildStep.Ready");
+
+            if (progress.IsCompleted && string.IsNullOrWhiteSpace(progress.ErrorMessage))
+            {
+                AppendBuiltImageAndCleanTemplate(
+                    request.BuildBaseImage!.Name,
+                    createDefaultTemplate: request.BuildBaseImage.CreateDefaultTemplate);
+            }
+
+            return new IpcResponse(request.RequestId, Success: true, BuildProgress: progress, State: _state);
+        }
+
+        private IpcResponse HandleGetBuildProgress(IpcRequest request)
+        {
+            BuildProgressInfo progress = BuildProgressSequence.Count > 0
+                ? BuildProgressSequence.Dequeue()
+                : new BuildProgressInfo(
+                    OperationId: request.Name ?? "op-build-1",
+                    Stage: "Base OS image and Clean System template are ready",
+                    PercentComplete: 100,
+                    IsCompleted: true,
+                    StageKey: "BuildStep.Ready");
+
+            if (progress.IsCompleted && string.IsNullOrWhiteSpace(progress.ErrorMessage) && _state.BaseImages.Count == 0)
+            {
+                AppendBuiltImageAndCleanTemplate("Windows 11", createDefaultTemplate: true);
+            }
+
+            return new IpcResponse(request.RequestId, Success: true, BuildProgress: progress, State: _state);
+        }
+
+        private IpcResponse HandleCreateTemplate(IpcRequest request)
+        {
+            CreateTemplateRequest req = request.CreateTemplate!;
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            var created = new SoftwareTemplateRecord(
+                Id: $"tpl-{Guid.NewGuid().ToString("N")[..8]}",
+                Name: req.Name,
+                Description: req.Description,
+                BaseImageId: req.BaseImageId,
+                VhdxPath: $@"C:\ProgramData\Sandvisor\templates\{req.Name}.vhdx",
+                InstalledSoftware: [],
+                IsSealedReadOnly: false,
+                CreatedAtUtc: now,
+                UpdatedAtUtc: now);
+
+            List<SoftwareTemplateRecord> updated = [.. _state.Templates, created];
+            _state = _state with { Templates = updated };
+            return new IpcResponse(request.RequestId, Success: true, State: _state, Template: created);
+        }
+
+        private IpcResponse HandleCloneTemplate(IpcRequest request)
+        {
+            SoftwareTemplateRecord? source = _state.Templates.FirstOrDefault(
+                t => string.Equals(t.Id, request.TemplateId, StringComparison.OrdinalIgnoreCase));
+            if (source is null)
+            {
+                return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Template not found.");
+            }
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            var cloned = new SoftwareTemplateRecord(
+                Id: $"tpl-clone-{Guid.NewGuid().ToString("N")[..8]}",
+                Name: $"{source.Name} (Copy)",
+                Description: source.Description,
+                BaseImageId: source.BaseImageId,
+                VhdxPath: $@"C:\ProgramData\Sandvisor\templates\{source.Id}-clone.vhdx",
+                InstalledSoftware: [.. source.InstalledSoftware],
+                IsSealedReadOnly: false,
+                CreatedAtUtc: now,
+                UpdatedAtUtc: now);
+
+            _state = _state with { Templates = [.. _state.Templates, cloned] };
+            return new IpcResponse(request.RequestId, Success: true, State: _state, Template: cloned);
+        }
+
+        private IpcResponse HandleStartTemplateMaintenance(IpcRequest request)
+        {
+            SoftwareTemplateRecord? tpl = _state.Templates.FirstOrDefault(
+                t => string.Equals(t.Id, request.TemplateId, StringComparison.OrdinalIgnoreCase));
+            if (tpl is null)
+            {
+                return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Template not found.");
+            }
+
+            var launched = new RunningSandboxInfo(
+                SandboxId: $"maint-{tpl.Id}",
+                ComputeSystemId: Guid.NewGuid().ToString("D"),
+                Name: tpl.Name,
+                LifecycleMode: LifecycleMode.Persistent,
+                State: SandboxInstanceState.Maintenance,
+                ActiveWindowCount: 1,
+                ActiveProcessCount: 1,
+                LocalRdpTunnelPort: 54322,
+                BorderAccentHex: "#0066CC",
+                GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                ProtectedPasswordBase64: null,
+                StartedAtUtc: DateTimeOffset.UtcNow,
+                UseFullDesktopRdp: true,
+                NetworkMode: _state.Settings.TemplateNetworkMode,
+                MaintenanceTemplateId: tpl.Id,
+                TemplateId: tpl.Id);
+
+            _running.RemoveAll(r => string.Equals(r.SandboxId, launched.SandboxId, StringComparison.OrdinalIgnoreCase));
+            _running.Add(launched);
+
+            return new IpcResponse(request.RequestId, Success: true, State: _state, LaunchedSandbox: launched);
+        }
+
+        private void AppendBuiltImageAndCleanTemplate(string imageName, bool createDefaultTemplate = true)
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            string imageId = _state.BaseImages.Any(b => string.Equals(b.Id, "base-win11-built", StringComparison.OrdinalIgnoreCase))
+                ? $"base-win11-built-{_state.BaseImages.Count + 1}"
+                : "base-win11-built";
+            var baseImage = new BaseImageRecord(
+                Id: imageId,
+                Name: imageName,
+                EditionName: "Windows 11 Pro",
+                VhdxPath: $@"C:\ProgramData\Sandvisor\base-images\{imageId}.vhdx",
+                VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+                FileSizeBytes: 15L * 1024 * 1024 * 1024,
+                GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                ProtectedPasswordBase64: string.Empty,
+                CreatedAtUtc: now);
+
+            List<SoftwareTemplateRecord> nextTemplates = [.. _state.Templates];
+            string? nextDefaultTemplateId = _state.Settings.DefaultTemplateId;
+
+            if (createDefaultTemplate)
+            {
+                var cleanTemplate = new SoftwareTemplateRecord(
+                    Id: CleanTemplateId,
+                    Name: "Default Template",
+                    Description: "Clean Windows 11 Pro base layer",
+                    BaseImageId: baseImage.Id,
+                    VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-clean-system.vhdx",
+                    InstalledSoftware: [],
+                    IsSealedReadOnly: true,
+                    CreatedAtUtc: now,
+                    UpdatedAtUtc: now);
+
+                if (!nextTemplates.Any(t => string.Equals(t.Id, CleanTemplateId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    nextTemplates.Add(cleanTemplate);
+                }
+
+                nextDefaultTemplateId ??= cleanTemplate.Id;
+            }
+
+            _state = _state with
+            {
+                BaseImages = [.. _state.BaseImages, baseImage],
+                Templates = nextTemplates,
+                Settings = _state.Settings with { DefaultTemplateId = nextDefaultTemplateId },
+            };
+        }
+    }
+
+    private sealed record RailLaunchCall(
+        string SandboxId,
+        string? GuestExecutablePath,
+        string? GuestFilePath,
+        string? GuestWorkingDirectory,
+        string? Arguments,
+        DeviceRedirectionSettings? Redirection = null);
+
+    private sealed class RecordingRailSessionController : IRailSessionController
+    {
+        private readonly Dictionary<string, int> _trackedWindows = new(StringComparer.OrdinalIgnoreCase);
+
+        public event Action<string, int>? WindowCountChanged;
+
+        public event Action<string, string>? SessionError;
+
+        public event Action<string, int, int>? SessionDisconnected;
+
+        public bool AutoEmitWindowReadyOnLaunch { get; set; } = true;
+
+        public Action<RunningSandboxInfo>? OnConnectAndLaunch { get; set; }
+
+        public List<RailLaunchCall> LaunchCalls { get; } = [];
+
+        public List<(string SandboxId, string AccentHex)> BorderColorUpdates { get; } = [];
+
+        public Task ConnectAndLaunchAsync(
+            RunningSandboxInfo sandbox,
+            DeviceRedirectionSettings redirection,
+            string? guestExecutablePath,
+            string? guestFilePath,
+            string? guestWorkingDirectory,
+            string? arguments,
+            CancellationToken cancellationToken = default)
+        {
+            LaunchCalls.Add(new RailLaunchCall(
+                sandbox.SandboxId,
+                guestExecutablePath,
+                guestFilePath,
+                guestWorkingDirectory,
+                arguments,
+                redirection));
+            OnConnectAndLaunch?.Invoke(sandbox);
+            if (AutoEmitWindowReadyOnLaunch)
+            {
+                int nextCount = GetTrackedWindowCount(sandbox.SandboxId) + 1;
+                _trackedWindows[sandbox.SandboxId] = nextCount;
+                WindowCountChanged?.Invoke(sandbox.SandboxId, nextCount);
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task DisconnectSandboxAsync(string sandboxId)
+        {
+            _trackedWindows.Remove(sandboxId);
+            return Task.CompletedTask;
+        }
+
+        public void UpdateBorderColor(string sandboxId, string accentColorHex, string? sandboxLabel = null)
+        {
+            BorderColorUpdates.Add((sandboxId, accentColorHex));
+        }
+
+        public int GetTrackedWindowCount(string sandboxId)
+        {
+            return _trackedWindows.TryGetValue(sandboxId, out int count) ? count : 0;
+        }
+
+        public void EmitWindowCount(string sandboxId, int count)
+        {
+            _trackedWindows[sandboxId] = count;
+            WindowCountChanged?.Invoke(sandboxId, count);
+        }
+
+        public void EmitSessionDisconnected(string sandboxId, int disconnectReason = 0, int extendedDisconnectReason = 0)
+        {
+            _trackedWindows.Remove(sandboxId);
+            SessionDisconnected?.Invoke(sandboxId, disconnectReason, extendedDisconnectReason);
+        }
+
+        public void EmitSessionError(string sandboxId, string message)
+        {
+            SessionError?.Invoke(sandboxId, message);
+        }
+
+        public void Dispose()
+        {
+            _ = WindowCountChanged;
+            _ = SessionError;
+            _ = SessionDisconnected;
+        }
+    }
+
+    private const string ReviewSandboxId = "sbx-review-lab";
+    private const string TriageSandboxId = "sbx-malware-triage";
+    private const string DevSandboxId = "sbx-dev-workspace";
+    private const string CleanTemplateId = "tpl-clean-system";
+    private const string DevTemplateId = "tpl-dev-tools";
+
+    private readonly string _originalLanguage;
+
+    public AvaloniaHeadlessUiIntegrationTests()
+    {
+        _originalLanguage = SandvisorLocalizer.ConfiguredLanguage;
+    }
+
+    [AvaloniaFact]
+    public async Task MainWindowNavigatesAllFourSectionsDeduplicatesTemplatesAndOpensIntegratedNetworkTab()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        var backend = new RecordingBackendClient(CreateSeedState("en-US"), CreateSeedRunning());
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // Default landing view is Home with side-by-side drop composer and zero duplicate Clean System entries.
+            Assert.Equal(NavigationSection.Home, viewModel.CurrentSection);
+            Assert.True(viewModel.IsHomeSelected);
+            Assert.Equal(
+                1,
+                viewModel.TemplateOptions.Count(t => string.Equals(t.DisplayName, Loc.Instance.HomeEnvCleanSystem, StringComparison.OrdinalIgnoreCase)));
+
+            HomeView homeView = FindSingleDescendant<HomeView>(window);
+            SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
+            InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            BaseImagesView baseImagesView = FindSingleDescendant<BaseImagesView>(window);
+            TemplatesView templatesView = FindSingleDescendant<TemplatesView>(window);
+            ActivityView activityView = FindSingleDescendant<ActivityView>(window);
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+
+            Border? heroDropZone = homeView.FindControl<Border>("HeroDropZone");
+            Assert.NotNull(heroDropZone);
+            Assert.True(heroDropZone.IsVisible);
+            Assert.True(DragDrop.GetAllowDrop(heroDropZone));
+            Assert.True(heroDropZone.Bounds.Width > 0 && heroDropZone.Bounds.Height > 0);
+            double newModeComposerHeight = heroDropZone.Bounds.Height;
+
+            // Switch Home composer target to Existing and verify drop well heading updates AND height stays fixed.
+            viewModel.SetTargetExistingCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.IsTargetExisting);
+            Assert.Contains("7-Zip Review Lab", viewModel.HomeDropHeading, StringComparison.Ordinal);
+            Assert.True(viewModel.HasSelectedExistingSummary);
+            Assert.True(Math.Abs(heroDropZone.Bounds.Height - newModeComposerHeight) <= 2.0);
+
+            viewModel.SetTargetNewCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(Loc.Instance.HomeDropTitle, viewModel.HomeDropHeading);
+
+            // Clicking Custom network on Home opens real configuration dialog and applies custom NAT/Bridge config.
+            await viewModel.SetNetworkCustomCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(viewModel.IsCustomNetworkDialogOpen);
+            viewModel.CustomNetworkDialog.SelectBridgeCommand.Execute(null);
+            viewModel.CustomNetworkDialog.ApplyCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.IsCustomNetworkDialogOpen);
+            Assert.True(viewModel.IsNetworkCustom);
+            Assert.Equal(NetworkIsolationMode.Transparent, viewModel.SelectedNetworkMode);
+
+            // Verify all 7 top-level views toggle visibility cleanly.
+            UserControl[] allViews = [homeView, sandboxesView, inspectorView, baseImagesView, templatesView, activityView, settingsView];
+            (NavigationSection Section, Action Navigate, UserControl ActiveView)[] transitions =
+            [
+                (NavigationSection.Home, () => viewModel.NavigateHomeCommand.Execute(null), homeView),
+                (NavigationSection.Sandboxes, () => viewModel.NavigateSandboxesCommand.Execute(null), sandboxesView),
+                (NavigationSection.Inspector, () => viewModel.NavigateInspectorCommand.Execute(null), inspectorView),
+                (NavigationSection.BaseImages, () => viewModel.NavigateBaseImagesCommand.Execute(null), baseImagesView),
+                (NavigationSection.Templates, () => viewModel.NavigateTemplatesCommand.Execute(null), templatesView),
+                (NavigationSection.Activity, () => viewModel.NavigateActivityCommand.Execute(null), activityView),
+                (NavigationSection.Settings, () => viewModel.NavigateSettingsCommand.Execute(null), settingsView),
+                (NavigationSection.Home, () => viewModel.NavigateHomeCommand.Execute(null), homeView),
+            ];
+
+            for (int i = 0; i < transitions.Length; i++)
+            {
+                (NavigationSection expectedSection, Action navigate, UserControl activeView) = transitions[i];
+                navigate();
+                PumpUi(window);
+
+                Assert.Equal(expectedSection, viewModel.CurrentSection);
+                Assert.True(activeView.IsVisible);
+                Assert.True(activeView.Bounds.Width > 0 && activeView.Bounds.Height > 0);
+
+                for (int j = 0; j < allViews.Length; j++)
+                {
+                    if (!ReferenceEquals(allViews[j], activeView))
+                    {
+                        Assert.False(allViews[j].IsVisible);
+                    }
+                }
+            }
+
+            // Integrated Network tab inside Sandboxes enumerates physical adapters when switched to Transparent.
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            viewModel.Sandboxes.SelectTabNetworkCommand.Execute(null);
+            await viewModel.Sandboxes.RefreshHostAdaptersCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.Sandboxes.IsTabNetwork);
+            Assert.Contains(backend.SentRequests, req => req.Command == IpcCommands.EnumerateHostAdapters);
+            Assert.Contains(viewModel.Sandboxes.HostAdapters, a => string.Equals(a.AdapterName, "Ethernet", StringComparison.Ordinal));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task LiveLanguageAndThemeSwitchingUpdateVisualTreeAndPersistSettings()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        var backend = new RecordingBackendClient(CreateSeedState("en-US"));
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            string englishHome = Loc.Instance.NavHome;
+            string englishDropTitle = Loc.Instance.HomeDropTitle;
+
+            TextBlock dropTitleBlock = window
+                .GetVisualDescendants()
+                .OfType<TextBlock>()
+                .First(tb => string.Equals(tb.Text, englishDropTitle, StringComparison.Ordinal));
+
+            // Switch live to zh-CN via Settings display language selector — triggers real-time auto-save immediately!
+            viewModel.Settings.SelectedLanguageOption = viewModel.Settings.LanguageOptions
+                .First(o => string.Equals(o.Code, SandvisorLocalizer.SimplifiedChineseLanguageCode, StringComparison.OrdinalIgnoreCase));
+            PumpUi(window);
+
+            Assert.Equal(SandvisorLocalizer.SimplifiedChineseLanguageCode, SandvisorLocalizer.EffectiveLanguage);
+            Assert.NotEqual(englishHome, Loc.Instance.NavHome);
+            Assert.NotEqual(englishDropTitle, Loc.Instance.HomeDropTitle);
+            Assert.Equal(Loc.Instance.HomeDropTitle, dropTitleBlock.Text);
+
+            // Structured Activity timeline entries re-translate live on language switch.
+            Assert.Contains(
+                viewModel.Activity.VisibleEntries,
+                e => string.Equals(e.Title, SandvisorLocalizer.Get("Activity.ServiceReady"), StringComparison.Ordinal));
+
+            // Switch to Dark theme — real-time auto-save persists both changes without any Save button!
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            List<IpcRequest> updateRequests = backend.SentRequests
+                .Where(r => r.Command == IpcCommands.UpdateSettings)
+                .ToList();
+            Assert.NotEmpty(updateRequests);
+            IpcRequest lastSaveReq = updateRequests[^1];
+            Assert.NotNull(lastSaveReq.Settings);
+            Assert.Equal("dark", lastSaveReq.Settings.UiTheme);
+            Assert.Equal(SandvisorLocalizer.SimplifiedChineseLanguageCode, lastSaveReq.Settings.UiLanguage);
+
+            // Switch back to English + Light cleanly and verify debounced slider auto-save persists cleanly.
+            viewModel.Settings.SelectedLanguageOption = viewModel.Settings.LanguageOptions
+                .First(o => string.Equals(o.Code, SandvisorLocalizer.EnglishLanguageCode, StringComparison.OrdinalIgnoreCase));
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            viewModel.Settings.ProcessExitGracePeriodSeconds = 60;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            Assert.Equal(SandvisorLocalizer.EnglishLanguageCode, SandvisorLocalizer.EffectiveLanguage);
+            Assert.Equal(englishDropTitle, dropTitleBlock.Text);
+            SandvisorGlobalSettings finalPersisted = backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings!;
+            Assert.Equal("light", finalPersisted.UiTheme);
+            Assert.Equal(60, finalPersisted.ProcessExitGracePeriodSeconds);
+
+            // Settings view must have zero explicit Save button (real-time auto-save only).
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+            Assert.DoesNotContain(
+                settingsView.GetVisualDescendants().OfType<Button>(),
+                b => string.Equals(b.Content as string, Loc.Instance.SettingsSave, StringComparison.Ordinal));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task DroppingHostInstalledAppOpensModalDialogOnBothHomeDropWellAndSandboxRow()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        var backend = new RecordingBackendClient(CreateSeedState("en-US"));
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            HomeView homeView = FindSingleDescendant<HomeView>(window);
+            Border? heroDropZone = homeView.FindControl<Border>("HeroDropZone");
+            Assert.NotNull(heroDropZone);
+
+            const string HostNotepadPath = @"C:\Windows\System32\notepad.exe";
+            SimulateHeadlessDrop(window, heroDropZone, HostNotepadPath);
+            PumpUi(window);
+
+            // F-05 opens clean Modal Dialog and blocks automatic launch.
+            Assert.True(viewModel.HasActiveDialog);
+            Assert.NotNull(viewModel.ActiveDialog);
+            Assert.Equal(ModalDialogKind.HostInstalledWarning, viewModel.ActiveDialog.Kind);
+            Assert.True(viewModel.HasHostInstallWarning);
+            Assert.DoesNotContain(backend.SentRequests, req => req.Command == IpcCommands.LaunchSandbox);
+
+            // Confirm "Run anyway" (Secondary button) dispatches forced launch & forwards LaunchCommand to RAIL.
+            await viewModel.ActiveDialog.ExecuteSecondaryCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.False(viewModel.HasActiveDialog);
+            IpcRequest firstLaunch = Assert.Single(backend.SentRequests, req => req.Command == IpcCommands.LaunchSandbox);
+            Assert.NotNull(firstLaunch.Launch);
+            Assert.True(firstLaunch.Launch.ForceHostInstalledRun);
+            Assert.Equal(HostNotepadPath, firstLaunch.Launch.TargetPath, StringComparer.OrdinalIgnoreCase);
+            RailLaunchCall railCall = Assert.Single(rail.LaunchCalls);
+            Assert.Equal(HostNotepadPath, railCall.GuestExecutablePath, StringComparer.OrdinalIgnoreCase);
+
+            // Dropping a host-installed executable onto an EXISTING sandbox row MUST ALSO trigger the F-05 modal dialog.
+            Border sandboxRow = homeView
+                .GetVisualDescendants()
+                .OfType<Border>()
+                .Single(border =>
+                    border.Classes.Contains("SandboxRow")
+                    && border.DataContext is HomeSandboxRowViewModel row
+                    && string.Equals(row.SandboxId, DevSandboxId, StringComparison.OrdinalIgnoreCase));
+
+            SimulateHeadlessDrop(window, sandboxRow, HostNotepadPath);
+            PumpUi(window);
+
+            Assert.True(viewModel.HasActiveDialog);
+            Assert.Equal(ModalDialogKind.HostInstalledWarning, viewModel.ActiveDialog!.Kind);
+
+            await viewModel.ActiveDialog.ExecuteSecondaryCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            List<IpcRequest> allLaunches = backend.SentRequests.Where(r => r.Command == IpcCommands.LaunchSandbox).ToList();
+            Assert.Equal(2, allLaunches.Count);
+            Assert.Equal(DevSandboxId, allLaunches[1].Launch!.SandboxId);
+            Assert.True(allLaunches[1].Launch!.ForceHostInstalledRun);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task NewSandboxWizardCreatesAndLaunchesConfiguredSandbox()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        var backend = new RecordingBackendClient(CreateSeedState("en-US"));
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            viewModel.OpenNewSandboxWizardCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.IsWizardOpen);
+            Assert.True(viewModel.NewSandboxWizard.IsStep1);
+
+            viewModel.NewSandboxWizard.Name = "7-Zip Testing";
+            viewModel.NewSandboxWizard.SelectKeepDataCommand.Execute(null);
+            viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.NewSandboxWizard.IsStep2);
+            viewModel.NewSandboxWizard.SelectNetworkModeCommand.Execute("StandardNat");
+            viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.NewSandboxWizard.IsStep3);
+            viewModel.NewSandboxWizard.SelectBalancedProfileCommand.Execute(null);
+            WizardHardwareSpec expectedSpec = viewModel.NewSandboxWizard.BalancedSpec;
+            await viewModel.NewSandboxWizard.CreateAndLaunchCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.False(viewModel.IsWizardOpen);
+            Assert.Equal(NavigationSection.Sandboxes, viewModel.CurrentSection);
+
+            IpcRequest saveReq = Assert.Single(backend.SentRequests, r => r.Command == IpcCommands.SaveSandbox);
+            Assert.NotNull(saveReq.Profile);
+            Assert.Equal("7-Zip Testing", saveReq.Profile.Name);
+            Assert.Equal(LifecycleMode.Persistent, saveReq.Profile.LifecycleMode);
+            Assert.Equal(NetworkIsolationMode.StandardNat, saveReq.Profile.Network.Mode);
+            Assert.Equal(expectedSpec.ProcessorCount, saveReq.Profile.Resources.ProcessorCount);
+            Assert.Equal(expectedSpec.MemoryGb * 1024, saveReq.Profile.Resources.MemoryLimitMb);
+            Assert.Equal(GpuMode.Default, saveReq.Profile.Gpu.Mode);
+            Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.LaunchSandbox);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task FourSecondBackgroundRefreshPreservesPendingSandboxEditsAndAutoSaveShowsInlineRestartBanner()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        var backend = new RecordingBackendClient(CreateSeedState("en-US"), CreateSeedRunning())
+        {
+            ReturnRequiresRestartOnUpsert = true,
+        };
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            PumpUi(window);
+
+            SandboxesViewModel sb = viewModel.Sandboxes;
+            Assert.NotNull(sb.SelectedSandboxItem);
+
+            // Debounced edits (name + compute sliders) MUST survive 4s background polling while debounce timer is pending.
+            sb.EditName = "Edited Lab Live";
+            sb.EditProcessorCount = 8;
+            sb.EditMemoryLimitMb = 8192;
+
+            await viewModel.RefreshStateAsync();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.Equal("Edited Lab Live", sb.EditName);
+            Assert.Equal(8, sb.EditProcessorCount);
+            Assert.Equal(8192, sb.EditMemoryLimitMb);
+
+            // Immediate edits across Network & Folders auto-save right away and coalesce with pending edits.
+            sb.EditNetworkMode = NetworkIsolationMode.StandardNat;
+            sb.NewRuleDescription = "Local Proxy";
+            sb.NewRuleRemotePrefix = "192.168.1.10/32";
+            sb.NewRuleRemotePorts = "7890";
+            sb.AddWhitelistRuleCommand.Execute(null);
+
+            sb.NewShareHostPath = @"D:\Projects\Samples";
+            Assert.Equal(@"C:\SandvisorShares\Samples", sb.NewShareGuestMountPath);
+            sb.AddSharedFolderCommand.Execute(null);
+
+            await sb.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            Assert.Equal("Edited Lab Live", sb.EditName);
+            Assert.Equal(NetworkIsolationMode.StandardNat, sb.EditNetworkMode);
+            Assert.Contains(sb.EditWhitelistRules, r => r.Description == "Local Proxy");
+            Assert.Contains(sb.EditSharedFolders, f => f.GuestMountPath == @"C:\SandvisorShares\Samples");
+            Assert.Equal(8, sb.EditProcessorCount);
+            Assert.Equal(8192, sb.EditMemoryLimitMb);
+
+            // Auto-save with RequiresRestart shows non-blocking inline banner (NO modal popup!) and updates border color.
+            Assert.False(viewModel.HasActiveDialog);
+            Assert.True(sb.HasPendingRestartNotice);
+            Assert.True(sb.CanRestartSelectedNow);
+            Assert.Contains(rail.BorderColorUpdates, u => string.Equals(u.SandboxId, ReviewSandboxId, StringComparison.OrdinalIgnoreCase));
+
+            // Clicking inline "Restart now" dispatches RestartSandbox IPC and clears the banner.
+            await sb.RestartSelectedNowCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.RestartSandbox);
+            Assert.False(sb.HasPendingRestartNotice);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task HeadlessSkiaRendersAllFourViewsAndWizardInLightAndDarkWithoutErrors()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        string? outputDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        var backend = new RecordingBackendClient(CreateSeedState("en-US"), CreateSeedRunning());
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            (string ThemeTag, Action ApplyTheme)[] themes =
+            [
+                ("light", () => viewModel.Settings.SetThemeLightCommand.Execute(null)),
+                ("dark", () => viewModel.Settings.SetThemeDarkCommand.Execute(null)),
+            ];
+
+            foreach ((string themeTag, Action applyTheme) in themes)
+            {
+                applyTheme();
+                PumpUi(window);
+
+                viewModel.NavigateHomeCommand.Execute(null);
+                CaptureIfRequested(window, outputDir, $"home-{themeTag}.png");
+
+                viewModel.NavigateSandboxesCommand.Execute(null);
+                viewModel.Sandboxes.SelectTabNetworkCommand.Execute(null);
+                CaptureIfRequested(window, outputDir, $"sandboxes-network-{themeTag}.png");
+
+                viewModel.NavigateBaseImagesCommand.Execute(null);
+                CaptureIfRequested(window, outputDir, $"base-images-{themeTag}.png");
+
+                viewModel.NavigateTemplatesCommand.Execute(null);
+                CaptureIfRequested(window, outputDir, $"templates-{themeTag}.png");
+
+                viewModel.NavigateActivityCommand.Execute(null);
+                CaptureIfRequested(window, outputDir, $"activity-{themeTag}.png");
+
+                viewModel.NavigateSettingsCommand.Execute(null);
+                CaptureIfRequested(window, outputDir, $"settings-{themeTag}.png");
+
+                viewModel.NavigateHomeCommand.Execute(null);
+                viewModel.OpenNewSandboxWizardCommand.Execute(null);
+                CaptureIfRequested(window, outputDir, $"wizard-{themeTag}.png");
+                viewModel.NewSandboxWizard.CancelCommand.Execute(null);
+                PumpUi(window);
+            }
+
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            PumpUi(window);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [Fact]
+    public void RailWindowFilteringAndVirtualDesktopSizingExcludeHelperWindowsAndClampToEvenBounds()
+    {
+        const uint WsExToolWindow = 0x00000080;
+
+        Assert.False(SandboxBorderManager.IsTrackableAppWindow(nint.Zero));
+
+        // Known RDP RAIL shell helpers are always rejected regardless of geometry.
+        string[] helperTitles =
+        [
+            "Rdptray",
+            "Rdptray (Remote)",
+            "Program Manager",
+            "Program Manager (Remote)",
+            "RAIL_TRAYICON",
+            "Default IME",
+            "MSCTFIME UI",
+        ];
+
+        for (int i = 0; i < helperTitles.Length; i++)
+        {
+            Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(
+                helperTitles[i],
+                exStyle: 0,
+                left: 100,
+                top: 100,
+                right: 900,
+                bottom: 700));
+        }
+
+        // Zero-size, tiny, offscreen (-32000), empty (Remote) helper, and small/untitled tool windows are rejected.
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("App (Remote)", 0, 0, 0, 0, 0));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("App (Remote)", 0, 0, 0, 1, 1));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("App (Remote)", 0, 0, 0, 80, 40));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("App (Remote)", 0, -32000, -32000, -31000, -31000));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("(Remote)", 0, 0, 0, 140, 80));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("Tooltip", WsExToolWindow, 100, 100, 260, 180));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(string.Empty, WsExToolWindow, 100, 100, 500, 400));
+
+        // Large titled tool windows and normal application windows are accepted.
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+            "Find and Replace (Remote)",
+            WsExToolWindow,
+            200,
+            200,
+            560,
+            380));
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+            "Sublime Text Setup (Remote)",
+            0,
+            100,
+            100,
+            740,
+            580));
+
+        // Virtual desktop normalization clamps to [1024..8192] and forces even RDP dimensions.
+        Assert.Equal(new VirtualDesktopSize(3070, 1648), RailSessionManager.NormalizeVirtualDesktopSize(3070, 1648));
+        Assert.Equal(new VirtualDesktopSize(3070, 1648), RailSessionManager.NormalizeVirtualDesktopSize(3071, 1649));
+        Assert.Equal(new VirtualDesktopSize(1024, 1024), RailSessionManager.NormalizeVirtualDesktopSize(800, 600));
+        Assert.Equal(new VirtualDesktopSize(8192, 8192), RailSessionManager.NormalizeVirtualDesktopSize(10000, 9000));
+
+        VirtualDesktopSize liveSize = RailSessionManager.QueryVirtualDesktopSize();
+        Assert.InRange(liveSize.Width, 1024, 8192);
+        Assert.InRange(liveSize.Height, 1024, 8192);
+        Assert.Equal(0, liveSize.Width % 2);
+        Assert.Equal(0, liveSize.Height % 2);
+    }
+
+    [Fact]
+    public void GuestInteractiveWindowMonitorRecognizesExplorerFoldersMsixAppsAndMinimizedWindowsWhileExcludingShellChrome()
+    {
+        Assert.True(Sandvisor.GuestAgent.Services.GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "CabinetWClass",
+            title: "SandvisorUser",
+            processFileName: "explorer.exe",
+            exStyle: 0,
+            isVisible: true,
+            isMinimized: false,
+            isCloaked: false,
+            width: 960,
+            height: 640,
+            currentProcessId: 100,
+            windowProcessId: 200));
+
+        Assert.True(Sandvisor.GuestAgent.Services.GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "Notepad",
+            title: "notes.txt - Notepad",
+            processFileName: "Notepad.exe",
+            exStyle: 0,
+            isVisible: true,
+            isMinimized: false,
+            isCloaked: false,
+            width: 800,
+            height: 600,
+            currentProcessId: 100,
+            windowProcessId: 300));
+
+        Assert.True(Sandvisor.GuestAgent.Services.GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "CabinetWClass",
+            title: "Downloads",
+            processFileName: "explorer.exe",
+            exStyle: 0,
+            isVisible: true,
+            isMinimized: true,
+            isCloaked: true,
+            width: 0,
+            height: 0,
+            currentProcessId: 100,
+            windowProcessId: 200));
+
+        Assert.False(Sandvisor.GuestAgent.Services.GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "Progman",
+            title: "Program Manager",
+            processFileName: "explorer.exe",
+            exStyle: 0,
+            isVisible: true,
+            isMinimized: false,
+            isCloaked: false,
+            width: 1920,
+            height: 1080,
+            currentProcessId: 100,
+            windowProcessId: 200));
+
+        Assert.False(Sandvisor.GuestAgent.Services.GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "Shell_TrayWnd",
+            title: string.Empty,
+            processFileName: "explorer.exe",
+            exStyle: 0,
+            isVisible: true,
+            isMinimized: false,
+            isCloaked: false,
+            width: 1920,
+            height: 48,
+            currentProcessId: 100,
+            windowProcessId: 200));
+
+        Assert.False(Sandvisor.GuestAgent.Services.GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "Windows.UI.Core.CoreWindow",
+            title: "Search",
+            processFileName: "SearchHost.exe",
+            exStyle: 0,
+            isVisible: true,
+            isMinimized: false,
+            isCloaked: false,
+            width: 800,
+            height: 600,
+            currentProcessId: 100,
+            windowProcessId: 400));
+    }
+
+    [AvaloniaFact]
+    public async Task EphemeralRunningSandboxSynchronizesBetweenHomeSandboxesAndActivityTimeline()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        var backend = new RecordingBackendClient(CreateSeedState("en-US"));
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // Launch an ephemeral sandbox via Home drop well.
+            string tempFile = Path.Combine(Path.GetTempPath(), $"sv-test-{Guid.NewGuid():N}.txt");
+            await File.WriteAllTextAsync(tempFile, "hello");
+            try
+            {
+                await viewModel.HandleDroppedPathAsync(tempFile);
+                PumpUi(window);
+
+                // The running ephemeral sandbox must appear on Home, Home Existing dropdown, AND Sandboxes page.
+                Assert.Contains(viewModel.HomeSandboxes, r => r.LifecycleMode == LifecycleMode.Ephemeral && r.IsRunning);
+                Assert.Contains(viewModel.ExistingSandboxes, s => s.IsTemporaryEphemeral && s.IsRunning);
+                Assert.Contains(viewModel.Sandboxes.Sandboxes, s => s.IsTemporaryEphemeral && s.IsRunning);
+
+                // Activity timeline must show merged service + client events.
+                Assert.True(viewModel.Activity.HasEntries);
+                Assert.Contains(viewModel.Activity.VisibleEntries, e => e.Title.Contains("Sandvisor service ready", StringComparison.Ordinal));
+            }
+            finally
+            {
+                File.Delete(tempFile);
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [Fact]
+    public async Task OutOfProcessRailWireProtocolAndWorkerCommandLineRoundTripOverAuthenticatedPipe()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // Worker AUMID isolates taskbar grouping from Sandvisor.DesktopApp.
+        string workerAumid = ProcessAppUserModelId.BuildWorkerAppUserModelId("sbx review/lab");
+        Assert.Equal("Sandvisor.RailWorker.sbx_review_lab", workerAumid);
+        Assert.NotEqual(ProcessAppUserModelId.DesktopAppId, workerAumid);
+        Assert.DoesNotContain(' ', workerAumid);
+
+        string pipeName = OutOfProcessRailController.BuildWorkerPipeName();
+        string[] workerArgs =
+        [
+            RailWorkerHost.WorkerFlag,
+            RailWorkerHost.SandboxIdFlag,
+            ReviewSandboxId,
+            RailWorkerHost.PipeFlag,
+            pipeName,
+            RailWorkerHost.ParentPidFlag,
+            "4242",
+        ];
+
+        Assert.True(RailWorkerHost.IsWorkerCommandLine(workerArgs));
+        Assert.True(RailWorkerHost.TryParseCommandLine(workerArgs, out RailWorkerOptions parsed));
+        Assert.Equal(ReviewSandboxId, parsed.SandboxId);
+        Assert.Equal(pipeName, parsed.PipeName);
+        Assert.Equal(4242, parsed.ParentProcessId);
+        Assert.False(RailWorkerHost.IsWorkerCommandLine(["--attach", ReviewSandboxId]));
+        Assert.False(RailWorkerHost.TryParseCommandLine([RailWorkerHost.WorkerFlag], out _));
+
+        // Full-duplex SID-authenticated Named Pipe round-trip using source-generated RailWorkerJsonContext.
+        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        using NamedPipeServerStream serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+            pipeName,
+            currentUserSid,
+            maxNumberOfServerInstances: 1);
+
+        using var clientPipe = new NamedPipeClientStream(
+            ".",
+            pipeName,
+            PipeDirection.InOut,
+            PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Identification);
+
+        Task waitConnection = serverPipe.WaitForConnectionAsync(ct);
+        await clientPipe.ConnectAsync(5000, ct);
+        await waitConnection;
+
+        CallerIdentityInfo caller = PipeSecurityHelper.VerifyClientCaller(serverPipe, currentUserSid);
+        Assert.Equal(Environment.ProcessId, caller.ProcessId);
+
+        var sandbox = new RunningSandboxInfo(
+            SandboxId: ReviewSandboxId,
+            ComputeSystemId: "vm-rail-proto",
+            Name: "7-Zip Review Lab",
+            LifecycleMode: LifecycleMode.Persistent,
+            State: SandboxInstanceState.Running,
+            ActiveWindowCount: 0,
+            ActiveProcessCount: 1,
+            LocalRdpTunnelPort: 54321,
+            BorderAccentHex: "#0066CC",
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: "ZW5jcnlwdGVkLXNlY3JldA==",
+            StartedAtUtc: DateTimeOffset.UtcNow);
+
+        var initCmd = new RailWorkerCommand(
+            CommandId: "cmd-init",
+            Kind: RailWorkerCommandKinds.Init,
+            Sandbox: sandbox,
+            Redirection: new DeviceRedirectionSettings(Clipboard: ClipboardMode.HostToGuestOnly),
+            Launch: new GuestLaunchDescriptor(ExecutablePath: @"C:\Setup\sublime_setup.exe"));
+
+        var launchCmd = new RailWorkerCommand(
+            CommandId: "cmd-launch",
+            Kind: RailWorkerCommandKinds.Launch,
+            Launch: new GuestLaunchDescriptor(FilePath: @"C:\SandvisorShares\readme.txt"));
+
+        var borderCmd = new RailWorkerCommand(
+            CommandId: "cmd-border",
+            Kind: RailWorkerCommandKinds.UpdateBorder,
+            BorderAccentHex: "#0F766E",
+            SandboxLabel: "Updated Lab");
+
+        var disconnectCmd = new RailWorkerCommand(
+            CommandId: "cmd-disconnect",
+            Kind: RailWorkerCommandKinds.Disconnect);
+
+        await IpcFraming.SendAsync(serverPipe, initCmd, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+        RailWorkerCommand? receivedInit = await IpcFraming.ReceiveAsync(clientPipe, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+        Assert.NotNull(receivedInit);
+        Assert.Equal(RailWorkerCommandKinds.Init, receivedInit.Kind);
+        Assert.Equal(sandbox.ProtectedPasswordBase64, receivedInit.Sandbox?.ProtectedPasswordBase64);
+        Assert.Equal(@"C:\Setup\sublime_setup.exe", receivedInit.Launch?.ExecutablePath);
+
+        await IpcFraming.SendAsync(
+            clientPipe,
+            new RailWorkerEvent(RailWorkerEventKinds.CommandResult, ReviewSandboxId, CommandId: "cmd-init", Success: true),
+            RailWorkerJsonContext.Default.RailWorkerEvent,
+            ct);
+        await IpcFraming.SendAsync(
+            clientPipe,
+            new RailWorkerEvent(RailWorkerEventKinds.WindowCountChanged, ReviewSandboxId, WindowCount: 2),
+            RailWorkerJsonContext.Default.RailWorkerEvent,
+            ct);
+
+        RailWorkerEvent? initAck = await IpcFraming.ReceiveAsync(serverPipe, RailWorkerJsonContext.Default.RailWorkerEvent, ct);
+        RailWorkerEvent? countEvt = await IpcFraming.ReceiveAsync(serverPipe, RailWorkerJsonContext.Default.RailWorkerEvent, ct);
+        Assert.NotNull(initAck);
+        Assert.True(initAck.Success);
+        Assert.Equal("cmd-init", initAck.CommandId);
+        Assert.NotNull(countEvt);
+        Assert.Equal(RailWorkerEventKinds.WindowCountChanged, countEvt.Kind);
+        Assert.Equal(2, countEvt.WindowCount);
+
+        await IpcFraming.SendAsync(serverPipe, launchCmd, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+        await IpcFraming.SendAsync(serverPipe, borderCmd, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+        await IpcFraming.SendAsync(serverPipe, disconnectCmd, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+
+        RailWorkerCommand? receivedLaunch = await IpcFraming.ReceiveAsync(clientPipe, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+        RailWorkerCommand? receivedBorder = await IpcFraming.ReceiveAsync(clientPipe, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+        RailWorkerCommand? receivedDisconnect = await IpcFraming.ReceiveAsync(clientPipe, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+
+        Assert.Equal(@"C:\SandvisorShares\readme.txt", receivedLaunch?.Launch?.FilePath);
+        Assert.Equal("#0F766E", receivedBorder?.BorderAccentHex);
+        Assert.Equal("Updated Lab", receivedBorder?.SandboxLabel);
+        Assert.Equal(RailWorkerCommandKinds.Disconnect, receivedDisconnect?.Kind);
+    }
+
+    [AvaloniaFact]
+    public async Task FirstRunOnboardingWizardProgressesThroughBuildChecklistTemplateGuideAndSkipPersistence()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        // Fresh install: zero base images and OnboardingCompleted == false.
+        SandvisorStateDocument freshState = new(
+            SchemaVersion: 1,
+            Settings: new SandvisorGlobalSettings(
+                DataRootPath: SandvisorConstants.DefaultDataRoot,
+                UiLanguage: "en-US",
+                UiTheme: "light",
+                OnboardingCompleted: false),
+            BaseImages: [],
+            Templates: [],
+            Sandboxes: []);
+
+        var backend = new RecordingBackendClient(freshState);
+        backend.BuildProgressSequence.Enqueue(new BuildProgressInfo(
+            OperationId: "op-ob-1",
+            Stage: "Mounting Windows 11 ISO and verifying image",
+            PercentComplete: 15,
+            IsCompleted: false,
+            StageKey: "BuildStep.MountIso",
+            CompletedSteps: []));
+        backend.BuildProgressSequence.Enqueue(new BuildProgressInfo(
+            OperationId: "op-ob-1",
+            Stage: "Applying Windows 11 Pro system image (48%)",
+            PercentComplete: 48,
+            IsCompleted: false,
+            StageKey: "BuildStep.ApplyImage",
+            StageArgs: ["Windows 11 Pro", "48"],
+            CompletedSteps:
+            [
+                new BuildStepProgress("BuildStep.MountIsoDone", "Mounted Windows 11 ISO and verified image"),
+            ]));
+        backend.BuildProgressSequence.Enqueue(new BuildProgressInfo(
+            OperationId: "op-ob-1",
+            Stage: "Base OS image and Clean System template are ready",
+            PercentComplete: 100,
+            IsCompleted: true,
+            StageKey: "BuildStep.Ready",
+            CompletedSteps:
+            [
+                new BuildStepProgress("BuildStep.MountIsoDone", "Mounted Windows 11 ISO and verified image"),
+                new BuildStepProgress("BuildStep.ApplyImageDone", "Applied Windows 11 Pro system image", ["Windows 11 Pro"]),
+                new BuildStepProgress("BuildStep.SealAndTemplateDone", "Sealed base image and created Clean System template"),
+            ]));
+
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail);
+        viewModel.Onboarding.BuildPollInterval = TimeSpan.FromMilliseconds(20);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // First-run triggers full-canvas Onboarding inside exact same MainWindow (workspace hidden).
+            Assert.True(viewModel.IsOnboardingActive);
+            Assert.False(viewModel.IsWorkspaceVisible);
+            Assert.Equal(OnboardingStep.SelectIso, viewModel.Onboarding.CurrentStep);
+
+            OnboardingView onboardingView = FindSingleDescendant<OnboardingView>(window);
+            Assert.True(onboardingView.IsVisible);
+
+            // Step 1a -> Step 1b: Inspect ISO shows ONLY RAIL-supported editions (Pro & Enterprise, excluding Home) and auto-selects first.
+            await viewModel.Onboarding.InspectIsoAsync(@"D:\ISOs\Win11_25H2_x64.iso");
+            PumpUi(window);
+
+            Assert.Equal(OnboardingStep.PickEdition, viewModel.Onboarding.CurrentStep);
+            Assert.Equal(2, viewModel.Onboarding.IsoEditions.Count);
+            Assert.All(viewModel.Onboarding.IsoEditions, e => Assert.True(e.IsSupportedForRail));
+            Assert.NotNull(viewModel.Onboarding.SelectedEdition);
+            Assert.Equal(6, viewModel.Onboarding.SelectedEdition.ImageIndex);
+            Assert.True(viewModel.Onboarding.CanStartBuild);
+
+            // Verify progressive checklist invariant directly: ONLY completed steps + ONE active step (never future steps!).
+            viewModel.Onboarding.ApplyBuildProgress(new BuildProgressInfo(
+                OperationId: "op-check",
+                Stage: "Applying Windows 11 Pro system image (48%)",
+                PercentComplete: 48,
+                IsCompleted: false,
+                StageKey: "BuildStep.ApplyImage",
+                StageArgs: ["Windows 11 Pro", "48"],
+                CompletedSteps:
+                [
+                    new BuildStepProgress("BuildStep.MountIsoDone", "Mounted Windows 11 ISO and verified image"),
+                ]));
+            Assert.Equal(2, viewModel.Onboarding.BuildSteps.Count);
+            Assert.True(viewModel.Onboarding.BuildSteps[0].IsCompleted);
+            Assert.True(viewModel.Onboarding.BuildSteps[1].IsActive);
+
+            // Verify live language switch dynamically re-translates progressive build steps.
+            string englishDoneStep = viewModel.Onboarding.BuildSteps[0].DisplayText;
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+            Assert.NotEqual(englishDoneStep, viewModel.Onboarding.BuildSteps[0].DisplayText);
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+
+            // Step 1b -> Step 2 (Building) -> automatic advance to Step 3 (TemplateGuide) when complete.
+            await viewModel.Onboarding.StartBuildCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.Equal(OnboardingStep.TemplateGuide, viewModel.Onboarding.CurrentStep);
+            Assert.True(viewModel.Onboarding.IsSeg1Done);
+            Assert.True(viewModel.Onboarding.IsSeg2Done);
+            Assert.True(viewModel.Onboarding.IsSeg3Active);
+            CaptureIfRequested(window, Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS"), "onboarding-step3.png");
+
+            // Step 3: Create custom template inline and advance to Step 4 (Ready).
+            viewModel.Onboarding.SelectCustomTemplateChoiceCommand.Execute(null);
+            viewModel.Onboarding.CustomTemplateName = "Office Review";
+            viewModel.Onboarding.CustomTemplateDescription = "PDF & Office tools";
+            await viewModel.Onboarding.ContinueFromTemplateStepCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.Equal(OnboardingStep.Ready, viewModel.Onboarding.CurrentStep);
+            Assert.Equal("Office Review", viewModel.Onboarding.SummaryDefaultTemplateName);
+            Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.CreateTemplate && r.CreateTemplate?.Name == "Office Review");
+
+            // Step 4 -> Finish seamlessly switches to Home (Target: New) and persists OnboardingCompleted = true.
+            await viewModel.Onboarding.FinishOnboardingCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.False(viewModel.IsOnboardingActive);
+            Assert.True(viewModel.IsWorkspaceVisible);
+            Assert.Equal(NavigationSection.Home, viewModel.CurrentSection);
+            Assert.Equal(HomeTargetMode.NewSandbox, viewModel.TargetMode);
+            Assert.Contains(
+                backend.SentRequests,
+                r => r.Command == IpcCommands.UpdateSettings && r.Settings?.OnboardingCompleted == true);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        // Verify Skip persists OnboardingCompleted = true and never re-enters onboarding on subsequent refreshes.
+        var skipBackend = new RecordingBackendClient(freshState);
+        using var skipRail = new RecordingRailSessionController();
+        using var skipVm = new MainViewModel(skipBackend, skipRail);
+
+        await skipVm.RefreshStateAsync();
+        Assert.True(skipVm.IsOnboardingActive);
+
+        await skipVm.Onboarding.SkipOnboardingCommand.ExecuteAsync(null);
+        Assert.False(skipVm.IsOnboardingActive);
+        Assert.Contains(
+            skipBackend.SentRequests,
+            r => r.Command == IpcCommands.UpdateSettings && r.Settings?.OnboardingCompleted == true);
+
+        await skipVm.RefreshStateAsync();
+        Assert.False(skipVm.IsOnboardingActive);
+    }
+
+    [AvaloniaFact]
+    public async Task ContextMenuRunFlagsSkipOnboardingAndLaunchWithRequestedLifecycleMode()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        SandvisorStateDocument freshState = new(
+            SchemaVersion: 1,
+            Settings: new SandvisorGlobalSettings(
+                DataRootPath: SandvisorConstants.DefaultDataRoot,
+                UiLanguage: "en-US",
+                UiTheme: "light",
+                OnboardingCompleted: false),
+            BaseImages: [],
+            Templates: [],
+            Sandboxes: []);
+
+        var backend = new RecordingBackendClient(freshState);
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+
+        string tempFile = Path.Combine(Path.GetTempPath(), $"sv-ctx-{Guid.NewGuid():N}.txt");
+        await File.WriteAllTextAsync(tempFile, "test");
+        try
+        {
+            viewModel.NotifyStartupActivationArgs(["--run-persistent", tempFile]);
+            await viewModel.RefreshStateAsync();
+            Assert.False(viewModel.IsOnboardingActive);
+
+            await viewModel.HandleStartupArgumentsAsync(["--run-persistent", tempFile]);
+
+            IpcRequest launchReq = Assert.Single(backend.SentRequests, r => r.Command == IpcCommands.LaunchSandbox);
+            Assert.NotNull(launchReq.Launch);
+            Assert.Equal(LifecycleMode.Persistent, launchReq.Launch.LifecycleMode);
+            Assert.Equal(tempFile, launchReq.Launch.TargetPath, StringComparer.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            File.Delete(tempFile);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task UxV130HomePureLaunchViewMaintenanceExclusionTemplateFilterAndLiveSidebarStatus()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        SandvisorStateDocument baseSeed = CreateSeedState("zh-CN");
+        var draftTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-draft-01",
+            Name: "未锁定开发模板",
+            Description: "Draft template",
+            BaseImageId: baseSeed.BaseImages[0].Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-draft-01.vhdx",
+            InstalledSoftware: [],
+            IsSealedReadOnly: false,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now);
+
+        SoftwareTemplateRecord devTemplate = baseSeed.Templates[1];
+        SandvisorStateDocument state = baseSeed with
+        {
+            Templates = [baseSeed.Templates[0], devTemplate, draftTemplate],
+        };
+
+        RunningSandboxInfo runningReview = CreateSeedRunning()[0];
+        var runningMaintenance = new RunningSandboxInfo(
+            SandboxId: $"maint-{devTemplate.Id}",
+            ComputeSystemId: "vm-maint-01",
+            Name: $"{devTemplate.Name} (Editor)",
+            LifecycleMode: LifecycleMode.Persistent,
+            State: SandboxInstanceState.Maintenance,
+            ActiveWindowCount: 1,
+            ActiveProcessCount: 1,
+            LocalRdpTunnelPort: 53399,
+            BorderAccentHex: "#FF9F0A",
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            StartedAtUtc: now,
+            UseFullDesktopRdp: true,
+            NetworkMode: NetworkIsolationMode.InternetOnly,
+            MaintenanceTemplateId: devTemplate.Id);
+
+        var launchGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool gateNextLaunch = true;
+        var backend = new RecordingBackendClient(state, [runningReview, runningMaintenance])
+        {
+            CustomHandler = async (request, ct) =>
+            {
+                if (request.Command == IpcCommands.LaunchSandbox && gateNextLaunch)
+                {
+                    gateNextLaunch = false;
+                    await launchGate.Task.WaitAsync(ct);
+                    return new IpcResponse(request.RequestId, true, LaunchedSandbox: runningReview);
+                }
+
+                return null;
+            },
+        };
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail)
+        {
+            HomeLaunchResetDelayMs = 0,
+            ActivationBatchDelayMs = 25,
+        };
+
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. Home must exclude Template Maintenance sessions from HomeSandboxes.
+            Assert.DoesNotContain(viewModel.HomeSandboxes, r => r.SandboxId == runningMaintenance.SandboxId);
+            Assert.Contains(viewModel.HomeSandboxes, r => r.SandboxId == runningReview.SandboxId);
+
+            // 2. All sandbox template pickers must strictly exclude unsealed draft templates.
+            Assert.DoesNotContain(viewModel.TemplateOptions, o => o.TemplateId == draftTemplate.Id);
+            Assert.DoesNotContain(viewModel.Sandboxes.TemplateOptions, o => o.TemplateId == draftTemplate.Id);
+            Assert.DoesNotContain(viewModel.Settings.TemplateOptions, o => o.TemplateId == draftTemplate.Id);
+
+            // 3. Clean 3-column Templates view: no revision badges, no top hint banner, Clone workflow verified.
+            TemplateItemViewModel cleanRow = Assert.Single(viewModel.Library.Templates, t => t.Id == CleanTemplateId);
+            Assert.Equal(2, cleanRow.DependentSandboxCount);
+            Assert.Equal(1, cleanRow.RunningSandboxCount);
+            Assert.False(cleanRow.CanEdit);
+            Assert.False(cleanRow.CanDelete);
+            Assert.True(cleanRow.CanClone);
+            Assert.False(cleanRow.CanSeal);
+            Assert.Equal(cleanRow.BaseImageName, cleanRow.SubtitleText);
+            Assert.Equal(Loc.Instance.LibraryTemplateEditBlockedTooltip, cleanRow.EditTooltip);
+            Assert.Equal(Loc.Instance.LibraryTemplateDeleteBlockedTooltip, cleanRow.DeleteTooltip);
+
+            TemplateItemViewModel draftRow = Assert.Single(viewModel.Library.Templates, t => t.Id == draftTemplate.Id);
+            Assert.True(draftRow.IsDraft);
+            Assert.True(draftRow.CanSeal);
+            Assert.True(draftRow.CanEdit);
+            Assert.True(draftRow.CanDelete);
+            Assert.False(draftRow.CanClone);
+            Assert.True(draftRow.IsDotWarn);
+            Assert.DoesNotContain('·', draftRow.SubtitleText);
+
+            TemplateItemViewModel editingRow = Assert.Single(viewModel.Library.Templates, t => t.Id == devTemplate.Id);
+            Assert.True(editingRow.IsMaintenanceOpen);
+            Assert.True(editingRow.IsPulsing);
+            Assert.True(editingRow.CanSeal);
+            Assert.False(editingRow.CanClone);
+
+            // 4. Pure single-line transparent Sidebar status reflects active operation and jumps to Templates.
+            Assert.True(viewModel.IsSidebarStatusBusy);
+            Assert.Equal(Loc.Instance.SidebarBusyEditingTemplate, viewModel.StandbyStatusText);
+            Button? sidebarStatusButton = window.FindControl<Button>("SidebarStatusButton");
+            Assert.NotNull(sidebarStatusButton);
+            List<TextBlock> visibleSidebarTextBlocks = sidebarStatusButton
+                .GetVisualDescendants()
+                .OfType<TextBlock>()
+                .Where(tb => tb.IsVisible)
+                .ToList();
+            Assert.Single(visibleSidebarTextBlocks);
+            Assert.Equal(Loc.Instance.SidebarBusyEditingTemplate, visibleSidebarTextBlocks[0].Text);
+
+            viewModel.JumpToActiveSidebarOperationCommand.Execute(null);
+            Assert.Equal(NavigationSection.Templates, viewModel.CurrentSection);
+            PumpUi(window);
+
+            // Templates view has NO top hint subtitle banner — only the header row, collapsible create panel, and 3-column table.
+            TemplatesView templatesView = FindSingleDescendant<TemplatesView>(window);
+            Assert.Contains(
+                templatesView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => string.Equals(tb.Text, Loc.Instance.LibraryColName, StringComparison.Ordinal));
+            Assert.Contains(
+                templatesView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => string.Equals(tb.Text, Loc.Instance.LibraryColStatus, StringComparison.Ordinal));
+            Assert.Contains(
+                templatesView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => string.Equals(tb.Text, Loc.Instance.LibraryColActions, StringComparison.Ordinal));
+
+            CaptureIfRequested(window, screenshotDir, "v132-templates-light.png");
+
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "v132-templates-dark.png");
+
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            // Clone sealed template sends IpcCommands.CloneTemplate and adds cloned draft to Templates.
+            await viewModel.Library.CloneTemplateCommand.ExecuteAsync(cleanRow);
+            PumpUi(window);
+            IpcRequest cloneReq = Assert.Single(backend.SentRequests, r => r.Command == IpcCommands.CloneTemplate);
+            Assert.Equal(CleanTemplateId, cloneReq.TemplateId);
+            Assert.Contains(viewModel.Library.Templates, t => t.Id.StartsWith("tpl-clone-", StringComparison.OrdinalIgnoreCase));
+
+            // 5. Activity category icon mapping across all 6 categories + icon-led Activity screenshot.
+            (ActivityCategory Category, IconKind ExpectedIcon)[] expectedIcons =
+            [
+                (ActivityCategory.Image, IconKind.Disc),
+                (ActivityCategory.Sandbox, IconKind.Box),
+                (ActivityCategory.Template, IconKind.Layers),
+                (ActivityCategory.Network, IconKind.Globe),
+                (ActivityCategory.Standby, IconKind.Zap),
+                (ActivityCategory.System, IconKind.Settings),
+            ];
+            foreach ((ActivityCategory category, IconKind expectedIcon) in expectedIcons)
+            {
+                var item = new ActivityTimelineItemViewModel(
+                    sortKey: 1,
+                    timestampUtc: now,
+                    category: category,
+                    severity: ActivitySeverity.Info,
+                    title: "Test",
+                    detail: null,
+                    targetId: null,
+                    isInProgress: false);
+                Assert.Equal(expectedIcon, item.CategoryIcon);
+            }
+
+            viewModel.NavigateActivityCommand.Execute(null);
+            await viewModel.Activity.RefreshFromServiceAsync();
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "v132-activity-light.png");
+
+            // 5b. Base Images 3-column table, dependent template delete guard, and Import ISO modal toggle.
+            viewModel.NavigateBaseImagesCommand.Execute(null);
+            PumpUi(window);
+            BaseImageItemViewModel seedImage = Assert.Single(viewModel.Library.BaseImages);
+            Assert.Equal("4", seedImage.DependentTemplateCountText);
+            Assert.True(seedImage.HasDependentTemplates);
+            Assert.False(seedImage.CanDelete);
+            Assert.Equal(seedImage.EditionName, seedImage.SubtitleText);
+            Assert.False(viewModel.Library.IsImportIsoOpen);
+            CaptureIfRequested(window, screenshotDir, "v133-base-images-light.png");
+
+            viewModel.Library.ToggleImportIsoPanelCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Library.IsImportIsoOpen);
+            viewModel.Library.CloseImportIsoPanelCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.Library.IsImportIsoOpen);
+
+            // Responsive maximized viewport check (1920x1080) across Base Images, Sandboxes, and Home.
+            window.Width = 1920;
+            window.Height = 1080;
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "v133-base-images-maximized.png");
+
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "v133-sandboxes-maximized.png");
+
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "v133-home-maximized.png");
+
+            window.Width = 1160;
+            window.Height = 700;
+            PumpUi(window);
+
+            // 6. Settings DefaultDropLocation (downloads <-> desktop) real-time auto-save + screenshot.
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Settings.IsDropLocationDownloads);
+            Assert.False(viewModel.Settings.IsDropLocationDesktop);
+
+            viewModel.Settings.SetDropLocationDesktopCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Settings.IsDropLocationDesktop);
+            Assert.Equal(
+                "desktop",
+                backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings?.DefaultDropLocation);
+
+            viewModel.Settings.SetDropLocationDownloadsCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Settings.IsDropLocationDownloads);
+            Assert.Equal(
+                "downloads",
+                backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings?.DefaultDropLocation);
+            CaptureIfRequested(window, screenshotDir, "v132-settings-light.png");
+
+            // 7. Home view + dimmed stopping row + pure-status launch view.
+            viewModel.NavigateHomeCommand.Execute(null);
+            viewModel.Sandboxes.SetSandboxBusy(runningReview.SandboxId, SandboxBusyAction.Stopping);
+            PumpUi(window);
+            HomeSandboxRowViewModel reviewHomeRow = Assert.Single(viewModel.HomeSandboxes, r => r.SandboxId == runningReview.SandboxId);
+            Assert.True(reviewHomeRow.IsDimmed);
+            Assert.True(reviewHomeRow.IsBusy);
+            viewModel.Sandboxes.SetSandboxBusy(runningReview.SandboxId, SandboxBusyAction.None);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "v132-home-light.png");
+
+            string tempFile = Path.Combine(Path.GetTempPath(), $"sandvisor-v132-{Guid.NewGuid():N}.txt");
+            await File.WriteAllTextAsync(tempFile, "v1.3.2 launch test");
+            try
+            {
+                Task launchTask = viewModel.HandleDroppedPathAsync(tempFile);
+                PumpUi(window);
+
+                Assert.True(viewModel.IsHomeLaunching);
+                Assert.False(viewModel.IsHomeIdle);
+                Assert.Single(viewModel.HomeLaunchSteps);
+                Assert.True(viewModel.HomeLaunchSteps[0].IsActive);
+                Assert.Equal(Loc.Instance.SidebarBusyLaunching, viewModel.StandbyStatusText);
+
+                launchGate.SetResult(true);
+                await launchTask;
+                PumpUi(window);
+
+                Assert.False(viewModel.IsHomeLaunching);
+                Assert.True(viewModel.IsHomeIdle);
+                Assert.Empty(viewModel.HomeLaunchSteps);
+            }
+            finally
+            {
+                File.Delete(tempFile);
+            }
+
+            // 8. Multi-file Explorer context menu batching: 3 concurrent --run-ephemeral invocations coalesce into ONE LaunchSandbox IPC request.
+            string batchFile1 = Path.Combine(Path.GetTempPath(), $"sv-batch-1-{Guid.NewGuid():N}.txt");
+            string batchFile2 = Path.Combine(Path.GetTempPath(), $"sv-batch-2-{Guid.NewGuid():N}.txt");
+            string batchFile3 = Path.Combine(Path.GetTempPath(), $"sv-batch-3-{Guid.NewGuid():N}.txt");
+            await File.WriteAllTextAsync(batchFile1, "1");
+            await File.WriteAllTextAsync(batchFile2, "2");
+            await File.WriteAllTextAsync(batchFile3, "3");
+            try
+            {
+                int launchesBefore = backend.SentRequests.Count(r => r.Command == IpcCommands.LaunchSandbox);
+                await Task.WhenAll(
+                    viewModel.HandleStartupArgumentsAsync(["--run-ephemeral", batchFile1]),
+                    viewModel.HandleStartupArgumentsAsync(["--run-ephemeral", batchFile2]),
+                    viewModel.HandleStartupArgumentsAsync(["--run-ephemeral", batchFile3]));
+
+                List<IpcRequest> batchLaunches = backend.SentRequests
+                    .Where(r => r.Command == IpcCommands.LaunchSandbox)
+                    .Skip(launchesBefore)
+                    .ToList();
+                IpcRequest coalesced = Assert.Single(batchLaunches);
+                Assert.NotNull(coalesced.Launch);
+                Assert.Equal(LifecycleMode.Ephemeral, coalesced.Launch.LifecycleMode);
+                Assert.Equal(batchFile1, coalesced.Launch.TargetPath, StringComparer.OrdinalIgnoreCase);
+                Assert.NotNull(coalesced.Launch.AdditionalTargetPaths);
+                Assert.Equal(2, coalesced.Launch.AdditionalTargetPaths.Count);
+                Assert.Contains(coalesced.Launch.AdditionalTargetPaths, p => string.Equals(p, batchFile2, StringComparison.OrdinalIgnoreCase));
+                Assert.Contains(coalesced.Launch.AdditionalTargetPaths, p => string.Equals(p, batchFile3, StringComparison.OrdinalIgnoreCase));
+            }
+            finally
+            {
+                File.Delete(batchFile1);
+                File.Delete(batchFile2);
+                File.Delete(batchFile3);
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task V134WizardDynamicProfilesModalsStateLocksSettingsCustomNetworkAndScreenshots()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        // 1. Dynamic hardware profile math across representative host specifications (GPU ON for all 3).
+        var (light8, bal8, perf8) = NewSandboxWizardViewModel.ComputeDynamicProfiles(hostCores: 8, hostRamGb: 16);
+        Assert.Equal(new WizardHardwareSpec(2, 2, GpuMode.Default), light8);
+        Assert.Equal(new WizardHardwareSpec(4, 4, GpuMode.Default), bal8);
+        Assert.Equal(new WizardHardwareSpec(6, 8, GpuMode.Default), perf8);
+
+        var (light16, bal16, perf16) = NewSandboxWizardViewModel.ComputeDynamicProfiles(hostCores: 16, hostRamGb: 32);
+        Assert.Equal(new WizardHardwareSpec(4, 4, GpuMode.Default), light16);
+        Assert.Equal(new WizardHardwareSpec(8, 8, GpuMode.Default), bal16);
+        Assert.Equal(new WizardHardwareSpec(12, 16, GpuMode.Default), perf16);
+
+        var (light32, bal32, perf32) = NewSandboxWizardViewModel.ComputeDynamicProfiles(hostCores: 32, hostRamGb: 64);
+        Assert.Equal(new WizardHardwareSpec(4, 4, GpuMode.Default), light32);
+        Assert.Equal(new WizardHardwareSpec(8, 8, GpuMode.Default), bal32);
+        Assert.Equal(new WizardHardwareSpec(16, 16, GpuMode.Default), perf32);
+
+        // 2. Seed state with custom defaults so Home initial default sync is verified end-to-end.
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        SandvisorStateDocument baseSeed = CreateSeedState("zh-CN");
+        var customNetDefault = new NetworkProfileConfig(
+            Mode: NetworkIsolationMode.StandardNat,
+            WhitelistRules: [new NetworkWhitelistRule("wl-def", "Default LAN", "10.0.0.0/24", "ANY", "443")]);
+
+        var standaloneDraft = new SoftwareTemplateRecord(
+            Id: "tpl-reopen-test",
+            Name: "办公软件模板",
+            Description: "Standalone template under edit",
+            BaseImageId: baseSeed.BaseImages[0].Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-reopen-test.vhdx",
+            InstalledSoftware: [],
+            IsSealedReadOnly: false,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now);
+
+        SandvisorStateDocument state = baseSeed with
+        {
+            Templates = [baseSeed.Templates[0], baseSeed.Templates[1], standaloneDraft],
+            Settings = baseSeed.Settings with
+            {
+                DefaultLifecycleMode = LifecycleMode.Persistent,
+                DefaultNetworkMode = NetworkIsolationMode.StandardNat,
+                DefaultCustomNetworkProfile = customNetDefault,
+                DefaultTemplateId = DevTemplateId,
+            },
+        };
+
+        var runningReviewNoSave = CreateSeedRunning()[0] with { CanSaveState = false };
+        var runningTriage = CreateSeedRunning()[1];
+        var runningTransientEphemeral = new RunningSandboxInfo(
+            SandboxId: "eph-temp-99",
+            ComputeSystemId: "vm-eph-99",
+            Name: "sample.exe",
+            LifecycleMode: LifecycleMode.Ephemeral,
+            State: SandboxInstanceState.Running,
+            ActiveWindowCount: 1,
+            ActiveProcessCount: 1,
+            LocalRdpTunnelPort: 54099,
+            BorderAccentHex: "#0066CC",
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: null,
+            StartedAtUtc: now,
+            NetworkMode: NetworkIsolationMode.InternetOnly,
+            TemplateId: DevTemplateId,
+            CanSaveState: false);
+        var runningStandaloneMaint = new RunningSandboxInfo(
+            SandboxId: $"maint-{standaloneDraft.Id}",
+            ComputeSystemId: "vm-maint-standalone",
+            Name: $"{standaloneDraft.Name} (Editor)",
+            LifecycleMode: LifecycleMode.Persistent,
+            State: SandboxInstanceState.Maintenance,
+            ActiveWindowCount: 1,
+            ActiveProcessCount: 1,
+            LocalRdpTunnelPort: 54088,
+            BorderAccentHex: "#FF9F0A",
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: null,
+            StartedAtUtc: now,
+            UseFullDesktopRdp: true,
+            MaintenanceTemplateId: standaloneDraft.Id);
+
+        bool failNextSettingsUpdate = false;
+        var backend = new RecordingBackendClient(
+            state,
+            [runningReviewNoSave, runningTriage, runningTransientEphemeral, runningStandaloneMaint])
+        {
+            CustomHandler = (request, _) =>
+            {
+                if (request.Command == IpcCommands.UpdateSettings && failNextSettingsUpdate)
+                {
+                    failNextSettingsUpdate = false;
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        request.RequestId,
+                        Success: false,
+                        ErrorMessage: "Simulated settings rejection"));
+                }
+
+                return Task.FromResult<IpcResponse?>(null);
+            },
+        };
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        int restoreWindowRequests = 0;
+        viewModel.RequestRestoreWindow += () => restoreWindowRequests++;
+
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 3. Home honored Settings defaults ONCE on initial refresh.
+            Assert.Equal(LifecycleMode.Persistent, viewModel.SelectedLifecycleMode);
+            Assert.Equal(NetworkIsolationMode.StandardNat, viewModel.SelectedNetworkMode);
+            Assert.Equal(DevTemplateId, viewModel.SelectedTemplateId);
+            Assert.Contains("NAT", viewModel.HomeCustomNetworkButtonLabel, StringComparison.Ordinal);
+
+            // Subsequent refresh MUST NOT overwrite user's live Home overrides.
+            viewModel.SetLifecycleEphemeralCommand.Execute(null);
+            viewModel.SetNetworkOfflineCommand.Execute(null);
+            await viewModel.RefreshStateAsync();
+            Assert.Equal(LifecycleMode.Ephemeral, viewModel.SelectedLifecycleMode);
+            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.SelectedNetworkMode);
+
+            // 4. Template Edit Re-attach: CanEdit == true while IsMaintenanceOpen == true when DependentSandboxCount == 0.
+            TemplateItemViewModel maintRow = Assert.Single(viewModel.Library.Templates, t => t.Id == standaloneDraft.Id);
+            Assert.True(maintRow.IsMaintenanceOpen);
+            Assert.Equal(0, maintRow.DependentSandboxCount);
+            Assert.True(maintRow.CanEdit);
+            Assert.Equal(Loc.Instance.LibraryTemplateReopenEditorTooltip, maintRow.EditTooltip);
+
+            // 5. Temporary ephemeral sandbox is counted on Templates (both dependent & running) and preserves TemplateId.
+            TemplateItemViewModel devRow = Assert.Single(viewModel.Library.Templates, t => t.Id == DevTemplateId);
+            Assert.Equal(2, devRow.DependentSandboxCount); // devSandbox + runningTransientEphemeral
+            Assert.Equal(1, devRow.RunningSandboxCount);
+            Assert.False(devRow.CanEdit);
+            Assert.False(devRow.CanDelete);
+
+            SandboxListItemViewModel transientItem = Assert.Single(
+                viewModel.Sandboxes.Sandboxes,
+                s => string.Equals(s.Id, runningTransientEphemeral.SandboxId, StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(DevTemplateId, transientItem.Profile.TemplateId);
+
+            // 6. SyncLiveBuildProgress sets IsBuilding while active, and resets cleanly when completed/null.
+            viewModel.Library.SyncLiveBuildProgress(new BuildProgressInfo(
+                OperationId: "op-live",
+                Stage: "Applying image",
+                PercentComplete: 42,
+                IsCompleted: false,
+                StageKey: "BuildStep.ApplyImage",
+                StageArgs: ["Windows 11 Pro", "42"]));
+            Assert.True(viewModel.Library.IsBuilding);
+            Assert.False(viewModel.Library.CanInspectIso);
+            Assert.True(viewModel.Library.HasBuildSteps);
+
+            viewModel.Library.SyncLiveBuildProgress(new BuildProgressInfo(
+                OperationId: "op-live",
+                Stage: "Done",
+                PercentComplete: 100,
+                IsCompleted: true));
+            Assert.False(viewModel.Library.IsBuilding);
+            Assert.True(viewModel.Library.CanInspectIso);
+            Assert.Equal(string.Empty, viewModel.Library.BuildProgressStage);
+            Assert.Empty(viewModel.Library.BuildSteps);
+
+            // 7. Sandboxes guards: CanSaveState == false blocks Hibernate; running blocks Snapshot/Compact.
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.IsSelectedSandboxRunning);
+            Assert.False(viewModel.Sandboxes.CanHibernateSelected);
+            Assert.Equal(Loc.Instance.SandboxesHibernateUnavailableTooltip, viewModel.Sandboxes.HibernateTooltip);
+            Assert.False(viewModel.Sandboxes.CanSnapshotSelected);
+            Assert.False(viewModel.Sandboxes.CanCompactSelected);
+
+            // Stopped persistent sandbox allows Snapshot & Compact.
+            viewModel.Sandboxes.SelectSandboxById(DevSandboxId);
+            PumpUi(window);
+            Assert.False(viewModel.Sandboxes.IsSelectedSandboxRunning);
+            Assert.True(viewModel.Sandboxes.CanSnapshotSelected);
+            Assert.True(viewModel.Sandboxes.CanCompactSelected);
+
+            // Ephemeral sandbox RequiresRestart shows quiet inline notice and MUST NOT offer "Restart now" or pop a modal.
+            backend.ReturnRequiresRestartOnUpsert = true;
+            viewModel.Sandboxes.SelectSandboxById(TriageSandboxId);
+            viewModel.Sandboxes.EditRedirectAudioOutput = !viewModel.Sandboxes.EditRedirectAudioOutput;
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.False(viewModel.HasActiveDialog);
+            Assert.True(viewModel.Sandboxes.HasPendingRestartNotice);
+            Assert.False(viewModel.Sandboxes.CanRestartSelectedNow);
+            backend.ReturnRequiresRestartOnUpsert = false;
+            PumpUi(window);
+
+            // Capture Sandboxes Folders & Devices tab showing rounded CheckBoxes.
+            viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
+            viewModel.Sandboxes.SelectTabFoldersCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "v134-sandboxes-checkboxes.png");
+
+            // 8. Wizard Step 3 screenshot: 3 dynamic cards + key-value summary list.
+            viewModel.NavigateHomeCommand.Execute(null);
+            viewModel.OpenNewSandboxWizardCommand.Execute(null);
+            viewModel.NewSandboxWizard.Name = "安全分析沙盒";
+            viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
+            viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
+            Assert.True(viewModel.NewSandboxWizard.IsStep3);
+            Assert.True(viewModel.NewSandboxWizard.IsBalancedProfile);
+            viewModel.NewSandboxWizard.SelectPerformanceProfileCommand.Execute(null);
+            Assert.True(viewModel.NewSandboxWizard.IsPerformanceProfile);
+            Assert.Equal("安全分析沙盒", viewModel.NewSandboxWizard.SummaryName);
+            Assert.Contains(
+                viewModel.NewSandboxWizard.PerformanceSpec.ProcessorCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                viewModel.NewSandboxWizard.SummaryResources,
+                StringComparison.Ordinal);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "v134-wizard-step3.png");
+            viewModel.NewSandboxWizard.CancelCommand.Execute(null);
+            PumpUi(window);
+
+            // 9. Create Template modal dialog overlay + screenshot.
+            viewModel.NavigateTemplatesCommand.Execute(null);
+            viewModel.Library.ToggleCreateTemplatePanelCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Library.IsCreateTemplateOpen);
+            Border? createTplBackdrop = window.FindControl<Border>("CreateTemplateBackdrop");
+            Assert.NotNull(createTplBackdrop);
+            Assert.True(createTplBackdrop.IsVisible);
+            CaptureIfRequested(window, screenshotDir, "v134-create-tpl-modal.png");
+            viewModel.Library.CloseCreateTemplatePanelCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.Library.IsCreateTemplateOpen);
+
+            // 10. Import ISO modal dialog overlay + inspect editions + screenshot + closes when build starts.
+            viewModel.NavigateBaseImagesCommand.Execute(null);
+            viewModel.Library.ToggleImportIsoPanelCommand.Execute(null);
+            viewModel.Library.IsoPath = @"D:\ISOs\Win11_25H2_x64.iso";
+            await viewModel.Library.InspectIsoCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(viewModel.Library.IsImportIsoOpen);
+            Assert.True(viewModel.Library.HasEditions);
+            Border? importIsoBackdrop = window.FindControl<Border>("ImportIsoBackdrop");
+            Assert.NotNull(importIsoBackdrop);
+            Assert.True(importIsoBackdrop.IsVisible);
+            CaptureIfRequested(window, screenshotDir, "v134-import-iso-modal.png");
+
+            IsoEditionItemViewModel proEdition = viewModel.Library.IsoEditions.First(e => e.IsSupportedForRail);
+            await viewModel.Library.BuildEditionCommand.ExecuteAsync(proEdition);
+            PumpUi(window);
+            Assert.False(viewModel.Library.IsImportIsoOpen);
+
+            // 11. Settings Custom Network dialog + auto-save + failure revert.
+            viewModel.NavigateSettingsCommand.Execute(null);
+            await viewModel.Settings.SetDefaultNetworkCustomCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(viewModel.IsCustomNetworkDialogOpen);
+            Assert.Equal("10.0.0.0/24", viewModel.CustomNetworkDialog.WhitelistPrefixText);
+
+            viewModel.CustomNetworkDialog.SelectBridgeCommand.Execute(null);
+            viewModel.CustomNetworkDialog.ApplyCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.IsCustomNetworkDialogOpen);
+            Assert.Equal(NetworkIsolationMode.Transparent, viewModel.Settings.DefaultNetworkMode);
+            Assert.Equal(NetworkIsolationMode.Transparent, viewModel.Settings.DefaultCustomNetworkProfile?.Mode);
+            SandvisorGlobalSettings persistedNet = backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings!;
+            Assert.Equal(NetworkIsolationMode.Transparent, persistedNet.DefaultNetworkMode);
+            Assert.Equal(NetworkIsolationMode.Transparent, persistedNet.DefaultCustomNetworkProfile?.Mode);
+
+            // Failure during auto-save MUST revert Settings properties cleanly back to last persisted state.
+            failNextSettingsUpdate = true;
+            viewModel.Settings.SetDefaultLifecycleEphemeralCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.Equal(LifecycleMode.Persistent, viewModel.Settings.DefaultLifecycleMode);
+            Assert.True(viewModel.HasActiveDialog);
+            Assert.True(restoreWindowRequests > 0);
+            viewModel.ActiveDialog!.ExecutePrimaryCommand.Execute(null);
+            PumpUi(window);
+
+            // 12. Tray restore keeps Normal WindowState and saved dimensions.
+            window.HideToTrayOnClose = true;
+            window.Width = 1160;
+            window.Height = 700;
+            PumpUi(window);
+            window.Close(); // Hides to tray instead of closing.
+            Assert.False(window.IsVisible);
+            window.RestoreFromTray();
+            PumpUi(window);
+            Assert.True(window.IsVisible);
+            Assert.Equal(WindowState.Normal, window.WindowState);
+            Assert.Equal(1160, window.Width);
+            Assert.Equal(700, window.Height);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task V136RealtimeSandboxesActivityDrawerDiagnosticsToastsSidebarTargetAndSupportedIsoOnly()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        SandvisorStateDocument seed = CreateSeedState("zh-CN");
+        var slowSaveGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool gateNextSandboxSave = false;
+
+        var backend = new RecordingBackendClient(seed, CreateSeedRunning())
+        {
+            CustomHandler = async (request, ct) =>
+            {
+                if (request.Command == IpcCommands.SaveSandbox && gateNextSandboxSave)
+                {
+                    gateNextSandboxSave = false;
+                    await slowSaveGate.Task.WaitAsync(ct);
+                }
+
+                return null;
+            },
+        };
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. Sidebar HasSidebarJumpTarget: false when idle ready, disabled, or offline; true when busy or missing base image.
+            Button? sidebarBtn = window.FindControl<Button>("SidebarStatusButton");
+            Border? sidebarStatic = window.FindControl<Border>("SidebarStatusStatic");
+            Assert.NotNull(sidebarBtn);
+            Assert.NotNull(sidebarStatic);
+
+            Assert.False(viewModel.HasSidebarJumpTarget);
+            Assert.True(viewModel.HasNoSidebarJumpTarget);
+            Assert.False(sidebarBtn.IsVisible);
+            Assert.True(sidebarStatic.IsVisible);
+
+            // Offline -> still non-interactive static display.
+            backend.IsServiceConnected = false;
+            PumpUi(window);
+            Assert.False(viewModel.HasSidebarJumpTarget);
+            Assert.True(sidebarStatic.IsVisible);
+            backend.IsServiceConnected = true;
+            PumpUi(window);
+
+            // Active operation -> clickable jump target becomes visible.
+            viewModel.Sandboxes.SetSandboxBusy(ReviewSandboxId, SandboxBusyAction.Starting);
+            PumpUi(window);
+            Assert.True(viewModel.HasSidebarJumpTarget);
+            Assert.True(sidebarBtn.IsVisible);
+            Assert.False(sidebarStatic.IsVisible);
+            viewModel.Sandboxes.SetSandboxBusy(ReviewSandboxId, SandboxBusyAction.None);
+            PumpUi(window);
+            Assert.False(viewModel.HasSidebarJumpTarget);
+
+            // 2. Toast default position = bottom-right + live 4-corner updates + persistence.
+            Assert.Equal("bottom-right", viewModel.Settings.SelectedToastPosition);
+            Assert.Equal(HorizontalAlignment.Right, viewModel.ToastHorizontalAlignment);
+            Assert.Equal(VerticalAlignment.Bottom, viewModel.ToastVerticalAlignment);
+            Assert.Equal(new Thickness(0, 0, 20, 20), viewModel.ToastMargin);
+
+            viewModel.Settings.SelectedToastPositionOption = viewModel.Settings.ToastPositionOptions.Single(o => o.Value == "top-left");
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.Equal(HorizontalAlignment.Left, viewModel.ToastHorizontalAlignment);
+            Assert.Equal(VerticalAlignment.Top, viewModel.ToastVerticalAlignment);
+            Assert.Equal(new Thickness(20, 58, 0, 0), viewModel.ToastMargin);
+            Assert.Equal("top-left", backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings?.ToastPosition);
+
+            viewModel.Settings.SelectedToastPositionOption = viewModel.Settings.ToastPositionOptions.Single(o => o.Value == "bottom-left");
+            PumpUi(window);
+            Assert.Equal(HorizontalAlignment.Left, viewModel.ToastHorizontalAlignment);
+            Assert.Equal(VerticalAlignment.Bottom, viewModel.ToastVerticalAlignment);
+
+            viewModel.Settings.SelectedToastPositionOption = viewModel.Settings.ToastPositionOptions.Single(o => o.Value == "top-right");
+            PumpUi(window);
+            Assert.Equal(HorizontalAlignment.Right, viewModel.ToastHorizontalAlignment);
+            Assert.Equal(VerticalAlignment.Top, viewModel.ToastVerticalAlignment);
+
+            viewModel.Settings.SelectedToastPositionOption = viewModel.Settings.ToastPositionOptions.Single(o => o.Value == "bottom-right");
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            // 3. Real-time Sandboxes: ZERO Save / Apply Network buttons, immediate + debounced auto-save, dim+spinner overlay, inline restart banner, template confirmation guard.
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
+            PumpUi(window);
+
+            SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
+            Assert.DoesNotContain(
+                sandboxesView.GetVisualDescendants().OfType<Button>(),
+                b => string.Equals(b.Content as string, Loc.Instance.SandboxesSaveChanges, StringComparison.Ordinal));
+            Assert.DoesNotContain(
+                sandboxesView.GetVisualDescendants().OfType<Button>(),
+                b => string.Equals(b.Content as string, Loc.Instance.NetworkApplyPolicy, StringComparison.Ordinal));
+
+            // Running sandbox disables template selector with clear tooltip.
+            Assert.False(viewModel.Sandboxes.CanEditSelectedTemplate);
+            Assert.Equal(Loc.Instance.SandboxesTemplateStopFirstTooltip, viewModel.Sandboxes.TemplateSelectorTooltip);
+
+            // Slow async save displays dim + spinner overlay, then clears cleanly and shows inline restart banner.
+            backend.ReturnRequiresRestartOnUpsert = true;
+            gateNextSandboxSave = true;
+            int saveCountBefore = backend.SentRequests.Count(r => r.Command == IpcCommands.SaveSandbox);
+            viewModel.Sandboxes.EditPinnedOnHome = !viewModel.Sandboxes.EditPinnedOnHome;
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.IsApplyingSettings);
+            Assert.False(string.IsNullOrWhiteSpace(viewModel.Sandboxes.ApplyingSettingsText));
+
+            slowSaveGate.SetResult(true);
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.Sandboxes.IsApplyingSettings);
+            Assert.Equal(saveCountBefore + 1, backend.SentRequests.Count(r => r.Command == IpcCommands.SaveSandbox));
+            Assert.True(viewModel.Sandboxes.HasPendingRestartNotice);
+            Assert.True(viewModel.Sandboxes.CanRestartSelectedNow);
+            Assert.False(viewModel.HasActiveDialog);
+            CaptureIfRequested(window, screenshotDir, "v136-sandboxes-realtime.png");
+            backend.ReturnRequiresRestartOnUpsert = false;
+
+            // Debounced slider auto-save on stopped persistent sandbox with 0 snapshots (DevSandboxId).
+            viewModel.Sandboxes.SelectSandboxById(DevSandboxId);
+            PumpUi(window);
+            Assert.False(viewModel.Sandboxes.HasPendingRestartNotice);
+            Assert.True(viewModel.Sandboxes.CanEditSelectedTemplate);
+
+            viewModel.Sandboxes.AutoSaveDebounceDelayMs = 40;
+            int sliderSavesBefore = backend.SentRequests.Count(r => r.Command == IpcCommands.SaveSandbox);
+            viewModel.Sandboxes.EditProcessorCount = 6;
+            viewModel.Sandboxes.EditMemoryLimitMb = 6144;
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+            IpcRequest sliderSave = backend.SentRequests.Last(r => r.Command == IpcCommands.SaveSandbox);
+            Assert.True(backend.SentRequests.Count(r => r.Command == IpcCommands.SaveSandbox) > sliderSavesBefore);
+            Assert.Equal(6, sliderSave.Profile?.Resources.ProcessorCount);
+            Assert.Equal(6144, sliderSave.Profile?.Resources.MemoryLimitMb);
+
+            // Destructive Template Switch Confirmation Guard: Cancel reverts, Confirm sends SaveSandbox.
+            TemplateOptionItem originalTpl = viewModel.Sandboxes.EditSelectedTemplate!;
+            TemplateOptionItem otherTpl = viewModel.Sandboxes.TemplateOptions.First(t => !string.Equals(t.TemplateId, originalTpl.TemplateId, StringComparison.OrdinalIgnoreCase));
+            int tplSavesBefore = backend.SentRequests.Count(r => r.Command == IpcCommands.SaveSandbox);
+
+            viewModel.Sandboxes.EditSelectedTemplate = otherTpl;
+            PumpUi(window);
+            Assert.True(viewModel.HasActiveDialog);
+            Assert.Equal(Loc.Instance.DialogSwitchTemplateTitle, viewModel.ActiveDialog!.Title);
+
+            // Cancel reverts cleanly without IPC.
+            viewModel.ActiveDialog.ExecuteCancelCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.HasActiveDialog);
+            Assert.Equal(originalTpl.TemplateId, viewModel.Sandboxes.EditSelectedTemplate?.TemplateId);
+            Assert.Equal(tplSavesBefore, backend.SentRequests.Count(r => r.Command == IpcCommands.SaveSandbox));
+
+            // Confirm applies template switch.
+            viewModel.Sandboxes.EditSelectedTemplate = otherTpl;
+            PumpUi(window);
+            Assert.True(viewModel.HasActiveDialog);
+            await viewModel.ActiveDialog!.ExecutePrimaryCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(viewModel.HasActiveDialog);
+            Assert.Equal(otherTpl.TemplateId, backend.SentRequests.Last(r => r.Command == IpcCommands.SaveSandbox).Profile?.TemplateId);
+
+            // 4. Activity right-side 1/3 detail drawer + DiagnosticTrace + Escape close + screenshot.
+            viewModel.Notifications.Clear();
+            viewModel.NavigateActivityCommand.Execute(null);
+            await viewModel.Activity.RefreshFromServiceAsync();
+            PumpUi(window);
+
+            ActivityTimelineItemViewModel traceEntry = viewModel.Activity.VisibleEntries.First(e => e.HasDiagnosticTrace);
+            viewModel.Activity.SelectEntryCommand.Execute(traceEntry);
+            PumpUi(window);
+
+            Assert.True(viewModel.Activity.HasSelectedEntry);
+            Assert.Same(traceEntry, viewModel.Activity.SelectedEntry);
+            Assert.True(traceEntry.IsSelected);
+            Assert.Contains("ComputeSystemId: standby-test", viewModel.Activity.FormatSelectedDetailForClipboard(), StringComparison.Ordinal);
+
+            ActivityView activityView = FindSingleDescendant<ActivityView>(window);
+            Border? drawer = activityView.FindControl<Border>("ActivityDetailDrawer");
+            Assert.NotNull(drawer);
+            Assert.True(drawer.IsVisible);
+            CaptureIfRequested(window, screenshotDir, "v136-activity-drawer.png");
+
+            // CopySelectedDetailCommand triggers toast.
+            await viewModel.Activity.CopySelectedDetailCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.Contains(viewModel.Notifications, n => string.Equals(n.Body, Loc.Instance.ActivityDetailCopiedToast, StringComparison.Ordinal));
+
+            // Escape closes detail drawer.
+            window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.False(viewModel.Activity.HasSelectedEntry);
+            Assert.False(drawer.IsVisible);
+
+            // 5. Settings bottom sections: LogLevel, ExportDiagnostics, About version, Animations toggle + screenshot.
+            viewModel.Notifications.Clear();
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.Settings.IsLogLevelStandard);
+            Assert.True(viewModel.Settings.EnableAnimations);
+            Assert.True(viewModel.EnableAnimations);
+            Assert.DoesNotContain("NoAnimations", window.Classes);
+            Assert.StartsWith("v", viewModel.Settings.AppVersionDisplay, StringComparison.Ordinal);
+
+            viewModel.Settings.SetLogLevelDebugCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            Assert.True(viewModel.Settings.IsLogLevelDebug);
+            Assert.Equal("debug", backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings?.LogLevel);
+
+            await viewModel.Settings.ExportDiagnosticsCommand.ExecuteAsync(null);
+            PumpUi(window);
+            IpcRequest exportReq = Assert.Single(backend.SentRequests, r => r.Command == IpcCommands.ExportDiagnostics);
+            Assert.NotNull(exportReq.Path);
+            Assert.EndsWith(".zip", exportReq.Path, StringComparison.OrdinalIgnoreCase);
+
+            viewModel.Settings.EnableAnimations = false;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.False(viewModel.EnableAnimations);
+            Assert.Contains("NoAnimations", window.Classes);
+            Assert.False(backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings?.EnableAnimations);
+
+            viewModel.Settings.EnableAnimations = true;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.DoesNotContain("NoAnimations", window.Classes);
+
+            // Scroll Settings to bottom to capture clean Logging & Diagnostics + About.
+            viewModel.Notifications.Clear();
+            ScrollViewer? stageScroll = window.FindControl<ScrollViewer>("StageScrollViewer");
+            Assert.NotNull(stageScroll);
+            stageScroll.Offset = new Vector(0, 1200);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "v136-settings-bottom.png");
+
+            // 6. Base Images build card has NO redundant "%" TextBlock, and Home-only ISO shows error dialog.
+            viewModel.NavigateBaseImagesCommand.Execute(null);
+            viewModel.Library.SyncLiveBuildProgress(new BuildProgressInfo(
+                OperationId: "op-no-pct",
+                Stage: "Completing first-boot Windows setup (this may take a few minutes)",
+                PercentComplete: 72,
+                IsCompleted: false,
+                StageKey: "BuildStep.Specialize",
+                CompletedSteps:
+                [
+                    new BuildStepProgress("BuildStep.MountIsoDone", "Mounted Windows 11 ISO"),
+                ]));
+            PumpUi(window);
+            BaseImagesView baseImagesView = FindSingleDescendant<BaseImagesView>(window);
+            Assert.DoesNotContain(
+                baseImagesView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text?.Trim(), "72%", StringComparison.Ordinal));
+            viewModel.Library.SyncLiveBuildProgress(null);
+
+            backend.CustomIsoEditions =
+            [
+                new IsoEditionInfo(1, "Windows 11 Home", 15L * 1024 * 1024 * 1024, IsSupportedForRail: false),
+            ];
+            viewModel.Library.IsoPath = @"D:\ISOs\Win11_HomeOnly.iso";
+            await viewModel.Library.InspectIsoCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.Empty(viewModel.Library.IsoEditions);
+            Assert.True(viewModel.HasActiveDialog);
+            Assert.Equal(Loc.Instance.LibraryIsoNoSupportedEditions, viewModel.ActiveDialog!.Message);
+            viewModel.ActiveDialog.ExecutePrimaryCommand.Execute(null);
+            PumpUi(window);
+
+            // 7. Onboarding Home-only ISO stays on Step 1a, and Step 2 build card has NO redundant percentage text.
+            viewModel.IsOnboardingActive = true;
+            viewModel.Onboarding.CurrentStep = OnboardingStep.SelectIso;
+            await viewModel.Onboarding.InspectIsoAsync(@"D:\ISOs\Win11_HomeOnly.iso");
+            PumpUi(window);
+            Assert.Equal(OnboardingStep.SelectIso, viewModel.Onboarding.CurrentStep);
+            Assert.Empty(viewModel.Onboarding.IsoEditions);
+            Assert.True(viewModel.HasActiveDialog);
+            Assert.Equal(Loc.Instance.LibraryIsoNoSupportedEditions, viewModel.ActiveDialog!.Message);
+            viewModel.ActiveDialog.ExecutePrimaryCommand.Execute(null);
+            PumpUi(window);
+
+            viewModel.Onboarding.ImageName = "Windows 11 Pro";
+            viewModel.Onboarding.CurrentStep = OnboardingStep.Building;
+            viewModel.Onboarding.ApplyBuildProgress(new BuildProgressInfo(
+                OperationId: "op-ob-nopct",
+                Stage: SandvisorLocalizer.Get("BuildStep.Specialize"),
+                PercentComplete: 78,
+                IsCompleted: false,
+                StageKey: "BuildStep.Specialize",
+                CompletedSteps:
+                [
+                    new BuildStepProgress("BuildStep.MountIsoDone", SandvisorLocalizer.Get("BuildStep.MountIsoDone")),
+                    new BuildStepProgress("BuildStep.ApplyImageDone", SandvisorLocalizer.Format("BuildStep.ApplyImageDone", "Windows 11 Pro"), ["Windows 11 Pro"]),
+                    new BuildStepProgress("BuildStep.ConfigureBootDone", SandvisorLocalizer.Get("BuildStep.ConfigureBootDone")),
+                ]));
+            PumpUi(window);
+
+            OnboardingView onboardingView = FindSingleDescendant<OnboardingView>(window);
+            Assert.DoesNotContain(
+                onboardingView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text?.Trim(), "78%", StringComparison.Ordinal));
+            CaptureIfRequested(window, screenshotDir, "v136-onboarding-no-pct.png");
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+
+        // 8. Missing base image exposes sidebar jump target to Base Images.
+        SandvisorStateDocument noImageState = seed with
+        {
+            BaseImages = [],
+            Templates = [],
+            Sandboxes = [],
+            Settings = seed.Settings with { OnboardingCompleted = true },
+        };
+        var noImageBackend = new RecordingBackendClient(noImageState);
+        using var noImageRail = new RecordingRailSessionController();
+        using var noImageVm = new MainViewModel(noImageBackend, noImageRail);
+        await noImageVm.RefreshStateAsync();
+        Assert.True(noImageVm.HasSidebarJumpTarget);
+        Assert.False(noImageVm.HasNoSidebarJumpTarget);
+        noImageVm.JumpToActiveSidebarOperationCommand.Execute(null);
+        Assert.Equal(NavigationSection.BaseImages, noImageVm.CurrentSection);
+    }
+
+    [AvaloniaFact]
+    public async Task V140InspectorBehaviorGraphTablesPaginationSandboxStatusAndTemplateDefaults()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        SandvisorStateDocument seed = CreateSeedState("zh-CN");
+        var backend = new RecordingBackendClient(seed, CreateSeedRunning());
+        SandboxTelemetrySnapshot reviewSnapshot = CreateRichTelemetrySnapshot(ReviewSandboxId, "7-Zip Review Lab", isRunning: true);
+        backend.SetTelemetry(ReviewSandboxId, reviewSnapshot);
+        backend.SetTelemetry(DevSandboxId, CreateStoppedTelemetrySnapshot(DevSandboxId, "Dev Workspace"));
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. Settings -> Template Editor Defaults real-time auto-save + custom network dialog + screenshot.
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+            InfoTip templateDefaultsTip = Assert.Single(
+                settingsView.GetVisualDescendants().OfType<InfoTip>(),
+                tip => string.Equals(tip.Tip, Loc.Instance.TipSettingsTemplateDefaults, StringComparison.Ordinal));
+            Assert.True(templateDefaultsTip.IsVisible);
+            Assert.False(string.IsNullOrWhiteSpace(templateDefaultsTip.Tip));
+
+            Assert.Equal("v1.0.0-beta.1", SettingsViewModel.FormatVersionDisplay("1.0.0-beta.1+abc123", new Version(1, 0, 0, 0)));
+            Assert.Equal("v1.2.3", SettingsViewModel.FormatVersionDisplay("v1.2.3+deadbeef", new Version(1, 2, 3, 0)));
+            Assert.Equal("v2.0.1", SettingsViewModel.FormatVersionDisplay(null, new Version(2, 0, 1, 0)));
+
+            Assert.Equal(4, viewModel.Settings.TemplateCpuOption?.Value);
+            Assert.Equal(4, viewModel.Settings.TemplateMemoryGbOption?.Value);
+            Assert.True(viewModel.Settings.TemplateGpuEnabled);
+            Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Settings.TemplateNetworkMode);
+            Assert.Equal(Loc.Instance.HomePrefCustomNet, viewModel.Settings.TemplateCustomNetworkButtonLabel);
+            Assert.Equal(ClipboardMode.Bidirectional, viewModel.Settings.SelectedTemplateClipboard?.Value);
+
+            viewModel.Settings.TemplateCpuOption = viewModel.Settings.CpuOptions.Single(c => c.Value == 8);
+            viewModel.Settings.TemplateMemoryGbOption = viewModel.Settings.MemoryGbOptions.Single(m => m.Value == 8);
+            viewModel.Settings.TemplateGpuEnabled = false;
+            viewModel.Settings.SelectedTemplateClipboard = viewModel.Settings.ClipboardOptions.Single(c => c.Value == ClipboardMode.HostToGuestOnly);
+
+            await viewModel.Settings.SetTemplateNetworkCustomCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(viewModel.IsCustomNetworkDialogOpen);
+
+            viewModel.CustomNetworkDialog.SelectNatCommand.Execute(null);
+            viewModel.CustomNetworkDialog.WhitelistPrefixText = "10.20.30.0/24";
+            viewModel.CustomNetworkDialog.WhitelistPortsText = "443,8443";
+            viewModel.CustomNetworkDialog.ApplyCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.IsCustomNetworkDialogOpen);
+            Assert.Equal(NetworkIsolationMode.StandardNat, viewModel.Settings.TemplateNetworkMode);
+            Assert.NotNull(viewModel.Settings.TemplateCustomNetworkProfile);
+            Assert.Equal(NetworkIsolationMode.StandardNat, viewModel.Settings.TemplateCustomNetworkProfile.Mode);
+            NetworkWhitelistRule templateVmRule = Assert.Single(viewModel.Settings.TemplateCustomNetworkProfile.WhitelistRules!);
+            Assert.Equal("10.20.30.0/24", templateVmRule.RemoteAddressPrefix);
+            Assert.Equal("443,8443", templateVmRule.RemotePorts);
+            Assert.Equal(
+                $"{Loc.Instance.HomePrefCustomNet} ({Loc.Instance.HomeCustomNetSummaryNat})",
+                viewModel.Settings.TemplateCustomNetworkButtonLabel);
+
+            SandvisorGlobalSettings savedTplSettings = backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings!;
+            Assert.Equal(Math.Min(8, Environment.ProcessorCount), savedTplSettings.TemplateProcessorCount);
+            Assert.Equal(8192, savedTplSettings.TemplateMemoryLimitMb);
+            Assert.Equal(GpuMode.Disabled, savedTplSettings.TemplateGpuMode);
+            Assert.Equal(NetworkIsolationMode.StandardNat, savedTplSettings.TemplateNetworkMode);
+            Assert.NotNull(savedTplSettings.TemplateCustomNetworkProfile);
+            Assert.Equal(NetworkIsolationMode.StandardNat, savedTplSettings.TemplateCustomNetworkProfile.Mode);
+            NetworkWhitelistRule persistedTplRule = Assert.Single(savedTplSettings.TemplateCustomNetworkProfile.WhitelistRules!);
+            Assert.Equal("10.20.30.0/24", persistedTplRule.RemoteAddressPrefix);
+            Assert.Equal("443,8443", persistedTplRule.RemotePorts);
+            Assert.Equal(ClipboardMode.HostToGuestOnly, savedTplSettings.TemplateClipboardMode);
+
+            ScrollViewer? stageScroll = window.FindControl<ScrollViewer>("StageScrollViewer");
+            Assert.NotNull(stageScroll);
+            stageScroll.Offset = new Vector(0, 620);
+            PumpUi(window);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "v140-settings-tpl-defaults.png");
+
+            // 2. Sandboxes -> FIRST Tab Status (KPIs, indented Process Tree, OpenSelectedInInspectorCommand) + screenshot.
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
+            await viewModel.Sandboxes.RefreshSelectedTelemetryAsync();
+            PumpUi(window);
+
+            Assert.Equal(SandboxDetailTab.Status, viewModel.Sandboxes.SelectedDetailTab);
+            Assert.True(viewModel.Sandboxes.IsTabStatus);
+            Assert.Equal(6, viewModel.Sandboxes.StatusProcessCount);
+            Assert.Equal(62, viewModel.Sandboxes.StatusFileCount);
+            Assert.Equal(12, viewModel.Sandboxes.StatusRegistryCount);
+            Assert.Equal(10, viewModel.Sandboxes.StatusNetworkCount);
+            Assert.Equal(6, viewModel.Sandboxes.StatusProcessTree.Count);
+            Assert.Equal(0, viewModel.Sandboxes.StatusProcessTree[0].Depth);
+            Assert.Contains(viewModel.Sandboxes.StatusProcessTree, r => r.Depth >= 2);
+
+            // Identical freshly-allocated telemetry poll must not clear/rebuild StatusProcessTree.
+            StatusProcessTreeRowItem statusRootBeforePoll = viewModel.Sandboxes.StatusProcessTree[0];
+            backend.SetTelemetry(
+                ReviewSandboxId,
+                reviewSnapshot with
+                {
+                    Processes = [.. reviewSnapshot.Processes],
+                    Files = [.. reviewSnapshot.Files],
+                    Registry = [.. reviewSnapshot.Registry],
+                    Network = [.. reviewSnapshot.Network],
+                });
+            await viewModel.Sandboxes.RefreshSelectedTelemetryAsync();
+            PumpUi(window);
+            Assert.Same(statusRootBeforePoll, viewModel.Sandboxes.StatusProcessTree[0]);
+
+            SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
+            List<string> sandboxTabLabels = sandboxesView
+                .GetVisualDescendants()
+                .OfType<Button>()
+                .Where(b => b.Classes.Contains("TabBtn"))
+                .Select(b => b.Content?.ToString() ?? string.Empty)
+                .ToList();
+            Assert.Equal(6, sandboxTabLabels.Count);
+            Assert.Equal(Loc.Instance.SandboxesTabStatus, sandboxTabLabels[0]);
+
+            AssertNoJargonInVisibleText(sandboxesView);
+            CaptureIfRequested(window, screenshotDir, "v140-sandbox-status.png");
+
+            // Clicking "Open in Inspector ->" navigates to Inspector with same sandbox pre-selected.
+            viewModel.Sandboxes.OpenSelectedInInspectorCommand.Execute(null);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+
+            Assert.Equal(NavigationSection.Inspector, viewModel.CurrentSection);
+            Assert.True(viewModel.IsInspectorSelected);
+            Assert.Equal(ReviewSandboxId, viewModel.Inspector.SelectedSandbox?.SandboxId);
+
+            // 3. Inspector exact 6-tab order (Graph, ProcessTree, Artifacts, Files, Registry, Network) + plain sandbox dropdown names.
+            InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            List<string> inspectorTabLabels = inspectorView
+                .GetVisualDescendants()
+                .OfType<Button>()
+                .Where(b => b.Classes.Contains("TabBtn"))
+                .Select(b => b.Content?.ToString() ?? string.Empty)
+                .ToList();
+            Assert.Equal(
+                [
+                    Loc.Instance.InspectorTabGraph,
+                    Loc.Instance.InspectorTabProcessTree,
+                    Loc.Instance.InspectorTabArtifacts,
+                    Loc.Instance.InspectorTabFiles,
+                    Loc.Instance.InspectorTabRegistry,
+                    Loc.Instance.InspectorTabNetwork,
+                ],
+                inspectorTabLabels);
+
+            Assert.All(viewModel.Inspector.Sandboxes, s =>
+            {
+                Assert.DoesNotContain("Live", s.Name, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("Offline", s.Name, StringComparison.OrdinalIgnoreCase);
+            });
+
+            // 4. Graph Tab: nodes + edges, filter chips, reset layout, poll stability, animation timer lifecycle, node selection -> detail drawer + DumpProcessMemory + Light/Dark screenshots.
+            Assert.True(viewModel.Inspector.IsTabGraph);
+            Assert.True(viewModel.Inspector.HasGraphNodes);
+            Assert.NotEmpty(viewModel.Inspector.GraphModel.Edges);
+
+            // Identical ApplySnapshot poll (new instance with same content) must not replace GraphModel reference.
+            BehaviorGraphModel graphBeforePoll = viewModel.Inspector.GraphModel;
+            backend.SetTelemetry(
+                ReviewSandboxId,
+                reviewSnapshot with
+                {
+                    Processes = [.. reviewSnapshot.Processes],
+                    Files = [.. reviewSnapshot.Files],
+                    Registry = [.. reviewSnapshot.Registry],
+                    Network = [.. reviewSnapshot.Network],
+                });
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+            Assert.Same(graphBeforePoll, viewModel.Inspector.GraphModel);
+
+            // Switching Inspector tab Graph -> Files -> Graph stops and restarts animation timer cleanly when EnableAnimations == true.
+            BehaviorGraphCanvas? graphCanvas = inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl");
+            Assert.NotNull(graphCanvas);
+            Assert.True(viewModel.Inspector.IsAnimationEnabled);
+            Assert.True(graphCanvas.IsAnimationTimerRunning);
+
+            viewModel.Inspector.SelectTabFilesCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(graphCanvas.IsAnimationTimerRunning);
+
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(graphCanvas.IsAnimationTimerRunning);
+
+            int fullNodeCount = viewModel.Inspector.GraphModel.Nodes.Count;
+            viewModel.Inspector.ToggleGraphFilesCommand.Execute(null);
+            Assert.True(viewModel.Inspector.GraphModel.Nodes.Count < fullNodeCount);
+            viewModel.Inspector.ToggleGraphFilesCommand.Execute(null);
+            Assert.Equal(fullNodeCount, viewModel.Inspector.GraphModel.Nodes.Count);
+
+            int resetVersionBefore = viewModel.Inspector.GraphLayoutResetVersion;
+            viewModel.Inspector.ResetGraphLayoutCommand.Execute(null);
+            Assert.Equal(resetVersionBefore + 1, viewModel.Inspector.GraphLayoutResetVersion);
+
+            // Select an alive process node -> opens right-side 348px Detail Drawer with DumpProcessMemory action.
+            BehaviorGraphNode procNode = viewModel.Inspector.GraphModel.Nodes.First(
+                n => n.Kind == BehaviorGraphNodeKind.Process && n.Payload is TelemetryProcessRecord { IsAlive: true, ProcessId: 3180 });
+            viewModel.Inspector.SelectGraphNode(procNode);
+            PumpUi(window);
+
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+            Assert.True(viewModel.Inspector.SelectedDetail!.CanDumpMemory);
+            Border? detailDrawer = inspectorView.FindControl<Border>("InspectorDetailDrawer");
+            Assert.NotNull(detailDrawer);
+            Assert.True(detailDrawer.IsVisible);
+            Assert.Equal(348, detailDrawer.Width);
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "v140-inspector-graph-light.png");
+
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "v140-inspector-graph-dark.png");
+
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            // Live language switch + RefreshLocalizedText() updates GraphModel node sublabels, and en-US Top Bar has zero clipping with 348px Detail Drawer open at 1160x700 and 820x560.
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            viewModel.Inspector.RefreshLocalizedText();
+            PumpUi(window);
+
+            Assert.Contains(
+                viewModel.Inspector.GraphModel.Nodes,
+                n => n.Kind == BehaviorGraphNodeKind.File && string.Equals(n.SubLabel, "Created", StringComparison.Ordinal));
+            Assert.Contains(
+                viewModel.Inspector.GraphModel.Nodes,
+                n => n.Kind == BehaviorGraphNodeKind.Registry && string.Equals(n.SubLabel, "Persistence", StringComparison.Ordinal));
+
+            Button? offlineScanBtn = inspectorView.FindControl<Button>("OfflineScanButton");
+            Button? exportAllBtn = inspectorView.FindControl<Button>("ExportAllArtifactsButton");
+            Assert.NotNull(offlineScanBtn);
+            Assert.NotNull(exportAllBtn);
+
+            Point? exportLeft1160 = exportAllBtn.TranslatePoint(new Point(0, 0), inspectorView);
+            Point? exportRight1160 = exportAllBtn.TranslatePoint(new Point(exportAllBtn.Bounds.Width, 0), inspectorView);
+            Point? scanRight1160 = offlineScanBtn.TranslatePoint(new Point(offlineScanBtn.Bounds.Width, 0), inspectorView);
+            Assert.NotNull(exportLeft1160);
+            Assert.NotNull(exportRight1160);
+            Assert.NotNull(scanRight1160);
+            Assert.True(exportAllBtn.Bounds.Width > 100);
+            Assert.True(scanRight1160.Value.X <= exportLeft1160.Value.X + 0.5);
+            Assert.True(
+                exportRight1160.Value.X <= inspectorView.Bounds.Width + 0.5,
+                $"ExportAllArtifactsButton clipped at 1160x700: right={exportRight1160.Value.X:F1}, viewWidth={inspectorView.Bounds.Width:F1}");
+
+            window.Width = 820;
+            window.Height = 560;
+            PumpUi(window);
+
+            Point? exportLeft820 = exportAllBtn.TranslatePoint(new Point(0, 0), inspectorView);
+            Point? exportRight820 = exportAllBtn.TranslatePoint(new Point(exportAllBtn.Bounds.Width, 0), inspectorView);
+            Point? scanRight820 = offlineScanBtn.TranslatePoint(new Point(offlineScanBtn.Bounds.Width, 0), inspectorView);
+            Assert.NotNull(exportLeft820);
+            Assert.NotNull(exportRight820);
+            Assert.NotNull(scanRight820);
+            Assert.True(scanRight820.Value.X <= exportLeft820.Value.X + 0.5);
+            Assert.True(
+                exportRight820.Value.X <= inspectorView.Bounds.Width + 0.5,
+                $"ExportAllArtifactsButton clipped at 820x560: right={exportRight820.Value.X:F1}, viewWidth={inspectorView.Bounds.Width:F1}");
+
+            window.Width = 1160;
+            window.Height = 700;
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            viewModel.Inspector.RefreshLocalizedText();
+            PumpUi(window);
+
+            Assert.Contains(
+                viewModel.Inspector.GraphModel.Nodes,
+                n => n.Kind == BehaviorGraphNodeKind.File && string.Equals(n.SubLabel, "新建", StringComparison.Ordinal));
+
+            // DumpProcessMemory sends IPC with target PID and pops Toast.
+            await viewModel.Inspector.DumpProcessMemoryCommand.ExecuteAsync(null);
+            PumpUi(window);
+            IpcRequest dumpReq = Assert.Single(backend.SentRequests, r => r.Command == IpcCommands.DumpProcessMemory);
+            Assert.Equal(ReviewSandboxId, dumpReq.DumpProcessMemory?.SandboxId);
+            Assert.Equal(3180, dumpReq.DumpProcessMemory?.ProcessId);
+            Assert.EndsWith(".dmp", dumpReq.DumpProcessMemory?.OutputFilePath, StringComparison.OrdinalIgnoreCase);
+
+            // 5. Process Tree Tab: ALL 5 columns sortable + search + filter.
+            viewModel.Inspector.CloseDetailDrawerCommand.Execute(null);
+            viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
+            PumpUi(window);
+
+            foreach (string col in new[] { "Pid", "ImageName", "ParentPid", "Status", "StartedAt" })
+            {
+                viewModel.Inspector.SortProcessesByCommand.Execute(col);
+                Assert.False(viewModel.Inspector.ProcessSortDescending);
+                viewModel.Inspector.SortProcessesByCommand.Execute(col);
+                Assert.True(viewModel.Inspector.ProcessSortDescending);
+            }
+
+            Assert.Contains("↓", viewModel.Inspector.ProcHeaderStarted, StringComparison.Ordinal);
+
+            viewModel.Inspector.ApplyFilterPresetCommand.Execute(
+                viewModel.Inspector.ActiveTabPresets.Single(p => p.Key == "Exited"));
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.True(viewModel.Inspector.HasActiveTabFilters);
+            Assert.NotEmpty(viewModel.Inspector.PagedProcesses);
+            Assert.All(viewModel.Inspector.PagedProcesses, r => Assert.False(r.IsAlive));
+            viewModel.Inspector.ClearTabFilters(InspectorTab.ProcessTree);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.False(viewModel.Inspector.HasActiveTabFilters);
+            viewModel.Inspector.ProcessSearchText = "powershell";
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.Equal(2, viewModel.Inspector.PagedProcesses.Count);
+            viewModel.Inspector.ProcessSearchText = "certutil";
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.Single(viewModel.Inspector.PagedProcesses);
+            viewModel.Inspector.ProcessSearchText = string.Empty;
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+
+            // 6. Files Tab: "Created" -> "新建", 50/page pagination (Page 1 -> Page 2), ALL 7 columns sortable, search + filter, Extract single & all + screenshot.
+            viewModel.Inspector.SelectTabFilesCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.Equal(50, viewModel.Inspector.PagedFiles.Count);
+            Assert.Equal(1, viewModel.Inspector.ActivePage);
+            Assert.Equal(2, viewModel.Inspector.ActiveTotalPages);
+            Assert.Equal(62, viewModel.Inspector.ActiveTotalCount);
+            Assert.False(viewModel.Inspector.CanGoPreviousPage);
+            Assert.True(viewModel.Inspector.CanGoNextPage);
+            Assert.Contains(viewModel.Inspector.PagedFiles, f => string.Equals(f.ActionDisplay, "新建", StringComparison.Ordinal));
+            Assert.DoesNotContain(viewModel.Inspector.PagedFiles, f => f.ActionDisplay.Contains("释放", StringComparison.Ordinal));
+
+            viewModel.Inspector.NextPageCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(2, viewModel.Inspector.ActivePage);
+            Assert.Equal(12, viewModel.Inspector.PagedFiles.Count);
+            Assert.True(viewModel.Inspector.CanGoPreviousPage);
+            Assert.False(viewModel.Inspector.CanGoNextPage);
+
+            viewModel.Inspector.PreviousPageCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Inspector.ActivePage);
+            Assert.Equal(50, viewModel.Inspector.PagedFiles.Count);
+
+            foreach (string col in new[] { "Timestamp", "Action", "Path", "Process", "Size", "Sequence" })
+            {
+                viewModel.Inspector.SortFilesByCommand.Execute(col);
+                Assert.False(viewModel.Inspector.FileSortDescending);
+                viewModel.Inspector.SortFilesByCommand.Execute(col);
+                Assert.True(viewModel.Inspector.FileSortDescending);
+            }
+
+            // Reset to Sequence asc, select extractable file row -> detail drawer + ExtractSingleArtifact + ExtractAllArtifacts + screenshot.
+            viewModel.Inspector.SortFilesByCommand.Execute("Sequence");
+            Assert.False(viewModel.Inspector.FileSortDescending);
+            InspectorFileRow extractableRow = viewModel.Inspector.PagedFiles.First(f => f.CanExtract);
+            viewModel.Inspector.SelectFileRowCommand.Execute(extractableRow);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+            Assert.True(viewModel.Inspector.SelectedDetail!.CanExtractArtifact);
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "v140-inspector-files.png");
+
+            await viewModel.Inspector.ExtractSingleArtifactCommand.ExecuteAsync(null);
+            await viewModel.Inspector.ExtractAllArtifactsCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            List<IpcRequest> extractReqs = backend.SentRequests.Where(r => r.Command == IpcCommands.ExtractArtifacts).ToList();
+            Assert.Equal(2, extractReqs.Count);
+            Assert.Single(extractReqs[0].ExtractArtifacts!.GuestPaths!);
+            Assert.Equal(extractableRow.Path, extractReqs[0].ExtractArtifacts!.GuestPaths![0]);
+            Assert.Null(extractReqs[1].ExtractArtifacts!.GuestPaths);
+
+            // Search + filter on Files.
+            viewModel.Inspector.ApplyFilterPresetCommand.Execute(
+                viewModel.Inspector.ActiveTabPresets.Single(p => p.Key == "Extractable"));
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.True(viewModel.Inspector.HasActiveTabFilters);
+            Assert.NotEmpty(viewModel.Inspector.PagedFiles);
+            Assert.All(viewModel.Inspector.PagedFiles, f => Assert.True(f.CanExtract));
+            viewModel.Inspector.ClearTabFilters(InspectorTab.Files);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.False(viewModel.Inspector.HasActiveTabFilters);
+            viewModel.Inspector.FileSearchText = "updater.dll";
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.NotEmpty(viewModel.Inspector.PagedFiles);
+            viewModel.Inspector.FileSearchText = string.Empty;
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+
+            // Escape closes Inspector detail drawer cleanly.
+            window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+
+            // 7. Registry Tab: ALL 5 columns sortable + persistence filter + search.
+            viewModel.Inspector.SelectTabRegistryCommand.Execute(null);
+            PumpUi(window);
+            foreach (string col in new[] { "Timestamp", "Action", "KeyPath", "Process", "Sequence" })
+            {
+                viewModel.Inspector.SortRegistryByCommand.Execute(col);
+                Assert.False(viewModel.Inspector.RegistrySortDescending);
+                viewModel.Inspector.SortRegistryByCommand.Execute(col);
+                Assert.True(viewModel.Inspector.RegistrySortDescending);
+            }
+
+            viewModel.Inspector.ApplyFilterPresetCommand.Execute(
+                viewModel.Inspector.ActiveTabPresets.Single(p => p.Key == "Persistence"));
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.True(viewModel.Inspector.HasActiveTabFilters);
+            Assert.NotEmpty(viewModel.Inspector.PagedRegistry);
+            Assert.All(viewModel.Inspector.PagedRegistry, r => Assert.True(r.IsPersistence));
+            viewModel.Inspector.ClearTabFilters(InspectorTab.Registry);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.False(viewModel.Inspector.HasActiveTabFilters);
+
+            // 8. Network Tab: ALL 6 columns sortable + blocked filter + search.
+            viewModel.Inspector.SelectTabNetworkCommand.Execute(null);
+            PumpUi(window);
+            foreach (string col in new[] { "Timestamp", "Protocol", "Destination", "Process", "Status", "Sequence" })
+            {
+                viewModel.Inspector.SortNetworkByCommand.Execute(col);
+                Assert.False(viewModel.Inspector.NetworkSortDescending);
+                viewModel.Inspector.SortNetworkByCommand.Execute(col);
+                Assert.True(viewModel.Inspector.NetworkSortDescending);
+            }
+
+            viewModel.Inspector.ApplyFilterPresetCommand.Execute(
+                viewModel.Inspector.ActiveTabPresets.Single(p => p.Key == "Blocked"));
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.True(viewModel.Inspector.HasActiveTabFilters);
+            Assert.NotEmpty(viewModel.Inspector.PagedNetwork);
+            Assert.All(viewModel.Inspector.PagedNetwork, n => Assert.True(n.IsBlocked));
+            viewModel.Inspector.ClearTabFilters(InspectorTab.Network);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.False(viewModel.Inspector.HasActiveTabFilters);
+
+            // 9. Offline scan disabled while running (with clear tooltip), enabled on stopped sandbox -> RunOfflineDiskScan IPC.
+            Assert.False(viewModel.Inspector.CanRunOfflineScan);
+            Assert.Equal(Loc.Instance.InspectorOfflineScanStopFirstTooltip, viewModel.Inspector.OfflineScanTooltip);
+
+            viewModel.Inspector.SelectSandboxById(DevSandboxId);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.Inspector.IsSelectedRunning);
+            Assert.True(viewModel.Inspector.CanRunOfflineScan);
+
+            await viewModel.Inspector.OfflineScanCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            IpcRequest scanReq = Assert.Single(backend.SentRequests, r => r.Command == IpcCommands.RunOfflineDiskScan);
+            Assert.Equal(DevSandboxId, scanReq.SandboxId);
+            Assert.True(viewModel.Inspector.HasExtractableFiles);
+
+            // Verify zero engineering jargon anywhere in InspectorView visible text.
+            AssertNoJargonInVisibleText(inspectorView);
+
+            // 10. Template Maintenance session resolves TemplateClipboardMode from settings (e.g. Disabled).
+            viewModel.NavigateSettingsCommand.Execute(null);
+            viewModel.Settings.SelectedTemplateClipboard = viewModel.Settings.ClipboardOptions.Single(c => c.Value == ClipboardMode.Disabled);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            TemplateItemViewModel devTpl = viewModel.Library.Templates.Single(t => t.Id == DevTemplateId);
+            await viewModel.Library.CloneTemplateCommand.ExecuteAsync(devTpl);
+            PumpUi(window);
+
+            TemplateItemViewModel clonedEditableTpl = viewModel.Library.Templates.First(t => t.CanEdit);
+            await viewModel.Library.StartMaintenanceCommand.ExecuteAsync(clonedEditableTpl);
+            PumpUi(window);
+
+            RailLaunchCall maintLaunch = rail.LaunchCalls.Last();
+            Assert.Equal($"maint-{clonedEditableTpl.Id}", maintLaunch.SandboxId);
+            Assert.NotNull(maintLaunch.Redirection);
+            Assert.Equal(ClipboardMode.Disabled, maintLaunch.Redirection.Clipboard);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [Fact]
+    public void SandboxBorderManagerIgnoresFirstLogonHelperConsolesWithoutBlockingUserApps()
+    {
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("tzsync.exe"));
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle(@"C:\Windows\System32\tzsync.exe"));
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("tzsync.exe (Remote)"));
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("OOBEFodSetup.exe"));
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle(@"C:\Windows\System32\OOBEFodSetup.exe (Remote)"));
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("rgnupdt.exe"));
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle(@"C:\Windows\System32\rgnupdt.exe"));
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("Rdptray (Remote)"));
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("Program Manager"));
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("RAIL_TRAYICON"));
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("Default IME"));
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("MSCTFIME UI"));
+
+        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("rufus-4.15.exe"));
+        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Notepad"));
+        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Untitled - Notepad (Remote)"));
+        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle(string.Empty));
+        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle(null));
+
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(
+            @"C:\Windows\System32\tzsync.exe",
+            exStyle: 0,
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 600));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(
+            "OOBEFodSetup.exe (Remote)",
+            exStyle: 0,
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 600));
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+            "rufus-4.15.exe",
+            exStyle: 0,
+            left: 100,
+            top: 100,
+            right: 760,
+            bottom: 580));
+    }
+
+    [AvaloniaFact]
+    public async Task V142ArtifactsTabInfiniteGraphViewportSettingsBehaviorToggleAndScreenshots()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        DateTimeOffset t0 = DateTimeOffset.UtcNow.AddMinutes(-2);
+        SandvisorStateDocument seed = CreateSeedState("zh-CN");
+        var backend = new RecordingBackendClient(seed, CreateSeedRunning());
+
+        // Build snapshot specifically exercising Artifacts deduplication, transient .tmp exclusion, DiskDiff source, and >50 items pagination.
+        SandboxTelemetrySnapshot baseSnap = CreateRichTelemetrySnapshot(ReviewSandboxId, "7-Zip Review Lab", isRunning: true);
+        List<TelemetryFileEvent> artifactFiles = [];
+        long seq = 1;
+
+        // 1. Create + Modify same path (different casing) -> MUST merge into 1 row preserving "Created" + latest size/SHA-256/timestamp.
+        artifactFiles.Add(new TelemetryFileEvent(
+            seq++, t0.AddSeconds(1), "Created",
+            @"C:\Users\admin\AppData\Roaming\AppCache\alpha_drop.dll",
+            "installer.exe", 2048, 1024, null, CanExtract: true, TelemetrySource.LiveKernel));
+        artifactFiles.Add(new TelemetryFileEvent(
+            seq++, t0.AddSeconds(5), "Modified",
+            @"C:\Users\admin\AppData\Roaming\AppCache\ALPHA_DROP.DLL",
+            "installer.exe", 2048, 81920,
+            "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
+            CanExtract: true, TelemetrySource.LiveKernel));
+
+        // 2. Create + Delete of transient .tmp -> MUST be excluded from Artifacts, STILL visible in Files tab!
+        artifactFiles.Add(new TelemetryFileEvent(
+            seq++, t0.AddSeconds(2), "Created",
+            @"C:\Users\admin\AppData\Local\Temp\scratch_ephemeral.tmp",
+            "installer.exe", 2048, 512, null, CanExtract: true, TelemetrySource.LiveKernel));
+        artifactFiles.Add(new TelemetryFileEvent(
+            seq++, t0.AddSeconds(4), "Deleted",
+            @"C:\Users\admin\AppData\Local\Temp\scratch_ephemeral.tmp",
+            "installer.exe", 2048, 0, null, CanExtract: false, TelemetrySource.LiveKernel));
+
+        // 3. DiskDiff artifact for source filter testing.
+        artifactFiles.Add(new TelemetryFileEvent(
+            seq++, t0.AddSeconds(6), "Created",
+            @"C:\Users\admin\AppData\Roaming\OfflineDrop\disk_forensic.bin",
+            "DiskDiff", 0, 65536,
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            CanExtract: true, TelemetrySource.DiskDiff));
+
+        // 4. Non-concrete device path -> ignored by Artifacts inventory.
+        artifactFiles.Add(new TelemetryFileEvent(
+            seq++, t0.AddSeconds(7), "Created",
+            @"\Device\HarddiskVolume3\Windows\Temp\internal.dat",
+            "installer.exe", 2048, 256, null, CanExtract: false, TelemetrySource.LiveKernel));
+
+        // 5. 54 more surviving concrete artifacts (total surviving = 56 -> Page 1: 50, Page 2: 6).
+        for (int i = 1; i <= 54; i++)
+        {
+            bool extractable = i <= 40;
+            artifactFiles.Add(new TelemetryFileEvent(
+                seq++, t0.AddSeconds(10 + i),
+                i % 3 == 0 ? "Modified" : "Created",
+                $@"C:\Users\admin\AppData\Local\Temp\payload_{i:000}.dat",
+                i % 2 == 0 ? "powershell.exe" : "7z2409-x64.exe",
+                i % 2 == 0 ? 3180 : 2048,
+                2048L * i,
+                extractable ? $"a1b2c3d4e5f60718293a4b5c6d7e8f90{i:x32}"[..64] : null,
+                CanExtract: extractable,
+                Source: TelemetrySource.LiveKernel));
+        }
+
+        SandboxTelemetrySnapshot richV142 = baseSnap with
+        {
+            Files = artifactFiles,
+            LastSequence = seq + 100,
+        };
+        backend.SetTelemetry(ReviewSandboxId, richV142);
+        backend.SetTelemetry(DevSandboxId, CreateStoppedTelemetrySnapshot(DevSandboxId, "Dev Workspace"));
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateInspectorCommand.Execute(null);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+
+            InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            BehaviorGraphCanvas? graphCanvas = inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl");
+            Assert.NotNull(graphCanvas);
+
+            // 1. Capture Light & Dark Graph screenshots (showing zoom chip + infinite dot-grid canvas).
+            viewModel.Notifications.Clear();
+            Assert.Equal("100%", viewModel.Inspector.ZoomDisplayText);
+            Assert.Equal(1.0, graphCanvas.ZoomScale, precision: 3);
+            Assert.Equal(default, graphCanvas.PanOffset);
+            CaptureIfRequested(window, screenshotDir, "v142-inspector-graph-light.png");
+
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "v142-inspector-graph-dark.png");
+
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            // 2. Infinite Graph Viewport: empty-canvas pan updates PanOffset, wheel zoom updates ZoomScale, ResetLayout resets both!
+            Point? canvasOrigin = graphCanvas.TranslatePoint(new Point(0, 0), window);
+            Assert.NotNull(canvasOrigin);
+            Point emptyLocal = new(24, graphCanvas.Bounds.Height - 24);
+            Point dragStart = canvasOrigin.Value + emptyLocal;
+            Point dragEnd = dragStart + new Point(110, -65);
+
+            window.MouseDown(dragStart, MouseButton.Left, RawInputModifiers.None);
+            window.MouseMove(dragEnd, RawInputModifiers.None);
+            window.MouseUp(dragEnd, MouseButton.Left, RawInputModifiers.None);
+            PumpUi(window);
+
+            Assert.InRange(graphCanvas.PanOffset.X, 105.0, 115.0);
+            Assert.InRange(graphCanvas.PanOffset.Y, -70.0, -60.0);
+
+            Point zoomPoint = canvasOrigin.Value + new Point(graphCanvas.Bounds.Width * 0.5, graphCanvas.Bounds.Height * 0.5);
+            window.MouseWheel(zoomPoint, new Vector(0, 2), RawInputModifiers.None);
+            PumpUi(window);
+
+            Assert.True(graphCanvas.ZoomScale > 1.05, $"Expected zoom > 1.05 after wheel up, got {graphCanvas.ZoomScale:F3}");
+            Assert.NotEqual("100%", viewModel.Inspector.ZoomDisplayText);
+
+            // Verify WorldToScreen / ScreenToWorld round-trip identity under pan + zoom.
+            Point sampleWorld = new(240, 180);
+            Point roundTripped = graphCanvas.ScreenToWorld(graphCanvas.WorldToScreen(sampleWorld));
+            Assert.InRange(roundTripped.X, sampleWorld.X - 0.01, sampleWorld.X + 0.01);
+            Assert.InRange(roundTripped.Y, sampleWorld.Y - 0.01, sampleWorld.Y + 0.01);
+
+            viewModel.Inspector.ResetGraphLayoutCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.Equal(default, graphCanvas.PanOffset);
+            Assert.Equal(1.0, graphCanvas.ZoomScale, precision: 3);
+            Assert.Equal("100%", viewModel.Inspector.ZoomDisplayText);
+
+            // 3. Dedicated Artifacts (衍生物) Tab: deduplication, transient .tmp exclusion, Name asc default sort, ALL 6 cols sortable, search, filter, 50/page pagination, single-row extract + screenshot.
+            viewModel.Inspector.SelectTabArtifactsCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.Inspector.IsTabArtifacts);
+            Assert.Equal(ArtifactSortColumn.Name, viewModel.Inspector.ArtifactSortColumn);
+            Assert.False(viewModel.Inspector.ArtifactSortDescending);
+            Assert.Equal(56, viewModel.Inspector.ActiveTotalCount);
+            Assert.Equal(50, viewModel.Inspector.PagedArtifacts.Count);
+            Assert.Equal(1, viewModel.Inspector.ActivePage);
+            Assert.Equal(2, viewModel.Inspector.ActiveTotalPages);
+            Assert.True(viewModel.Inspector.CanGoNextPage);
+
+            // First item by Name asc must be alpha_drop.dll, deduplicated from Create + Modify preserving "Created" + merged 81920 bytes & SHA-256!
+            InspectorArtifactRow firstArtifact = viewModel.Inspector.PagedArtifacts[0];
+            Assert.Equal("alpha_drop.dll", firstArtifact.FileName);
+            Assert.Equal("Created", firstArtifact.InitialAction);
+            Assert.Equal(81920, firstArtifact.SizeBytes);
+            Assert.Equal("4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce", firstArtifact.Sha256);
+
+            // Transient .tmp must NOT exist in Artifacts across either page, while remaining visible in Files tab!
+            Assert.DoesNotContain(viewModel.Inspector.PagedArtifacts, a => a.FileName.Contains("scratch_ephemeral", StringComparison.OrdinalIgnoreCase));
+            viewModel.Inspector.NextPageCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(2, viewModel.Inspector.ActivePage);
+            Assert.Equal(6, viewModel.Inspector.PagedArtifacts.Count);
+            Assert.DoesNotContain(viewModel.Inspector.PagedArtifacts, a => a.FileName.Contains("scratch_ephemeral", StringComparison.OrdinalIgnoreCase));
+            viewModel.Inspector.PreviousPageCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Inspector.ActivePage);
+
+            // Select first artifact row -> opens right-side Detail Drawer showing SHA-256 and Extract button; capture screenshot!
+            viewModel.Inspector.SelectArtifactRowCommand.Execute(firstArtifact);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+            Assert.Equal("alpha_drop.dll", viewModel.Inspector.SelectedDetail!.Title);
+            Assert.Contains("4e07408562bedb8b", viewModel.Inspector.SelectedDetail.MonospaceText, StringComparison.Ordinal);
+            Assert.True(viewModel.Inspector.SelectedDetail.CanExtractArtifact);
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "v142-inspector-artifacts.png");
+
+            // Inline single-row extract button dispatches ExtractArtifacts for that exact artifact path.
+            int extractCountBefore = backend.SentRequests.Count(r => r.Command == IpcCommands.ExtractArtifacts);
+            await viewModel.Inspector.ExtractSingleArtifactRowCommand.ExecuteAsync(firstArtifact);
+            PumpUi(window);
+            List<IpcRequest> newExtracts = backend.SentRequests
+                .Where(r => r.Command == IpcCommands.ExtractArtifacts)
+                .Skip(extractCountBefore)
+                .ToList();
+            IpcRequest rowExtract = Assert.Single(newExtracts);
+            Assert.Equal(firstArtifact.Path, Assert.Single(rowExtract.ExtractArtifacts!.GuestPaths!));
+
+            // ALL 6 Artifacts columns sortable (Name, Path, Process, Size, LastWrite, Action).
+            foreach (string col in new[] { "Path", "Process", "Size", "LastWrite", "Action", "Name" })
+            {
+                viewModel.Inspector.SortArtifactsByCommand.Execute(col);
+                Assert.False(viewModel.Inspector.ArtifactSortDescending);
+                viewModel.Inspector.SortArtifactsByCommand.Execute(col);
+                Assert.True(viewModel.Inspector.ArtifactSortDescending);
+            }
+
+            // Filter presets: DiskScan & Extractable + Search box.
+            viewModel.Inspector.ApplyFilterPresetCommand.Execute(
+                viewModel.Inspector.ActiveTabPresets.Single(p => p.Key == "DiskScan"));
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.True(viewModel.Inspector.HasActiveTabFilters);
+            Assert.Single(viewModel.Inspector.PagedArtifacts);
+            Assert.Equal("disk_forensic.bin", viewModel.Inspector.PagedArtifacts[0].FileName);
+
+            viewModel.Inspector.ApplyFilterPresetCommand.Execute(
+                viewModel.Inspector.ActiveTabPresets.Single(p => p.Key == "Extractable"));
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.True(viewModel.Inspector.HasActiveTabFilters);
+            Assert.NotEmpty(viewModel.Inspector.PagedArtifacts);
+            Assert.All(viewModel.Inspector.PagedArtifacts, a => Assert.True(a.CanExtract));
+
+            viewModel.Inspector.ClearTabFilters(InspectorTab.Artifacts);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.False(viewModel.Inspector.HasActiveTabFilters);
+            viewModel.Inspector.ArtifactSearchText = "alpha_drop";
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.Single(viewModel.Inspector.PagedArtifacts);
+            viewModel.Inspector.ArtifactSearchText = string.Empty;
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+
+            // Verify transient .tmp is STILL visible in chronological Files tab.
+            viewModel.Inspector.SelectTabFilesCommand.Execute(null);
+            viewModel.Inspector.FileSearchText = "scratch_ephemeral.tmp";
+            Assert.Equal(2, viewModel.Inspector.PagedFiles.Count);
+            viewModel.Inspector.FileSearchText = string.Empty;
+            viewModel.Inspector.CloseDetailDrawerCommand.Execute(null);
+
+            // 4. Settings -> Behavior Analysis section (default toggle + storage quota) + per-sandbox monitoring toggle + Inspector disabled banner!
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.Settings.EnableBehaviorMonitoring);
+            Assert.Equal(1024, viewModel.Settings.SelectedMaxTelemetryStorage?.ValueMb);
+            ScrollViewer? stageScroll = window.FindControl<ScrollViewer>("StageScrollViewer");
+            Assert.NotNull(stageScroll);
+            stageScroll.Offset = new Vector(0, 760);
+            PumpUi(window);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "v142-settings-behavior.png");
+
+            // Toggle OFF global default -> persists EnableBehaviorMonitoring = false (default for new sandboxes).
+            viewModel.Settings.EnableBehaviorMonitoring = false;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            Assert.False(backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings?.EnableBehaviorMonitoring);
+
+            // Inspector displays calm hairline disabled banner on stopped DevSandbox (which inherits global false), while keeping Offline scan usable.
+            viewModel.NavigateInspectorCommand.Execute(null);
+            viewModel.Inspector.SelectSandboxById(DevSandboxId);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.Inspector.IsMonitoringEnabled);
+            Assert.True(viewModel.Inspector.IsMonitoringDisabled);
+            Border? disabledBanner = inspectorView.FindControl<Border>("MonitoringDisabledBanner");
+            Assert.NotNull(disabledBanner);
+            Assert.True(disabledBanner.IsVisible);
+            Assert.True(viewModel.Inspector.CanRunOfflineScan);
+            AssertNoJargonInVisibleText(inspectorView);
+
+            // Clicking banner link navigates directly to Sandboxes -> General tab for this sandbox!
+            viewModel.Inspector.OpenSelectedSandboxSettingsCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.Sandboxes, viewModel.CurrentSection);
+            Assert.Equal(SandboxDetailTab.General, viewModel.Sandboxes.SelectedDetailTab);
+
+            // Re-enable cleanly on that sandbox -> banner hides.
+            viewModel.Sandboxes.EditEnableBehaviorMonitoring = true;
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            viewModel.NavigateInspectorCommand.Execute(null);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsMonitoringEnabled);
+            Assert.False(disabledBanner.IsVisible);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task LaunchReadinessWaitResolvesImmediatelyOnWindowCountAndCleanlyOnWindowlessProcess()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        var backend = new RecordingBackendClient(CreateSeedState("en-US"));
+        using var rail = new RecordingRailSessionController
+        {
+            AutoEmitWindowReadyOnLaunch = false,
+        };
+        using var viewModel = new MainViewModel(backend, rail)
+        {
+            HomeLaunchResetDelayMs = 0,
+            LaunchReadinessTimeout = TimeSpan.FromSeconds(10),
+            WindowlessProcessGrace = TimeSpan.FromSeconds(5),
+            LaunchReadinessPollInterval = TimeSpan.FromMilliseconds(40),
+        };
+
+        await viewModel.RefreshStateAsync();
+
+        string tempFile = Path.Combine(Path.GetTempPath(), $"sv-ready-{Guid.NewGuid():N}.txt");
+        await File.WriteAllTextAsync(tempFile, "readiness");
+        try
+        {
+            // Case 1: GUI window readiness — stays in Launching step until WindowCountChanged(1) fires, then resolves immediately!
+            Task guiLaunchTask = viewModel.HandleDroppedPathAsync(tempFile);
+
+            // Wait until ConnectAndLaunchAsync has fired (rail.LaunchCalls populated).
+            DateTime deadline = DateTime.UtcNow.AddSeconds(2);
+            while (rail.LaunchCalls.Count == 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.Single(rail.LaunchCalls);
+            Assert.True(viewModel.IsHomeLaunching);
+            Assert.False(guiLaunchTask.IsCompleted);
+            Assert.Contains(viewModel.HomeLaunchSteps, s => s.MessageKey == "Home.LaunchStepLaunching" && !s.IsCompleted);
+
+            string guiSandboxId = rail.LaunchCalls[0].SandboxId;
+            var swGui = System.Diagnostics.Stopwatch.StartNew();
+            rail.EmitWindowCount(guiSandboxId, 1);
+            await guiLaunchTask.WaitAsync(TimeSpan.FromSeconds(2));
+            swGui.Stop();
+
+            Assert.True(swGui.Elapsed < TimeSpan.FromSeconds(1), $"Expected immediate resolve on WindowCountChanged(1), took {swGui.ElapsedMilliseconds}ms");
+            Assert.False(viewModel.IsHomeLaunching);
+
+            // Case 2: Windowless CLI / silent app fallback — no window ever arrives, resolves cleanly after WindowlessProcessGrace (120ms) without stalling for 10s timeout!
+            viewModel.LaunchReadinessTimeout = TimeSpan.FromSeconds(10);
+            viewModel.WindowlessProcessGrace = TimeSpan.FromMilliseconds(120);
+            viewModel.LaunchReadinessPollInterval = TimeSpan.FromMilliseconds(30);
+
+            var swWindowless = System.Diagnostics.Stopwatch.StartNew();
+            await viewModel.HandleDroppedPathAsync(tempFile).WaitAsync(TimeSpan.FromSeconds(3));
+            swWindowless.Stop();
+
+            Assert.Equal(2, rail.LaunchCalls.Count);
+            Assert.True(swWindowless.Elapsed < TimeSpan.FromSeconds(2), $"Windowless fallback should resolve cleanly near 120ms grace, took {swWindowless.ElapsedMilliseconds}ms");
+            Assert.False(viewModel.IsHomeLaunching);
+
+            // Case 3: SessionDisconnected early exit resolves immediately without stalling and suppresses launch success toast!
+            viewModel.Notifications.Clear();
+            viewModel.WindowlessProcessGrace = TimeSpan.FromSeconds(8);
+            Task disconnectLaunchTask = viewModel.HandleDroppedPathAsync(tempFile);
+            deadline = DateTime.UtcNow.AddSeconds(2);
+            while (rail.LaunchCalls.Count < 3 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.Equal(3, rail.LaunchCalls.Count);
+            Assert.False(disconnectLaunchTask.IsCompleted);
+
+            var swDisconnect = System.Diagnostics.Stopwatch.StartNew();
+            rail.EmitSessionDisconnected(rail.LaunchCalls[2].SandboxId);
+            await disconnectLaunchTask.WaitAsync(TimeSpan.FromSeconds(2));
+            swDisconnect.Stop();
+
+            Assert.True(swDisconnect.Elapsed < TimeSpan.FromSeconds(1), $"Disconnect early exit should resolve immediately, took {swDisconnect.ElapsedMilliseconds}ms");
+            Assert.False(viewModel.IsHomeLaunching);
+            Assert.DoesNotContain(viewModel.Notifications, n => !n.IsError);
+
+            // Case 4: Unexpected RDP disconnect codes (e.g., 303 RDP_GFX OOM, 2308 drop, ext 6 / 0x1108)
+            // surface an error toast when the sandbox is still running, while normal codes stay quiet.
+            Assert.False(RailSessionManager.IsUnexpectedDisconnectReason(0, 0));
+            Assert.False(RailSessionManager.IsUnexpectedDisconnectReason(1, 0));
+            Assert.False(RailSessionManager.IsUnexpectedDisconnectReason(2, 0));
+            Assert.False(RailSessionManager.IsUnexpectedDisconnectReason(3, 12));
+            Assert.True(RailSessionManager.IsUnexpectedDisconnectReason(303, 0));
+            Assert.True(RailSessionManager.IsUnexpectedDisconnectReason(2308, 0));
+            Assert.True(RailSessionManager.IsUnexpectedDisconnectReason(3, 0));
+            Assert.True(RailSessionManager.IsUnexpectedDisconnectReason(0, 6));
+            Assert.True(RailSessionManager.IsUnexpectedDisconnectReason(2, 0x1108));
+
+            viewModel.Notifications.Clear();
+            string runningSandboxId = rail.LaunchCalls[2].SandboxId;
+            rail.EmitSessionDisconnected(runningSandboxId, disconnectReason: 303, extendedDisconnectReason: 0);
+            deadline = DateTime.UtcNow.AddSeconds(2);
+            while (!viewModel.Notifications.Any(n => n.IsError) && DateTime.UtcNow < deadline)
+            {
+                Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+                await Task.Delay(20);
+            }
+
+            Assert.Contains(viewModel.Notifications, n => n.IsError && n.Body.Contains("303", StringComparison.Ordinal));
+        }
+        finally
+        {
+            File.Delete(tempFile);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task LaunchReadinessHandlesSecondDropEarlySessionFailureAndStaleExitedProcesses()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        SandvisorStateDocument seed = CreateSeedState("en-US");
+        List<RunningSandboxInfo> initialRunning = CreateSeedRunning();
+        bool forceZeroActiveProcessForDev = false;
+
+        var backend = new RecordingBackendClient(seed, initialRunning)
+        {
+            CustomHandler = (request, _) =>
+            {
+                if (!forceZeroActiveProcessForDev)
+                {
+                    return Task.FromResult<IpcResponse?>(null);
+                }
+
+                if (request.Command == IpcCommands.LaunchSandbox
+                    && string.Equals(request.Launch?.SandboxId, DevSandboxId, StringComparison.OrdinalIgnoreCase))
+                {
+                    string target = request.Launch!.TargetPath ?? @"C:\Windows\explorer.exe";
+                    var launched = new RunningSandboxInfo(
+                        SandboxId: DevSandboxId,
+                        ComputeSystemId: "vm-dev-stale-test",
+                        Name: "Dev Workspace",
+                        LifecycleMode: LifecycleMode.Persistent,
+                        State: SandboxInstanceState.Running,
+                        ActiveWindowCount: 0,
+                        ActiveProcessCount: 0,
+                        LocalRdpTunnelPort: 54325,
+                        BorderAccentHex: "#4338CA",
+                        GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                        ProtectedPasswordBase64: null,
+                        StartedAtUtc: DateTimeOffset.UtcNow,
+                        LaunchCommand: new GuestLaunchDescriptor(ExecutablePath: target));
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(request.RequestId, true, LaunchedSandbox: launched));
+                }
+
+                if (request.Command == IpcCommands.GetStatus)
+                {
+                    var runningDev = new RunningSandboxInfo(
+                        SandboxId: DevSandboxId,
+                        ComputeSystemId: "vm-dev-stale-test",
+                        Name: "Dev Workspace",
+                        LifecycleMode: LifecycleMode.Persistent,
+                        State: SandboxInstanceState.Running,
+                        ActiveWindowCount: 0,
+                        ActiveProcessCount: 0,
+                        LocalRdpTunnelPort: 54325,
+                        BorderAccentHex: "#4338CA",
+                        GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                        ProtectedPasswordBase64: null,
+                        StartedAtUtc: DateTimeOffset.UtcNow);
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        request.RequestId,
+                        Success: true,
+                        State: seed,
+                        RunningSandboxes: [.. initialRunning, runningDev]));
+                }
+
+                return Task.FromResult<IpcResponse?>(null);
+            },
+        };
+
+        using var rail = new RecordingRailSessionController
+        {
+            AutoEmitWindowReadyOnLaunch = false,
+        };
+        using var viewModel = new MainViewModel(backend, rail)
+        {
+            HomeLaunchResetDelayMs = 0,
+            LaunchReadinessTimeout = TimeSpan.FromSeconds(10),
+            WindowlessProcessGrace = TimeSpan.FromSeconds(5),
+            LaunchReadinessPollInterval = TimeSpan.FromMilliseconds(30),
+        };
+
+        await viewModel.RefreshStateAsync();
+
+        string tempFile = Path.Combine(Path.GetTempPath(), $"sv-audit-ready-{Guid.NewGuid():N}.txt");
+        await File.WriteAllTextAsync(tempFile, "audit readiness");
+        try
+        {
+            // 1. 2nd drop into an already-running sandbox with baselineWindowCount == 1 must wait for count > 1!
+            rail.EmitWindowCount(ReviewSandboxId, 1);
+            viewModel.Notifications.Clear();
+
+            Task secondDropTask = viewModel.HandleDroppedPathAsync(tempFile, targetSandboxId: ReviewSandboxId);
+            DateTime deadline = DateTime.UtcNow.AddSeconds(2);
+            while (rail.LaunchCalls.Count == 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.Single(rail.LaunchCalls);
+            Assert.True(viewModel.IsHomeLaunching);
+            Assert.False(secondDropTask.IsCompleted);
+
+            await Task.Delay(120);
+            Assert.False(secondDropTask.IsCompleted);
+
+            var swSecond = System.Diagnostics.Stopwatch.StartNew();
+            rail.EmitWindowCount(ReviewSandboxId, 2);
+            await secondDropTask.WaitAsync(TimeSpan.FromSeconds(2));
+            swSecond.Stop();
+
+            Assert.True(swSecond.Elapsed < TimeSpan.FromSeconds(1), $"Expected immediate resolve on WindowCountChanged(2), took {swSecond.ElapsedMilliseconds}ms");
+            Assert.False(viewModel.IsHomeLaunching);
+            Assert.Contains(viewModel.Notifications, n => !n.IsError);
+
+            // 2. Synchronous SessionError emitted during ConnectAndLaunchAsync is caught before wait starts and suppresses success toast!
+            viewModel.Notifications.Clear();
+            rail.OnConnectAndLaunch = sb => rail.EmitSessionError(sb.SandboxId, "Early RAIL init failure");
+            try
+            {
+                var swEarlyError = System.Diagnostics.Stopwatch.StartNew();
+                await viewModel.HandleDroppedPathAsync(tempFile).WaitAsync(TimeSpan.FromSeconds(2));
+                swEarlyError.Stop();
+
+                Assert.True(swEarlyError.Elapsed < TimeSpan.FromSeconds(1), $"Early SessionError should resolve immediately, took {swEarlyError.ElapsedMilliseconds}ms");
+                Assert.False(viewModel.IsHomeLaunching);
+                Assert.Contains(viewModel.Notifications, n => n.IsError && n.Body.Contains("Early RAIL init failure", StringComparison.Ordinal));
+                Assert.DoesNotContain(viewModel.Notifications, n => !n.IsError);
+            }
+            finally
+            {
+                rail.OnConnectAndLaunch = null;
+            }
+
+            // 3. Stale exited processes in a persistent sandbox must NOT prematurely trigger WindowlessProcessGrace!
+            DateTimeOffset historical = DateTimeOffset.UtcNow.AddMinutes(-15);
+            backend.SetTelemetry(
+                DevSandboxId,
+                new SandboxTelemetrySnapshot(
+                    SandboxId: DevSandboxId,
+                    SandboxName: "Dev Workspace",
+                    IsRunning: true,
+                    CanOfflineScan: true,
+                    HasOfflineScan: false,
+                    LastOfflineScanUtc: null,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(
+                            ProcessId: 4100,
+                            ParentProcessId: 1000,
+                            ImageName: "old_run.exe",
+                            ImagePath: @"C:\Tools\old_run.exe",
+                            CommandLine: null,
+                            StartedAtUtc: historical,
+                            ExitedAtUtc: historical.AddSeconds(20),
+                            ExitCode: 0,
+                            IsAlive: false),
+                    ],
+                    Files: [],
+                    Registry: [],
+                    Network: [],
+                    LastSequence: 1));
+
+            forceZeroActiveProcessForDev = true;
+            viewModel.WindowlessProcessGrace = TimeSpan.FromMilliseconds(100);
+            viewModel.LaunchReadinessPollInterval = TimeSpan.FromMilliseconds(25);
+            viewModel.Notifications.Clear();
+
+            Task stalePersistTask = viewModel.HandleDroppedPathAsync(tempFile, targetSandboxId: DevSandboxId);
+            deadline = DateTime.UtcNow.AddSeconds(2);
+            while (rail.LaunchCalls.Count < 3 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            // Wait > 3x WindowlessProcessGrace (350ms vs 100ms) — stale exited process must NOT trigger grace completion.
+            await Task.Delay(350);
+            Assert.False(stalePersistTask.IsCompleted);
+            Assert.True(viewModel.IsHomeLaunching);
+
+            var swPersistWindow = System.Diagnostics.Stopwatch.StartNew();
+            rail.EmitWindowCount(DevSandboxId, 1);
+            await stalePersistTask.WaitAsync(TimeSpan.FromSeconds(2));
+            swPersistWindow.Stop();
+
+            Assert.True(swPersistWindow.Elapsed < TimeSpan.FromSeconds(1));
+            Assert.False(viewModel.IsHomeLaunching);
+            Assert.Contains(viewModel.Notifications, n => !n.IsError);
+        }
+        finally
+        {
+            File.Delete(tempFile);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task InspectorAuditRegressionsDiskScanLocalizationArtifactStateAndGraphViewportStability()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+
+        DateTimeOffset t0 = DateTimeOffset.UtcNow.AddMinutes(-2);
+        SandvisorStateDocument seed = CreateSeedState("zh-CN");
+        var extractGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool gateNextExtract = false;
+
+        var backend = new RecordingBackendClient(seed, CreateSeedRunning())
+        {
+            CustomHandler = async (request, ct) =>
+            {
+                if (request.Command == IpcCommands.ExtractArtifacts && gateNextExtract)
+                {
+                    gateNextExtract = false;
+                    await extractGate.Task.WaitAsync(ct);
+                }
+
+                return null;
+            },
+        };
+
+        SandboxTelemetrySnapshot initialSnap = CreateRichTelemetrySnapshot(ReviewSandboxId, "7-Zip Review Lab", isRunning: true);
+        List<TelemetryFileEvent> files =
+        [
+            // 1. Live created file with PID > 0 followed by generic DiskDiff event -> MUST keep real process attribution.
+            new(1, t0.AddSeconds(1), "Created", @"C:\Users\admin\Downloads\keep_pid.bin",
+                "installer.exe", 2048, 4096, "1111111111111111111111111111111111111111111111111111111111111111",
+                CanExtract: true, Source: TelemetrySource.LiveKernel),
+            new(2, t0.AddSeconds(2), "Modified", @"C:\Users\admin\Downloads\keep_pid.bin",
+                "DiskDiff", 0, 4096, "1111111111111111111111111111111111111111111111111111111111111111",
+                CanExtract: true, Source: TelemetrySource.DiskDiff),
+
+            // 2. Live created file with ProcessName only (ProcessId == 0) followed by generic DiskDiff -> MUST keep real process name.
+            new(3, t0.AddSeconds(3), "Created", @"C:\Users\admin\Downloads\keep_name_only.bin",
+                "custom_agent.exe", 0, 2048, null,
+                CanExtract: true, Source: TelemetrySource.LiveKernel),
+            new(4, t0.AddSeconds(4), "Modified", @"C:\Users\admin\Downloads\keep_name_only.bin",
+                "DiskDiff", 0, 2048, null,
+                CanExtract: true, Source: TelemetrySource.DiskDiff),
+
+            // 3. Pure DiskDiff file with raw "DiskDiff" processName -> MUST display localized Disk scan label and not store literal "DiskDiff".
+            new(5, t0.AddSeconds(5), "Created", @"C:\Users\admin\AppData\Roaming\offline_only.bin",
+                "DiskDiff", 0, 8192, "2222222222222222222222222222222222222222222222222222222222222222",
+                CanExtract: true, Source: TelemetrySource.DiskDiff),
+
+            // 4. Created with SHA-256 then live Modified without SHA-256 -> MUST clear stale SHA-256.
+            new(6, t0.AddSeconds(6), "Created", @"C:\Users\admin\Downloads\mutated.txt",
+                "notepad.exe", 3180, 128, "3333333333333333333333333333333333333333333333333333333333333333",
+                CanExtract: true, Source: TelemetrySource.LiveKernel),
+            new(7, t0.AddSeconds(7), "Modified", @"C:\Users\admin\Downloads\mutated.txt",
+                "notepad.exe", 3180, 256, null,
+                CanExtract: true, Source: TelemetrySource.LiveKernel),
+
+            // 5. Non-extractable artifact for inline button disable check.
+            new(8, t0.AddSeconds(8), "Created", @"C:\Users\admin\Downloads\locked_item.dat",
+                "installer.exe", 2048, 512, null,
+                CanExtract: false, Source: TelemetrySource.LiveKernel),
+        ];
+
+        List<TelemetryRegistryEvent> registry =
+        [
+            .. initialSnap.Registry,
+            new(90, t0.AddSeconds(9), "SetValue", @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "OfflineEntry", @"C:\Users\admin\AppData\Roaming\offline_only.bin",
+                "DiskDiff", 0, IsPersistence: true, Source: TelemetrySource.DiskDiff),
+        ];
+
+        SandboxTelemetrySnapshot auditSnap = initialSnap with
+        {
+            Files = files,
+            Registry = registry,
+            LastSequence = 100,
+        };
+        backend.SetTelemetry(ReviewSandboxId, auditSnap);
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateInspectorCommand.Execute(null);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+
+            InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            BehaviorGraphCanvas? graphCanvas = inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl");
+            Assert.NotNull(graphCanvas);
+
+            // --- Finding 6: Opening & closing Detail Drawer while zoomed/panned must NOT re-layout or shift BasePositions ---
+            Point? canvasOrigin = graphCanvas.TranslatePoint(new Point(0, 0), window);
+            Assert.NotNull(canvasOrigin);
+            Point zoomPoint = canvasOrigin.Value + new Point(graphCanvas.Bounds.Width * 0.5, graphCanvas.Bounds.Height * 0.5);
+            window.MouseWheel(zoomPoint, new Vector(0, 2), RawInputModifiers.None);
+            PumpUi(window);
+
+            Dictionary<string, Point> baselinePositions = viewModel.Inspector.GraphModel.Nodes
+                .ToDictionary(static n => n.Id, static n => n.BasePosition, StringComparer.Ordinal);
+            double widthBeforeDrawer = graphCanvas.Bounds.Width;
+            Assert.True(widthBeforeDrawer > 500);
+
+            BehaviorGraphNode firstProcNode = viewModel.Inspector.GraphModel.Nodes.First(n => n.Kind == BehaviorGraphNodeKind.Process);
+            viewModel.Inspector.SelectGraphNode(firstProcNode);
+            PumpUi(window);
+
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+            Assert.True(graphCanvas.Bounds.Width < widthBeforeDrawer - 200.0);
+            foreach (BehaviorGraphNode node in viewModel.Inspector.GraphModel.Nodes)
+            {
+                Assert.Equal(baselinePositions[node.Id], node.BasePosition);
+            }
+
+            viewModel.Inspector.CloseDetailDrawerCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+            foreach (BehaviorGraphNode node in viewModel.Inspector.GraphModel.Nodes)
+            {
+                Assert.Equal(baselinePositions[node.Id], node.BasePosition);
+            }
+
+            // --- Finding 9: Wheel zoom during an active pan preserves pan offset on subsequent pointer move ---
+            viewModel.Inspector.ResetGraphLayoutCommand.Execute(null);
+            PumpUi(window);
+
+            Point emptyLocal = new(24, graphCanvas.Bounds.Height - 24);
+            Point panStart = canvasOrigin.Value + emptyLocal;
+            Point panMid = panStart + new Point(80, -40);
+            Point panEnd = panMid + new Point(22, -14);
+
+            window.MouseDown(panStart, MouseButton.Left, RawInputModifiers.None);
+            window.MouseMove(panMid, RawInputModifiers.None);
+            PumpUi(window);
+
+            // Zoom while left button is still held down (active pan).
+            window.MouseWheel(panMid, new Vector(0, 2), RawInputModifiers.None);
+            PumpUi(window);
+            Vector panRightAfterWheel = graphCanvas.PanOffset;
+
+            // Continue dragging after wheel zoom — must move smoothly from panRightAfterWheel with zero snap-back!
+            window.MouseMove(panEnd, RawInputModifiers.None);
+            PumpUi(window);
+
+            Assert.InRange(graphCanvas.PanOffset.X, panRightAfterWheel.X + 21.0, panRightAfterWheel.X + 23.0);
+            Assert.InRange(graphCanvas.PanOffset.Y, panRightAfterWheel.Y - 15.0, panRightAfterWheel.Y - 13.0);
+
+            window.MouseUp(panEnd, MouseButton.Left, RawInputModifiers.None);
+            PumpUi(window);
+
+            // --- Finding 1 & Finding 8: DiskDiff localized display, live language refresh, search, non-overwrite, and stale Sha256 clear ---
+            viewModel.Inspector.SelectTabArtifactsCommand.Execute(null);
+            PumpUi(window);
+
+            InspectorArtifactRow keepPidRow = Assert.Single(viewModel.Inspector.PagedArtifacts, a => a.FileName == "keep_pid.bin");
+            Assert.Equal("installer.exe (2048)", keepPidRow.ProcessDisplay);
+
+            InspectorArtifactRow keepNameRow = Assert.Single(viewModel.Inspector.PagedArtifacts, a => a.FileName == "keep_name_only.bin");
+            Assert.Equal("custom_agent.exe", keepNameRow.ProcessDisplay);
+
+            InspectorArtifactRow diskScanRow = Assert.Single(viewModel.Inspector.PagedArtifacts, a => a.FileName == "offline_only.bin");
+            Assert.Null(diskScanRow.Item.ProcessName);
+            Assert.Equal("磁盘取证", diskScanRow.ProcessDisplay);
+
+            InspectorArtifactRow mutatedRow = Assert.Single(viewModel.Inspector.PagedArtifacts, a => a.FileName == "mutated.txt");
+            Assert.Null(mutatedRow.Sha256);
+
+            // Detail drawer for DiskDiff artifact also displays localized label, never "DiskDiff".
+            viewModel.Inspector.SelectArtifactRowCommand.Execute(diskScanRow);
+            PumpUi(window);
+            Assert.Contains(
+                viewModel.Inspector.SelectedDetail!.Metadata,
+                f => string.Equals(f.Value, "磁盘取证", StringComparison.Ordinal));
+            AssertNoJargonInVisibleText(inspectorView);
+
+            // Live language switch updates ProcessDisplay on existing Artifact, File, and Registry rows!
+            bool artifactProcessNotified = false;
+            diskScanRow.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName == nameof(InspectorArtifactRow.ProcessDisplay))
+                {
+                    artifactProcessNotified = true;
+                }
+            };
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+            Assert.True(artifactProcessNotified);
+            Assert.Equal("Disk scan", diskScanRow.ProcessDisplay);
+            Assert.Contains(
+                viewModel.Inspector.SelectedDetail!.Metadata,
+                f => string.Equals(f.Value, "Disk scan", StringComparison.Ordinal));
+
+            // Searching localized Disk scan label finds DiskDiff rows in Artifacts, Files, and Registry.
+            viewModel.Inspector.ArtifactSearchText = "Disk scan";
+            Assert.Single(viewModel.Inspector.PagedArtifacts, a => a.FileName == "offline_only.bin");
+            viewModel.Inspector.ArtifactSearchText = string.Empty;
+
+            viewModel.Inspector.SelectTabFilesCommand.Execute(null);
+            PumpUi(window);
+            Assert.Contains(viewModel.Inspector.PagedFiles, f => f.Path.EndsWith("offline_only.bin", StringComparison.OrdinalIgnoreCase) && f.ProcessDisplay == "Disk scan");
+            viewModel.Inspector.FileSearchText = "Disk scan";
+            Assert.Contains(viewModel.Inspector.PagedFiles, f => f.Path.EndsWith("offline_only.bin", StringComparison.OrdinalIgnoreCase));
+            viewModel.Inspector.FileSearchText = string.Empty;
+
+            viewModel.Inspector.SelectTabRegistryCommand.Execute(null);
+            PumpUi(window);
+            Assert.Contains(viewModel.Inspector.PagedRegistry, r => r.Record.ValueName == "OfflineEntry" && r.ProcessDisplay == "Disk scan");
+            viewModel.Inspector.RegistrySearchText = "Disk scan";
+            Assert.Single(viewModel.Inspector.PagedRegistry);
+            viewModel.Inspector.RegistrySearchText = string.Empty;
+
+            // Verify live language switch raises PropertyChanged(ProcessDisplay) on currently paged File & Registry rows.
+            InspectorFileRow currentDiskFileRow = Assert.Single(viewModel.Inspector.PagedFiles, f => f.Path.EndsWith("offline_only.bin", StringComparison.OrdinalIgnoreCase));
+            InspectorRegistryRow currentDiskRegRow = Assert.Single(viewModel.Inspector.PagedRegistry, r => r.Record.ValueName == "OfflineEntry");
+            bool fileProcessNotified = false;
+            bool regProcessNotified = false;
+            currentDiskFileRow.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName == nameof(InspectorFileRow.ProcessDisplay))
+                {
+                    fileProcessNotified = true;
+                }
+            };
+            currentDiskRegRow.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName == nameof(InspectorRegistryRow.ProcessDisplay))
+                {
+                    regProcessNotified = true;
+                }
+            };
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+            Assert.True(fileProcessNotified);
+            Assert.True(regProcessNotified);
+            Assert.Equal("磁盘取证", currentDiskFileRow.ProcessDisplay);
+            Assert.Equal("磁盘取证", currentDiskRegRow.ProcessDisplay);
+
+            // --- Finding 11: Inline Artifacts Extract button disables while IsExtracting == true ---
+            viewModel.Inspector.SelectTabArtifactsCommand.Execute(null);
+            PumpUi(window);
+
+            InspectorArtifactRow extractableRow = Assert.Single(viewModel.Inspector.PagedArtifacts, a => a.FileName == "keep_pid.bin");
+            InspectorArtifactRow nonExtractableRow = Assert.Single(viewModel.Inspector.PagedArtifacts, a => a.FileName == "locked_item.dat");
+            Assert.True(viewModel.Inspector.ExtractSingleArtifactRowCommand.CanExecute(extractableRow));
+            Assert.False(viewModel.Inspector.ExtractSingleArtifactRowCommand.CanExecute(nonExtractableRow));
+
+            Button extractableBtn = inspectorView
+                .GetVisualDescendants()
+                .OfType<Button>()
+                .Single(b => ReferenceEquals(b.CommandParameter, extractableRow));
+            Button nonExtractableBtn = inspectorView
+                .GetVisualDescendants()
+                .OfType<Button>()
+                .Single(b => ReferenceEquals(b.CommandParameter, nonExtractableRow));
+
+            Assert.True(extractableBtn.IsEffectivelyEnabled);
+            Assert.False(nonExtractableBtn.IsEffectivelyEnabled);
+
+            gateNextExtract = true;
+            Task extractTask = viewModel.Inspector.ExtractAllArtifactsCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.Inspector.IsExtracting);
+            Assert.False(viewModel.Inspector.ExtractSingleArtifactRowCommand.CanExecute(extractableRow));
+            Assert.False(extractableBtn.IsEffectivelyEnabled);
+
+            extractGate.SetResult(true);
+            await extractTask;
+            PumpUi(window);
+
+            Assert.False(viewModel.Inspector.IsExtracting);
+            Assert.True(viewModel.Inspector.ExtractSingleArtifactRowCommand.CanExecute(extractableRow));
+            Assert.True(extractableBtn.IsEffectivelyEnabled);
+            Assert.False(nonExtractableBtn.IsEffectivelyEnabled);
+
+            // --- Finding 7: Deleting an open artifact closes the Detail Drawer ---
+            viewModel.Inspector.SelectArtifactRowCommand.Execute(extractableRow);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+            Assert.Equal(extractableRow.ItemKey, viewModel.Inspector.SelectedDetail!.ItemKey);
+
+            SandboxTelemetrySnapshot afterDeleteSnap = auditSnap with
+            {
+                Files =
+                [
+                    .. auditSnap.Files,
+                    new TelemetryFileEvent(
+                        Sequence: 101,
+                        TimestampUtc: t0.AddSeconds(20),
+                        Action: "Deleted",
+                        Path: extractableRow.Path,
+                        ProcessName: "installer.exe",
+                        ProcessId: 2048,
+                        SizeBytes: 0,
+                        Sha256: null,
+                        CanExtract: false,
+                        Source: TelemetrySource.LiveKernel),
+                ],
+                LastSequence = 101,
+            };
+            backend.SetTelemetry(ReviewSandboxId, afterDeleteSnap);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+            Assert.Null(viewModel.Inspector.SelectedDetail);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    private static void AssertNoJargonInVisibleText(Visual root)
+    {
+        string[] forbidden = ["ETW", "VHDX", "WFP", "Plan 9", "DiskDiff"];
+        foreach (TextBlock tb in root.GetVisualDescendants().OfType<TextBlock>())
+        {
+            string? text = tb.Text;
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                continue;
+            }
+
+            for (int i = 0; i < forbidden.Length; i++)
+            {
+                Assert.DoesNotContain(forbidden[i], text, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+    }
+
+    private static SandboxTelemetrySnapshot CreateRichTelemetrySnapshot(string sandboxId, string name, bool isRunning)
+    {
+        DateTimeOffset t0 = DateTimeOffset.UtcNow.AddMinutes(-3);
+
+        List<TelemetryProcessRecord> processes =
+        [
+            new(1024, 0, "explorer.exe", @"C:\Windows\explorer.exe", @"C:\Windows\explorer.exe", t0, IsAlive: true, IsTrackedRoot: true),
+            new(2048, 1024, "7z2409-x64.exe", @"C:\Users\admin\Downloads\7z2409-x64.exe", "\"C:\\Users\\admin\\Downloads\\7z2409-x64.exe\" /S", t0.AddSeconds(4), IsAlive: true, IsTrackedRoot: true),
+            new(3012, 2048, "cmd.exe", @"C:\Windows\System32\cmd.exe", "cmd.exe /c powershell -NoProfile -File C:\\Users\\admin\\AppData\\Local\\Temp\\stage.ps1", t0.AddSeconds(9), IsAlive: true),
+            new(3180, 3012, "powershell.exe", @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "powershell.exe -NoProfile -ExecutionPolicy Bypass -File stage.ps1", t0.AddSeconds(11), IsAlive: true),
+            new(3450, 3012, "conhost.exe", @"C:\Windows\System32\conhost.exe", @"\??\C:\Windows\system32\conhost.exe 0x4", t0.AddSeconds(12), IsAlive: true),
+            new(3600, 3180, "certutil.exe", @"C:\Windows\System32\certutil.exe", "certutil.exe -decode payload.b64 updater.dll", t0.AddSeconds(15), ExitedAtUtc: t0.AddSeconds(19), ExitCode: 0, IsAlive: false),
+        ];
+
+        List<TelemetryFileEvent> files = new(62);
+        long seq = 1;
+        files.Add(new(seq++, t0.AddSeconds(12), "Created", @"C:\Users\admin\AppData\Local\Temp\stage.ps1", "7z2409-x64.exe", 2048, 4210, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", CanExtract: true));
+        files.Add(new(seq++, t0.AddSeconds(16), "Created", @"C:\Users\admin\AppData\Roaming\AppCache\updater.dll", "certutil.exe", 3600, 184320, "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce", CanExtract: true));
+        files.Add(new(seq++, t0.AddSeconds(18), "Modified", @"C:\Users\admin\Documents\notes.txt", "powershell.exe", 3180, 1280, null, CanExtract: false));
+        files.Add(new(seq++, t0.AddSeconds(20), "Deleted", @"C:\Users\admin\AppData\Local\Temp\payload.b64", "powershell.exe", 3180, 0, null, CanExtract: false));
+
+        for (int i = 0; i < 58; i++)
+        {
+            string action = (i % 4) switch
+            {
+                0 => "Created",
+                1 => "Modified",
+                2 => "Deleted",
+                _ => "Renamed",
+            };
+            bool extractable = action == "Created" && i < 12;
+            files.Add(new TelemetryFileEvent(
+                Sequence: seq++,
+                TimestampUtc: t0.AddSeconds(22 + i),
+                Action: action,
+                Path: $@"C:\Users\admin\AppData\Local\Temp\artifact_{i + 1:000}.dat",
+                ProcessName: i % 2 == 0 ? "powershell.exe" : "7z2409-x64.exe",
+                ProcessId: i % 2 == 0 ? 3180 : 2048,
+                SizeBytes: action == "Deleted" ? 0 : 1024L * (i + 2),
+                Sha256: extractable ? $"a1b2c3d4e5f60718293a4b5c6d7e8f90{i:x32}"[..64] : null,
+                CanExtract: extractable));
+        }
+
+        List<TelemetryRegistryEvent> registry =
+        [
+            new(seq++, t0.AddSeconds(17), "SetValue", @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "ReviewUpdater", @"C:\Users\admin\AppData\Roaming\AppCache\updater.dll", "powershell.exe", 3180, IsPersistence: true),
+            new(seq++, t0.AddSeconds(19), "SetValue", @"HKLM\Software\Microsoft\Windows\CurrentVersion\RunOnce", "StageTask", @"cmd.exe /c stage.ps1", "cmd.exe", 3012, IsPersistence: true),
+            new(seq++, t0.AddSeconds(21), "CreateKey", @"HKCU\Software\7-Zip\Options", null, null, "7z2409-x64.exe", 2048, IsPersistence: false),
+        ];
+
+        for (int i = 0; i < 9; i++)
+        {
+            registry.Add(new TelemetryRegistryEvent(
+                Sequence: seq++,
+                TimestampUtc: t0.AddSeconds(25 + i),
+                Action: i % 3 == 0 ? "DeleteValue" : "SetValue",
+                KeyPath: $@"HKCU\Software\AppReview\Config\Item{i + 1}",
+                ValueName: $"Setting{i + 1}",
+                ValueData: $"Value_{i + 1}",
+                ProcessName: "7z2409-x64.exe",
+                ProcessId: 2048,
+                IsPersistence: false));
+        }
+
+        List<TelemetryNetworkEvent> network =
+        [
+            new(seq++, t0.AddSeconds(13), "DNS", "1.1.1.1", "api.github.com", 53, "powershell.exe", 3180, IsBlocked: false, BytesSent: 92),
+            new(seq++, t0.AddSeconds(14), "TCP", "140.82.121.6", "api.github.com", 443, "powershell.exe", 3180, IsBlocked: false, BytesSent: 18420),
+            new(seq++, t0.AddSeconds(16), "TCP", "192.168.1.1", null, 445, "powershell.exe", 3180, IsBlocked: true, BytesSent: 0),
+            new(seq++, t0.AddSeconds(18), "TCP", "10.0.0.5", null, 3389, "cmd.exe", 3012, IsBlocked: true, BytesSent: 0),
+            new(seq++, t0.AddSeconds(20), "UDP", "172.217.16.14", "update.googleapis.com", 443, "7z2409-x64.exe", 2048, IsBlocked: false, BytesSent: 2048),
+            new(seq++, t0.AddSeconds(22), "TCP", "104.18.32.7", "cdn.example.org", 443, "7z2409-x64.exe", 2048, IsBlocked: false, BytesSent: 4096),
+            new(seq++, t0.AddSeconds(24), "DNS", "8.8.8.8", "telemetry.example.net", 53, "powershell.exe", 3180, IsBlocked: false, BytesSent: 74),
+            new(seq++, t0.AddSeconds(26), "TCP", "192.168.1.50", null, 8080, "powershell.exe", 3180, IsBlocked: true, BytesSent: 0),
+            new(seq++, t0.AddSeconds(28), "TCP", "52.96.165.130", "login.microsoftonline.com", 443, "explorer.exe", 1024, IsBlocked: false, BytesSent: 3120),
+            new(seq++, t0.AddSeconds(30), "UDP", "162.159.200.1", "time.cloudflare.com", 123, "explorer.exe", 1024, IsBlocked: false, BytesSent: 48),
+        ];
+
+        return new SandboxTelemetrySnapshot(
+            SandboxId: sandboxId,
+            SandboxName: name,
+            IsRunning: isRunning,
+            CanOfflineScan: true,
+            HasOfflineScan: false,
+            LastOfflineScanUtc: null,
+            Processes: processes,
+            Files: files,
+            Registry: registry,
+            Network: network,
+            LastSequence: seq - 1);
+    }
+
+    private static SandboxTelemetrySnapshot CreateStoppedTelemetrySnapshot(string sandboxId, string name)
+    {
+        return new SandboxTelemetrySnapshot(
+            SandboxId: sandboxId,
+            SandboxName: name,
+            IsRunning: false,
+            CanOfflineScan: true,
+            HasOfflineScan: false,
+            LastOfflineScanUtc: null,
+            Processes: [],
+            Files: [],
+            Registry: [],
+            Network: [],
+            LastSequence: 0);
+    }
+
+    [Fact]
+    public async Task NamedPipeBackendClientRejectsSaveAndDeleteSandboxWhenServiceIsOffline()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"sv-offline-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var client = new NamedPipeBackendClient(
+                pipeName: $"SandvisorNonExistentPipe_{Guid.NewGuid():N}",
+                localDataRootPath: tempRoot);
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            var profile = new SandboxProfile(
+                Id: "sbx-offline-test",
+                Name: "Offline Test",
+                TemplateId: string.Empty,
+                LifecycleMode: LifecycleMode.Persistent,
+                ActiveVhdxPath: string.Empty,
+                SavedStateFilePath: null,
+                Resources: new ResourceQuotaSettings(),
+                Gpu: new GpuSettings(GpuMode.Disabled),
+                Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                Redirection: new DeviceRedirectionSettings(),
+                SharedFolders: [],
+                Snapshots: [],
+                BorderAccentHex: "#0066CC",
+                PinnedOnHome: false,
+                CreatedAtUtc: now,
+                LastUsedAtUtc: now);
+
+            IpcResponse saveResp = await client.SendAsync(
+                new IpcRequest("req-save", IpcCommands.SaveSandbox, Profile: profile),
+                ct);
+            Assert.False(saveResp.Success);
+            Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, saveResp.ErrorMessage);
+
+            IpcResponse deleteResp = await client.SendAsync(
+                new IpcRequest("req-del", IpcCommands.DeleteSandbox, SandboxId: profile.Id),
+                ct);
+            Assert.False(deleteResp.Success);
+            Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, deleteResp.ErrorMessage);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SingleInstanceActivationServerBuffersColdStartActivationsUntilHandlerAttaches()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sid = PipeSecurityHelper.GetCurrentUserSid();
+        string pipeName = $"SandvisorColdStartTest_{Guid.NewGuid():N}";
+
+        using var server = new SingleInstanceActivationServer(pipeName, new SecurityIdentifier(sid));
+
+        // Forward two activation payloads BEFORE any handler is attached (simulating cold start).
+        Assert.True(SingleInstanceActivationServer.TryForwardToExistingInstance(pipeName, ["--run-ephemeral", @"C:\temp\a.txt"]));
+        Assert.True(SingleInstanceActivationServer.TryForwardToExistingInstance(pipeName, ["--run-ephemeral", @"C:\temp\b.txt"]));
+
+        // Give the background listener loop a moment to receive and enqueue both frames.
+        await Task.Delay(120, ct);
+
+        List<IReadOnlyList<string>> received = [];
+        var allDrained = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        server.AttachHandler(args =>
+        {
+            lock (received)
+            {
+                received.Add(args);
+                if (received.Count >= 2)
+                {
+                    allDrained.TrySetResult(true);
+                }
+            }
+        });
+
+        await allDrained.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+
+        Assert.Equal(2, received.Count);
+        Assert.Equal(@"C:\temp\a.txt", received[0][1]);
+        Assert.Equal(@"C:\temp\b.txt", received[1][1]);
+    }
+
+    [AvaloniaFact]
+    public async Task Round2InspectorNavigationSettingsAndCopyStepEndToEnd()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        SandvisorStateDocument seedState = CreateSeedState(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        List<RunningSandboxInfo> seedRunning = CreateSeedRunning();
+
+        // Build rich multi-page telemetry (>120 rows) so Graph -> "查看详情" jumps across pages (Page 3!).
+        var processes = new List<TelemetryProcessRecord>
+        {
+            new(1001, 400, "rufus-4.15.exe", @"C:\SandvisorIncoming\rufus-4.15.exe", "\"C:\\SandvisorIncoming\\rufus-4.15.exe\"", now.AddMinutes(-3), null, null, true, true, TelemetrySource.LiveKernel),
+            new(2042, 1001, "AppInstaller.exe", @"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.24.0.0_x64__8wekyb3d8bbwe\AppInstaller.exe", "\"AppInstaller.exe\" \"C:\\SandvisorIncoming\\pkg.msix\"", now.AddMinutes(-2), null, null, true, false, TelemetrySource.LiveKernel),
+        };
+        for (int p = 3; p <= 60; p++)
+        {
+            processes.Add(new TelemetryProcessRecord(
+                3000 + p,
+                1001,
+                $"worker-{p:00}.exe",
+                $@"C:\SandvisorIncoming\workers\worker-{p:00}.exe",
+                null,
+                now.AddSeconds(-120 + p),
+                now.AddSeconds(-60 + p),
+                0,
+                false,
+                false,
+                TelemetrySource.LiveKernel));
+        }
+
+        // Put target extractable file on Page 3 (Sequence 118, index 117 when sorted asc by Sequence -> Page 3, row 17).
+        var files = new List<TelemetryFileEvent>(125);
+        for (int i = 1; i <= 125; i++)
+        {
+            bool isTarget = i == 118;
+            files.Add(new TelemetryFileEvent(
+                Sequence: i,
+                TimestampUtc: now.AddSeconds(-130 + i),
+                ProcessId: isTarget ? 2042 : 1001,
+                ProcessName: isTarget ? "AppInstaller.exe" : "rufus-4.15.exe",
+                Action: isTarget ? "Created" : "Modified",
+                Path: isTarget
+                    ? @"C:\Users\admin\AppData\Local\SandvisorDrop\installed-payload.bin"
+                    : $@"C:\Users\admin\AppData\Local\Temp\stage-{i:000}.tmp",
+                SizeBytes: isTarget ? 2_457_600 : 1024 * i,
+                Sha256: isTarget ? "a1b2c3d4e5f60718293a4b5c6d7e8f901234567890abcdef1234567890abcdef" : null,
+                CanExtract: isTarget,
+                Source: TelemetrySource.LiveKernel));
+        }
+
+        // Put a very long persistence Registry key on Page 3 (Sequence 112) to test both truncation/no-overflow AND Page 3 jump!
+        var registry = new List<TelemetryRegistryEvent>(120);
+        for (int i = 1; i <= 120; i++)
+        {
+            bool isPersistenceTarget = i == 112;
+            registry.Add(new TelemetryRegistryEvent(
+                Sequence: i,
+                TimestampUtc: now.AddSeconds(-125 + i),
+                ProcessId: 2042,
+                ProcessName: "AppInstaller.exe",
+                Action: "SetValue",
+                KeyPath: isPersistenceTarget
+                    ? @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\VeryLongSandvisorPersistenceEntryNameThatMustNeverOverflowIntoSourceProcessColumn"
+                    : $@"HKCU\Software\SandvisorTest\SubKey\Section_{i:000}\VeryLongRegistryPathSegmentForTruncationVerification",
+                ValueName: isPersistenceTarget ? "SandvisorAutoStartPayload" : $"SettingValue_{i:000}",
+                ValueData: @"C:\Users\admin\AppData\Local\SandvisorDrop\installed-payload.bin --silent",
+                IsPersistence: isPersistenceTarget,
+                Source: TelemetrySource.LiveKernel));
+        }
+
+        // Put a blocked network event on Page 2 (Sequence 58).
+        var network = new List<TelemetryNetworkEvent>(65);
+        for (int i = 1; i <= 65; i++)
+        {
+            bool isBlockedTarget = i == 58;
+            network.Add(new TelemetryNetworkEvent(
+                Sequence: i,
+                TimestampUtc: now.AddSeconds(-70 + i),
+                ProcessId: 2042,
+                ProcessName: "AppInstaller.exe",
+                Protocol: "TCP",
+                RemoteEndpoint: isBlockedTarget ? "192.168.1.50" : $"203.0.113.{(i % 200) + 1}",
+                RemotePort: (ushort)(isBlockedTarget ? 445 : 443),
+                DomainName: isBlockedTarget ? "lan-nas.internal.local" : $"cdn-{i:00}.example.net",
+                BytesSent: 512 * i,
+                IsBlocked: isBlockedTarget,
+                Source: TelemetrySource.LiveKernel));
+        }
+
+        var richTelemetry = new SandboxTelemetrySnapshot(
+            SandboxId: ReviewSandboxId,
+            SandboxName: "7-Zip Review Lab",
+            IsRunning: true,
+            CanOfflineScan: true,
+            HasOfflineScan: false,
+            LastOfflineScanUtc: null,
+            Processes: processes,
+            Files: files,
+            Registry: registry,
+            Network: network,
+            LastSequence: 500);
+
+        // Start with 0 sandboxes first to verify Inspector empty state, then switch to populated state!
+        SandvisorStateDocument emptySandboxState = seedState with { Sandboxes = [] };
+        var backend = new RecordingBackendClient(emptySandboxState, []);
+        var rail = new RecordingRailSessionController();
+        string? activeLaunchPhase = null;
+        bool usePopulatedState = false;
+        TaskCompletionSource<bool>? launchGate = null;
+
+        backend.CustomHandler = async (req, _) =>
+        {
+            if (req.Command == IpcCommands.GetStatus && (activeLaunchPhase is not null || usePopulatedState))
+            {
+                return new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    State: seedState,
+                    RunningSandboxes: seedRunning,
+                    StandbyStatus: new WarmStandbyStatus(true, true, CleanTemplateId, "Clean System", "standby-test", 128),
+                    HostGpus: [new HostGpuDeviceInfo("NVIDIA GeForce RTX 4080", @"\\?\PCI#VEN_10DE", null)],
+                    ActiveLaunchPhase: activeLaunchPhase);
+            }
+
+            if (req.Command == IpcCommands.UpdateSettings && req.Settings is not null && usePopulatedState)
+            {
+                seedState = seedState with { Settings = req.Settings };
+                return new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    State: seedState,
+                    RunningSandboxes: seedRunning,
+                    StandbyStatus: new WarmStandbyStatus(true, true, CleanTemplateId, "Clean System", "standby-test", 128));
+            }
+
+            if (req.Command == IpcCommands.LaunchSandbox && launchGate is not null)
+            {
+                await launchGate.Task;
+                return new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    LaunchedSandbox: seedRunning[0]);
+            }
+
+            return null;
+        };
+        backend.SetTelemetry(ReviewSandboxId, richTelemetry);
+
+        using var viewModel = new MainViewModel(backend, rail)
+        {
+            HomeLaunchResetDelayMs = 0,
+            LaunchReadinessTimeout = TimeSpan.FromMilliseconds(250),
+            WindowlessProcessGrace = TimeSpan.FromMilliseconds(50),
+            LaunchReadinessPollInterval = TimeSpan.FromMilliseconds(25),
+        };
+        var window = new MainWindow { DataContext = viewModel, Width = 1160, Height = 700 };
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. Sidebar nav order MUST be: Home, Sandboxes, Templates, Base Images, Inspector, Activity.
+            List<Button> navButtons = window.GetVisualDescendants()
+                .OfType<Button>()
+                .Where(b => b.Classes.Contains("NavBtn"))
+                .ToList();
+            Assert.True(navButtons.Count >= 6);
+            string[] expectedNavOrder =
+            [
+                Loc.Instance.NavHome,
+                Loc.Instance.NavSandboxes,
+                Loc.Instance.NavTemplates,
+                Loc.Instance.NavBaseImages,
+                Loc.Instance.NavInspector,
+                Loc.Instance.NavActivity,
+            ];
+            for (int i = 0; i < expectedNavOrder.Length; i++)
+            {
+                string? label = navButtons[i].GetVisualDescendants().OfType<TextBlock>().FirstOrDefault()?.Text;
+                Assert.Equal(expectedNavOrder[i], label);
+            }
+
+            // 2. Defaults & tooltip copy checks: Clipboard Disabled for new sandboxes, Bidirectional for templates,
+            //    GracePeriod = 30s (10..300), and tooltips say "所有程序退出" / "all programs exit".
+            Assert.Equal(ClipboardMode.Disabled, viewModel.Settings.SelectedDefaultClipboard?.Value);
+            Assert.Equal(ClipboardMode.Bidirectional, viewModel.Settings.SelectedTemplateClipboard?.Value);
+            Assert.Equal(30, (int)Math.Round(viewModel.Settings.ProcessExitGracePeriodSeconds));
+            Assert.Equal("30 秒", viewModel.Settings.GracePeriodDisplay);
+            Assert.Equal("10 秒", SettingsViewModel.FormatGracePeriodDisplay(5));
+            Assert.Equal("1 分钟", SettingsViewModel.FormatGracePeriodDisplay(60));
+            Assert.Equal("1 分 30 秒", SettingsViewModel.FormatGracePeriodDisplay(90));
+            Assert.Equal("5 分钟", SettingsViewModel.FormatGracePeriodDisplay(420));
+            Assert.Contains("所有程序退出", SandvisorLocalizer.Get("Tip.HomeLifecycle"), StringComparison.Ordinal);
+            Assert.Contains("所有程序退出", SandvisorLocalizer.Get("Tip.SettingsGracePeriod"), StringComparison.Ordinal);
+            using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.EnglishLanguageCode))
+            {
+                Assert.Contains("all programs exit", SandvisorLocalizer.Get("Tip.HomeLifecycle"), StringComparison.Ordinal);
+                Assert.Contains("all programs exit", SandvisorLocalizer.Get("Tip.SettingsGracePeriod"), StringComparison.Ordinal);
+                Assert.Equal("1m 30s", SettingsViewModel.FormatGracePeriodDisplay(90));
+                Assert.Equal("5 min", SettingsViewModel.FormatGracePeriodDisplay(300));
+            }
+
+            viewModel.OpenNewSandboxWizardCommand.Execute(null);
+            Assert.Equal(ClipboardMode.Disabled, viewModel.NewSandboxWizard.SelectedClipboard?.Value);
+            viewModel.NewSandboxWizard.CancelCommand.Execute(null);
+
+            // 3. Templates & Base Images header descriptions replace duplicated page titles.
+            viewModel.NavigateTemplatesCommand.Execute(null);
+            PumpUi(window);
+            TemplatesView templatesView = FindSingleDescendant<TemplatesView>(window);
+            Assert.Contains(
+                templatesView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => string.Equals(tb.Text, Loc.Instance.LibraryTemplatesHeaderDesc, StringComparison.Ordinal));
+            CaptureIfRequested(window, screenshotDir, "r2-templates-light.png");
+
+            viewModel.NavigateBaseImagesCommand.Execute(null);
+            PumpUi(window);
+            BaseImagesView baseImagesView = FindSingleDescendant<BaseImagesView>(window);
+            Assert.Contains(
+                baseImagesView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => string.Equals(tb.Text, Loc.Instance.LibraryBaseImagesHeaderDesc, StringComparison.Ordinal));
+            CaptureIfRequested(window, screenshotDir, "r2-base-images-light.png");
+
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "r2-settings-light.png");
+            ScrollViewer? stageScroll = window.GetVisualDescendants()
+                .OfType<ScrollViewer>()
+                .FirstOrDefault(sv => sv.IsVisible && sv.Extent.Height > sv.Viewport.Height);
+            if (stageScroll is not null)
+            {
+                stageScroll.Offset = new Vector(0, 420);
+                PumpUi(window);
+                CaptureIfRequested(window, screenshotDir, "r2-settings-defaults-light.png");
+                stageScroll.Offset = new Vector(0, 0);
+            }
+
+            // 4. Behavior Inspector Empty State when 0 sandboxes exist.
+            viewModel.NavigateInspectorCommand.Execute(null);
+            PumpUi(window);
+            InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            ComboBox sandboxCombo = inspectorView.FindControl<ComboBox>("InspectorSandboxComboBox")!;
+            StackPanel emptyState = inspectorView.FindControl<StackPanel>("InspectorEmptySandboxesState")!;
+            Grid activeWorkspace = inspectorView.FindControl<Grid>("InspectorActiveWorkspace")!;
+
+            Assert.False(viewModel.Inspector.HasSandboxes);
+            Assert.True(viewModel.Inspector.HasNoSandboxes);
+            Assert.False(sandboxCombo.IsEnabled);
+            Assert.True(emptyState.IsVisible);
+            Assert.False(activeWorkspace.IsVisible);
+            CaptureIfRequested(window, screenshotDir, "r2-inspector-empty-light.png");
+
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "r2-inspector-empty-dark.png");
+
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            PumpUi(window);
+            viewModel.Inspector.GoToHomeCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.Home, viewModel.CurrentSection);
+
+            // 5. Home Drop Copying step transitions LIVE when backend reports ActiveLaunchPhase = "Copying".
+            activeLaunchPhase = "Copying";
+            launchGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            string tempDropFile = Path.Combine(Path.GetTempPath(), $"sv-r2-copy-{Guid.NewGuid():N}.exe");
+            await File.WriteAllTextAsync(tempDropFile, "copy-phase-test");
+            try
+            {
+                Task launchTask = viewModel.HandleDroppedPathAsync(tempDropFile);
+                DateTime waitDeadline = DateTime.UtcNow.AddSeconds(3);
+                while (!viewModel.HomeLaunchSteps.Any(s => s.MessageKey == "Home.LaunchStepCopying")
+                    && DateTime.UtcNow < waitDeadline)
+                {
+                    await Task.Delay(25);
+                    PumpUi(window);
+                }
+
+                Assert.True(viewModel.IsHomeLaunching);
+                Assert.Equal(2, viewModel.HomeLaunchSteps.Count);
+                Assert.True(viewModel.HomeLaunchSteps[0].IsCompleted);
+                Assert.Equal("Home.LaunchStepCopying", viewModel.HomeLaunchSteps[1].MessageKey);
+                Assert.True(viewModel.HomeLaunchSteps[1].IsActive);
+                CaptureIfRequested(window, screenshotDir, "r2-home-copying-light.png");
+
+                activeLaunchPhase = null;
+                launchGate.SetResult(true);
+                await launchTask;
+                PumpUi(window);
+            }
+            finally
+            {
+                launchGate = null;
+                activeLaunchPhase = null;
+                if (File.Exists(tempDropFile))
+                {
+                    File.Delete(tempDropFile);
+                }
+            }
+
+            // 6. Populate sandboxes -> Inspector Graph node -> "查看详情" cross-tab / cross-page jump + Process path + Resizable columns!
+            viewModel.Notifications.Clear();
+            usePopulatedState = true;
+            await viewModel.RefreshStateAsync();
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            viewModel.NavigateInspectorCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.Inspector.HasSandboxes);
+            Assert.True(sandboxCombo.IsEnabled);
+            Assert.False(emptyState.IsVisible);
+            Assert.True(activeWorkspace.IsVisible);
+
+            // Select the Page-3 File graph node (file:118) while on Graph tab -> "查看详情" visible at top of drawer.
+            BehaviorGraphNode fileNode = Assert.Single(viewModel.Inspector.GraphModel.Nodes, n => n.Id == "file:118");
+            viewModel.Inspector.SelectGraphNode(fileNode);
+            PumpUi(window);
+
+            Assert.True(viewModel.Inspector.CanJumpToSelectedDetailTable);
+            Button jumpBtn = inspectorView.FindControl<Button>("JumpToDetailTableButton")!;
+            Assert.True(jumpBtn.IsVisible);
+            Assert.Contains(
+                viewModel.Inspector.SelectedDetail!.Metadata,
+                m => m.Label == Loc.Instance.InspectorDetailProcessPathLabel
+                    && m.Value.EndsWith("AppInstaller.exe", StringComparison.OrdinalIgnoreCase));
+            CaptureIfRequested(window, screenshotDir, "r2-inspector-graph-jump-light.png");
+
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "r2-inspector-graph-jump-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            PumpUi(window);
+
+            // Set stale filter + search on Files tab before jumping -> jump clears them, closes Graph drawer, highlights Page 3 row WITHOUT opening Files drawer!
+            viewModel.Inspector.FileSearchText = "nonexistent-filter-text";
+            viewModel.Inspector.SetTabFilterGroup(
+                InspectorTab.Files,
+                new TelemetryFilterGroup(
+                    TelemetryFilterLogic.And,
+                    [new TelemetryFilterCondition("Action", TelemetryFilterOperator.Equals, "Deleted")]));
+            Assert.True(viewModel.Inspector.HasActiveFilterForTab(InspectorTab.Files));
+            await viewModel.Inspector.ViewSelectedDetailInTableCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.Equal(InspectorTab.Files, viewModel.Inspector.SelectedTab);
+            Assert.Equal(string.Empty, viewModel.Inspector.FileSearchText);
+            Assert.False(viewModel.Inspector.HasActiveTabFilters);
+            Assert.Null(viewModel.Inspector.GetTabFilterGroup(InspectorTab.Files));
+            Assert.Equal(3, viewModel.Inspector.ActivePage);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+            Assert.False(viewModel.Inspector.CanJumpToSelectedDetailTable);
+            InspectorFileRow jumpedFileRow = Assert.Single(viewModel.Inspector.PagedFiles, r => r.Sequence == 118);
+            Assert.True(jumpedFileRow.IsSelected);
+            CaptureIfRequested(window, screenshotDir, "r2-inspector-files-light.png");
+
+            // Jump from Graph persistence Registry node (reg:112) -> lands on Registry tab Page 3 highlighted without drawer; clicking row opens drawer with Process Path!
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
+            BehaviorGraphNode regNode = Assert.Single(viewModel.Inspector.GraphModel.Nodes, n => n.Id == "reg:112");
+            viewModel.Inspector.SelectGraphNode(regNode);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.CanJumpToSelectedDetailTable);
+            await viewModel.Inspector.ViewSelectedDetailInTableCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.Equal(InspectorTab.Registry, viewModel.Inspector.SelectedTab);
+            Assert.Equal(3, viewModel.Inspector.ActivePage);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+            InspectorRegistryRow jumpedRegRow = Assert.Single(viewModel.Inspector.PagedRegistry, r => r.Sequence == 112);
+            Assert.True(jumpedRegRow.IsSelected);
+            viewModel.Inspector.SelectRegistryRowCommand.Execute(jumpedRegRow);
+            PumpUi(window);
+            Assert.Contains(
+                viewModel.Inspector.SelectedDetail!.Metadata,
+                m => m.Label == Loc.Instance.InspectorDetailProcessPathLabel
+                    && m.Value.EndsWith("AppInstaller.exe", StringComparison.OrdinalIgnoreCase));
+
+            // Verify Registry column resize & MinWidth clamping + ResetToAutoFit.
+            double origKeyWidth = viewModel.Inspector.RegistryColumns.Col3;
+            viewModel.Inspector.ResizeTableColumn(InspectorTab.Registry, 3, 140.0);
+            Assert.True(viewModel.Inspector.RegistryColumns.HasUserResized);
+            Assert.Equal(Math.Round(origKeyWidth + 140.0, 1), viewModel.Inspector.RegistryColumns.Col3);
+            viewModel.Inspector.ResizeTableColumn(InspectorTab.Registry, 0, -500.0);
+            Assert.Equal(viewModel.Inspector.RegistryColumns.GetMinWidth(0), viewModel.Inspector.RegistryColumns.Col0);
+            viewModel.Inspector.ResetTableColumns(InspectorTab.Registry);
+            Assert.False(viewModel.Inspector.RegistryColumns.HasUserResized);
+            PumpUi(window);
+
+            CaptureIfRequested(window, screenshotDir, "r2-inspector-registry-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "r2-inspector-registry-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            PumpUi(window);
+
+            // Jump from Graph blocked Network node (net:58) -> lands on Network tab Page 2 highlighted without drawer; clicking row opens drawer with Process Path!
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
+            BehaviorGraphNode netNode = Assert.Single(viewModel.Inspector.GraphModel.Nodes, n => n.Id == "net:58");
+            viewModel.Inspector.SelectGraphNode(netNode);
+            await viewModel.Inspector.ViewSelectedDetailInTableCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.Equal(InspectorTab.Network, viewModel.Inspector.SelectedTab);
+            Assert.Equal(2, viewModel.Inspector.ActivePage);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+            InspectorNetworkRow jumpedNetRow = Assert.Single(viewModel.Inspector.PagedNetwork, r => r.Sequence == 58);
+            Assert.True(jumpedNetRow.IsSelected);
+            viewModel.Inspector.SelectNetworkRowCommand.Execute(jumpedNetRow);
+            PumpUi(window);
+            Assert.Contains(
+                viewModel.Inspector.SelectedDetail!.Metadata,
+                m => m.Label == Loc.Instance.InspectorDetailProcessPathLabel
+                    && m.Value.EndsWith("AppInstaller.exe", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task Round3InspectorDrawersProcessIconsPerSandboxMonitoringStorageQuotaAndPlaceholdersEndToEnd()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        SandvisorStateDocument seed = CreateSeedState(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        List<RunningSandboxInfo> seedRunning = CreateSeedRunning();
+
+        // Extract REAL Windows EXE icons via ProcessIconExtractor so Process Tree displays authentic app icons!
+        string explorerPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+        string notepadPath = Path.Combine(Environment.SystemDirectory, "notepad.exe");
+        string? explorerIcon = ProcessIconExtractor.TryExtractIconPngBase64(explorerPath);
+        string? notepadIcon = ProcessIconExtractor.TryExtractIconPngBase64(notepadPath);
+        Assert.False(string.IsNullOrWhiteSpace(explorerIcon));
+        Assert.False(string.IsNullOrWhiteSpace(notepadIcon));
+
+        Dictionary<string, string> iconMap = new(StringComparer.OrdinalIgnoreCase)
+        {
+            [@"C:\Windows\explorer.exe"] = explorerIcon!,
+            [@"C:\Windows\System32\notepad.exe"] = notepadIcon!,
+        };
+
+        List<TelemetryFileEvent> files = new(115);
+        for (int i = 1; i <= 115; i++)
+        {
+            bool isTarget = i == 108;
+            files.Add(new TelemetryFileEvent(
+                Sequence: i,
+                TimestampUtc: now.AddSeconds(-120 + i),
+                Action: isTarget ? "Created" : "Modified",
+                Path: isTarget
+                    ? @"C:\Users\admin\Downloads\dropped_tool.exe"
+                    : $@"C:\Users\admin\AppData\Local\Temp\chunk-{i:000}.dat",
+                ProcessName: isTarget ? "notepad.exe" : "explorer.exe",
+                ProcessId: isTarget ? 2100 : 1100,
+                SizeBytes: isTarget ? 131072 : 512 * i,
+                Sha256: isTarget ? "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567" : null,
+                CanExtract: isTarget,
+                Source: TelemetrySource.LiveKernel));
+        }
+
+        var r3Snapshot = new SandboxTelemetrySnapshot(
+            SandboxId: ReviewSandboxId,
+            SandboxName: "7-Zip Review Lab",
+            IsRunning: true,
+            CanOfflineScan: true,
+            HasOfflineScan: false,
+            LastOfflineScanUtc: null,
+            Processes:
+            [
+                new(1100, 400, "explorer.exe", @"C:\Windows\explorer.exe", "\"C:\\Windows\\explorer.exe\"", now.AddMinutes(-3), null, null, true, true),
+                new(2100, 1100, "notepad.exe", @"C:\Windows\System32\notepad.exe", "\"C:\\Windows\\System32\\notepad.exe\" notes.txt", now.AddMinutes(-2), null, null, true, false),
+                new(2200, 2100, "custom-helper.exe", @"C:\Tools\custom-helper.exe", "--check", now.AddMinutes(-1), now.AddSeconds(-20), 0, false, false),
+            ],
+            Files: files,
+            Registry:
+            [
+                new(201, now.AddSeconds(-30), "SetValue", @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "ToolEntry", @"C:\Users\admin\Downloads\dropped_tool.exe", "notepad.exe", 2100, IsPersistence: true),
+            ],
+            Network:
+            [
+                new(301, now.AddSeconds(-15), "TCP", "192.168.1.50", "nas.local", 445, "notepad.exe", 2100, IsBlocked: true, BytesSent: 1024),
+            ],
+            LastSequence: 301,
+            ProcessIconsBase64: iconMap);
+
+        var backend = new RecordingBackendClient(seed, seedRunning);
+        backend.SetTelemetry(ReviewSandboxId, r3Snapshot);
+        backend.SetTelemetry(DevSandboxId, CreateStoppedTelemetrySnapshot(DevSandboxId, "Dev Workspace"));
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. Process Tree renders real decoded PNG icons for explorer.exe / notepad.exe and clean fallback for custom-helper.exe!
+            viewModel.NavigateInspectorCommand.Execute(null);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            Assert.Equal(3, viewModel.Inspector.PagedProcesses.Count);
+            Assert.True(viewModel.Inspector.PagedProcesses[0].HasIcon);
+            Assert.True(viewModel.Inspector.PagedProcesses[1].HasIcon);
+            Assert.False(viewModel.Inspector.PagedProcesses[2].HasIcon);
+            Assert.True(viewModel.Inspector.PagedProcesses[2].HasNoIcon);
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "r3-inspector-processtree-icons-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "r3-inspector-processtree-icons-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            PumpUi(window);
+
+            // 2. Per-tab independent detail drawers: opening a drawer on Files -> switching to Registry closes drawer -> switching back to Files keeps drawer CLOSED!
+            viewModel.Inspector.SelectTabFilesCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            viewModel.Inspector.SelectFileRowCommand.Execute(viewModel.Inspector.PagedFiles[0]);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+
+            viewModel.Inspector.SelectTabRegistryCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+            Assert.Null(viewModel.Inspector.SelectedDetail);
+
+            viewModel.Inspector.SelectTabFilesCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+            Assert.Null(viewModel.Inspector.SelectedDetail);
+
+            // 3. Graph "查看详情" closes Graph drawer, lands on Page 3 with target row highlighted (IsSelected=true) and target drawer CLOSED!
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
+            PumpUi(window);
+            BehaviorGraphNode targetFileNode = Assert.Single(viewModel.Inspector.GraphModel.Nodes, n => n.Id == "file:108");
+            viewModel.Inspector.SelectGraphNode(targetFileNode);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+            Assert.True(viewModel.Inspector.CanJumpToSelectedDetailTable);
+
+            await viewModel.Inspector.ViewSelectedDetailInTableCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.Equal(InspectorTab.Files, viewModel.Inspector.SelectedTab);
+            Assert.Equal(3, viewModel.Inspector.ActivePage);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+            Assert.Null(viewModel.Inspector.SelectedGraphNodeId);
+            InspectorFileRow highlighted = Assert.Single(viewModel.Inspector.PagedFiles, f => f.Sequence == 108);
+            Assert.True(highlighted.IsSelected);
+            CaptureIfRequested(window, screenshotDir, "r3-inspector-graph-jump-highlight-light.png");
+
+            // 4. Offline scan on stopped DevSandbox adds ONLY to Artifacts (ZERO rows in Files or Registry)!
+            viewModel.Inspector.SelectSandboxById(DevSandboxId);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            await viewModel.Inspector.OfflineScanCommand.ExecuteAsync(null);
+            viewModel.Inspector.SelectTabArtifactsCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.Single(viewModel.Inspector.PagedArtifacts, a => a.FileName == "dropped_agent.bin" && a.IsFromDiskScan);
+
+            viewModel.Inspector.SelectTabFilesCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.Empty(viewModel.Inspector.PagedFiles);
+            viewModel.Inspector.SelectTabRegistryCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            Assert.Empty(viewModel.Inspector.PagedRegistry);
+
+            // 5. Sandboxes -> General tab real-time Behavior Monitoring toggle + Status Process Tree icons!
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
+            await viewModel.Sandboxes.RefreshSelectedTelemetryAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.StatusProcessTree[0].HasIcon);
+
+            viewModel.Sandboxes.SelectTabGeneralCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.EditEnableBehaviorMonitoring);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "r3-sandboxes-general-monitoring-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "r3-sandboxes-general-monitoring-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            PumpUi(window);
+
+            viewModel.Sandboxes.EditEnableBehaviorMonitoring = false;
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.False(backend.SentRequests.Last(r => r.Command == IpcCommands.SaveSandbox).Profile?.EnableBehaviorMonitoring);
+
+            // Inspector reflects disabled state for ReviewSandbox and banner link jumps back to Sandboxes -> General!
+            viewModel.NavigateInspectorCommand.Execute(null);
+            viewModel.Inspector.SelectSandboxById(ReviewSandboxId);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.ShowMonitoringDisabledBanner);
+            viewModel.Inspector.OpenSelectedSandboxSettingsCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.Sandboxes, viewModel.CurrentSection);
+            Assert.Equal(SandboxDetailTab.General, viewModel.Sandboxes.SelectedDetailTab);
+
+            // 6. Settings -> Behavior Analysis Max Trace Storage quota (default 1 GB -> change to 2 GB -> persisted)!
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(1024, viewModel.Settings.SelectedMaxTelemetryStorage?.ValueMb);
+            viewModel.Settings.SelectedMaxTelemetryStorage = viewModel.Settings.TelemetryStorageQuotaOptions.Single(o => o.ValueMb == 2048);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.Equal(2048, backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings?.MaxTelemetryStorageMb);
+
+            ScrollViewer? stageScroll = window.FindControl<ScrollViewer>("StageScrollViewer");
+            if (stageScroll is not null)
+            {
+                stageScroll.Offset = new Vector(0, 820);
+                PumpUi(window);
+            }
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "r3-settings-storage-quota-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "r3-settings-storage-quota-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            PumpUi(window);
+
+            // 7. Dynamic grey default-naming placeholders across ALL 5 creation forms!
+            // 7a. New Sandbox Wizard Step 1 (Name starts empty, placeholder shows "沙盒 4").
+            viewModel.OpenNewSandboxWizardCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(string.Empty, viewModel.NewSandboxWizard.Name);
+            Assert.Equal($"{Loc.Instance.SandboxesNewDefaultName} 4", viewModel.NewSandboxWizard.DefaultNamePlaceholder);
+            Assert.Equal(viewModel.NewSandboxWizard.DefaultNamePlaceholder, viewModel.NewSandboxWizard.SummaryName);
+            CaptureIfRequested(window, screenshotDir, "r3-wizard-placeholder-light.png");
+            viewModel.NewSandboxWizard.CancelCommand.Execute(null);
+            PumpUi(window);
+
+            // 7b. Create Template modal (Name starts empty, placeholder shows "模板 3").
+            viewModel.NavigateTemplatesCommand.Execute(null);
+            viewModel.Library.ToggleCreateTemplatePanelCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(string.Empty, viewModel.Library.NewTemplateName);
+            Assert.Equal("模板 3", viewModel.Library.NewTemplateNamePlaceholder);
+            CaptureIfRequested(window, screenshotDir, "r3-create-template-placeholder-light.png");
+            viewModel.Library.CloseCreateTemplatePanelCommand.Execute(null);
+            PumpUi(window);
+
+            // 7c. Import ISO modal (NewImageName starts empty; after inspect, placeholder shows "Windows 11" while input stays empty!).
+            viewModel.NavigateBaseImagesCommand.Execute(null);
+            viewModel.Library.ToggleImportIsoPanelCommand.Execute(null);
+            viewModel.Library.IsoPath = @"C:\ISOs\Win11_24H2.iso";
+            await viewModel.Library.InspectIsoCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.Equal(string.Empty, viewModel.Library.NewImageName);
+            Assert.Equal("Windows 11", viewModel.Library.NewImageNamePlaceholder);
+            CaptureIfRequested(window, screenshotDir, "r3-import-iso-placeholder-light.png");
+            viewModel.Library.CloseImportIsoPanelCommand.Execute(null);
+            PumpUi(window);
+
+            // 7d. Sandboxes Snapshots tab dynamic placeholder ("快照 yyyy-MM-dd HH:mm").
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            viewModel.Sandboxes.SelectTabSnapshotsCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(string.Empty, viewModel.Sandboxes.NewSnapshotName);
+            Assert.StartsWith("快照 ", viewModel.Sandboxes.SnapshotNamePlaceholder, StringComparison.Ordinal);
+
+            // 7e. Onboarding Step 1 & Step 3 dynamic placeholders.
+            await viewModel.Onboarding.InspectIsoAsync(@"C:\ISOs\Win11_24H2.iso");
+            Assert.Equal(string.Empty, viewModel.Onboarding.ImageName);
+            Assert.Equal("Windows 11", viewModel.Onboarding.DefaultImageNamePlaceholder);
+            Assert.Equal("Windows 11", viewModel.Onboarding.EffectiveImageName);
+            Assert.StartsWith("模板 ", viewModel.Onboarding.DefaultCustomTemplateNamePlaceholder, StringComparison.Ordinal);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task Round4SandboxesTempLiveCollapsibleRailTrueTreeMultiFilterAndGraphPhysicsEndToEnd()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        const string TempRufusId = "eph-rufus-live";
+        const string TempLongName = "rufus-4.13p-portable-signed-installer-x64.exe";
+        const string TempAirGappedId = "eph-offline-sample";
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        SandvisorStateDocument baseSeed = CreateSeedState(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+
+        // Configure persistent sandboxes so ALL left-rail badges & network icons
+        // (Hourglass, Moon, Shield, Ban, Globe, Network) render simultaneously!
+        SandboxProfile reviewHibernated = baseSeed.Sandboxes[0] with
+        {
+            SavedStateFilePath = @"C:\ProgramData\Sandvisor\sandboxes\sbx-review-lab\state.vmrs",
+            Network = new NetworkProfileConfig(NetworkIsolationMode.StandardNat),
+        };
+        SandboxProfile triageAirGapped = baseSeed.Sandboxes[1] with
+        {
+            Network = new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+        };
+        SandboxProfile devTransparent = baseSeed.Sandboxes[2] with
+        {
+            SavedStateFilePath = null,
+            Network = new NetworkProfileConfig(NetworkIsolationMode.Transparent),
+        };
+
+        SandvisorStateDocument seedState = baseSeed with
+        {
+            Sandboxes = [reviewHibernated, triageAirGapped, devTransparent],
+        };
+
+        // Running sandboxes: persistent AirGapped + temporary AirGapped + temporary InternetOnly (Plan 9 enabled).
+        // SandboxesViewModel inserts temporary items at index 0 in order, placing tempRufus cleanly at the top!
+        List<RunningSandboxInfo> seedRunning =
+        [
+            new RunningSandboxInfo(
+                SandboxId: TriageSandboxId,
+                ComputeSystemId: "vm-r4-triage",
+                Name: triageAirGapped.Name,
+                LifecycleMode: LifecycleMode.Ephemeral,
+                State: SandboxInstanceState.Running,
+                ActiveWindowCount: 1,
+                ActiveProcessCount: 1,
+                LocalRdpTunnelPort: 54101,
+                BorderAccentHex: "#0F766E",
+                GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                ProtectedPasswordBase64: null,
+                StartedAtUtc: now.AddMinutes(-5),
+                NetworkMode: NetworkIsolationMode.AirGapped,
+                TemplateId: CleanTemplateId,
+                CanSaveState: false,
+                HasPlan9Device: false,
+                IsTelemetryEnabled: true,
+                EffectiveNetwork: new NetworkProfileConfig(NetworkIsolationMode.AirGapped)),
+            new RunningSandboxInfo(
+                SandboxId: TempAirGappedId,
+                ComputeSystemId: "vm-r4-temp-offline",
+                Name: "offline-sample-checker.exe",
+                LifecycleMode: LifecycleMode.Ephemeral,
+                State: SandboxInstanceState.Running,
+                ActiveWindowCount: 1,
+                ActiveProcessCount: 1,
+                LocalRdpTunnelPort: 54102,
+                BorderAccentHex: "#D97706",
+                GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                ProtectedPasswordBase64: null,
+                StartedAtUtc: now.AddMinutes(-4),
+                NetworkMode: NetworkIsolationMode.AirGapped,
+                TemplateId: CleanTemplateId,
+                CanSaveState: false,
+                HasPlan9Device: false,
+                IsTelemetryEnabled: true,
+                EffectiveNetwork: new NetworkProfileConfig(NetworkIsolationMode.AirGapped)),
+            new RunningSandboxInfo(
+                SandboxId: TempRufusId,
+                ComputeSystemId: "vm-r4-temp-rufus",
+                Name: TempLongName,
+                LifecycleMode: LifecycleMode.Ephemeral,
+                State: SandboxInstanceState.Running,
+                ActiveWindowCount: 2,
+                ActiveProcessCount: 4,
+                LocalRdpTunnelPort: 54103,
+                BorderAccentHex: "#0066CC",
+                GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                ProtectedPasswordBase64: null,
+                StartedAtUtc: now.AddMinutes(-3),
+                NetworkMode: NetworkIsolationMode.InternetOnly,
+                TemplateId: CleanTemplateId,
+                CanSaveState: false,
+                HasPlan9Device: true,
+                IsTelemetryEnabled: true,
+                EffectiveNetwork: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+                ActiveSharedFolders: []),
+        ];
+
+        // Extract REAL Windows icons so Process Tree renders authentic decoded app icons.
+        string explorerPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        string notepadPath = Path.Combine(Environment.SystemDirectory, "notepad.exe");
+        string? explorerIcon = ProcessIconExtractor.TryExtractIconPngBase64(explorerPath);
+        string? cmdIcon = ProcessIconExtractor.TryExtractIconPngBase64(cmdPath);
+        string? notepadIcon = ProcessIconExtractor.TryExtractIconPngBase64(notepadPath);
+        Assert.False(string.IsNullOrWhiteSpace(explorerIcon));
+        Assert.False(string.IsNullOrWhiteSpace(cmdIcon));
+        Assert.False(string.IsNullOrWhiteSpace(notepadIcon));
+
+        Dictionary<string, string> iconMap = new(StringComparer.OrdinalIgnoreCase)
+        {
+            [$@"C:\Users\admin\Downloads\{TempLongName}"] = explorerIcon!,
+            [@"C:\Windows\System32\cmd.exe"] = cmdIcon!,
+            [@"C:\Windows\System32\notepad.exe"] = notepadIcon!,
+        };
+
+        // Build rich 4-level hierarchical telemetry with RemoteThread & WMI provenance + filterable Files/Registry/Network/Artifacts.
+        var r4Snapshot = new SandboxTelemetrySnapshot(
+            SandboxId: TempRufusId,
+            SandboxName: TempLongName,
+            IsRunning: true,
+            CanOfflineScan: false,
+            HasOfflineScan: false,
+            LastOfflineScanUtc: null,
+            Processes:
+            [
+                new TelemetryProcessRecord(
+                    ProcessId: 1100,
+                    ParentProcessId: 400,
+                    ImageName: TempLongName,
+                    ImagePath: $@"C:\Users\admin\Downloads\{TempLongName}",
+                    CommandLine: $"\"C:\\Users\\admin\\Downloads\\{TempLongName}\"",
+                    StartedAtUtc: now.AddMinutes(-3),
+                    IsAlive: true,
+                    IsTrackedRoot: true,
+                    ProcessStartKey: 10001UL,
+                    ParentProcessStartKey: 0UL),
+                new TelemetryProcessRecord(
+                    ProcessId: 2100,
+                    ParentProcessId: 1100,
+                    ImageName: "cmd.exe",
+                    ImagePath: @"C:\Windows\System32\cmd.exe",
+                    CommandLine: "cmd.exe /c powershell -NoProfile -File stage.ps1",
+                    StartedAtUtc: now.AddMinutes(-2).AddSeconds(-40),
+                    IsAlive: true,
+                    ProcessStartKey: 10002UL,
+                    ParentProcessStartKey: 10001UL),
+                new TelemetryProcessRecord(
+                    ProcessId: 3100,
+                    ParentProcessId: 2100,
+                    ImageName: "powershell.exe",
+                    ImagePath: @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                    CommandLine: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File stage.ps1",
+                    StartedAtUtc: now.AddMinutes(-2).AddSeconds(-20),
+                    IsAlive: true,
+                    ProcessStartKey: 10003UL,
+                    ParentProcessStartKey: 10002UL),
+                new TelemetryProcessRecord(
+                    ProcessId: 4100,
+                    ParentProcessId: 3100,
+                    ImageName: "notepad.exe",
+                    ImagePath: @"C:\Windows\System32\notepad.exe",
+                    CommandLine: @"C:\Windows\System32\notepad.exe",
+                    StartedAtUtc: now.AddMinutes(-2),
+                    IsAlive: true,
+                    ProcessStartKey: 10004UL,
+                    ParentProcessStartKey: 10003UL,
+                    CreatorProcessId: 3100,
+                    CreationMethod: "RemoteThread"),
+                new TelemetryProcessRecord(
+                    ProcessId: 4200,
+                    ParentProcessId: 3100,
+                    ImageName: "wmiprvse-child.exe",
+                    ImagePath: @"C:\Tools\wmiprvse-child.exe",
+                    CommandLine: "wmiprvse-child.exe --probe",
+                    StartedAtUtc: now.AddMinutes(-1).AddSeconds(-50),
+                    ExitedAtUtc: now.AddMinutes(-1).AddSeconds(-10),
+                    ExitCode: 0,
+                    IsAlive: false,
+                    ProcessStartKey: 10005UL,
+                    ParentProcessStartKey: 10003UL,
+                    CreatorProcessId: 3100,
+                    CreationMethod: "Wmi"),
+                new TelemetryProcessRecord(
+                    ProcessId: 2200,
+                    ParentProcessId: 1100,
+                    ImageName: "certutil.exe",
+                    ImagePath: @"C:\Windows\System32\certutil.exe",
+                    CommandLine: "certutil.exe -hashfile stage_payload.dll SHA256",
+                    StartedAtUtc: now.AddMinutes(-1).AddSeconds(-30),
+                    ExitedAtUtc: now.AddMinutes(-1),
+                    ExitCode: 0,
+                    IsAlive: false,
+                    ProcessStartKey: 10006UL,
+                    ParentProcessStartKey: 10001UL),
+            ],
+            Files:
+            [
+                new TelemetryFileEvent(
+                    Sequence: 1,
+                    TimestampUtc: now.AddSeconds(-60),
+                    Action: "Created",
+                    Path: @"C:\Users\admin\AppData\Roaming\RufusCache\stage_payload.dll",
+                    ProcessName: "powershell.exe",
+                    ProcessId: 3100,
+                    SizeBytes: 184320,
+                    Sha256: "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
+                    CanExtract: true),
+                new TelemetryFileEvent(
+                    Sequence: 2,
+                    TimestampUtc: now.AddSeconds(-55),
+                    Action: "Created",
+                    Path: @"C:\Users\admin\AppData\Local\Temp\drop_config.json",
+                    ProcessName: "cmd.exe",
+                    ProcessId: 2100,
+                    SizeBytes: 4096,
+                    Sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                    CanExtract: true),
+                new TelemetryFileEvent(
+                    Sequence: 3,
+                    TimestampUtc: now.AddSeconds(-50),
+                    Action: "Created",
+                    Path: @"C:\ProgramData\PublicLogs\install.log",
+                    ProcessName: TempLongName,
+                    ProcessId: 1100,
+                    SizeBytes: 2048,
+                    Sha256: "b1d5781111d84f7b3fe45a0852e59758cd7a87e5a07f8d38e8305b4d3e3f9a10",
+                    CanExtract: true),
+                new TelemetryFileEvent(
+                    Sequence: 4,
+                    TimestampUtc: now.AddSeconds(-45),
+                    Action: "Modified",
+                    Path: @"C:\Users\admin\AppData\Local\Temp\cache_index.db",
+                    ProcessName: "notepad.exe",
+                    ProcessId: 4100,
+                    SizeBytes: 16384,
+                    Sha256: null,
+                    CanExtract: false),
+                new TelemetryFileEvent(
+                    Sequence: 5,
+                    TimestampUtc: now.AddSeconds(-40),
+                    Action: "Deleted",
+                    Path: @"C:\Users\admin\Desktop\temp_unpack.tmp",
+                    ProcessName: "cmd.exe",
+                    ProcessId: 2100,
+                    SizeBytes: 0,
+                    Sha256: null,
+                    CanExtract: false),
+                new TelemetryFileEvent(
+                    Sequence: 6,
+                    TimestampUtc: now.AddSeconds(-35),
+                    Action: "Renamed",
+                    Path: @"C:\Users\admin\Documents\readme_copy.txt",
+                    ProcessName: "notepad.exe",
+                    ProcessId: 4100,
+                    SizeBytes: 1024,
+                    Sha256: null,
+                    CanExtract: false),
+            ],
+            Registry:
+            [
+                new TelemetryRegistryEvent(
+                    Sequence: 10,
+                    TimestampUtc: now.AddSeconds(-30),
+                    Action: "SetValue",
+                    KeyPath: @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    ValueName: "RufusHelper",
+                    ValueData: @"C:\Users\admin\AppData\Roaming\RufusCache\stage_payload.dll",
+                    ProcessName: "powershell.exe",
+                    ProcessId: 3100,
+                    IsPersistence: true),
+                new TelemetryRegistryEvent(
+                    Sequence: 11,
+                    TimestampUtc: now.AddSeconds(-25),
+                    Action: "CreateKey",
+                    KeyPath: @"HKCU\Software\RufusPortable\State",
+                    ValueName: null,
+                    ValueData: null,
+                    ProcessName: TempLongName,
+                    ProcessId: 1100,
+                    IsPersistence: false),
+            ],
+            Network:
+            [
+                new TelemetryNetworkEvent(
+                    Sequence: 20,
+                    TimestampUtc: now.AddSeconds(-20),
+                    Protocol: "DNS",
+                    RemoteEndpoint: "1.1.1.1",
+                    DomainName: "rufus.ie",
+                    RemotePort: 53,
+                    ProcessName: TempLongName,
+                    ProcessId: 1100,
+                    IsBlocked: false,
+                    BytesSent: 92),
+                new TelemetryNetworkEvent(
+                    Sequence: 21,
+                    TimestampUtc: now.AddSeconds(-15),
+                    Protocol: "TCP",
+                    RemoteEndpoint: "192.168.1.50",
+                    DomainName: "nas.local",
+                    RemotePort: 445,
+                    ProcessName: "notepad.exe",
+                    ProcessId: 4100,
+                    IsBlocked: true,
+                    BytesSent: 0),
+                new TelemetryNetworkEvent(
+                    Sequence: 22,
+                    TimestampUtc: now.AddSeconds(-10),
+                    Protocol: "TCP",
+                    RemoteEndpoint: "104.21.44.8",
+                    DomainName: "cdn.rufus.ie",
+                    RemotePort: 443,
+                    ProcessName: "powershell.exe",
+                    ProcessId: 3100,
+                    IsBlocked: false,
+                    BytesSent: 14336),
+            ],
+            LastSequence: 22,
+            ProcessIconsBase64: iconMap);
+
+        var backend = new RecordingBackendClient(seedState, seedRunning);
+        backend.SetTelemetry(TempRufusId, r4Snapshot);
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // =========================================================================
+            // 1. SandboxesView Collapsible Left Rail & Temporary Auto-Clean Live Edits
+            // =========================================================================
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            viewModel.Sandboxes.SelectSandboxById(TempRufusId);
+            PumpUi(window);
+
+            SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
+
+            // Both MainWindow nav rail and SandboxesView left rail carry CollapsibleRail class.
+            Border mainNavRail = window
+                .GetVisualDescendants()
+                .OfType<Border>()
+                .First(b => b.Classes.Contains("CollapsibleRail") && !b.Classes.Contains("SandboxListRail"));
+            Assert.Contains("CollapsibleRail", mainNavRail.Classes);
+
+            Border? sandboxListRail = sandboxesView.FindControl<Border>("SandboxListRail");
+            Assert.NotNull(sandboxListRail);
+            Assert.Contains("CollapsibleRail", sandboxListRail.Classes);
+
+            // All 6 left-rail icons (Hourglass, Moon, Shield, Ban, Globe, Network) render visibly with ZERO "—" chains!
+            List<IconKind> visibleRailIcons = sandboxListRail
+                .GetVisualDescendants()
+                .OfType<SvgIcon>()
+                .Where(icon => icon.IsEffectivelyVisible)
+                .Select(icon => icon.Kind)
+                .ToList();
+            foreach (IconKind expectedIcon in new[]
+            {
+                IconKind.Hourglass,
+                IconKind.Moon,
+                IconKind.Shield,
+                IconKind.Ban,
+                IconKind.Globe,
+                IconKind.Network,
+            })
+            {
+                Assert.Contains(expectedIcon, visibleRailIcons);
+            }
+
+            List<TextBlock> visibleRailTexts = sandboxListRail
+                .GetVisualDescendants()
+                .OfType<TextBlock>()
+                .Where(tb => tb.IsEffectivelyVisible && !string.IsNullOrWhiteSpace(tb.Text))
+                .ToList();
+            Assert.Contains(visibleRailTexts, tb => string.Equals(tb.Text, TempLongName, StringComparison.Ordinal));
+            Assert.DoesNotContain(visibleRailTexts, tb => tb.Text!.Contains('—'));
+
+            // Resizing SandboxListWidth clamps cleanly to 185..400, and ToggleSandboxList collapses to 52 and expands back.
+            Assert.NotNull(sandboxesView.FindControl<Thumb>("SandboxListResizeThumb"));
+            Assert.Equal(SandboxesViewModel.DefaultSandboxListWidth, viewModel.Sandboxes.SandboxListWidth);
+            viewModel.Sandboxes.ResizeSandboxList(-500);
+            Assert.Equal(SandboxesViewModel.MinSandboxListWidth, viewModel.Sandboxes.SandboxListWidth);
+            viewModel.Sandboxes.ResizeSandboxList(800);
+            Assert.Equal(SandboxesViewModel.MaxSandboxListWidth, viewModel.Sandboxes.SandboxListWidth);
+            viewModel.Sandboxes.ResetSandboxListWidth();
+            Assert.Equal(SandboxesViewModel.DefaultSandboxListWidth, viewModel.Sandboxes.SandboxListWidth);
+
+            viewModel.Sandboxes.ToggleSandboxListCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.IsSandboxListCollapsed);
+            Assert.Equal(SandboxesViewModel.CollapsedSandboxListWidth, viewModel.Sandboxes.SandboxListWidth);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "r4-sandboxes-collapsed-light.png");
+
+            viewModel.Sandboxes.ToggleSandboxListCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.Sandboxes.IsSandboxListCollapsed);
+            Assert.Equal(SandboxesViewModel.DefaultSandboxListWidth, viewModel.Sandboxes.SandboxListWidth);
+
+            // Temporary Auto-Clean Sandbox: clean status text ("运行中", no "自动清理" clutter).
+            Assert.True(viewModel.Sandboxes.IsSelectedSandboxTemporary);
+            Assert.Equal("运行中", viewModel.Sandboxes.SelectedStatusText);
+            Assert.DoesNotContain("自动清理", viewModel.Sandboxes.SelectedStatusText, StringComparison.Ordinal);
+
+            // General tab: Name/Template/Lifecycle/PinOnHome disabled; BorderAccent & BehaviorMonitoring live-editable!
+            viewModel.Sandboxes.SelectTabGeneralCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.Sandboxes.CanEditPersistentOnlyFields);
+            Assert.False(viewModel.Sandboxes.CanEditSelectedTemplate);
+
+            ComboBox? templateCombo = sandboxesView.FindControl<ComboBox>("SandboxTemplateComboBox");
+            ToggleButton? monitoringToggle = sandboxesView.FindControl<ToggleButton>("SandboxBehaviorMonitoringToggle");
+            Assert.NotNull(templateCombo);
+            Assert.NotNull(monitoringToggle);
+            Assert.False(templateCombo.IsEnabled);
+            Assert.True(monitoringToggle.IsEnabled);
+
+            TextBox visibleNameBox = sandboxesView
+                .GetVisualDescendants()
+                .OfType<TextBox>()
+                .First(tb => tb.IsEffectivelyVisible && tb.Classes.Contains("Field"));
+            Assert.False(visibleNameBox.IsEnabled);
+
+            List<Button> visibleLifecycleButtons = sandboxesView
+                .GetVisualDescendants()
+                .OfType<Button>()
+                .Where(b => b.IsEffectivelyVisible && b.Classes.Contains("SegBtn"))
+                .ToList();
+            Assert.NotEmpty(visibleLifecycleButtons);
+            Assert.All(visibleLifecycleButtons, b => Assert.False(b.IsEnabled));
+
+            ToggleButton pinOnHomeToggle = sandboxesView
+                .GetVisualDescendants()
+                .OfType<ToggleButton>()
+                .Single(tb => tb.IsEffectivelyVisible && tb.Classes.Contains("FlatToggle") && !ReferenceEquals(tb, monitoringToggle));
+            Assert.False(pinOnHomeToggle.IsEnabled);
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "r4-sandboxes-temp-general-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "r4-sandboxes-temp-general-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            int persistedCountBefore = backend.PersistedSandboxes.Count;
+            viewModel.Sandboxes.SelectBorderSwatchCommand.Execute("#0F766E");
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            viewModel.Sandboxes.EditEnableBehaviorMonitoring = false;
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            Assert.Equal(persistedCountBefore, backend.PersistedSandboxes.Count);
+            Assert.DoesNotContain(backend.PersistedSandboxes, s => string.Equals(s.Id, TempRufusId, StringComparison.OrdinalIgnoreCase));
+            RunningSandboxInfo liveTempAfterGeneral = Assert.Single(backend.RunningSandboxes, r => r.SandboxId == TempRufusId);
+            Assert.Equal("#0F766E", liveTempAfterGeneral.BorderAccentHex);
+            Assert.False(liveTempAfterGeneral.IsTelemetryEnabled);
+            Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.SaveSandbox && r.Profile?.Id == TempRufusId);
+            Assert.Contains(rail.BorderColorUpdates, u => u.SandboxId == TempRufusId && u.AccentHex == "#0F766E");
+
+            // Re-enable monitoring live so Inspector shows active live telemetry below.
+            viewModel.Sandboxes.EditEnableBehaviorMonitoring = true;
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.True(backend.RunningSandboxes.Single(r => r.SandboxId == TempRufusId).IsTelemetryEnabled);
+
+            // Network tab on InternetOnly temp sandbox: InternetOnly <-> StandardNat live, AirGapped/Transparent/Ports disabled!
+            viewModel.Sandboxes.SelectTabNetworkCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.CanEditTemporaryNetworkLive);
+            Assert.False(viewModel.Sandboxes.ShowTemporaryNetworkUnavailableBanner);
+            Assert.False(viewModel.Sandboxes.CanEditNonNatNetworkModes);
+            Assert.False(viewModel.Sandboxes.CanEditPortForwarding);
+
+            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("AirGapped");
+            Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Sandboxes.EditNetworkMode);
+            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("Transparent");
+            Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Sandboxes.EditNetworkMode);
+
+            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("StandardNat");
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.Equal(NetworkIsolationMode.StandardNat, viewModel.Sandboxes.EditNetworkMode);
+            Assert.Equal(NetworkIsolationMode.StandardNat, backend.RunningSandboxes.Single(r => r.SandboxId == TempRufusId).NetworkMode);
+            Assert.DoesNotContain(backend.PersistedSandboxes, s => s.Id == TempRufusId);
+
+            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("InternetOnly");
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Sandboxes.EditNetworkMode);
+
+            // AirGapped temp sandbox: entire Network tab marked unavailable & dimmed!
+            viewModel.Sandboxes.SelectSandboxById(TempAirGappedId);
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.IsSelectedSandboxTemporary);
+            Assert.False(viewModel.Sandboxes.CanEditTemporaryNetworkLive);
+            Assert.True(viewModel.Sandboxes.ShowTemporaryNetworkUnavailableBanner);
+            Assert.True(viewModel.Sandboxes.NetworkTabOpacity < 0.5);
+            Assert.Contains(
+                sandboxesView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, Loc.Instance.SandboxesTempNetworkUnavailableBanner, StringComparison.Ordinal));
+
+            // Compute tab on temp sandbox: dimmed + unavailable banner visible + Light screenshot.
+            viewModel.Sandboxes.SelectSandboxById(TempRufusId);
+            viewModel.Sandboxes.SelectTabComputeCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.ComputeTabOpacity < 0.5);
+            Assert.Contains(
+                sandboxesView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, Loc.Instance.SandboxesTempComputeUnavailableBanner, StringComparison.Ordinal));
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "r4-sandboxes-temp-compute-light.png");
+
+            // Snapshots tab on temp sandbox: unavailable card visible!
+            viewModel.Sandboxes.SelectTabSnapshotsCommand.Execute(null);
+            PumpUi(window);
+            Assert.Contains(
+                sandboxesView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, Loc.Instance.SandboxesTempSnapshotsUnavailableTitle, StringComparison.Ordinal));
+
+            // =========================================================================
+            // 2. ISO Import Default Naming & CreateDefaultTemplate Flag
+            // =========================================================================
+            backend.CustomIsoEditions =
+            [
+                new IsoEditionInfo(1, "Windows 11 Education", 16L * 1024 * 1024 * 1024, IsSupportedForRail: true),
+                new IsoEditionInfo(2, "Windows 11 Pro", 16L * 1024 * 1024 * 1024, IsSupportedForRail: true),
+            ];
+
+            viewModel.NavigateBaseImagesCommand.Execute(null);
+            viewModel.Library.ToggleImportIsoPanelCommand.Execute(null);
+            viewModel.Library.IsoPath = @"C:\ISOs\Win11_24H2_EduPro.iso";
+            await viewModel.Library.InspectIsoCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.Equal(2, viewModel.Library.IsoEditions.Count);
+            Assert.Equal("Windows 11 Education", viewModel.Library.IsoEditions[0].ImageName);
+            Assert.Equal("Windows 11 Pro", viewModel.Library.IsoEditions[1].ImageName);
+            Assert.DoesNotContain("Education", viewModel.Library.NewImageNamePlaceholder, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal("Windows 11", viewModel.Library.NewImageNamePlaceholder);
+
+            await viewModel.Library.BuildEditionCommand.ExecuteAsync(viewModel.Library.IsoEditions[1]);
+            PumpUi(window);
+
+            IpcRequest libraryBuildReq = backend.SentRequests.Last(r => r.Command == IpcCommands.BuildBaseImage);
+            Assert.NotNull(libraryBuildReq.BuildBaseImage);
+            Assert.Equal("Windows 11", libraryBuildReq.BuildBaseImage.Name);
+            Assert.False(libraryBuildReq.BuildBaseImage.CreateDefaultTemplate);
+
+            // Second inspect after "Windows 11" exists must increment cleanly to "Windows 11 (2)".
+            viewModel.Library.ToggleImportIsoPanelCommand.Execute(null);
+            viewModel.Library.IsoPath = @"C:\ISOs\Win11_24H2_EduPro.iso";
+            await viewModel.Library.InspectIsoCommand.ExecuteAsync(null);
+            Assert.Equal("Windows 11 (2)", viewModel.Library.NewImageNamePlaceholder);
+            viewModel.Library.CloseImportIsoPanelCommand.Execute(null);
+            PumpUi(window);
+
+            // OnboardingViewModel build MUST send CreateDefaultTemplate == true!
+            await viewModel.Onboarding.InspectIsoAsync(@"C:\ISOs\Win11_24H2_EduPro.iso");
+            Assert.DoesNotContain("Education", viewModel.Onboarding.DefaultImageNamePlaceholder, StringComparison.OrdinalIgnoreCase);
+            await viewModel.Onboarding.StartBuildCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            IpcRequest onboardingBuildReq = backend.SentRequests.Last(r => r.Command == IpcCommands.BuildBaseImage);
+            Assert.NotNull(onboardingBuildReq.BuildBaseImage);
+            Assert.True(onboardingBuildReq.BuildBaseImage.CreateDefaultTemplate);
+
+            // =========================================================================
+            // 3. Inspector True Process Tree (Guides, Provenance, Collapse/Expand)
+            // =========================================================================
+            viewModel.NavigateInspectorCommand.Execute(null);
+            viewModel.Inspector.SelectSandboxById(TempRufusId);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            Assert.Equal(6, viewModel.Inspector.PagedProcesses.Count);
+            Assert.Equal([0, 1, 2, 3, 3, 1], viewModel.Inspector.PagedProcesses.Select(r => r.Depth).ToArray());
+            Assert.True(viewModel.Inspector.PagedProcesses[0].HasChildren);
+            Assert.True(viewModel.Inspector.PagedProcesses[1].HasChildren);
+            Assert.True(viewModel.Inspector.PagedProcesses[2].HasChildren);
+            Assert.False(viewModel.Inspector.PagedProcesses[3].HasChildren);
+            Assert.True(viewModel.Inspector.PagedProcesses[0].HasIcon);
+            Assert.True(viewModel.Inspector.PagedProcesses[1].HasIcon);
+            Assert.True(viewModel.Inspector.PagedProcesses[3].HasIcon);
+
+            // ProcessTreeGuideControl present in visual tree at depth 3.
+            List<ProcessTreeGuideControl> guideControls = inspectorView
+                .GetVisualDescendants()
+                .OfType<ProcessTreeGuideControl>()
+                .Where(g => g.IsEffectivelyVisible)
+                .ToList();
+            Assert.NotEmpty(guideControls);
+            Assert.Contains(guideControls, g => g.Depth == 3);
+
+            // CreationMethod provenance tags ("远程线程" / "WMI") rendered visibly.
+            InspectorProcessRow remoteThreadRow = Assert.Single(viewModel.Inspector.PagedProcesses, r => r.ProcessId == 4100);
+            InspectorProcessRow wmiRow = Assert.Single(viewModel.Inspector.PagedProcesses, r => r.ProcessId == 4200);
+            Assert.Equal("远程线程", remoteThreadRow.ProvenanceLabel);
+            Assert.True(remoteThreadRow.IsProvenanceDanger);
+            Assert.Equal("WMI", wmiRow.ProvenanceLabel);
+            Assert.True(wmiRow.IsProvenanceWarn);
+            Assert.Contains(
+                inspectorView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, "远程线程", StringComparison.Ordinal));
+            Assert.Contains(
+                inspectorView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, "WMI", StringComparison.Ordinal));
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "r4-inspector-truetree-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "r4-inspector-truetree-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            // Collapse cmd.exe (PID 2100) -> 3 descendants hidden & badge shows +3.
+            InspectorProcessRow cmdRow = Assert.Single(viewModel.Inspector.PagedProcesses, r => r.ProcessId == 2100);
+            viewModel.Inspector.ToggleProcessNodeExpandCommand.Execute(cmdRow);
+            PumpUi(window);
+
+            Assert.Equal(3, viewModel.Inspector.PagedProcesses.Count);
+            Assert.DoesNotContain(viewModel.Inspector.PagedProcesses, r => r.ProcessId is 3100 or 4100 or 4200);
+            InspectorProcessRow collapsedCmd = Assert.Single(viewModel.Inspector.PagedProcesses, r => r.ProcessId == 2100);
+            Assert.True(collapsedCmd.IsCollapsed);
+            Assert.Equal(3, collapsedCmd.HiddenDescendantCount);
+            Assert.True(collapsedCmd.HasCollapsedDescendants);
+            Assert.Equal("+3", collapsedCmd.CollapsedCountBadgeText);
+
+            // Expand back -> all 6 rows restored.
+            viewModel.Inspector.ToggleProcessNodeExpandCommand.Execute(collapsedCmd);
+            PumpUi(window);
+            Assert.Equal(6, viewModel.Inspector.PagedProcesses.Count);
+
+            // CollapseAllProcesses / ExpandAllProcesses commands.
+            Assert.True(viewModel.Inspector.CanCollapseAllProcesses);
+            viewModel.Inspector.CollapseAllProcessesCommand.Execute(null);
+            PumpUi(window);
+            Assert.Single(viewModel.Inspector.PagedProcesses);
+            Assert.Equal(5, viewModel.Inspector.PagedProcesses[0].HiddenDescendantCount);
+            Assert.True(viewModel.Inspector.CanExpandAllProcesses);
+
+            viewModel.Inspector.ExpandAllProcessesCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(6, viewModel.Inspector.PagedProcesses.Count);
+            Assert.False(viewModel.Inspector.CanExpandAllProcesses);
+
+            // =========================================================================
+            // 4. Inspector Single-Column Popover & Global Multi-Condition Filtering
+            // =========================================================================
+            viewModel.Inspector.SelectTabFilesCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.Equal(6, viewModel.Inspector.PagedFiles.Count);
+
+            // Open single-column header filter popover on Files -> Action and check "Created".
+            Button actionFilterBtn = inspectorView
+                .GetVisualDescendants()
+                .OfType<Button>()
+                .Single(b => string.Equals(b.Tag as string, "File:Action", StringComparison.Ordinal));
+            Popup? columnFilterPopover = inspectorView.FindControl<Popup>("ColumnFilterPopover");
+            Assert.NotNull(columnFilterPopover);
+            columnFilterPopover.PlacementTarget = actionFilterBtn;
+
+            viewModel.Inspector.OpenColumnFilter(InspectorTab.Files, "Action");
+            Assert.True(viewModel.Inspector.IsColumnFilterPopoverOpen);
+            InspectorColumnPopoverCheckItem createdOption = Assert.Single(
+                viewModel.Inspector.ColumnFilterEnumItems,
+                opt => string.Equals(opt.Value, "Created", StringComparison.OrdinalIgnoreCase));
+            createdOption.IsChecked = true;
+            PumpUi(window);
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "r4-inspector-col-popover-light.png");
+
+            // Apply single-column filter -> IsFileColActionFiltered == true, ActiveTabFilterCount == 1, chips bar visible!
+            viewModel.Inspector.ApplyColumnFilterCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.Inspector.IsColumnFilterPopoverOpen);
+            Assert.True(viewModel.Inspector.IsFileColActionFiltered);
+            Assert.True(viewModel.Inspector.HasActiveTabFilters);
+            Assert.Equal(1, viewModel.Inspector.ActiveTabFilterCount);
+            Assert.Equal(3, viewModel.Inspector.PagedFiles.Count);
+            Assert.All(viewModel.Inspector.PagedFiles, f => Assert.Equal("Created", f.RawAction));
+            CaptureIfRequested(window, screenshotDir, "r4-inspector-filter-chips-light.png");
+
+            // Open Global Multi-Condition Filter Dialog, add second condition (Path Contains AppData), capture Light & Dark!
+            viewModel.Inspector.OpenGlobalFilterDialogCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsFilterDialogOpen);
+            Assert.Single(viewModel.Inspector.DraftFilterRules);
+
+            viewModel.Inspector.AddDraftFilterRuleCommand.Execute(null);
+            Assert.Equal(2, viewModel.Inspector.DraftFilterRules.Count);
+            InspectorFilterRuleRow secondRule = viewModel.Inspector.DraftFilterRules[1];
+            secondRule.SelectedField = secondRule.AvailableFields.Single(
+                f => string.Equals(f.FieldKey, "Path", StringComparison.OrdinalIgnoreCase));
+            secondRule.SelectedOperator = secondRule.AvailableOperators.Single(
+                o => o.Operator == TelemetryFilterOperator.Contains);
+            secondRule.ValueText = "AppData";
+            PumpUi(window);
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "r4-inspector-filter-dialog-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "r4-inspector-filter-dialog-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            // Apply AND filter -> strictly matches BOTH Action == Created AND Path Contains AppData (2 rows).
+            viewModel.Inspector.ApplyGlobalFilterDialogCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.Inspector.IsFilterDialogOpen);
+            Assert.Equal(2, viewModel.Inspector.ActiveTabFilterCount);
+            Assert.True(viewModel.Inspector.IsActiveTabFilterLogicAnd);
+            Assert.True(viewModel.Inspector.IsFileColActionFiltered);
+            Assert.True(viewModel.Inspector.IsFileColPathFiltered);
+            Assert.Equal(2, viewModel.Inspector.PagedFiles.Count);
+            Assert.All(viewModel.Inspector.PagedFiles, f =>
+            {
+                Assert.Equal("Created", f.RawAction);
+                Assert.Contains("AppData", f.Path, StringComparison.OrdinalIgnoreCase);
+            });
+
+            // Toggle AND -> OR -> results broaden from 2 to 4 rows!
+            viewModel.Inspector.ToggleActiveTabFilterLogicCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            Assert.True(viewModel.Inspector.IsActiveTabFilterLogicOr);
+            Assert.Equal(4, viewModel.Inspector.PagedFiles.Count);
+            Assert.All(viewModel.Inspector.PagedFiles, f => Assert.True(
+                string.Equals(f.RawAction, "Created", StringComparison.OrdinalIgnoreCase)
+                || f.Path.Contains("AppData", StringComparison.OrdinalIgnoreCase)));
+
+            // Remove first chip (Action = Created) -> leaves Path Contains AppData (3 rows).
+            viewModel.Inspector.RemoveFilterChipCommand.Execute(viewModel.Inspector.ActiveTabFilterChips[0]);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            Assert.Equal(1, viewModel.Inspector.ActiveTabFilterCount);
+            Assert.False(viewModel.Inspector.IsFileColActionFiltered);
+            Assert.True(viewModel.Inspector.IsFileColPathFiltered);
+            Assert.Equal(3, viewModel.Inspector.PagedFiles.Count);
+            Assert.All(viewModel.Inspector.PagedFiles, f => Assert.Contains("AppData", f.Path, StringComparison.OrdinalIgnoreCase));
+
+            // Clear all active tab filters -> restores all 6 rows cleanly.
+            viewModel.Inspector.ClearActiveTabFiltersCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.Inspector.HasActiveTabFilters);
+            Assert.Equal(0, viewModel.Inspector.ActiveTabFilterCount);
+            Assert.Equal(6, viewModel.Inspector.PagedFiles.Count);
+
+            // =========================================================================
+            // 5. VT-Graph Real-Time Collision Push-Away Physics
+            // =========================================================================
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
+            PumpUi(window);
+
+            BehaviorGraphCanvas? graphCanvas = inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl");
+            Assert.NotNull(graphCanvas);
+            Assert.True(graphCanvas.IsEffectivelyVisible);
+            Assert.NotNull(graphCanvas.Graph);
+            Assert.True(graphCanvas.Graph.Nodes.Count >= 4);
+
+            // Select root process node (centered) and another node clear of top overlay bars and right detail drawer.
+            BehaviorGraphNode nodeA = graphCanvas.Graph.Nodes.First(n => n.Kind == BehaviorGraphNodeKind.Process && n.IsRoot);
+            BehaviorGraphNode nodeB = graphCanvas.Graph.Nodes.FirstOrDefault(
+                    n => !ReferenceEquals(n, nodeA)
+                        && n.CurrentPosition.Y > 80.0
+                        && n.CurrentPosition.X < Math.Max(200.0, graphCanvas.Bounds.Width - 360.0))
+                ?? graphCanvas.Graph.Nodes.First(n => !ReferenceEquals(n, nodeA) && n.CurrentPosition.Y > 80.0);
+
+            Point nodeBOrigBase = nodeB.BasePosition;
+            Point? canvasOrigin = graphCanvas.TranslatePoint(new Point(0, 0), window);
+            Assert.NotNull(canvasOrigin);
+
+            Point startScreen = canvasOrigin.Value + graphCanvas.WorldToScreen(nodeA.CurrentPosition);
+            Point targetScreen = canvasOrigin.Value + graphCanvas.WorldToScreen(nodeBOrigBase);
+
+            window.MouseDown(startScreen, MouseButton.Left, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.Equal(nodeA.Id, graphCanvas.SelectedNodeId);
+
+            // Drag nodeA directly onto nodeB's original coordinates so elliptical collision physics pushes nodeB away!
+            for (int step = 1; step <= 16; step++)
+            {
+                double t = Math.Min(1.0, step / 4.0);
+                double jitterX = step > 4 ? (step % 2 == 0 ? 0.5 : -0.5) : 0.0;
+                Point movePt = new(
+                    startScreen.X + ((targetScreen.X - startScreen.X) * t) + jitterX,
+                    startScreen.Y + ((targetScreen.Y - startScreen.Y) * t));
+                window.MouseMove(movePt, RawInputModifiers.None);
+                PumpUi(window);
+            }
+
+            window.MouseUp(targetScreen, MouseButton.Left, RawInputModifiers.None);
+            for (int settle = 0; settle < 8; settle++)
+            {
+                Thread.Sleep(20);
+                PumpUi(window);
+            }
+
+            double pushedDx = nodeB.BasePosition.X - nodeBOrigBase.X;
+            double pushedDy = nodeB.BasePosition.Y - nodeBOrigBase.Y;
+            double pushedDist = Math.Sqrt((pushedDx * pushedDx) + (pushedDy * pushedDy));
+            Assert.True(
+                pushedDist >= 30.0,
+                $"Expected VT-Graph physics to push {nodeB.Id} away from {nodeBOrigBase}, moved only {pushedDist:F1}px to {nodeB.BasePosition}.");
+
+            double sepDx = nodeB.BasePosition.X - nodeA.BasePosition.X;
+            double sepDy = nodeB.BasePosition.Y - nodeA.BasePosition.Y;
+            double finalSeparation = Math.Sqrt((sepDx * sepDx) + (sepDy * sepDy));
+            Assert.True(
+                finalSeparation >= 60.0,
+                $"Expected {nodeA.Id} and {nodeB.Id} to separate without overlap (>= 60px), got {finalSeparation:F1}px.");
+
+            // =========================================================================
+            // 6. PID-Reuse Identity Preservation (Graph, Selection, Table Locate)
+            // =========================================================================
+            DateTimeOffset reuseBase = DateTimeOffset.UtcNow.AddMinutes(-2);
+            backend.SetTelemetry(ReviewSandboxId, new SandboxTelemetrySnapshot(
+                SandboxId: ReviewSandboxId,
+                SandboxName: "7-Zip Review Lab",
+                IsRunning: true,
+                CanOfflineScan: false,
+                HasOfflineScan: false,
+                LastOfflineScanUtc: null,
+                Processes:
+                [
+                    new TelemetryProcessRecord(
+                        ProcessId: 5000,
+                        ParentProcessId: 0,
+                        ImageName: "launcher.exe",
+                        ImagePath: @"C:\Tools\launcher.exe",
+                        CommandLine: "launcher.exe",
+                        StartedAtUtc: reuseBase,
+                        ExitedAtUtc: null,
+                        ExitCode: null,
+                        IsAlive: true,
+                        IsTrackedRoot: true,
+                        ProcessStartKey: 7000,
+                        ParentProcessStartKey: 0),
+                    new TelemetryProcessRecord(
+                        ProcessId: 5555,
+                        ParentProcessId: 5000,
+                        ImageName: "worker_old.exe",
+                        ImagePath: @"C:\Tools\worker_old.exe",
+                        CommandLine: "worker_old.exe",
+                        StartedAtUtc: reuseBase.AddSeconds(2),
+                        ExitedAtUtc: reuseBase.AddSeconds(5),
+                        ExitCode: 0,
+                        IsAlive: false,
+                        IsTrackedRoot: false,
+                        ProcessStartKey: 7001,
+                        ParentProcessStartKey: 7000),
+                    new TelemetryProcessRecord(
+                        ProcessId: 5555,
+                        ParentProcessId: 5000,
+                        ImageName: "worker_new.exe",
+                        ImagePath: @"C:\Tools\worker_new.exe",
+                        CommandLine: "worker_new.exe",
+                        StartedAtUtc: reuseBase.AddSeconds(10),
+                        ExitedAtUtc: null,
+                        ExitCode: null,
+                        IsAlive: true,
+                        IsTrackedRoot: false,
+                        ProcessStartKey: 7002,
+                        ParentProcessStartKey: 7000),
+                    new TelemetryProcessRecord(
+                        ProcessId: 5600,
+                        ParentProcessId: 5555,
+                        ImageName: "payload.exe",
+                        ImagePath: @"C:\Tools\payload.exe",
+                        CommandLine: "payload.exe",
+                        StartedAtUtc: reuseBase.AddSeconds(12),
+                        ExitedAtUtc: null,
+                        ExitCode: null,
+                        IsAlive: true,
+                        IsTrackedRoot: false,
+                        ProcessStartKey: 7003,
+                        ParentProcessStartKey: 7002),
+                ],
+                Files: [],
+                Registry: [],
+                Network: [],
+                LastSequence: 10,
+                ProcessIconsBase64: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)));
+
+            viewModel.Inspector.SelectSandboxById(ReviewSandboxId);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+
+            Assert.NotNull(viewModel.Inspector.GraphModel);
+            BehaviorGraphNode oldIncarnationNode = Assert.Single(
+                viewModel.Inspector.GraphModel.Nodes,
+                n => string.Equals(n.Id, "proc:k:7001", StringComparison.Ordinal));
+            BehaviorGraphNode newIncarnationNode = Assert.Single(
+                viewModel.Inspector.GraphModel.Nodes,
+                n => string.Equals(n.Id, "proc:k:7002", StringComparison.Ordinal));
+            Assert.Equal("worker_old.exe", oldIncarnationNode.Label);
+            Assert.Equal("worker_new.exe", newIncarnationNode.Label);
+            Assert.Contains(
+                viewModel.Inspector.GraphModel.Edges,
+                e => string.Equals(e.SourceId, "proc:k:7002", StringComparison.Ordinal)
+                    && string.Equals(e.TargetId, "proc:k:7003", StringComparison.Ordinal));
+
+            // Select the second PID-5555 incarnation on Graph and locate it in ProcessTree.
+            viewModel.Inspector.SelectGraphNode(newIncarnationNode);
+            PumpUi(window);
+            Assert.NotNull(viewModel.Inspector.SelectedDetail);
+            Assert.Equal("proc:k:7002", viewModel.Inspector.SelectedDetail.ItemKey);
+
+            await viewModel.Inspector.ViewSelectedDetailInTableCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.Equal(InspectorTab.ProcessTree, viewModel.Inspector.SelectedTab);
+            Assert.Null(viewModel.Inspector.SelectedDetail);
+            InspectorProcessRow selectedOld = Assert.Single(viewModel.Inspector.PagedProcesses, r => r.NodeKey == "proc:k:7001");
+            InspectorProcessRow selectedNew = Assert.Single(viewModel.Inspector.PagedProcesses, r => r.NodeKey == "proc:k:7002");
+            Assert.False(selectedOld.IsSelected);
+            Assert.True(selectedNew.IsSelected);
+
+            AssertNoJargonInVisibleText(inspectorView);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [Fact]
+    public void EmbeddedAppAndCoreLocaleCatalogsHaveCompleteKeyParityBetweenEnglishAndChinese()
+    {
+        AssertLocaleParity(typeof(Loc).Assembly, "AppLocales", forbidMiddot: true);
+        AssertLocaleParity(typeof(SandvisorLocalizer).Assembly, "Locales", forbidMiddot: false);
+    }
+
+    private static void AssertLocaleParity(Assembly assembly, string scopeName, bool forbidMiddot)
+    {
+        Dictionary<string, string> en = LoadEmbeddedLocaleDictionary(assembly, "en-US.json");
+        Dictionary<string, string> zh = LoadEmbeddedLocaleDictionary(assembly, "zh-CN.json");
+
+        Assert.NotEmpty(en);
+        Assert.NotEmpty(zh);
+
+        List<string> missingInZh = en.Keys.Except(zh.Keys, StringComparer.Ordinal).OrderBy(static k => k, StringComparer.Ordinal).ToList();
+        List<string> missingInEn = zh.Keys.Except(en.Keys, StringComparer.Ordinal).OrderBy(static k => k, StringComparer.Ordinal).ToList();
+
+        Assert.True(missingInZh.Count == 0, $"{scopeName}: missing in zh-CN.json -> {string.Join(", ", missingInZh)}");
+        Assert.True(missingInEn.Count == 0, $"{scopeName}: missing in en-US.json -> {string.Join(", ", missingInEn)}");
+
+        if (forbidMiddot)
+        {
+            Assert.DoesNotContain(en.Values, static v => v.Contains('·'));
+            Assert.DoesNotContain(zh.Values, static v => v.Contains('·'));
+        }
+    }
+
+    private static Dictionary<string, string> LoadEmbeddedLocaleDictionary(Assembly assembly, string fileSuffix)
+    {
+        string resourceName = assembly
+            .GetManifestResourceNames()
+            .Single(name => name.EndsWith($".{fileSuffix}", StringComparison.OrdinalIgnoreCase));
+
+        using Stream stream = assembly.GetManifestResourceStream(resourceName)
+            ?? throw new InvalidOperationException($"Missing embedded resource '{resourceName}'.");
+
+        return JsonSerializer.Deserialize<Dictionary<string, string>>(stream)
+            ?? throw new InvalidOperationException($"Failed to parse locale JSON '{resourceName}'.");
+    }
+
+    public void Dispose()
+    {
+        SandvisorLocalizer.SetLanguage(_originalLanguage);
+    }
+
+    private static void CaptureIfRequested(Window window, string? outputDir, string fileName)
+    {
+        PumpUi(window);
+        if (!string.IsNullOrWhiteSpace(outputDir))
+        {
+            // Allow 110-160ms GPU entrance/brush transitions to finish on wall-clock render ticks before snapshotting.
+            Thread.Sleep(220);
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick(2);
+            PumpUi(window);
+        }
+
+        using WriteableBitmap? frame = window.CaptureRenderedFrame();
+        Assert.NotNull(frame);
+        Assert.True(frame.PixelSize.Width >= 900 && frame.PixelSize.Height >= 600);
+
+        if (!string.IsNullOrWhiteSpace(outputDir))
+        {
+            Directory.CreateDirectory(outputDir);
+            frame.Save(Path.Combine(outputDir, fileName), PngBitmapEncoderOptions.Default);
+        }
+    }
+
+    private static SandvisorStateDocument CreateSeedState(string uiLanguage)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        var baseImage = new BaseImageRecord(
+            Id: "base-win11",
+            Name: "Windows 11 Pro (26300)",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: @"C:\ProgramData\Sandvisor\base-images\base-win11.vhdx",
+            VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+            FileSizeBytes: 15L * 1024 * 1024 * 1024,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: now);
+
+        var cleanTemplate = new SoftwareTemplateRecord(
+            Id: CleanTemplateId,
+            Name: "Clean System",
+            Description: "Clean Windows 11 Pro base layer",
+            BaseImageId: baseImage.Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-clean-system.vhdx",
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now);
+
+        var devTemplate = new SoftwareTemplateRecord(
+            Id: DevTemplateId,
+            Name: "Dev Toolchain",
+            Description: "Sealed developer tools template",
+            BaseImageId: baseImage.Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-dev-tools.vhdx",
+            InstalledSoftware: ["Visual Studio Code", "Git"],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now);
+
+        var reviewSandbox = new SandboxProfile(
+            Id: ReviewSandboxId,
+            Name: "7-Zip Review Lab",
+            TemplateId: cleanTemplate.Id,
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-review-lab\active.vhdx",
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
+            Gpu: new GpuSettings(GpuMode.Default, EnableHostDriverStore: true),
+            Network: new NetworkProfileConfig(
+                NetworkIsolationMode.InternetOnly,
+                WhitelistRules:
+                [
+                    new NetworkWhitelistRule("wl-proxy", "Local Proxy", "192.168.1.10/32", "TCP", "7890"),
+                ]),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders:
+            [
+                new SharedFolderRule("sf-1", @"C:\Samples\Incoming", @"C:\SandvisorShares\Samples", ReadOnly: true),
+            ],
+            Snapshots:
+            [
+                new SnapshotRecord("snap-1", "After 7-Zip 24.09 install", @"C:\ProgramData\Sandvisor\snap-1.vhdx", now),
+            ],
+            BorderAccentHex: "#0066CC",
+            PinnedOnHome: true,
+            CreatedAtUtc: now,
+            LastUsedAtUtc: now);
+
+        var triageSandbox = new SandboxProfile(
+            Id: TriageSandboxId,
+            Name: "Malware Triage",
+            TemplateId: cleanTemplate.Id,
+            LifecycleMode: LifecycleMode.Ephemeral,
+            ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-malware-triage\active.vhdx",
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 2048),
+            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            Redirection: new DeviceRedirectionSettings(Clipboard: ClipboardMode.Disabled),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#0F766E",
+            PinnedOnHome: true,
+            CreatedAtUtc: now,
+            LastUsedAtUtc: now);
+
+        var devSandbox = new SandboxProfile(
+            Id: DevSandboxId,
+            Name: "Dev Workspace",
+            TemplateId: devTemplate.Id,
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-dev-workspace\active.vhdx",
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
+            Gpu: new GpuSettings(GpuMode.Default, EnableHostDriverStore: true),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.StandardNat),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#4338CA",
+            PinnedOnHome: true,
+            CreatedAtUtc: now,
+            LastUsedAtUtc: now);
+
+        var settings = new SandvisorGlobalSettings(
+            DataRootPath: SandvisorConstants.DefaultDataRoot,
+            EnableWarmStandby: true,
+            DefaultTemplateId: cleanTemplate.Id,
+            UiLanguage: uiLanguage,
+            UiTheme: "light");
+
+        return new SandvisorStateDocument(
+            SchemaVersion: 1,
+            Settings: settings,
+            BaseImages: [baseImage],
+            Templates: [cleanTemplate, devTemplate],
+            Sandboxes: [reviewSandbox, triageSandbox, devSandbox]);
+    }
+
+    private static List<RunningSandboxInfo> CreateSeedRunning()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        return
+        [
+            new RunningSandboxInfo(
+                ReviewSandboxId,
+                "vm-review",
+                "7-Zip Review Lab",
+                LifecycleMode.Persistent,
+                SandboxInstanceState.Running,
+                ActiveWindowCount: 2,
+                ActiveProcessCount: 2,
+                LocalRdpTunnelPort: 54001,
+                BorderAccentHex: "#0066CC",
+                GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                ProtectedPasswordBase64: null,
+                StartedAtUtc: now),
+            new RunningSandboxInfo(
+                TriageSandboxId,
+                "vm-triage",
+                "Malware Triage",
+                LifecycleMode.Ephemeral,
+                SandboxInstanceState.Running,
+                ActiveWindowCount: 1,
+                ActiveProcessCount: 1,
+                LocalRdpTunnelPort: 54002,
+                BorderAccentHex: "#0F766E",
+                GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                ProtectedPasswordBase64: null,
+                StartedAtUtc: now),
+        ];
+    }
+
+    private static void SimulateHeadlessDrop(Window window, Control targetControl, string localPath)
+    {
+        Point? targetCenter = targetControl.TranslatePoint(
+            new Point(targetControl.Bounds.Width / 2.0, targetControl.Bounds.Height / 2.0),
+            window);
+
+        Assert.NotNull(targetCenter);
+
+        var dataTransfer = new DataTransfer();
+        dataTransfer.Add(DataTransferItem.CreateText(localPath));
+
+        window.DragDrop(
+            targetCenter.Value,
+            RawDragEventType.DragEnter,
+            dataTransfer,
+            DragDropEffects.Copy,
+            RawInputModifiers.None);
+
+        window.DragDrop(
+            targetCenter.Value,
+            RawDragEventType.DragOver,
+            dataTransfer,
+            DragDropEffects.Copy,
+            RawInputModifiers.None);
+
+        window.DragDrop(
+            targetCenter.Value,
+            RawDragEventType.Drop,
+            dataTransfer,
+            DragDropEffects.Copy,
+            RawInputModifiers.None);
+    }
+
+    private static TControl FindSingleDescendant<TControl>(Visual root)
+        where TControl : Visual
+    {
+        return root.GetVisualDescendants().OfType<TControl>().Single();
+    }
+
+    private static void PumpUi(Window window)
+    {
+        window.UpdateLayout();
+        Dispatcher.UIThread.RunJobs();
+        window.UpdateLayout();
+        Dispatcher.UIThread.RunJobs();
+    }
+}

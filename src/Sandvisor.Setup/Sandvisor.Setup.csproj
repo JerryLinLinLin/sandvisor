@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <PublishAot>true</PublishAot>
+    <IsAotCompatible>true</IsAotCompatible>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <EnableAvaloniaXamlCompilation>true</EnableAvaloniaXamlCompilation>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\sandvisor.ico</ApplicationIcon>
+    <RootNamespace>Sandvisor.Setup</RootNamespace>
+    <Description>Sandvisor Installer</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" />
+    <PackageReference Include="Avalonia.Desktop" />
+    <PackageReference Include="Avalonia.Fonts.Inter" />
+    <PackageReference Include="CommunityToolkit.Mvvm" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AvaloniaResource Include="Assets\sandvisor.ico" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(PayloadZipPath)' != '' And Exists('$(PayloadZipPath)')">
+    <EmbeddedResource Include="$(PayloadZipPath)" LogicalName="Sandvisor.Setup.payload.zip" />
+  </ItemGroup>
+  <ItemGroup Condition="('$(PayloadZipPath)' == '' Or !Exists('$(PayloadZipPath)')) And Exists('payload.zip')">
+    <EmbeddedResource Include="payload.zip" LogicalName="Sandvisor.Setup.payload.zip" />
+  </ItemGroup>
+</Project>

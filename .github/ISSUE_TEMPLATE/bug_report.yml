@@ -1,0 +1,50 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Sandvisor
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Sandvisor Version
+      description: Found in Settings -> About (or installer filename).
+      placeholder: "e.g., v1.0.0"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Windows Version
+      description: Edition and OS build from `winver`.
+      placeholder: "e.g., Windows 11 Pro 24H2 (26100.xxxx)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impact & Description
+      description: Clearly describe what went wrong and how it impacts your workflow.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps needed to reproduce the issue.
+      placeholder: |
+        1. Launch Sandvisor and open ...
+        2. Drop / click ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Screenshots & Diagnostics (Optional)
+      description: Paste screenshots or attach a redacted diagnostics bundle (Settings -> Export Diagnostics).
+    validations:
+      required: false

@@ -1,0 +1,173 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 668" width="1080" height="668">
+  <defs>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif; }
+      .h1 { font-size: 17px; font-weight: 600; fill: #1D1D1F; }
+      .zone { font-size: 11px; font-weight: 600; fill: #6E6E73; letter-spacing: 0.4px; }
+      .node { font-size: 13px; font-weight: 600; fill: #1D1D1F; }
+      .node-inv { font-size: 13px; font-weight: 600; fill: #FFFFFF; }
+      .meta { font-size: 11px; fill: #6E6E73; }
+      .meta-inv { font-size: 10.5px; fill: #A1A1A6; }
+      .edge { font-size: 10.5px; font-weight: 500; fill: #6E6E73; text-anchor: middle; }
+      .num { font-size: 10.5px; font-weight: 700; fill: #FFFFFF; text-anchor: middle; dominant-baseline: central; }
+      .ic { fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="a-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#86868B"/>
+    </marker>
+    <marker id="a-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0071E3"/>
+    </marker>
+    <!-- Official Lucide Icons (ISC License) -->
+    <symbol id="i-click" viewBox="0 0 24 24"><path d="M14 4.1 12 6"/><path d="m5.1 8-2.9-.8"/><path d="m6 12-1.9 2"/><path d="M7.2 2.2 8 5.1"/><path d="M9.037 9.69a.498.498 0 0 1 .653-.653l11 4.5a.5.5 0 0 1-.074.949l-4.349 1.041a1 1 0 0 0-.74.739l-1.04 4.35a.5.5 0 0 1-.95.074z"/></symbol>
+    <symbol id="i-dash" viewBox="0 0 24 24"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></symbol>
+    <symbol id="i-window" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M14 4v4"/><path d="M18 4v4"/><path d="M2 8h20"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><path d="M12 20v2"/><path d="M12 2v2"/><path d="M17 20v2"/><path d="M17 2v2"/><path d="M2 12h2"/><path d="M2 17h2"/><path d="M2 7h2"/><path d="M20 12h2"/><path d="M20 17h2"/><path d="M20 7h2"/><path d="M7 20v2"/><path d="M7 2v2"/><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1"/></symbol>
+    <symbol id="i-drive" viewBox="0 0 24 24"><path d="M10 16h.01"/><path d="M2.212 11.577a2 2 0 0 0-.212.896V18a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5.527a2 2 0 0 0-.212-.896L18.55 5.11A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M21.946 12.013H2.054"/><path d="M6 16h.01"/></symbol>
+    <symbol id="i-net" viewBox="0 0 24 24"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></symbol>
+    <symbol id="i-cable" viewBox="0 0 24 24"><path d="M17 19a1 1 0 0 1-1-1v-2a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2a1 1 0 0 1-1 1z"/><path d="M17 21v-2"/><path d="M19 14V6.5a1 1 0 0 0-7 0v11a1 1 0 0 1-7 0V10"/><path d="M21 21v-2"/><path d="M3 5V3"/><path d="M4 10a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2a2 2 0 0 1-2 2z"/><path d="M7 5V3"/></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></symbol>
+  </defs>
+
+  <rect width="1080" height="668" fill="#FFFFFF"/>
+  <text x="40" y="38" class="f h1">图 1  Sandvisor 系统分层架构</text>
+
+  <!-- Layer 1: User Space -->
+  <rect x="40" y="58" width="1000" height="106" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="58" y="80" class="f zone">USER SPACE (STANDARD PRIVILEGE)</text>
+
+  <rect x="58" y="92" width="286" height="56" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="76" cy="120" r="10" fill="#1D1D1F"/><text x="76" y="120" class="f num">1</text>
+  <use href="#i-click" x="98" y="111" width="18" height="18" class="ic" stroke="#6E6E73"/>
+  <text x="126" y="116" class="f node">资源管理器右键菜单</text>
+  <text x="126" y="134" class="f meta">sandvisor-cli / ShellExt</text>
+
+  <rect x="366" y="92" width="320" height="56" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="384" cy="120" r="10" fill="#1D1D1F"/><text x="384" y="120" class="f num">2</text>
+  <use href="#i-dash" x="406" y="111" width="18" height="18" class="ic" stroke="#6E6E73"/>
+  <text x="434" y="116" class="f node">Fluent 桌面界面与行为检查器</text>
+  <text x="434" y="134" class="f meta">Avalonia 12 + Behavior Inspector</text>
+
+  <rect x="708" y="92" width="314" height="56" rx="7" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.3"/>
+  <circle cx="726" cy="120" r="10" fill="#0071E3"/><text x="726" y="120" class="f num">6</text>
+  <use href="#i-window" x="748" y="111" width="18" height="18" class="ic" stroke="#0071E3"/>
+  <text x="776" y="116" class="f node">独立无缝应用窗口（RAIL）</text>
+  <text x="776" y="134" class="f meta">隔离 RAIL Worker + 安全边框</text>
+
+  <!-- Vertical Connectors L1 -> L2 -->
+  <line x1="201" y1="148" x2="201" y2="200" stroke="#86868B" stroke-width="1.4" marker-end="url(#a-gray)"/>
+  <line x1="526" y1="148" x2="526" y2="200" stroke="#86868B" stroke-width="1.4" marker-end="url(#a-gray)"/>
+  <text x="364" y="182" class="f edge">Named Pipe IPC (SID Auth)</text>
+
+  <line x1="897" y1="200" x2="897" y2="152" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)" marker-start="url(#a-blue)"/>
+  <text x="968" y="182" class="f edge" fill="#0071E3">127.0.0.1 Loopback</text>
+
+  <!-- Layer 2: Privileged Control Plane -->
+  <rect x="40" y="202" width="1000" height="140" rx="10" fill="#1D1D1F"/>
+  <circle cx="62" cy="224" r="10" fill="#0071E3"/><text x="62" y="224" class="f num">3</text>
+  <text x="80" y="228" class="f zone" fill="#D2D2D7">PRIVILEGED CONTROL PLANE (Sandvisor.Service)</text>
+
+  <!-- L2 Top Row (Storage & Forensics Services) -->
+  <rect x="58" y="242" width="460" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <use href="#i-activity" x="76" y="253" width="16" height="16" class="ic" stroke="#60A5FA"/>
+  <text x="102" y="265" class="f node-inv">行为遥测协调与取证存储</text>
+  <text x="502" y="265" class="f meta-inv" text-anchor="end">SQLite WAL + 滚动配额</text>
+
+  <rect x="534" y="242" width="222" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <use href="#i-refresh" x="552" y="253" width="16" height="16" class="ic" stroke="#A1A1A6"/>
+  <text x="578" y="265" class="f node-inv">状态迁移与热更新</text>
+
+  <!-- L2 Bottom Row (Aligned with L3 Virtualization Columns) -->
+  <rect x="58" y="290" width="222" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <use href="#i-server" x="76" y="301" width="16" height="16" class="ic" stroke="#A1A1A6"/>
+  <text x="102" y="313" class="f node-inv">生命周期与热备池</text>
+
+  <rect x="296" y="290" width="222" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <use href="#i-drive" x="314" y="301" width="16" height="16" class="ic" stroke="#A1A1A6"/>
+  <text x="340" y="313" class="f node-inv">VHDX 磁盘链与差分</text>
+
+  <rect x="534" y="290" width="222" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <use href="#i-net" x="552" y="301" width="16" height="16" class="ic" stroke="#A1A1A6"/>
+  <text x="578" y="313" class="f node-inv">HCN 与 WFP 隔离</text>
+
+  <!-- L2 Right Column (HvSocket Proxy spanning both rows) -->
+  <rect x="772" y="242" width="250" height="86" rx="6" fill="#2C2C2E" stroke="#0071E3" stroke-width="1.2"/>
+  <use href="#i-cable" x="794" y="268" width="18" height="18" class="ic" stroke="#60A5FA"/>
+  <text x="822" y="276" class="f node-inv">HvSocket 隧道与控制</text>
+  <text x="822" y="295" class="f meta-inv">RDP / Control / ETW</text>
+
+  <!-- Vertical Connectors L2 -> L3 -->
+  <line x1="169" y1="342" x2="169" y2="376" stroke="#86868B" stroke-width="1.4" marker-end="url(#a-gray)"/>
+  <line x1="407" y1="342" x2="407" y2="376" stroke="#86868B" stroke-width="1.4" marker-end="url(#a-gray)"/>
+  <line x1="645" y1="342" x2="645" y2="376" stroke="#86868B" stroke-width="1.4" marker-end="url(#a-gray)"/>
+  <line x1="897" y1="342" x2="897" y2="376" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
+
+  <!-- Layer 3: Windows Virtualization Platform -->
+  <rect x="40" y="378" width="1000" height="94" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <circle cx="62" cy="400" r="10" fill="#1D1D1F"/><text x="62" y="400" class="f num">4</text>
+  <text x="80" y="404" class="f zone">WINDOWS VIRTUALIZATION PLATFORM</text>
+
+  <rect x="58" y="416" width="222" height="42" rx="6" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <use href="#i-cpu" x="76" y="429" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="102" y="435" class="f node">HCS API</text>
+  <text x="102" y="450" class="f meta">computecore.dll</text>
+
+  <rect x="296" y="416" width="222" height="42" rx="6" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <use href="#i-drive" x="314" y="429" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="340" y="435" class="f node">VirtDisk API</text>
+  <text x="340" y="450" class="f meta">virtdisk.dll</text>
+
+  <rect x="534" y="416" width="222" height="42" rx="6" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <use href="#i-net" x="552" y="429" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="578" y="435" class="f node">HCN / WFP API</text>
+  <text x="578" y="450" class="f meta">computenetwork / fwpuclnt</text>
+
+  <rect x="772" y="416" width="250" height="42" rx="6" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.2"/>
+  <use href="#i-cable" x="794" y="429" width="16" height="16" class="ic" stroke="#0071E3"/>
+  <text x="820" y="435" class="f node">Hypervisor / VMBus</text>
+  <text x="820" y="450" class="f meta">AF_HYPERV</text>
+
+  <!-- Hardware Isolation Boundary -->
+  <line x1="40" y1="500" x2="1040" y2="500" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
+  <rect x="390" y="488" width="300" height="24" rx="12" fill="#FFFFFF" stroke="#1D1D1F"/>
+  <text x="540" y="504" class="f edge" fill="#1D1D1F">HARDWARE VIRTUALIZATION BOUNDARY</text>
+
+  <!-- Boundary crossings -->
+  <line x1="169" y1="472" x2="169" y2="524" stroke="#86868B" stroke-width="1.4" marker-end="url(#a-gray)"/>
+  <line x1="407" y1="472" x2="407" y2="524" stroke="#86868B" stroke-width="1.4" marker-end="url(#a-gray)"/>
+  <line x1="645" y1="472" x2="645" y2="524" stroke="#86868B" stroke-width="1.4" marker-end="url(#a-gray)"/>
+  <line x1="897" y1="472" x2="897" y2="524" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)" marker-start="url(#a-blue)"/>
+
+  <!-- Layer 4: Isolated Guest VM -->
+  <rect x="40" y="526" width="1000" height="106" rx="10" fill="#F5F5F7" stroke="#D2D2D7" stroke-width="1.2"/>
+  <circle cx="62" cy="548" r="10" fill="#1D1D1F"/><text x="62" y="548" class="f num">5</text>
+  <text x="80" y="552" class="f zone">ISOLATED GUEST VM (WINDOWS 11 PRO)</text>
+
+  <rect x="58" y="564" width="222" height="52" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <use href="#i-box" x="74" y="582" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="98" y="586" class="f node">目标沙盒应用</text>
+  <text x="98" y="603" class="f meta">Job Object + Shell 追踪</text>
+
+  <rect x="296" y="564" width="222" height="52" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <use href="#i-folder" x="312" y="582" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="336" y="586" class="f node">虚拟存储与共享卷</text>
+  <text x="336" y="603" class="f meta">VHDX + Plan 9 / MountMgr</text>
+
+  <rect x="534" y="564" width="222" height="52" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <use href="#i-monitor" x="550" y="582" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="574" y="586" class="f node">TermService (RAIL)</text>
+  <text x="574" y="603" class="f meta">127.0.0.1:3389 + UAC 投射</text>
+
+  <rect x="772" y="564" width="250" height="52" rx="7" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.2"/>
+  <use href="#i-cable" x="790" y="582" width="16" height="16" class="ic" stroke="#0071E3"/>
+  <text x="814" y="586" class="f node">Sandvisor.GuestAgent</text>
+  <text x="814" y="603" class="f meta">HvSocket + 内核 ETW 采集</text>
+
+  <!-- Guest internal bridge -->
+  <line x1="756" y1="590" x2="770" y2="590" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)" marker-start="url(#a-blue)"/>
+</svg>

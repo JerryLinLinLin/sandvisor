@@ -1,0 +1,361 @@
+using System.Globalization;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Input;
+using Avalonia.Input.Platform;
+using Avalonia.Interactivity;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using Sandvisor.App.Controls;
+using Sandvisor.App.ViewModels;
+
+namespace Sandvisor.App.Views;
+
+public sealed partial class InspectorView : UserControl
+{
+    private const double EstimatedRowHeightPx = 38.0;
+
+    private InspectorViewModel? _wiredViewModel;
+
+    public InspectorView()
+    {
+        InitializeComponent();
+        DataContextChanged += OnDataContextChanged;
+        BehaviorGraphControl.NodeSelected += OnGraphNodeSelected;
+        BehaviorGraphControl.ZoomChanged += OnGraphZoomChanged;
+
+        ProcessTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.ProcessTree, e.NewSize.Width);
+        ArtifactTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Artifacts, e.NewSize.Width);
+        FileTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Files, e.NewSize.Width);
+        RegistryTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Registry, e.NewSize.Width);
+        NetworkTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Network, e.NewSize.Width);
+    }
+
+    private void OnDataContextChanged(object? sender, EventArgs e)
+    {
+        if (_wiredViewModel is not null)
+        {
+            _wiredViewModel.CopyTextToClipboardAsync = null;
+            _wiredViewModel.ScrollToTableRowRequested -= OnScrollToTableRowRequested;
+            _wiredViewModel = null;
+        }
+
+        if (DataContext is InspectorViewModel vm)
+        {
+            _wiredViewModel = vm;
+            vm.CopyTextToClipboardAsync = CopyTextAsync;
+            vm.ScrollToTableRowRequested += OnScrollToTableRowRequested;
+            vm.UpdateGraphZoom(BehaviorGraphControl.ZoomScale);
+
+            AutoFitTable(InspectorTab.ProcessTree, ProcessTableHost.Bounds.Width);
+            AutoFitTable(InspectorTab.Artifacts, ArtifactTableHost.Bounds.Width);
+            AutoFitTable(InspectorTab.Files, FileTableHost.Bounds.Width);
+            AutoFitTable(InspectorTab.Registry, RegistryTableHost.Bounds.Width);
+            AutoFitTable(InspectorTab.Network, NetworkTableHost.Bounds.Width);
+        }
+    }
+
+    private void AutoFitTable(InspectorTab tab, double width)
+    {
+        if (DataContext is InspectorViewModel vm && width > 0)
+        {
+            vm.AutoFitTableColumns(tab, width);
+        }
+    }
+
+    private void OnColumnResizeDragDelta(object? sender, VectorEventArgs e)
+    {
+        if (sender is Thumb { Tag: string tag }
+            && DataContext is InspectorViewModel vm
+            && TryParseColumnTag(tag, out InspectorTab tab, out int columnIndex))
+        {
+            vm.ResizeTableColumn(tab, columnIndex, e.Vector.X);
+            e.Handled = true;
+        }
+    }
+
+    private void OnColumnResizeDoubleTapped(object? sender, TappedEventArgs e)
+    {
+        if (sender is Thumb { Tag: string tag }
+            && DataContext is InspectorViewModel vm
+            && TryParseColumnTag(tag, out InspectorTab tab, out _))
+        {
+            vm.ResetTableColumns(tab);
+            e.Handled = true;
+        }
+    }
+
+    private void OnColumnFilterButtonClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string tag } button
+            || DataContext is not InspectorViewModel vm
+            || !TryParseColumnFilterTag(tag, out InspectorTab tab, out string fieldKey))
+        {
+            return;
+        }
+
+        if (ColumnFilterPopover.IsOpen)
+        {
+            ColumnFilterPopover.IsOpen = false;
+        }
+
+        ColumnFilterPopover.PlacementTarget = button;
+        vm.OpenColumnFilter(tab, fieldKey);
+
+        if (vm.IsColumnFilterTextOrNumeric)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                ColumnFilterValueTextBox.Focus();
+                ColumnFilterValueTextBox.SelectAll();
+            }, DispatcherPriority.Input);
+        }
+
+        e.Handled = true;
+    }
+
+    private void OnColumnFilterValueKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (DataContext is not InspectorViewModel vm)
+        {
+            return;
+        }
+
+        if (e.Key == Key.Enter)
+        {
+            vm.ApplyColumnFilterCommand.Execute(null);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Escape)
+        {
+            vm.CloseColumnFilterPopoverCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void OnGlobalFilterValueKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && DataContext is InspectorViewModel vm)
+        {
+            vm.ApplyGlobalFilterDialogCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void OnFilterDialogBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, InspectorFilterDialogBackdrop)
+            && DataContext is InspectorViewModel vm)
+        {
+            vm.CloseGlobalFilterDialogCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private static bool TryParseColumnTag(string tag, out InspectorTab tab, out int columnIndex)
+    {
+        tab = default;
+        columnIndex = -1;
+
+        int sep = tag.IndexOf(':');
+        if (sep <= 0 || sep >= tag.Length - 1)
+        {
+            return false;
+        }
+
+        if (!int.TryParse(tag.AsSpan(sep + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out columnIndex))
+        {
+            return false;
+        }
+
+        return TryParseTablePrefix(tag[..sep], out tab);
+    }
+
+    private static bool TryParseColumnFilterTag(string tag, out InspectorTab tab, out string fieldKey)
+    {
+        tab = default;
+        fieldKey = string.Empty;
+
+        int sep = tag.IndexOf(':');
+        if (sep <= 0 || sep >= tag.Length - 1)
+        {
+            return false;
+        }
+
+        if (!TryParseTablePrefix(tag[..sep], out tab))
+        {
+            return false;
+        }
+
+        fieldKey = tag[(sep + 1)..];
+        return !string.IsNullOrWhiteSpace(fieldKey);
+    }
+
+    private static bool TryParseTablePrefix(string tableName, out InspectorTab tab)
+    {
+        switch (tableName)
+        {
+            case "Process":
+                tab = InspectorTab.ProcessTree;
+                return true;
+            case "Artifact":
+                tab = InspectorTab.Artifacts;
+                return true;
+            case "File":
+                tab = InspectorTab.Files;
+                return true;
+            case "Registry":
+                tab = InspectorTab.Registry;
+                return true;
+            case "Network":
+                tab = InspectorTab.Network;
+                return true;
+            default:
+                tab = default;
+                return false;
+        }
+    }
+
+    private void OnScrollToTableRowRequested(InspectorTab tab, int rowIndexOnPage)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            (ScrollViewer? scroller, ItemsControl? itemsControl) = tab switch
+            {
+                InspectorTab.ProcessTree => (ProcessBodyScrollViewer, ProcessItemsControl),
+                InspectorTab.Artifacts => (ArtifactBodyScrollViewer, ArtifactItemsControl),
+                InspectorTab.Files => (FileBodyScrollViewer, FileItemsControl),
+                InspectorTab.Registry => (RegistryBodyScrollViewer, RegistryItemsControl),
+                InspectorTab.Network => (NetworkBodyScrollViewer, NetworkItemsControl),
+                _ => (null, null),
+            };
+
+            if (scroller is null || itemsControl is null)
+            {
+                return;
+            }
+
+            Control? container = itemsControl.ContainerFromIndex(rowIndexOnPage);
+            if (container is not null)
+            {
+                container.BringIntoView();
+                return;
+            }
+
+            double targetY = Math.Max(0, (rowIndexOnPage * EstimatedRowHeightPx) - (EstimatedRowHeightPx * 2.0));
+            scroller.Offset = new Vector(scroller.Offset.X, targetY);
+        }, DispatcherPriority.Background);
+    }
+
+    private void OnGraphNodeSelected(BehaviorGraphNode? node)
+    {
+        if (DataContext is InspectorViewModel vm)
+        {
+            vm.SelectGraphNode(node);
+        }
+    }
+
+    private void OnGraphZoomChanged(double zoomScale)
+    {
+        if (DataContext is InspectorViewModel vm)
+        {
+            vm.UpdateGraphZoom(zoomScale);
+        }
+    }
+
+    private async Task CopyTextAsync(string text)
+    {
+        TopLevel? topLevel = TopLevel.GetTopLevel(this);
+        if (topLevel?.Clipboard is not null)
+        {
+            await topLevel.Clipboard.SetTextAsync(text);
+        }
+    }
+
+    private void OnProcessRowPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed || IsInsideButton(e.Source as Visual))
+        {
+            return;
+        }
+
+        if (sender is Border { DataContext: InspectorProcessRow row }
+            && DataContext is InspectorViewModel vm)
+        {
+            vm.SelectProcessRowCommand.Execute(row);
+        }
+    }
+
+    private void OnArtifactRowPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed || IsInsideButton(e.Source as Visual))
+        {
+            return;
+        }
+
+        if (sender is Border { DataContext: InspectorArtifactRow row }
+            && DataContext is InspectorViewModel vm)
+        {
+            vm.SelectArtifactRowCommand.Execute(row);
+        }
+    }
+
+    private static bool IsInsideButton(Visual? visual)
+    {
+        Visual? current = visual;
+        while (current is not null)
+        {
+            if (current is Button)
+            {
+                return true;
+            }
+
+            current = current.GetVisualParent();
+        }
+
+        return false;
+    }
+
+    private void OnFileRowPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+        {
+            return;
+        }
+
+        if (sender is Border { DataContext: InspectorFileRow row }
+            && DataContext is InspectorViewModel vm)
+        {
+            vm.SelectFileRowCommand.Execute(row);
+        }
+    }
+
+    private void OnRegistryRowPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+        {
+            return;
+        }
+
+        if (sender is Border { DataContext: InspectorRegistryRow row }
+            && DataContext is InspectorViewModel vm)
+        {
+            vm.SelectRegistryRowCommand.Execute(row);
+        }
+    }
+
+    private void OnNetworkRowPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+        {
+            return;
+        }
+
+        if (sender is Border { DataContext: InspectorNetworkRow row }
+            && DataContext is InspectorViewModel vm)
+        {
+            vm.SelectNetworkRowCommand.Execute(row);
+        }
+    }
+}

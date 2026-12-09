@@ -1,0 +1,1311 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
+using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Storage;
+using Sandvisor.Core.Virtualization;
+using Sandvisor.GuestAgent.Services;
+using Sandvisor.Service.Orchestration;
+using Sandvisor.Tests.Helpers;
+using Xunit;
+
+namespace Sandvisor.Tests.Integration;
+
+/// <summary>
+/// Full real-payload end-to-end integration test exercising the complete Behavior Inspector pipeline:
+/// real test payload execution via <see cref="GuestControlServer"/> (real <c>explorer.exe</c> parent
+/// process spoofing, real grandchild process spawn, real file creation/modification/deletion, real
+/// temporary HKCU registry write + cleanup, real loopback TCP beacon), live single-process
+/// <c>MiniDumpWriteDump</c> + chunked <c>ReadFile</c> streaming back to host, offline directory +
+/// binary Windows Registry hive diffing via <see cref="VhdxOfflineDiffer"/>, and safe host
+/// <c>.zip</c> artifact extraction + SHA-256 verification via <see cref="SandboxTelemetryCoordinator"/>.
+/// </summary>
+public sealed partial class BehaviorTelemetryEndToEndTests
+{
+    private const uint KeyAllAccess = 0x000F003Fu;
+    private const uint RegProcessAppKey = 0x00000001u;
+    private const uint RegSz = 1u;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessBasicInformation
+    {
+        public nint Reserved1;
+        public nint PebBaseAddress;
+        public nint Reserved2_0;
+        public nint Reserved2_1;
+        public nuint UniqueProcessId;
+        public nuint InheritedFromUniqueProcessId;
+    }
+
+    [LibraryImport("ntdll.dll")]
+    private static partial int NtQueryInformationProcess(
+        nint processHandle,
+        int processInformationClass,
+        ref ProcessBasicInformation processInformation,
+        int processInformationLength,
+        out int returnLength);
+
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int RegLoadAppKeyW(
+        string lpFile,
+        out nint phkResult,
+        uint samDesired,
+        uint dwOptions,
+        uint reserved);
+
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int RegCreateKeyExW(
+        nint hKey,
+        string lpSubKey,
+        uint reserved,
+        string? lpClass,
+        uint dwOptions,
+        uint samDesired,
+        nint lpSecurityAttributes,
+        out nint phkResult,
+        out uint lpdwDisposition);
+
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int RegSetValueExW(
+        nint hKey,
+        string? lpValueName,
+        uint reserved,
+        uint dwType,
+        byte[] lpData,
+        uint cbData);
+
+    [LibraryImport("advapi32.dll")]
+    private static partial int RegCloseKey(nint hKey);
+
+    private sealed class DirectoryVolumeMount(string rootPath) : IOfflineVolumeMount
+    {
+        public string VolumeRootPath { get; } = rootPath;
+
+        public void Dispose()
+        {
+        }
+    }
+
+    [Fact]
+    public async Task RealTestPayloadExercisesExplorerParentMemoryDumpTelemetryOfflineDiffAndArtifactZipEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorRealPayloadE2E_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        // Simulate baseline (Template) and post-execution (Active Sandbox) Windows disk roots.
+        string templateRoot = Path.Combine(workspace, "template-root");
+        string activeRoot = Path.Combine(workspace, "active-root");
+        string activeUserDownloads = Path.Combine(activeRoot, "Users", "admin", "Downloads");
+        string templateUserDownloads = Path.Combine(templateRoot, "Users", "admin", "Downloads");
+        string activeAppData = Path.Combine(activeRoot, "Users", "admin", "AppData", "Local", "PayloadDrop");
+        string templateAppData = Path.Combine(templateRoot, "Users", "admin", "AppData", "Local", "PayloadDrop");
+        Directory.CreateDirectory(activeUserDownloads);
+        Directory.CreateDirectory(templateUserDownloads);
+        Directory.CreateDirectory(activeAppData);
+        Directory.CreateDirectory(templateAppData);
+
+        // Baseline file that exists before payload execution and will be modified by the real payload.
+        string templateConfigPath = Path.Combine(templateAppData, "config.ini");
+        string activeConfigPath = Path.Combine(activeAppData, "config.ini");
+        string baselineConfigText = "mode=clean\r\nversion=1\r\n";
+        await File.WriteAllTextAsync(templateConfigPath, baselineConfigText, ct);
+        await File.WriteAllTextAsync(activeConfigPath, baselineConfigText, ct);
+
+        // Build real baseline and post-payload binary Windows NTUSER.DAT hives via RegLoadAppKeyW.
+        string templateHivePath = Path.Combine(templateRoot, "Users", "admin", "NTUSER.DAT");
+        string activeHivePath = Path.Combine(activeRoot, "Users", "admin", "NTUSER.DAT");
+        CreateTestRegistryHive(
+            templateHivePath,
+            ("Environment", "SANDVISOR_STAGE", "baseline"));
+        CreateTestRegistryHive(
+            activeHivePath,
+            ("Environment", "SANDVISOR_STAGE", "payload-mutated"),
+            (@"Software\Microsoft\Windows\CurrentVersion\Run", "PayloadPersistence", @"C:\Users\admin\AppData\Local\PayloadDrop\dropped-beacon.bin"));
+
+        // Local TCP beacon sink simulating an outbound network connection made by the real payload.
+        using var tcpSink = new TcpListener(IPAddress.Loopback, 0);
+        tcpSink.Start();
+        int sinkPort = ((IPEndPoint)tcpSink.LocalEndpoint).Port;
+        string? receivedBeaconBanner = null;
+        Task acceptBeaconTask = Task.Run(async () =>
+        {
+            using TcpClient accepted = await tcpSink.AcceptTcpClientAsync(ct);
+            using NetworkStream stream = accepted.GetStream();
+            byte[] buffer = new byte[128];
+            int read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct);
+            receivedBeaconBanner = Encoding.ASCII.GetString(buffer, 0, read);
+        }, ct);
+
+        // Stage a real Windows batch/PowerShell test payload script executed as an actual child process.
+        string droppedArtifactPath = Path.Combine(activeAppData, "dropped-beacon.bin");
+        string transientScratchPath = Path.Combine(activeAppData, "transient.tmp");
+        string grandchildMarkerPath = Path.Combine(activeAppData, "grandchild-ran.txt");
+        string readySentinelPath = Path.Combine(workspace, "payload-ready.flag");
+        string releaseSentinelPath = Path.Combine(workspace, "payload-release.flag");
+        string tempHkcuSubKey = $@"Software\SandvisorE2ETest_{Guid.NewGuid():N}";
+        string payloadScriptPath = Path.Combine(activeUserDownloads, "e2e-test-payload.ps1");
+
+        byte[] expectedArtifactBytes = Encoding.UTF8.GetBytes("SANDVISOR-REAL-PAYLOAD-ARTIFACT-V140\nMZ-SIMULATED-BEACON-DATA-0123456789ABCDEF");
+        string expectedArtifactBase64 = Convert.ToBase64String(expectedArtifactBytes);
+        string expectedArtifactSha256 = Convert.ToHexString(SHA256.HashData(expectedArtifactBytes)).ToLowerInvariant();
+
+        string payloadScript = $$"""
+            $ErrorActionPreference = 'Stop'
+
+            # 1. Create a real dropped artifact file, modify an existing baseline file, and create+delete a transient file.
+            [System.IO.File]::WriteAllBytes('{{droppedArtifactPath}}', [System.Convert]::FromBase64String('{{expectedArtifactBase64}}'))
+            [System.IO.File]::WriteAllText('{{activeConfigPath}}', "mode=infected`r`nversion=2`r`n")
+            [System.IO.File]::WriteAllText('{{transientScratchPath}}', 'ephemeral-scratch')
+            Remove-Item -LiteralPath '{{transientScratchPath}}' -Force
+
+            # 2. Spawn a real grandchild process (cmd.exe) writing proof of execution.
+            $child = Start-Process -FilePath "$env:ComSpec" -ArgumentList "/c echo GRANDCHILD_OK > `"{{grandchildMarkerPath}}`"" -WindowStyle Hidden -PassThru -Wait
+
+            # 3. Perform a real HKCU registry write and clean up cleanly before exit.
+            $regPath = 'HKCU:\{{tempHkcuSubKey}}'
+            New-Item -Path $regPath -Force | Out-Null
+            Set-ItemProperty -Path $regPath -Name 'BeaconState' -Value 'Active' -Type String
+            Remove-Item -Path $regPath -Recurse -Force
+
+            # 4. Perform a real outbound loopback TCP connection to the test beacon listener.
+            $client = [System.Net.Sockets.TcpClient]::new()
+            $client.Connect('127.0.0.1', {{sinkPort}})
+            $stream = $client.GetStream()
+            $bytes = [System.Text.Encoding]::ASCII.GetBytes('SANDVISOR-E2E-PING')
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush()
+            $client.Close()
+
+            # 5. Signal readiness and hold alive briefly so host can verify parent PID + take a real MiniDumpWriteDump.
+            [System.IO.File]::WriteAllText('{{readySentinelPath}}', $PID.ToString())
+            $deadline = (Get-Date).AddSeconds(20)
+            while (-not (Test-Path -LiteralPath '{{releaseSentinelPath}}') -and (Get-Date) -lt $deadline) {
+                Start-Sleep -Milliseconds 50
+            }
+            """;
+        await File.WriteAllTextAsync(payloadScriptPath, payloadScript, ct);
+
+        string dataRoot = Path.Combine(workspace, "sandvisor-data");
+        string? guestDumpPath = null;
+        string hostStreamedDumpPath = Path.Combine(workspace, "host-streamed-payload.dmp");
+        string outputZipPath = Path.Combine(workspace, "extracted-artifacts.zip");
+
+        using var telemetryCollector = new KernelTelemetryCollector();
+        await using var guestServer = new GuestControlServer(
+            telemetryCollector: telemetryCollector,
+            ownsTelemetryCollector: false,
+            railTrackerPipeName: null);
+        telemetryCollector.Start();
+
+        try
+        {
+            // Confirm Ping reports dynamic AgentVersion and executable SHA-256 identity.
+            GuestControlResponse ping = await guestServer.HandleRequestAsync(
+                new GuestControlRequest(Guid.NewGuid().ToString("N"), GuestControlCommands.Ping),
+                ct);
+            Assert.True(ping.Success, ping.ErrorMessage);
+            Assert.Equal(GuestControlServer.AgentVersion, ping.GuestAgentVersion);
+            Assert.NotNull(ping.AgentSha256);
+            Assert.Equal(GuestControlServer.AgentSha256, ping.AgentSha256);
+            if (!string.IsNullOrWhiteSpace(Environment.ProcessPath) && File.Exists(Environment.ProcessPath))
+            {
+                Assert.Equal(64, ping.AgentSha256.Length);
+                Assert.All(ping.AgentSha256, c => Assert.True(char.IsAsciiHexDigit(c)));
+            }
+
+            // Launch the REAL test payload via GuestControlServer.LaunchProcess (uses explorer.exe parent spoofing).
+            string powershellExe = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.System),
+                @"WindowsPowerShell\v1.0\powershell.exe");
+
+            // Configure lineage-scoped telemetry cleanly via GuestControlCommands.ConfigureTelemetry.
+            GuestControlResponse configureResp = await guestServer.HandleRequestAsync(
+                new GuestControlRequest(
+                    Guid.NewGuid().ToString("N"),
+                    GuestControlCommands.ConfigureTelemetry,
+                    TelemetryEnabled: true,
+                    TrackInteractiveShellChildren: false,
+                    WatchLaunchPaths: [payloadScriptPath]),
+                ct);
+            Assert.True(configureResp.Success, configureResp.ErrorMessage);
+
+            // Spawn an unrelated background process outside the sandbox launch lineage; it must NOT leak into telemetry.
+            int unrelatedPid;
+            using (Process? unrelatedProc = Process.Start(new ProcessStartInfo
+            {
+                FileName = Path.Combine(Environment.SystemDirectory, "whoami.exe"),
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            }))
+            {
+                Assert.NotNull(unrelatedProc);
+                unrelatedPid = unrelatedProc.Id;
+                await unrelatedProc.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
+            }
+
+            GuestControlResponse launchResp = await guestServer.HandleRequestAsync(
+                new GuestControlRequest(
+                    Guid.NewGuid().ToString("N"),
+                    GuestControlCommands.LaunchProcess,
+                    ExecutablePath: powershellExe,
+                    Arguments: $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{payloadScriptPath}\"",
+                    WorkingDirectory: activeUserDownloads),
+                ct);
+
+            Assert.True(launchResp.Success, launchResp.ErrorMessage);
+            Assert.NotNull(launchResp.LaunchedProcessId);
+            int payloadPid = launchResp.LaunchedProcessId.Value;
+            Assert.True(payloadPid > 0);
+
+            // Wait for the real payload to finish all 4 actions and signal readiness.
+            DateTimeOffset readyDeadline = DateTimeOffset.UtcNow.AddSeconds(20);
+            while (!File.Exists(readySentinelPath) && DateTimeOffset.UtcNow < readyDeadline)
+            {
+                await Task.Delay(50, ct);
+            }
+
+            Assert.True(File.Exists(readySentinelPath), "Real test payload did not reach its ready state in time.");
+            await acceptBeaconTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal("SANDVISOR-E2E-PING", receivedBeaconBanner);
+            Assert.True(File.Exists(grandchildMarkerPath));
+            Assert.True(File.Exists(droppedArtifactPath));
+            Assert.False(File.Exists(transientScratchPath));
+
+            // Verify real explorer.exe parent process spoofing when interactive explorer.exe is running.
+            int? explorerPid = GuestProcessStarter.TryFindInteractiveExplorerProcessId();
+            if (explorerPid is int expectedExplorerPid)
+            {
+                int actualParentPid = QueryParentProcessId(payloadPid);
+                Assert.Equal(expectedExplorerPid, actualParentPid);
+            }
+
+            // Verify live process chain tracking & GetTelemetry return the tracked root payload process.
+            GuestControlResponse activeResp = await guestServer.HandleRequestAsync(
+                new GuestControlRequest(Guid.NewGuid().ToString("N"), GuestControlCommands.GetActiveProcesses),
+                ct);
+            Assert.True(activeResp.Success, activeResp.ErrorMessage);
+            Assert.True((activeResp.ActiveProcessCount ?? 0) >= 1);
+            Assert.False(activeResp.ProcessTreeExited);
+
+            GuestControlResponse liveTelemetryResp = await guestServer.HandleRequestAsync(
+                new GuestControlRequest(Guid.NewGuid().ToString("N"), GuestControlCommands.GetTelemetry, AfterSequence: 0),
+                ct);
+            Assert.True(liveTelemetryResp.Success, liveTelemetryResp.ErrorMessage);
+            Assert.NotNull(liveTelemetryResp.Telemetry);
+            Assert.Contains(liveTelemetryResp.Telemetry.Processes, p => p.ProcessId == payloadPid && p.IsTrackedRoot);
+            Assert.DoesNotContain(liveTelemetryResp.Telemetry.Processes, p => p.ProcessId == unrelatedPid);
+            Assert.DoesNotContain(liveTelemetryResp.Telemetry.Processes, p => p.ProcessId == Environment.ProcessId);
+            Assert.DoesNotContain(
+                liveTelemetryResp.Telemetry.Processes,
+                p => string.Equals(p.ImageName, "svchost.exe", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p.ImageName, "tzsync.exe", StringComparison.OrdinalIgnoreCase));
+
+            // Perform a REAL MiniDumpWriteDump on the live running payload process!
+            GuestControlResponse dumpResp = await guestServer.HandleRequestAsync(
+                new GuestControlRequest(
+                    Guid.NewGuid().ToString("N"),
+                    GuestControlCommands.DumpProcessMemory,
+                    ProcessId: payloadPid),
+                ct);
+            Assert.True(dumpResp.Success, dumpResp.ErrorMessage);
+            Assert.False(string.IsNullOrWhiteSpace(dumpResp.ResolvedGuestPath));
+            guestDumpPath = dumpResp.ResolvedGuestPath;
+            Assert.True(File.Exists(guestDumpPath));
+            Assert.True((dumpResp.TotalFileBytes ?? 0) > 65536, "Expected a real full-memory minidump > 64 KiB.");
+
+            // Stream the first chunks of the live memory dump back over GuestControlServer.ReadFile and verify "MDMP" header!
+            GuestControlResponse firstChunk = await guestServer.HandleRequestAsync(
+                new GuestControlRequest(
+                    Guid.NewGuid().ToString("N"),
+                    GuestControlCommands.ReadFile,
+                    FilePath: guestDumpPath,
+                    FileOffset: 0,
+                    MaxChunkBytes: 65536),
+                ct);
+            Assert.True(firstChunk.Success, firstChunk.ErrorMessage);
+            byte[] headerBytes = Convert.FromBase64String(firstChunk.ContentBase64!);
+            Assert.True(headerBytes.Length >= 4);
+            Assert.Equal("MDMP", Encoding.ASCII.GetString(headerBytes, 0, 4));
+            await File.WriteAllBytesAsync(hostStreamedDumpPath, headerBytes, ct);
+
+            // Release the test payload and wait for clean process exit!
+            await File.WriteAllTextAsync(releaseSentinelPath, "release", ct);
+            using (Process liveProc = Process.GetProcessById(payloadPid))
+            {
+                bool exited = liveProc.WaitForExit(10_000);
+                Assert.True(exited, "Test payload process did not exit cleanly after release.");
+            }
+
+            // Now run the REAL offline file-only diff via VhdxOfflineDiffer!
+            var differ = new VhdxOfflineDiffer();
+            OfflineDiffResult offlineDiff = VhdxOfflineDiffer.DiffDirectories(
+                templateRootDir: templateRoot,
+                activeRootDir: activeRoot,
+                createdAfterUtc: DateTimeOffset.UtcNow.AddMinutes(-10),
+                cancellationToken: ct);
+
+            TelemetryFileEvent droppedFileEvent = Assert.Single(
+                offlineDiff.Files,
+                f => f.Path.EndsWith(@"\PayloadDrop\dropped-beacon.bin", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal("Created", droppedFileEvent.Action);
+            Assert.Equal(expectedArtifactBytes.Length, droppedFileEvent.SizeBytes);
+            Assert.Equal(expectedArtifactSha256, droppedFileEvent.Sha256);
+            Assert.True(droppedFileEvent.CanExtract);
+            Assert.Equal(TelemetrySource.DiskDiff, droppedFileEvent.Source);
+
+            TelemetryFileEvent modifiedConfigEvent = Assert.Single(
+                offlineDiff.Files,
+                f => f.Path.EndsWith(@"\PayloadDrop\config.ini", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal("Modified", modifiedConfigEvent.Action);
+            Assert.True(modifiedConfigEvent.CanExtract);
+
+            // Transient deleted file should not appear as a dropped artifact, while grandchild marker SHOULD appear!
+            Assert.DoesNotContain(
+                offlineDiff.Files,
+                f => f.Path.EndsWith("transient.tmp", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(
+                offlineDiff.Files,
+                f => f.Path.EndsWith("grandchild-ran.txt", StringComparison.OrdinalIgnoreCase));
+
+            // Wire everything through SandboxTelemetryCoordinator -> merge live + offline artifacts -> extract safe .zip!
+            using var configStore = new SandvisorConfigStore(dataRoot);
+            _ = await configStore.GetStateAsync(ct);
+
+            string dummyActiveVhdx = Path.Combine(configStore.SandboxesDirectory, "sbx-e2e-payload.vhdx");
+            await File.WriteAllBytesAsync(dummyActiveVhdx, [0x01, 0x02, 0x03], ct);
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            var profile = new SandboxProfile(
+                Id: "sbx-e2e-payload",
+                Name: "Real Payload E2E",
+                TemplateId: "tpl-e2e",
+                LifecycleMode: LifecycleMode.Persistent,
+                ActiveVhdxPath: dummyActiveVhdx,
+                SavedStateFilePath: null,
+                Resources: new ResourceQuotaSettings(),
+                Gpu: new GpuSettings(GpuMode.Disabled),
+                Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                Redirection: new DeviceRedirectionSettings(),
+                SharedFolders: [],
+                Snapshots: [],
+                BorderAccentHex: "#0066CC",
+                PinnedOnHome: false,
+                CreatedAtUtc: now.AddMinutes(-1),
+                LastUsedAtUtc: now);
+            await configStore.UpsertSandboxAsync(profile, ct);
+
+            var hcs = new HcsComputeManager();
+            using var hcn = new HcnNetworkManager();
+            var vhdx = new VhdxManager();
+            await using var standby = new WarmStandbyPool(configStore, hcs, hcn, vhdx);
+            var runtime = new SandboxRuntimeCoordinator(configStore, hcs, hcn, vhdx, standby, new GuestControlClient(), NullLogger.Instance);
+            var caller = new CallerIdentityInfo(Environment.ProcessId, PipeSecurityHelper.GetCurrentUserSid());
+
+            using var telemetryCoordinator = new SandboxTelemetryCoordinator(
+                configStore,
+                new GuestControlClient(),
+                runtime,
+                differ,
+                openOfflineVolumeAsync: (_, _) => Task.FromResult<IOfflineVolumeMount>(new DirectoryVolumeMount(activeRoot)));
+
+            // Merge live batch + offline artifacts into SQLite store (offline artifacts MUST stay out of realtime Files/Registry timelines).
+            telemetryCoordinator.MergeGuestBatch(profile.Id, profile.Name, liveTelemetryResp.Telemetry);
+            telemetryCoordinator.MergeOfflineArtifacts(profile.Id, profile.Name, offlineDiff, DateTimeOffset.UtcNow);
+
+            IpcResponse summaryResp = await telemetryCoordinator.HandleGetSandboxTelemetrySummaryAsync(
+                Guid.NewGuid().ToString("N"),
+                profile.Id,
+                caller,
+                ct);
+            Assert.True(summaryResp.Success, summaryResp.ErrorMessage);
+            Assert.NotNull(summaryResp.TelemetrySummary);
+            Assert.True(summaryResp.TelemetrySummary.HasOfflineScan);
+            Assert.True(summaryResp.TelemetrySummary.HasExtractableArtifacts);
+            Assert.Contains(summaryResp.TelemetrySummary.GraphProcesses, p => p.ProcessId == payloadPid);
+
+            IpcResponse artifactPageResp = await telemetryCoordinator.HandleQuerySandboxTelemetryPageAsync(
+                Guid.NewGuid().ToString("N"),
+                new TelemetryPageQueryRequest(profile.Id, TelemetryPageTab.Artifacts, Page: 1, PageSize: 50),
+                caller,
+                ct);
+            Assert.True(artifactPageResp.Success, artifactPageResp.ErrorMessage);
+            Assert.NotNull(artifactPageResp.TelemetryPage?.Artifacts);
+            Assert.Contains(artifactPageResp.TelemetryPage.Artifacts, a => a.Sha256 == expectedArtifactSha256 && a.IsFromDiskScan);
+
+            // Offline scan must NOT pollute realtime Files or Registry tables with DiskDiff rows.
+            IpcResponse snapshotResp = await telemetryCoordinator.HandleGetSandboxTelemetryAsync(
+                Guid.NewGuid().ToString("N"),
+                profile.Id,
+                afterSequence: null,
+                caller,
+                ct);
+            Assert.True(snapshotResp.Success, snapshotResp.ErrorMessage);
+            Assert.NotNull(snapshotResp.Telemetry);
+            Assert.True(snapshotResp.Telemetry.HasOfflineScan);
+            Assert.Contains(snapshotResp.Telemetry.Processes, p => p.ProcessId == payloadPid);
+            Assert.DoesNotContain(snapshotResp.Telemetry.Files, f => f.Source == TelemetrySource.DiskDiff);
+            Assert.DoesNotContain(snapshotResp.Telemetry.Registry, r => r.Source == TelemetrySource.DiskDiff);
+
+            // Extract the dropped payload artifact into a safe host .zip and verify manifest + byte-exact SHA-256!
+            IpcResponse extractResp = await telemetryCoordinator.HandleExtractArtifactsAsync(
+                Guid.NewGuid().ToString("N"),
+                new ExtractArtifactsRequest(
+                    SandboxId: profile.Id,
+                    GuestPaths: [droppedFileEvent.Path],
+                    OutputZipPath: outputZipPath),
+                caller,
+                ct);
+            Assert.True(extractResp.Success, extractResp.ErrorMessage);
+            Assert.Equal(outputZipPath, extractResp.ExtractedArtifactPath);
+            Assert.True(File.Exists(outputZipPath));
+
+            using (ZipArchive archive = ZipFile.OpenRead(outputZipPath))
+            {
+                ZipArchiveEntry? manifestEntry = archive.GetEntry("manifest.txt");
+                Assert.NotNull(manifestEntry);
+                using (var reader = new StreamReader(manifestEntry.Open(), Encoding.UTF8))
+                {
+                    string manifest = await reader.ReadToEndAsync(ct);
+                    Assert.Contains(expectedArtifactSha256, manifest, StringComparison.OrdinalIgnoreCase);
+                    Assert.Contains("dropped-beacon.bin", manifest, StringComparison.OrdinalIgnoreCase);
+                }
+
+                ZipArchiveEntry artifactEntry = Assert.Single(
+                    archive.Entries,
+                    e => e.FullName.StartsWith("files/", StringComparison.OrdinalIgnoreCase) &&
+                         e.FullName.EndsWith(".artifact", StringComparison.OrdinalIgnoreCase));
+
+                await using Stream artifactStream = artifactEntry.Open();
+                using var ms = new MemoryStream();
+                await artifactStream.CopyToAsync(ms, ct);
+                Assert.Equal(expectedArtifactBytes, ms.ToArray());
+            }
+        }
+        finally
+        {
+            if (!string.IsNullOrWhiteSpace(guestDumpPath) && File.Exists(guestDumpPath))
+            {
+                try { File.Delete(guestDumpPath); } catch { /* best effort */ }
+            }
+
+            try
+            {
+                if (Directory.Exists(workspace))
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+            }
+            catch
+            {
+                // Best-effort temp cleanup.
+            }
+        }
+    }
+
+    [Fact]
+    public void Round4SqliteProcessStartKeyPidReuseAndMultiConditionFilterEngineWorkEndToEnd()
+    {
+        const string SandboxId = "sbx-round4-sqlite";
+        const string SandboxName = "Round4 SQLite Filter Box";
+
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorRound4Sqlite_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        string dbPath = SandboxTelemetryDatabase.GetDatabasePath(workspace, SandboxId);
+
+        try
+        {
+            DateTimeOffset t0 = new(2026, 12, 8, 10, 0, 0, TimeSpan.Zero);
+
+            var batch = new GuestTelemetryBatch(
+                LastSequence: 22,
+                Processes:
+                [
+                    // Two distinct incarnations sharing OS PID 4100 distinguished by ProcessStartKey.
+                    new TelemetryProcessRecord(
+                        ProcessId: 4100,
+                        ParentProcessId: 400,
+                        ImageName: "launcher-old.exe",
+                        ImagePath: @"C:\Apps\launcher-old.exe",
+                        CommandLine: "\"C:\\Apps\\launcher-old.exe\" --stage1",
+                        StartedAtUtc: t0,
+                        ExitedAtUtc: t0.AddSeconds(20),
+                        ExitCode: 0,
+                        IsAlive: false,
+                        IsTrackedRoot: true,
+                        Source: TelemetrySource.LiveKernel,
+                        ProcessStartKey: 9001ul,
+                        ParentProcessStartKey: 0ul),
+                    new TelemetryProcessRecord(
+                        ProcessId: 4101,
+                        ParentProcessId: 4100,
+                        ImageName: "child-old.exe",
+                        ImagePath: @"C:\Apps\child-old.exe",
+                        CommandLine: null,
+                        StartedAtUtc: t0.AddSeconds(5),
+                        ExitedAtUtc: t0.AddSeconds(15),
+                        ExitCode: 0,
+                        IsAlive: false,
+                        IsTrackedRoot: false,
+                        Source: TelemetrySource.LiveKernel,
+                        ProcessStartKey: 9101ul,
+                        ParentProcessStartKey: 9001ul),
+                    new TelemetryProcessRecord(
+                        ProcessId: 4100,
+                        ParentProcessId: 400,
+                        ImageName: "launcher-new.exe",
+                        ImagePath: @"C:\Apps\launcher-new.exe",
+                        CommandLine: "\"C:\\Apps\\launcher-new.exe\" --stage2",
+                        StartedAtUtc: t0.AddSeconds(30),
+                        ExitedAtUtc: null,
+                        ExitCode: null,
+                        IsAlive: true,
+                        IsTrackedRoot: true,
+                        Source: TelemetrySource.LiveKernel,
+                        ProcessStartKey: 9002ul,
+                        ParentProcessStartKey: 0ul),
+                    new TelemetryProcessRecord(
+                        ProcessId: 4102,
+                        ParentProcessId: 4100,
+                        ImageName: "child-new.exe",
+                        ImagePath: @"C:\Apps\child-new.exe",
+                        CommandLine: null,
+                        StartedAtUtc: t0.AddSeconds(35),
+                        ExitedAtUtc: null,
+                        ExitCode: null,
+                        IsAlive: true,
+                        IsTrackedRoot: false,
+                        Source: TelemetrySource.LiveKernel,
+                        ProcessStartKey: 9102ul,
+                        ParentProcessStartKey: 9002ul),
+                    new TelemetryProcessRecord(
+                        ProcessId: 4200,
+                        ParentProcessId: 1000,
+                        ImageName: "notepad.exe",
+                        ImagePath: @"C:\Windows\System32\notepad.exe",
+                        CommandLine: null,
+                        StartedAtUtc: t0.AddSeconds(40),
+                        ExitedAtUtc: null,
+                        ExitCode: null,
+                        IsAlive: true,
+                        IsTrackedRoot: false,
+                        Source: TelemetrySource.LiveKernel,
+                        ProcessStartKey: 9200ul,
+                        ParentProcessStartKey: 0ul,
+                        CreatorProcessId: 4100,
+                        CreationMethod: "RemoteThread"),
+                    new TelemetryProcessRecord(
+                        ProcessId: 4201,
+                        ParentProcessId: 888,
+                        ImageName: "powershell.exe",
+                        ImagePath: @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                        CommandLine: "powershell.exe -NoP -c whoami",
+                        StartedAtUtc: t0.AddSeconds(45),
+                        ExitedAtUtc: null,
+                        ExitCode: null,
+                        IsAlive: true,
+                        IsTrackedRoot: false,
+                        Source: TelemetrySource.LiveKernel,
+                        ProcessStartKey: 9201ul,
+                        ParentProcessStartKey: 0ul,
+                        CreatorProcessId: 4100,
+                        CreationMethod: "Wmi"),
+                ],
+                Files:
+                [
+                    new TelemetryFileEvent(
+                        Sequence: 1,
+                        TimestampUtc: t0.AddSeconds(31),
+                        Action: "Created",
+                        Path: @"C:\Users\admin\AppData\Local\Drop\payload.dll",
+                        ProcessName: "launcher-new.exe",
+                        ProcessId: 4100,
+                        SizeBytes: 80 * 1024,
+                        Sha256: null,
+                        CanExtract: true),
+                    new TelemetryFileEvent(
+                        Sequence: 2,
+                        TimestampUtc: t0.AddSeconds(32),
+                        Action: "Created",
+                        Path: @"C:\Users\admin\AppData\Local\Drop\scratch.tmp",
+                        ProcessName: "launcher-new.exe",
+                        ProcessId: 4100,
+                        SizeBytes: 90 * 1024,
+                        Sha256: null,
+                        CanExtract: true),
+                    new TelemetryFileEvent(
+                        Sequence: 3,
+                        TimestampUtc: t0.AddSeconds(33),
+                        Action: "Created",
+                        Path: @"C:\Users\admin\AppData\Local\Drop\tiny.dat",
+                        ProcessName: "launcher-new.exe",
+                        ProcessId: 4100,
+                        SizeBytes: 10 * 1024,
+                        Sha256: null,
+                        CanExtract: true),
+                    new TelemetryFileEvent(
+                        Sequence: 4,
+                        TimestampUtc: t0.AddSeconds(36),
+                        Action: "Modified",
+                        Path: @"C:\Users\admin\AppData\Local\Drop\existing.dll",
+                        ProcessName: "child-new.exe",
+                        ProcessId: 4102,
+                        SizeBytes: 120 * 1024,
+                        Sha256: null,
+                        CanExtract: true),
+                    new TelemetryFileEvent(
+                        Sequence: 5,
+                        TimestampUtc: t0.AddSeconds(37),
+                        Action: "Created",
+                        Path: @"C:\Users\admin\AppData\Local\Special\100%_test_file\a.bin",
+                        ProcessName: "child-new.exe",
+                        ProcessId: 4102,
+                        SizeBytes: 20 * 1024,
+                        Sha256: null,
+                        CanExtract: true),
+                    new TelemetryFileEvent(
+                        Sequence: 6,
+                        TimestampUtc: t0.AddSeconds(38),
+                        Action: "Created",
+                        Path: @"C:\Users\admin\AppData\Local\Special\100X_testZfile\b.bin",
+                        ProcessName: "child-new.exe",
+                        ProcessId: 4102,
+                        SizeBytes: 20 * 1024,
+                        Sha256: null,
+                        CanExtract: true),
+                ],
+                Registry:
+                [
+                    new TelemetryRegistryEvent(
+                        Sequence: 10,
+                        TimestampUtc: t0.AddSeconds(39),
+                        Action: "SetValue",
+                        KeyPath: @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                        ValueName: "AutoStart",
+                        ValueData: @"C:\Apps\launcher-new.exe",
+                        ProcessName: "launcher-new.exe",
+                        ProcessId: 4100,
+                        IsPersistence: true),
+                    new TelemetryRegistryEvent(
+                        Sequence: 11,
+                        TimestampUtc: t0.AddSeconds(40),
+                        Action: "SetValue",
+                        KeyPath: @"HKCU\Software\Contoso\Config",
+                        ValueName: "Theme",
+                        ValueData: "Dark",
+                        ProcessName: "child-new.exe",
+                        ProcessId: 4102,
+                        IsPersistence: false),
+                    new TelemetryRegistryEvent(
+                        Sequence: 12,
+                        TimestampUtc: t0.AddSeconds(41),
+                        Action: "DeleteValue",
+                        KeyPath: @"HKLM\SOFTWARE\Policies\Contoso",
+                        ValueName: "Lock",
+                        ValueData: null,
+                        ProcessName: "powershell.exe",
+                        ProcessId: 4201,
+                        IsPersistence: false),
+                ],
+                Network:
+                [
+                    new TelemetryNetworkEvent(
+                        Sequence: 20,
+                        TimestampUtc: t0.AddSeconds(42),
+                        Protocol: "TCP",
+                        RemoteEndpoint: "10.0.0.5",
+                        DomainName: "internal.corp",
+                        RemotePort: 445,
+                        ProcessName: "launcher-new.exe",
+                        ProcessId: 4100,
+                        IsBlocked: true,
+                        BytesSent: 0),
+                    new TelemetryNetworkEvent(
+                        Sequence: 21,
+                        TimestampUtc: t0.AddSeconds(43),
+                        Protocol: "DNS",
+                        RemoteEndpoint: "1.1.1.1",
+                        DomainName: "updates.example.com",
+                        RemotePort: 53,
+                        ProcessName: "child-new.exe",
+                        ProcessId: 4102,
+                        IsBlocked: false,
+                        BytesSent: 64),
+                    new TelemetryNetworkEvent(
+                        Sequence: 22,
+                        TimestampUtc: t0.AddSeconds(44),
+                        Protocol: "TCP",
+                        RemoteEndpoint: "93.184.216.34",
+                        DomainName: "cdn.example.com",
+                        RemotePort: 443,
+                        ProcessName: "notepad.exe",
+                        ProcessId: 4200,
+                        IsBlocked: false,
+                        BytesSent: 2048),
+                ]);
+
+            using (var db = new SandboxTelemetryDatabase(SandboxId, SandboxName, dbPath))
+            {
+                db.MergeGuestBatch(SandboxName, batch);
+                db.MergeOfflineArtifacts(
+                    SandboxName,
+                    new OfflineDiffResult(
+                    [
+                        new TelemetryFileEvent(
+                            Sequence: 0,
+                            TimestampUtc: t0.AddMinutes(1),
+                            Action: "Created",
+                            Path: @"C:\Users\admin\Desktop\offline_scan.exe",
+                            ProcessName: "DiskDiff",
+                            ProcessId: 0,
+                            SizeBytes: 256 * 1024,
+                            Sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                            CanExtract: true,
+                            Source: TelemetrySource.DiskDiff),
+                    ]),
+                    t0.AddMinutes(1));
+            }
+
+            // Reopen from disk to prove SQLite WAL durability across connections.
+            using var reopened = new SandboxTelemetryDatabase(SandboxId, SandboxName, dbPath);
+
+            // 1. Both PID 4100 instances coexist without overwriting each other, with exact tree depths
+            //    and CreatorProcessId / CreationMethod preserved for RemoteThread and Wmi breakaway rows.
+            TelemetryPageResponse procTree = reopened.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId: SandboxId,
+                Tab: TelemetryPageTab.ProcessTree,
+                Page: 1,
+                PageSize: 50,
+                LocateItemKey: "proc:k:9002"));
+
+            Assert.Equal(6, procTree.TotalCount);
+            Assert.NotNull(procTree.Processes);
+            Assert.NotNull(procTree.ProcessDepths);
+            Assert.Equal(2, procTree.LocatedRowIndexOnPage);
+            Assert.Equal(
+                [9001ul, 9101ul, 9002ul, 9102ul, 9200ul, 9201ul],
+                procTree.Processes.Select(p => p.ProcessStartKey).ToArray());
+            Assert.Equal([0, 1, 0, 1, 1, 1], procTree.ProcessDepths);
+
+            TelemetryProcessRecord old4100 = Assert.Single(
+                procTree.Processes,
+                p => p.ProcessId == 4100 && p.ProcessStartKey == 9001ul);
+            Assert.False(old4100.IsAlive);
+            Assert.Equal("launcher-old.exe", old4100.ImageName);
+
+            TelemetryProcessRecord new4100 = Assert.Single(
+                procTree.Processes,
+                p => p.ProcessId == 4100 && p.ProcessStartKey == 9002ul);
+            Assert.True(new4100.IsAlive);
+            Assert.Equal("launcher-new.exe", new4100.ImageName);
+
+            TelemetryProcessRecord remoteThreadProc = Assert.Single(procTree.Processes, p => p.ProcessId == 4200);
+            Assert.Equal(4100, remoteThreadProc.CreatorProcessId);
+            Assert.Equal("RemoteThread", remoteThreadProc.CreationMethod);
+
+            TelemetryProcessRecord wmiProc = Assert.Single(procTree.Processes, p => p.ProcessId == 4201);
+            Assert.Equal(4100, wmiProc.CreatorProcessId);
+            Assert.Equal("Wmi", wmiProc.CreationMethod);
+
+            // 2. Parameterized TelemetryFilterGroup queries across ALL 5 tabs.
+
+            // (a) ProcessTree: OR + AND + NotEquals.
+            TelemetryPageResponse procOr = reopened.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId: SandboxId,
+                Tab: TelemetryPageTab.ProcessTree,
+                FilterGroup: new TelemetryFilterGroup(
+                    TelemetryFilterLogic.Or,
+                    [
+                        new TelemetryFilterCondition("Method", TelemetryFilterOperator.Equals, "RemoteThread"),
+                        new TelemetryFilterCondition("Method", TelemetryFilterOperator.Equals, "Wmi"),
+                    ])));
+            Assert.Equal(2, procOr.TotalCount);
+            Assert.Equal([4200, 4201], procOr.Processes!.Select(p => p.ProcessId).Order().ToArray());
+
+            TelemetryPageResponse procAliveNotWmi = reopened.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId: SandboxId,
+                Tab: TelemetryPageTab.ProcessTree,
+                FilterGroup: new TelemetryFilterGroup(
+                    TelemetryFilterLogic.And,
+                    [
+                        new TelemetryFilterCondition("Status", TelemetryFilterOperator.Equals, "Alive"),
+                        new TelemetryFilterCondition("Method", TelemetryFilterOperator.NotEquals, "Wmi"),
+                    ])));
+            Assert.Equal(3, procAliveNotWmi.TotalCount);
+            Assert.DoesNotContain(procAliveNotWmi.Processes!, p => p.ProcessId == 4201);
+            Assert.All(procAliveNotWmi.Processes!, p => Assert.True(p.IsAlive));
+
+            // (b) Artifacts: StartsWith + NotEquals + ByteSize GreaterThan across DiskDiff and Live sources.
+            TelemetryPageResponse diskArtifactFilter = reopened.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId: SandboxId,
+                Tab: TelemetryPageTab.Artifacts,
+                FilterGroup: new TelemetryFilterGroup(
+                    TelemetryFilterLogic.And,
+                    [
+                        new TelemetryFilterCondition("Source", TelemetryFilterOperator.Equals, "DiskDiff"),
+                        new TelemetryFilterCondition("Name", TelemetryFilterOperator.StartsWith, "offline_"),
+                        new TelemetryFilterCondition("Size", TelemetryFilterOperator.GreaterThan, "100 KB"),
+                    ])));
+            TelemetryArtifactRecord matchedOffline = Assert.Single(diskArtifactFilter.Artifacts!);
+            Assert.Equal("offline_scan.exe", matchedOffline.FileName);
+
+            TelemetryPageResponse liveArtifactFilter = reopened.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId: SandboxId,
+                Tab: TelemetryPageTab.Artifacts,
+                FilterGroup: new TelemetryFilterGroup(
+                    TelemetryFilterLogic.And,
+                    [
+                        new TelemetryFilterCondition("Source", TelemetryFilterOperator.Equals, "Live"),
+                        new TelemetryFilterCondition("Name", TelemetryFilterOperator.NotEquals, "scratch.tmp"),
+                        new TelemetryFilterCondition("Size", TelemetryFilterOperator.GreaterThan, "50 KB"),
+                    ])));
+            Assert.Equal(2, liveArtifactFilter.TotalCount);
+            Assert.Equal(
+                ["existing.dll", "payload.dll"],
+                liveArtifactFilter.Artifacts!.Select(a => a.FileName).Order(StringComparer.Ordinal).ToArray());
+
+            // (c) Files: AND multi-condition, LessThan, and LIKE special-character escaping (%, _, \).
+            TelemetryPageResponse filesAnd = reopened.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId: SandboxId,
+                Tab: TelemetryPageTab.Files,
+                FilterGroup: new TelemetryFilterGroup(
+                    TelemetryFilterLogic.And,
+                    [
+                        new TelemetryFilterCondition("Action", TelemetryFilterOperator.Equals, "Created"),
+                        new TelemetryFilterCondition("Path", TelemetryFilterOperator.Contains, "AppData"),
+                        new TelemetryFilterCondition("Path", TelemetryFilterOperator.NotContains, ".tmp"),
+                        new TelemetryFilterCondition("Size", TelemetryFilterOperator.GreaterThan, "50 KB"),
+                    ])));
+            TelemetryFileEvent matchedCreatedFile = Assert.Single(filesAnd.Files!);
+            Assert.Equal(@"C:\Users\admin\AppData\Local\Drop\payload.dll", matchedCreatedFile.Path);
+
+            TelemetryPageResponse filesLessThan = reopened.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId: SandboxId,
+                Tab: TelemetryPageTab.Files,
+                FilterGroup: new TelemetryFilterGroup(
+                    TelemetryFilterLogic.And,
+                    [
+                        new TelemetryFilterCondition("Size", TelemetryFilterOperator.LessThan, "15 KB"),
+                    ])));
+            TelemetryFileEvent matchedSmallFile = Assert.Single(filesLessThan.Files!);
+            Assert.Equal(@"C:\Users\admin\AppData\Local\Drop\tiny.dat", matchedSmallFile.Path);
+
+            TelemetryPageResponse filesLikeEscape = reopened.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId: SandboxId,
+                Tab: TelemetryPageTab.Files,
+                FilterGroup: new TelemetryFilterGroup(
+                    TelemetryFilterLogic.And,
+                    [
+                        new TelemetryFilterCondition("Path", TelemetryFilterOperator.Contains, @"100%_test_file\"),
+                    ])));
+            TelemetryFileEvent matchedSpecialFile = Assert.Single(filesLikeEscape.Files!);
+            Assert.Equal(@"C:\Users\admin\AppData\Local\Special\100%_test_file\a.bin", matchedSpecialFile.Path);
+
+            // (d) Registry: StartsWith (including backslashes) + Persistence flag + NotEquals.
+            TelemetryPageResponse regAnd = reopened.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId: SandboxId,
+                Tab: TelemetryPageTab.Registry,
+                FilterGroup: new TelemetryFilterGroup(
+                    TelemetryFilterLogic.And,
+                    [
+                        new TelemetryFilterCondition("Key", TelemetryFilterOperator.StartsWith, @"HKCU\Software\Microsoft"),
+                        new TelemetryFilterCondition("Persistence", TelemetryFilterOperator.Equals, "true"),
+                        new TelemetryFilterCondition("Action", TelemetryFilterOperator.NotEquals, "DeleteValue"),
+                    ])));
+            TelemetryRegistryEvent matchedReg = Assert.Single(regAnd.Registry!);
+            Assert.Equal("AutoStart", matchedReg.ValueName);
+
+            // (e) Network: OR (Status == Blocked OR Protocol == DNS) and AND (Port < 100 AND Destination StartsWith).
+            TelemetryPageResponse netOr = reopened.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId: SandboxId,
+                Tab: TelemetryPageTab.Network,
+                FilterGroup: new TelemetryFilterGroup(
+                    TelemetryFilterLogic.Or,
+                    [
+                        new TelemetryFilterCondition("Status", TelemetryFilterOperator.Equals, "Blocked"),
+                        new TelemetryFilterCondition("Protocol", TelemetryFilterOperator.Equals, "DNS"),
+                    ])));
+            Assert.Equal(2, netOr.TotalCount);
+            Assert.Equal([53, 445], netOr.Network!.Select(n => (int)n.RemotePort).Order().ToArray());
+
+            TelemetryPageResponse netAnd = reopened.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId: SandboxId,
+                Tab: TelemetryPageTab.Network,
+                FilterGroup: new TelemetryFilterGroup(
+                    TelemetryFilterLogic.And,
+                    [
+                        new TelemetryFilterCondition("Port", TelemetryFilterOperator.LessThan, "100"),
+                        new TelemetryFilterCondition("Destination", TelemetryFilterOperator.StartsWith, "updates."),
+                    ])));
+            TelemetryNetworkEvent matchedDns = Assert.Single(netAnd.Network!);
+            Assert.Equal("updates.example.com", matchedDns.DomainName);
+
+            // 3. Unknown / malicious SQL-injection field names fail closed returning 0 rows without crashing or mutating tables.
+            TelemetryPageResponse injectionProbe1 = reopened.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId: SandboxId,
+                Tab: TelemetryPageTab.Files,
+                FilterGroup: new TelemetryFilterGroup(
+                    TelemetryFilterLogic.And,
+                    [
+                        new TelemetryFilterCondition("1=1; DROP TABLE files;--", TelemetryFilterOperator.Equals, "1"),
+                    ])));
+            Assert.Equal(0, injectionProbe1.TotalCount);
+            Assert.Empty(injectionProbe1.Files!);
+
+            TelemetryPageResponse injectionProbe2 = reopened.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId: SandboxId,
+                Tab: TelemetryPageTab.Files,
+                FilterGroup: new TelemetryFilterGroup(
+                    TelemetryFilterLogic.And,
+                    [
+                        new TelemetryFilterCondition("1=1; DROP TABLE file_events;--", TelemetryFilterOperator.Equals, "1"),
+                    ])));
+            Assert.Equal(0, injectionProbe2.TotalCount);
+            Assert.Empty(injectionProbe2.Files!);
+
+            TelemetrySummaryResponse postProbeSummary = reopened.GetSummary(
+                SandboxName,
+                isRunning: false,
+                isMonitoringEnabled: true,
+                canOfflineScan: true);
+            Assert.Equal(6, postProbeSummary.ProcessCount);
+            Assert.Equal(7, postProbeSummary.ArtifactCount);
+            Assert.Equal(6, postProbeSummary.FileCount);
+            Assert.Equal(3, postProbeSummary.RegistryCount);
+            Assert.Equal(3, postProbeSummary.NetworkCount);
+        }
+        finally
+        {
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                    // Best-effort temp cleanup.
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Best-effort temp cleanup.
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task TelemetrySqliteV1ToV2MigrationPreservesHistoricalProcessesAndCoordinatorQuarantinesCorruptDb()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorTelemetryMigration_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        string legacyDbPath = Path.Combine(workspace, "legacy-v1.db");
+        string dataRoot = Path.Combine(workspace, "data-root");
+        const string CorruptSandboxId = "sbx-corrupt-telemetry";
+        const string CorruptSandboxName = "Corrupt Telemetry Lab";
+        string corruptDbPath = SandboxTelemetryDatabase.GetDatabasePath(dataRoot, CorruptSandboxId);
+
+        try
+        {
+            SandboxTelemetryDatabase.EnsureSqliteInitialized();
+
+            // 1. Seed a genuine legacy v1 SQLite database (processes table without instance_key column).
+            DateTimeOffset rootStarted = new(2026, 1, 15, 10, 0, 0, TimeSpan.Zero);
+            DateTimeOffset rootExited = rootStarted.AddMinutes(5);
+            DateTimeOffset childStarted = rootStarted.AddSeconds(12);
+
+            var legacyConnBuilder = new SqliteConnectionStringBuilder
+            {
+                DataSource = legacyDbPath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = false,
+            };
+
+            using (var legacyConn = new SqliteConnection(legacyConnBuilder.ToString()))
+            {
+                legacyConn.Open();
+                using SqliteCommand setupCmd = legacyConn.CreateCommand();
+                setupCmd.CommandText = """
+                    CREATE TABLE meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    );
+                    INSERT INTO meta (key, value) VALUES ('schema_version', '1'), ('sandbox_name', 'Legacy Lab');
+
+                    CREATE TABLE processes (
+                        process_id INTEGER PRIMARY KEY,
+                        parent_process_id INTEGER NOT NULL,
+                        image_name TEXT NOT NULL,
+                        image_path TEXT,
+                        command_line TEXT,
+                        started_at_utc TEXT NOT NULL,
+                        exited_at_utc TEXT,
+                        exit_code INTEGER,
+                        is_alive INTEGER NOT NULL,
+                        is_tracked_root INTEGER NOT NULL,
+                        source INTEGER NOT NULL
+                    );
+                    INSERT INTO processes (
+                        process_id, parent_process_id, image_name, image_path, command_line,
+                        started_at_utc, exited_at_utc, exit_code, is_alive, is_tracked_root, source)
+                    VALUES
+                        (1200, 400, 'setup.exe', 'C:\Samples\setup.exe', 'setup.exe /quiet', @rootStart, @rootExit, 0, 0, 1, 0),
+                        (2400, 1200, 'worker.exe', 'C:\Samples\worker.exe', 'worker.exe --run', @childStart, NULL, NULL, 1, 0, 0);
+                    """;
+                setupCmd.Parameters.AddWithValue("@rootStart", rootStarted.ToString("O", CultureInfo.InvariantCulture));
+                setupCmd.Parameters.AddWithValue("@rootExit", rootExited.ToString("O", CultureInfo.InvariantCulture));
+                setupCmd.Parameters.AddWithValue("@childStart", childStarted.ToString("O", CultureInfo.InvariantCulture));
+                setupCmd.ExecuteNonQuery();
+            }
+
+            // Opening through SandboxTelemetryDatabase must create .bak-v1 and migrate in-place without dropping rows.
+            using (var migratedDb = new SandboxTelemetryDatabase("sbx-legacy-v1", "Legacy Lab", legacyDbPath))
+            {
+                string backupPath = legacyDbPath + ".bak-v1";
+                Assert.True(File.Exists(backupPath), "Expected pre-migration legacy backup '.bak-v1' to be created.");
+                Assert.True(new FileInfo(backupPath).Length > 0);
+
+                TelemetryPageResponse migratedPage = migratedDb.QueryPage(new TelemetryPageQueryRequest(
+                    SandboxId: "sbx-legacy-v1",
+                    Tab: TelemetryPageTab.ProcessTree,
+                    Page: 1,
+                    PageSize: 20));
+
+                Assert.Equal(2, migratedPage.TotalCount);
+                Assert.NotNull(migratedPage.Processes);
+
+                TelemetryProcessRecord migratedRoot = Assert.Single(migratedPage.Processes, p => p.ProcessId == 1200);
+                Assert.Equal("setup.exe", migratedRoot.ImageName);
+                Assert.Equal(@"C:\Samples\setup.exe", migratedRoot.ImagePath);
+                Assert.Equal("setup.exe /quiet", migratedRoot.CommandLine);
+                Assert.Equal(0, migratedRoot.ExitCode);
+                Assert.False(migratedRoot.IsAlive);
+                Assert.True(migratedRoot.IsTrackedRoot);
+
+                TelemetryProcessRecord migratedChild = Assert.Single(migratedPage.Processes, p => p.ProcessId == 2400);
+                Assert.Equal(1200, migratedChild.ParentProcessId);
+                Assert.Equal("worker.exe", migratedChild.ImageName);
+                Assert.True(migratedChild.IsAlive);
+            }
+
+            // Inspect migrated SQLite table directly to confirm schema_version='2' and synthesized instance_key values.
+            using (var verifyConn = new SqliteConnection(legacyConnBuilder.ToString()))
+            {
+                verifyConn.Open();
+                using (SqliteCommand verCmd = verifyConn.CreateCommand())
+                {
+                    verCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
+                    Assert.Equal("2", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                }
+
+                Dictionary<int, string> keysByPid = [];
+                using (SqliteCommand keysCmd = verifyConn.CreateCommand())
+                {
+                    keysCmd.CommandText = "SELECT process_id, instance_key FROM processes ORDER BY process_id;";
+                    using SqliteDataReader reader = keysCmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        keysByPid[reader.GetInt32(0)] = reader.GetString(1);
+                    }
+                }
+
+                Assert.Equal(2, keysByPid.Count);
+                Assert.Equal($"p:1200:{rootStarted.UtcTicks}", keysByPid[1200]);
+                Assert.Equal($"p:2400:{childStarted.UtcTicks}", keysByPid[2400]);
+            }
+
+            // 2. Corrupt a sandbox's .db file with garbage bytes and verify SandboxTelemetryCoordinator quarantines and recovers.
+            using var configStore = new SandvisorConfigStore(dataRoot);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            var corruptProfile = new SandboxProfile(
+                Id: CorruptSandboxId,
+                Name: CorruptSandboxName,
+                TemplateId: "tpl-corrupt",
+                LifecycleMode: LifecycleMode.Persistent,
+                ActiveVhdxPath: string.Empty,
+                SavedStateFilePath: null,
+                Resources: new ResourceQuotaSettings(),
+                Gpu: new GpuSettings(GpuMode.Disabled),
+                Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                Redirection: new DeviceRedirectionSettings(),
+                SharedFolders: [],
+                Snapshots: [],
+                BorderAccentHex: "#0066CC",
+                PinnedOnHome: false,
+                CreatedAtUtc: now,
+                LastUsedAtUtc: now);
+            await configStore.UpsertSandboxAsync(corruptProfile, ct);
+
+            string? telemetryDir = Path.GetDirectoryName(corruptDbPath);
+            Assert.NotNull(telemetryDir);
+            Directory.CreateDirectory(telemetryDir);
+            byte[] garbageBytes = Encoding.UTF8.GetBytes("NOT_A_VALID_SQLITE_DATABASE_HEADER_CORRUPTED_BYTES!!!");
+            await File.WriteAllBytesAsync(corruptDbPath, garbageBytes, ct);
+
+            var activityLog = new ActivityLogStore();
+            var hcs = new HcsComputeManager();
+            using var hcn = new HcnNetworkManager();
+            var vhdx = new VhdxManager();
+            await using var standby = new WarmStandbyPool(configStore, hcs, hcn, vhdx);
+            var runtime = new SandboxRuntimeCoordinator(configStore, hcs, hcn, vhdx, standby, new GuestControlClient(), NullLogger.Instance);
+            var caller = new CallerIdentityInfo(Environment.ProcessId, PipeSecurityHelper.GetCurrentUserSid());
+
+            using var coordinator = new SandboxTelemetryCoordinator(
+                configStore,
+                new GuestControlClient(),
+                runtime,
+                activityLog: activityLog);
+
+            IpcResponse recoveredSummaryResp = await coordinator.HandleGetSandboxTelemetrySummaryAsync(
+                Guid.NewGuid().ToString("N"),
+                CorruptSandboxId,
+                caller,
+                ct);
+            Assert.True(recoveredSummaryResp.Success, recoveredSummaryResp.ErrorMessage);
+            Assert.NotNull(recoveredSummaryResp.TelemetrySummary);
+            Assert.Equal(0, recoveredSummaryResp.TelemetrySummary.ProcessCount);
+
+            string[] quarantinedFiles = Directory.GetFiles(telemetryDir, $"{CorruptSandboxId}.db.corrupt-*");
+            string quarantinedDbPath = Assert.Single(quarantinedFiles);
+            Assert.Equal(garbageBytes, await File.ReadAllBytesAsync(quarantinedDbPath, ct));
+            Assert.Contains(
+                activityLog.GetSnapshot(),
+                entry => entry.Severity == ActivitySeverity.Warning
+                    && string.Equals(entry.TargetId, CorruptSandboxId, StringComparison.OrdinalIgnoreCase));
+
+            // Prove the recreated DB works cleanly for subsequent writes and queries.
+            var postRecoveryBatch = new GuestTelemetryBatch(
+                LastSequence: 1,
+                Processes:
+                [
+                    new TelemetryProcessRecord(
+                        ProcessId: 5050,
+                        ParentProcessId: 400,
+                        ImageName: "recovered.exe",
+                        ImagePath: @"C:\Samples\recovered.exe",
+                        CommandLine: "recovered.exe",
+                        StartedAtUtc: now,
+                        ExitedAtUtc: null,
+                        ExitCode: null,
+                        IsAlive: true,
+                        IsTrackedRoot: true,
+                        Source: TelemetrySource.LiveKernel,
+                        ProcessStartKey: 50501),
+                ],
+                Files: [],
+                Registry: [],
+                Network: []);
+            coordinator.MergeGuestBatch(CorruptSandboxId, CorruptSandboxName, postRecoveryBatch);
+
+            IpcResponse postWriteSummary = await coordinator.HandleGetSandboxTelemetrySummaryAsync(
+                Guid.NewGuid().ToString("N"),
+                CorruptSandboxId,
+                caller,
+                ct);
+            Assert.True(postWriteSummary.Success, postWriteSummary.ErrorMessage);
+            Assert.NotNull(postWriteSummary.TelemetrySummary);
+            Assert.Equal(1, postWriteSummary.TelemetrySummary.ProcessCount);
+        }
+        finally
+        {
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(legacyDbPath);
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(corruptDbPath);
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                    // Best-effort temp cleanup.
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Best-effort temp cleanup.
+                }
+            }
+        }
+    }
+
+    private static int QueryParentProcessId(int processId)
+    {
+        using Process process = Process.GetProcessById(processId);
+        ProcessBasicInformation info = default;
+        int status = NtQueryInformationProcess(
+            process.Handle,
+            processInformationClass: 0,
+            ref info,
+            Marshal.SizeOf<ProcessBasicInformation>(),
+            out _);
+        Assert.Equal(0, status);
+        return unchecked((int)info.InheritedFromUniqueProcessId);
+    }
+
+    private static void CreateTestRegistryHive(
+        string hiveFilePath,
+        params (string SubKey, string ValueName, string ValueData)[] entries)
+    {
+        string? directory = Path.GetDirectoryName(hiveFilePath);
+        if (!string.IsNullOrWhiteSpace(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        if (File.Exists(hiveFilePath))
+        {
+            File.Delete(hiveFilePath);
+        }
+
+        int loadResult = RegLoadAppKeyW(hiveFilePath, out nint rootHandle, KeyAllAccess, RegProcessAppKey, 0);
+        Assert.Equal(0, loadResult);
+
+        try
+        {
+            foreach ((string subKey, string valueName, string valueData) in entries)
+            {
+                int createResult = RegCreateKeyExW(
+                    rootHandle,
+                    subKey,
+                    0,
+                    null,
+                    0,
+                    KeyAllAccess,
+                    0,
+                    out nint subKeyHandle,
+                    out _);
+                Assert.Equal(0, createResult);
+
+                try
+                {
+                    byte[] data = Encoding.Unicode.GetBytes(valueData + "\0");
+                    int setResult = RegSetValueExW(subKeyHandle, valueName, 0, RegSz, data, (uint)data.Length);
+                    Assert.Equal(0, setResult);
+                }
+                finally
+                {
+                    _ = RegCloseKey(subKeyHandle);
+                }
+            }
+        }
+        finally
+        {
+            _ = RegCloseKey(rootHandle);
+        }
+    }
+}

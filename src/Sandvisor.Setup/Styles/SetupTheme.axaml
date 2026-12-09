@@ -1,0 +1,517 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <Styles.Resources>
+    <ResourceDictionary>
+      <FontFamily x:Key="MonoFontFamily">Cascadia Mono, Consolas, Courier New</FontFamily>
+
+      <ResourceDictionary.ThemeDictionaries>
+        <!-- Apple Pro Blue — Light Theme -->
+        <ResourceDictionary x:Key="Light">
+          <SolidColorBrush x:Key="SurfaceBackground" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="SubtleBackground" Color="#F6F7FA" />
+          <SolidColorBrush x:Key="HoverBackground" Color="#ECEFF4" />
+          <SolidColorBrush x:Key="BorderHairline" Color="#E5E8EE" />
+          <SolidColorBrush x:Key="BorderStrong" Color="#CFD5E0" />
+          <SolidColorBrush x:Key="TextPrimary" Color="#111827" />
+          <SolidColorBrush x:Key="TextSecondary" Color="#525E70" />
+          <SolidColorBrush x:Key="TextMuted" Color="#8590A2" />
+          <SolidColorBrush x:Key="AccentPrimary" Color="#0066CC" />
+          <SolidColorBrush x:Key="AccentHover" Color="#0055AD" />
+          <SolidColorBrush x:Key="AccentPressed" Color="#00448A" />
+          <SolidColorBrush x:Key="AccentText" Color="#0066CC" />
+          <SolidColorBrush x:Key="AccentSoft" Color="#EDF5FD" />
+          <SolidColorBrush x:Key="AccentForeground" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="StatusSuccess" Color="#16A34A" />
+          <SolidColorBrush x:Key="StatusSuccessSoft" Color="#ECFDF3" />
+          <SolidColorBrush x:Key="StatusWarning" Color="#D97706" />
+          <SolidColorBrush x:Key="StatusWarningSoft" Color="#FFFBEB" />
+          <SolidColorBrush x:Key="StatusError" Color="#DC2626" />
+          <SolidColorBrush x:Key="DangerHover" Color="#B91C1C" />
+          <SolidColorBrush x:Key="DangerPressed" Color="#991B1B" />
+          <SolidColorBrush x:Key="DangerSoft" Color="#FEF2F2" />
+          <SolidColorBrush x:Key="ProgressTrack" Color="#E9EDF3" />
+          <SolidColorBrush x:Key="SelectionBrush" Color="#330066CC" />
+          <SolidColorBrush x:Key="ModalBackdrop" Color="#5C0F172A" />
+          <BoxShadows x:Key="ModalShadow">0 12 32 -4 #2E0F172A, 0 2 8 0 #180F172A</BoxShadows>
+        </ResourceDictionary>
+
+        <!-- Apple Pro Blue — Dark Theme (Pure Neutral Graphite) -->
+        <ResourceDictionary x:Key="Dark">
+          <SolidColorBrush x:Key="SurfaceBackground" Color="#1A1B1E" />
+          <SolidColorBrush x:Key="SubtleBackground" Color="#222428" />
+          <SolidColorBrush x:Key="HoverBackground" Color="#292B31" />
+          <SolidColorBrush x:Key="BorderHairline" Color="#2A2C32" />
+          <SolidColorBrush x:Key="BorderStrong" Color="#3A3D46" />
+          <SolidColorBrush x:Key="TextPrimary" Color="#F3F4F6" />
+          <SolidColorBrush x:Key="TextSecondary" Color="#A1A7B3" />
+          <SolidColorBrush x:Key="TextMuted" Color="#6F7684" />
+          <SolidColorBrush x:Key="AccentPrimary" Color="#0A6CD6" />
+          <SolidColorBrush x:Key="AccentHover" Color="#187BE5" />
+          <SolidColorBrush x:Key="AccentPressed" Color="#0759B3" />
+          <SolidColorBrush x:Key="AccentText" Color="#4B9EFF" />
+          <SolidColorBrush x:Key="AccentSoft" Color="#1A2636" />
+          <SolidColorBrush x:Key="AccentForeground" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="StatusSuccess" Color="#22C55E" />
+          <SolidColorBrush x:Key="StatusSuccessSoft" Color="#2222C55E" />
+          <SolidColorBrush x:Key="StatusWarning" Color="#F59E0B" />
+          <SolidColorBrush x:Key="StatusWarningSoft" Color="#24F59E0B" />
+          <SolidColorBrush x:Key="StatusError" Color="#EF4444" />
+          <SolidColorBrush x:Key="DangerHover" Color="#DC2626" />
+          <SolidColorBrush x:Key="DangerPressed" Color="#B91C1C" />
+          <SolidColorBrush x:Key="DangerSoft" Color="#22EF4444" />
+          <SolidColorBrush x:Key="ProgressTrack" Color="#2A2C32" />
+          <SolidColorBrush x:Key="SelectionBrush" Color="#440A6CD6" />
+          <SolidColorBrush x:Key="ModalBackdrop" Color="#88090B0E" />
+          <BoxShadows x:Key="ModalShadow">0 14 36 -4 #90000000, 0 2 10 0 #60000000</BoxShadows>
+        </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+
+      <!-- Minimalist Window ControlTheme -->
+      <ControlTheme x:Key="{x:Type Window}" TargetType="Window">
+        <Setter Property="Background" Value="{DynamicResource SurfaceBackground}" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+        <Setter Property="FontFamily" Value="Inter, Microsoft YaHei UI, Segoe UI, sans-serif" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="Template">
+          <ControlTemplate>
+            <Panel>
+              <Border Name="PART_TransparencyFallback" IsHitTestVisible="False" />
+              <Border Background="{TemplateBinding Background}" IsHitTestVisible="False" />
+              <VisualLayerManager Name="PART_VisualLayerManager">
+                <ContentPresenter Name="PART_ContentPresenter"
+                                  ContentTemplate="{TemplateBinding ContentTemplate}"
+                                  Content="{TemplateBinding Content}"
+                                  Margin="{TemplateBinding Padding}"
+                                  HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                  VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+              </VisualLayerManager>
+            </Panel>
+          </ControlTemplate>
+        </Setter>
+      </ControlTheme>
+
+      <!-- Minimalist Flat Button ControlTheme -->
+      <ControlTheme x:Key="{x:Type Button}" TargetType="Button">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="7" />
+        <Setter Property="Padding" Value="14,7" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="FontWeight" Value="Medium" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Template">
+          <ControlTemplate>
+            <Border Name="PART_Border"
+                    Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="{TemplateBinding CornerRadius}"
+                    Padding="{TemplateBinding Padding}">
+              <ContentPresenter Name="PART_ContentPresenter"
+                                Content="{TemplateBinding Content}"
+                                ContentTemplate="{TemplateBinding ContentTemplate}"
+                                HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+            </Border>
+          </ControlTemplate>
+        </Setter>
+        <Style Selector="^:disabled">
+          <Setter Property="Opacity" Value="0.45" />
+          <Setter Property="Cursor" Value="Arrow" />
+        </Style>
+      </ControlTheme>
+
+      <!-- Clean Rounded CheckBox ControlTheme -->
+      <ControlTheme x:Key="{x:Type CheckBox}" TargetType="CheckBox">
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Template">
+          <ControlTemplate>
+            <Grid ColumnDefinitions="Auto,*" Background="Transparent">
+              <Border Name="PART_Box"
+                      Grid.Column="0"
+                      Width="16"
+                      Height="16"
+                      CornerRadius="4.5"
+                      Background="{DynamicResource SurfaceBackground}"
+                      BorderBrush="{DynamicResource BorderStrong}"
+                      BorderThickness="1.25"
+                      VerticalAlignment="Center">
+                <Path Name="PART_CheckMark"
+                      Data="M2.5,6.2 L5.3,9.0 L10.5,3.2"
+                      Stroke="#FFFFFF"
+                      StrokeThickness="1.8"
+                      StrokeLineCap="Round"
+                      StrokeJoin="Round"
+                      Width="13"
+                      Height="12"
+                      HorizontalAlignment="Center"
+                      VerticalAlignment="Center"
+                      IsVisible="False" />
+              </Border>
+              <ContentPresenter Name="PART_ContentPresenter"
+                                Grid.Column="1"
+                                Margin="10,0,0,0"
+                                Content="{TemplateBinding Content}"
+                                ContentTemplate="{TemplateBinding ContentTemplate}"
+                                VerticalAlignment="Center"
+                                HorizontalAlignment="Left" />
+            </Grid>
+          </ControlTemplate>
+        </Setter>
+        <Style Selector="^:pointerover /template/ Border#PART_Box">
+          <Setter Property="BorderBrush" Value="{DynamicResource AccentPrimary}" />
+        </Style>
+        <Style Selector="^:checked /template/ Border#PART_Box">
+          <Setter Property="Background" Value="{DynamicResource AccentPrimary}" />
+          <Setter Property="BorderBrush" Value="{DynamicResource AccentPrimary}" />
+        </Style>
+        <Style Selector="^:checked /template/ Path#PART_CheckMark">
+          <Setter Property="IsVisible" Value="True" />
+        </Style>
+        <Style Selector="^:checked:pointerover /template/ Border#PART_Box">
+          <Setter Property="Background" Value="{DynamicResource AccentHover}" />
+          <Setter Property="BorderBrush" Value="{DynamicResource AccentHover}" />
+        </Style>
+        <Style Selector="^:disabled">
+          <Setter Property="Opacity" Value="0.5" />
+        </Style>
+      </ControlTheme>
+
+      <!-- Clean Hairline TextBox ControlTheme -->
+      <ControlTheme x:Key="{x:Type TextBox}" TargetType="TextBox">
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+        <Setter Property="Background" Value="{DynamicResource SurfaceBackground}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="7" />
+        <Setter Property="Padding" Value="10,0" />
+        <Setter Property="MinHeight" Value="34" />
+        <Setter Property="FontSize" Value="12.5" />
+        <Setter Property="CaretBrush" Value="{DynamicResource AccentPrimary}" />
+        <Setter Property="SelectionBrush" Value="{DynamicResource SelectionBrush}" />
+        <Setter Property="SelectionForegroundBrush" Value="{DynamicResource TextPrimary}" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="Cursor" Value="Ibeam" />
+        <Setter Property="Template">
+          <ControlTemplate>
+            <Border Name="PART_BorderElement"
+                    Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="{TemplateBinding CornerRadius}"
+                    MinHeight="{TemplateBinding MinHeight}">
+              <ScrollViewer Name="PART_ScrollViewer"
+                            HorizontalScrollBarVisibility="Hidden"
+                            VerticalScrollBarVisibility="Disabled"
+                            Padding="{TemplateBinding Padding}">
+                <TextPresenter Name="PART_TextPresenter"
+                               Text="{TemplateBinding Text, Mode=TwoWay}"
+                               CaretBrush="{TemplateBinding CaretBrush}"
+                               CaretIndex="{TemplateBinding CaretIndex}"
+                               SelectionStart="{TemplateBinding SelectionStart}"
+                               SelectionEnd="{TemplateBinding SelectionEnd}"
+                               TextAlignment="{TemplateBinding TextAlignment}"
+                               TextWrapping="{TemplateBinding TextWrapping}"
+                               SelectionBrush="{TemplateBinding SelectionBrush}"
+                               SelectionForegroundBrush="{TemplateBinding SelectionForegroundBrush}"
+                               VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+              </ScrollViewer>
+            </Border>
+          </ControlTemplate>
+        </Setter>
+        <Style Selector="^:pointerover /template/ Border#PART_BorderElement">
+          <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}" />
+        </Style>
+        <Style Selector="^:focus /template/ Border#PART_BorderElement">
+          <Setter Property="BorderBrush" Value="{DynamicResource AccentPrimary}" />
+        </Style>
+      </ControlTheme>
+
+      <!-- Minimal Thin Apple Pro Blue ProgressBar ControlTheme -->
+      <ControlTheme x:Key="{x:Type ProgressBar}" TargetType="ProgressBar">
+        <Setter Property="Foreground" Value="{DynamicResource AccentPrimary}" />
+        <Setter Property="Background" Value="{DynamicResource ProgressTrack}" />
+        <Setter Property="MinHeight" Value="4" />
+        <Setter Property="Height" Value="4" />
+        <Setter Property="CornerRadius" Value="2" />
+        <Setter Property="Template">
+          <ControlTemplate>
+            <Border Background="{TemplateBinding Background}"
+                    CornerRadius="{TemplateBinding CornerRadius}"
+                    ClipToBounds="True">
+              <Border Name="PART_Indicator"
+                      Background="{TemplateBinding Foreground}"
+                      CornerRadius="{TemplateBinding CornerRadius}"
+                      HorizontalAlignment="Left"
+                      VerticalAlignment="Stretch" />
+            </Border>
+          </ControlTemplate>
+        </Setter>
+      </ControlTheme>
+
+      <!-- Minimal ItemsControl ControlTheme -->
+      <ControlTheme x:Key="{x:Type ItemsControl}" TargetType="ItemsControl">
+        <Setter Property="Template">
+          <ControlTemplate>
+            <Border Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="{TemplateBinding CornerRadius}"
+                    Padding="{TemplateBinding Padding}">
+              <ItemsPresenter Name="PART_ItemsPresenter"
+                              ItemsPanel="{TemplateBinding ItemsPanel}" />
+            </Border>
+          </ControlTemplate>
+        </Setter>
+      </ControlTheme>
+
+      <!-- Minimal Thumb ControlTheme (for slim ScrollBar) -->
+      <ControlTheme x:Key="{x:Type Thumb}" TargetType="Thumb">
+        <Setter Property="Background" Value="{DynamicResource BorderStrong}" />
+        <Setter Property="CornerRadius" Value="3" />
+        <Setter Property="Template">
+          <ControlTemplate>
+            <Border Background="{TemplateBinding Background}"
+                    CornerRadius="{TemplateBinding CornerRadius}" />
+          </ControlTemplate>
+        </Setter>
+      </ControlTheme>
+
+      <!-- Minimal Slim ScrollBar ControlTheme -->
+      <ControlTheme x:Key="{x:Type ScrollBar}" TargetType="ScrollBar">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="AllowAutoHide" Value="False" />
+        <Setter Property="Template">
+          <ControlTemplate>
+            <Border Background="{TemplateBinding Background}" Padding="1,3">
+              <Track Name="PART_Track"
+                     Minimum="{TemplateBinding Minimum}"
+                     Maximum="{TemplateBinding Maximum}"
+                     Value="{TemplateBinding Value, Mode=TwoWay}"
+                     ViewportSize="{TemplateBinding ViewportSize}"
+                     Orientation="{TemplateBinding Orientation}">
+                <Track.Thumb>
+                  <Thumb MinHeight="24" MinWidth="4" />
+                </Track.Thumb>
+              </Track>
+            </Border>
+          </ControlTemplate>
+        </Setter>
+        <Style Selector="^:vertical">
+          <Setter Property="Width" Value="7" />
+          <Setter Property="MinWidth" Value="7" />
+        </Style>
+        <Style Selector="^:vertical /template/ Track#PART_Track">
+          <Setter Property="IsDirectionReversed" Value="True" />
+        </Style>
+        <Style Selector="^:horizontal">
+          <Setter Property="Height" Value="7" />
+          <Setter Property="MinHeight" Value="7" />
+        </Style>
+      </ControlTheme>
+
+      <!-- Quiet ScrollViewer ControlTheme -->
+      <ControlTheme x:Key="{x:Type ScrollViewer}" TargetType="ScrollViewer">
+        <Setter Property="Template">
+          <ControlTemplate>
+            <Grid ColumnDefinitions="*,Auto">
+              <ScrollContentPresenter Name="PART_ContentPresenter"
+                                      Grid.Column="0"
+                                      Background="{TemplateBinding Background}"
+                                      Content="{TemplateBinding Content}"
+                                      ContentTemplate="{TemplateBinding ContentTemplate}"
+                                      Padding="{TemplateBinding Padding}"
+                                      Offset="{TemplateBinding Offset, Mode=TwoWay}"
+                                      HorizontalSnapPointsType="{TemplateBinding HorizontalSnapPointsType}"
+                                      VerticalSnapPointsType="{TemplateBinding VerticalSnapPointsType}" />
+              <ScrollBar Name="PART_VerticalScrollBar"
+                         Grid.Column="1"
+                         Orientation="Vertical"
+                         Visibility="{TemplateBinding VerticalScrollBarVisibility}"
+                         AllowAutoHide="False" />
+            </Grid>
+          </ControlTemplate>
+        </Setter>
+      </ControlTheme>
+
+      <!-- Quiet Hairline ToolTip ControlTheme -->
+      <ControlTheme x:Key="{x:Type ToolTip}" TargetType="ToolTip">
+        <Setter Property="Background" Value="{DynamicResource SurfaceBackground}" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="6" />
+        <Setter Property="Padding" Value="8,4" />
+        <Setter Property="FontSize" Value="11.5" />
+        <Setter Property="Template">
+          <ControlTemplate>
+            <Border Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="{TemplateBinding CornerRadius}"
+                    Padding="{TemplateBinding Padding}">
+              <ContentPresenter Content="{TemplateBinding Content}"
+                                ContentTemplate="{TemplateBinding ContentTemplate}" />
+            </Border>
+          </ControlTemplate>
+        </Setter>
+      </ControlTheme>
+    </ResourceDictionary>
+  </Styles.Resources>
+
+  <!-- Button Variants -->
+  <Style Selector="Button.Primary">
+    <Setter Property="Background" Value="{DynamicResource AccentPrimary}" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentForeground}" />
+    <Setter Property="BorderBrush" Value="Transparent" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Padding" Value="22,8" />
+    <Setter Property="MinHeight" Value="34" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.Primary:pointerover">
+    <Setter Property="Background" Value="{DynamicResource AccentHover}" />
+  </Style>
+  <Style Selector="Button.Primary:pressed">
+    <Setter Property="Background" Value="{DynamicResource AccentPressed}" />
+  </Style>
+
+  <Style Selector="Button.Secondary">
+    <Setter Property="Background" Value="{DynamicResource SurfaceBackground}" />
+    <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Padding" Value="16,8" />
+    <Setter Property="MinHeight" Value="34" />
+    <Setter Property="FontWeight" Value="Medium" />
+  </Style>
+  <Style Selector="Button.Secondary:pointerover">
+    <Setter Property="Background" Value="{DynamicResource HoverBackground}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}" />
+  </Style>
+
+  <Style Selector="Button.Destructive">
+    <Setter Property="Background" Value="{DynamicResource StatusError}" />
+    <Setter Property="Foreground" Value="#FFFFFF" />
+    <Setter Property="BorderBrush" Value="Transparent" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Padding" Value="22,8" />
+    <Setter Property="MinHeight" Value="34" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.Destructive:pointerover">
+    <Setter Property="Background" Value="{DynamicResource DangerHover}" />
+  </Style>
+  <Style Selector="Button.Destructive:pressed">
+    <Setter Property="Background" Value="{DynamicResource DangerPressed}" />
+  </Style>
+
+  <Style Selector="Button.GhostDanger">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+    <Setter Property="BorderBrush" Value="Transparent" />
+    <Setter Property="CornerRadius" Value="7" />
+    <Setter Property="Padding" Value="10,7" />
+    <Setter Property="MinHeight" Value="34" />
+    <Setter Property="FontWeight" Value="Medium" />
+  </Style>
+  <Style Selector="Button.GhostDanger:pointerover">
+    <Setter Property="Background" Value="{DynamicResource DangerSoft}" />
+    <Setter Property="Foreground" Value="{DynamicResource StatusError}" />
+  </Style>
+
+  <Style Selector="Button.InlineLink">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentText}" />
+    <Setter Property="BorderBrush" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="CornerRadius" Value="5" />
+    <Setter Property="Padding" Value="6,2" />
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontWeight" Value="Medium" />
+  </Style>
+  <Style Selector="Button.InlineLink:pointerover">
+    <Setter Property="Background" Value="{DynamicResource AccentSoft}" />
+  </Style>
+
+  <Style Selector="Button.CopyCmd">
+    <Setter Property="Width" Value="24" />
+    <Setter Property="Height" Value="24" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="CornerRadius" Value="5" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderBrush" Value="Transparent" />
+    <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+  </Style>
+  <Style Selector="Button.CopyCmd:pointerover">
+    <Setter Property="Background" Value="{DynamicResource HoverBackground}" />
+    <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+  </Style>
+
+  <Style Selector="Button.HeaderIcon">
+    <Setter Property="Width" Value="28" />
+    <Setter Property="Height" Value="28" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+  </Style>
+  <Style Selector="Button.HeaderIcon:pointerover">
+    <Setter Property="Background" Value="{DynamicResource HoverBackground}" />
+    <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+  </Style>
+
+  <Style Selector="Button.HeaderClose:pointerover">
+    <Setter Property="Background" Value="{DynamicResource DangerSoft}" />
+    <Setter Property="Foreground" Value="{DynamicResource StatusError}" />
+  </Style>
+
+  <Style Selector="Button.HeaderText">
+    <Setter Property="Height" Value="28" />
+    <Setter Property="Padding" Value="8,0" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="FontSize" Value="11.5" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+  </Style>
+  <Style Selector="Button.HeaderText:pointerover">
+    <Setter Property="Background" Value="{DynamicResource HoverBackground}" />
+    <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+  </Style>
+
+  <Style Selector="Button.BrowseIcon">
+    <Setter Property="Width" Value="34" />
+    <Setter Property="Height" Value="34" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="CornerRadius" Value="7" />
+    <Setter Property="Background" Value="{DynamicResource SurfaceBackground}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}" />
+    <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+  </Style>
+  <Style Selector="Button.BrowseIcon:pointerover">
+    <Setter Property="Background" Value="{DynamicResource HoverBackground}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}" />
+    <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+  </Style>
+
+  <!-- Destructive CheckBox Variant (for Purge Data warning opt-in) -->
+  <Style Selector="CheckBox.DestructiveCheck:checked /template/ Border#PART_Box">
+    <Setter Property="Background" Value="{DynamicResource StatusError}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource StatusError}" />
+  </Style>
+  <Style Selector="CheckBox.DestructiveCheck:checked:pointerover /template/ Border#PART_Box">
+    <Setter Property="Background" Value="{DynamicResource DangerHover}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource DangerHover}" />
+  </Style>
+  <Style Selector="CheckBox.DestructiveCheck:pointerover /template/ Border#PART_Box">
+    <Setter Property="BorderBrush" Value="{DynamicResource StatusError}" />
+  </Style>
+</Styles>

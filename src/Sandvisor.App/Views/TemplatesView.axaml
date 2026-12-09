@@ -1,0 +1,267 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.TemplatesView"
+             x:DataType="vm:LibraryViewModel">
+
+  <StackPanel Spacing="14">
+    <!-- TOP HEADER ACTION -->
+    <Grid ColumnDefinitions="*,Auto">
+      <TextBlock Grid.Column="0"
+                 FontSize="13"
+                 Foreground="{DynamicResource InkSecondaryBrush}"
+                 Text="{Binding LibraryTemplatesHeaderDesc, Source={x:Static loc:Loc.Instance}}"
+                 TextWrapping="Wrap"
+                 Margin="0,0,16,0"
+                 VerticalAlignment="Center" />
+
+      <Button Grid.Column="1"
+              Classes="BtnSecondary"
+              Command="{Binding ToggleCreateTemplatePanelCommand}"
+              Content="{Binding LibraryNewTemplate, Source={x:Static loc:Loc.Instance}}" />
+    </Grid>
+
+    <!-- Templates 3-Column Aligned Hairline Table -->
+    <TextBlock Text="{Binding LibraryEmptyTemplates, Source={x:Static loc:Loc.Instance}}"
+               FontSize="13"
+               Foreground="{DynamicResource InkMutedBrush}"
+               Padding="4,16"
+               IsVisible="{Binding HasNoTemplates}" />
+
+    <StackPanel Spacing="0" IsVisible="{Binding HasTemplates}">
+      <!-- 3-Column Table Header -->
+      <Border Padding="8,2,8,8"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <Grid ColumnDefinitions="*,16,224,16,206">
+          <TextBlock Grid.Column="0"
+                     Text="{Binding LibraryColName, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12"
+                     FontWeight="Medium"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     VerticalAlignment="Center" />
+          <TextBlock Grid.Column="2"
+                     Text="{Binding LibraryColStatus, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12"
+                     FontWeight="Medium"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     VerticalAlignment="Center" />
+          <TextBlock Grid.Column="4"
+                     Text="{Binding LibraryColActions, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12"
+                     FontWeight="Medium"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     HorizontalAlignment="Right"
+                     VerticalAlignment="Center" />
+        </Grid>
+      </Border>
+
+      <ItemsControl ItemsSource="{Binding Templates}">
+        <ItemsControl.ItemTemplate>
+          <DataTemplate x:DataType="vm:TemplateItemViewModel">
+            <Border Classes="FlatRow"
+                    Classes.Dimmed="{Binding IsDimmed}"
+                    Classes.HighlightBusy="{Binding IsActiveHighlight}">
+              <Grid ColumnDefinitions="*,16,224,16,206">
+                <!-- Col 0: Dot + Name + Single Clean Subtitle -->
+                <Grid Grid.Column="0" ColumnDefinitions="Auto,*" VerticalAlignment="Center">
+                  <Panel Grid.Column="0" Width="15" Height="15" Margin="0,0,9,0" VerticalAlignment="Center">
+                    <Ellipse Classes="StatusPulseRing"
+                             IsVisible="{Binding IsPulsing}" />
+                    <Ellipse Classes="StatusDot"
+                             Classes.On="{Binding IsDotOn}"
+                             Classes.Warn="{Binding IsDotWarn}"
+                             Classes.Blue="{Binding IsDotBlue}" />
+                  </Panel>
+
+                  <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock Classes="RowName"
+                               Text="{Binding Name}"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock Classes="PropSub"
+                               Text="{Binding SubtitleText}"
+                               TextTrimming="CharacterEllipsis"
+                               IsVisible="{Binding IsSubtitleNormal}" />
+                    <TextBlock FontSize="12"
+                               FontWeight="Medium"
+                               Foreground="{DynamicResource DotWarnBrush}"
+                               Text="{Binding SubtitleText}"
+                               TextTrimming="CharacterEllipsis"
+                               IsVisible="{Binding IsSubtitleWarn}" />
+                    <TextBlock FontSize="12"
+                               FontWeight="Medium"
+                               Foreground="{DynamicResource AccentTextBrush}"
+                               Text="{Binding SubtitleText}"
+                               TextTrimming="CharacterEllipsis"
+                               IsVisible="{Binding IsSubtitleBlue}" />
+                  </StackPanel>
+                </Grid>
+
+                <!-- Col 2: Live Busy Status OR Fixed 3-Slot Status Metrics -->
+                <Panel Grid.Column="2" VerticalAlignment="Center">
+                  <StackPanel Orientation="Horizontal"
+                              Spacing="8"
+                              VerticalAlignment="Center"
+                              IsVisible="{Binding IsBusy}">
+                    <Panel Width="13" Height="13" VerticalAlignment="Center">
+                      <Ellipse Width="13"
+                               Height="13"
+                               Stroke="{DynamicResource LineStrongBrush}"
+                               StrokeThickness="1.8" />
+                      <Arc Classes="OnboardingSpinner"
+                           Width="13"
+                           Height="13"
+                           StartAngle="0"
+                           SweepAngle="100"
+                           Stroke="{DynamicResource AccentTextBrush}"
+                           StrokeThickness="1.8"
+                           StrokeLineCap="Round" />
+                    </Panel>
+                    <TextBlock Text="{Binding BusyStatusText}"
+                               FontSize="12.5"
+                               FontWeight="Medium"
+                               Foreground="{DynamicResource AccentTextBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+
+                  <Grid ColumnDefinitions="56,56,*"
+                        VerticalAlignment="Center"
+                        IsVisible="{Binding IsNotBusy}">
+                    <!-- Slot 0: Dependent Sandboxes -->
+                    <Border Grid.Column="0"
+                            Background="Transparent"
+                            ToolTip.Tip="{Binding DependentTooltip}"
+                            VerticalAlignment="Center">
+                      <Panel>
+                        <StackPanel Orientation="Horizontal"
+                                    Spacing="5"
+                                    VerticalAlignment="Center"
+                                    IsVisible="{Binding HasDependentSandboxes}">
+                          <controls:SvgIcon Kind="Box"
+                                            IconSize="14"
+                                            Foreground="{DynamicResource InkSecondaryBrush}"
+                                            VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding DependentSandboxCountText}"
+                                     FontSize="12.5"
+                                     Foreground="{DynamicResource InkSecondaryBrush}"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal"
+                                    Spacing="5"
+                                    Opacity="0.40"
+                                    VerticalAlignment="Center"
+                                    IsVisible="{Binding HasZeroDependentSandboxes}">
+                          <controls:SvgIcon Kind="Box"
+                                            IconSize="14"
+                                            Foreground="{DynamicResource InkMutedBrush}"
+                                            VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding DependentSandboxCountText}"
+                                     FontSize="12.5"
+                                     Foreground="{DynamicResource InkMutedBrush}"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Panel>
+                    </Border>
+
+                    <!-- Slot 1: Running Sandboxes -->
+                    <Border Grid.Column="1"
+                            Background="Transparent"
+                            ToolTip.Tip="{Binding RunningTooltip}"
+                            VerticalAlignment="Center">
+                      <Panel>
+                        <StackPanel Orientation="Horizontal"
+                                    Spacing="5"
+                                    VerticalAlignment="Center"
+                                    IsVisible="{Binding HasRunningSandboxes}">
+                          <controls:SvgIcon Kind="Play"
+                                            IconSize="13"
+                                            Foreground="{DynamicResource DotOnBrush}"
+                                            VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding RunningSandboxCountText}"
+                                     FontSize="12.5"
+                                     FontWeight="Medium"
+                                     Foreground="{DynamicResource DotOnBrush}"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal"
+                                    Spacing="5"
+                                    Opacity="0.40"
+                                    VerticalAlignment="Center"
+                                    IsVisible="{Binding HasZeroRunningSandboxes}">
+                          <controls:SvgIcon Kind="Play"
+                                            IconSize="13"
+                                            Foreground="{DynamicResource InkMutedBrush}"
+                                            VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding RunningSandboxCountText}"
+                                     FontSize="12.5"
+                                     Foreground="{DynamicResource InkMutedBrush}"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Panel>
+                    </Border>
+
+                    <!-- Slot 2: Disk Size -->
+                    <TextBlock Grid.Column="2"
+                               Text="{Binding DiskSizeText}"
+                               FontSize="12.5"
+                               Foreground="{DynamicResource InkMutedBrush}"
+                               HorizontalAlignment="Right"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                </Panel>
+
+                <!-- Col 4: Optional Finalize Button + Fixed 3-Slot Icon Grid (Edit | Clone | Delete) -->
+                <StackPanel Grid.Column="4"
+                            Orientation="Horizontal"
+                            HorizontalAlignment="Right"
+                            Spacing="8"
+                            VerticalAlignment="Center">
+                  <Button Classes="BtnPrimary Compact"
+                          IsVisible="{Binding CanSeal}"
+                          Command="{Binding $parent[UserControl].((vm:LibraryViewModel)DataContext).SealTemplateCommand}"
+                          CommandParameter="{Binding}"
+                          Content="{Binding LibraryTemplateFinalizeButton, Source={x:Static loc:Loc.Instance}}" />
+
+                  <Grid ColumnDefinitions="30,4,30,4,30" VerticalAlignment="Center">
+                    <Button Grid.Column="0"
+                            Classes="IconBtn"
+                            IsEnabled="{Binding CanEdit}"
+                            Command="{Binding $parent[UserControl].((vm:LibraryViewModel)DataContext).StartMaintenanceCommand}"
+                            CommandParameter="{Binding}"
+                            ToolTip.Tip="{Binding EditTooltip}"
+                            ToolTip.ShowOnDisabled="True">
+                      <controls:SvgIcon Kind="Edit" IconSize="15" />
+                    </Button>
+
+                    <Button Grid.Column="2"
+                            Classes="IconBtn"
+                            IsEnabled="{Binding CanClone}"
+                            Command="{Binding $parent[UserControl].((vm:LibraryViewModel)DataContext).CloneTemplateCommand}"
+                            CommandParameter="{Binding}"
+                            ToolTip.Tip="{Binding LibraryCloneTooltip, Source={x:Static loc:Loc.Instance}}"
+                            ToolTip.ShowOnDisabled="True">
+                      <controls:SvgIcon Kind="Copy" IconSize="15" />
+                    </Button>
+
+                    <Button Grid.Column="4"
+                            Classes="IconBtn Danger"
+                            IsEnabled="{Binding CanDelete}"
+                            Command="{Binding $parent[UserControl].((vm:LibraryViewModel)DataContext).RequestDeleteTemplateCommand}"
+                            CommandParameter="{Binding}"
+                            ToolTip.Tip="{Binding DeleteTooltip}"
+                            ToolTip.ShowOnDisabled="True">
+                      <controls:SvgIcon Kind="Trash" IconSize="15" />
+                    </Button>
+                  </Grid>
+                </StackPanel>
+              </Grid>
+            </Border>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </StackPanel>
+  </StackPanel>
+</UserControl>

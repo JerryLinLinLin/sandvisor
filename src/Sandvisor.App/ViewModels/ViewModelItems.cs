@@ -1,0 +1,1382 @@
+using System.Collections.ObjectModel;
+using System.Globalization;
+using CommunityToolkit.Mvvm.ComponentModel;
+using Sandvisor.App.Controls;
+using Sandvisor.App.Localization;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+
+namespace Sandvisor.App.ViewModels;
+
+public enum SandboxBusyAction
+{
+    None = 0,
+    Starting = 1,
+    Stopping = 2,
+    SavingState = 3,
+    CreatingSnapshot = 4,
+    RestoringSnapshot = 5,
+    Compacting = 6,
+    Deleting = 7,
+}
+
+public enum TemplateBusyAction
+{
+    None = 0,
+    OpeningEditor = 1,
+    Finalizing = 2,
+    Deleting = 3,
+    Cloning = 4,
+}
+
+public sealed partial class HomeLaunchStepItem : ObservableObject
+{
+    public HomeLaunchStepItem(string messageKey, bool isCompleted)
+    {
+        MessageKey = messageKey;
+        IsCompleted = isCompleted;
+    }
+
+    public string MessageKey { get; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsActive))]
+    public partial bool IsCompleted { get; set; }
+
+    public bool IsActive => !IsCompleted;
+
+    public string DisplayText => Loc.GetApp(MessageKey);
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(DisplayText));
+    }
+}
+
+public sealed partial class TemplateOptionItem : ObservableObject
+{
+    public TemplateOptionItem(string? templateId, string name, bool isCleanSystem = false)
+    {
+        TemplateId = templateId;
+        Name = name;
+        IsCleanSystem = isCleanSystem;
+    }
+
+    public string? TemplateId { get; }
+
+    public string Name { get; }
+
+    public bool IsCleanSystem { get; }
+
+    public string DisplayName => IsCleanSystem ? Loc.Instance.HomeEnvCleanSystem : Name;
+
+    public static List<TemplateOptionItem> BuildDeduplicatedList(
+        IReadOnlyList<SoftwareTemplateRecord> templates,
+        bool sealedOnly = true)
+    {
+        bool hasCleanTemplate = false;
+        for (int i = 0; i < templates.Count; i++)
+        {
+            if (sealedOnly && !templates[i].IsSealedReadOnly)
+            {
+                continue;
+            }
+
+            if (IsCleanSystemTemplate(templates[i]))
+            {
+                hasCleanTemplate = true;
+                break;
+            }
+        }
+
+        List<TemplateOptionItem> result = new(templates.Count + (hasCleanTemplate ? 0 : 1));
+        HashSet<string> seenIds = new(StringComparer.OrdinalIgnoreCase);
+        if (!hasCleanTemplate)
+        {
+            result.Add(new TemplateOptionItem(null, string.Empty, isCleanSystem: true));
+        }
+
+        for (int i = 0; i < templates.Count; i++)
+        {
+            SoftwareTemplateRecord template = templates[i];
+            if (sealedOnly && !template.IsSealedReadOnly)
+            {
+                continue;
+            }
+
+            if (!seenIds.Add(template.Id))
+            {
+                continue;
+            }
+
+            bool isClean = IsCleanSystemTemplate(template);
+            result.Add(new TemplateOptionItem(template.Id, template.Name, isCleanSystem: isClean));
+        }
+
+        return result;
+    }
+
+    public static bool SequenceMatches(
+        IReadOnlyList<TemplateOptionItem> current,
+        IReadOnlyList<TemplateOptionItem> desired)
+    {
+        if (current.Count != desired.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < current.Count; i++)
+        {
+            if (!string.Equals(current[i].TemplateId, desired[i].TemplateId, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(current[i].Name, desired[i].Name, StringComparison.Ordinal)
+                || current[i].IsCleanSystem != desired[i].IsCleanSystem)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public static bool ReconcileInPlace(
+        ObservableCollection<TemplateOptionItem> target,
+        IReadOnlyList<TemplateOptionItem> desired)
+    {
+        if (SequenceMatches(target, desired))
+        {
+            return false;
+        }
+
+        // Remove items whose key no longer exists in desired.
+        for (int i = target.Count - 1; i >= 0; i--)
+        {
+            if (FindIndexByKey(desired, target[i].TemplateId, target[i].IsCleanSystem) < 0)
+            {
+                target.RemoveAt(i);
+            }
+        }
+
+        // Align positions and update changed labels in place.
+        for (int i = 0; i < desired.Count; i++)
+        {
+            TemplateOptionItem wanted = desired[i];
+            int existingIdx = FindIndexByKey(target, wanted.TemplateId, wanted.IsCleanSystem);
+            if (existingIdx < 0)
+            {
+                target.Insert(i, wanted);
+            }
+            else
+            {
+                TemplateOptionItem existing = target[existingIdx];
+                if (!string.Equals(existing.Name, wanted.Name, StringComparison.Ordinal)
+                    || existing.IsCleanSystem != wanted.IsCleanSystem)
+                {
+                    target[existingIdx] = wanted;
+                }
+
+                if (existingIdx != i && i < target.Count)
+                {
+                    target.Move(existingIdx, i);
+                }
+            }
+        }
+
+        return true;
+    }
+
+    public static bool IsCleanSystemTemplate(SoftwareTemplateRecord template)
+    {
+        string trimmed = template.Name.Trim();
+        return string.Equals(template.Id, "tpl-clean-system", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Default Template", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "默认模板", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Clean System", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Clean Windows", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "纯净系统", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "干净的 Windows", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, Loc.Instance.HomeEnvCleanSystem, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(DisplayName));
+    }
+
+    public override string ToString()
+    {
+        return DisplayName;
+    }
+
+    private static int FindIndexByKey(
+        IReadOnlyList<TemplateOptionItem> list,
+        string? templateId,
+        bool isCleanSystem)
+    {
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (templateId is null && list[i].TemplateId is null && list[i].IsCleanSystem == isCleanSystem)
+            {
+                return i;
+            }
+
+            if (templateId is not null
+                && string.Equals(list[i].TemplateId, templateId, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+}
+
+public sealed partial class HomeSandboxRowViewModel : ObservableObject
+{
+    public HomeSandboxRowViewModel(
+        string sandboxId,
+        string name,
+        LifecycleMode lifecycleMode,
+        NetworkIsolationMode networkMode,
+        bool isRunning,
+        int activeWindowCount,
+        long? diskSizeBytes,
+        string borderAccentHex)
+    {
+        SandboxId = sandboxId;
+        Name = name;
+        LifecycleMode = lifecycleMode;
+        NetworkMode = networkMode;
+        IsRunning = isRunning;
+        ActiveWindowCount = activeWindowCount;
+        DiskSizeBytes = diskSizeBytes;
+        BorderAccentHex = string.IsNullOrWhiteSpace(borderAccentHex) ? "#0066CC" : borderAccentHex;
+    }
+
+    public string SandboxId { get; }
+
+    [ObservableProperty]
+    public partial string Name { get; set; }
+
+    [ObservableProperty]
+    public partial LifecycleMode LifecycleMode { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NetworkIcon))]
+    [NotifyPropertyChangedFor(nameof(NetworkTooltip))]
+    public partial NetworkIsolationMode NetworkMode { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsNotRunning))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotOff))]
+    [NotifyPropertyChangedFor(nameof(ShowStopButton))]
+    [NotifyPropertyChangedFor(nameof(ShowPlayButton))]
+    public partial bool IsRunning { get; set; }
+
+    public bool IsNotRunning => !IsRunning;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsBusy))]
+    [NotifyPropertyChangedFor(nameof(IsNotBusy))]
+    [NotifyPropertyChangedFor(nameof(IsDimmed))]
+    [NotifyPropertyChangedFor(nameof(IsPulsing))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotOff))]
+    [NotifyPropertyChangedFor(nameof(IsDotBlue))]
+    [NotifyPropertyChangedFor(nameof(ShowStopButton))]
+    [NotifyPropertyChangedFor(nameof(ShowPlayButton))]
+    [NotifyPropertyChangedFor(nameof(ShowQuietMeta))]
+    [NotifyPropertyChangedFor(nameof(BusyStatusText))]
+    public partial SandboxBusyAction BusyAction { get; set; }
+
+    public bool IsBusy => BusyAction != SandboxBusyAction.None;
+
+    public bool IsNotBusy => BusyAction == SandboxBusyAction.None;
+
+    public bool IsDimmed => BusyAction is SandboxBusyAction.Stopping or SandboxBusyAction.Deleting;
+
+    public bool IsPulsing => IsBusy;
+
+    public bool IsDotOn => !IsBusy && IsRunning;
+
+    public bool IsDotOff => !IsBusy && !IsRunning;
+
+    public bool IsDotBlue => IsBusy;
+
+    public bool ShowStopButton => IsRunning && !IsBusy;
+
+    public bool ShowPlayButton => !IsRunning && !IsBusy;
+
+    public bool ShowQuietMeta => !IsBusy && !IsDragOver;
+
+    public string BusyStatusText => FormatSandboxBusyText(BusyAction, LifecycleMode);
+
+    [ObservableProperty]
+    public partial string BorderAccentHex { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasDiskSize))]
+    [NotifyPropertyChangedFor(nameof(DiskSizeText))]
+    public partial long? DiskSizeBytes { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(WindowCountText))]
+    public partial int ActiveWindowCount { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowQuietMeta))]
+    public partial bool IsDragOver { get; set; }
+
+    public void Update(
+        string name,
+        LifecycleMode lifecycleMode,
+        NetworkIsolationMode networkMode,
+        bool isRunning,
+        int activeWindowCount,
+        long? diskSizeBytes,
+        string borderAccentHex)
+    {
+        Name = name;
+        LifecycleMode = lifecycleMode;
+        NetworkMode = networkMode;
+        IsRunning = isRunning;
+        ActiveWindowCount = activeWindowCount;
+        DiskSizeBytes = diskSizeBytes;
+        BorderAccentHex = string.IsNullOrWhiteSpace(borderAccentHex) ? "#0066CC" : borderAccentHex;
+    }
+
+    public IconKind NetworkIcon => NetworkMode switch
+    {
+        NetworkIsolationMode.AirGapped => IconKind.Ban,
+        NetworkIsolationMode.InternetOnly => IconKind.Shield,
+        NetworkIsolationMode.Transparent => IconKind.Network,
+        _ => IconKind.Globe,
+    };
+
+    public string NetworkTooltip => NetworkMode switch
+    {
+        NetworkIsolationMode.AirGapped => Loc.Instance.NetworkModeAirGappedTitle,
+        NetworkIsolationMode.InternetOnly => Loc.Instance.NetworkModeInternetOnlyTitle,
+        NetworkIsolationMode.StandardNat => Loc.Instance.NetworkModeStandardNatTitle,
+        NetworkIsolationMode.Transparent => Loc.Instance.NetworkModeTransparentTitle,
+        _ => Loc.Instance.NetworkModeInternetOnlyTitle,
+    };
+
+    public string WindowCountText => SandvisorLocalizer.Format("Home.ActiveWindowsFormat", ActiveWindowCount);
+
+    public bool HasDiskSize => DiskSizeBytes is > 0;
+
+    public string DiskSizeText => DiskSizeBytes is > 0 ? FormatDiskBytes(DiskSizeBytes.Value) : string.Empty;
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(NetworkTooltip));
+        OnPropertyChanged(nameof(WindowCountText));
+        OnPropertyChanged(nameof(DiskSizeText));
+        OnPropertyChanged(nameof(BusyStatusText));
+    }
+
+    internal static string FormatSandboxBusyText(SandboxBusyAction action, LifecycleMode lifecycle)
+    {
+        return action switch
+        {
+            SandboxBusyAction.Starting => Loc.Instance.SandboxesStatusStarting,
+            SandboxBusyAction.Stopping => lifecycle == LifecycleMode.Ephemeral
+                ? Loc.Instance.SandboxesStatusCleaning
+                : Loc.Instance.SandboxesStatusStopping,
+            SandboxBusyAction.SavingState => Loc.Instance.SandboxesStatusSavingState,
+            SandboxBusyAction.CreatingSnapshot => Loc.Instance.SandboxesStatusCreatingSnapshot,
+            SandboxBusyAction.RestoringSnapshot => Loc.Instance.SandboxesStatusRestoringSnapshot,
+            SandboxBusyAction.Compacting => Loc.Instance.SandboxesStatusCompacting,
+            SandboxBusyAction.Deleting => Loc.Instance.SandboxesStatusDeleting,
+            _ => string.Empty,
+        };
+    }
+
+    internal static string FormatDiskBytes(long bytes)
+    {
+        double megabytes = bytes / (1024.0 * 1024.0);
+        if (megabytes >= 1024.0)
+        {
+            return Loc.FormatApp("Home.SizeGbFormat", megabytes / 1024.0);
+        }
+
+        return Loc.FormatApp("Home.SizeMbFormat", Math.Max(1.0, megabytes));
+    }
+}
+
+public sealed partial class SandboxListItemViewModel : ObservableObject
+{
+    public SandboxListItemViewModel(
+        SandboxProfile profile,
+        bool isRunning,
+        bool isTemporaryEphemeral = false,
+        bool canSaveState = false,
+        bool hasPlan9Device = false)
+    {
+        Profile = profile;
+        IsRunning = isRunning;
+        IsTemporaryEphemeral = isTemporaryEphemeral;
+        CanSaveState = canSaveState;
+        HasPlan9Device = hasPlan9Device;
+    }
+
+    public bool IsTemporaryEphemeral { get; }
+
+    public bool IsPersistentProfile => !IsTemporaryEphemeral;
+
+    [ObservableProperty]
+    public partial bool CanSaveState { get; set; }
+
+    [ObservableProperty]
+    public partial bool HasPlan9Device { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(Id))]
+    [NotifyPropertyChangedFor(nameof(Name))]
+    [NotifyPropertyChangedFor(nameof(LifecycleMode))]
+    [NotifyPropertyChangedFor(nameof(BorderAccentHex))]
+    [NotifyPropertyChangedFor(nameof(PinnedOnHome))]
+    [NotifyPropertyChangedFor(nameof(HasSavedState))]
+    [NotifyPropertyChangedFor(nameof(ShowSavedStateBadge))]
+    [NotifyPropertyChangedFor(nameof(NetworkIcon))]
+    [NotifyPropertyChangedFor(nameof(NetworkTooltip))]
+    [NotifyPropertyChangedFor(nameof(StatusText))]
+    [NotifyPropertyChangedFor(nameof(DotTooltip))]
+    [NotifyPropertyChangedFor(nameof(ListItemTooltip))]
+    [NotifyPropertyChangedFor(nameof(SubtitleText))]
+    public partial SandboxProfile Profile { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsNotRunning))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotOff))]
+    [NotifyPropertyChangedFor(nameof(ShowSavedStateBadge))]
+    [NotifyPropertyChangedFor(nameof(StatusText))]
+    [NotifyPropertyChangedFor(nameof(DotTooltip))]
+    [NotifyPropertyChangedFor(nameof(ListItemTooltip))]
+    [NotifyPropertyChangedFor(nameof(SubtitleText))]
+    public partial bool IsRunning { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsBusy))]
+    [NotifyPropertyChangedFor(nameof(IsNotBusy))]
+    [NotifyPropertyChangedFor(nameof(IsDimmed))]
+    [NotifyPropertyChangedFor(nameof(IsPulsing))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotOff))]
+    [NotifyPropertyChangedFor(nameof(IsDotBlue))]
+    [NotifyPropertyChangedFor(nameof(BusyStatusText))]
+    [NotifyPropertyChangedFor(nameof(StatusText))]
+    [NotifyPropertyChangedFor(nameof(DotTooltip))]
+    [NotifyPropertyChangedFor(nameof(ListItemTooltip))]
+    [NotifyPropertyChangedFor(nameof(SubtitleText))]
+    public partial SandboxBusyAction BusyAction { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsSelected { get; set; }
+
+    public string Id => Profile.Id;
+
+    public string Name => Profile.Name;
+
+    public LifecycleMode LifecycleMode => Profile.LifecycleMode;
+
+    public string BorderAccentHex => string.IsNullOrWhiteSpace(Profile.BorderAccentHex)
+        ? "#0066CC"
+        : Profile.BorderAccentHex;
+
+    public bool PinnedOnHome => Profile.PinnedOnHome;
+
+    public bool IsNotRunning => !IsRunning;
+
+    public bool IsBusy => BusyAction != SandboxBusyAction.None;
+
+    public bool IsNotBusy => BusyAction == SandboxBusyAction.None;
+
+    public bool IsDimmed => BusyAction is SandboxBusyAction.Stopping or SandboxBusyAction.Deleting;
+
+    public bool IsPulsing => IsBusy;
+
+    public bool IsDotOn => !IsBusy && IsRunning;
+
+    public bool IsDotOff => !IsBusy && !IsRunning;
+
+    public bool IsDotBlue => IsBusy;
+
+    public string BusyStatusText => HomeSandboxRowViewModel.FormatSandboxBusyText(BusyAction, LifecycleMode);
+
+    public bool HasSavedState => !IsTemporaryEphemeral && !string.IsNullOrWhiteSpace(Profile.SavedStateFilePath);
+
+    public bool ShowSavedStateBadge => !IsRunning && HasSavedState;
+
+    public IconKind NetworkIcon => (Profile.Network?.Mode ?? NetworkIsolationMode.InternetOnly) switch
+    {
+        NetworkIsolationMode.AirGapped => IconKind.Ban,
+        NetworkIsolationMode.InternetOnly => IconKind.Shield,
+        NetworkIsolationMode.Transparent => IconKind.Network,
+        _ => IconKind.Globe,
+    };
+
+    public string NetworkTooltip => (Profile.Network?.Mode ?? NetworkIsolationMode.InternetOnly) switch
+    {
+        NetworkIsolationMode.AirGapped => Loc.Instance.NetworkModeAirGappedTitle,
+        NetworkIsolationMode.InternetOnly => Loc.Instance.NetworkModeInternetOnlyTitle,
+        NetworkIsolationMode.StandardNat => Loc.Instance.NetworkModeStandardNatTitle,
+        NetworkIsolationMode.Transparent => Loc.Instance.NetworkModeTransparentTitle,
+        _ => Loc.Instance.NetworkModeInternetOnlyTitle,
+    };
+
+    public string TemporaryBadgeTooltip => Loc.Instance.SandboxesTempBadgeTooltip;
+
+    public string SavedStateBadgeTooltip => Loc.Instance.SandboxesSavedStateBadgeTooltip;
+
+    public string StatusText => IsBusy
+        ? BusyStatusText
+        : IsRunning
+            ? Loc.Instance.SandboxesStatusRunning
+            : HasSavedState
+                ? Loc.Instance.SandboxesStatusHibernated
+                : Loc.Instance.SandboxesStatusSaved;
+
+    public string DotTooltip => StatusText;
+
+    public string ListItemTooltip => $"{Name} ({StatusText})";
+
+    public string SubtitleText => IsBusy
+        ? BusyStatusText
+        : $"{StatusText} — {FormatShortNetworkMode(Profile.Network?.Mode ?? NetworkIsolationMode.InternetOnly)}";
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(BusyStatusText));
+        OnPropertyChanged(nameof(StatusText));
+        OnPropertyChanged(nameof(DotTooltip));
+        OnPropertyChanged(nameof(ListItemTooltip));
+        OnPropertyChanged(nameof(NetworkTooltip));
+        OnPropertyChanged(nameof(TemporaryBadgeTooltip));
+        OnPropertyChanged(nameof(SavedStateBadgeTooltip));
+        OnPropertyChanged(nameof(SubtitleText));
+    }
+
+    public override string ToString()
+    {
+        return Name;
+    }
+
+    internal static string FormatShortNetworkMode(NetworkIsolationMode mode)
+    {
+        return mode switch
+        {
+            NetworkIsolationMode.AirGapped => Loc.Instance.NetworkModeAirGappedShort,
+            NetworkIsolationMode.StandardNat => Loc.Instance.NetworkModeStandardNatShort,
+            NetworkIsolationMode.Transparent => Loc.Instance.NetworkModeTransparentShort,
+            _ => Loc.Instance.NetworkModeInternetOnlyShort,
+        };
+    }
+}
+
+public sealed partial class SharedFolderItemViewModel : ObservableObject
+{
+    public SharedFolderItemViewModel(SharedFolderRule rule)
+    {
+        Id = rule.Id;
+        HostPath = rule.HostPath;
+        GuestMountPath = rule.GuestMountPath;
+        UseSingleCopy = rule.UseSingleCopy;
+        ReadOnly = rule.ReadOnly;
+    }
+
+    public string Id { get; }
+
+    public string HostPath { get; }
+
+    public string GuestMountPath { get; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SummaryText))]
+    public partial bool UseSingleCopy { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SummaryText))]
+    public partial bool ReadOnly { get; set; }
+
+    public string SummaryText
+    {
+        get
+        {
+            string access = ReadOnly ? Loc.Instance.SandboxesReadOnly : Loc.Instance.SandboxesReadWrite;
+            string transport = UseSingleCopy ? Loc.Instance.SandboxesSingleCopyMode : Loc.Instance.SandboxesPlan9Mode;
+            return $"{GuestMountPath} — {access} — {transport}";
+        }
+    }
+
+    public SharedFolderRule ToRule()
+    {
+        return new SharedFolderRule(Id, HostPath, GuestMountPath, ReadOnly, UseSingleCopy);
+    }
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(SummaryText));
+    }
+}
+
+public sealed partial class SnapshotItemViewModel : ObservableObject
+{
+    public SnapshotItemViewModel(SnapshotRecord record)
+    {
+        Record = record;
+        FileSizeBytes = FileSizeHelper.TryReadFileSizeBytes(record.FrozenVhdxPath);
+    }
+
+    public SnapshotRecord Record { get; }
+
+    public string Id => Record.Id;
+
+    public string Name => Record.Name;
+
+    public string FrozenVhdxPath => Record.FrozenVhdxPath;
+
+    public long? FileSizeBytes { get; }
+
+    public string CreatedAtDisplay => Record.CreatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.CurrentCulture);
+
+    public string SubtitleText => FileSizeBytes is > 0
+        ? $"{CreatedAtDisplay} — {HomeSandboxRowViewModel.FormatDiskBytes(FileSizeBytes.Value)}"
+        : CreatedAtDisplay;
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(SubtitleText));
+    }
+}
+
+public sealed class PortMappingItemViewModel
+{
+    public PortMappingItemViewModel(PortMappingRule rule)
+    {
+        Rule = rule;
+    }
+
+    public PortMappingRule Rule { get; }
+
+    public string Protocol => Rule.Protocol;
+
+    public ushort InternalPort => Rule.InternalPort;
+
+    public ushort ExternalPort => Rule.ExternalPort;
+
+    public string MappingDisplay => $"{Rule.Protocol}  {Rule.InternalPort} → {Rule.ExternalPort}";
+}
+
+public sealed partial class AdapterOptionItem : ObservableObject
+{
+    public AdapterOptionItem(string? adapterName)
+    {
+        AdapterName = adapterName;
+    }
+
+    public string? AdapterName { get; }
+
+    public string Label => string.IsNullOrWhiteSpace(AdapterName)
+        ? Loc.Instance.NetworkExternalAdapterAuto
+        : AdapterName;
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+    }
+
+    public override string ToString()
+    {
+        return Label;
+    }
+}
+
+public sealed partial class TemplateItemViewModel : ObservableObject
+{
+    public TemplateItemViewModel(
+        SoftwareTemplateRecord record,
+        string? baseImageName,
+        int runningSandboxCount,
+        int dependentSandboxCount = 0,
+        bool isMaintenanceOpen = false)
+    {
+        Record = record;
+        BaseImageName = string.IsNullOrWhiteSpace(baseImageName) ? record.BaseImageId : baseImageName;
+        RunningSandboxCount = runningSandboxCount;
+        DependentSandboxCount = dependentSandboxCount;
+        IsMaintenanceOpen = isMaintenanceOpen;
+        DiskSizeBytes = FileSizeHelper.TryReadFileSizeBytes(record.VhdxPath);
+    }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(Id))]
+    [NotifyPropertyChangedFor(nameof(Name))]
+    [NotifyPropertyChangedFor(nameof(Description))]
+    [NotifyPropertyChangedFor(nameof(BaseImageId))]
+    [NotifyPropertyChangedFor(nameof(IsSealedReadOnly))]
+    [NotifyPropertyChangedFor(nameof(IsDraft))]
+    [NotifyPropertyChangedFor(nameof(CanSeal))]
+    [NotifyPropertyChangedFor(nameof(CanEdit))]
+    [NotifyPropertyChangedFor(nameof(CanClone))]
+    [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(EditTooltip))]
+    [NotifyPropertyChangedFor(nameof(DeleteTooltip))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
+    [NotifyPropertyChangedFor(nameof(IsDotBlue))]
+    [NotifyPropertyChangedFor(nameof(SubtitleText))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleWarn))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleBlue))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleNormal))]
+    public partial SoftwareTemplateRecord Record { get; set; }
+
+    public string Id => Record.Id;
+
+    public string Name => TemplateOptionItem.IsCleanSystemTemplate(Record)
+        ? Loc.Instance.HomeEnvCleanSystem
+        : Record.Name;
+
+    public string Description => Record.Description;
+
+    public string BaseImageId => Record.BaseImageId;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SubtitleText))]
+    public partial string BaseImageName { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DiskSizeText))]
+    public partial long? DiskSizeBytes { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(RunningSandboxCountText))]
+    [NotifyPropertyChangedFor(nameof(HasRunningSandboxes))]
+    [NotifyPropertyChangedFor(nameof(HasZeroRunningSandboxes))]
+    [NotifyPropertyChangedFor(nameof(RunningTooltip))]
+    public partial int RunningSandboxCount { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DependentSandboxCountText))]
+    [NotifyPropertyChangedFor(nameof(HasDependentSandboxes))]
+    [NotifyPropertyChangedFor(nameof(HasZeroDependentSandboxes))]
+    [NotifyPropertyChangedFor(nameof(DependentTooltip))]
+    [NotifyPropertyChangedFor(nameof(CanEdit))]
+    [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(EditTooltip))]
+    [NotifyPropertyChangedFor(nameof(DeleteTooltip))]
+    public partial int DependentSandboxCount { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsActiveHighlight))]
+    [NotifyPropertyChangedFor(nameof(IsPulsing))]
+    [NotifyPropertyChangedFor(nameof(CanSeal))]
+    [NotifyPropertyChangedFor(nameof(CanEdit))]
+    [NotifyPropertyChangedFor(nameof(CanClone))]
+    [NotifyPropertyChangedFor(nameof(EditTooltip))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
+    [NotifyPropertyChangedFor(nameof(IsDotBlue))]
+    [NotifyPropertyChangedFor(nameof(SubtitleText))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleWarn))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleBlue))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleNormal))]
+    public partial bool IsMaintenanceOpen { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsBusy))]
+    [NotifyPropertyChangedFor(nameof(IsNotBusy))]
+    [NotifyPropertyChangedFor(nameof(IsActiveHighlight))]
+    [NotifyPropertyChangedFor(nameof(IsPulsing))]
+    [NotifyPropertyChangedFor(nameof(IsDimmed))]
+    [NotifyPropertyChangedFor(nameof(CanSeal))]
+    [NotifyPropertyChangedFor(nameof(CanEdit))]
+    [NotifyPropertyChangedFor(nameof(CanClone))]
+    [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
+    [NotifyPropertyChangedFor(nameof(IsDotBlue))]
+    [NotifyPropertyChangedFor(nameof(BusyStatusText))]
+    public partial TemplateBusyAction BusyAction { get; set; }
+
+    public bool IsSealedReadOnly => Record.IsSealedReadOnly;
+
+    public bool IsDraft => !Record.IsSealedReadOnly;
+
+    public bool IsBusy => BusyAction != TemplateBusyAction.None;
+
+    public bool IsNotBusy => BusyAction == TemplateBusyAction.None;
+
+    public bool IsActiveHighlight => IsMaintenanceOpen || (IsBusy && BusyAction != TemplateBusyAction.Deleting);
+
+    public bool IsPulsing => IsMaintenanceOpen || IsBusy;
+
+    public bool IsDimmed => BusyAction == TemplateBusyAction.Deleting;
+
+    public string DependentSandboxCountText => DependentSandboxCount.ToString(CultureInfo.InvariantCulture);
+
+    public bool HasDependentSandboxes => DependentSandboxCount > 0;
+
+    public bool HasZeroDependentSandboxes => DependentSandboxCount == 0;
+
+    public string RunningSandboxCountText => RunningSandboxCount.ToString(CultureInfo.InvariantCulture);
+
+    public bool HasRunningSandboxes => RunningSandboxCount > 0;
+
+    public bool HasZeroRunningSandboxes => RunningSandboxCount == 0;
+
+    public string DiskSizeText => DiskSizeBytes is > 0
+        ? HomeSandboxRowViewModel.FormatDiskBytes(DiskSizeBytes.Value)
+        : "—";
+
+    public string DependentTooltip => Loc.FormatApp("Library.UsedBySandboxesFormat", DependentSandboxCount);
+
+    public string RunningTooltip => Loc.FormatApp("Library.RunningCountFormat", RunningSandboxCount);
+
+    public bool CanEdit => !IsBusy && DependentSandboxCount == 0;
+
+    public bool CanClone => !IsBusy && !IsMaintenanceOpen && Record.IsSealedReadOnly;
+
+    public bool CanDelete => !IsBusy && DependentSandboxCount == 0;
+
+    public bool CanSeal => (!Record.IsSealedReadOnly || IsMaintenanceOpen) && !IsBusy;
+
+    public string EditTooltip => DependentSandboxCount > 0
+        ? Loc.Instance.LibraryTemplateEditBlockedTooltip
+        : IsMaintenanceOpen
+            ? Loc.Instance.LibraryTemplateReopenEditorTooltip
+            : !Record.IsSealedReadOnly
+                ? Loc.Instance.LibraryTemplateContinueEditButton
+                : Loc.Instance.LibraryTemplateEditButton;
+
+    public string DeleteTooltip => DependentSandboxCount > 0
+        ? Loc.Instance.LibraryTemplateDeleteBlockedTooltip
+        : Loc.Instance.LibraryDeleteTemplateTooltip;
+
+    public bool IsDotOn => !IsMaintenanceOpen && !IsBusy && !IsDraft;
+
+    public bool IsDotWarn => !IsMaintenanceOpen && !IsBusy && IsDraft;
+
+    public bool IsDotBlue => IsMaintenanceOpen || IsBusy;
+
+    public string BusyStatusText => BusyAction switch
+    {
+        TemplateBusyAction.OpeningEditor => Loc.Instance.LibraryTemplateOpeningStatus,
+        TemplateBusyAction.Finalizing => Loc.Instance.LibraryTemplateFinalizingStatus,
+        TemplateBusyAction.Cloning => Loc.Instance.LibraryTemplateCloningStatus,
+        TemplateBusyAction.Deleting => Loc.Instance.LibraryTemplateDeletingStatus,
+        _ => string.Empty,
+    };
+
+    public bool IsSubtitleBlue => IsMaintenanceOpen;
+
+    public bool IsSubtitleWarn => !IsSubtitleBlue && !Record.IsSealedReadOnly;
+
+    public bool IsSubtitleNormal => !IsSubtitleBlue && !IsSubtitleWarn;
+
+    public void Update(
+        SoftwareTemplateRecord record,
+        string? baseImageName,
+        int runningSandboxCount,
+        int dependentSandboxCount = 0,
+        bool isMaintenanceOpen = false)
+    {
+        Record = record;
+        BaseImageName = string.IsNullOrWhiteSpace(baseImageName) ? record.BaseImageId : baseImageName;
+        RunningSandboxCount = runningSandboxCount;
+        DependentSandboxCount = dependentSandboxCount;
+        IsMaintenanceOpen = isMaintenanceOpen;
+        DiskSizeBytes = FileSizeHelper.TryReadFileSizeBytes(record.VhdxPath);
+    }
+
+    public string SubtitleText => IsMaintenanceOpen
+        ? Loc.Instance.LibraryTemplateEditingStatus
+        : !Record.IsSealedReadOnly
+            ? Loc.Instance.LibraryTemplateDraftNotice
+            : BaseImageName;
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Name));
+        OnPropertyChanged(nameof(DiskSizeText));
+        OnPropertyChanged(nameof(DependentTooltip));
+        OnPropertyChanged(nameof(RunningTooltip));
+        OnPropertyChanged(nameof(EditTooltip));
+        OnPropertyChanged(nameof(DeleteTooltip));
+        OnPropertyChanged(nameof(BusyStatusText));
+        OnPropertyChanged(nameof(SubtitleText));
+    }
+}
+
+public sealed partial class IsoEditionItemViewModel : ObservableObject
+{
+    public IsoEditionItemViewModel(IsoEditionInfo info)
+    {
+        Info = info;
+    }
+
+    public IsoEditionInfo Info { get; }
+
+    public int ImageIndex => Info.ImageIndex;
+
+    public string ImageName => Info.ImageName;
+
+    public bool IsSupportedForRail => Info.IsSupportedForRail;
+
+    public bool IsUnsupportedForRail => !Info.IsSupportedForRail;
+
+    [ObservableProperty]
+    public partial bool IsSelected { get; set; }
+
+    public string FormattedSize
+    {
+        get
+        {
+            double gigabytes = Info.ImageSizeBytes / (1024.0 * 1024.0 * 1024.0);
+            return Loc.FormatApp("Library.SizeFormat", gigabytes);
+        }
+    }
+
+    public string SupportStatusText => Info.IsSupportedForRail
+        ? Loc.Instance.BaseImagesEditionSupported
+        : Loc.Instance.BaseImagesEditionUnsupported;
+
+    public string SupportTooltipText => Info.IsSupportedForRail
+        ? Loc.Instance.TipBaseImagesSupported
+        : Loc.Instance.TipBaseImagesUnsupported;
+
+    public string SubtitleText => $"{FormattedSize} — {SupportStatusText}";
+
+    public string OnboardingSubtitleText => Info.IsSupportedForRail
+        ? Loc.FormatApp("Onboarding.EditionIndexFormat", ImageIndex, FormattedSize, SupportStatusText)
+        : Loc.FormatApp("Onboarding.EditionUnsupportedSubFormat", ImageIndex, SupportStatusText);
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(FormattedSize));
+        OnPropertyChanged(nameof(SupportStatusText));
+        OnPropertyChanged(nameof(SupportTooltipText));
+        OnPropertyChanged(nameof(SubtitleText));
+        OnPropertyChanged(nameof(OnboardingSubtitleText));
+    }
+}
+
+public sealed partial class BaseImageItemViewModel : ObservableObject
+{
+    public BaseImageItemViewModel(BaseImageRecord record, int dependentTemplateCount = 0)
+    {
+        Record = record;
+        DependentTemplateCount = dependentTemplateCount;
+    }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(Id))]
+    [NotifyPropertyChangedFor(nameof(Name))]
+    [NotifyPropertyChangedFor(nameof(EditionName))]
+    [NotifyPropertyChangedFor(nameof(VhdxPath))]
+    [NotifyPropertyChangedFor(nameof(FormattedSize))]
+    [NotifyPropertyChangedFor(nameof(SubtitleText))]
+    public partial BaseImageRecord Record { get; set; }
+
+    public string Id => Record.Id;
+
+    public string Name => Record.Name;
+
+    public string EditionName => Record.EditionName;
+
+    public string VhdxPath => Record.VhdxPath;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DependentTemplateCountText))]
+    [NotifyPropertyChangedFor(nameof(HasDependentTemplates))]
+    [NotifyPropertyChangedFor(nameof(HasZeroDependentTemplates))]
+    [NotifyPropertyChangedFor(nameof(DependentTemplatesTooltip))]
+    [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(DeleteTooltip))]
+    [NotifyPropertyChangedFor(nameof(SubtitleText))]
+    public partial int DependentTemplateCount { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsNotDeleting))]
+    [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotBlue))]
+    [NotifyPropertyChangedFor(nameof(DeletingStatusText))]
+    public partial bool IsDeleting { get; set; }
+
+    public bool IsNotDeleting => !IsDeleting;
+
+    public bool IsDotOn => !IsDeleting;
+
+    public bool IsDotBlue => IsDeleting;
+
+    public string DependentTemplateCountText => DependentTemplateCount.ToString(CultureInfo.InvariantCulture);
+
+    public bool HasDependentTemplates => DependentTemplateCount > 0;
+
+    public bool HasZeroDependentTemplates => DependentTemplateCount == 0;
+
+    public string DependentTemplatesTooltip => Loc.FormatApp("Library.UsedByTemplatesFormat", DependentTemplateCount);
+
+    public bool CanDelete => !IsDeleting && DependentTemplateCount == 0;
+
+    public string DeleteTooltip => DependentTemplateCount > 0
+        ? Loc.Instance.LibraryDeleteBaseImageBlockedTooltip
+        : Loc.Instance.LibraryDeleteBaseImageTooltip;
+
+    public string DeletingStatusText => Loc.Instance.LibraryBaseImageDeletingStatus;
+
+    public void Update(BaseImageRecord record, int dependentTemplateCount)
+    {
+        Record = record;
+        DependentTemplateCount = dependentTemplateCount;
+    }
+
+    public string FormattedSize
+    {
+        get
+        {
+            double gigabytes = Record.FileSizeBytes / (1024.0 * 1024.0 * 1024.0);
+            return Loc.FormatApp("Library.SizeFormat", gigabytes);
+        }
+    }
+
+    public string SubtitleText => EditionName;
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(FormattedSize));
+        OnPropertyChanged(nameof(SubtitleText));
+        OnPropertyChanged(nameof(DependentTemplatesTooltip));
+        OnPropertyChanged(nameof(DeleteTooltip));
+        OnPropertyChanged(nameof(DeletingStatusText));
+    }
+
+    public override string ToString()
+    {
+        return $"{Name} ({EditionName})";
+    }
+}
+
+public sealed partial class LanguageOptionItem : ObservableObject
+{
+    public LanguageOptionItem(string code)
+    {
+        Code = code;
+    }
+
+    public string Code { get; }
+
+    public string Label => Code switch
+    {
+        SandvisorLocalizer.EnglishLanguageCode => Loc.Instance.SettingsLanguageEnUs,
+        SandvisorLocalizer.SimplifiedChineseLanguageCode => Loc.Instance.SettingsLanguageZhCn,
+        _ => Loc.Instance.SettingsLanguageAuto,
+    };
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+    }
+
+    public override string ToString()
+    {
+        return Label;
+    }
+}
+
+public sealed partial class ToastPositionOptionItem : ObservableObject
+{
+    public ToastPositionOptionItem(string value)
+    {
+        Value = value;
+    }
+
+    public string Value { get; }
+
+    public string Label => Value switch
+    {
+        "top-right" => Loc.Instance.SettingsToastPosTopRight,
+        "bottom-left" => Loc.Instance.SettingsToastPosBottomLeft,
+        "top-left" => Loc.Instance.SettingsToastPosTopLeft,
+        _ => Loc.Instance.SettingsToastPosBottomRight,
+    };
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+    }
+
+    public override string ToString()
+    {
+        return Label;
+    }
+}
+
+public sealed partial class ClipboardOptionItem : ObservableObject
+{
+    public ClipboardOptionItem(ClipboardMode value)
+    {
+        Value = value;
+    }
+
+    public ClipboardMode Value { get; }
+
+    public string Label => Value switch
+    {
+        ClipboardMode.Disabled => Loc.Instance.SandboxesClipboardDisabled,
+        ClipboardMode.Bidirectional => Loc.Instance.SandboxesClipboardBidirectional,
+        _ => Loc.Instance.SandboxesClipboardHostToGuest,
+    };
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+    }
+
+    public override string ToString()
+    {
+        return Label;
+    }
+}
+
+public sealed partial class GpuModeOptionItem : ObservableObject
+{
+    public GpuModeOptionItem(GpuMode value)
+    {
+        Value = value;
+    }
+
+    public GpuMode Value { get; }
+
+    public string Label => Value switch
+    {
+        GpuMode.Default => Loc.Instance.SandboxesGpuModeDefault,
+        GpuMode.SpecificDevice => Loc.Instance.SandboxesGpuModeSpecific,
+        GpuMode.MirrorAll => Loc.Instance.SandboxesGpuModeMirrorAll,
+        _ => Loc.Instance.SandboxesGpuModeDisabled,
+    };
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+    }
+
+    public override string ToString()
+    {
+        return Label;
+    }
+}
+
+public sealed class HostGpuOptionItem
+{
+    public HostGpuOptionItem(string name, string deviceInterfacePath)
+    {
+        Name = name;
+        DeviceInterfacePath = deviceInterfacePath;
+    }
+
+    public string Name { get; }
+
+    public string DeviceInterfacePath { get; }
+
+    public override string ToString()
+    {
+        return Name;
+    }
+}
+
+public sealed partial class ColorSwatchItem : ObservableObject
+{
+    private static readonly string[] s_curatedHexColors =
+    [
+        "#0066CC",
+        "#0284C7",
+        "#4338CA",
+        "#0F766E",
+        "#475569",
+    ];
+
+    public ColorSwatchItem(string hex, bool isSelected = false)
+    {
+        Hex = hex;
+        IsSelected = isSelected;
+    }
+
+    public string Hex { get; }
+
+    [ObservableProperty]
+    public partial bool IsSelected { get; set; }
+
+    public static IReadOnlyList<ColorSwatchItem> CreatePalette(string selectedHex)
+    {
+        var list = new List<ColorSwatchItem>(s_curatedHexColors.Length);
+        bool anySelected = false;
+        for (int i = 0; i < s_curatedHexColors.Length; i++)
+        {
+            string hex = s_curatedHexColors[i];
+            bool selected = string.Equals(hex, selectedHex, StringComparison.OrdinalIgnoreCase);
+            if (selected)
+            {
+                anySelected = true;
+            }
+
+            list.Add(new ColorSwatchItem(hex, selected));
+        }
+
+        if (!anySelected && list.Count > 0)
+        {
+            list[0].IsSelected = true;
+        }
+
+        return list;
+    }
+
+    public static void UpdateSelection(IReadOnlyList<ColorSwatchItem> swatches, string selectedHex)
+    {
+        for (int i = 0; i < swatches.Count; i++)
+        {
+            swatches[i].IsSelected = string.Equals(swatches[i].Hex, selectedHex, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+}
+
+public sealed partial class CpuOptionItem : ObservableObject
+{
+    public CpuOptionItem(int value)
+    {
+        Value = value;
+    }
+
+    public int Value { get; }
+
+    public string Label => Loc.FormatApp("Settings.CpuOptionFormat", Value);
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+    }
+
+    public override string ToString()
+    {
+        return Label;
+    }
+}
+
+public sealed partial class MemoryGbOptionItem : ObservableObject
+{
+    public MemoryGbOptionItem(int value)
+    {
+        Value = value;
+    }
+
+    public int Value { get; }
+
+    public string Label => Loc.FormatApp("Settings.MemoryGbOptionFormat", Value);
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+    }
+
+    public override string ToString()
+    {
+        return Label;
+    }
+}
+
+public sealed class TelemetryStorageQuotaOptionItem
+{
+    public TelemetryStorageQuotaOptionItem(int valueMb)
+    {
+        ValueMb = valueMb;
+        Label = valueMb >= 1024 && valueMb % 1024 == 0
+            ? $"{valueMb / 1024} GB"
+            : $"{valueMb} MB";
+    }
+
+    public int ValueMb { get; }
+
+    public string Label { get; }
+
+    public override string ToString()
+    {
+        return Label;
+    }
+}
+
+public sealed partial class ProtocolOptionItem : ObservableObject
+{
+    public ProtocolOptionItem(string value)
+    {
+        Value = value;
+    }
+
+    public string Value { get; }
+
+    public string Label => string.Equals(Value, "ANY", StringComparison.OrdinalIgnoreCase)
+        ? Loc.Instance.NetworkProtocolAny
+        : Value;
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+    }
+
+    public override string ToString()
+    {
+        return Label;
+    }
+}
+
+public sealed partial class WhitelistRuleItemViewModel : ObservableObject
+{
+    public WhitelistRuleItemViewModel(NetworkWhitelistRule rule)
+    {
+        Rule = rule;
+    }
+
+    public NetworkWhitelistRule Rule { get; }
+
+    public string Id => Rule.Id;
+
+    public string Description => Rule.Description;
+
+    public string RemoteAddressPrefix => Rule.RemoteAddressPrefix;
+
+    public string Protocol => Rule.Protocol;
+
+    public string ProtocolDisplay => string.Equals(Rule.Protocol, "ANY", StringComparison.OrdinalIgnoreCase)
+        ? Loc.Instance.NetworkProtocolAny
+        : Rule.Protocol;
+
+    public string RemotePorts => Rule.RemotePorts;
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(ProtocolDisplay));
+    }
+}
+
+internal static class FileSizeHelper
+{
+    public static long? TryReadFileSizeBytes(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? info.Length : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+}

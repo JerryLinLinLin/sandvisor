@@ -1,0 +1,1200 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Threading;
+using Devolutions.MsRdpEx.Avalonia;
+using MSTSCLib;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using BinaryString = MsRdpEx.Interop.BinaryString;
+
+namespace Sandvisor.App.Rail;
+
+public readonly record struct VirtualDesktopSize(int Width, int Height);
+
+/// <summary>
+/// Manages hidden Native AOT mstscax RAIL sessions (one per running sandbox VM).
+/// Connects via the host 127.0.0.1 loopback-to-HvSocket tunnel so RAIL works even
+/// in air-gapped sandboxes, launches guest targets interactively via
+/// <c>Sandvisor.GuestAgent.exe --rail-exec</c>, enforces host-to-guest clipboard
+/// isolation when configured, applies real host DPI scaling and full virtual
+/// desktop dimensions, and attaches visual isolation borders to real app windows.
+/// </summary>
+public sealed partial class RailSessionManager : IDisposable
+{
+    private const int SmCxScreen = 0;
+    private const int SmCyScreen = 1;
+    private const int SmCxVirtualScreen = 78;
+    private const int SmCyVirtualScreen = 79;
+    private const int MinDesktopDimension = 1024;
+    private const int MaxDesktopDimension = 8192;
+    private const int GwlExStyle = -20;
+    private const int WsExTransparent = 0x00000020;
+    private const int WsExToolWindow = 0x00000080;
+    private const int WsExAppWindow = 0x00040000;
+    private const int WsExLayered = 0x00080000;
+    private const int WsExNoActivate = 0x08000000;
+    private const uint LwaAlpha = 0x00000002;
+    private const uint SwpNoActivate = 0x0010;
+    private const uint SwpFrameChanged = 0x0020;
+    private const uint SwpNoOwnerZOrder = 0x0200;
+    private static readonly nint s_hwndBottom = new(1);
+
+    private readonly SandboxBorderManager _borderManager = new();
+    private readonly ConcurrentDictionary<string, RailSessionInstance> _sessions = new(StringComparer.OrdinalIgnoreCase);
+    private bool _disposed;
+
+    public RailSessionManager()
+    {
+        _borderManager.VisibleWindowCountChanged += OnBorderVisibleWindowCountChanged;
+    }
+
+    public event Action<string, int>? WindowCountChanged;
+    public event Action<string, string>? SessionError;
+    public event Action<string, int, int>? SessionDisconnected;
+
+    public static bool IsUnexpectedDisconnectReason(int disconnectReason, int extendedDisconnectReason)
+    {
+        bool isProtocolOrOomExtended = extendedDisconnectReason == 6
+            || (extendedDisconnectReason >= 0x1000 && extendedDisconnectReason <= 0x7FFF);
+        if (isProtocolOrOomExtended)
+        {
+            return true;
+        }
+
+        if (disconnectReason is 0 or 1)
+        {
+            return false;
+        }
+
+        bool isBenignExtended = extendedDisconnectReason is 1 or 2 or 11 or 12 or 25 or 26;
+        if (disconnectReason == 2)
+        {
+            return extendedDisconnectReason != 0 && !isBenignExtended;
+        }
+
+        if ((disconnectReason & 0xFF) == 3)
+        {
+            return !isBenignExtended;
+        }
+
+        return true;
+    }
+
+    private void OnBorderVisibleWindowCountChanged(string sandboxId, int count)
+    {
+        WindowCountChanged?.Invoke(sandboxId, count);
+    }
+
+    public async Task ConnectAndLaunchAsync(
+        RunningSandboxInfo sandbox,
+        DeviceRedirectionSettings redirection,
+        string? guestExecutablePath,
+        string? guestFilePath,
+        string? guestWorkingDirectory,
+        string? arguments,
+        int gracePeriodSeconds = 30,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (_sessions.TryGetValue(sandbox.SandboxId, out RailSessionInstance? existing) && existing.IsConnected)
+        {
+            if (!string.IsNullOrWhiteSpace(guestExecutablePath) || !string.IsNullOrWhiteSpace(guestFilePath))
+            {
+                await existing.LaunchRemoteProgramAsync(
+                    guestExecutablePath,
+                    guestFilePath,
+                    guestWorkingDirectory,
+                    arguments,
+                    gracePeriodSeconds,
+                    cancellationToken);
+            }
+
+            return;
+        }
+
+        if (_sessions.TryRemove(sandbox.SandboxId, out RailSessionInstance? stale))
+        {
+            await DisposeSessionOnUiThreadAsync(stale);
+        }
+
+        string password = string.IsNullOrEmpty(sandbox.ProtectedPasswordBase64)
+            ? string.Empty
+            : DpapiProtector.UnprotectString(sandbox.ProtectedPasswordBase64);
+
+        RailSessionInstance instance = await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            var created = new RailSessionInstance(
+                sandbox,
+                redirection,
+                password,
+                _borderManager,
+                count => WindowCountChanged?.Invoke(sandbox.SandboxId, count),
+                err => SessionError?.Invoke(sandbox.SandboxId, err),
+                (reason, extendedReason) =>
+                {
+                    _sessions.TryRemove(sandbox.SandboxId, out _);
+                    SessionDisconnected?.Invoke(sandbox.SandboxId, reason, extendedReason);
+                });
+            _sessions[sandbox.SandboxId] = created;
+            created.StartHiddenHostWindow();
+            return created;
+        });
+
+        await instance.WaitForLoginAsync(cancellationToken);
+
+        if (!string.IsNullOrWhiteSpace(guestExecutablePath) || !string.IsNullOrWhiteSpace(guestFilePath))
+        {
+            await instance.LaunchRemoteProgramAsync(
+                guestExecutablePath,
+                guestFilePath,
+                guestWorkingDirectory,
+                arguments,
+                gracePeriodSeconds,
+                cancellationToken);
+        }
+    }
+
+    public async Task DisconnectSandboxAsync(string sandboxId)
+    {
+        if (_sessions.TryRemove(sandboxId, out RailSessionInstance? session))
+        {
+            await DisposeSessionOnUiThreadAsync(session);
+        }
+    }
+
+    public void UpdateBorderColor(string sandboxId, string accentColorHex, string? sandboxLabel = null)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            _borderManager.UpdateAccentColor(sandboxId, accentColorHex, sandboxLabel);
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(() => _borderManager.UpdateAccentColor(sandboxId, accentColorHex, sandboxLabel));
+        }
+    }
+
+    public int GetTrackedWindowCount(string sandboxId)
+    {
+        return _borderManager.GetVisibleWindowCount(sandboxId);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _borderManager.VisibleWindowCountChanged -= OnBorderVisibleWindowCountChanged;
+
+        List<RailSessionInstance> toDispose = [];
+        foreach (string id in _sessions.Keys.ToArray())
+        {
+            if (_sessions.TryRemove(id, out RailSessionInstance? session))
+            {
+                toDispose.Add(session);
+            }
+        }
+
+        void DisposeAllOnUiThread()
+        {
+            for (int i = 0; i < toDispose.Count; i++)
+            {
+                toDispose[i].Dispose();
+            }
+
+            _borderManager.Dispose();
+        }
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            DisposeAllOnUiThread();
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(DisposeAllOnUiThread);
+        }
+    }
+
+    public static string BuildRailExecArguments(
+        string? executablePath,
+        string? filePath,
+        string? workingDirectory,
+        string? arguments,
+        int gracePeriodSeconds = 30)
+    {
+        var sb = new StringBuilder("--rail-exec");
+
+        if (!string.IsNullOrWhiteSpace(executablePath))
+        {
+            sb.Append(" --exe ");
+            sb.Append(QuoteWindowsArgument(executablePath.Trim()));
+        }
+        else if (!string.IsNullOrWhiteSpace(filePath))
+        {
+            sb.Append(" --file ");
+            sb.Append(QuoteWindowsArgument(filePath.Trim()));
+        }
+
+        if (!string.IsNullOrWhiteSpace(workingDirectory))
+        {
+            sb.Append(" --workdir ");
+            sb.Append(QuoteWindowsArgument(workingDirectory.Trim()));
+        }
+
+        if (!string.IsNullOrWhiteSpace(arguments))
+        {
+            sb.Append(" --args ");
+            sb.Append(QuoteWindowsArgument(arguments.Trim()));
+        }
+
+        int clampedGrace = Math.Max(0, gracePeriodSeconds);
+        sb.Append(" --grace-seconds ");
+        sb.Append(clampedGrace.ToString(CultureInfo.InvariantCulture));
+
+        return sb.ToString();
+    }
+
+    public static VirtualDesktopSize QueryVirtualDesktopSize()
+    {
+        int rawWidth = GetSystemMetrics(SmCxVirtualScreen);
+        int rawHeight = GetSystemMetrics(SmCyVirtualScreen);
+
+        if (rawWidth <= 0)
+        {
+            rawWidth = GetSystemMetrics(SmCxScreen);
+        }
+
+        if (rawHeight <= 0)
+        {
+            rawHeight = GetSystemMetrics(SmCyScreen);
+        }
+
+        return NormalizeVirtualDesktopSize(rawWidth, rawHeight);
+    }
+
+    public static VirtualDesktopSize NormalizeVirtualDesktopSize(int rawWidth, int rawHeight)
+    {
+        int width = Math.Clamp(rawWidth, MinDesktopDimension, MaxDesktopDimension) & ~1;
+        int height = Math.Clamp(rawHeight, MinDesktopDimension, MaxDesktopDimension) & ~1;
+        return new VirtualDesktopSize(width, height);
+    }
+
+    internal static uint QueryDesktopScaleFactorPercent()
+    {
+        uint dpi = GetDpiForSystem();
+        if (dpi == 0)
+        {
+            return 100u;
+        }
+
+        uint percent = (uint)Math.Round(dpi * 100.0 / 96.0);
+        return Math.Clamp(percent, 100u, 500u);
+    }
+
+    private static string QuoteWindowsArgument(string value)
+    {
+        var sb = new StringBuilder(value.Length + 4);
+        sb.Append('"');
+        int backslashCount = 0;
+
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (c == '\\')
+            {
+                backslashCount++;
+            }
+            else if (c == '"')
+            {
+                sb.Append('\\', backslashCount * 2 + 1);
+                sb.Append('"');
+                backslashCount = 0;
+            }
+            else
+            {
+                if (backslashCount > 0)
+                {
+                    sb.Append('\\', backslashCount);
+                    backslashCount = 0;
+                }
+
+                sb.Append(c);
+            }
+        }
+
+        if (backslashCount > 0)
+        {
+            sb.Append('\\', backslashCount * 2);
+        }
+
+        sb.Append('"');
+        return sb.ToString();
+    }
+
+    private static Task DisposeSessionOnUiThreadAsync(RailSessionInstance session)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            session.Dispose();
+            return Task.CompletedTask;
+        }
+
+        return Dispatcher.UIThread.InvokeAsync(session.Dispose).GetTask();
+    }
+
+    private static void HideHostWindowOffscreen(Window window)
+    {
+        nint hwnd = window.TryGetPlatformHandle()?.Handle ?? nint.Zero;
+        if (hwnd == nint.Zero)
+        {
+            return;
+        }
+
+        int exStyle = GetWindowLongW(hwnd, GwlExStyle);
+        int updatedExStyle = (exStyle & ~WsExAppWindow)
+            | WsExToolWindow
+            | WsExNoActivate
+            | WsExTransparent
+            | WsExLayered;
+        _ = SetWindowLongW(hwnd, GwlExStyle, updatedExStyle);
+        _ = SetLayeredWindowAttributes(hwnd, 0, 0, LwaAlpha);
+        _ = SetWindowPos(
+            hwnd,
+            s_hwndBottom,
+            -32000,
+            -32000,
+            1,
+            1,
+            SwpNoActivate | SwpNoOwnerZOrder | SwpFrameChanged);
+    }
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial uint GetDpiForSystem();
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int GetSystemMetrics(int nIndex);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int GetWindowLongW(nint hWnd, int nIndex);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int SetWindowLongW(nint hWnd, int nIndex, int dwNewLong);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetLayeredWindowAttributes(nint hwnd, uint crKey, byte bAlpha, uint dwFlags);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetWindowPos(
+        nint hWnd,
+        nint hWndInsertAfter,
+        int x,
+        int y,
+        int cx,
+        int cy,
+        uint uFlags);
+
+    private sealed class RailSessionInstance : IDisposable
+    {
+        private readonly RunningSandboxInfo _sandbox;
+        private readonly DeviceRedirectionSettings _redirection;
+        private readonly string _password;
+        private readonly SandboxBorderManager _borderManager;
+        private readonly Action<int> _onWindowCountChanged;
+        private readonly Action<string> _onError;
+        private readonly Action<int, int> _onDisconnected;
+        private readonly TaskCompletionSource _loginCompletedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly HashSet<nint> _trackedWindows = [];
+
+        private Window? _hiddenHostWindow;
+        private RdpClientView? _rdpView;
+        private IMsRdpClient10? _client;
+        private RdpClientEventSubscription? _subscription;
+        private HostToGuestClipboardGuard? _clipboardGuard;
+        private CancellationTokenSource? _desktopResizeDebounceCts;
+        private int _disconnectNotified;
+        private bool _isConnected;
+        private bool _disposed;
+
+        private bool IsFullDesktopMode => _sandbox.UseFullDesktopRdp;
+
+        public RailSessionInstance(
+            RunningSandboxInfo sandbox,
+            DeviceRedirectionSettings redirection,
+            string password,
+            SandboxBorderManager borderManager,
+            Action<int> onWindowCountChanged,
+            Action<string> onError,
+            Action<int, int> onDisconnected)
+        {
+            _sandbox = sandbox;
+            _redirection = redirection;
+            _password = password;
+            _borderManager = borderManager;
+            _onWindowCountChanged = onWindowCountChanged;
+            _onError = onError;
+            _onDisconnected = onDisconnected;
+        }
+
+        public bool IsConnected => _rdpView is { IsLoginCompleted: true } && !_disposed;
+
+        public int TrackedWindowCount => _trackedWindows.Count;
+
+        public void StartHiddenHostWindow()
+        {
+            if (_redirection.Clipboard == ClipboardMode.HostToGuestOnly)
+            {
+                _clipboardGuard = new HostToGuestClipboardGuard();
+            }
+
+            _rdpView = new RdpClientView
+            {
+                DisplayMode = RdpDisplayMode.FitToWindow,
+            };
+            _rdpView.ClientReady += OnClientReady;
+            _rdpView.LoginCompleted += OnLoginCompleted;
+            _rdpView.Disconnected += OnViewDisconnected;
+
+            if (IsFullDesktopMode)
+            {
+                _hiddenHostWindow = new Window
+                {
+                    Width = 1280,
+                    Height = 800,
+                    MinWidth = 840,
+                    MinHeight = 540,
+                    WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                    ShowInTaskbar = true,
+                    CanResize = true,
+                    Content = _rdpView,
+                    Title = $"Sandvisor — {_sandbox.Name}",
+                };
+
+                try
+                {
+                    using Stream iconStream = Avalonia.Platform.AssetLoader.Open(new Uri("avares://Sandvisor.App/Assets/sandvisor.ico"));
+                    _hiddenHostWindow.Icon = new WindowIcon(iconStream);
+                }
+                catch (Exception ex) when (ex is IOException or FileNotFoundException or InvalidOperationException)
+                {
+                }
+
+                _hiddenHostWindow.Resized += OnDesktopWindowResized;
+                _hiddenHostWindow.Closed += OnDesktopWindowClosed;
+                _hiddenHostWindow.Show();
+                return;
+            }
+
+            _hiddenHostWindow = new Window
+            {
+                Width = 1,
+                Height = 1,
+                MinWidth = 1,
+                MinHeight = 1,
+                Position = new PixelPoint(-32000, -32000),
+                WindowStartupLocation = WindowStartupLocation.Manual,
+                ShowInTaskbar = false,
+                CanResize = false,
+                WindowDecorations = WindowDecorations.None,
+                Opacity = 0,
+                IsHitTestVisible = false,
+                Content = _rdpView,
+                Title = $"Sandvisor RAIL Host ({_sandbox.Name})",
+            };
+
+            _hiddenHostWindow.Opened += (_, _) => HideHostWindowOffscreen(_hiddenHostWindow);
+            _hiddenHostWindow.Show();
+            HideHostWindowOffscreen(_hiddenHostWindow);
+            _borderManager.SetProcessRailAutoDiscovery(_sandbox.SandboxId, _sandbox.Name, _sandbox.BorderAccentHex);
+        }
+
+        public async Task WaitForLoginAsync(CancellationToken cancellationToken)
+        {
+            using CancellationTokenRegistration reg = cancellationToken.Register(
+                () => _loginCompletedTcs.TrySetCanceled(cancellationToken));
+            await _loginCompletedTcs.Task;
+        }
+
+        public Task LaunchRemoteProgramAsync(
+            string? executablePath,
+            string? filePath,
+            string? workingDirectory,
+            string? arguments,
+            int gracePeriodSeconds,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Full-desktop maintenance sessions present the complete Windows 11 desktop
+            // rather than spawning individual RAIL application windows.
+            if (IsFullDesktopMode)
+            {
+                return Task.CompletedTask;
+            }
+
+            if (string.IsNullOrWhiteSpace(executablePath) && string.IsNullOrWhiteSpace(filePath))
+            {
+                return Task.CompletedTask;
+            }
+
+            string railExecArgs = BuildRailExecArguments(
+                executablePath,
+                filePath,
+                workingDirectory,
+                arguments,
+                gracePeriodSeconds);
+
+            return Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (_client is null || _disposed)
+                {
+                    throw new InvalidOperationException(SandvisorLocalizer.Get("RailErr.SessionNotActive"));
+                }
+
+                string guestAgentPath = string.IsNullOrWhiteSpace(_sandbox.GuestAgentExecutablePath)
+                    ? SandvisorConstants.GuestAgentInstalledPath
+                    : _sandbox.GuestAgentExecutablePath;
+
+                ITSRemoteProgram3 remoteProgram = _client.RemoteProgram3;
+                remoteProgram.ServerStartProgram(
+                    new BinaryString(guestAgentPath),
+                    new BinaryString(string.Empty),
+                    new BinaryString(workingDirectory ?? string.Empty),
+                    false,
+                    new BinaryString(railExecArgs),
+                    false);
+
+                ScheduleProcessRailWindowScan();
+            }).GetTask();
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _desktopResizeDebounceCts?.Cancel();
+            _desktopResizeDebounceCts?.Dispose();
+            _desktopResizeDebounceCts = null;
+            if (_hiddenHostWindow is not null)
+            {
+                _hiddenHostWindow.Resized -= OnDesktopWindowResized;
+                _hiddenHostWindow.Closed -= OnDesktopWindowClosed;
+            }
+
+            _borderManager.ClearProcessRailAutoDiscovery(_sandbox.SandboxId);
+            _borderManager.DetachAllForSandbox(_sandbox.SandboxId);
+            foreach (nint hwnd in _trackedWindows.ToArray())
+            {
+                _borderManager.DetachBorder(hwnd);
+            }
+
+            _trackedWindows.Clear();
+            _clipboardGuard?.Dispose();
+            _clipboardGuard = null;
+
+            _subscription?.Dispose();
+            _subscription = null;
+
+            if (_rdpView is not null)
+            {
+                _rdpView.ClientReady -= OnClientReady;
+                _rdpView.LoginCompleted -= OnLoginCompleted;
+                _rdpView.Disconnected -= OnViewDisconnected;
+                try
+                {
+                    if (_rdpView.IsConnectionActive)
+                    {
+                        _rdpView.Disconnect();
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                }
+
+                _rdpView.Dispose();
+                _rdpView = null;
+            }
+
+            _hiddenHostWindow?.Close();
+            _hiddenHostWindow = null;
+            _client = null;
+            _loginCompletedTcs.TrySetCanceled();
+        }
+
+        private void OnClientReady(object? sender, EventArgs e)
+        {
+            if (_rdpView is null || _disposed)
+            {
+                return;
+            }
+
+            try
+            {
+                VirtualDesktopSize desktopSize = IsFullDesktopMode
+                    ? QueryDesktopWindowSize()
+                    : QueryVirtualDesktopSize();
+
+                _client = _rdpView.GetClient<IMsRdpClient10>();
+                _client.Server = new BinaryString("127.0.0.1");
+                _client.UserName = new BinaryString(string.IsNullOrWhiteSpace(_sandbox.GuestUsername)
+                    ? SandvisorConstants.DefaultGuestUsername
+                    : _sandbox.GuestUsername);
+                _client.DesktopWidth = desktopSize.Width;
+                _client.DesktopHeight = desktopSize.Height;
+
+                if (_client.AdvancedSettings is IMsRdpClientAdvancedSettings7 adv7)
+                {
+                    adv7.RDPPort = _sandbox.LocalRdpTunnelPort;
+                    adv7.EnableCredSspSupport = true;
+                    adv7.AuthenticationLevel = 0; // Local loopback-to-HvSocket tunnel; skip untrusted CA dialog
+                    adv7.SmartSizing = IsFullDesktopMode;
+                    adv7.RedirectClipboard = _redirection.Clipboard != ClipboardMode.Disabled;
+                    adv7.AudioRedirectionMode = _redirection.RedirectAudioOutput ? 0u : 2u;
+                    adv7.AudioCaptureRedirectionMode = _redirection.RedirectMicrophone;
+                    adv7.RedirectPrinters = _redirection.RedirectPrinters;
+                    adv7.RedirectPorts = _redirection.RedirectComPorts;
+                    adv7.RedirectDrives = false;
+                    adv7.Compress = 1;
+                    adv7.BitmapPeristence = 1;
+                    adv7.EnableAutoReconnect = false;
+                    adv7.MaxReconnectAttempts = 0;
+                }
+
+                if (MSTSCLibExtensions.TryGetInterface(_client, out IMsRdpClientNonScriptable5? nonScriptable5) && nonScriptable5 is not null)
+                {
+                    nonScriptable5.UseMultimon = !IsFullDesktopMode;
+                    nonScriptable5.DisableRemoteAppCapsCheck = true;
+                    nonScriptable5.AllowPromptingForCredentials = false;
+                    nonScriptable5.DisableConnectionBar = true;
+                }
+
+                if (MSTSCLibExtensions.TryGetInterface(_client, out IMsRdpClientNonScriptable? nonScriptable) && nonScriptable is not null)
+                {
+                    nonScriptable.ClearTextPassword = new BinaryString(_password);
+                }
+
+                if (MSTSCLibExtensions.TryGetInterface(_client, out IMsRdpExtendedSettings? extended) && extended is not null)
+                {
+                    extended.SetProperty(new BinaryString("DesktopScaleFactor"), QueryDesktopScaleFactorPercent());
+                    extended.SetProperty(new BinaryString("EnableHardwareMode"), true);
+                }
+
+                ITSRemoteProgram3 remoteProgram = _client.RemoteProgram3;
+                remoteProgram.RemoteProgramMode = !IsFullDesktopMode;
+
+                _subscription = _client.Subscribe();
+                _subscription.RemoteWindowDisplayed += OnRemoteWindowDisplayed;
+                _subscription.RemoteProgramResultReceived += OnRemoteProgramResultReceived;
+                _subscription.FatalError += code =>
+                {
+                    string message = SandvisorLocalizer.Format("RailErr.FatalError", code);
+                    _loginCompletedTcs.TrySetException(new InvalidOperationException(message));
+                    _onError(message);
+                };
+                _subscription.LogonError += code =>
+                {
+                    // Microsoft IMsTscAxEvents::OnLogonError emits informational/progress codes:
+                    // -2 = LOGON_MSG_SESSION_CONTINUE (normal logon progress), -6 = LOGON_MSG_RECONNECT_SHOWN.
+                    if (code is -2 or -6 or 0)
+                    {
+                        return;
+                    }
+
+                    string message = SandvisorLocalizer.Format("RailErr.LogonFailed", code);
+                    _loginCompletedTcs.TrySetException(new InvalidOperationException(message));
+                    _onError(message);
+                };
+                _subscription.DisconnectedWithDetails += (_, args) =>
+                {
+                    int reason = args.DisconnectReason;
+                    int extendedReason = args.ExtendedDisconnectReason ?? 0;
+
+                    if (!_loginCompletedTcs.Task.IsCompleted)
+                    {
+                        _loginCompletedTcs.TrySetException(
+                            new InvalidOperationException(
+                                SandvisorLocalizer.Format("RailErr.DisconnectedBeforeLogin", reason)));
+                    }
+
+                    NotifyDisconnectedOnce(reason, extendedReason);
+                };
+
+                _rdpView.ConnectConfigured(false);
+            }
+            catch (Exception ex)
+            {
+                _loginCompletedTcs.TrySetException(ex);
+                _onError(ex.Message);
+            }
+        }
+
+        private void OnLoginCompleted(object? sender, EventArgs e)
+        {
+            _isConnected = true;
+            if (IsFullDesktopMode && _rdpView is not null && !_disposed)
+            {
+                try
+                {
+                    VirtualDesktopSize desktopSize = QueryDesktopWindowSize();
+                    _ = _rdpView.TryUpdateSessionDisplaySettings(
+                        (uint)desktopSize.Width,
+                        (uint)desktopSize.Height,
+                        (uint)desktopSize.Width,
+                        (uint)desktopSize.Height,
+                        0u,
+                        QueryDesktopScaleFactorPercent(),
+                        100u);
+                }
+                catch (Exception ex) when (ex is COMException or InvalidOperationException)
+                {
+                }
+            }
+
+            if (IsFullDesktopMode)
+            {
+                _onWindowCountChanged(1);
+            }
+            else
+            {
+                _borderManager.ScanProcessRailWindows();
+            }
+
+            _loginCompletedTcs.TrySetResult();
+        }
+
+        private VirtualDesktopSize QueryDesktopWindowSize()
+        {
+            if (_hiddenHostWindow is null)
+            {
+                return new VirtualDesktopSize(1280, 800);
+            }
+
+            double scaling = _hiddenHostWindow.RenderScaling > 0 ? _hiddenHostWindow.RenderScaling : 1.0;
+            int pxWidth = (int)Math.Round(_hiddenHostWindow.ClientSize.Width * scaling);
+            int pxHeight = (int)Math.Round(_hiddenHostWindow.ClientSize.Height * scaling);
+            if (pxWidth < 640 || pxHeight < 480)
+            {
+                pxWidth = (int)Math.Round(1280 * scaling);
+                pxHeight = (int)Math.Round(800 * scaling);
+            }
+
+            return new VirtualDesktopSize(
+                Math.Clamp(pxWidth, 640, MaxDesktopDimension),
+                Math.Clamp(pxHeight, 480, MaxDesktopDimension));
+        }
+
+        private void OnDesktopWindowResized(object? sender, WindowResizedEventArgs e)
+        {
+            if (!IsFullDesktopMode || !_isConnected || _disposed || _rdpView is null)
+            {
+                return;
+            }
+
+            _desktopResizeDebounceCts?.Cancel();
+            _desktopResizeDebounceCts?.Dispose();
+            var cts = new CancellationTokenSource();
+            _desktopResizeDebounceCts = cts;
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(250, cts.Token).ConfigureAwait(false);
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (_disposed || !_isConnected || _rdpView is null)
+                        {
+                            return;
+                        }
+
+                        try
+                        {
+                            VirtualDesktopSize size = QueryDesktopWindowSize();
+                            _ = _rdpView.TryUpdateSessionDisplaySettings(
+                                (uint)size.Width,
+                                (uint)size.Height,
+                                (uint)size.Width,
+                                (uint)size.Height,
+                                0u,
+                                QueryDesktopScaleFactorPercent(),
+                                100u);
+                        }
+                        catch (Exception ex) when (ex is COMException or InvalidOperationException)
+                        {
+                        }
+                    });
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            });
+        }
+
+        private void OnDesktopWindowClosed(object? sender, EventArgs e)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _isConnected = false;
+            _onWindowCountChanged(0);
+            NotifyDisconnectedOnce(disconnectReason: 1, extendedDisconnectReason: 0);
+        }
+
+        private void OnViewDisconnected(object? sender, EventArgs e)
+        {
+            _borderManager.ClearProcessRailAutoDiscovery(_sandbox.SandboxId);
+            _borderManager.DetachAllForSandbox(_sandbox.SandboxId);
+            foreach (nint hwnd in _trackedWindows.ToArray())
+            {
+                _borderManager.DetachBorder(hwnd);
+            }
+
+            _trackedWindows.Clear();
+            _onWindowCountChanged(0);
+            NotifyDisconnectedOnce(disconnectReason: 0, extendedDisconnectReason: 0);
+        }
+
+        private void NotifyDisconnectedOnce(int disconnectReason, int extendedDisconnectReason)
+        {
+            if (Interlocked.Exchange(ref _disconnectNotified, 1) == 0)
+            {
+                _onDisconnected(disconnectReason, extendedDisconnectReason);
+            }
+        }
+
+        private void ScheduleProcessRailWindowScan()
+        {
+            _ = Task.Run(async () =>
+            {
+                int[] delaysMs = [350, 1500];
+                for (int i = 0; i < delaysMs.Length; i++)
+                {
+                    await Task.Delay(delaysMs[i]).ConfigureAwait(false);
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (!_disposed)
+                        {
+                            _borderManager.ScanProcessRailWindows();
+                        }
+                    });
+                }
+            });
+        }
+
+        private void OnRemoteWindowDisplayed(bool displayed, nint hwnd, RemoteWindowDisplayedAttribute attribute)
+        {
+            if (hwnd == nint.Zero)
+            {
+                return;
+            }
+
+            if (displayed)
+            {
+                if (attribute == RemoteWindowDisplayedAttribute.remoteAppShellIconDisplayed
+                    || SandboxBorderManager.IsIgnoredHelperWindow(hwnd))
+                {
+                    return;
+                }
+
+                if (_trackedWindows.Add(hwnd))
+                {
+                    _borderManager.AttachBorder(hwnd, _sandbox.SandboxId, _sandbox.Name, _sandbox.BorderAccentHex);
+                    SchedulePostAttachRefresh(hwnd);
+                }
+                else
+                {
+                    _borderManager.RefreshWindow(hwnd);
+                }
+            }
+            else if (_trackedWindows.Remove(hwnd))
+            {
+                _borderManager.DetachBorder(hwnd);
+            }
+        }
+
+        private void SchedulePostAttachRefresh(nint hwnd)
+        {
+            // mstscax frequently creates a RAIL HWND hidden or DWM-cloaked and uncloaks/positions it
+            // shortly after OnRemoteWindowDisplayed without always firing another WinEvent.
+            _ = Task.Run(async () =>
+            {
+                int[] delaysMs = [150, 500];
+                for (int i = 0; i < delaysMs.Length; i++)
+                {
+                    await Task.Delay(delaysMs[i]).ConfigureAwait(false);
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (!_disposed && _trackedWindows.Contains(hwnd))
+                        {
+                            _borderManager.RefreshWindow(hwnd);
+                        }
+                    });
+                }
+            });
+        }
+
+        private void OnRemoteProgramResultReceived(
+            BinaryString? program,
+            RemoteProgramResult result,
+            bool isExecutable)
+        {
+            if (result != RemoteProgramResult.remoteAppResultOk)
+            {
+                _onError(SandvisorLocalizer.Format(
+                    "RailErr.RemoteAppLaunchFailed",
+                    program?.ToString() ?? string.Empty,
+                    result));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Message-only Win32 clipboard format listener that enforces <see cref="ClipboardMode.HostToGuestOnly"/>:
+    /// whenever the in-process <c>mstscax</c> RDP client attempts to claim host clipboard ownership
+    /// on behalf of a sandboxed guest app, the guard immediately clears the clipboard so guest data
+    /// never leaks onto the host, while host-to-guest copy/paste remains fully functional.
+    /// </summary>
+    private sealed partial class HostToGuestClipboardGuard : IDisposable
+    {
+        private const uint WmClipboardUpdate = 0x031D;
+        private static readonly nint s_hwndMessage = new(-3);
+        private static readonly string s_guardClassName = "SandvisorClipboardGuardClass";
+        private static int s_classRegistered;
+
+        private nint _guardHwnd;
+        private bool _disposed;
+
+        public HostToGuestClipboardGuard()
+        {
+            EnsureClassRegistered();
+            _guardHwnd = CreateWindowExW(
+                0,
+                s_guardClassName,
+                string.Empty,
+                0,
+                0,
+                0,
+                0,
+                0,
+                s_hwndMessage,
+                nint.Zero,
+                GetModuleHandleW(null),
+                nint.Zero);
+
+            if (_guardHwnd != nint.Zero)
+            {
+                _ = AddClipboardFormatListener(_guardHwnd);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            if (_guardHwnd != nint.Zero)
+            {
+                _ = RemoveClipboardFormatListener(_guardHwnd);
+                _ = DestroyWindow(_guardHwnd);
+                _guardHwnd = nint.Zero;
+            }
+        }
+
+        private static void EnsureClassRegistered()
+        {
+            if (Interlocked.Exchange(ref s_classRegistered, 1) != 0)
+            {
+                return;
+            }
+
+            unsafe
+            {
+                fixed (char* classNamePtr = s_guardClassName)
+                {
+                    var wc = new WndClassExW
+                    {
+                        Size = (uint)sizeof(WndClassExW),
+                        WndProc = &GuardWndProc,
+                        Instance = GetModuleHandleW(null),
+                        ClassName = classNamePtr,
+                    };
+                    RegisterClassExW(in wc);
+                }
+            }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+        private static nint GuardWndProc(nint hwnd, uint msg, nuint wParam, nint lParam)
+        {
+            if (msg == WmClipboardUpdate)
+            {
+                SuppressGuestClipboardTakeover(hwnd);
+                return nint.Zero;
+            }
+
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        private static unsafe void SuppressGuestClipboardTakeover(nint guardHwnd)
+        {
+            nint owner = GetClipboardOwner();
+            if (owner == nint.Zero || owner == guardHwnd)
+            {
+                return;
+            }
+
+            _ = GetWindowThreadProcessId(owner, out uint ownerPid);
+            if (ownerPid != (uint)Environment.ProcessId)
+            {
+                return;
+            }
+
+            // Allow Avalonia's own UI TextBoxes in Sandvisor.App to copy normally; suppress mstscax RDP clipboard takeover.
+            char* classBuf = stackalloc char[64];
+            int len = GetClassNameW(owner, classBuf, 64);
+            if (len > 0)
+            {
+                ReadOnlySpan<char> className = new(classBuf, len);
+                if (className.StartsWith("Avalonia-", StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+            }
+
+            if (OpenClipboard(guardHwnd))
+            {
+                try
+                {
+                    _ = EmptyClipboard();
+                }
+                finally
+                {
+                    _ = CloseClipboard();
+                }
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private unsafe struct WndClassExW
+        {
+            public uint Size;
+            public uint Style;
+            public delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nint> WndProc;
+            public int ClassExtra;
+            public int WindowExtra;
+            public nint Instance;
+            public nint Icon;
+            public nint Cursor;
+            public nint Background;
+            public char* MenuName;
+            public char* ClassName;
+            public nint IconSmall;
+        }
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool AddClipboardFormatListener(nint hwnd);
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool RemoveClipboardFormatListener(nint hwnd);
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static partial nint GetClipboardOwner();
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static partial uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static unsafe partial int GetClassNameW(nint hWnd, char* lpClassName, int nMaxCount);
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool OpenClipboard(nint hWndNewOwner);
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool EmptyClipboard();
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool CloseClipboard();
+
+        [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static partial nint CreateWindowExW(
+            uint dwExStyle,
+            string lpClassName,
+            string lpWindowName,
+            uint dwStyle,
+            int x,
+            int y,
+            int nWidth,
+            int nHeight,
+            nint hWndParent,
+            nint hMenu,
+            nint hInstance,
+            nint lpParam);
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static partial ushort RegisterClassExW(in WndClassExW lpwcx);
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static partial nint DefWindowProcW(nint hWnd, uint msg, nuint wParam, nint lParam);
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool DestroyWindow(nint hWnd);
+
+        [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static partial nint GetModuleHandleW(string? lpModuleName);
+    }
+}

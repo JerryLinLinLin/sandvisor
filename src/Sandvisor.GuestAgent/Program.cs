@@ -1,0 +1,367 @@
+using System.Globalization;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Sandvisor.Core.Models;
+using Sandvisor.GuestAgent.Services;
+using Sandvisor.GuestAgent.WinFsp;
+
+namespace Sandvisor.GuestAgent;
+
+internal static class Program
+{
+    public static async Task<int> Main(string[] args)
+    {
+        GuestAgentOptions options = GuestAgentOptions.Parse(args);
+        if (options.ShowHelp)
+        {
+            PrintUsage();
+            return 0;
+        }
+
+        if (options.RailExec is not null)
+        {
+            return await RailProcessLauncher.RunAsync(options.RailExec).ConfigureAwait(false);
+        }
+
+        GuestControlServer.TryDeletePreviousBinaryLeftover();
+
+        IHostBuilder hostBuilder = Host.CreateDefaultBuilder(args)
+            .ConfigureLogging(logging =>
+            {
+                logging.ClearProviders();
+                logging.AddSimpleConsole(console =>
+                {
+                    console.SingleLine = true;
+                    console.TimestampFormat = "HH:mm:ss ";
+                });
+                logging.SetMinimumLevel(LogLevel.Information);
+            })
+            .ConfigureServices(services =>
+            {
+                services.AddSingleton(options);
+                services.AddSingleton(sp => new Plan9MountManager(
+                    transportFactory: null,
+                    startWinFspDispatcher: true,
+                    loggerFactory: sp.GetRequiredService<ILoggerFactory>()));
+                services.AddSingleton(sp => new KernelTelemetryCollector(
+                    sp.GetRequiredService<ILogger<KernelTelemetryCollector>>()));
+                services.AddSingleton(sp => CreateRdpBridge(
+                    options,
+                    sp.GetRequiredService<ILogger<GuestRdpBridge>>()));
+                services.AddSingleton(sp => CreateControlServer(
+                    options,
+                    sp.GetRequiredService<Plan9MountManager>(),
+                    sp.GetRequiredService<KernelTelemetryCollector>(),
+                    sp.GetRequiredService<ILogger<GuestControlServer>>()));
+                services.AddHostedService<GuestAgentHostedService>();
+            });
+
+        if (!options.ConsoleMode)
+        {
+            hostBuilder.UseWindowsService(serviceOptions =>
+            {
+                serviceOptions.ServiceName = SandvisorConstants.GuestAgentServiceName;
+            });
+        }
+
+        using IHost host = hostBuilder.Build();
+        await host.RunAsync().ConfigureAwait(false);
+        return 0;
+    }
+
+    private static GuestRdpBridge CreateRdpBridge(
+        GuestAgentOptions options,
+        ILogger<GuestRdpBridge> logger)
+    {
+        return options.RdpListenPort is int tcpPort
+            ? GuestRdpBridge.CreateForTcpLoopback(tcpPort, options.RdpTargetPort, logger)
+            : new GuestRdpBridge(options.RdpTargetPort, logger);
+    }
+
+    private static GuestControlServer CreateControlServer(
+        GuestAgentOptions options,
+        Plan9MountManager mountManager,
+        KernelTelemetryCollector telemetryCollector,
+        ILogger<GuestControlServer> logger)
+    {
+        return options.ControlListenPort is int tcpPort
+            ? GuestControlServer.CreateForTcpLoopback(
+                tcpPort,
+                mountManager,
+                ownsMountManager: false,
+                logger: logger,
+                railTrackerPipeName: options.RailTrackerPipeName,
+                telemetryCollector: telemetryCollector,
+                ownsTelemetryCollector: false)
+            : new GuestControlServer(
+                mountManager,
+                ownsMountManager: false,
+                logger: logger,
+                railTrackerPipeName: options.RailTrackerPipeName ?? SandvisorConstants.GuestRailTrackerPipeName,
+                telemetryCollector: telemetryCollector,
+                ownsTelemetryCollector: false,
+                applyGuestSessionHardening: !options.ConsoleMode);
+    }
+
+    private static void PrintUsage()
+    {
+        Console.WriteLine("Sandvisor GuestAgent");
+        Console.WriteLine("Usage:");
+        Console.WriteLine("  Sandvisor.GuestAgent.exe [--console] [--control-port <port>] [--rdp-listen-port <port>] [--rdp-target-port <port>]");
+        Console.WriteLine("  Sandvisor.GuestAgent.exe --rail-exec [--workdir <dir>] [--file <path> | --exe <path>] [--args <args>] [--pipe <name>] [--grace-seconds <n>]");
+    }
+}
+
+internal sealed record GuestAgentOptions(
+    bool ConsoleMode,
+    bool ShowHelp,
+    int? ControlListenPort,
+    int? RdpListenPort,
+    int RdpTargetPort,
+    string? RailTrackerPipeName,
+    RailExecOptions? RailExec)
+{
+    public static GuestAgentOptions Parse(string[] args)
+    {
+        bool consoleMode = false;
+        bool showHelp = false;
+        bool railExecMode = false;
+        int? controlListenPort = null;
+        int? rdpListenPort = null;
+        int rdpTargetPort = GuestRdpBridge.DefaultRdpPort;
+        string? railTrackerPipeName = null;
+        string? railExe = null;
+        string? railFile = null;
+        string? railWorkDir = null;
+        string? railArgs = null;
+        int railGraceSeconds = 30;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            if (TryConsumeOptionValue(args, ref i, "--workdir", out string? workDirValue))
+            {
+                railWorkDir = workDirValue;
+                continue;
+            }
+
+            if (TryConsumeOptionValue(args, ref i, "--exe", out string? exeValue))
+            {
+                railExe = exeValue;
+                continue;
+            }
+
+            if (TryConsumeOptionValue(args, ref i, "--file", out string? fileValue))
+            {
+                railFile = fileValue;
+                continue;
+            }
+
+            if (TryConsumeOptionValue(args, ref i, "--args", out string? argsValue))
+            {
+                railArgs = argsValue;
+                continue;
+            }
+
+            if (TryConsumeOptionValue(args, ref i, "--pipe", out string? pipeValue))
+            {
+                railTrackerPipeName = pipeValue;
+                continue;
+            }
+
+            if (TryConsumeOptionValue(args, ref i, "--grace-seconds", out string? graceValue))
+            {
+                if (!int.TryParse(graceValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedGrace)
+                    || parsedGrace < 0)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(args),
+                        graceValue,
+                        $"Invalid grace period '{graceValue}' specified for '--grace-seconds'.");
+                }
+
+                railGraceSeconds = parsedGrace;
+                continue;
+            }
+
+            switch (arg)
+            {
+                case "--rail-exec":
+                    railExecMode = true;
+                    break;
+                case "--console":
+                    consoleMode = true;
+                    break;
+                case "-h" or "--help" or "help":
+                    showHelp = true;
+                    break;
+                case "--control-port" when i + 1 < args.Length:
+                    controlListenPort = ParsePort(args[++i], "--control-port", allowZero: true);
+                    break;
+                case "--rdp-listen-port" when i + 1 < args.Length:
+                    rdpListenPort = ParsePort(args[++i], "--rdp-listen-port", allowZero: true);
+                    break;
+                case "--rdp-target-port" when i + 1 < args.Length:
+                    rdpTargetPort = ParsePort(args[++i], "--rdp-target-port", allowZero: false);
+                    break;
+            }
+        }
+
+        RailExecOptions? railExec = railExecMode
+            ? new RailExecOptions(
+                ExecutablePath: railExe,
+                FilePath: railFile,
+                WorkingDirectory: railWorkDir,
+                Arguments: railArgs,
+                PipeName: string.IsNullOrWhiteSpace(railTrackerPipeName)
+                    ? SandvisorConstants.GuestRailTrackerPipeName
+                    : railTrackerPipeName,
+                GracePeriodSeconds: railGraceSeconds)
+            : null;
+
+        return new GuestAgentOptions(
+            ConsoleMode: consoleMode,
+            ShowHelp: showHelp,
+            ControlListenPort: controlListenPort,
+            RdpListenPort: rdpListenPort,
+            RdpTargetPort: rdpTargetPort,
+            RailTrackerPipeName: railTrackerPipeName,
+            RailExec: railExec);
+    }
+
+    private static bool TryConsumeOptionValue(
+        string[] args,
+        ref int index,
+        string optionName,
+        out string? value)
+    {
+        string current = args[index];
+        if (string.Equals(current, optionName, StringComparison.OrdinalIgnoreCase))
+        {
+            if (index + 1 < args.Length)
+            {
+                value = args[++index];
+                return true;
+            }
+
+            value = null;
+            return true;
+        }
+
+        string prefix = optionName + "=";
+        if (current.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            value = current[prefix.Length..];
+            return true;
+        }
+
+        value = null;
+        return false;
+    }
+
+    private static int ParsePort(string rawValue, string flagName, bool allowZero)
+    {
+        if (!int.TryParse(rawValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
+            || parsed > ushort.MaxValue
+            || (allowZero ? parsed < 0 : parsed <= 0))
+        {
+            throw new ArgumentOutOfRangeException(
+                flagName,
+                rawValue,
+                $"Invalid port '{rawValue}' specified for '{flagName}'.");
+        }
+
+        return parsed;
+    }
+}
+
+internal sealed class GuestAgentHostedService : IHostedService
+{
+    private readonly GuestRdpBridge _rdpBridge;
+    private readonly GuestControlServer _controlServer;
+    private readonly Plan9MountManager _mountManager;
+    private readonly KernelTelemetryCollector _telemetryCollector;
+    private readonly GuestAgentOptions _options;
+    private readonly ILogger<GuestAgentHostedService> _logger;
+
+    public GuestAgentHostedService(
+        GuestRdpBridge rdpBridge,
+        GuestControlServer controlServer,
+        Plan9MountManager mountManager,
+        KernelTelemetryCollector telemetryCollector,
+        GuestAgentOptions options,
+        ILogger<GuestAgentHostedService> logger)
+    {
+        _rdpBridge = rdpBridge;
+        _controlServer = controlServer;
+        _mountManager = mountManager;
+        _telemetryCollector = telemetryCollector;
+        _options = options;
+        _logger = logger;
+    }
+
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        GuestAgentHostLog.Starting(_logger, GuestControlServer.AgentVersion, _options.ConsoleMode);
+
+        bool rdpStarted = false;
+        try
+        {
+            _rdpBridge.Start();
+            rdpStarted = true;
+            _controlServer.Start();
+            GuestAgentHostLog.Started(_logger);
+        }
+        catch
+        {
+            if (rdpStarted)
+            {
+                await _rdpBridge.DisposeAsync().ConfigureAwait(false);
+            }
+
+            throw;
+        }
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        GuestAgentHostLog.Stopping(_logger);
+
+        await _controlServer.DisposeAsync().ConfigureAwait(false);
+        await _rdpBridge.DisposeAsync().ConfigureAwait(false);
+        await _mountManager.DisposeAsync().ConfigureAwait(false);
+        _telemetryCollector.Dispose();
+
+        GuestAgentHostLog.Stopped(_logger);
+    }
+}
+
+internal static partial class GuestAgentHostLog
+{
+    [LoggerMessage(
+        EventId = 4001,
+        Level = LogLevel.Information,
+        Message = "Starting Sandvisor.GuestAgent v{Version} (ConsoleMode={ConsoleMode}).")]
+    internal static partial void Starting(ILogger logger, string version, bool consoleMode);
+
+    [LoggerMessage(
+        EventId = 4002,
+        Level = LogLevel.Information,
+        Message = "Sandvisor.GuestAgent started successfully.")]
+    internal static partial void Started(ILogger logger);
+
+    [LoggerMessage(
+        EventId = 4003,
+        Level = LogLevel.Information,
+        Message = "Stopping Sandvisor.GuestAgent.")]
+    internal static partial void Stopping(ILogger logger);
+
+    [LoggerMessage(
+        EventId = 4004,
+        Level = LogLevel.Information,
+        Message = "Sandvisor.GuestAgent stopped.")]
+    internal static partial void Stopped(ILogger logger);
+}

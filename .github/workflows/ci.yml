@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Classify Changed Paths
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          CODE_REGEX='^(src/|tests/|scripts/|Sandvisor\.slnx$|Directory\.Build\.props$|Directory\.Packages\.props$|\.editorconfig$|\.github/workflows/ci\.yml$)'
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BASE_SHA=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          fi
+
+          if [ -z "$BASE_SHA" ] || [[ "$BASE_SHA" =~ ^0+$ ]] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            echo "Base commit unavailable (initial or force push); running full build and regression suite."
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED_FILES=$(git diff --name-only "$BASE_SHA" HEAD)
+          echo "Changed files:"
+          echo "$CHANGED_FILES"
+
+          if echo "$CHANGED_FILES" | grep -Eq "$CODE_REGEX"; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Docs/governance-only change detected; skipping build and tests."
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-and-test:
+    name: Build & Regression Tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Cache NuGet Packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-win-${{ hashFiles('**/*.csproj', 'Directory.Build.props', 'Directory.Packages.props') }}
+          restore-keys: |
+            nuget-win-
+
+      - name: Restore
+        run: dotnet restore Sandvisor.slnx --nologo
+
+      - name: Build (Release, Warnings as Errors)
+        run: dotnet build Sandvisor.slnx -c Release --no-restore -p:TreatWarningsAsErrors=true --nologo
+
+      - name: Run Integration & Headless UI Regression Suite
+        run: >
+          dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj
+          -c Release
+          --no-build
+          --filter "Category!=PrivilegedHyperV"
+          --logger "trx;LogFileName=sandvisor-ci.trx"
+          --results-directory TestResults
+          --nologo
+
+      - name: Upload Test Results on Failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results
+          path: TestResults/**/*.trx
+          retention-days: 7
+
+  aot-smoke:
+    name: Native AOT Publish Smoke
+    needs: build-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Cache NuGet Packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-win-${{ hashFiles('**/*.csproj', 'Directory.Build.props', 'Directory.Packages.props') }}
+          restore-keys: |
+            nuget-win-
+
+      - name: Native AOT Publish (GuestAgent & CLI)
+        shell: pwsh
+        run: |
+          dotnet publish src/Sandvisor.GuestAgent/Sandvisor.GuestAgent.csproj -c Release -r win-x64 -o artifacts/aot-smoke/guest --nologo
+          dotnet publish src/Sandvisor.Cli/Sandvisor.Cli.csproj -c Release -r win-x64 -o artifacts/aot-smoke/cli --nologo
+
+  ci-gate:
+    name: ci-gate
+    needs: [changes, build-and-test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate Regression Gate
+        run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "Change detection failed."
+            exit 1
+          fi
+          if [ "${{ needs.build-and-test.result }}" != "success" ] && [ "${{ needs.build-and-test.result }}" != "skipped" ]; then
+            echo "Build and regression tests failed (${{ needs.build-and-test.result }})."
+            exit 1
+          fi
+          echo "CI gate passed (build-and-test: ${{ needs.build-and-test.result }})."

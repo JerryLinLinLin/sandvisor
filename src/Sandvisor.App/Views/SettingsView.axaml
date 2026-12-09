@@ -1,0 +1,651 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:conv="clr-namespace:Sandvisor.App.Converters"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.SettingsView"
+             x:DataType="vm:SettingsViewModel">
+
+  <UserControl.Resources>
+    <conv:HexColorToBrushConverter x:Key="HexToBrush" />
+  </UserControl.Resources>
+
+  <StackPanel Spacing="0">
+    <!-- SECTION 1: GENERAL & APPEARANCE -->
+    <TextBlock Classes="SettingsSectionHeader First"
+               Text="{Binding SettingsSectionGeneral, Source={x:Static loc:Loc.Instance}}" />
+
+    <Border Classes="FlatListHeader">
+      <StackPanel Spacing="0">
+        <!-- Display Language -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Classes="PropKey"
+                       Text="{Binding SettingsLanguage, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <ComboBox Grid.Column="1"
+                      Classes="SelectField"
+                      Width="210"
+                      ItemsSource="{Binding LanguageOptions}"
+                      SelectedItem="{Binding SelectedLanguageOption}">
+              <ComboBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:LanguageOptionItem">
+                  <TextBlock Text="{Binding Label}" />
+                </DataTemplate>
+              </ComboBox.ItemTemplate>
+            </ComboBox>
+          </Grid>
+        </Border>
+
+        <!-- Appearance (System | Light | Dark) -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Classes="PropKey"
+                       Text="{Binding SettingsAppearanceLabel, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <Border Grid.Column="1" Classes="SegTrack">
+              <StackPanel Orientation="Horizontal" Spacing="2">
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsThemeSystem}"
+                        Command="{Binding SetThemeSystemCommand}"
+                        Content="{Binding SettingsThemeSystem, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsThemeLight}"
+                        Command="{Binding SetThemeLightCommand}"
+                        Content="{Binding SettingsThemeLight, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsThemeDark}"
+                        Command="{Binding SetThemeDarkCommand}"
+                        Content="{Binding SettingsThemeDark, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+            </Border>
+          </Grid>
+        </Border>
+
+        <!-- Notification Position -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Classes="PropKey"
+                       Text="{Binding SettingsToastPositionLabel, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <ComboBox Grid.Column="1"
+                      Classes="SelectField"
+                      Width="210"
+                      ItemsSource="{Binding ToastPositionOptions}"
+                      SelectedItem="{Binding SelectedToastPositionOption}">
+              <ComboBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:ToastPositionOptionItem">
+                  <TextBlock Text="{Binding Label}" />
+                </DataTemplate>
+              </ComboBox.ItemTemplate>
+            </ComboBox>
+          </Grid>
+        </Border>
+
+        <!-- UI Animations -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+              <TextBlock Classes="PropKey"
+                         Text="{Binding SettingsAnimationsLabel, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <TextBlock Classes="PropSub"
+                         Text="{Binding SettingsAnimationsSub, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <ToggleButton Grid.Column="1"
+                          Classes="FlatToggle"
+                          IsChecked="{Binding EnableAnimations}" />
+          </Grid>
+        </Border>
+
+        <!-- Explorer Context Menu (Single Clean Enable/Disable Switch) -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+              <TextBlock Classes="PropKey"
+                         Text="{Binding SettingsExplorerMenuLabel, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <TextBlock Classes="PropSub" Text="{Binding ClassicMenuSubtitle}" />
+            </StackPanel>
+            <ToggleButton Grid.Column="1"
+                          Classes="FlatToggle"
+                          IsChecked="{Binding IsClassicContextMenuInstalled}" />
+          </Grid>
+        </Border>
+      </StackPanel>
+    </Border>
+
+    <!-- SECTION 2: SANDBOX DEFAULTS -->
+    <TextBlock Classes="SettingsSectionHeader"
+               Text="{Binding SettingsSectionSandboxDefaults, Source={x:Static loc:Loc.Instance}}" />
+
+    <Border Classes="FlatListHeader">
+      <StackPanel Spacing="0">
+        <!-- Default Lifecycle -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <TextBlock Classes="PropKey"
+                         Text="{Binding SettingsDefaultLifecycleLabel, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <controls:InfoTip Tip="{Binding TipHomeLifecycle, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <Border Grid.Column="1" Classes="SegTrack">
+              <StackPanel Orientation="Horizontal" Spacing="2">
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsDefaultAutoClean}"
+                        Command="{Binding SetDefaultLifecycleEphemeralCommand}"
+                        Content="{Binding HomePrefAutoClean, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsDefaultKeepData}"
+                        Command="{Binding SetDefaultLifecyclePersistentCommand}"
+                        Content="{Binding HomePrefKeepData, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+            </Border>
+          </Grid>
+        </Border>
+
+        <!-- Default Network -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <TextBlock Classes="PropKey"
+                         Text="{Binding SettingsDefaultNetworkLabel, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <controls:InfoTip Tip="{Binding TipHomeNetwork, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <Border Grid.Column="1" Classes="SegTrack">
+              <StackPanel Orientation="Horizontal" Spacing="2">
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsDefaultNetOffline}"
+                        Command="{Binding SetDefaultNetworkOfflineCommand}"
+                        Content="{Binding HomePrefOffline, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsDefaultNetInternet}"
+                        Command="{Binding SetDefaultNetworkInternetCommand}"
+                        Content="{Binding HomePrefInternetOnly, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsDefaultNetNat}"
+                        Command="{Binding SetDefaultNetworkCustomCommand}"
+                        Content="{Binding DefaultCustomNetworkButtonLabel}" />
+              </StackPanel>
+            </Border>
+          </Grid>
+        </Border>
+
+        <!-- Default Template -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Classes="PropKey"
+                       Text="{Binding SettingsDefaultTemplateLabel, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <ComboBox Grid.Column="1"
+                      Classes="SelectField"
+                      Width="210"
+                      ItemsSource="{Binding TemplateOptions}"
+                      SelectedItem="{Binding DefaultTemplateOption}">
+              <ComboBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:TemplateOptionItem">
+                  <TextBlock Text="{Binding DisplayName}" />
+                </DataTemplate>
+              </ComboBox.ItemTemplate>
+            </ComboBox>
+          </Grid>
+        </Border>
+
+        <!-- Default Drop Location -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+              <TextBlock Classes="PropKey"
+                         Text="{Binding SettingsDefaultDropLocationLabel, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <TextBlock Classes="PropSub"
+                         Text="{Binding SettingsDefaultDropLocationSub, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <Border Grid.Column="1" Classes="SegTrack" VerticalAlignment="Center">
+              <StackPanel Orientation="Horizontal" Spacing="2">
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsDropLocationDownloads}"
+                        Command="{Binding SetDropLocationDownloadsCommand}"
+                        Content="{Binding SettingsDropLocationDownloads, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsDropLocationDesktop}"
+                        Command="{Binding SetDropLocationDesktopCommand}"
+                        Content="{Binding SettingsDropLocationDesktop, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+            </Border>
+          </Grid>
+        </Border>
+
+        <!-- Default CPU & Memory -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Classes="PropKey"
+                       Text="{Binding SettingsDefaultResourcesLabel, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+              <ComboBox Classes="SelectField"
+                        Width="104"
+                        ItemsSource="{Binding CpuOptions}"
+                        SelectedItem="{Binding SelectedCpuOption}">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:CpuOptionItem">
+                    <TextBlock Text="{Binding Label}" />
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+              <ComboBox Classes="SelectField"
+                        Width="124"
+                        ItemsSource="{Binding MemoryGbOptions}"
+                        SelectedItem="{Binding SelectedMemoryGbOption}">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:MemoryGbOptionItem">
+                    <TextBlock Text="{Binding Label}" />
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- Default GPU Acceleration -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Classes="PropKey"
+                       Text="{Binding SettingsDefaultGpuLabel, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <ToggleButton Grid.Column="1"
+                          Classes="FlatToggle"
+                          IsChecked="{Binding DefaultGpuEnabled}" />
+          </Grid>
+        </Border>
+
+        <!-- Default Clipboard Policy -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Classes="PropKey"
+                       Text="{Binding SettingsDefaultClipboardLabel, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <ComboBox Grid.Column="1"
+                      Classes="SelectField"
+                      Width="210"
+                      ItemsSource="{Binding ClipboardOptions}"
+                      SelectedItem="{Binding SelectedDefaultClipboard}">
+              <ComboBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:ClipboardOptionItem">
+                  <TextBlock Text="{Binding Label}" />
+                </DataTemplate>
+              </ComboBox.ItemTemplate>
+            </ComboBox>
+          </Grid>
+        </Border>
+
+        <!-- Default Border Color -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Classes="PropKey"
+                       Text="{Binding SettingsDefaultBorderColorLabel, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <ItemsControl Grid.Column="1" ItemsSource="{Binding BorderColorSwatches}">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <StackPanel Orientation="Horizontal" Spacing="6" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:ColorSwatchItem">
+                  <Button Classes="SwatchBtn"
+                          Classes.Selected="{Binding IsSelected}"
+                          Command="{Binding $parent[UserControl].((vm:SettingsViewModel)DataContext).SelectBorderColorCommand}"
+                          CommandParameter="{Binding}">
+                    <Ellipse Width="16"
+                             Height="16"
+                             Fill="{Binding Hex, Converter={StaticResource HexToBrush}}" />
+                  </Button>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Grid>
+        </Border>
+
+        <!-- Exit Grace Period -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <TextBlock Classes="PropKey"
+                         Text="{Binding SettingsGracePeriodLabel, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <controls:InfoTip Tip="{Binding TipSettingsGracePeriod, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+              <Slider Classes="FlatSlider"
+                      Minimum="10"
+                      Maximum="300"
+                      TickFrequency="10"
+                      IsSnapToTickEnabled="True"
+                      Value="{Binding ProcessExitGracePeriodSeconds}" />
+              <TextBlock Text="{Binding GracePeriodDisplay}"
+                         MinWidth="68"
+                         TextAlignment="Right"
+                         FontSize="13"
+                         FontWeight="Medium"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+          </Grid>
+        </Border>
+      </StackPanel>
+    </Border>
+
+    <!-- SECTION 2B: TEMPLATE EDITOR DEFAULTS -->
+    <StackPanel Orientation="Horizontal" Spacing="6" Margin="2,32,0,10">
+      <TextBlock Classes="SettingsSectionHeader"
+                 Margin="0"
+                 VerticalAlignment="Center"
+                 Text="{Binding SettingsSectionTemplateDefaults, Source={x:Static loc:Loc.Instance}}" />
+      <controls:InfoTip Tip="{Binding TipSettingsTemplateDefaults, Source={x:Static loc:Loc.Instance}}" />
+    </StackPanel>
+
+    <Border Classes="FlatListHeader">
+      <StackPanel Spacing="0">
+        <!-- Template Default CPU & Memory -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Classes="PropKey"
+                       Text="{Binding SettingsDefaultResourcesLabel, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+              <ComboBox Classes="SelectField"
+                        Width="104"
+                        ItemsSource="{Binding CpuOptions}"
+                        SelectedItem="{Binding TemplateCpuOption}">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:CpuOptionItem">
+                    <TextBlock Text="{Binding Label}" />
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+              <ComboBox Classes="SelectField"
+                        Width="124"
+                        ItemsSource="{Binding MemoryGbOptions}"
+                        SelectedItem="{Binding TemplateMemoryGbOption}">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:MemoryGbOptionItem">
+                    <TextBlock Text="{Binding Label}" />
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- Template Default GPU Acceleration -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Classes="PropKey"
+                       Text="{Binding SettingsDefaultGpuLabel, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <ToggleButton Grid.Column="1"
+                          Classes="FlatToggle"
+                          IsChecked="{Binding TemplateGpuEnabled}" />
+          </Grid>
+        </Border>
+
+        <!-- Template Default Network -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Classes="PropKey"
+                       Text="{Binding SettingsDefaultNetworkLabel, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <Border Grid.Column="1" Classes="SegTrack">
+              <StackPanel Orientation="Horizontal" Spacing="2">
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsTemplateNetOffline}"
+                        Command="{Binding SetTemplateNetworkOfflineCommand}"
+                        Content="{Binding HomePrefOffline, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsTemplateNetInternet}"
+                        Command="{Binding SetTemplateNetworkInternetCommand}"
+                        Content="{Binding HomePrefInternetOnly, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsTemplateNetNat}"
+                        Command="{Binding SetTemplateNetworkCustomCommand}"
+                        Content="{Binding TemplateCustomNetworkButtonLabel}" />
+              </StackPanel>
+            </Border>
+          </Grid>
+        </Border>
+
+        <!-- Template Default Clipboard -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Classes="PropKey"
+                       Text="{Binding SettingsDefaultClipboardLabel, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <ComboBox Grid.Column="1"
+                      Classes="SelectField"
+                      Width="210"
+                      ItemsSource="{Binding ClipboardOptions}"
+                      SelectedItem="{Binding SelectedTemplateClipboard}">
+              <ComboBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:ClipboardOptionItem">
+                  <TextBlock Text="{Binding Label}" />
+                </DataTemplate>
+              </ComboBox.ItemTemplate>
+            </ComboBox>
+          </Grid>
+        </Border>
+      </StackPanel>
+    </Border>
+
+    <!-- SECTION 2C: BEHAVIOR ANALYSIS -->
+    <TextBlock Classes="SettingsSectionHeader"
+               Text="{Binding SettingsSectionBehaviorAnalysis, Source={x:Static loc:Loc.Instance}}" />
+
+    <Border Classes="FlatListHeader">
+      <StackPanel Spacing="0">
+        <!-- Enable Behavior Monitoring -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <TextBlock Classes="PropKey"
+                         Text="{Binding SettingsEnableBehaviorMonitoringLabel, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <controls:InfoTip Tip="{Binding TipSettingsBehaviorMonitoring, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <ToggleButton x:Name="EnableBehaviorMonitoringToggle"
+                          Grid.Column="1"
+                          Classes="FlatToggle"
+                          IsChecked="{Binding EnableBehaviorMonitoring}" />
+          </Grid>
+        </Border>
+
+        <!-- Max Trace Storage per Sandbox -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <TextBlock Classes="PropKey"
+                         Text="{Binding SettingsMaxTelemetryStorageLabel, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <controls:InfoTip Tip="{Binding TipSettingsMaxTelemetryStorage, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <ComboBox x:Name="MaxTelemetryStorageComboBox"
+                      Grid.Column="1"
+                      Classes="SelectField"
+                      Width="210"
+                      ItemsSource="{Binding TelemetryStorageQuotaOptions}"
+                      SelectedItem="{Binding SelectedMaxTelemetryStorage}">
+              <ComboBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:TelemetryStorageQuotaOptionItem">
+                  <TextBlock Text="{Binding Label}" />
+                </DataTemplate>
+              </ComboBox.ItemTemplate>
+            </ComboBox>
+          </Grid>
+        </Border>
+      </StackPanel>
+    </Border>
+
+    <!-- SECTION 3: VIRTUALIZATION & STORAGE -->
+    <TextBlock Classes="SettingsSectionHeader"
+               Text="{Binding SettingsSectionSystem, Source={x:Static loc:Loc.Instance}}" />
+
+    <Border Classes="FlatListHeader">
+      <StackPanel Spacing="0">
+        <!-- Warm Standby -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <TextBlock Classes="PropKey"
+                         Text="{Binding SettingsWarmStandby, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <controls:InfoTip Tip="{Binding TipSettingsWarmStandby, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <ToggleButton Grid.Column="1"
+                          Classes="FlatToggle"
+                          IsChecked="{Binding EnableWarmStandby}" />
+          </Grid>
+        </Border>
+
+        <!-- Storage Location -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+              <StackPanel Orientation="Horizontal" Spacing="6">
+                <TextBlock Classes="PropKey"
+                           Text="{Binding SettingsStorageLocationLabel, Source={x:Static loc:Loc.Instance}}"
+                           VerticalAlignment="Center" />
+                <controls:InfoTip Tip="{Binding TipSettingsDataRoot, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+              <TextBlock Classes="PropSub" Text="{Binding DataRootPath}" />
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <Button Classes="IconBtn Bordered"
+                      Command="{Binding OpenDataFolderCommand}"
+                      ToolTip.Tip="{Binding SettingsOpenDataFolderTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Folder" IconSize="15" />
+              </Button>
+              <Button Classes="BtnSecondary"
+                      Click="OnBrowseDataRootClick"
+                      Content="{Binding SettingsChangeFolderTooltip, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- Background Service Status -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Classes="PropKey"
+                       Text="{Binding SettingsServiceStatusLabel, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+              <Ellipse Classes="StatusDot"
+                       Classes.On="{Binding IsServiceConnected}"
+                       Classes.Danger="{Binding IsServiceDisconnected}" />
+              <TextBlock Text="{Binding ServiceStatusText}"
+                         FontSize="13"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+          </Grid>
+        </Border>
+      </StackPanel>
+    </Border>
+
+    <!-- SECTION 4: LOGGING & DIAGNOSTICS -->
+    <TextBlock Classes="SettingsSectionHeader"
+               Text="{Binding SettingsSectionDiagnostics, Source={x:Static loc:Loc.Instance}}" />
+
+    <Border Classes="FlatListHeader">
+      <StackPanel Spacing="0">
+        <!-- Log Level -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+              <TextBlock Classes="PropKey"
+                         Text="{Binding SettingsLogLevelLabel, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <TextBlock Classes="PropSub"
+                         Text="{Binding SettingsLogLevelSub, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <Border Grid.Column="1" Classes="SegTrack" VerticalAlignment="Center">
+              <StackPanel Orientation="Horizontal" Spacing="2">
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsLogLevelStandard}"
+                        Command="{Binding SetLogLevelStandardCommand}"
+                        Content="{Binding SettingsLogLevelStandard, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsLogLevelDebug}"
+                        Command="{Binding SetLogLevelDebugCommand}"
+                        Content="{Binding SettingsLogLevelDebug, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+            </Border>
+          </Grid>
+        </Border>
+
+        <!-- Diagnostic Bundle Export -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+              <TextBlock Classes="PropKey"
+                         Text="{Binding SettingsDiagnosticsBundleLabel, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <TextBlock Classes="PropSub"
+                         Text="{Binding SettingsDiagnosticsBundleSub, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <Button Grid.Column="1"
+                    Classes="BtnSecondary"
+                    VerticalAlignment="Center"
+                    IsEnabled="{Binding CanExportDiagnostics}"
+                    Command="{Binding ExportDiagnosticsCommand}"
+                    Content="{Binding SettingsExportDiagnosticsButton, Source={x:Static loc:Loc.Instance}}" />
+          </Grid>
+        </Border>
+      </StackPanel>
+    </Border>
+
+    <!-- SECTION 5: ABOUT -->
+    <TextBlock Classes="SettingsSectionHeader"
+               Text="{Binding SettingsSectionAbout, Source={x:Static loc:Loc.Instance}}" />
+
+    <Border Classes="FlatListHeader">
+      <Border Classes="PropRow">
+        <Grid ColumnDefinitions="*,Auto">
+          <StackPanel Grid.Column="0"
+                      Orientation="Horizontal"
+                      Spacing="12"
+                      VerticalAlignment="Center">
+            <controls:BrandLogo Width="30" Height="30" VerticalAlignment="Center" />
+            <StackPanel Spacing="2" VerticalAlignment="Center">
+              <TextBlock Text="{Binding AppTitle, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="14"
+                         FontWeight="SemiBold" />
+              <TextBlock Classes="PropSub"
+                         Text="{Binding SettingsAboutDescription, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+          </StackPanel>
+          <TextBlock Grid.Column="1"
+                     Text="{Binding AppVersionDisplay}"
+                     FontFamily="{StaticResource MonoFontFamily}"
+                     FontSize="12.5"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     VerticalAlignment="Center" />
+        </Grid>
+      </Border>
+    </Border>
+  </StackPanel>
+</UserControl>

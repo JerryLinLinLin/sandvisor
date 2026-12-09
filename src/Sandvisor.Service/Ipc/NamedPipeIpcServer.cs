@@ -1,0 +1,358 @@
+using System.Collections.Concurrent;
+using System.ComponentModel;
+using System.IO.Pipes;
+using System.Security.Principal;
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
+using Sandvisor.Service.Orchestration;
+
+namespace Sandvisor.Service.Ipc;
+
+public sealed partial class NamedPipeIpcServer : IAsyncDisposable
+{
+    private readonly Func<IpcRequest, CallerIdentityInfo, CancellationToken, Task<IpcResponse>> _requestHandler;
+    private readonly SecurityIdentifier? _allowedUserSid;
+    private readonly ILogger<NamedPipeIpcServer> _logger;
+    private readonly CancellationTokenSource _shutdownCts = new();
+    private readonly ConcurrentDictionary<long, Task> _activeClients = new();
+
+    private Task? _acceptLoopTask;
+    private long _nextClientId;
+    private int _started;
+    private int _stopped;
+    private int _disposed;
+
+    public NamedPipeIpcServer(
+        SandboxOrchestrator orchestrator,
+        string pipeName = SandvisorConstants.PipeName,
+        SecurityIdentifier? allowedUserSid = null,
+        ILogger<NamedPipeIpcServer>? logger = null)
+        : this(
+            orchestrator is null
+                ? throw new ArgumentNullException(nameof(orchestrator))
+                : orchestrator.HandleRequestAsync,
+            pipeName,
+            allowedUserSid,
+            logger)
+    {
+    }
+
+    public NamedPipeIpcServer(
+        Func<IpcRequest, CallerIdentityInfo, CancellationToken, Task<IpcResponse>> requestHandler,
+        string pipeName = SandvisorConstants.PipeName,
+        SecurityIdentifier? allowedUserSid = null,
+        ILogger<NamedPipeIpcServer>? logger = null)
+    {
+        ArgumentNullException.ThrowIfNull(requestHandler);
+        ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
+
+        _requestHandler = requestHandler;
+        PipeName = pipeName.Trim();
+        _allowedUserSid = allowedUserSid;
+        _logger = logger ?? NullLogger<NamedPipeIpcServer>.Instance;
+    }
+
+    public string PipeName { get; }
+
+    public bool IsRunning =>
+        Volatile.Read(ref _started) != 0
+        && Volatile.Read(ref _stopped) == 0
+        && Volatile.Read(ref _disposed) == 0;
+
+    public int ActiveClientCount => _activeClients.Count;
+
+    public void Start()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        if (Interlocked.CompareExchange(ref _started, 1, 0) != 0)
+        {
+            throw new InvalidOperationException("NamedPipeIpcServer has already been started.");
+        }
+
+        // Create the first server pipe synchronously so clients can connect immediately after Start() returns.
+        NamedPipeServerStream initialPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+            PipeName,
+            _allowedUserSid);
+
+        try
+        {
+            LogServerStarted(_logger, PipeName);
+            _acceptLoopTask = Task.Run(
+                () => AcceptLoopAsync(initialPipe, _shutdownCts.Token),
+                CancellationToken.None);
+        }
+        catch
+        {
+            initialPipe.Dispose();
+            Volatile.Write(ref _started, 0);
+            throw;
+        }
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken = default)
+    {
+        if (Interlocked.Exchange(ref _stopped, 1) != 0)
+        {
+            return;
+        }
+
+        LogServerStopping(_logger, PipeName);
+        await _shutdownCts.CancelAsync().ConfigureAwait(false);
+
+        if (_acceptLoopTask is not null)
+        {
+            try
+            {
+                await _acceptLoopTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected during shutdown or caller timeout.
+            }
+        }
+
+        Task[] clientTasks = [.. _activeClients.Values];
+        if (clientTasks.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(clientTasks).WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Caller stop timeout elapsed while waiting for in-flight clients.
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        await StopAsync(CancellationToken.None).ConfigureAwait(false);
+        _shutdownCts.Dispose();
+    }
+
+    private async Task AcceptLoopAsync(
+        NamedPipeServerStream? initialPipe,
+        CancellationToken cancellationToken)
+    {
+        NamedPipeServerStream? pendingPipe = initialPipe;
+
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                NamedPipeServerStream serverPipe = pendingPipe
+                    ?? PipeSecurityHelper.CreateAuthenticatedServerPipe(PipeName, _allowedUserSid);
+                pendingPipe = null;
+
+                bool handoffSucceeded = false;
+                try
+                {
+                    await serverPipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
+
+                    long clientId = Interlocked.Increment(ref _nextClientId);
+                    Task clientTask = Task.Run(
+                        () => HandleClientConnectionAsync(clientId, serverPipe, cancellationToken),
+                        CancellationToken.None);
+
+                    handoffSucceeded = true;
+
+                    if (!clientTask.IsCompleted)
+                    {
+                        _activeClients[clientId] = clientTask;
+                        if (clientTask.IsCompleted)
+                        {
+                            _activeClients.TryRemove(clientId, out _);
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (IOException ex)
+                {
+                    LogAcceptIoError(_logger, PipeName, ex);
+                }
+                finally
+                {
+                    if (!handoffSucceeded)
+                    {
+                        await serverPipe.DisposeAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (pendingPipe is not null)
+            {
+                await pendingPipe.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task HandleClientConnectionAsync(
+        long clientId,
+        NamedPipeServerStream pipe,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using (pipe.ConfigureAwait(false))
+            {
+                CallerIdentityInfo caller;
+                try
+                {
+                    caller = PipeSecurityHelper.VerifyClientCaller(pipe, _allowedUserSid);
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    LogClientRejected(_logger, ex);
+                    return;
+                }
+                catch (Win32Exception ex)
+                {
+                    LogClientIdentityError(_logger, ex);
+                    return;
+                }
+
+                while (!cancellationToken.IsCancellationRequested && pipe.IsConnected)
+                {
+                    IpcRequest? request;
+                    try
+                    {
+                        request = await IpcFraming.ReceiveAsync(
+                            pipe,
+                            SandvisorIpcJsonContext.Default.IpcRequest,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (EndOfStreamException)
+                    {
+                        break;
+                    }
+                    catch (IOException)
+                    {
+                        break;
+                    }
+                    catch (InvalidDataException ex)
+                    {
+                        LogMalformedFrame(_logger, caller.ProcessId, ex);
+                        break;
+                    }
+                    catch (JsonException ex)
+                    {
+                        LogMalformedFrame(_logger, caller.ProcessId, ex);
+                        break;
+                    }
+
+                    if (request is null)
+                    {
+                        break;
+                    }
+
+                    IpcResponse response;
+                    try
+                    {
+                        response = await _requestHandler(request, caller, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        LogDispatchError(_logger, request.Command, caller.ProcessId, ex);
+                        response = new IpcResponse(
+                            RequestId: string.IsNullOrWhiteSpace(request.RequestId)
+                                ? Guid.NewGuid().ToString("N")
+                                : request.RequestId,
+                            Success: false,
+                            ErrorMessage: ex.Message);
+                    }
+
+                    try
+                    {
+                        await IpcFraming.SendAsync(
+                            pipe,
+                            response,
+                            SandvisorIpcJsonContext.Default.IpcResponse,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (IOException)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected during server shutdown.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Expected when client disconnects abruptly.
+        }
+        finally
+        {
+            _activeClients.TryRemove(clientId, out _);
+        }
+    }
+
+    [LoggerMessage(
+        EventId = 3001,
+        Level = LogLevel.Information,
+        Message = "Sandvisor IPC server listening on named pipe '{PipeName}'.")]
+    private static partial void LogServerStarted(ILogger logger, string pipeName);
+
+    [LoggerMessage(
+        EventId = 3002,
+        Level = LogLevel.Information,
+        Message = "Stopping Sandvisor IPC server on named pipe '{PipeName}'.")]
+    private static partial void LogServerStopping(ILogger logger, string pipeName);
+
+    [LoggerMessage(
+        EventId = 3003,
+        Level = LogLevel.Warning,
+        Message = "I/O error while accepting connection on named pipe '{PipeName}'.")]
+    private static partial void LogAcceptIoError(ILogger logger, string pipeName, Exception exception);
+
+    [LoggerMessage(
+        EventId = 3004,
+        Level = LogLevel.Warning,
+        Message = "Rejected unauthorized named pipe client.")]
+    private static partial void LogClientRejected(ILogger logger, Exception exception);
+
+    [LoggerMessage(
+        EventId = 3005,
+        Level = LogLevel.Warning,
+        Message = "Unable to verify named pipe client process identity.")]
+    private static partial void LogClientIdentityError(ILogger logger, Exception exception);
+
+    [LoggerMessage(
+        EventId = 3006,
+        Level = LogLevel.Warning,
+        Message = "Received malformed IPC frame from client PID {ProcessId}.")]
+    private static partial void LogMalformedFrame(ILogger logger, int processId, Exception exception);
+
+    [LoggerMessage(
+        EventId = 3007,
+        Level = LogLevel.Error,
+        Message = "Unhandled exception while dispatching IPC command '{Command}' from PID {ProcessId}.")]
+    private static partial void LogDispatchError(ILogger logger, string command, int processId, Exception exception);
+}

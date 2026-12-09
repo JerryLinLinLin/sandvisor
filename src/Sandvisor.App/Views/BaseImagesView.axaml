@@ -1,0 +1,265 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.BaseImagesView"
+             x:DataType="vm:LibraryViewModel">
+
+  <StackPanel Spacing="14">
+    <!-- TOP HEADER ACTION (Matching TemplatesView) -->
+    <Grid ColumnDefinitions="*,Auto">
+      <TextBlock Grid.Column="0"
+                 FontSize="13"
+                 Foreground="{DynamicResource InkSecondaryBrush}"
+                 Text="{Binding LibraryBaseImagesHeaderDesc, Source={x:Static loc:Loc.Instance}}"
+                 TextWrapping="Wrap"
+                 Margin="0,0,16,0"
+                 VerticalAlignment="Center" />
+
+      <Button Grid.Column="1"
+              Classes="BtnSecondary"
+              IsVisible="{Binding HasBaseImages}"
+              Command="{Binding ToggleImportIsoPanelCommand}"
+              Content="{Binding LibraryImportIsoButton, Source={x:Static loc:Loc.Instance}}" />
+      <Button Grid.Column="1"
+              Classes="BtnPrimary"
+              IsVisible="{Binding HasNoBaseImages}"
+              Command="{Binding ToggleImportIsoPanelCommand}"
+              Content="{Binding LibraryImportIsoButton, Source={x:Static loc:Loc.Instance}}" />
+    </Grid>
+
+    <!-- Active Build Progress with Pulsing Dot & Progressive Step Checklist -->
+    <Border IsVisible="{Binding HasBuildProgress}"
+            Background="{DynamicResource SubtleBgBrush}"
+            BorderBrush="{DynamicResource LineBrush}"
+            BorderThickness="1"
+            CornerRadius="10"
+            Padding="16,14">
+      <StackPanel Spacing="10">
+        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+          <Panel Width="15" Height="15" VerticalAlignment="Center">
+            <Ellipse Classes="StatusPulseRing" IsVisible="{Binding IsBuilding}" />
+            <Ellipse Classes="StatusDot Blue" />
+          </Panel>
+          <TextBlock Text="{Binding BuildProgressStage}"
+                     FontSize="13.5"
+                     FontWeight="SemiBold"
+                     VerticalAlignment="Center" />
+        </StackPanel>
+        <ProgressBar Classes="FlatProgress"
+                     Minimum="0"
+                     Maximum="100"
+                     Value="{Binding BuildProgressPercent}" />
+
+        <ItemsControl ItemsSource="{Binding BuildSteps}"
+                      IsVisible="{Binding HasBuildSteps}"
+                      Margin="0,4,0,0">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <StackPanel Spacing="9" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:OnboardingBuildStepItem">
+              <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <Panel Width="16" Height="16" VerticalAlignment="Center">
+                  <controls:SvgIcon Kind="Check"
+                                    IconSize="14"
+                                    StrokeThickness="2.4"
+                                    Foreground="{DynamicResource DotOnBrush}"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    IsVisible="{Binding IsCompleted}" />
+                  <Panel Width="13"
+                         Height="13"
+                         HorizontalAlignment="Center"
+                         VerticalAlignment="Center"
+                         IsVisible="{Binding IsActive}">
+                    <Ellipse Width="13"
+                             Height="13"
+                             Stroke="{DynamicResource LineStrongBrush}"
+                             StrokeThickness="1.8" />
+                    <Arc Classes="OnboardingSpinner"
+                         Width="13"
+                         Height="13"
+                         StartAngle="0"
+                         SweepAngle="100"
+                         Stroke="{DynamicResource AccentTextBrush}"
+                         StrokeThickness="1.8"
+                         StrokeLineCap="Round" />
+                  </Panel>
+                </Panel>
+                <TextBlock Text="{Binding DisplayText}"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           VerticalAlignment="Center"
+                           IsVisible="{Binding IsCompleted}" />
+                <TextBlock Text="{Binding DisplayText}"
+                           FontSize="12.5"
+                           FontWeight="Medium"
+                           Foreground="{DynamicResource InkBrush}"
+                           VerticalAlignment="Center"
+                           IsVisible="{Binding IsActive}" />
+              </StackPanel>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </StackPanel>
+    </Border>
+
+    <!-- Installed Base OS Images 3-Column Aligned Hairline Table -->
+    <TextBlock Text="{Binding LibraryEmptyBaseImages, Source={x:Static loc:Loc.Instance}}"
+               FontSize="13"
+               Foreground="{DynamicResource InkMutedBrush}"
+               Padding="4,12"
+               IsVisible="{Binding HasNoBaseImages}" />
+
+    <StackPanel Spacing="0" IsVisible="{Binding HasBaseImages}">
+      <!-- 3-Column Table Header (Twin of TemplatesView) -->
+      <Border Padding="8,2,8,8"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <Grid ColumnDefinitions="*,16,224,16,96">
+          <TextBlock Grid.Column="0"
+                     Text="{Binding LibraryColName, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12"
+                     FontWeight="Medium"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     VerticalAlignment="Center" />
+          <TextBlock Grid.Column="2"
+                     Text="{Binding LibraryColStatus, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12"
+                     FontWeight="Medium"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     VerticalAlignment="Center" />
+          <TextBlock Grid.Column="4"
+                     Text="{Binding LibraryColActions, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12"
+                     FontWeight="Medium"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     HorizontalAlignment="Right"
+                     VerticalAlignment="Center" />
+        </Grid>
+      </Border>
+
+      <ItemsControl ItemsSource="{Binding BaseImages}">
+        <ItemsControl.ItemTemplate>
+          <DataTemplate x:DataType="vm:BaseImageItemViewModel">
+            <Border Classes="FlatRow"
+                    Classes.Dimmed="{Binding IsDeleting}">
+              <Grid ColumnDefinitions="*,16,224,16,96">
+                <!-- Col 0: Dot + Name + Clean Edition Subtitle -->
+                <Grid Grid.Column="0" ColumnDefinitions="Auto,*" VerticalAlignment="Center">
+                  <Panel Grid.Column="0" Width="15" Height="15" Margin="0,0,9,0" VerticalAlignment="Center">
+                    <Ellipse Classes="StatusPulseRing"
+                             IsVisible="{Binding IsDeleting}" />
+                    <Ellipse Classes="StatusDot"
+                             Classes.On="{Binding IsDotOn}"
+                             Classes.Blue="{Binding IsDotBlue}" />
+                  </Panel>
+                  <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock Classes="RowName"
+                               Text="{Binding Name}"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock Classes="PropSub"
+                               Text="{Binding SubtitleText}"
+                               TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+                </Grid>
+
+                <!-- Col 2: Deleting Indicator OR Fixed 2-Slot Aligned Status (Templates Count + Size) -->
+                <Panel Grid.Column="2" VerticalAlignment="Center">
+                  <StackPanel Orientation="Horizontal"
+                              Spacing="8"
+                              VerticalAlignment="Center"
+                              IsVisible="{Binding IsDeleting}">
+                    <Panel Width="13" Height="13" VerticalAlignment="Center">
+                      <Ellipse Width="13"
+                               Height="13"
+                               Stroke="{DynamicResource LineStrongBrush}"
+                               StrokeThickness="1.8" />
+                      <Arc Classes="OnboardingSpinner"
+                           Width="13"
+                           Height="13"
+                           StartAngle="0"
+                           SweepAngle="100"
+                           Stroke="{DynamicResource AccentTextBrush}"
+                           StrokeThickness="1.8"
+                           StrokeLineCap="Round" />
+                    </Panel>
+                    <TextBlock Text="{Binding DeletingStatusText}"
+                               FontSize="12.5"
+                               FontWeight="Medium"
+                               Foreground="{DynamicResource AccentTextBrush}"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+
+                  <Grid ColumnDefinitions="76,*"
+                        VerticalAlignment="Center"
+                        IsVisible="{Binding IsNotDeleting}">
+                    <!-- Slot 0: Dependent Templates Count -->
+                    <Border Grid.Column="0"
+                            Background="Transparent"
+                            ToolTip.Tip="{Binding DependentTemplatesTooltip}"
+                            VerticalAlignment="Center">
+                      <Panel>
+                        <StackPanel Orientation="Horizontal"
+                                    Spacing="5"
+                                    VerticalAlignment="Center"
+                                    IsVisible="{Binding HasDependentTemplates}">
+                          <controls:SvgIcon Kind="Layers"
+                                            IconSize="14"
+                                            Foreground="{DynamicResource InkSecondaryBrush}"
+                                            VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding DependentTemplateCountText}"
+                                     FontSize="12.5"
+                                     Foreground="{DynamicResource InkSecondaryBrush}"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal"
+                                    Spacing="5"
+                                    Opacity="0.40"
+                                    VerticalAlignment="Center"
+                                    IsVisible="{Binding HasZeroDependentTemplates}">
+                          <controls:SvgIcon Kind="Layers"
+                                            IconSize="14"
+                                            Foreground="{DynamicResource InkMutedBrush}"
+                                            VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding DependentTemplateCountText}"
+                                     FontSize="12.5"
+                                     Foreground="{DynamicResource InkMutedBrush}"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Panel>
+                    </Border>
+
+                    <!-- Slot 1: Disk Size -->
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding FormattedSize}"
+                               FontSize="12.5"
+                               Foreground="{DynamicResource InkMutedBrush}"
+                               HorizontalAlignment="Right"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                </Panel>
+
+                <!-- Col 4: Right-Aligned Delete Icon -->
+                <Button Grid.Column="4"
+                        Classes="IconBtn Danger"
+                        HorizontalAlignment="Right"
+                        IsEnabled="{Binding CanDelete}"
+                        Command="{Binding $parent[UserControl].((vm:LibraryViewModel)DataContext).RequestDeleteBaseImageCommand}"
+                        CommandParameter="{Binding}"
+                        ToolTip.Tip="{Binding DeleteTooltip}"
+                        ToolTip.ShowOnDisabled="True">
+                  <controls:SvgIcon Kind="Trash" IconSize="15" />
+                </Button>
+              </Grid>
+            </Border>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </StackPanel>
+  </StackPanel>
+</UserControl>

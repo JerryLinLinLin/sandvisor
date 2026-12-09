@@ -1,0 +1,485 @@
+using System.Security.Cryptography;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Storage;
+
+namespace Sandvisor.Service.Orchestration;
+
+internal sealed record OfflineDiffResult(IReadOnlyList<TelemetryFileEvent> Files);
+
+/// <summary>
+/// Performs strictly read-only offline VHDX filesystem diffing against a sandbox's
+/// parent template (or creation timestamp fallback) without writing a single byte
+/// to <c>active.vhdx</c>.
+/// </summary>
+internal sealed class VhdxOfflineDiffer
+{
+    private readonly record struct BaselineFileEntry(long SizeBytes, DateTime LastWriteTimeUtc);
+
+    private const int MaxFileEvents = 5000;
+    private const long MaxHashFileBytes = 64L * 1024 * 1024;
+    private const double ModifiedTimestampToleranceSeconds = 2.0;
+
+    private static readonly string[] s_scanFolders =
+    [
+        "Users",
+        "ProgramData",
+        "Program Files",
+        "Program Files (x86)",
+        @"Windows\Temp",
+        @"Windows\Tasks",
+    ];
+
+    private static readonly string[] s_noisyPathPrefixes =
+    [
+        @"ProgramData\Microsoft\Windows\SvcHost\wintasksvc-",
+        @"Program Files\Sandvisor\",
+        @"ProgramData\Microsoft\Windows Defender\",
+        @"ProgramData\Microsoft\Search\",
+        @"ProgramData\Microsoft\Diagnosis\",
+        @"ProgramData\Microsoft\Windows\WER\",
+        @"ProgramData\Microsoft\Crypto\",
+        @"ProgramData\Microsoft\Network\",
+        @"Windows\Temp\MpCmdRun.log",
+    ];
+
+    private static readonly string[] s_noisyPathSubstrings =
+    [
+        @"\AppData\Local\Microsoft\Windows\WebCache\",
+        @"\AppData\Local\Microsoft\Windows\INetCache\",
+        @"\AppData\Local\Microsoft\Windows\Explorer\",
+        @"\AppData\Local\Microsoft\Windows\Caches\",
+        @"\AppData\Local\Packages\",
+        @"\AppData\Local\ConnectedDevicesPlatform\",
+        @"\AppData\Local\D3DSCache\",
+        @"\AppData\Local\Temp\~DF",
+    ];
+
+    private static readonly string[] s_noisyExtensions =
+    [
+        ".etl",
+        ".evtx",
+        ".blf",
+        ".regtrans-ms",
+        ".log1",
+        ".log2",
+    ];
+
+    public async Task<OfflineDiffResult> ScanVhdxDiffAsync(
+        string activeVhdxPath,
+        string? templateVhdxPath,
+        DateTimeOffset createdAfterUtc,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(activeVhdxPath);
+
+        string fullActivePath = Path.GetFullPath(activeVhdxPath);
+        if (!File.Exists(fullActivePath))
+        {
+            throw new FileNotFoundException($"Active sandbox VHDX '{fullActivePath}' does not exist.", fullActivePath);
+        }
+
+        // Mount template and active VHDX sequentially (never simultaneously) because differencing disks
+        // share identical GPT disk/partition GUIDs and simultaneous attachment causes Windows disk signature collisions.
+        Dictionary<string, BaselineFileEntry>? baselineFiles = null;
+        if (!string.IsNullOrWhiteSpace(templateVhdxPath))
+        {
+            string fullTemplatePath = Path.GetFullPath(templateVhdxPath);
+            if (File.Exists(fullTemplatePath)
+                && !string.Equals(fullTemplatePath, fullActivePath, StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    using ReadOnlyVhdxVolumeMount templateMount = await ReadOnlyVhdxVolumeMount
+                        .AttachAsync(fullTemplatePath, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    baselineFiles = await Task.Run(
+                        () => CaptureBaselineFiles(templateMount.VolumeRootPath, cancellationToken),
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    // Fall back cleanly to createdAfterUtc comparison if the parent template cannot be attached.
+                    baselineFiles = null;
+                }
+            }
+        }
+
+        using ReadOnlyVhdxVolumeMount activeMount = await ReadOnlyVhdxVolumeMount
+            .AttachAsync(fullActivePath, cancellationToken)
+            .ConfigureAwait(false);
+
+        return await Task.Run(
+            () => new OfflineDiffResult(DiffFiles(
+                activeMount.VolumeRootPath,
+                baselineFiles,
+                createdAfterUtc,
+                cancellationToken)),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public static OfflineDiffResult DiffDirectories(
+        string? templateRootDir,
+        string activeRootDir,
+        DateTimeOffset createdAfterUtc)
+    {
+        return DiffDirectories(
+            templateRootDir,
+            activeRootDir,
+            createdAfterUtc,
+            CancellationToken.None);
+    }
+
+    public static OfflineDiffResult DiffDirectories(
+        string? templateRootDir,
+        string activeRootDir,
+        DateTimeOffset createdAfterUtc,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(activeRootDir);
+
+        Dictionary<string, BaselineFileEntry>? baselineFiles =
+            !string.IsNullOrWhiteSpace(templateRootDir) && Directory.Exists(templateRootDir)
+                ? CaptureBaselineFiles(templateRootDir, cancellationToken)
+                : null;
+
+        List<TelemetryFileEvent> files = DiffFiles(
+            activeRootDir,
+            baselineFiles,
+            createdAfterUtc,
+            cancellationToken);
+
+        return new OfflineDiffResult(files);
+    }
+
+    internal static bool IsNoisyRelativePath(string relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath))
+        {
+            return true;
+        }
+
+        string normalized = relativePath.Replace('/', '\\').TrimStart('\\');
+
+        for (int i = 0; i < s_noisyPathPrefixes.Length; i++)
+        {
+            if (normalized.StartsWith(s_noisyPathPrefixes[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        for (int i = 0; i < s_noisyPathSubstrings.Length; i++)
+        {
+            if (normalized.Contains(s_noisyPathSubstrings[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        string fileName = Path.GetFileName(normalized);
+        if (fileName.StartsWith("NTUSER.DAT", StringComparison.OrdinalIgnoreCase)
+            || fileName.StartsWith("UsrClass.dat", StringComparison.OrdinalIgnoreCase)
+            || fileName.StartsWith("thumbcache_", StringComparison.OrdinalIgnoreCase)
+            || fileName.StartsWith("iconcache_", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string extension = Path.GetExtension(fileName);
+        for (int i = 0; i < s_noisyExtensions.Length; i++)
+        {
+            if (string.Equals(extension, s_noisyExtensions[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool ContainsReparsePointInRelativePath(string rootDir, string relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(rootDir) || string.IsNullOrWhiteSpace(relativePath))
+        {
+            return true;
+        }
+
+        string normalizedRelative = relativePath.Replace('/', '\\').TrimStart('\\');
+        if (string.IsNullOrWhiteSpace(normalizedRelative))
+        {
+            return true;
+        }
+
+        string[] segments = normalizedRelative.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0)
+        {
+            return true;
+        }
+
+        string currentPath = rootDir;
+        for (int i = 0; i < segments.Length; i++)
+        {
+            string segment = segments[i];
+            if (string.Equals(segment, ".", StringComparison.Ordinal)
+                || string.Equals(segment, "..", StringComparison.Ordinal)
+                || segment.Contains(':', StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            currentPath = Path.Combine(currentPath, segment);
+            try
+            {
+                FileAttributes attributes = File.GetAttributes(currentPath);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    return true;
+                }
+            }
+            catch (FileNotFoundException)
+            {
+                return false;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return false;
+            }
+            catch (IOException)
+            {
+                return true;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static Dictionary<string, BaselineFileEntry> CaptureBaselineFiles(
+        string rootDir,
+        CancellationToken cancellationToken)
+    {
+        var baselineFiles = new Dictionary<string, BaselineFileEntry>(StringComparer.OrdinalIgnoreCase);
+        EnumerateTargetFiles(
+            rootDir,
+            (relativePath, fileInfo) =>
+            {
+                string guestPath = ToGuestPath(relativePath);
+                baselineFiles[guestPath] = new BaselineFileEntry(fileInfo.Length, fileInfo.LastWriteTimeUtc);
+            },
+            cancellationToken);
+
+        return baselineFiles;
+    }
+
+    private static List<TelemetryFileEvent> DiffFiles(
+        string activeRootDir,
+        Dictionary<string, BaselineFileEntry>? templateFiles,
+        DateTimeOffset createdAfterUtc,
+        CancellationToken cancellationToken)
+    {
+        List<TelemetryFileEvent> results = [];
+        long sequence = 0;
+        DateTime thresholdUtc = createdAfterUtc.UtcDateTime;
+
+        EnumerateTargetFiles(
+            activeRootDir,
+            (relativePath, fileInfo) =>
+            {
+                if (results.Count >= MaxFileEvents)
+                {
+                    return;
+                }
+
+                string guestPath = ToGuestPath(relativePath);
+                string? action = null;
+
+                if (templateFiles is not null)
+                {
+                    if (!templateFiles.TryGetValue(guestPath, out BaselineFileEntry baseEntry))
+                    {
+                        action = "Created";
+                    }
+                    else if (fileInfo.Length != baseEntry.SizeBytes
+                        || Math.Abs((fileInfo.LastWriteTimeUtc - baseEntry.LastWriteTimeUtc).TotalSeconds) > ModifiedTimestampToleranceSeconds)
+                    {
+                        action = "Modified";
+                    }
+                }
+                else
+                {
+                    if (fileInfo.CreationTimeUtc >= thresholdUtc)
+                    {
+                        action = "Created";
+                    }
+                    else if (fileInfo.LastWriteTimeUtc >= thresholdUtc)
+                    {
+                        action = "Modified";
+                    }
+                }
+
+                if (action is null)
+                {
+                    return;
+                }
+
+                string? sha256 = fileInfo.Length <= MaxHashFileBytes
+                    ? TryComputeFileSha256Hex(fileInfo.FullName)
+                    : null;
+
+                DateTime timestampUtc = DateTime.SpecifyKind(fileInfo.LastWriteTimeUtc, DateTimeKind.Utc);
+                results.Add(new TelemetryFileEvent(
+                    Sequence: ++sequence,
+                    TimestampUtc: new DateTimeOffset(timestampUtc),
+                    Action: action,
+                    Path: guestPath,
+                    ProcessName: null,
+                    ProcessId: 0,
+                    SizeBytes: fileInfo.Length,
+                    Sha256: sha256,
+                    CanExtract: true,
+                    Source: TelemetrySource.DiskDiff));
+            },
+            cancellationToken);
+
+        return results;
+    }
+
+    private static void EnumerateTargetFiles(
+        string volumeRoot,
+        Action<string, FileInfo> onFile,
+        CancellationToken cancellationToken)
+    {
+        string normalizedRoot = Path.TrimEndingDirectorySeparator(volumeRoot);
+
+        for (int i = 0; i < s_scanFolders.Length; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (ContainsReparsePointInRelativePath(volumeRoot, s_scanFolders[i]))
+            {
+                continue;
+            }
+
+            string folderPath = Path.Combine(volumeRoot, s_scanFolders[i]);
+            if (!Directory.Exists(folderPath))
+            {
+                continue;
+            }
+
+            var pendingDirs = new Stack<string>();
+            pendingDirs.Push(folderPath);
+
+            while (pendingDirs.Count > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string currentDir = pendingDirs.Pop();
+
+                try
+                {
+                    FileAttributes dirAttrs = File.GetAttributes(currentDir);
+                    if ((dirAttrs & FileAttributes.ReparsePoint) != 0)
+                    {
+                        continue;
+                    }
+                }
+                catch (IOException)
+                {
+                    continue;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    foreach (string filePath in Directory.EnumerateFiles(currentDir))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        string relativePath = Path.GetRelativePath(normalizedRoot, filePath);
+                        if (IsNoisyRelativePath(relativePath))
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            var fileInfo = new FileInfo(filePath);
+                            if ((fileInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+                            {
+                                continue;
+                            }
+
+                            onFile(relativePath, fileInfo);
+                        }
+                        catch (IOException)
+                        {
+                            // Skip inaccessible or transient files.
+                        }
+                        catch (UnauthorizedAccessException)
+                        {
+                            // Skip protected files.
+                        }
+                    }
+
+                    foreach (string subDir in Directory.EnumerateDirectories(currentDir))
+                    {
+                        string relativeSubDir = Path.GetRelativePath(normalizedRoot, subDir);
+                        if (IsNoisyRelativePath(relativeSubDir + @"\"))
+                        {
+                            continue;
+                        }
+
+                        pendingDirs.Push(subDir);
+                    }
+                }
+                catch (IOException)
+                {
+                    // Skip unreadable directories.
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Skip protected directories.
+                }
+            }
+        }
+    }
+
+    private static string ToGuestPath(string relativePath)
+    {
+        return @"C:\" + relativePath.Replace('/', '\\').TrimStart('\\');
+    }
+
+    private static string? TryComputeFileSha256Hex(string filePath)
+    {
+        try
+        {
+            using var stream = new FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 65536,
+                FileOptions.SequentialScan);
+            byte[] hash = SHA256.HashData(stream);
+            return Convert.ToHexStringLower(hash);
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+}

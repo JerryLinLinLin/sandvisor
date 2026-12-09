@@ -1,0 +1,862 @@
+using System.ComponentModel;
+using System.Globalization;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Avalonia;
+using Avalonia.Threading;
+using Sandvisor.Core.Localization;
+
+namespace Sandvisor.App.Localization;
+
+/// <summary>
+/// Native AOT-safe compiled-binding localization facade exposing strongly-typed
+/// string properties across en-US and zh-CN. Subscribes to
+/// <see cref="SandvisorLocalizer.LanguageChanged"/> so live language switches
+/// refresh the entire Avalonia visual tree instantaneously without restarting.
+/// </summary>
+public sealed partial class Loc : INotifyPropertyChanged
+{
+    private static readonly Dictionary<string, string> s_appEnglishStrings = LoadAppLocale("en-US");
+    private static readonly Dictionary<string, string> s_appSimplifiedChineseStrings = LoadAppLocale("zh-CN");
+
+    public static Loc Instance { get; } = new();
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    private Loc()
+    {
+        SandvisorLocalizer.LanguageChanged += OnLanguageChanged;
+    }
+
+    // ---------- Core Catalog Properties ----------
+
+    public string AppTitle => SandvisorLocalizer.Get("App.Title");
+
+    public string NavSandboxes => SandvisorLocalizer.Get("Nav.Sandboxes");
+    public string NavSettings => SandvisorLocalizer.Get("Nav.Settings");
+
+    public string StandbyReady => SandvisorLocalizer.Get("Standby.Ready");
+    public string StandbyPreparing => SandvisorLocalizer.Get("Standby.Preparing");
+    public string StandbyDisabled => SandvisorLocalizer.Get("Standby.Disabled");
+
+    public string HomeBrowseFile => SandvisorLocalizer.Get("Home.BrowseFile");
+    public string HomeBrowseFolder => SandvisorLocalizer.Get("Home.BrowseFolder");
+    public string HomePrefAfterClose => SandvisorLocalizer.Get("Home.PrefAfterClose");
+    public string HomePrefAutoClean => SandvisorLocalizer.Get("Home.PrefAutoClean");
+    public string HomePrefKeepData => SandvisorLocalizer.Get("Home.PrefKeepData");
+    public string HomePrefNetwork => SandvisorLocalizer.Get("Home.PrefNetwork");
+    public string HomePrefOffline => SandvisorLocalizer.Get("Home.PrefOffline");
+    public string HomePrefInternetOnly => SandvisorLocalizer.Get("Home.PrefInternetOnly");
+    public string HomePrefCustomNet => SandvisorLocalizer.Get("Home.PrefCustomNet");
+    public string HomePrefEnvironment => SandvisorLocalizer.Get("Home.PrefEnvironment");
+    public string HomeEnvCleanSystem => SandvisorLocalizer.Get("Home.EnvCleanSystem");
+    public string HomeShelfTitle => SandvisorLocalizer.Get("Home.ShelfTitle");
+    public string HomeShelfEmpty => SandvisorLocalizer.Get("Home.ShelfEmpty");
+    public string PathActionInstaller => SandvisorLocalizer.Get("PathAction.Installer");
+
+    public string SandboxesLaunch => SandvisorLocalizer.Get("Sandboxes.Launch");
+    public string SandboxesStop => SandvisorLocalizer.Get("Sandboxes.Stop");
+    public string SandboxesSnapshot => SandvisorLocalizer.Get("Sandboxes.Snapshot");
+    public string SandboxesRollback => SandvisorLocalizer.Get("Sandboxes.Rollback");
+    public string SandboxesCompact => SandvisorLocalizer.Get("Sandboxes.Compact");
+    public string SandboxesDelete => SandvisorLocalizer.Get("Sandboxes.Delete");
+    public string SandboxesSectionLifecycle => SandvisorLocalizer.Get("Sandboxes.SectionLifecycle");
+    public string SandboxesSectionResources => SandvisorLocalizer.Get("Sandboxes.SectionResources");
+    public string SandboxesSectionNetwork => SandvisorLocalizer.Get("Sandboxes.SectionNetwork");
+    public string SandboxesSectionShares => SandvisorLocalizer.Get("Sandboxes.SectionShares");
+    public string SandboxesSectionSnapshots => SandvisorLocalizer.Get("Sandboxes.SectionSnapshots");
+    public string SandboxesCpuCores => SandvisorLocalizer.Get("Sandboxes.CpuCores");
+    public string SandboxesMemoryLimitMb => SandvisorLocalizer.Get("Sandboxes.MemoryLimitMb");
+    public string SandboxesMemoryOvercommit => SandvisorLocalizer.Get("Sandboxes.MemoryOvercommit");
+    public string SandboxesGpuEnable => SandvisorLocalizer.Get("Sandboxes.GpuEnable");
+    public string SandboxesClipboard => SandvisorLocalizer.Get("Sandboxes.Clipboard");
+    public string SandboxesClipboardDisabled => SandvisorLocalizer.Get("Sandboxes.ClipboardDisabled");
+    public string SandboxesClipboardHostToGuest => SandvisorLocalizer.Get("Sandboxes.ClipboardHostToGuest");
+    public string SandboxesClipboardBidirectional => SandvisorLocalizer.Get("Sandboxes.ClipboardBidirectional");
+    public string SandboxesAudioOutput => SandvisorLocalizer.Get("Sandboxes.AudioOutput");
+    public string SandboxesMicrophone => SandvisorLocalizer.Get("Sandboxes.Microphone");
+    public string SandboxesPrinters => SandvisorLocalizer.Get("Sandboxes.Printers");
+    public string SandboxesReadOnly => SandvisorLocalizer.Get("Sandboxes.ReadOnly");
+    public string SandboxesReadWrite => SandvisorLocalizer.Get("Sandboxes.ReadWrite");
+    public string SandboxesSaveChanges => SandvisorLocalizer.Get("Sandboxes.SaveChanges");
+
+    public string TemplatesSealed => SandvisorLocalizer.Get("Templates.Sealed");
+    public string TemplatesEditable => SandvisorLocalizer.Get("Templates.Editable");
+
+    public string BaseImagesSelectIso => SandvisorLocalizer.Get("BaseImages.SelectIso");
+    public string BaseImagesInspectIso => SandvisorLocalizer.Get("BaseImages.InspectIso");
+    public string BaseImagesBuildImage => SandvisorLocalizer.Get("BaseImages.BuildImage");
+    public string BaseImagesEditionSupported => SandvisorLocalizer.Get("BaseImages.EditionSupported");
+    public string BaseImagesEditionUnsupported => SandvisorLocalizer.Get("BaseImages.EditionUnsupported");
+
+    public string SettingsTitle => SandvisorLocalizer.Get("Settings.Title");
+    public string SettingsLanguage => SandvisorLocalizer.Get("Settings.Language");
+    public string SettingsLanguageAuto => SandvisorLocalizer.Get("Settings.LanguageAuto");
+    public string SettingsLanguageEnUs => SandvisorLocalizer.Get("Settings.LanguageEnUs");
+    public string SettingsLanguageZhCn => SandvisorLocalizer.Get("Settings.LanguageZhCn");
+    public string SettingsWarmStandby => SandvisorLocalizer.Get("Settings.WarmStandby");
+    public string SettingsSave => SandvisorLocalizer.Get("Settings.Save");
+
+    public string CommonRefresh => SandvisorLocalizer.Get("Common.Refresh");
+    public string CommonCancel => SandvisorLocalizer.Get("Common.Cancel");
+    public string CommonError => SandvisorLocalizer.Get("Common.Error");
+
+    public string TipHomeLifecycle => SandvisorLocalizer.Get("Tip.HomeLifecycle");
+    public string TipHomeNetwork => SandvisorLocalizer.Get("Tip.HomeNetwork");
+    public string TipSandboxesMemoryOvercommit => SandvisorLocalizer.Get("Tip.SandboxesMemoryOvercommit");
+    public string TipSandboxesColdDiscard => SandvisorLocalizer.Get("Tip.SandboxesColdDiscard");
+    public string TipSandboxesGpu => SandvisorLocalizer.Get("Tip.SandboxesGpu");
+    public string TipSandboxesShares => SandvisorLocalizer.Get("Tip.SandboxesShares");
+    public string TipBaseImagesSupported => SandvisorLocalizer.Get("Tip.BaseImagesSupported");
+    public string TipBaseImagesUnsupported => SandvisorLocalizer.Get("Tip.BaseImagesUnsupported");
+    public string TipNetworkWhitelist => SandvisorLocalizer.Get("Tip.NetworkWhitelist");
+    public string TipNetworkPortMappings => SandvisorLocalizer.Get("Tip.NetworkPortMappings");
+    public string TipSettingsWarmStandby => SandvisorLocalizer.Get("Tip.SettingsWarmStandby");
+    public string TipSettingsDataRoot => SandvisorLocalizer.Get("Tip.SettingsDataRoot");
+    public string TipSettingsGracePeriod => SandvisorLocalizer.Get("Tip.SettingsGracePeriod");
+    public string TipSettingsContextMenu => SandvisorLocalizer.Get("Tip.SettingsContextMenu");
+
+    // ---------- App Catalog Properties (Localization/AppLocales/*.json) ----------
+
+    public string NavHome => GetApp("Nav.Home");
+    public string NavLibrary => GetApp("Nav.Library");
+    public string NavToggleSidebar => GetApp("Nav.ToggleSidebar");
+
+    public string TopbarNewSandbox => GetApp("Topbar.NewSandbox");
+    public string TopbarQuickLangToggle => GetApp("Topbar.QuickLangToggle");
+    public string TopbarQuickLangTooltip => GetApp("Topbar.QuickLangTooltip");
+    public string TopbarMinimize => GetApp("Topbar.Minimize");
+    public string TopbarMaximize => GetApp("Topbar.Maximize");
+    public string TopbarClose => GetApp("Topbar.Close");
+
+    public string TrayOpenApp => GetApp("Tray.OpenApp");
+    public string TrayExitApp => GetApp("Tray.ExitApp");
+
+    public string StandbyOffline => GetApp("Standby.Offline");
+    public string StandbyNoBaseImage => GetApp("Standby.NoBaseImage");
+    public string StandbyStandingBy => GetApp("Standby.StandingBy");
+    public string StandbyReadyTooltip => GetApp("Standby.ReadyTooltip");
+    public string StandbyWarmingTooltip => GetApp("Standby.WarmingTooltip");
+    public string StandbyDisabledTooltip => GetApp("Standby.DisabledTooltip");
+    public string StandbyOfflineTooltip => GetApp("Standby.OfflineTooltip");
+
+    public string SidebarBusyLaunching => GetApp("Sidebar.BusyLaunching");
+    public string SidebarBusyStarting => GetApp("Sidebar.BusyStarting");
+    public string SidebarBusyClosing => GetApp("Sidebar.BusyClosing");
+    public string SidebarBusySaving => GetApp("Sidebar.BusySaving");
+    public string SidebarBusySnapshot => GetApp("Sidebar.BusySnapshot");
+    public string SidebarBusyRestoring => GetApp("Sidebar.BusyRestoring");
+    public string SidebarBusyCompacting => GetApp("Sidebar.BusyCompacting");
+    public string SidebarBusyDeleting => GetApp("Sidebar.BusyDeleting");
+    public string SidebarBusyBuildingImage => GetApp("Sidebar.BusyBuildingImage");
+    public string SidebarBusyDeletingImage => GetApp("Sidebar.BusyDeletingImage");
+    public string SidebarBusyOpeningTemplate => GetApp("Sidebar.BusyOpeningTemplate");
+    public string SidebarBusyEditingTemplate => GetApp("Sidebar.BusyEditingTemplate");
+    public string SidebarBusyFinalizingTemplate => GetApp("Sidebar.BusyFinalizingTemplate");
+    public string SidebarBusyCloningTemplate => GetApp("Sidebar.BusyCloningTemplate");
+    public string SidebarBusyDeletingTemplate => GetApp("Sidebar.BusyDeletingTemplate");
+
+    public string HomeDropTitle => GetApp("Home.DropTitle");
+    public string HomeLaunchStepPreparing => GetApp("Home.LaunchStepPreparing");
+    public string HomeLaunchStepCopying => GetApp("Home.LaunchStepCopying");
+    public string HomeLaunchStepSharing => GetApp("Home.LaunchStepSharing");
+    public string HomeLaunchStepLaunching => GetApp("Home.LaunchStepLaunching");
+    public string HomeBrowseFileTooltip => GetApp("Home.BrowseFileTooltip");
+    public string HomeBrowseFolderTooltip => GetApp("Home.BrowseFolderTooltip");
+    public string HomePastePathTooltip => GetApp("Home.PastePathTooltip");
+    public string HomeTarget => GetApp("Home.Target");
+    public string HomeTargetNewSandbox => GetApp("Home.TargetNew");
+    public string HomeTargetExisting => GetApp("Home.TargetExisting");
+    public string HomePickSandbox => GetApp("Home.PickSandbox");
+    public string HomeNoExistingSandboxes => GetApp("Home.NoExistingSandboxes");
+    public string HomeOpenFileInSandboxTooltip => GetApp("Home.OpenFileInSandboxTooltip");
+    public string HomeClipboardEmpty => GetApp("Home.ClipboardEmpty");
+    public string HomePendingTargetTitle => GetApp("Home.PendingTargetTitle");
+    public string HomeLaunchSelectedTarget => GetApp("Home.LaunchSelectedTarget");
+    public string HomeSandboxesTooltip => GetApp("Home.SandboxesTooltip");
+
+    public string SandboxesAllTitle => GetApp("Sandboxes.AllTitle");
+    public string SandboxesSelectHint => GetApp("Sandboxes.SelectHint");
+    public string SandboxesStatusRunning => GetApp("Sandboxes.StatusRunning");
+    public string SandboxesStatusSaved => GetApp("Sandboxes.StatusSaved");
+    public string SandboxesStatusHibernated => GetApp("Sandboxes.StatusHibernated");
+    public string SandboxesStatusStarting => GetApp("Sandboxes.StatusStarting");
+    public string SandboxesStatusStopping => GetApp("Sandboxes.StatusStopping");
+    public string SandboxesStatusCleaning => GetApp("Sandboxes.StatusCleaning");
+    public string SandboxesStatusSavingState => GetApp("Sandboxes.StatusSavingState");
+    public string SandboxesStatusCreatingSnapshot => GetApp("Sandboxes.StatusCreatingSnapshot");
+    public string SandboxesStatusRestoringSnapshot => GetApp("Sandboxes.StatusRestoringSnapshot");
+    public string SandboxesStatusCompacting => GetApp("Sandboxes.StatusCompacting");
+    public string SandboxesStatusDeleting => GetApp("Sandboxes.StatusDeleting");
+    public string SandboxesNameLabel => GetApp("Sandboxes.NameLabel");
+    public string SandboxesTemplateLabel => GetApp("Sandboxes.TemplateLabel");
+    public string SandboxesBorderAccentLabel => GetApp("Sandboxes.BorderAccentLabel");
+    public string SandboxesPinOnHome => GetApp("Sandboxes.PinOnHome");
+    public string SandboxesColdDiscardHint => GetApp("Sandboxes.ColdDiscardHint");
+    public string SandboxesGpuModeLabel => GetApp("Sandboxes.GpuModeLabel");
+    public string SandboxesGpuDeviceLabel => GetApp("Sandboxes.GpuDeviceLabel");
+    public string SandboxesGpuModeDisabled => GetApp("Sandboxes.GpuModeDisabled");
+    public string SandboxesGpuModeDefault => GetApp("Sandboxes.GpuModeDefault");
+    public string SandboxesGpuModeSpecific => GetApp("Sandboxes.GpuModeSpecific");
+    public string SandboxesGpuModeMirrorAll => GetApp("Sandboxes.GpuModeMirrorAll");
+    public string SandboxesGpuNoDeviceFound => GetApp("Sandboxes.GpuNoDeviceFound");
+    public string SandboxesComPorts => GetApp("Sandboxes.ComPorts");
+    public string SandboxesHostPathPlaceholder => GetApp("Sandboxes.HostPathPlaceholder");
+    public string SandboxesGuestMountPlaceholder => GetApp("Sandboxes.GuestMountPlaceholder");
+    public string SandboxesSingleCopy => GetApp("Sandboxes.SingleCopy");
+    public string SandboxesPlan9Mode => GetApp("Sandboxes.Plan9Mode");
+    public string SandboxesSingleCopyMode => GetApp("Sandboxes.SingleCopyMode");
+    public string SandboxesRemove => GetApp("Sandboxes.Remove");
+    public string SandboxesRemoveShareTooltip => GetApp("Sandboxes.RemoveShareTooltip");
+    public string SandboxesBrowseFolderTooltip => GetApp("Sandboxes.BrowseFolderTooltip");
+    public string SandboxesAddShareTooltip => GetApp("Sandboxes.AddShareTooltip");
+    public string SandboxesSnapshotNamePlaceholder => GetApp("Sandboxes.SnapshotNamePlaceholder");
+    public string SandboxesNoSnapshots => GetApp("Sandboxes.NoSnapshots");
+    public string SandboxesNoShares => GetApp("Sandboxes.NoShares");
+    public string SandboxesLaunchFocusTooltip => GetApp("Sandboxes.LaunchFocusTooltip");
+    public string SandboxesHibernateTooltip => GetApp("Sandboxes.HibernateTooltip");
+    public string SandboxesHibernateUnavailableTooltip => GetApp("Sandboxes.HibernateUnavailableTooltip");
+    public string SandboxesCreateSnapshotTooltip => GetApp("Sandboxes.CreateSnapshotTooltip");
+    public string SandboxesSnapshotStopFirstTooltip => GetApp("Sandboxes.SnapshotStopFirstTooltip");
+    public string SandboxesSnapshotPersistentOnlyTooltip => GetApp("Sandboxes.SnapshotPersistentOnlyTooltip");
+    public string SandboxesCompactTooltip => GetApp("Sandboxes.CompactTooltip");
+    public string SandboxesCompactStopFirstTooltip => GetApp("Sandboxes.CompactStopFirstTooltip");
+    public string SandboxesCompactNoDiskTooltip => GetApp("Sandboxes.CompactNoDiskTooltip");
+    public string SandboxesDeleteTooltip => GetApp("Sandboxes.DeleteTooltip");
+    public string SandboxesRestoreSnapshotTooltip => GetApp("Sandboxes.RestoreSnapshotTooltip");
+    public string SandboxesDeleteSnapshotTooltip => GetApp("Sandboxes.DeleteSnapshotTooltip");
+    public string SandboxesNewDefaultName => GetApp("Sandboxes.NewDefaultName");
+    public string SandboxesLiveAppliedTitle => GetApp("Sandboxes.LiveAppliedTitle");
+    public string SandboxesSavedNextBootTitle => GetApp("Sandboxes.SavedNextBootTitle");
+
+    public string NetworkModeAirGappedShort => GetApp("Network.ModeAirGappedShort");
+    public string NetworkModeInternetOnlyShort => GetApp("Network.ModeInternetOnlyShort");
+    public string NetworkModeStandardNatShort => GetApp("Network.ModeStandardNatShort");
+    public string NetworkModeTransparentShort => GetApp("Network.ModeTransparentShort");
+    public string NetworkModeAirGappedTitle => GetApp("Network.ModeAirGappedTitle");
+    public string NetworkModeAirGappedSub => GetApp("Network.ModeAirGappedSub");
+    public string NetworkModeInternetOnlyTitle => GetApp("Network.ModeInternetOnlyTitle");
+    public string NetworkModeInternetOnlySub => GetApp("Network.ModeInternetOnlySub");
+    public string NetworkModeStandardNatTitle => GetApp("Network.ModeStandardNatTitle");
+    public string NetworkModeStandardNatSub => GetApp("Network.ModeStandardNatSub");
+    public string NetworkModeTransparentTitle => GetApp("Network.ModeTransparentTitle");
+    public string NetworkModeTransparentSub => GetApp("Network.ModeTransparentSub");
+    public string NetworkExternalAdapterLabel => GetApp("Network.ExternalAdapterLabel");
+    public string NetworkExternalAdapterAuto => GetApp("Network.ExternalAdapterAuto");
+    public string NetworkRefreshAdaptersTooltip => GetApp("Network.RefreshAdaptersTooltip");
+    public string NetworkWhitelistSectionTitle => GetApp("Network.WhitelistSectionTitle");
+    public string NetworkRuleDescPlaceholder => GetApp("Network.RuleDescPlaceholder");
+    public string NetworkRemotePrefixPlaceholder => GetApp("Network.RemotePrefixPlaceholder");
+    public string NetworkRemotePortsPlaceholder => GetApp("Network.RemotePortsPlaceholder");
+    public string NetworkAddRuleTooltip => GetApp("Network.AddRuleTooltip");
+    public string NetworkRemoveRuleTooltip => GetApp("Network.RemoveRuleTooltip");
+    public string NetworkNoWhitelistRules => GetApp("Network.NoWhitelistRules");
+    public string NetworkPortMappingsSectionTitle => GetApp("Network.PortMappingsSectionTitle");
+    public string NetworkGuestPortPlaceholder => GetApp("Network.GuestPortPlaceholder");
+    public string NetworkHostPortPlaceholder => GetApp("Network.HostPortPlaceholder");
+    public string NetworkAddPortTooltip => GetApp("Network.AddPortTooltip");
+    public string NetworkRemovePortTooltip => GetApp("Network.RemovePortTooltip");
+    public string NetworkNoPortMappings => GetApp("Network.NoPortMappings");
+    public string NetworkApplyPolicy => GetApp("Network.ApplyPolicy");
+
+    public string LibraryTabTemplates => GetApp("Library.TabTemplates");
+    public string LibraryTabBaseImages => GetApp("Library.TabBaseImages");
+    public string LibraryTemplatesHeaderDesc => GetApp("Library.TemplatesHeaderDesc");
+    public string LibraryBaseImagesHeaderDesc => GetApp("Library.BaseImagesHeaderDesc");
+    public string LibraryColName => GetApp("Library.ColName");
+    public string LibraryColStatus => GetApp("Library.ColStatus");
+    public string LibraryColActions => GetApp("Library.ColActions");
+    public string LibraryNewTemplate => GetApp("Library.NewTemplate");
+    public string LibraryTemplateNameLabel => GetApp("Library.TemplateNameLabel");
+    public string LibraryTemplateDescriptionLabel => GetApp("Library.TemplateDescriptionLabel");
+    public string LibraryTemplateDescPlaceholder => GetApp("Library.TemplateDescPlaceholder");
+    public string LibraryTemplateBaseImageLabel => GetApp("Library.TemplateBaseImageLabel");
+    public string LibraryCreateTemplateAction => GetApp("Library.CreateTemplateAction");
+    public string LibraryEmptyTemplates => GetApp("Library.EmptyTemplates");
+    public string LibraryBaseImageRequired => GetApp("Library.BaseImageRequired");
+    public string LibraryMaintainTooltip => GetApp("Library.MaintainTooltip");
+    public string LibraryCloneTooltip => GetApp("Library.CloneTooltip");
+    public string LibrarySealTooltip => GetApp("Library.SealTooltip");
+    public string LibraryDeleteTemplateTooltip => GetApp("Library.DeleteTemplateTooltip");
+    public string LibraryTemplateEditButton => GetApp("Library.TemplateEditButton");
+    public string LibraryTemplateContinueEditButton => GetApp("Library.TemplateContinueEditButton");
+    public string LibraryTemplateReopenEditorTooltip => GetApp("Library.TemplateReopenEditorTooltip");
+    public string LibraryTemplateEditBlockedTooltip => GetApp("Library.TemplateEditBlockedTooltip");
+    public string LibraryTemplateDeleteBlockedTooltip => GetApp("Library.TemplateDeleteBlockedTooltip");
+    public string LibraryTemplateFinalizeButton => GetApp("Library.TemplateFinalizeButton");
+    public string LibraryTemplateDraftNotice => GetApp("Library.TemplateDraftNotice");
+    public string LibraryTemplateOpeningStatus => GetApp("Library.TemplateOpeningStatus");
+    public string LibraryTemplateEditingStatus => GetApp("Library.TemplateEditingStatus");
+    public string LibraryTemplateFinalizingStatus => GetApp("Library.TemplateFinalizingStatus");
+    public string LibraryTemplateCloningStatus => GetApp("Library.TemplateCloningStatus");
+    public string LibraryTemplateDeletingStatus => GetApp("Library.TemplateDeletingStatus");
+    public string LibraryBaseImageDeletingStatus => GetApp("Library.BaseImageDeletingStatus");
+    public string LibraryBrowseIsoTooltip => GetApp("Library.BrowseIsoTooltip");
+    public string LibraryImportIsoButton => GetApp("Library.ImportIsoButton");
+    public string LibraryDeleteBaseImageTooltip => GetApp("Library.DeleteBaseImageTooltip");
+    public string LibraryDeleteBaseImageBlockedTooltip => GetApp("Library.DeleteBaseImageBlockedTooltip");
+    public string LibraryIsoPathPlaceholder => GetApp("Library.IsoPathPlaceholder");
+    public string LibraryImageNamePlaceholder => GetApp("Library.ImageNamePlaceholder");
+    public string LibraryBuildProgressTitle => GetApp("Library.BuildProgressTitle");
+    public string LibraryBuildCompleted => GetApp("Library.BuildCompleted");
+    public string LibraryEditionRequired => GetApp("Library.EditionRequired");
+    public string LibraryEmptyBaseImages => GetApp("Library.EmptyBaseImages");
+    public string LibraryIsoInspectedTitle => GetApp("Library.IsoInspectedTitle");
+
+    public string SettingsAppearanceLabel => GetApp("Settings.AppearanceLabel");
+    public string SettingsThemeSystem => GetApp("Settings.ThemeSystem");
+    public string SettingsThemeLight => GetApp("Settings.ThemeLight");
+    public string SettingsThemeDark => GetApp("Settings.ThemeDark");
+    public string SettingsToggleThemeTooltip => GetApp("Settings.ToggleThemeTooltip");
+    public string SettingsDefaultNetworkLabel => GetApp("Settings.DefaultNetworkLabel");
+    public string SettingsDefaultLifecycleLabel => GetApp("Settings.DefaultLifecycleLabel");
+    public string SettingsDefaultTemplateLabel => GetApp("Settings.DefaultTemplateLabel");
+    public string SettingsDefaultDropLocationLabel => GetApp("Settings.DefaultDropLocationLabel");
+    public string SettingsDefaultDropLocationSub => GetApp("Settings.DefaultDropLocationSub");
+    public string SettingsDropLocationDownloads => GetApp("Settings.DropLocationDownloads");
+    public string SettingsDropLocationDesktop => GetApp("Settings.DropLocationDesktop");
+    public string SettingsGracePeriodLabel => GetApp("Settings.GracePeriodLabel");
+    public string SettingsStorageLocationLabel => GetApp("Settings.StorageLocationLabel");
+    public string SettingsChangeFolderTooltip => GetApp("Settings.ChangeFolderTooltip");
+    public string SettingsExplorerMenuLabel => GetApp("Settings.ExplorerMenuLabel");
+    public string SettingsClassicMenuInstalledSub => GetApp("Settings.ClassicMenuInstalledSub");
+    public string SettingsClassicMenuNotInstalledSub => GetApp("Settings.ClassicMenuNotInstalledSub");
+    public string SettingsClassicButton => GetApp("Settings.ClassicButton");
+    public string SettingsModernButton => GetApp("Settings.ModernButton");
+    public string SettingsUninstallMenuTooltip => GetApp("Settings.UninstallMenuTooltip");
+    public string SettingsClassicMenuInstalledStatus => GetApp("Settings.ClassicMenuInstalledStatus");
+    public string SettingsClassicMenuRemovedStatus => GetApp("Settings.ClassicMenuRemovedStatus");
+    public string SettingsModernMenuLaunchedStatus => GetApp("Settings.ModernMenuLaunchedStatus");
+    public string SettingsModernMenuScriptNotFound => GetApp("Settings.ModernMenuScriptNotFound");
+    public string SettingsSavedStatus => GetApp("Settings.SavedStatus");
+
+    public string WizardTitle => GetApp("Wizard.Title");
+    public string WizardStep1 => GetApp("Wizard.Step1");
+    public string WizardStep2 => GetApp("Wizard.Step2");
+    public string WizardStep3 => GetApp("Wizard.Step3");
+    public string WizardNameLabel => GetApp("Wizard.NameLabel");
+    public string WizardCloseBehaviorLabel => GetApp("Wizard.CloseBehaviorLabel");
+    public string WizardAutoCleanTitle => GetApp("Wizard.AutoCleanTitle");
+    public string WizardAutoCleanDesc => GetApp("Wizard.AutoCleanDesc");
+    public string WizardKeepDataTitle => GetApp("Wizard.KeepDataTitle");
+    public string WizardKeepDataDesc => GetApp("Wizard.KeepDataDesc");
+    public string WizardStartingSystemLabel => GetApp("Wizard.StartingSystemLabel");
+    public string WizardNetworkAccessLabel => GetApp("Wizard.NetworkAccessLabel");
+    public string WizardNetOfflineTitle => GetApp("Wizard.NetOfflineTitle");
+    public string WizardNetOfflineDesc => GetApp("Wizard.NetOfflineDesc");
+    public string WizardNetInternetTitle => GetApp("Wizard.NetInternetTitle");
+    public string WizardNetInternetDesc => GetApp("Wizard.NetInternetDesc");
+    public string WizardNetNatTitle => GetApp("Wizard.NetNatTitle");
+    public string WizardNetNatDesc => GetApp("Wizard.NetNatDesc");
+    public string WizardNetBridgeTitle => GetApp("Wizard.NetBridgeTitle");
+    public string WizardNetBridgeDesc => GetApp("Wizard.NetBridgeDesc");
+    public string WizardClipboardLabel => GetApp("Wizard.ClipboardLabel");
+    public string WizardPerfProfileLabel => GetApp("Wizard.PerfProfileLabel");
+    public string WizardPerfLightTitle => GetApp("Wizard.PerfLightTitle");
+    public string WizardPerfLightDesc => GetApp("Wizard.PerfLightDesc");
+    public string WizardPerfBalancedTitle => GetApp("Wizard.PerfBalancedTitle");
+    public string WizardPerfBalancedDesc => GetApp("Wizard.PerfBalancedDesc");
+    public string WizardPerfHighTitle => GetApp("Wizard.PerfHighTitle");
+    public string WizardProfileGpuIncluded => GetApp("Wizard.ProfileGpuIncluded");
+    public string WizardSummaryNameLabel => GetApp("Wizard.SummaryNameLabel");
+    public string WizardSummaryLifecycleLabel => GetApp("Wizard.SummaryLifecycleLabel");
+    public string WizardSummaryNetworkLabel => GetApp("Wizard.SummaryNetworkLabel");
+    public string WizardSummaryResourcesLabel => GetApp("Wizard.SummaryResourcesLabel");
+    public string WizardBorderColorLabel => GetApp("Wizard.BorderColorLabel");
+    public string WizardBack => GetApp("Wizard.Back");
+    public string WizardContinue => GetApp("Wizard.Continue");
+    public string WizardCreate => GetApp("Wizard.Create");
+    public string WizardCreateAndLaunch => GetApp("Wizard.CreateAndLaunch");
+
+    public string DialogOk => GetApp("Dialog.Ok");
+    public string DialogHostInstalledTitle => GetApp("Dialog.HostInstalledTitle");
+    public string DialogHostInstalledUseInstaller => GetApp("Dialog.HostInstalledUseInstaller");
+    public string DialogHostInstalledRunAnyway => GetApp("Dialog.HostInstalledRunAnyway");
+    public string DialogRestartTitle => GetApp("Dialog.RestartTitle");
+    public string DialogRestartNextBoot => GetApp("Dialog.RestartNextBoot");
+    public string DialogRestartNow => GetApp("Dialog.RestartNow");
+    public string DialogDeleteSandboxTitle => GetApp("Dialog.DeleteSandboxTitle");
+    public string DialogRestoreSnapshotTitle => GetApp("Dialog.RestoreSnapshotTitle");
+    public string DialogRestoreSnapshotAction => GetApp("Dialog.RestoreSnapshotAction");
+    public string DialogDeleteSnapshotTitle => GetApp("Dialog.DeleteSnapshotTitle");
+    public string DialogDeleteTemplateTitle => GetApp("Dialog.DeleteTemplateTitle");
+    public string DialogDeleteBaseImageTitle => GetApp("Dialog.DeleteBaseImageTitle");
+    public string DialogErrorTitle => GetApp("Dialog.ErrorTitle");
+
+    public string ServiceOfflineOperationBlocked => GetApp("Service.OfflineOperationBlocked");
+    public string ServiceEmptyResponse => GetApp("Service.EmptyResponse");
+    public string StatusReady => GetApp("Status.Ready");
+
+    public string NavBaseImages => GetApp("Nav.BaseImages");
+    public string NavTemplates => GetApp("Nav.Templates");
+    public string NavActivity => GetApp("Nav.Activity");
+
+    public string ActivityTitle => GetApp("Activity.Title");
+    public string ActivityFilterAll => GetApp("Activity.FilterAll");
+    public string ActivityFilterActive => GetApp("Activity.FilterActive");
+    public string ActivityFilterIssues => GetApp("Activity.FilterIssues");
+    public string ActivityClear => GetApp("Activity.Clear");
+    public string ActivityCopy => GetApp("Activity.Copy");
+    public string ActivityCopiedToast => GetApp("Activity.CopiedToast");
+    public string ActivityEmpty => GetApp("Activity.Empty");
+    public string ActivityInProgressTag => GetApp("Activity.InProgressTag");
+    public string ActivityCategorySystem => GetApp("Activity.CategorySystem");
+    public string ActivityCategorySandbox => GetApp("Activity.CategorySandbox");
+    public string ActivityCategoryTemplate => GetApp("Activity.CategoryTemplate");
+    public string ActivityCategoryImage => GetApp("Activity.CategoryImage");
+    public string ActivityCategoryNetwork => GetApp("Activity.CategoryNetwork");
+    public string ActivityCategoryStandby => GetApp("Activity.CategoryStandby");
+
+    public string HomeCustomNetTitle => GetApp("Home.CustomNetTitle");
+    public string HomeCustomNetSubtitle => GetApp("Home.CustomNetSubtitle");
+    public string HomeCustomNetModeLabel => GetApp("Home.CustomNetModeLabel");
+    public string HomeCustomNetNatOption => GetApp("Home.CustomNetNatOption");
+    public string HomeCustomNetNatDesc => GetApp("Home.CustomNetNatDesc");
+    public string HomeCustomNetBridgeOption => GetApp("Home.CustomNetBridgeOption");
+    public string HomeCustomNetBridgeDesc => GetApp("Home.CustomNetBridgeDesc");
+    public string HomeCustomNetAdapterLabel => GetApp("Home.CustomNetAdapterLabel");
+    public string HomeCustomNetDomainsLabel => GetApp("Home.CustomNetDomainsLabel");
+    public string HomeCustomNetDomainsHint => GetApp("Home.CustomNetDomainsHint");
+    public string HomeCustomNetBlockToggle => GetApp("Home.CustomNetBlockToggle");
+    public string HomeCustomNetApply => GetApp("Home.CustomNetApply");
+    public string HomeCustomNetSummaryNat => GetApp("Home.CustomNetSummaryNat");
+    public string HomeCustomNetSummaryBridge => GetApp("Home.CustomNetSummaryBridge");
+    public string HomeExistingRunning => GetApp("Home.ExistingRunning");
+    public string HomeExistingStopped => GetApp("Home.ExistingStopped");
+
+    public string SandboxesTemporaryRunningTag => GetApp("Sandboxes.TemporaryRunningTag");
+    public string SandboxesTemporaryReadOnlyHint => GetApp("Sandboxes.TemporaryReadOnlyHint");
+
+    public string SettingsSectionGeneral => GetApp("Settings.SectionGeneral");
+    public string SettingsSectionSandboxDefaults => GetApp("Settings.SectionSandboxDefaults");
+    public string SettingsSectionSystem => GetApp("Settings.SectionSystem");
+    public string SettingsDefaultResourcesLabel => GetApp("Settings.DefaultResourcesLabel");
+    public string SettingsDefaultGpuLabel => GetApp("Settings.DefaultGpuLabel");
+    public string SettingsDefaultClipboardLabel => GetApp("Settings.DefaultClipboardLabel");
+    public string SettingsDefaultBorderColorLabel => GetApp("Settings.DefaultBorderColorLabel");
+    public string SettingsServiceStatusLabel => GetApp("Settings.ServiceStatusLabel");
+    public string SettingsServiceConnected => GetApp("Settings.ServiceConnected");
+    public string SettingsServiceDisconnected => GetApp("Settings.ServiceDisconnected");
+    public string SettingsOpenDataFolderTooltip => GetApp("Settings.OpenDataFolderTooltip");
+
+    public string DialogMaintenanceClosedTitle => GetApp("Dialog.MaintenanceClosedTitle");
+    public string DialogMaintenanceSealNow => GetApp("Dialog.MaintenanceSealNow");
+    public string DialogMaintenanceKeepRunning => GetApp("Dialog.MaintenanceKeepRunning");
+
+    public string SettingsModernMenuRegisteredStatus => GetApp("Settings.ModernMenuRegisteredStatus");
+    public string HomeCustomNetPortsHint => GetApp("Home.CustomNetPortsHint");
+    public string HomeCustomNetDefaultRuleDesc => GetApp("Home.CustomNetDefaultRuleDesc");
+    public string LibraryIsoFileTypeFilter => GetApp("Library.IsoFileTypeFilter");
+    public string LibraryDefaultBaseImageName => GetApp("Library.DefaultBaseImageName");
+    public string NetworkProtocolAny => GetApp("Network.ProtocolAny");
+    public string SandboxesLiveChangeBorderAccent => GetApp("Sandboxes.LiveChangeBorderAccent");
+    public string SandboxesLiveChangeNetworkAcl => GetApp("Sandboxes.LiveChangeNetworkAcl");
+    public string SandboxesLiveChangeSharedFolders => GetApp("Sandboxes.LiveChangeSharedFolders");
+    public string SandboxesLiveChangeBehaviorMonitoring => GetApp("Sandboxes.LiveChangeBehaviorMonitoring");
+    public string SandboxesBehaviorMonitoringLabel => GetApp("Sandboxes.BehaviorMonitoringLabel");
+    public string SandboxesBehaviorMonitoringSub => GetApp("Sandboxes.BehaviorMonitoringSub");
+    public string ServiceMissingSandboxProfile => GetApp("Service.MissingSandboxProfile");
+    public string ServiceMissingSandboxId => GetApp("Service.MissingSandboxId");
+    public string ServiceMissingSettingsPayload => GetApp("Service.MissingSettingsPayload");
+    public string ServiceMissingNetworkAclPayload => GetApp("Service.MissingNetworkAclPayload");
+
+    public string OnboardingStep1Eyebrow => GetApp("Onboarding.Step1Eyebrow");
+    public string OnboardingStep1Title => GetApp("Onboarding.Step1Title");
+    public string OnboardingStep1Subtitle => GetApp("Onboarding.Step1Subtitle");
+    public string OnboardingDropIsoTitle => GetApp("Onboarding.DropIsoTitle");
+    public string OnboardingDropIsoSubtitle => GetApp("Onboarding.DropIsoSubtitle");
+    public string OnboardingBrowseIsoButton => GetApp("Onboarding.BrowseIsoButton");
+    public string OnboardingInspectingIso => GetApp("Onboarding.InspectingIso");
+    public string OnboardingStep1ReadyTitle => GetApp("Onboarding.Step1ReadyTitle");
+    public string OnboardingStep1ReadySubtitle => GetApp("Onboarding.Step1ReadySubtitle");
+    public string OnboardingChangeIsoButton => GetApp("Onboarding.ChangeIsoButton");
+    public string OnboardingImageNameLabel => GetApp("Onboarding.ImageNameLabel");
+    public string OnboardingStartBuildButton => GetApp("Onboarding.StartBuildButton");
+    public string OnboardingStep2Eyebrow => GetApp("Onboarding.Step2Eyebrow");
+    public string OnboardingStep2Title => GetApp("Onboarding.Step2Title");
+    public string OnboardingStep2Subtitle => GetApp("Onboarding.Step2Subtitle");
+    public string OnboardingStep3Eyebrow => GetApp("Onboarding.Step3Eyebrow");
+    public string OnboardingStep3Title => GetApp("Onboarding.Step3Title");
+    public string OnboardingStep3Subtitle => GetApp("Onboarding.Step3Subtitle");
+    public string OnboardingTemplateConceptLead => GetApp("Onboarding.TemplateConceptLead");
+    public string OnboardingTemplateConceptBody => GetApp("Onboarding.TemplateConceptBody");
+    public string OnboardingTemplateCleanTitle => GetApp("Onboarding.TemplateCleanTitle");
+    public string OnboardingTemplateCleanDesc => GetApp("Onboarding.TemplateCleanDesc");
+    public string OnboardingTemplateCustomTitle => GetApp("Onboarding.TemplateCustomTitle");
+    public string OnboardingTemplateCustomDesc => GetApp("Onboarding.TemplateCustomDesc");
+    public string OnboardingTemplateNameLabel => GetApp("Onboarding.TemplateNameLabel");
+    public string OnboardingTemplateNamePlaceholder => GetApp("Onboarding.TemplateNamePlaceholder");
+    public string OnboardingTemplateDescLabel => GetApp("Onboarding.TemplateDescLabel");
+    public string OnboardingTemplateDescPlaceholder => GetApp("Onboarding.TemplateDescPlaceholder");
+    public string OnboardingContinueButton => GetApp("Onboarding.ContinueButton");
+    public string OnboardingCreateContinueButton => GetApp("Onboarding.CreateContinueButton");
+    public string OnboardingStep4Title => GetApp("Onboarding.Step4Title");
+    public string OnboardingStep4Subtitle => GetApp("Onboarding.Step4Subtitle");
+    public string OnboardingSummaryBaseImage => GetApp("Onboarding.SummaryBaseImage");
+    public string OnboardingSummaryDefaultTemplate => GetApp("Onboarding.SummaryDefaultTemplate");
+    public string OnboardingSummaryWarmStandby => GetApp("Onboarding.SummaryWarmStandby");
+    public string OnboardingEnterHomeButton => GetApp("Onboarding.EnterHomeButton");
+    public string OnboardingSkipButton => GetApp("Onboarding.SkipButton");
+    public string OnboardingCompleteToastTitle => GetApp("Onboarding.CompleteToastTitle");
+    public string OnboardingCompleteToastBody => GetApp("Onboarding.CompleteToastBody");
+
+    public string LibraryIsoNoSupportedEditions => GetApp("Library.IsoNoSupportedEditions");
+
+    public string SettingsToastPositionLabel => GetApp("Settings.ToastPositionLabel");
+    public string SettingsToastPosBottomRight => GetApp("Settings.ToastPosBottomRight");
+    public string SettingsToastPosTopRight => GetApp("Settings.ToastPosTopRight");
+    public string SettingsToastPosBottomLeft => GetApp("Settings.ToastPosBottomLeft");
+    public string SettingsToastPosTopLeft => GetApp("Settings.ToastPosTopLeft");
+    public string SettingsAnimationsLabel => GetApp("Settings.AnimationsLabel");
+    public string SettingsAnimationsSub => GetApp("Settings.AnimationsSub");
+
+    public string SandboxesApplyingSettings => GetApp("Sandboxes.ApplyingSettings");
+    public string SandboxesApplyingNetwork => GetApp("Sandboxes.ApplyingNetwork");
+    public string SandboxesApplyingShares => GetApp("Sandboxes.ApplyingShares");
+    public string SandboxesApplyingTemplate => GetApp("Sandboxes.ApplyingTemplate");
+    public string SandboxesRestartRequiredBannerFallback => GetApp("Sandboxes.RestartRequiredBannerFallback");
+    public string SandboxesTemplateTooltip => GetApp("Sandboxes.TemplateTooltip");
+    public string SandboxesTemplateStopFirstTooltip => GetApp("Sandboxes.TemplateStopFirstTooltip");
+    public string SandboxesTemplateDeleteSnapshotsFirstTooltip => GetApp("Sandboxes.TemplateDeleteSnapshotsFirstTooltip");
+
+    public string DialogSwitchTemplateTitle => GetApp("Dialog.SwitchTemplateTitle");
+    public string DialogSwitchTemplateAction => GetApp("Dialog.SwitchTemplateAction");
+
+    public string ActivityDetailTitle => GetApp("Activity.DetailTitle");
+    public string ActivityDetailTimeLabel => GetApp("Activity.DetailTimeLabel");
+    public string ActivityDetailCategoryLabel => GetApp("Activity.DetailCategoryLabel");
+    public string ActivityDetailSeverityLabel => GetApp("Activity.DetailSeverityLabel");
+    public string ActivityDetailTargetLabel => GetApp("Activity.DetailTargetLabel");
+    public string ActivityDetailSummaryLabel => GetApp("Activity.DetailSummaryLabel");
+    public string ActivityDetailDiagnosticLabel => GetApp("Activity.DetailDiagnosticLabel");
+    public string ActivityDetailCopyTooltip => GetApp("Activity.DetailCopyTooltip");
+    public string ActivityDetailCloseTooltip => GetApp("Activity.DetailCloseTooltip");
+    public string ActivityDetailCopiedToast => GetApp("Activity.DetailCopiedToast");
+    public string ActivitySeverityInfo => GetApp("Activity.SeverityInfo");
+    public string ActivitySeveritySuccess => GetApp("Activity.SeveritySuccess");
+    public string ActivitySeverityWarning => GetApp("Activity.SeverityWarning");
+    public string ActivitySeverityError => GetApp("Activity.SeverityError");
+
+    public string SettingsSectionDiagnostics => GetApp("Settings.SectionDiagnostics");
+    public string SettingsLogLevelLabel => GetApp("Settings.LogLevelLabel");
+    public string SettingsLogLevelSub => GetApp("Settings.LogLevelSub");
+    public string SettingsLogLevelStandard => GetApp("Settings.LogLevelStandard");
+    public string SettingsLogLevelDebug => GetApp("Settings.LogLevelDebug");
+    public string SettingsDiagnosticsBundleLabel => GetApp("Settings.DiagnosticsBundleLabel");
+    public string SettingsDiagnosticsBundleSub => GetApp("Settings.DiagnosticsBundleSub");
+    public string SettingsExportDiagnosticsButton => GetApp("Settings.ExportDiagnosticsButton");
+    public string SettingsExportDiagnosticsTitle => GetApp("Settings.ExportDiagnosticsTitle");
+    public string SettingsSectionAbout => GetApp("Settings.SectionAbout");
+    public string SettingsAboutDescription => GetApp("Settings.AboutDescription");
+
+    public string NavInspector => GetApp("Nav.Inspector");
+    public string SettingsSectionTemplateDefaults => GetApp("Settings.SectionTemplateDefaults");
+    public string TipSettingsTemplateDefaults => GetApp("Tip.SettingsTemplateDefaults");
+
+    public string SandboxesTabStatus => GetApp("Sandboxes.TabStatus");
+    public string SandboxesStatusOverviewTitle => GetApp("Sandboxes.StatusOverviewTitle");
+    public string SandboxesOpenInInspector => GetApp("Sandboxes.OpenInInspector");
+    public string SandboxesKpiProcesses => GetApp("Sandboxes.KpiProcesses");
+    public string SandboxesKpiFiles => GetApp("Sandboxes.KpiFiles");
+    public string SandboxesKpiRegistry => GetApp("Sandboxes.KpiRegistry");
+    public string SandboxesKpiNetwork => GetApp("Sandboxes.KpiNetwork");
+    public string SandboxesProcessTreeTitle => GetApp("Sandboxes.ProcessTreeTitle");
+    public string SandboxesProcessTreeEmpty => GetApp("Sandboxes.ProcessTreeEmpty");
+
+    public string InspectorSandboxPlaceholder => GetApp("Inspector.SandboxPlaceholder");
+    public string InspectorOfflineScan => GetApp("Inspector.OfflineScan");
+    public string InspectorOfflineScanning => GetApp("Inspector.OfflineScanning");
+    public string InspectorOfflineScanTooltip => GetApp("Inspector.OfflineScanTooltip");
+    public string InspectorOfflineScanStopFirstTooltip => GetApp("Inspector.OfflineScanStopFirstTooltip");
+    public string InspectorOfflineScanUnavailableTooltip => GetApp("Inspector.OfflineScanUnavailableTooltip");
+    public string InspectorExportAllArtifacts => GetApp("Inspector.ExportAllArtifacts");
+    public string InspectorExportAllTooltip => GetApp("Inspector.ExportAllTooltip");
+    public string InspectorNoExtractableArtifactsTooltip => GetApp("Inspector.NoExtractableArtifactsTooltip");
+    public string InspectorExportArtifactsTitle => GetApp("Inspector.ExportArtifactsTitle");
+    public string InspectorDumpMemory => GetApp("Inspector.DumpMemory");
+    public string InspectorDumpMemoryTitle => GetApp("Inspector.DumpMemoryTitle");
+    public string InspectorExportSingleArtifact => GetApp("Inspector.ExportSingleArtifact");
+
+    public string InspectorTabGraph => GetApp("Inspector.TabGraph");
+    public string InspectorTabProcessTree => GetApp("Inspector.TabProcessTree");
+    public string InspectorTabFiles => GetApp("Inspector.TabFiles");
+    public string InspectorTabRegistry => GetApp("Inspector.TabRegistry");
+    public string InspectorTabNetwork => GetApp("Inspector.TabNetwork");
+
+    public string InspectorGraphFilterProcesses => GetApp("Inspector.GraphFilterProcesses");
+    public string InspectorGraphFilterFiles => GetApp("Inspector.GraphFilterFiles");
+    public string InspectorGraphFilterRegistry => GetApp("Inspector.GraphFilterRegistry");
+    public string InspectorGraphFilterNetwork => GetApp("Inspector.GraphFilterNetwork");
+    public string InspectorGraphResetLayout => GetApp("Inspector.GraphResetLayout");
+    public string InspectorGraphEmpty => GetApp("Inspector.GraphEmpty");
+
+    public string InspectorSearchPlaceholder => GetApp("Inspector.SearchPlaceholder");
+    public string InspectorFilterAll => GetApp("Inspector.FilterAll");
+    public string InspectorFilterRunning => GetApp("Inspector.FilterRunning");
+    public string InspectorFilterExited => GetApp("Inspector.FilterExited");
+    public string InspectorFilterExtractable => GetApp("Inspector.FilterExtractable");
+    public string InspectorFilterPersistence => GetApp("Inspector.FilterPersistence");
+    public string InspectorFilterBlocked => GetApp("Inspector.FilterBlocked");
+    public string InspectorFilterAllowed => GetApp("Inspector.FilterAllowed");
+    public string InspectorTableEmpty => GetApp("Inspector.TableEmpty");
+
+    public string InspectorColSeq => GetApp("Inspector.ColSeq");
+    public string InspectorColPid => GetApp("Inspector.ColPid");
+    public string InspectorColProcessName => GetApp("Inspector.ColProcessName");
+    public string InspectorColParentPid => GetApp("Inspector.ColParentPid");
+    public string InspectorColStatus => GetApp("Inspector.ColStatus");
+    public string InspectorColStartedAt => GetApp("Inspector.ColStartedAt");
+    public string InspectorColTime => GetApp("Inspector.ColTime");
+    public string InspectorColAction => GetApp("Inspector.ColAction");
+    public string InspectorColPath => GetApp("Inspector.ColPath");
+    public string InspectorColSourceProcess => GetApp("Inspector.ColSourceProcess");
+    public string InspectorColSize => GetApp("Inspector.ColSize");
+    public string InspectorColArtifact => GetApp("Inspector.ColArtifact");
+    public string InspectorColRegistryKey => GetApp("Inspector.ColRegistryKey");
+    public string InspectorColProtocol => GetApp("Inspector.ColProtocol");
+    public string InspectorColDestination => GetApp("Inspector.ColDestination");
+
+    public string InspectorFileActionCreated => GetApp("Inspector.FileActionCreated");
+    public string InspectorFileActionModified => GetApp("Inspector.FileActionModified");
+    public string InspectorFileActionDeleted => GetApp("Inspector.FileActionDeleted");
+    public string InspectorFileActionRenamed => GetApp("Inspector.FileActionRenamed");
+    public string InspectorRegActionSetValue => GetApp("Inspector.RegActionSetValue");
+    public string InspectorRegActionCreateKey => GetApp("Inspector.RegActionCreateKey");
+    public string InspectorRegActionDeleteValue => GetApp("Inspector.RegActionDeleteValue");
+    public string InspectorRegActionDeleteKey => GetApp("Inspector.RegActionDeleteKey");
+    public string InspectorArtifactExtractable => GetApp("Inspector.ArtifactExtractable");
+    public string InspectorArtifactUnavailable => GetApp("Inspector.ArtifactUnavailable");
+    public string InspectorPersistenceTag => GetApp("Inspector.PersistenceTag");
+    public string InspectorProcessRunning => GetApp("Inspector.ProcessRunning");
+    public string InspectorProcessExited => GetApp("Inspector.ProcessExited");
+    public string InspectorNetworkBlocked => GetApp("Inspector.NetworkBlocked");
+    public string InspectorNetworkAllowed => GetApp("Inspector.NetworkAllowed");
+
+    public string InspectorPageEmpty => GetApp("Inspector.PageEmpty");
+    public string InspectorPreviousPageTooltip => GetApp("Inspector.PreviousPageTooltip");
+    public string InspectorNextPageTooltip => GetApp("Inspector.NextPageTooltip");
+
+    public string InspectorDetailProcessTitle => GetApp("Inspector.DetailProcessTitle");
+    public string InspectorDetailFileTitle => GetApp("Inspector.DetailFileTitle");
+    public string InspectorDetailRegistryTitle => GetApp("Inspector.DetailRegistryTitle");
+    public string InspectorDetailNetworkTitle => GetApp("Inspector.DetailNetworkTitle");
+    public string InspectorDetailCopy => GetApp("Inspector.DetailCopy");
+    public string InspectorDetailCopiedToast => GetApp("Inspector.DetailCopiedToast");
+    public string InspectorDetailCloseTooltip => GetApp("Inspector.DetailCloseTooltip");
+    public string InspectorDetailCommandLineLabel => GetApp("Inspector.DetailCommandLineLabel");
+    public string InspectorDetailImagePathLabel => GetApp("Inspector.DetailImagePathLabel");
+    public string InspectorDetailExitedAtLabel => GetApp("Inspector.DetailExitedAtLabel");
+    public string InspectorDetailPathAndHashLabel => GetApp("Inspector.DetailPathAndHashLabel");
+    public string InspectorDetailRegistryValueLabel => GetApp("Inspector.DetailRegistryValueLabel");
+    public string InspectorDetailValueNameLabel => GetApp("Inspector.DetailValueNameLabel");
+    public string InspectorDetailDomainLabel => GetApp("Inspector.DetailDomainLabel");
+    public string InspectorDetailPortLabel => GetApp("Inspector.DetailPortLabel");
+    public string InspectorDetailBytesSentLabel => GetApp("Inspector.DetailBytesSentLabel");
+    public string InspectorDetailEndpointLabel => GetApp("Inspector.DetailEndpointLabel");
+
+    public string SettingsSectionBehaviorAnalysis => GetApp("Settings.SectionBehaviorAnalysis");
+    public string SettingsEnableBehaviorMonitoringLabel => GetApp("Settings.EnableBehaviorMonitoringLabel");
+    public string TipSettingsBehaviorMonitoring => GetApp("Tip.SettingsBehaviorMonitoring");
+    public string SettingsMaxTelemetryStorageLabel => GetApp("Settings.MaxTelemetryStorageLabel");
+    public string TipSettingsMaxTelemetryStorage => GetApp("Tip.SettingsMaxTelemetryStorage");
+    public string InspectorTabArtifacts => GetApp("Inspector.TabArtifacts");
+    public string InspectorColFileName => GetApp("Inspector.ColFileName");
+    public string InspectorColLastWrite => GetApp("Inspector.ColLastWrite");
+    public string InspectorColExtractAction => GetApp("Inspector.ColExtractAction");
+    public string InspectorFilterDiskScan => GetApp("Inspector.FilterDiskScan");
+    public string InspectorArtifactExtractButton => GetApp("Inspector.ArtifactExtractButton");
+    public string InspectorDetailArtifactTitle => GetApp("Inspector.DetailArtifactTitle");
+    public string InspectorGraphResetZoomTooltip => GetApp("Inspector.GraphResetZoomTooltip");
+    public string InspectorMonitoringDisabledBanner => GetApp("Inspector.MonitoringDisabledBanner");
+    public string InspectorMonitoringOpenSettings => GetApp("Inspector.MonitoringOpenSettings");
+    public string InspectorMonitoringOpenSandbox => GetApp("Inspector.MonitoringOpenSandbox");
+    public string InspectorEmptySandboxesTitle => GetApp("Inspector.EmptySandboxesTitle");
+    public string InspectorEmptySandboxesDesc => GetApp("Inspector.EmptySandboxesDesc");
+    public string InspectorEmptySandboxesAction => GetApp("Inspector.EmptySandboxesAction");
+    public string InspectorDetailProcessPathLabel => GetApp("Inspector.DetailProcessPathLabel");
+    public string InspectorDetailViewDetails => GetApp("Inspector.DetailViewDetails");
+
+    public string SandboxesCollapseListTooltip => GetApp("Sandboxes.CollapseListTooltip");
+    public string SandboxesExpandListTooltip => GetApp("Sandboxes.ExpandListTooltip");
+    public string SandboxesTempBadgeTooltip => GetApp("Sandboxes.TempBadgeTooltip");
+    public string SandboxesSavedStateBadgeTooltip => GetApp("Sandboxes.SavedStateBadgeTooltip");
+    public string TipSandboxesBehaviorMonitoring => GetApp("Sandboxes.TipBehaviorMonitoring");
+    public string SandboxesTempPersistentOnlyTooltip => GetApp("Sandboxes.TempPersistentOnlyTooltip");
+    public string SandboxesTempNetworkModeTooltip => GetApp("Sandboxes.TempNetworkModeTooltip");
+    public string SandboxesTempPortForwardingTooltip => GetApp("Sandboxes.TempPortForwardingTooltip");
+    public string SandboxesTempNetworkUnavailableBanner => GetApp("Sandboxes.TempNetworkUnavailableBanner");
+    public string SandboxesTempSharesUnavailableBanner => GetApp("Sandboxes.TempSharesUnavailableBanner");
+    public string SandboxesTempSingleCopyTooltip => GetApp("Sandboxes.TempSingleCopyTooltip");
+    public string SandboxesTempDevicesTooltip => GetApp("Sandboxes.TempDevicesTooltip");
+    public string SandboxesTempComputeUnavailableBanner => GetApp("Sandboxes.TempComputeUnavailableBanner");
+    public string SandboxesTempSnapshotsUnavailableTitle => GetApp("Sandboxes.TempSnapshotsUnavailableTitle");
+    public string SandboxesTempSnapshotsUnavailableDesc => GetApp("Sandboxes.TempSnapshotsUnavailableDesc");
+
+    public string InspectorTreeExpandAllTooltip => GetApp("Inspector.TreeExpandAllTooltip");
+    public string InspectorTreeCollapseAllTooltip => GetApp("Inspector.TreeCollapseAllTooltip");
+    public string InspectorTreeExpandNodeTooltip => GetApp("Inspector.TreeExpandNodeTooltip");
+    public string InspectorTreeCollapseNodeTooltip => GetApp("Inspector.TreeCollapseNodeTooltip");
+    public string InspectorProvRemoteThread => GetApp("Inspector.ProvRemoteThread");
+    public string InspectorProvWmi => GetApp("Inspector.ProvWmi");
+    public string InspectorProvService => GetApp("Inspector.ProvService");
+    public string InspectorProvScheduledTask => GetApp("Inspector.ProvScheduledTask");
+    public string InspectorProvPpidSpoofed => GetApp("Inspector.ProvPpidSpoofed");
+    public string InspectorDetailCreationMethodLabel => GetApp("Inspector.DetailCreationMethodLabel");
+    public string InspectorDetailCreatorPidLabel => GetApp("Inspector.DetailCreatorPidLabel");
+
+    public string InspectorFilterButton => GetApp("Inspector.FilterButton");
+    public string InspectorFilterDialogTitle => GetApp("Inspector.FilterDialogTitle");
+    public string InspectorFilterDialogTip => GetApp("Inspector.FilterDialogTip");
+    public string InspectorFilterLogicAnd => GetApp("Inspector.FilterLogicAnd");
+    public string InspectorFilterLogicOr => GetApp("Inspector.FilterLogicOr");
+    public string InspectorFilterLogicChipAnd => GetApp("Inspector.FilterLogicChipAnd");
+    public string InspectorFilterLogicChipOr => GetApp("Inspector.FilterLogicChipOr");
+    public string InspectorFilterLogicToggleTooltip => GetApp("Inspector.FilterLogicToggleTooltip");
+    public string InspectorFilterAddCondition => GetApp("Inspector.FilterAddCondition");
+    public string InspectorFilterAddConditionTooltip => GetApp("Inspector.FilterAddConditionTooltip");
+    public string InspectorFilterClear => GetApp("Inspector.FilterClear");
+    public string InspectorFilterClearTooltip => GetApp("Inspector.FilterClearTooltip");
+    public string InspectorFilterApply => GetApp("Inspector.FilterApply");
+    public string InspectorFilterColumnTooltip => GetApp("Inspector.FilterColumnTooltip");
+    public string InspectorFilterColumnResetTooltip => GetApp("Inspector.FilterColumnResetTooltip");
+    public string InspectorFilterOpenMultiTooltip => GetApp("Inspector.FilterOpenMultiTooltip");
+    public string InspectorFilterRemoveChipTooltip => GetApp("Inspector.FilterRemoveChipTooltip");
+    public string InspectorFilterValuePlaceholder => GetApp("Inspector.FilterValuePlaceholder");
+    public string InspectorFilterOpEquals => GetApp("Inspector.FilterOpEquals");
+    public string InspectorFilterOpNotEquals => GetApp("Inspector.FilterOpNotEquals");
+    public string InspectorFilterOpContains => GetApp("Inspector.FilterOpContains");
+    public string InspectorFilterOpNotContains => GetApp("Inspector.FilterOpNotContains");
+    public string InspectorFilterOpStartsWith => GetApp("Inspector.FilterOpStartsWith");
+    public string InspectorFilterOpGreaterThan => GetApp("Inspector.FilterOpGreaterThan");
+    public string InspectorFilterOpLessThan => GetApp("Inspector.FilterOpLessThan");
+    public string InspectorFilterFieldCommandLine => GetApp("Inspector.FilterFieldCommandLine");
+    public string InspectorFilterFieldCreation => GetApp("Inspector.FilterFieldCreation");
+    public string InspectorFilterFieldExtractable => GetApp("Inspector.FilterFieldExtractable");
+    public string InspectorFilterFieldSource => GetApp("Inspector.FilterFieldSource");
+    public string InspectorFilterFieldValueName => GetApp("Inspector.FilterFieldValueName");
+    public string InspectorFilterFieldPersistence => GetApp("Inspector.FilterFieldPersistence");
+    public string InspectorFilterFieldPort => GetApp("Inspector.FilterFieldPort");
+    public string InspectorFilterSourceLive => GetApp("Inspector.FilterSourceLive");
+    public string InspectorFilterNormalTag => GetApp("Inspector.FilterNormalTag");
+    public string InspectorFilterUnavailableTag => GetApp("Inspector.FilterUnavailableTag");
+    public string InspectorFilterPresetDelete => GetApp("Inspector.FilterPresetDelete");
+
+    public static bool HasAppKey(string? key)
+    {
+        return !string.IsNullOrWhiteSpace(key)
+            && (s_appEnglishStrings.ContainsKey(key) || s_appSimplifiedChineseStrings.ContainsKey(key));
+    }
+
+    public static string GetApp(string key)
+    {
+        Dictionary<string, string> active = string.Equals(
+            SandvisorLocalizer.EffectiveLanguage,
+            SandvisorLocalizer.SimplifiedChineseLanguageCode,
+            StringComparison.OrdinalIgnoreCase)
+            ? s_appSimplifiedChineseStrings
+            : s_appEnglishStrings;
+
+        if (active.TryGetValue(key, out string? value) && !string.IsNullOrEmpty(value))
+        {
+            return value;
+        }
+
+        if (s_appEnglishStrings.TryGetValue(key, out string? fallback) && !string.IsNullOrEmpty(fallback))
+        {
+            return fallback;
+        }
+
+        return key;
+    }
+
+    public static string FormatApp(string key, params object?[] args)
+    {
+        return string.Format(CultureInfo.CurrentCulture, GetApp(key), args);
+    }
+
+    public static string FormatAppOrFallback(string? key, IReadOnlyList<string>? args, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(key) || !HasAppKey(key))
+        {
+            return fallback;
+        }
+
+        string template = GetApp(key);
+        if (args is null || args.Count == 0)
+        {
+            return template;
+        }
+
+        object[] boxed = new object[args.Count];
+        for (int i = 0; i < args.Count; i++)
+        {
+            string rawArg = args[i];
+            if (SandvisorLocalizer.HasKey(rawArg))
+            {
+                boxed[i] = SandvisorLocalizer.Get(rawArg);
+            }
+            else if (HasAppKey(rawArg))
+            {
+                boxed[i] = GetApp(rawArg);
+            }
+            else
+            {
+                boxed[i] = rawArg;
+            }
+        }
+
+        try
+        {
+            return string.Format(CultureInfo.CurrentCulture, template, boxed);
+        }
+        catch (FormatException)
+        {
+            return fallback;
+        }
+    }
+
+    private void OnLanguageChanged()
+    {
+        if (Application.Current is null || Dispatcher.UIThread.CheckAccess())
+        {
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(string.Empty));
+            return;
+        }
+
+        Dispatcher.UIThread.Post(() =>
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(string.Empty)));
+    }
+
+    private static Dictionary<string, string> LoadAppLocale(string languageCode)
+    {
+        Assembly assembly = typeof(Loc).Assembly;
+        string suffix = $".{languageCode}.json";
+        string[] names = assembly.GetManifestResourceNames();
+
+        for (int i = 0; i < names.Length; i++)
+        {
+            if (names[i].EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                using Stream? stream = assembly.GetManifestResourceStream(names[i]);
+                if (stream is null)
+                {
+                    break;
+                }
+
+                Dictionary<string, string>? parsed = JsonSerializer.Deserialize(
+                    stream,
+                    AppLocaleJsonContext.Default.DictionaryStringString);
+                if (parsed is not null)
+                {
+                    return new Dictionary<string, string>(parsed, StringComparer.OrdinalIgnoreCase);
+                }
+            }
+        }
+
+        return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    [JsonSerializable(typeof(Dictionary<string, string>))]
+    private sealed partial class AppLocaleJsonContext : JsonSerializerContext;
+}
