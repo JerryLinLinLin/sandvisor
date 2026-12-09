@@ -277,7 +277,7 @@
   "Wizard.Create": "创建",
   "Wizard.CreateAndLaunch": "创建并启动",
   "Dialog.Ok": "确定",
-  "Dialog.HostInstalledTitle": "宿主机已安装程序",
+  "Dialog.HostInstalledTitle": "本机已安装程序",
   "Dialog.HostInstalledUseInstaller": "使用安装包",
   "Dialog.HostInstalledRunAnyway": "仍然运行",
   "Dialog.RestartTitle": "需要重启生效",

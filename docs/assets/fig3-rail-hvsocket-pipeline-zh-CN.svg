@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 460" width="1080" height="460">
+  <defs>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif; }
+      .h1 { font-size: 17px; font-weight: 600; fill: #1D1D1F; }
+      .zone { font-size: 11px; font-weight: 600; fill: #6E6E73; letter-spacing: 0.4px; }
+      .node { font-size: 13px; font-weight: 600; fill: #1D1D1F; }
+      .node-inv { font-size: 13px; font-weight: 600; fill: #FFFFFF; }
+      .meta { font-size: 11px; fill: #6E6E73; }
+      .meta-inv { font-size: 11px; fill: #A1A1A6; }
+      .edge { font-size: 10.5px; font-weight: 500; fill: #6E6E73; text-anchor: middle; }
+      .num { font-size: 10.5px; font-weight: 700; fill: #FFFFFF; text-anchor: middle; dominant-baseline: central; }
+      .ic { fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="a-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0071E3"/>
+    </marker>
+    <marker id="a-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#86868B"/>
+    </marker>
+    <!-- Official Lucide Icons (ISC License) -->
+    <symbol id="i-cpu" viewBox="0 0 24 24"><path d="M12 20v2"/><path d="M12 2v2"/><path d="M17 20v2"/><path d="M17 2v2"/><path d="M2 12h2"/><path d="M2 17h2"/><path d="M2 7h2"/><path d="M20 12h2"/><path d="M20 17h2"/><path d="M20 7h2"/><path d="M7 20v2"/><path d="M7 2v2"/><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></symbol>
+    <symbol id="i-cable" viewBox="0 0 24 24"><path d="M17 19a1 1 0 0 1-1-1v-2a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2a1 1 0 0 1-1 1z"/><path d="M17 21v-2"/><path d="M19 14V6.5a1 1 0 0 0-7 0v11a1 1 0 0 1-7 0V10"/><path d="M21 21v-2"/><path d="M3 5V3"/><path d="M4 10a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2a2 2 0 0 1-2 2z"/><path d="M7 5V3"/></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
+    <symbol id="i-window" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M14 4v4"/><path d="M18 4v4"/><path d="M2 8h20"/></symbol>
+    <symbol id="i-dash" viewBox="0 0 24 24"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></symbol>
+  </defs>
+
+  <rect width="1080" height="460" fill="#FFFFFF"/>
+  <text x="40" y="38" class="f h1">图 3  不依赖网络的 HvSocket 通道与 RAIL 无缝窗口管线</text>
+
+  <!-- Left Zone: Sandbox VM -->
+  <rect x="40" y="60" width="440" height="366" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="60" y="84" class="f zone">隔离虚拟机内部（WINDOWS 11 PRO）</text>
+
+  <!-- Node 1 -->
+  <rect x="64" y="102" width="392" height="68" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="88" cy="136" r="10" fill="#1D1D1F"/><text x="88" y="136" class="f num">1</text>
+  <use href="#i-cpu" x="114" y="127" width="18" height="18" class="ic" stroke="#6E6E73"/>
+  <text x="144" y="132" class="f node">沙盒应用程序与 GPU-PV 渲染</text>
+  <text x="144" y="150" class="f meta">硬件半虚拟化显卡或 WARP 软件回退</text>
+
+  <line x1="260" y1="170" x2="260" y2="206" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+
+  <!-- Node 2 -->
+  <rect x="64" y="210" width="392" height="68" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="88" cy="244" r="10" fill="#1D1D1F"/><text x="88" y="244" class="f num">2</text>
+  <use href="#i-monitor" x="114" y="235" width="18" height="18" class="ic" stroke="#6E6E73"/>
+  <text x="144" y="240" class="f node">远程桌面服务（RAIL 与 RDPEGFX）</text>
+  <text x="144" y="258" class="f meta">监听本机环回地址并投射权限弹窗</text>
+
+  <line x1="260" y1="282" x2="260" y2="322" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)" marker-start="url(#a-blue)"/>
+  <text x="326" y="306" class="f edge">本机环回流</text>
+
+  <!-- Node 3 -->
+  <rect x="64" y="326" width="392" height="74" rx="8" fill="#1D1D1F"/>
+  <circle cx="88" cy="363" r="10" fill="#0071E3"/><text x="88" y="363" class="f num">3</text>
+  <use href="#i-cable" x="114" y="354" width="18" height="18" class="ic" stroke="#0071E3"/>
+  <text x="144" y="359" class="f node-inv">沙盒代理服务</text>
+  <text x="144" y="377" class="f meta-inv">HvSocket 数据转发与控制桥接</text>
+
+  <!-- Right Zone: Host OS -->
+  <rect x="600" y="60" width="440" height="366" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="620" y="84" class="f zone">宿主机系统（WINDOWS 11 HOME / PRO）</text>
+
+  <!-- Node 4 -->
+  <rect x="624" y="326" width="392" height="74" rx="8" fill="#1D1D1F"/>
+  <circle cx="648" cy="363" r="10" fill="#0071E3"/><text x="648" y="363" class="f num">4</text>
+  <use href="#i-server" x="674" y="354" width="18" height="18" class="ic" stroke="#0071E3"/>
+  <text x="704" y="359" class="f node-inv">宿主机后台服务环回桥接</text>
+  <text x="704" y="377" class="f meta-inv">核验身份的本地临时环回端口</text>
+
+  <line x1="820" y1="322" x2="820" y2="282" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)" marker-start="url(#a-blue)"/>
+  <text x="886" y="306" class="f edge">本机环回流</text>
+
+  <!-- Node 5 -->
+  <rect x="624" y="210" width="392" height="68" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="648" cy="244" r="10" fill="#1D1D1F"/><text x="648" y="244" class="f num">5</text>
+  <use href="#i-dash" x="674" y="235" width="18" height="18" class="ic" stroke="#6E6E73"/>
+  <text x="704" y="240" class="f node">独立 RAIL 窗口工作进程</text>
+  <text x="704" y="258" class="f meta">进程隔离与自动凭据加密认证</text>
+
+  <line x1="820" y1="206" x2="820" y2="174" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)" marker-start="url(#a-blue)"/>
+  <text x="886" y="193" class="f edge">原生窗口表面</text>
+
+  <!-- Node 6 -->
+  <rect x="624" y="102" width="392" height="68" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.8"/>
+  <circle cx="648" cy="136" r="10" fill="#0071E3"/><text x="648" y="136" class="f num">6</text>
+  <use href="#i-window" x="674" y="127" width="18" height="18" class="ic" stroke="#0071E3"/>
+  <text x="704" y="132" class="f node">宿主机桌面原生应用窗口</text>
+  <text x="704" y="150" class="f meta">隔离色安全边框与管理员权限弹窗</text>
+
+  <!-- Center Isolation Wall & Cross-boundary HvSocket Pipe -->
+  <line x1="540" y1="60" x2="540" y2="426" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
+  <rect x="492" y="180" width="96" height="44" rx="8" fill="#FFFFFF" stroke="#1D1D1F"/>
+  <text x="540" y="199" class="f edge" fill="#1D1D1F">VMBus</text>
+  <text x="540" y="214" class="f edge">HvSocket</text>
+
+  <line x1="462" y1="363" x2="618" y2="363" stroke="#0071E3" stroke-width="2" marker-end="url(#a-blue)" marker-start="url(#a-blue)"/>
+  <rect x="488" y="330" width="104" height="22" rx="11" fill="#0071E3"/>
+  <text x="540" y="341" class="f num">无需虚拟网卡</text>
+</svg>

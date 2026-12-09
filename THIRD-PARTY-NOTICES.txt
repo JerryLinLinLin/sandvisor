@@ -1,0 +1,92 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+
+Sandvisor incorporates or depends on the following third-party open-source
+software components. Each component remains subject to its own license terms.
+
+================================================================================
+1. Runtime and Application Libraries
+================================================================================
+
+Avalonia UI (Avalonia, Avalonia.Desktop, Avalonia.Themes.Simple, Avalonia.Fonts.Inter)
+- License: MIT License
+- Copyright: Copyright (c) The AvaloniaUI Project
+- Source: https://github.com/AvaloniaUI/Avalonia
+- Note: Avalonia.Fonts.Inter bundles the Inter typeface (Copyright The Inter
+  Project Authors), licensed under the SIL Open Font License 1.1 (OFL-1.1).
+
+SkiaSharp and HarfBuzzSharp (transitive via Avalonia.Skia / Avalonia.HarfBuzz)
+- License: MIT License (Microsoft wrappers); bundles Skia (BSD-3-Clause) and
+  HarfBuzz (MIT License)
+- Copyright: Copyright (c) Microsoft Corporation; Copyright (c) Google Inc.;
+  Copyright (c) HarfBuzz Contributors
+- Source: https://github.com/mono/SkiaSharp
+
+ANGLE (Avalonia.Angle.Windows.Natives / av_libglesv2.dll)
+- License: BSD 3-Clause License (BSD-3-Clause)
+- Copyright: Copyright 2018 The ANGLE Project Authors
+- Source: https://github.com/AvaloniaUI/angle
+- Notice: Redistribution and use in source and binary forms, with or without
+  modification, are permitted under the BSD 3-Clause terms, provided that
+  redistributions retain this copyright notice, conditions, and disclaimer,
+  without warranty of any kind.
+
+CommunityToolkit.Mvvm
+- License: MIT License
+- Copyright: Copyright (c) .NET Foundation and Contributors
+- Source: https://github.com/CommunityToolkit/dotnet
+
+Devolutions.MsRdpEx
+- License: MIT License
+- Copyright: Copyright (c) Devolutions Inc.
+- Source: https://github.com/Devolutions/MsRdpEx
+
+Microsoft.Data.Sqlite, Microsoft.Extensions.Hosting,
+Microsoft.Extensions.Hosting.WindowsServices
+- License: MIT License
+- Copyright: Copyright (c) .NET Foundation and Contributors
+- Source: https://github.com/dotnet/efcore, https://github.com/dotnet/runtime
+
+SQLitePCLRaw (SQLitePCLRaw.core, SQLitePCLRaw.bundle_e_sqlite3, SQLitePCLRaw.lib.e_sqlite3)
+- License: Apache License 2.0
+- Copyright: Copyright (c) Eric Sink
+- Source: https://github.com/ericsink/SQLitePCL.raw
+
+SQLite (e_sqlite3.dll)
+- License: Public Domain
+- Source: https://www.sqlite.org/copyright.html
+
+Lucide Icons (interface and documentation SVG icon designs)
+- License: ISC License
+- Copyright: Copyright (c) Lucide Contributors
+- Source: https://github.com/lucide-icons/lucide
+
+================================================================================
+2. Optional Guest Component Downloaded During Base Image Provisioning
+================================================================================
+
+WinFsp (Windows File System Proxy)
+- License: GNU General Public License v3.0 with FLOSS License Exception
+- Copyright: Copyright (c) Bill Zissimopoulos
+- Source: https://github.com/winfsp/winfsp
+- Note: WinFsp is not bundled inside the Sandvisor host installer. It is
+  downloaded directly from its official release channel only when provisioning
+  a Windows guest base image so shared folders can be mounted inside the guest.
+
+================================================================================
+3. Test-Only Dependencies (Not Distributed in Release Installers)
+================================================================================
+
+xUnit.net v3 (xunit.v3, xunit.runner.visualstudio)
+- License: Apache License 2.0
+- Copyright: Copyright (c) .NET Foundation and Contributors
+- Source: https://github.com/xunit/xunit
+
+Microsoft.NET.Test.Sdk
+- License: MIT License
+- Copyright: Copyright (c) Microsoft Corporation
+- Source: https://github.com/microsoft/vstest
+
+Avalonia.Headless.XUnit
+- License: MIT License
+- Copyright: Copyright (c) The AvaloniaUI Project
+- Source: https://github.com/AvaloniaUI/Avalonia

@@ -49,12 +49,17 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _showToast = showToast;
         _showErrorDialog = showErrorDialog;
 
-        LanguageOptions =
-        [
+        var languageOptions = new List<LanguageOptionItem>(SandvisorLocalizer.SupportedLanguages.Count + 1)
+        {
             new LanguageOptionItem(SandvisorLocalizer.AutoLanguageCode),
-            new LanguageOptionItem(SandvisorLocalizer.EnglishLanguageCode),
-            new LanguageOptionItem(SandvisorLocalizer.SimplifiedChineseLanguageCode),
-        ];
+        };
+        for (int i = 0; i < SandvisorLocalizer.SupportedLanguages.Count; i++)
+        {
+            LanguageDescriptor descriptor = SandvisorLocalizer.SupportedLanguages[i];
+            languageOptions.Add(new LanguageOptionItem(descriptor.Code, descriptor.NativeName));
+        }
+
+        LanguageOptions = languageOptions;
 
         ToastPositionOptions =
         [

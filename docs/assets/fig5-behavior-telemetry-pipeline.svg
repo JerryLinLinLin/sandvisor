@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 540" width="1080" height="540">
   <defs>
     <style>
-      .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif; }
+      .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif; }
       .h1 { font-size: 17px; font-weight: 600; fill: #1D1D1F; }
       .zone { font-size: 11px; font-weight: 600; fill: #6E6E73; letter-spacing: 0.4px; }
       .node { font-size: 13px; font-weight: 600; fill: #1D1D1F; }
@@ -35,115 +35,115 @@
   </defs>
 
   <rect width="1080" height="540" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">图 5  零注入内核行为遥测与离线取证管线</text>
+  <text x="40" y="38" class="f h1">Figure 5  OS-Level Behavior Monitoring and Offline Verification Pipeline</text>
 
   <!-- Left Zone: Isolated Guest VM -->
   <rect x="40" y="58" width="452" height="446" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="58" y="80" class="f zone">ISOLATED GUEST VM (WINDOWS 11 PRO)</text>
+  <text x="58" y="80" class="f zone">ISOLATED VIRTUAL MACHINE (WINDOWS 11 PRO)</text>
 
-  <!-- Node 1: Kernel-Side ETW Filtering -->
+  <!-- Node 1: Kernel-Filtered ETW -->
   <rect x="58" y="96" width="416" height="142" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
   <circle cx="80" cy="122" r="10" fill="#1D1D1F"/><text x="80" y="122" class="f num">1</text>
   <use href="#i-activity" x="100" y="113" width="17" height="17" class="ic" stroke="#6E6E73"/>
-  <text x="125" y="126" class="f node">内核态 ETW 事件过滤</text>
-  <text x="125" y="143" class="f meta">EnableTraceEx2 (EVENT_FILTER_TYPE_EVENT_ID)</text>
+  <text x="125" y="126" class="f node">Kernel-Filtered Event Tracing (ETW)</text>
+  <text x="125" y="143" class="f meta">OS-Level Subscription Inside the Sandbox</text>
 
   <rect x="74" y="158" width="186" height="64" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="86" y="180" class="f node-sm">核心内核提供者 (5 源)</text>
-  <text x="86" y="198" class="f meta-sm">Process / File / Registry</text>
-  <text x="86" y="212" class="f meta-sm">Network / DNS-Client</text>
+  <text x="86" y="180" class="f node-sm">Core Activity Sources</text>
+  <text x="86" y="198" class="f meta-sm">Process, File, Registry</text>
+  <text x="86" y="212" class="f meta-sm">Network &amp; DNS Resolution</text>
 
   <rect x="272" y="158" width="186" height="64" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="284" y="180" class="f node-sm">逃逸与外壳提供者 (5 源)</text>
-  <text x="284" y="198" class="f meta-sm">WMI / Services / Task</text>
-  <text x="284" y="212" class="f meta-sm">Shell-Core / AppModel</text>
+  <text x="284" y="180" class="f node-sm">Cross-Process Sources</text>
+  <text x="284" y="198" class="f meta-sm">WMI, Services, Tasks</text>
+  <text x="284" y="212" class="f meta-sm">Shell &amp; Packaged Apps</text>
 
   <!-- Arrow 1 -> 2 -->
   <line x1="266" y1="238" x2="266" y2="274" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
-  <text x="348" y="260" class="f edge">实时过滤事件流</text>
+  <text x="348" y="260" class="f edge">Filtered Event Stream</text>
 
-  <!-- Node 2: Lineage Scoping & Zero-Injection Correlation -->
+  <!-- Node 2: Process Correlation & Scoping -->
   <rect x="58" y="278" width="416" height="206" rx="8" fill="#1D1D1F"/>
   <circle cx="80" cy="304" r="10" fill="#0071E3"/><text x="80" y="304" class="f num">2</text>
-  <use href="#i-shield" x="100" y="295" width="17" height="17" class="ic" stroke="#60A5FA"/>
-  <text x="125" y="308" class="f node-inv">血缘作用域与无注入关联引擎</text>
-  <text x="125" y="325" class="f meta-inv">Sandvisor.GuestAgent (WinTaskMonTrace)</text>
+  <use href="#i-shield" x="100" y="295" width="17" height="17" class="ic" stroke="#0071E3"/>
+  <text x="125" y="308" class="f node-inv">Process Correlation &amp; Scoping</text>
+  <text x="125" y="325" class="f meta-inv">Guest Agent Monitoring Engine</text>
 
   <rect x="74" y="340" width="384" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
   <use href="#i-cpu" x="88" y="351" width="16" height="16" class="ic" stroke="#A1A1A6"/>
-  <text x="112" y="363" class="f node-inv-sm">Job Object 与 64 位 ProcessStartKey</text>
-  <text x="446" y="363" class="f meta-inv-sm" text-anchor="end">10s 父进程宽限</text>
+  <text x="112" y="363" class="f node-inv-sm">Job Objects &amp; 64-Bit Start Keys</text>
+  <text x="446" y="363" class="f meta-inv-sm" text-anchor="end">Prevents PID Reuse</text>
 
   <rect x="74" y="386" width="384" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
-  <use href="#i-cable" x="88" y="397" width="16" height="16" class="ic" stroke="#60A5FA"/>
-  <text x="112" y="409" class="f node-inv-sm">跨进程注入与脱离归因</text>
-  <text x="446" y="409" class="f meta-inv-sm" text-anchor="end">ThreadStart / Ppid / WMI</text>
+  <use href="#i-cable" x="88" y="397" width="16" height="16" class="ic" stroke="#0071E3"/>
+  <text x="112" y="409" class="f node-inv-sm">Cross-Process Attribution</text>
+  <text x="446" y="409" class="f meta-inv-sm" text-anchor="end">Threads, WMI, Tasks</text>
 
   <rect x="74" y="432" width="384" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
   <use href="#i-box" x="88" y="443" width="16" height="16" class="ic" stroke="#A1A1A6"/>
-  <text x="112" y="455" class="f node-inv-sm">有界环形缓冲与辅助采集</text>
-  <text x="446" y="455" class="f meta-inv-sm" text-anchor="end">原生图标 / MiniDump</text>
+  <text x="112" y="455" class="f node-inv-sm">Bounded Buffer &amp; Capture</text>
+  <text x="446" y="455" class="f meta-inv-sm" text-anchor="end">Icons &amp; Memory Dumps</text>
 
   <!-- Right Zone: Host Control Plane & Inspector -->
   <rect x="564" y="58" width="476" height="446" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
   <text x="582" y="80" class="f zone">HOST CONTROL PLANE AND INSPECTOR</text>
 
-  <!-- Node 6: Multi-Condition Filter & Forensics Drawer -->
+  <!-- Node 6: Multi-Condition Filter & Detail Drawer -->
   <rect x="582" y="96" width="440" height="74" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
   <circle cx="606" cy="133" r="10" fill="#1D1D1F"/><text x="606" y="133" class="f num">6</text>
   <use href="#i-filter" x="628" y="124" width="17" height="17" class="ic" stroke="#6E6E73"/>
-  <text x="655" y="129" class="f node">多条件筛选器与侧边取证抽屉</text>
-  <text x="655" y="147" class="f meta">单列筛选弹窗、全局 AND/OR 筛选与产物导出</text>
+  <text x="655" y="129" class="f node">Multi-Condition Filters &amp; Detail Drawer</text>
+  <text x="655" y="147" class="f meta">Column Filters, Global AND/OR Rules, Exports</text>
 
   <!-- Arrow 5 -> 6 -->
   <line x1="802" y1="204" x2="802" y2="174" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
-  <text x="876" y="193" class="f edge">选中联动与内存转储</text>
+  <text x="884" y="193" class="f edge">Selection &amp; Memory Dump</text>
 
   <!-- Node 5: Behavior Inspector Workbench -->
   <rect x="582" y="206" width="440" height="76" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.5"/>
   <circle cx="606" cy="244" r="10" fill="#0071E3"/><text x="606" y="244" class="f num">5</text>
   <use href="#i-search" x="628" y="235" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="655" y="240" class="f node">行为检查器工作台（Behavior Inspector）</text>
-  <text x="655" y="258" class="f meta">VT-Graph 避让画布、可折叠进程树与来源徽章</text>
+  <text x="655" y="240" class="f node">Behavior Inspector Workbench</text>
+  <text x="655" y="258" class="f meta">Behavior Graph, Process Tree, Artifacts &amp; Network</text>
 
   <!-- Arrow 3 -> 5 -->
-  <line x1="690" y1="334" x2="690" y2="286" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
-  <text x="766" y="314" class="f edge">Named Pipe 分页查询</text>
+  <line x1="688" y1="334" x2="688" y2="286" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
+  <text x="768" y="314" class="f edge">Parameterized Queries</text>
 
-  <!-- Node 3: Telemetry Coordinator & SQLite WAL -->
-  <rect x="582" y="336" width="218" height="148" rx="8" fill="#1D1D1F"/>
+  <!-- Node 3: Per-Sandbox SQLite WAL -->
+  <rect x="582" y="336" width="212" height="148" rx="8" fill="#1D1D1F"/>
   <circle cx="604" cy="362" r="10" fill="#0071E3"/><text x="604" y="362" class="f num">3</text>
-  <use href="#i-server" x="622" y="353" width="16" height="16" class="ic" stroke="#60A5FA"/>
-  <text x="646" y="366" class="f node-inv">SQLite WAL 引擎</text>
-  <text x="646" y="383" class="f meta-inv">telemetry/&lt;id&gt;.db</text>
+  <use href="#i-server" x="622" y="353" width="16" height="16" class="ic" stroke="#0071E3"/>
+  <text x="646" y="366" class="f node-inv">SQLite WAL Store</text>
+  <text x="646" y="383" class="f meta-inv">Per-Sandbox Database</text>
 
-  <rect x="596" y="398" width="190" height="72" rx="6" fill="#2C2C2E" stroke="#48484A"/>
-  <text x="608" y="420" class="f node-inv-sm">滚动配额与白名单查询</text>
-  <text x="608" y="438" class="f meta-inv-sm">95% 触发清理最旧 15%</text>
-  <text x="608" y="454" class="f meta-inv-sm">TelemetryFilterSqlBuilder</text>
+  <rect x="596" y="398" width="184" height="72" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <text x="608" y="420" class="f node-inv-sm">Quota &amp; Safe Queries</text>
+  <text x="608" y="438" class="f meta-inv-sm">Rolling Storage Cleanup</text>
+  <text x="608" y="454" class="f meta-inv-sm">Allowlisted Bound Filters</text>
 
   <!-- Arrow 4 -> 3 -->
-  <line x1="826" y1="410" x2="804" y2="410" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <line x1="816" y1="410" x2="796" y2="410" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
 
-  <!-- Node 4: Offline VHDX Differencing -->
-  <rect x="828" y="336" width="194" height="148" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
-  <circle cx="850" cy="362" r="10" fill="#1D1D1F"/><text x="850" y="362" class="f num">4</text>
-  <use href="#i-drive" x="868" y="353" width="16" height="16" class="ic" stroke="#6E6E73"/>
-  <text x="892" y="366" class="f node">离线 VHDX 差分</text>
-  <text x="892" y="383" class="f meta">VhdxOfflineDiffer</text>
+  <!-- Node 4: Offline VHDX Diff -->
+  <rect x="818" y="336" width="204" height="148" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="840" cy="362" r="10" fill="#1D1D1F"/><text x="840" y="362" class="f num">4</text>
+  <use href="#i-drive" x="858" y="353" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="882" y="366" class="f node">Offline Disk Diff</text>
+  <text x="882" y="383" class="f meta">Read-Only VHDX Scan</text>
 
-  <rect x="842" y="398" width="166" height="72" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="854" y="420" class="f node-sm">只读顺序挂载取证</text>
-  <text x="854" y="438" class="f meta-sm">阻断重解析点逃逸</text>
-  <text x="854" y="454" class="f meta-sm">SHA-256 与 ZIP 打包</text>
+  <rect x="832" y="398" width="176" height="72" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="844" y="420" class="f node-sm">Sequential Verification</text>
+  <text x="844" y="438" class="f meta-sm">Blocks Symlink Traversal</text>
+  <text x="844" y="454" class="f meta-sm">SHA-256 &amp; ZIP Export</text>
 
-  <!-- Center Isolation Wall & Cross-boundary HvSocket Pipe (drawn on top) -->
+  <!-- Center Isolation Wall & Cross-boundary HvSocket Pipe -->
   <line x1="528" y1="58" x2="528" y2="504" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
   <rect x="484" y="148" width="88" height="42" rx="8" fill="#FFFFFF" stroke="#1D1D1F"/>
   <text x="528" y="166" class="f edge" fill="#1D1D1F">VMBus</text>
-  <text x="528" y="181" class="f edge">AF_HYPERV</text>
+  <text x="528" y="181" class="f edge">HvSocket</text>
 
   <line x1="474" y1="410" x2="578" y2="410" stroke="#0071E3" stroke-width="2" marker-end="url(#a-blue)"/>
-  <rect x="480" y="376" width="96" height="22" rx="11" fill="#0071E3"/>
-  <text x="528" y="387" class="f num">HvSocket 批次</text>
+  <rect x="472" y="376" width="112" height="22" rx="11" fill="#0071E3"/>
+  <text x="528" y="387" class="f num">HvSocket Batches</text>
 </svg>

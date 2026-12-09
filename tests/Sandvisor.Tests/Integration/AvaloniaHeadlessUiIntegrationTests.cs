@@ -1,8 +1,11 @@
+using System.Collections.Frozen;
 using System.Globalization;
 using System.IO.Pipes;
 using System.Reflection;
 using System.Security.Principal;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
@@ -30,8 +33,11 @@ using Xunit;
 
 namespace Sandvisor.Tests.Integration;
 
-public sealed class AvaloniaHeadlessUiIntegrationTests : IDisposable
+public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 {
+    [JsonSourceGenerationOptions]
+    [JsonSerializable(typeof(Dictionary<string, string>))]
+    private sealed partial class UiTestLocaleJsonContext : JsonSerializerContext;
     private sealed class RecordingBackendClient : ISandvisorBackendClient
     {
         private SandvisorStateDocument _state;
@@ -2011,12 +2017,22 @@ public sealed class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 .OfType<TextBlock>()
                 .First(tb => string.Equals(tb.Text, englishDropTitle, StringComparison.Ordinal));
 
+            // Language selector is built dynamically from Auto + SupportedLanguages using native endonyms.
+            Assert.Equal(SandvisorLocalizer.SupportedLanguages.Count + 1, viewModel.Settings.LanguageOptions.Count);
+            Assert.Equal(SandvisorLocalizer.AutoLanguageCode, viewModel.Settings.LanguageOptions[0].Code);
+            Assert.Equal("Follow system", viewModel.Settings.LanguageOptions[0].Label);
+            Assert.Equal("English", viewModel.Settings.LanguageOptions.Single(o => o.Code == SandvisorLocalizer.EnglishLanguageCode).Label);
+            Assert.Equal("简体中文", viewModel.Settings.LanguageOptions.Single(o => o.Code == SandvisorLocalizer.SimplifiedChineseLanguageCode).Label);
+
             // Switch live to zh-CN via Settings display language selector — triggers real-time auto-save immediately!
             viewModel.Settings.SelectedLanguageOption = viewModel.Settings.LanguageOptions
                 .First(o => string.Equals(o.Code, SandvisorLocalizer.SimplifiedChineseLanguageCode, StringComparison.OrdinalIgnoreCase));
             PumpUi(window);
 
             Assert.Equal(SandvisorLocalizer.SimplifiedChineseLanguageCode, SandvisorLocalizer.EffectiveLanguage);
+            Assert.Equal("跟随系统", viewModel.Settings.LanguageOptions[0].Label);
+            Assert.Equal("English", viewModel.Settings.LanguageOptions.Single(o => o.Code == SandvisorLocalizer.EnglishLanguageCode).Label);
+            Assert.Equal("简体中文", viewModel.Settings.LanguageOptions.Single(o => o.Code == SandvisorLocalizer.SimplifiedChineseLanguageCode).Label);
             Assert.NotEqual(englishHome, Loc.Instance.NavHome);
             Assert.NotEqual(englishDropTitle, Loc.Instance.HomeDropTitle);
             Assert.Equal(Loc.Instance.HomeDropTitle, dropTitleBlock.Text);
@@ -7159,37 +7175,73 @@ public sealed class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
     private static void AssertLocaleParity(Assembly assembly, string scopeName, bool forbidMiddot)
     {
-        Dictionary<string, string> en = LoadEmbeddedLocaleDictionary(assembly, "en-US.json");
-        Dictionary<string, string> zh = LoadEmbeddedLocaleDictionary(assembly, "zh-CN.json");
+        FrozenDictionary<string, FrozenDictionary<string, string>> catalogs =
+            LocaleCatalogLoader.LoadEmbeddedJsonLocales(
+                assembly,
+                scopeName,
+                UiTestLocaleJsonContext.Default.DictionaryStringString);
 
+        Assert.True(catalogs.Count >= 2, $"{scopeName}: expected at least 2 embedded locale catalogs.");
+        Assert.True(catalogs.TryGetValue(SandvisorLocalizer.EnglishLanguageCode, out FrozenDictionary<string, string>? en));
         Assert.NotEmpty(en);
-        Assert.NotEmpty(zh);
 
-        List<string> missingInZh = en.Keys.Except(zh.Keys, StringComparer.Ordinal).OrderBy(static k => k, StringComparer.Ordinal).ToList();
-        List<string> missingInEn = zh.Keys.Except(en.Keys, StringComparer.Ordinal).OrderBy(static k => k, StringComparer.Ordinal).ToList();
-
-        Assert.True(missingInZh.Count == 0, $"{scopeName}: missing in zh-CN.json -> {string.Join(", ", missingInZh)}");
-        Assert.True(missingInEn.Count == 0, $"{scopeName}: missing in en-US.json -> {string.Join(", ", missingInEn)}");
-
-        if (forbidMiddot)
+        foreach (KeyValuePair<string, FrozenDictionary<string, string>> entry in catalogs)
         {
-            Assert.DoesNotContain(en.Values, static v => v.Contains('·'));
-            Assert.DoesNotContain(zh.Values, static v => v.Contains('·'));
+            string localeCode = entry.Key;
+            FrozenDictionary<string, string> localized = entry.Value;
+            Assert.NotEmpty(localized);
+
+            List<string> missingInLocale = en.Keys.Except(localized.Keys, StringComparer.Ordinal).OrderBy(static k => k, StringComparer.Ordinal).ToList();
+            List<string> missingInEn = localized.Keys.Except(en.Keys, StringComparer.Ordinal).OrderBy(static k => k, StringComparer.Ordinal).ToList();
+
+            Assert.True(missingInLocale.Count == 0, $"{scopeName}: missing in {localeCode}.json -> {string.Join(", ", missingInLocale)}");
+            Assert.True(missingInEn.Count == 0, $"{scopeName}: missing in en-US.json -> {string.Join(", ", missingInEn)}");
+
+            foreach (KeyValuePair<string, string> pair in en)
+            {
+                string enPlaceholders = ExtractPlaceholderSignature(pair.Value);
+                string localizedPlaceholders = ExtractPlaceholderSignature(localized[pair.Key]);
+                Assert.True(
+                    string.Equals(enPlaceholders, localizedPlaceholders, StringComparison.Ordinal),
+                    $"{scopeName} ({localeCode}): placeholder mismatch for '{pair.Key}' (en-US=[{enPlaceholders}], {localeCode}=[{localizedPlaceholders}]).");
+            }
+
+            if (forbidMiddot)
+            {
+                Assert.DoesNotContain(localized.Values, static v => v.Contains('·'));
+            }
         }
     }
 
-    private static Dictionary<string, string> LoadEmbeddedLocaleDictionary(Assembly assembly, string fileSuffix)
+    private static string ExtractPlaceholderSignature(string text)
     {
-        string resourceName = assembly
-            .GetManifestResourceNames()
-            .Single(name => name.EndsWith($".{fileSuffix}", StringComparison.OrdinalIgnoreCase));
+        if (string.IsNullOrEmpty(text))
+        {
+            return string.Empty;
+        }
 
-        using Stream stream = assembly.GetManifestResourceStream(resourceName)
-            ?? throw new InvalidOperationException($"Missing embedded resource '{resourceName}'.");
+        MatchCollection matches = UiPlaceholderRegex().Matches(text);
+        if (matches.Count == 0)
+        {
+            return string.Empty;
+        }
 
-        return JsonSerializer.Deserialize<Dictionary<string, string>>(stream)
-            ?? throw new InvalidOperationException($"Failed to parse locale JSON '{resourceName}'.");
+        var indices = new HashSet<int>();
+        for (int i = 0; i < matches.Count; i++)
+        {
+            if (int.TryParse(matches[i].Groups[1].Value, out int index))
+            {
+                indices.Add(index);
+            }
+        }
+
+        List<int> sorted = [.. indices];
+        sorted.Sort();
+        return string.Join(',', sorted);
     }
+
+    [GeneratedRegex(@"\{(\d+)(?:,[^}]+)?(?::[^}]+)?\}")]
+    private static partial Regex UiPlaceholderRegex();
 
     public void Dispose()
     {

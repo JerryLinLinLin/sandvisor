@@ -213,7 +213,7 @@ public sealed partial class SetupViewModel : ObservableObject
     [RelayCommand]
     private void ToggleLanguage()
     {
-        Loc.IsChinese = !Loc.IsChinese;
+        Loc.CycleLanguage();
     }
 
     [RelayCommand]

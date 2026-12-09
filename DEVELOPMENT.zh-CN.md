@@ -1,0 +1,80 @@
+[English](DEVELOPMENT.md) | **简体中文**
+
+# 开发指南
+
+本文说明如何配置本地开发环境、从源码构建 Sandvisor、运行自动化测试、扩展多语言翻译以及提交 Pull Request。
+
+## 环境要求
+
+- Windows 11 x64（22H2 及以上）
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
+- Visual Studio 2022 或 Build Tools 的「使用 C++ 的桌面开发」工作负载（仅在 Native AOT 发布与打包安装器时需要）
+- 开启虚拟机平台（Virtual Machine Platform）或 Hyper-V（仅运行真机虚拟化集成测试时需要）
+
+## 从源码构建
+
+以 Release 模式编译整个解决方案：
+
+```powershell
+dotnet build Sandvisor.slnx -c Release
+```
+
+CI 中会将所有编译警告视为错误。建议在本地使用与 CI 一致的命令验证：
+
+```powershell
+dotnet build Sandvisor.slnx -c Release -p:TreatWarningsAsErrors=true
+```
+
+## 运行测试
+
+### 常规回归测试套件（无需管理员权限或 Hyper-V）
+
+涵盖磁盘差分、IPC 通信、行为数据存储、多语言目录一致性校验以及 Avalonia 无头界面交互测试：
+
+```powershell
+dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj -c Release --filter "Category!=PrivilegedHyperV"
+```
+
+### 虚拟化特权测试套件（需要管理员权限与 Hyper-V）
+
+在管理员权限的 PowerShell 中运行真实虚拟机、虚拟网络与离线磁盘压缩测试：
+
+```powershell
+dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj -c Release --filter "Category=PrivilegedHyperV"
+```
+
+## 打包独立安装包
+
+编译全部 Native AOT 原生二进制并生成带版本号的独立安装器与 SHA-256 校验文件：
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version 1.0.0
+```
+
+产物输出至 `artifacts/installer/`：
+
+- `Sandvisor-Setup-<version>-win-x64.exe`
+- `SHA256SUMS.txt`
+
+## 新增界面语言
+
+Sandvisor 采用内嵌 JSON 语言包，并支持标准 BCP-47 匹配与 `en-US` 自动回退：
+
+1. 在以下三个目录中参照 `en-US.json` 新增对应的 `<bcp47>.json` 文件（例如 `zh-TW.json`、`ja-JP.json`）：
+   - `src/Sandvisor.Core/Localization/Locales/`（`Sandvisor.ShellExt` 会自动链接嵌入该目录中的全部语言包）
+   - `src/Sandvisor.App/Localization/AppLocales/`
+   - `src/Sandvisor.Setup/Localization/Locales/`
+2. 在 `src/Sandvisor.Core/Localization/SandvisorLocalizer.cs` 的 `s_knownLanguageDescriptors` 中注册该语言的标识、本地显示名与区域前缀；若需区分书写脚本（如 `zh-Hant`），同时在 `SetupLoc.s_knownRules` 与 `ShellExtLocalizer.s_knownRules` 中补充前缀规则。
+3. 运行常规测试套件，本地化一致性测试会自动校验所有语言包的键名完整性与格式化占位符匹配情况。
+
+## 提交 Pull Request 流程
+
+1. 基于 `main` 创建功能分支或独立 Git worktree。
+2. 完成聚焦改动并在本地通过 Release 编译与常规回归测试。
+3. 日常开发中代码与文档允许暂时异步；一旦涉及文档或 README 更新，需同步核对并更新所有受影响的文档与多语言版本。
+4. 向 `main` 发起 PR，按模板填写改动说明、验证方式以及必填的 **AI 辅助开发声明**（所使用的工具/Harness 与具体模型）。
+5. 确认必检项 `ci-gate` 通过后再合并。
+
+## 发布版本
+
+推送符合 SemVer 规范的 `v*` 标签（例如 `v1.0.1` 或 `v1.1.0-beta.1`）即可自动触发 Release 工作流。若该提交已通过 `ci-gate`，工作流会自动跳过重复测试，直接构建 `Sandvisor-Setup-<version>-win-x64.exe` 与 `SHA256SUMS.txt` 并发布 GitHub Release。

@@ -1062,19 +1062,33 @@ public sealed partial class BaseImageItemViewModel : ObservableObject
 
 public sealed partial class LanguageOptionItem : ObservableObject
 {
-    public LanguageOptionItem(string code)
+    private readonly string? _nativeName;
+
+    public LanguageOptionItem(string code, string? nativeName = null)
     {
         Code = code;
+        _nativeName = nativeName;
     }
 
     public string Code { get; }
 
-    public string Label => Code switch
+    public string Label
     {
-        SandvisorLocalizer.EnglishLanguageCode => Loc.Instance.SettingsLanguageEnUs,
-        SandvisorLocalizer.SimplifiedChineseLanguageCode => Loc.Instance.SettingsLanguageZhCn,
-        _ => Loc.Instance.SettingsLanguageAuto,
-    };
+        get
+        {
+            if (string.Equals(Code, SandvisorLocalizer.AutoLanguageCode, StringComparison.OrdinalIgnoreCase))
+            {
+                return Loc.Instance.SettingsLanguageAuto;
+            }
+
+            if (!string.IsNullOrWhiteSpace(_nativeName))
+            {
+                return _nativeName;
+            }
+
+            return SandvisorLocalizer.GetLanguageDescriptor(Code)?.NativeName ?? Code;
+        }
+    }
 
     public void RefreshLocalizedText()
     {

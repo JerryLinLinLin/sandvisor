@@ -1,177 +1,179 @@
-# Sandvisor 产品功能清单与用户故事
+**English** | [简体中文](feature-list.zh-CN.md)
 
-版本：1.0
-关联文档：`docs/architecture.md`
+# Sandvisor feature catalog and user stories
 
-## 1. 产品体验原则
+Version: 1.0
+Architecture reference: [docs/architecture.md](architecture.md)
 
-大多数人使用桌面沙盒的目标很明确：把一个来源存疑的程序、安装包、压缩包或文件夹安全地运行起来，看清它做了什么，再决定用完后立即清空还是留到下次继续使用。传统虚拟化工具往往把虚拟交换机、差分磁盘与硬件直通参数堆在首屏，让普通用户在启动第一个软件之前就面对漫长的配置向导。
+## 1. Product experience principles
 
-Sandvisor 以日常任务意图为界面起点。软件打开后的第一屏是左右分栏的“快速启动”主页：左侧是醒目的内凹式拖拽投放井，右侧紧贴运行目标、关闭后处理方式、网络权限和软件环境四项直白设置，让用户在几秒钟内完成文件投递与隔离运行。面向开发调试、安全取证与精细管理的进阶能力，则分别收纳在可折叠左侧导航栏的沙盒实例、软件模板、基础镜像、行为检查器、活动日志与系统设置视图中，默认保持克制简洁，深入排查时又能直达底层细节。
+Most people open a desktop sandbox with a direct goal: run an untrusted program, installer, archive, or folder safely, observe what it does, and decide whether to discard everything on close or keep the workspace for later. Traditional virtualization tools expose virtual switches, differencing disks, and hardware tuning on the first screen, forcing users through lengthy setup dialogs before they can launch a single file.
 
-## 2. 全量功能清单
+Sandvisor opens directly into a side-by-side Quick Launch view built around everyday intent. The left panel offers a recessed drag-and-drop area, while the right panel places four clear controls directly beside it: launch destination, post-close handling, network access, and software environment. Users can drop a file and start working in seconds. Deeper tools for development, security review, and administration live inside the collapsible left navigation rail across Sandboxes, Templates, Base Images, Behavior Inspector, Activity Log, and Settings, keeping the default screen calm while keeping advanced controls one click away.
 
-表 1 按七个功能域汇总了 Sandvisor v1.0 的 38 项完整产品能力与面向用户的实际价值。
+## 2. Complete feature catalog
 
-表 1：Sandvisor v1.0 全量产品功能清单
+Table 1 organizes all 38 capabilities delivered in Sandvisor v1.0 across seven functional areas.
 
-| 编号 | 功能域 | 功能名称 | 面向用户的体验价值 | 交付版本 |
+Table 1: Sandvisor v1.0 feature catalog
+
+| ID | Area | Capability | User benefit | Release |
 | :--- | :--- | :--- | :--- | :--- |
-| F-01 | 快速启动与拖拽 | 主页左右分栏投放区 | 拖入单个或多个程序、安装包、文档与文件夹即可运行，同步支持浏览按钮与 Ctrl+V 粘贴路径 | V1.0 |
-| F-02 | 快速启动与拖拽 | 每沙盒独立收件箱隔离投递 | 单文件经独立通道送入当前沙盒专属 `C:\SandvisorIncoming`，多文件与目录自动分流，杜绝跨沙盒泄露 | V1.0 |
-| F-03 | 快速启动与拖拽 | 通用文件与外壳动词打开 | 除可执行程序外，直接支持压缩包、MSIX[^msix] 安装包、办公文档与文件夹，经系统外壳动词打开并完整追踪 | V1.0 |
-| F-04 | 快速启动与拖拽 | 目标与三项直白意图开关 | 在投放区右侧一键切换新建或已有沙盒、退出自动清空或保留数据、断网或仅公网以及软件环境模板 | V1.0 |
-| F-05 | 快速启动与拖拽 | 常用与运行中沙盒列表直投 | 在主页展示常用与活跃沙盒，把文件拖到任意列表行即可投递至该沙盒打开，支持一键进入行为检查器 | V1.0 |
-| F-06 | 快速启动与拖拽 | 宿主机已安装目录温和提示 | 检测到用户拖入 `C:\Program Files` 下的已装软件时，说明跨系统依赖限制并引导改用安装包安装 | V1.0 |
-| F-07 | 快速启动与拖拽 | 零处理器占用热备秒级启动 | 空闲时在后台预热并暂停一台低内存待机沙盒，拖入或右键启动临时沙盒缩短至 1 至 2 秒响应 | V1.0 |
-| F-08 | 右键菜单集成 | 文件、文件夹与空白处右键启动 | 在资源管理器中右键任意文件、文件夹或目录空白处，直接选择临时、持久化或自定义沙盒运行 | V1.0 |
-| F-09 | 右键菜单集成 | 免签名当前用户传统级联菜单 | 将级联菜单写入当前用户注册表，安装与卸载无需管理员弹窗或代码签名证书 | V1.0 |
-| F-10 | 右键菜单集成 | Windows 11 一级现代右键菜单 | 提供原生编译的 `IExplorerCommand` 稀疏包扩展，直接融入 Windows 11 顶层主右键菜单 | V1.0 |
-| F-11 | 无缝窗口与提权 | 独立进程 RAIL 原生应用窗口 | 由独立工作进程基于 RDP RAIL[^rail] 在宿主机桌面呈现单个原生顶层窗口，隔离显示异常并省去嵌套桌面 | V1.0 |
-| F-12 | 无缝窗口与提权 | 零网络 HvSocket 显示通道 | 经由 VMBus 上的 HvSocket[^hvsocket] 隧道传输画面与键鼠输入，完全断网沙盒仍可清晰流畅显示 | V1.0 |
-| F-13 | 无缝窗口与提权 | 单沙盒多应用并发与高分屏适配 | 向运行中的沙盒追加投递新程序时复用既有连接弹出多窗口，支持跨显示器拖拽、Alt+Tab 与高 DPI 缩放 | V1.0 |
-| F-14 | 无缝窗口与提权 | DWM 精准贴合安全边框与标题标识 | 读取真实窗口外框并紧贴目标窗口 Z 序绘制自定义隔离色边框，标题栏附带沙盒归属前缀防混淆 | V1.0 |
-| F-15 | 无缝窗口与提权 | UAC 提权弹窗投射与特权追踪 | 沙盒内安装程序请求管理员授权时直接在宿主机弹出同色边框提权框，并由特权作业对象持续追踪进程树 | V1.0 |
-| F-16 | 无缝窗口与提权 | 共享目录 UAC 提权路径兼容 | 经由 Windows 挂载管理器[^mountmgr] 规范卷挂载共享目录，确保目录内的安装程序正常通过提权签名路径核验 | V1.0 |
-| F-17 | 生命周期与热编辑 | 三信号退出判定与临时盘自动清理 | 联合监控普通作业对象[^jobobject]、特权作业对象与交互窗口，全部关闭后安全关机并物理删除临时 VHDX[^vhdx] 盘 | V1.0 |
-| F-18 | 生命周期与热编辑 | 持久化保留与关机离线空间压缩 | 程序关闭后有序落盘保存软件、注册表与文件，关机状态下支持离线压缩回收已删除文件占用的虚拟磁盘块 | V1.0 |
-| F-19 | 生命周期与热编辑 | 持久化沙盒一键快照与秒级回滚 | 在高风险升级或配置调整前冻结只读还原点，出现异常时几秒内回滚到健康状态 | V1.0 |
-| F-20 | 生命周期与热编辑 | 休眠内存恢复与安全冷启动回退 | 轻量持久化沙盒支持保存内存状态快速恢复；升级、快照或设备拓扑变更使旧状态失效时自动安全回退冷启动 | V1.0 |
-| F-21 | 生命周期与热编辑 | 运行中沙盒实时热编辑 | 运行中的临时沙盒与持久化沙盒均可实时修改隔离边框色、开关行为监控、调整兼容 NAT 白名单与 Plan 9 目录 | V1.0 |
-| F-22 | 生命周期与热编辑 | 客体虚拟内存提交下限保护 | 母盘自动固定 2048 MB 至 6144 MB 页面文件下限，防止内存过量分配与冷页回收期间大型应用提交耗尽闪退 | V1.0 |
-| F-23 | 行为检查与取证 | 零注入内核 ETW 行为遥测 | 不向目标进程注入任何动态链接库，通过内核态 ETW[^etw] 事件过滤实时捕获进程、文件、注册表自启与网络 DNS 活动 | V1.0 |
-| F-24 | 行为检查与取证 | 跨进程逃逸与伪造归因徽章 | 结合 64 位进程启动键消除 PID 复用混淆，自动标记远线程注入、父进程伪造、WMI、服务、计划任务与外壳激活来源 | V1.0 |
-| F-25 | 行为检查与取证 | 交互式行为图谱画布 | 内置碰撞避让物理布局引擎，直观呈现进程、文件、注册表与网络实体关系，支持平滑缩放、平移与类型筛选 | V1.0 |
-| F-26 | 行为检查与取证 | 可折叠真实进程树与原生图标 | 按真实父子血缘绘制结构引导线，展示客体提取的进程原生图标、折叠后代计数徽章以及侧边详情取证抽屉 | V1.0 |
-| F-27 | 行为检查与取证 | 单列弹窗与全局多条件复合筛选 | 六大检查器页签均支持表头单列筛选与全局 AND/OR 多条件筛选，附带活跃筛选芯片、预设与安全参数化分页查询 | V1.0 |
-| F-28 | 行为检查与取证 | 离线 VHDX 差分、ZIP 导出与内存转储 | 只读顺序比对磁盘落盘产物并计算 SHA-256[^sha256]，支持打包导出选中文件与在线进程全内存转储，超配额自动滚动清理 | V1.0 |
-| F-29 | 镜像、模板与网络 | 向导式 ISO 无人值守母盘制作 | 选择 Windows 11 Pro 官方 ISO 后自动完成系统部署、策略预置、代理注入与不可变只读基础母盘封存 | V1.0 |
-| F-30 | 镜像、模板与网络 | 可视化软件模板维护与共享 | 在可写维护会话中预装常用工具，关机自动离线压缩并重新加只读锁，供多个沙盒零复制共享 | V1.0 |
-| F-31 | 镜像、模板与网络 | 断网与四层内核 WFP 仅公网安全模式 | 支持完全移除虚拟网卡，或默认开启 HCN 叠加四层内核 WFP[^wfp] 规则，在 NAT 转换前阻断宿主机、私有内网与沙盒互访 | V1.0 |
-| F-32 | 镜像、模板与网络 | 受控白名单与透明桥接模式 | 允许面向开发沙盒放行指定宿主代理端口或内网服务，高级联调场景可选二层透明桥接并附带风险提示 | V1.0 |
-| F-33 | 镜像、模板与网络 | 外设重定向与 GPU-PV 算力配置 | 支持按沙盒开关剪贴板方向、音频、麦克风、打印机，以及调节处理器核心数、内存配额与 GPU-PV[^gpupv] 显卡加速 | V1.0 |
-| F-34 | 桌面壳层与升级 | Fluent 键鼠界面与双层可折叠轨道 | 采用 Avalonia 12 Fluent[^fluent] 主题、Mica[^mica] 材质与 Lucide 线性图标，提供动画折叠主导航与可调宽沙盒列表轨道 | V1.0 |
-| F-35 | 桌面壳层与升级 | 首次运行引导向导与系统托盘 | 首次启动分步检测虚拟化环境并引导制作母盘，支持最小化至系统托盘常驻与快速唤醒 | V1.0 |
-| F-36 | 桌面壳层与升级 | 活动日志与脱敏诊断包导出 | 集中呈现沙盒全生命周期事件时间线，一键导出含脱敏状态配置、环境摘要与近期日志的诊断压缩包 | V1.0 |
-| F-37 | 桌面壳层与升级 | 完整中英文双语界面与后端本地化 | 桌面端全部视图、提示与后台服务错误消息保持 100% 中英文双向对等，切换语言即时生效 | V1.0 |
-| F-38 | 桌面壳层与升级 | 原子升级回滚与客体代理无感热更新 | 安装器校验完整性、自动回滚并降权启动避开拖放拦截，升级前自动备份状态与数据库，母盘不可变且代理经 HvSocket 热更新 | V1.0 |
+| F-01 | Quick launch and drop | Side-by-side home drop zone | Drop single or multiple apps, installers, documents, and folders, or use file pickers and Ctrl+V paste | V1.0 |
+| F-02 | Quick launch and drop | Per-sandbox isolated file transfer | Copies individual files over HvSocket[^hvsocket] strictly inside the target sandbox disk, separating mixed file and folder drops cleanly | V1.0 |
+| F-03 | Quick launch and drop | Universal file and shell verb launch | Opens archives, MSIX[^msix] packages, office documents, and folders through system shell associations with full activity tracking | V1.0 |
+| F-04 | Quick launch and drop | Clear intent switches | Switches between new or existing sandbox, auto-clean or keep data, offline or internet-only network, and software templates in one click | V1.0 |
+| F-05 | Quick launch and drop | Direct drop onto recent and active sandboxes | Lists frequent and running sandboxes on the home screen; drop files onto any row to open them inside that sandbox or jump straight to inspection | V1.0 |
+| F-06 | Quick launch and drop | Guidance for host-installed software | Detects executables dropped from the host's installed programs folder, explains cross-system dependency limits, and guides users toward running the installer | V1.0 |
+| F-07 | Quick launch and drop | Zero-idle-CPU background standby | Prepares and pauses a low-memory standby instance while idle so ephemeral drag-and-drop or context menu launches open within seconds | V1.0 |
+| F-08 | Context menu integration | File, folder, and directory background menus | Right-click any file, folder, or empty folder background in File Explorer to launch ephemeral, persistent, or custom sandboxes | V1.0 |
+| F-09 | Context menu integration | Elevation-free per-user cascading menu | Registers a classic cascading menu strictly inside the current user profile with no administrator prompt or signing requirement | V1.0 |
+| F-10 | Context menu integration | Native Windows 11 top-level menu | Integrates directly into the primary Windows 11 File Explorer right-click menu through a native sparse package extension | V1.0 |
+| F-11 | Seamless windows and UAC | Isolated per-sandbox native windows | Projects individual sandboxed apps onto the host desktop as native top-level windows using RDP RAIL[^rail] inside a dedicated worker process | V1.0 |
+| F-12 | Seamless windows and UAC | Network-independent display transport | Carries display surfaces and input over VMBus HvSocket so completely offline sandboxes render smoothly | V1.0 |
+| F-13 | Seamless windows and UAC | Multi-app concurrency and high-DPI scaling | Opens additional programs inside a running sandbox over the existing session with multi-monitor dragging, Alt+Tab, and crisp high-DPI scaling | V1.0 |
+| F-14 | Seamless windows and UAC | DWM-aligned security borders and title prefixes | Draws custom color-coded borders aligned tightly to each window frame and prefixes window titles with the sandbox name | V1.0 |
+| F-15 | Seamless windows and UAC | Projected UAC elevation prompts and tracking | Displays sandbox administrator elevation dialogs on the host desktop with matching borders while tracking elevated child processes | V1.0 |
+| F-16 | Seamless windows and UAC | Shared-folder elevation compatibility | Mounts shared folders as canonical volumes via the Windows Mount Manager[^mountmgr] so installers inside shared folders pass UAC verification | V1.0 |
+| F-17 | Lifecycle and live settings | Three-signal exit detection and auto-cleanup | Tracks standard Job Objects[^jobobject], privileged Job Objects, and user windows together, shutting down cleanly and deleting ephemeral VHDX[^vhdx] disks on exit | V1.0 |
+| F-18 | Lifecycle and live settings | Persistent workspaces and offline compaction | Saves installed software, settings, and files cleanly on shutdown and reclaims deleted-file disk blocks through powered-off compaction | V1.0 |
+| F-19 | Lifecycle and live settings | One-click snapshots and fast rollback | Freezes read-only restore points before risky changes and rolls a persistent sandbox back within seconds | V1.0 |
+| F-20 | Lifecycle and live settings | Hibernation resume with safe startup fallback | Resumes lightweight persistent sandboxes rapidly from saved memory and falls back automatically to full startup whenever upgrades, snapshots, or device changes invalidate the state | V1.0 |
+| F-21 | Lifecycle and live settings | Live configuration on running sandboxes | Updates security border color, behavior monitoring, compatible NAT allowlist rules, and shared folders immediately without restarting | V1.0 |
+| F-22 | Lifecycle and live settings | Guest virtual memory commit protection | Configures a dedicated guest paging range inside the base image to prevent commit exhaustion crashes under host memory overcommit | V1.0 |
+| F-23 | Behavior inspection | OS-level behavior monitoring | Captures process, file, registry persistence, and DNS-resolved network activity directly through kernel-filtered ETW[^etw] inside the sandbox | V1.0 |
+| F-24 | Behavior inspection | Cross-process attribution badges | Uses 64-bit process start keys to avoid PID reuse confusion and flags remote threads, spoofed parents, WMI, services, scheduled tasks, and shell launches | V1.0 |
+| F-25 | Behavior inspection | Interactive Behavior Graph canvas | Maps relationships across processes, files, registry entries, and domains with automatic collision-avoidance layout, smooth pan and zoom, and type filters | V1.0 |
+| F-26 | Behavior inspection | Collapsible Process Tree with native icons | Draws true parent-child hierarchy connectors with native executable icons, collapsed descendant counts, and a synchronized forensic detail drawer | V1.0 |
+| F-27 | Behavior inspection | Single-column and global AND/OR filtering | Supports column-header filter popups and a global multi-condition query builder with removable chips, presets, and parameterized paged queries | V1.0 |
+| F-28 | Behavior inspection | Offline VHDX diff, Artifact export, and memory dumps | Runs read-only sequential disk diffing with SHA-256[^sha256] hashing, packages selected Artifacts into ZIP archives, captures on-demand process memory dumps, and enforces rolling storage quotas | V1.0 |
+| F-29 | Images, templates, and network | Guided unattended base image setup | Builds, configures, compacts, and locks an immutable read-only Windows 11 base image automatically from an official ISO | V1.0 |
+| F-30 | Images, templates, and network | Visual software template maintenance | Installs reusable toolsets during writable maintenance sessions, compacts space offline, and re-locks templates read-only for shared use | V1.0 |
+| F-31 | Images, templates, and network | Offline and kernel-enforced Internet-Only modes | Supports adapter-free offline sandboxes or default HCN networking backed by kernel WFP[^wfp] rules blocking host, private LAN, and cross-sandbox traffic before NAT | V1.0 |
+| F-32 | Images, templates, and network | Custom NAT allowlist and Transparent Bridge | Permits specific host proxy ports or internal test servers on demand, and offers Layer 2 bridging with explicit risk warnings for lab testing | V1.0 |
+| F-33 | Images, templates, and network | Peripheral controls and GPU-PV acceleration | Configures clipboard direction, audio, microphone, printers, CPU cores, memory limits, and GPU-PV[^gpupv] hardware graphics per sandbox | V1.0 |
+| F-34 | Desktop shell and upgrades | Fluent interface with two-tier collapsible rails | Uses Windows 11 Fluent[^fluent] styling, Mica[^mica] backdrop, and Lucide outline icons with an animated navigation rail and resizable sandbox list rail | V1.0 |
+| F-35 | Desktop shell and upgrades | First-run onboarding wizard and system tray | Checks host virtualization readiness, guides initial ISO import step by step, and stays accessible from the system tray | V1.0 |
+| F-36 | Desktop shell and upgrades | Activity log and redacted diagnostic bundle | Displays a timeline of sandbox lifecycle events and exports a redacted support archive containing configuration summaries and recent logs | V1.0 |
+| F-37 | Desktop shell and upgrades | Complete English and Simplified Chinese localization | Provides full bilingual parity across every desktop view, guidance prompt, and background service message with instant language switching | V1.0 |
+| F-38 | Desktop shell and upgrades | Rollback-safe upgrades and automatic agent updates | Verifies installer integrity, backs up binaries and databases, starts the UI under standard user privileges, preserves immutable base images, and updates the guest agent automatically over HvSocket | V1.0 |
 
-## 3. 典型用户故事
+## 3. End-to-end user stories
 
-下面通过七个贴近真实工作与日常排障的使用场景，说明表 1 中的产品能力如何协作落地。图 1 先从用户视角概括最核心的操作主路径。
+Seven everyday scenarios show how the capabilities in Table 1 work together in practice. Figure 1 summarizes the primary user path across these workflows.
 
 ```mermaid
 %%{init: {'theme': 'neutral'}}%%
 flowchart LR
-    U["1. 用户拿到文件、安装包或文件夹"] --> E1["2. 拖入主页投放井或 Ctrl+V 粘贴"]
-    U --> E2["2. 资源管理器右键选择运行模式"]
-    U --> E3["2. 拖入主页或列表中的已有沙盒"]
-    E1 --> C["3. 确认偏好并独立投递<br/>独立收件箱或只读共享卷"]
+    U["1. Receive file, installer, or folder"] --> E1["2. Drop on home zone or Ctrl+V"]
+    U --> E2["2. Right-click in File Explorer"]
+    U --> E3["2. Drop onto an existing sandbox row"]
+    E1 --> C["3. Confirm defaults and isolate files"]
     E2 --> C
-    E3 --> R["4. 弹出带安全边框的原生应用与 UAC 窗口<br/>支持运行期热编辑与行为检查器观测"]
+    E3 --> R["4. Use color-bordered native windows and Inspector"]
     C --> R
-    R --> D1["5. 关闭全部应用窗口<br/>临时模式按需取证后自动删除差分盘"]
-    R --> D2["5. 关闭全部应用窗口<br/>持久化模式落盘保留数据与行为记录"]
+    R --> D1["5. Close all windows to auto-clean ephemeral disk"]
+    R --> D2["5. Close all windows to preserve persistent workspace"]
 ```
 
-图 1 展示了用户在桌面上的五步直观体验路径：
+Figure 1 outlines the five-step desktop workflow:
 
-1. 用户从浏览器下载了一个压缩包或安装包，收到一份来源存疑的办公附件，或者需要启动一套长期隔离的工作环境。
-2. 用户按当前手头最顺手的方式触发：直接拖入 Sandvisor 主页左侧的投放井、使用资源管理器一级或级联右键菜单，或者将文件拖放到主页下方某一个常用或运行中的沙盒行上。
-3. 走通用启动入口时，用户沿用安全的默认偏好（退出自动清空、仅公网安全、纯净系统），或者在右侧栏顺手切换网络模式、模板与目标沙盒；单文件自动进入该沙盒专属收件箱，文件夹则以只读方式挂载。
-4. 沙盒在后台快速准备就绪，目标软件与可能触发的 UAC 提权对话框直接以带隔离色边框的原生顶层窗口显示在 Windows 11 桌面上。运行期间用户可随时热修改边框色、开关行为监测或进入行为检查器实时排查。
-5. 当用户关闭最后一个应用窗口且后台派生进程全部退出后，Sandvisor 自动收尾。临时模式可留存本次取证摘要后立即删除差分磁盘，持久化模式则完整保存磁盘与行为数据库供下次继续使用。
+1. A user downloads an archive or installer from the web, receives an unverified email attachment, or opens a long-running isolated workspace.
+2. The user starts the task through the most convenient entry point: dragging onto the Quick Launch drop zone, selecting an item from the Windows 11 File Explorer right-click menu, or dropping files directly onto a frequent or running sandbox row.
+3. For general launches, the user keeps the safe defaults (auto-clean on exit, internet-only isolation, clean environment) or adjusts destination, network policy, and template in the adjacent preference panel; single files copy into isolated sandbox storage while folders mount read-only.
+4. The sandbox opens within seconds, displaying the target application and any UAC elevation prompts as native top-level windows wrapped in color-coded security borders. While the sandbox runs, the user can adjust live settings or review activity in the Behavior Inspector.
+5. After the user closes the last window and all background child processes exit, Sandvisor finishes automatically by deleting the temporary differencing disk for ephemeral runs or saving the disk and behavior database for persistent workspaces.
 
-### 故事一：临时试用来源不明的小工具，用完不留痕迹
+### Story 1: Try an unverified utility once and leave zero trace
 
-林然周末整理扫描件时，在网上找到一款个人开发者发布的免费 PDF 批量重命名工具。这个工具以压缩包形式分发，没有数字签名，也不确定里面是否夹带推广程序或异常后台行为。直接双击担心污染主力电脑，专门开一台完整桌面虚拟机又过于繁琐。
+Lin finds a free unsigned PDF batch-renaming tool distributed as a ZIP archive by an independent developer. He wants to rename a batch of scanned receipts without risking background installers or unwanted changes on his primary computer, yet setting up a full manual virtual machine feels too heavy for a five-minute task.
 
-他打开桌面的 Sandvisor，迎面看到左右分栏的“快速启动”主页。左侧导航栏底端显示待机沙盒已经就绪，投放井右侧的默认开关停在“新建沙盒”“自动清空”“仅公网”和“纯净系统”上。林然没有调整任何参数，直接把下载好的压缩包拖进了虚线投放井。
+He opens Sandvisor and sees the Quick Launch screen. The bottom of the navigation rail shows that the background standby instance is ready, and the preference switches sit on New Sandbox, Auto-Clean, Internet-Only, and Clean System. Without changing a single setting, he drops the archive into the recessed drop zone.
 
-大约两秒后，压缩包被投递到该沙盒专属的独立收件箱中，客体通过系统外壳动词直接打开了压缩包浏览窗口。林然解压并运行其中的重命名工具，窗口外围清晰地包裹着一圈细细的蓝色安全边框，标题栏前缀标明了临时沙盒编号。他在运行的临时沙盒详情页里临时挂载了一个仅用于导出的读写输出目录，把批量改好名的 PDF 导出出来，随后关闭了工具窗口。三信号监测确认工具及其派生子进程全部退出后，后台自动关机并物理删除了本次差分磁盘，主力电脑的注册表、启动项和局域网设备在整个过程中都没有被触碰。
+Within a couple of seconds, the archive copies strictly into that sandbox's private storage and opens through the guest system shell. Lin extracts and runs the renaming utility. A thin blue security border wraps the native application window, and the title bar displays the temporary sandbox identifier. He adds a temporary writable output folder inside the running sandbox's details view, exports his renamed PDFs, and closes the utility. Once the three-signal monitor confirms that the application and every child process have exited, Sandvisor shuts down the virtual machine and deletes the temporary differencing disk. His host registry, startup entries, and local network remain completely untouched.
 
-### 故事二：右键审查陌生代码仓库，守住本机密钥与环境变量
+### Story 2: Review an unfamiliar code repository while protecting host credentials
 
-周诚是一名全栈开发者，经常需要审查外部提交的开源仓库或接手外包发来的前端工程。这些项目一执行依赖安装命令就会触发大量第三方构建脚本，而他的主力开发机里存有 SSH 私钥、云平台访问令牌和内网访问权限。
+Zhou works as a full-stack developer who regularly audits third-party pull requests and external front-end repositories. Installing project dependencies triggers third-party post-install scripts, while his workstation holds SSH keys, cloud access tokens, and corporate intranet credentials.
 
-收到项目文件夹后，周诚在 Windows 11 资源管理器中直接右键点击该目录，在一级现代右键菜单中选中“在临时沙盒中运行”，并挑了自己维护好的“开发测试工具”模板。Sandvisor 通过 Plan 9 与挂载管理器将源码文件夹以只读方式挂载进沙盒，随后直接弹出带隔离色边框的终端与编辑器原生窗口。
+After downloading the repository folder, Zhou right-clicks it in Windows 11 File Explorer, opens the primary top-level Sandvisor menu, selects Run in Ephemeral Sandbox, and picks his preconfigured Developer Tools template. Sandvisor mounts the source folder read-only over Plan 9 and the Windows Mount Manager, then opens native color-bordered terminal and editor windows on his desktop.
 
-他在隔离窗口中放心执行了依赖安装与测试。即便某个恶意依赖包试图探测宿主机本地代理端口或扫描公司内网段，也会在 NAT 转换之前被四层内核 WFP 规则直接丢弃。在测试过程中，周诚觉得需要访问公司内网的一台测试接口，便在运行中的临时沙盒网络页里直接向白名单临时添加了一条目标规则，规则即时生效而无需重启环境。测试完成后，他关闭编辑器和终端，待所有后台编译守护进程退出后，系统自动回收并清空了数百兆的临时依赖缓存。
+He runs package installation and test suites safely inside the isolated windows. If a malicious dependency attempts to probe host proxy ports or scan corporate private subnets, the kernel WFP filters drop the packets before network address translation. Midway through debugging, Zhou needs to reach one internal staging endpoint, so he adds a single allowlist rule in the running sandbox's network tab; the policy takes effect immediately without restarting. When testing ends, he closes the editor and terminal. After background build daemons exit, Sandvisor deletes hundreds of megabytes of temporary dependency caches automatically.
 
-### 故事三：给常驻后台的行业客户端建一间独立房间
+### Story 3: Keep background commercial clients inside a dedicated persistent room
 
-陈佳在制造企业负责财务对账，每个月都要登录多家企业网银，并运行一款需要管理员权限安装的老旧税控开票客户端。这类软件装在主力电脑上会塞进一堆常驻后台的安全控件与开机服务，卸载后还会遗留大量残留文件。
+Chen handles monthly financial reconciliation and must run several corporate banking helpers alongside a legacy tax-invoicing client that requires administrator privileges during installation. Installing these tools directly on her work laptop leaves persistent background services running at startup and scattered files after uninstallation.
 
-她在 Sandvisor 主页右侧把关闭后选项切到“保留数据”，新建了一个名为“网银与财务”的持久化沙盒，然后把几个客户端安装包依次拖了进去。安装程序请求管理员权限时，Sandvisor 直接把 UAC 提权确认框连同同一圈隔离色安全边框一起投射到了她的主屏幕上，点击确认后顺畅完成了安装，没有出现黑屏或路径报错。装好并确认运行正常后，她在沙盒实例的快照页点击“创建快照”，存下一份干净的还原点。
+On the Sandvisor Quick Launch screen, she toggles post-close handling to Keep Data, creates a persistent sandbox named Finance and Banking, and drops each installer in turn. When an installer requests administrator permissions, Sandvisor projects the UAC elevation dialog straight onto her desktop inside the same color-coded security border. Installation finishes smoothly with zero blank screens or path errors. After verifying every client works properly, she opens the Snapshots tab and saves a clean read-only restore point.
 
-从那以后，每到月底报税，她在主页底部的常用沙盒列表点击“网银与财务”，几秒后开票客户端就像本地软件一样弹了出来，上个月的配置完好无损。后来一次安全控件强制更新导致客户端闪退，她回到快照页点击回滚，不到半分钟就退回了升级前的健康状态。几个月后 Sandvisor 发布新版本，她直接运行安装器完成了原地升级，既有母盘、持久化财务沙盒与快照全部完好保留，客体代理也在后台自动完成了静默热更新。
+Every month since, she clicks Finance and Banking in the recent sandboxes list on the home screen and launches her invoicing tool as a native desktop window with all previous settings intact. Months later, a mandatory security plugin update breaks the invoicing app; she opens the Snapshots tab, rolls back to her clean restore point in seconds, and finishes her filing on time. When a newer release of Sandvisor arrives, she runs the installer in place. Her base image, persistent financial sandbox, and snapshots stay completely intact while the guest agent updates automatically in the background.
 
-### 故事四：完全断网审查高危邮件附件
+### Story 4: Inspect suspicious email attachments completely offline
 
-吴明在法务与合规部门工作，经常核对外部发来的合同文档和包含宏脚本的财务表格。这类文件最危险的风险在于，一旦打开触发恶意宏，就会悄悄向外部服务器回传敏感内容或下载后续载荷。
+Wu works in legal compliance and frequently checks external contract drafts and spreadsheets containing macro scripts. His primary concern is a malicious macro silently exfiltrating document contents or downloading a second-stage payload as soon as the file opens.
 
-收到一份来源存疑的表格附件后，吴明打开 Sandvisor 主页，先将右侧网络开关切到“断网”，然后把表格文件拖进投放井。Sandvisor 在不分配任何虚拟网卡的状态下启动沙盒，文件进入独立收件箱并通过外壳动词直接唤起办公软件。依托不经过网络协议栈的 HvSocket 通道，办公软件窗口流畅呈现在他的主屏幕上。
+Upon receiving a questionable spreadsheet attachment, Wu opens Sandvisor, switches Network to Offline, and drops the file onto the drop zone. Sandvisor starts a virtual machine with no virtual network adapter attached, copies the spreadsheet into isolated storage, and launches the office suite through system file associations. Display surfaces travel over VMBus HvSocket directly, so the spreadsheet renders crisply on his primary monitor with zero network connectivity.
 
-核对合同条款期间，外围的隔离色边框始终提醒他当前窗口处于离线隔离区，默认的剪贴板限制也避免了误将内部机密资料粘贴进去。核对完毕关闭窗口后，整个离线沙盒连同潜在的恶意宏脚本被一并物理清除。
+Throughout his review, the color security border reminds him that the document lives inside an offline boundary, and the default clipboard policy prevents accidentally pasting confidential host notes into the isolated window. Once he closes the spreadsheet, Sandvisor deletes the entire temporary sandbox along with any macro payloads.
 
-### 故事五：多模板低空间复用，并向运行中的沙盒直接投递文件
+### Story 5: Share one base image across multiple templates and add files to a running sandbox
 
-苏宁的日常工作横跨三维模型评审与日常工具测试，她希望浏览外部素材和运行图形工具彼此隔离，但笔记本固态硬盘剩余空间并不宽裕。
+Su splits her workday between reviewing 3D CAD assets and testing desktop utilities. She wants separate environments for browsing external files and running graphics tools without filling her laptop's solid-state drive.
 
-通过首次运行引导向导导入 Windows 11 Pro 官方镜像生成不可变基础母盘后，她派生出“纯净浏览”和“图形工具箱”两套软件模板。得益于多层写时复制差分磁盘与封存时的自动离线压缩，两套模板共享同一份底层系统文件，各自只占用了增量安装软件的空间。在“图形工具箱”的计算设置页中，她开启了 GPU-PV 显卡半虚拟化，让需要 3D 预览的工具直接调用本机物理显卡渲染。
+During initial onboarding, she imports an official Windows 11 Pro ISO once to build her immutable read-only base image, then creates two software templates named Clean Browsing and Graphics Toolkit. Because templates rely on Copy-on-Write differencing disks and compact free space automatically after maintenance, both templates share the underlying operating system and consume only incremental disk space. In the Graphics Toolkit compute settings, she enables GPU-PV so 3D previews accelerate on her laptop's physical graphics hardware.
 
-下午她正在运行“图形工具箱”查看模型时，同事发来一份补充素材。她直接把素材文件拖到主页下方正在高亮显示的“图形工具箱”列表行上，无需关闭当前窗口重开。Sandvisor 复用同一条远程应用连接，在桌面上立刻弹出第二个带同色边框的应用窗口，两个窗口并排摆放在双显示器上对照审阅。
+Later that afternoon, while viewing a model inside Graphics Toolkit, a colleague sends a supplementary asset file. Su drops the new file directly onto the active Graphics Toolkit row in the home screen sandbox list. Sandvisor reuses the existing RAIL session and opens a second matching color-bordered application window immediately, letting her arrange both windows side by side across dual monitors.
 
-### 故事六：新手误拖宿主机已安装程序时的温和引导
+### Story 6: Clear guidance when a new user drops a host-installed program
 
-王凯第一次使用硬件虚拟化沙盒。安装好 Sandvisor 后，他想把主力电脑上装在 `C:\Program Files` 里的一款大型视频剪辑软件放进沙盒里试用，于是直接把主程序可执行文件拖进了投放井。
+Wang is using hardware-virtualized desktop sandboxing for the first time. Right after installing Sandvisor, he tries to test a large commercial video editor already installed on his host computer by dragging its main executable from the host's installed programs folder into the drop zone.
 
-Sandvisor 接住拖拽路径后，自动识别出它来自宿主机已安装软件目录，并在界面给出清晰简短的提示，说明该程序依赖宿主机注册表与已安装组件，直接跨系统启动往往缺少运行文件，同时提供“直接尝试”与“改用安装包在持久化沙盒中安装”两个明确入口。王凯随即改拖官方安装包建立了一个干净的持久化工作区，顺利上手而没有被晦涩的缺库报错困住。
+Sandvisor recognizes that the path comes from the host's installed programs folder and shows a clear, brief prompt explaining that installed software depends on host registry entries and shared libraries absent inside an isolated virtual machine. The prompt gives him two direct actions: try launching it anyway, or drop the original setup installer to install it cleanly inside a persistent sandbox. Wang drops the original installer instead, builds a clean workspace, and avoids confusing missing-library error dialogs.
 
-### 故事七：零注入行为检查器深度分析可疑安装包
+### Story 7: Investigate a suspicious installer with OS-level behavior inspection
 
-赵明是一名安全分析工程师，经常需要在不触发样本反调试与反注入对抗的前提下，快速评估未知安装包的真实行为。过去在传统沙盒里排查一个样本，往往要手工翻看零散的日志文本，既难以看清伪造父进程的调用链，也容易遗漏真正写入磁盘的持久化载荷。
+Zhao is a security analyst who evaluates unfamiliar installers regularly and wants full visibility into spawned processes, dropped Artifacts, startup persistence keys, and outbound domain lookups without sifting through scattered raw log files.
 
-收到一份可疑安装包后，赵明在临时沙盒中开启行为监测并拖入样本，同时在运行期间把该临时沙盒的边框切换为醒目的警示色。样本运行后，他直接从左侧导航栏切入“行为检查器”。由于全部观测均基于客体内核态 ETW 事件过滤，样本没有检测到任何动态链接库注入，完整暴露了释放临时脚本、通过计划任务拉起隐藏进程以及写入开机自启注册表的全过程。
+After receiving a suspicious setup package, Zhao enables behavior monitoring for a temporary sandbox, switches its border to a distinct alert color while running, and drops the sample in. He switches to the Behavior Inspector in the navigation rail as the installer executes. Operating-system-level kernel event collection inside the sandbox captures every stage as the installer extracts a helper script, schedules a hidden background task, and writes an auto-start registry value.
 
-在“行为图谱”页签中，碰撞避让画布清晰展开了进程、文件、注册表与域名之间的连接关系；切换到“进程树”页签后，原本试图脱离主进程树的子进程仍被 64 位进程启动键与跨进程关联引擎稳稳挂在血缘之下，并亮出了 `ScheduledTask` 来源徽章与进程原生图标。赵明随后在顶部唤出全局多条件筛选对话框，用 `AND` 组合筛出全部包含持久化标记的注册表写入与外连域名，点击目标可疑进程一键导出了完整进程内存转储。样本退出后，离线 VHDX 差分引擎自动只读扫描并列出了所有真实落盘的文件及其 SHA-256 摘要，赵明勾选其中两个可疑可执行产物一键导出为 ZIP 取证归档，随后安全销毁了整个临时沙盒。
+In the Behavior Graph tab, the collision-avoidance canvas lays out the connections among processes, files, registry entries, and domains clearly. Switching to the Process Tree tab shows the hidden task process accurately anchored under the monitored hierarchy via 64-bit process start keys, displaying its native icon and a Scheduled Task provenance badge. Zhao opens the global multi-condition filter dialog, combines AND rules to isolate persistence registry changes and external domains, and captures a full memory dump of the suspicious process with one click. After the sample exits, offline VHDX verification mounts the disks sequentially in read-only mode, lists every created or modified Artifact with its SHA-256 hash, lets Zhao export two suspicious Artifacts as a ZIP archive, and then safely destroys the temporary sandbox.
 
-表 2 汇总了七个用户故事与全量产品功能清单的覆盖关系，便于按真实场景验收。
+Table 2 maps each user story to the feature IDs in Table 1.
 
-表 2：用户故事与核心功能对照表
+Table 2: User stories and feature coverage
 
-| 用户故事 | 典型用户角色 | 覆盖的核心功能编号 |
+| User story | Representative persona | Covered feature IDs |
 | :--- | :--- | :--- |
-| 故事一：临时试用来源不明的小工具 | 普通桌面用户 | F-01、F-02、F-03、F-04、F-07、F-11、F-14、F-17、F-21 |
-| 故事二：右键审查陌生代码仓库 | 软件开发者 | F-08、F-10、F-16、F-17、F-21、F-30、F-31、F-32 |
-| 故事三：财务与网银专用持久化环境 | 职场与财务人员 | F-04、F-05、F-11、F-15、F-18、F-19、F-20、F-34、F-38 |
-| 故事四：完全断网审查高危邮件附件 | 法务与合规审核人员 | F-01、F-02、F-03、F-04、F-12、F-14、F-17、F-31、F-33 |
-| 故事五：多模板复用与活跃沙盒直投 | 设计师与多任务用户 | F-05、F-13、F-22、F-29、F-30、F-33、F-35 |
-| 故事六：新手误拖已安装程序的温和引导 | 首次上手的普通用户 | F-01、F-06、F-18、F-34、F-35、F-37 |
-| 故事七：零注入行为检查器深度分析可疑安装包 | 安全分析与研发人员 | F-17、F-21、F-23、F-24、F-25、F-26、F-27、F-28、F-36 |
+| Story 1: Try an unverified utility once | Everyday desktop user | F-01, F-02, F-03, F-04, F-07, F-11, F-14, F-17, F-21 |
+| Story 2: Audit an unfamiliar code repository | Software developer | F-08, F-10, F-16, F-17, F-21, F-30, F-31, F-32 |
+| Story 3: Isolate persistent banking and tax clients | Finance and office user | F-04, F-05, F-11, F-15, F-18, F-19, F-20, F-34, F-38 |
+| Story 4: Inspect suspicious attachments offline | Legal and compliance reviewer | F-01, F-02, F-03, F-04, F-12, F-14, F-17, F-31, F-33 |
+| Story 5: Multi-template reuse and live file drops | Designer and multitasker | F-05, F-13, F-22, F-29, F-30, F-33, F-35 |
+| Story 6: Guidance for host-installed software | First-time sandbox user | F-01, F-06, F-18, F-34, F-35, F-37 |
+| Story 7: Investigate a suspicious installer | Security analyst | F-17, F-21, F-23, F-24, F-25, F-26, F-27, F-28, F-36 |
 
-## 术语注释
+## Terminology notes
 
-[^msix]: MSIX 是微软现代 Windows 应用打包格式，支持通过系统应用模型安全部署安装包以及使用稀疏包注册 Windows 11 一级右键菜单。
+[^hvsocket]: HvSocket (Hyper-V Socket) is a stream channel running over the Hyper-V VMBus that transfers display streams, files, control commands, and behavior events between the host and sandbox without requiring a virtual network adapter or TCP/IP.
 
-[^rail]: RAIL（Remote Applications Integrated Locally，本地集成远程应用）是微软远程桌面协议的扩展规范，允许沙盒中的应用程序与提权对话框以单个独立原生窗口的形式直接显示在宿主机 Windows 11 桌面上。
+[^msix]: MSIX is Microsoft's modern Windows application package format, supporting managed app installation as well as sparse packages for registering native Windows 11 top-level File Explorer context menus.
 
-[^hvsocket]: HvSocket（Hyper-V Socket，套接字地址族 `AF_HYPERV`）是运行在 Hyper-V 虚拟机总线之上的跨机点对点通信通道，不依赖虚拟网卡与 IP 网络，保障完全断网沙盒仍可正常显示、传文件与上报行为遥测。
+[^rail]: RAIL (Remote Applications Integrated Locally) is a Microsoft Remote Desktop extension that renders sandboxed applications and UAC elevation dialogs as individual native top-level windows on the host desktop.
 
-[^mountmgr]: MountMgr（Windows Mount Manager，挂载管理器）是 Windows 内核负责管理磁盘卷标识与规范卷符号链接的核心子系统，确保共享目录中的安装程序能够通过 UAC 签名路径核验。
+[^mountmgr]: Windows Mount Manager is the kernel subsystem that assigns persistent volume identities and canonical volume links, allowing installers inside shared folders to pass UAC signature verification.
 
-[^jobobject]: Job Object（作业对象）是 Windows 内核提供的进程树管理容器。所有由主程序派生的子进程都会自动归属同一作业对象，帮助沙盒准确判断整个应用程序何时全部退出。
+[^jobobject]: A Job Object is a Windows kernel process container that automatically tracks a root application alongside every child process it spawns so Sandvisor knows accurately when an application has fully exited.
 
-[^vhdx]: VHDX（Hyper-V Virtual Hard Disk v2）是 Windows 原生虚拟硬盘格式，支持写时复制差分磁盘链，使每个沙盒实例仅需几兆字节初始空间即可创建，并可独立删除、保留、压缩或离线差分扫描。
+[^vhdx]: VHDX (Hyper-V Virtual Hard Disk v2) is the native Windows virtual disk format supporting Copy-on-Write differencing chains for minimal initial footprints, clean ephemeral deletion, snapshots, offline compaction, and offline disk diffing.
 
-[^etw]: ETW（Event Tracing for Windows，Windows 事件追踪）是操作系统内置的高性能内核事件追踪机制，允许在不向目标进程注入动态链接库的前提下直接捕获进程、文件、注册表与网络活动。
+[^etw]: ETW (Event Tracing for Windows) is the built-in Windows kernel and system tracing framework used inside the sandbox to capture process, file, registry, and network activity directly at the operating system level.
 
-[^sha256]: SHA-256 是密码学安全散列算法，用于为离线扫描提取的落盘产物生成唯一数字指纹，并在版本升级与客体代理热更新期间校验文件完整性。
+[^sha256]: SHA-256 is a cryptographic hash algorithm used to fingerprint Artifacts during offline verification and validate binary integrity during upgrades and guest agent updates.
 
-[^wfp]: WFP（Windows Filtering Platform，Windows 过滤平台）是 Windows 内置的宿主机内核网络过滤框架，用于在 NAT 地址转换前后按优先级拦截发往宿主机与私有局域网段的连接。
+[^wfp]: WFP (Windows Filtering Platform) is the built-in Windows host kernel packet filtering framework used to block sandbox connections to the host, private local networks, and peer sandboxes before address translation.
 
-[^gpupv]: GPU-PV（GPU Paravirtualization，显卡半虚拟化）是 Windows WDDM 图形驱动模型提供的虚拟化能力，允许沙盒与宿主机共享同一块物理显卡的渲染和视频编解码硬件资源。
+[^gpupv]: GPU-PV (GPU Paravirtualization) is a Windows display driver capability that shares physical host GPU rendering and hardware video encoding resources with virtual machines.
 
-[^fluent]: Fluent Design System 是微软为 Windows 11 制定的现代桌面设计体系，强调清晰的层级结构、自适应明暗主题与面向键鼠的高效交互反馈。
+[^fluent]: Fluent Design System is Microsoft's Windows 11 desktop design language emphasizing clear visual hierarchy, adaptive light and dark themes, and responsive keyboard and mouse controls.
 
-[^mica]: Mica 是 Windows 11 桌面窗口管理器提供的动态材质效果，将桌面壁纸色彩柔和融入应用窗口背景层，带来自然的系统级视觉融合。
+[^mica]: Mica is a dynamic Windows 11 backdrop material that blends the user's desktop wallpaper softly into application window backgrounds at low graphics overhead.
