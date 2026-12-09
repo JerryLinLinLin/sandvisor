@@ -1,9 +1,12 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -17,7 +20,7 @@ internal interface IOfflineVolumeMount : IDisposable
     string VolumeRootPath { get; }
 }
 
-internal sealed class SandboxTelemetryCoordinator : IDisposable
+internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 {
     private sealed class ReadOnlyVhdxVolumeAdapter(ReadOnlyVhdxVolumeMount mount) : IOfflineVolumeMount
     {
@@ -56,6 +59,7 @@ internal sealed class SandboxTelemetryCoordinator : IDisposable
     private readonly SandboxRuntimeCoordinator _runtime;
     private readonly VhdxOfflineDiffer _offlineDiffer;
     private readonly ActivityLogStore? _activityLog;
+    private readonly ILogger _logger;
     private readonly Func<string, CancellationToken, Task<IOfflineVolumeMount>> _openOfflineVolumeAsync;
     private readonly Lock _dbMapLock = new();
     private readonly Dictionary<string, SandboxDbSlot> _dbSlots =
@@ -72,7 +76,8 @@ internal sealed class SandboxTelemetryCoordinator : IDisposable
         SandboxRuntimeCoordinator runtime,
         VhdxOfflineDiffer? offlineDiffer = null,
         ActivityLogStore? activityLog = null,
-        Func<string, CancellationToken, Task<IOfflineVolumeMount>>? openOfflineVolumeAsync = null)
+        Func<string, CancellationToken, Task<IOfflineVolumeMount>>? openOfflineVolumeAsync = null,
+        ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(guestControlClient);
@@ -83,6 +88,7 @@ internal sealed class SandboxTelemetryCoordinator : IDisposable
         _runtime = runtime;
         _offlineDiffer = offlineDiffer ?? new VhdxOfflineDiffer();
         _activityLog = activityLog;
+        _logger = logger ?? NullLogger.Instance;
         _openOfflineVolumeAsync = openOfflineVolumeAsync ?? AttachVhdxReadOnlyAsync;
     }
 
@@ -461,6 +467,7 @@ internal sealed class SandboxTelemetryCoordinator : IDisposable
         }
 
         SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+        long queryStartedAt = Stopwatch.GetTimestamp();
         bool hasDb = TryExecuteWithDatabase(
             trimmedId,
             profile?.Name,
@@ -468,6 +475,17 @@ internal sealed class SandboxTelemetryCoordinator : IDisposable
             preOpenGuard: null,
             db => db.QueryPage(queryRequest),
             out TelemetryPageResponse pageResponse);
+        if (hasDb && _logger.IsEnabled(LogLevel.Debug))
+        {
+            double elapsedMs = Stopwatch.GetElapsedTime(queryStartedAt).TotalMilliseconds;
+            LogTelemetryPageQueried(
+                _logger,
+                trimmedId,
+                queryRequest.Tab,
+                pageResponse.Page,
+                pageResponse.TotalCount,
+                elapsedMs);
+        }
 
         if (!isRunning && profile is null && !hasDb)
         {
@@ -556,6 +574,7 @@ internal sealed class SandboxTelemetryCoordinator : IDisposable
                 cancellationToken).ConfigureAwait(false);
 
             MergeOfflineArtifacts(profile.Id, profile.Name, diff);
+            LogOfflineDiskScanCompleted(_logger, profile.Id, profile.ActiveVhdxPath, diff.Files.Count);
 
             bool isMonitoringEnabled = profile.EnableBehaviorMonitoring ?? stateDoc.Settings.EnableBehaviorMonitoring;
             bool hasDb = TryExecuteWithDatabase(
@@ -751,6 +770,7 @@ internal sealed class SandboxTelemetryCoordinator : IDisposable
                         }
                         catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException or UnauthorizedAccessException)
                         {
+                            LogArtifactExtractionSkipped(_logger, trimmedId, guestPath, ex);
                             skippedEntries.Add($"{guestPath} ({ex.Message})");
                         }
                     }
@@ -817,6 +837,7 @@ internal sealed class SandboxTelemetryCoordinator : IDisposable
                         }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                         {
+                            LogArtifactExtractionSkipped(_logger, trimmedId, guestPath, ex);
                             skippedEntries.Add($"{guestPath} ({ex.Message})");
                         }
                     }
@@ -855,6 +876,7 @@ internal sealed class SandboxTelemetryCoordinator : IDisposable
                     CultureInfo.InvariantCulture,
                     $"sandboxId={trimmedId}\nzipPath={outputZipPath}\nartifactCount={stagedArtifacts.Count}\nskippedCount={skippedEntries.Count}"));
 
+            LogArtifactsExtracted(_logger, trimmedId, stagedArtifacts.Count, skippedEntries.Count, outputZipPath);
             return new IpcResponse(
                 RequestId: requestId,
                 Success: true,
@@ -926,6 +948,7 @@ internal sealed class SandboxTelemetryCoordinator : IDisposable
                 CultureInfo.InvariantCulture,
                 $"sandboxId={trimmedId}\npid={dumpRequest.ProcessId}\nguestDumpPath={guestDumpPath}\nhostDumpPath={outputPath}\nsize={HostEnvironmentService.FormatFileSizeForTrace(outputPath)}"));
 
+        LogMemoryDumpExtracted(_logger, trimmedId, dumpRequest.ProcessId, outputPath);
         return new IpcResponse(
             RequestId: requestId,
             Success: true,
@@ -1043,7 +1066,7 @@ internal sealed class SandboxTelemetryCoordinator : IDisposable
                     string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
                     RecordTelemetryDatabaseQuarantined(trimmedId, fallbackName ?? trimmedId, dbPath, quarantinedPath, ex);
 
-                    slot.Database = new SandboxTelemetryDatabase(trimmedId, fallbackName ?? trimmedId, dbPath);
+                    slot.Database = new SandboxTelemetryDatabase(trimmedId, fallbackName ?? trimmedId, dbPath, _logger);
                     result = action(slot.Database);
                     return true;
                 }
@@ -1058,13 +1081,13 @@ internal sealed class SandboxTelemetryCoordinator : IDisposable
     {
         try
         {
-            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath);
+            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger);
         }
         catch (SqliteException ex)
         {
             string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
             RecordTelemetryDatabaseQuarantined(sandboxId, sandboxName, dbPath, quarantinedPath, ex);
-            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath);
+            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger);
         }
     }
 
@@ -1075,6 +1098,7 @@ internal sealed class SandboxTelemetryCoordinator : IDisposable
         string quarantinedPath,
         SqliteException exception)
     {
+        LogTelemetryDatabaseQuarantined(_logger, sandboxId, dbPath, quarantinedPath, exception.SqliteErrorCode, exception);
         _activityLog?.Record(
             ActivityCategory.System,
             ActivitySeverity.Warning,
@@ -1480,4 +1504,69 @@ internal sealed class SandboxTelemetryCoordinator : IDisposable
 
         return null;
     }
+
+    [LoggerMessage(
+        EventId = 2321,
+        Level = LogLevel.Warning,
+        Message = "Telemetry database for sandbox {SandboxId} ('{DbPath}') failed with SQLite error {SqliteErrorCode}; quarantined to '{QuarantinedPath}' and recreated.")]
+    private static partial void LogTelemetryDatabaseQuarantined(
+        ILogger logger,
+        string sandboxId,
+        string dbPath,
+        string quarantinedPath,
+        int sqliteErrorCode,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2322,
+        Level = LogLevel.Warning,
+        Message = "Skipped extracting artifact '{GuestPath}' from sandbox {SandboxId}.")]
+    private static partial void LogArtifactExtractionSkipped(
+        ILogger logger,
+        string sandboxId,
+        string guestPath,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2323,
+        Level = LogLevel.Debug,
+        Message = "Extracted {ArtifactCount} artifact(s) ({SkippedCount} skipped) from sandbox {SandboxId} to '{OutputZipPath}'.")]
+    private static partial void LogArtifactsExtracted(
+        ILogger logger,
+        string sandboxId,
+        int artifactCount,
+        int skippedCount,
+        string outputZipPath);
+
+    [LoggerMessage(
+        EventId = 2324,
+        Level = LogLevel.Debug,
+        Message = "Completed offline VHDX diff scan for sandbox {SandboxId} ('{VhdxPath}'): {FileCount} file artifact(s).")]
+    private static partial void LogOfflineDiskScanCompleted(
+        ILogger logger,
+        string sandboxId,
+        string vhdxPath,
+        int fileCount);
+
+    [LoggerMessage(
+        EventId = 2325,
+        Level = LogLevel.Debug,
+        Message = "Extracted process memory dump for sandbox {SandboxId} PID {ProcessId} to '{OutputPath}'.")]
+    private static partial void LogMemoryDumpExtracted(
+        ILogger logger,
+        string sandboxId,
+        int processId,
+        string outputPath);
+
+    [LoggerMessage(
+        EventId = 2326,
+        Level = LogLevel.Debug,
+        Message = "Queried telemetry page for sandbox {SandboxId} (tab={Tab}, page={Page}, total={TotalCount}) in {ElapsedMs:F1} ms.")]
+    private static partial void LogTelemetryPageQueried(
+        ILogger logger,
+        string sandboxId,
+        TelemetryPageTab tab,
+        int page,
+        int totalCount,
+        double elapsedMs);
 }

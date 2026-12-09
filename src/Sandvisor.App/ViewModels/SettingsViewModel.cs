@@ -8,6 +8,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Services;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
@@ -156,6 +157,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public event Action? ToastPositionChanged;
 
     public event Action? AnimationsChanged;
+
+    public event Action<bool>? DebugLoggingChanged;
 
     public event Func<NetworkProfileConfig?, Task>? RequestOpenCustomNetworkDialog;
 
@@ -612,6 +615,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedLogLevelChanged(string value)
     {
+        bool debugEnabled = DiagnosticLogPaths.IsDebugLogLevel(value);
+        AppDiagnostics.SetDebugEnabled(debugEnabled);
+        DebugLoggingChanged?.Invoke(debugEnabled);
         TriggerAutoSave(debounce: false);
     }
 
@@ -831,6 +837,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or ArgumentException)
         {
+            AppDiagnostics.Warning("Settings", "Failed to toggle classic context menu registration.", ex);
             _suppressContextMenuSideEffects = true;
             try
             {
@@ -962,6 +969,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 desktopDir,
                 $"Sandvisor-Diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
 
+            AppDiagnostics.Info("DiagnosticsExport", $"Requesting diagnostic bundle export to '{targetPath}'.");
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(
                     Guid.NewGuid().ToString("N"),
@@ -970,6 +978,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("DiagnosticsExport", $"Backend diagnostic export failed: {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -977,6 +986,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             string savedPath = string.IsNullOrWhiteSpace(response.DiagnosticBundlePath)
                 ? targetPath
                 : response.DiagnosticBundlePath;
+            await ClientDiagnosticBundleAppender.AppendClientDiagnosticsAsync(savedPath);
+            AppDiagnostics.Info("DiagnosticsExport", $"Diagnostic bundle exported with client diagnostics to '{savedPath}'.");
             _showToast(
                 Loc.Instance.SettingsExportDiagnosticsTitle,
                 Loc.FormatApp("Settings.ExportDiagnosticsSuccessFormat", savedPath));
@@ -1014,6 +1025,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
+            AppDiagnostics.Warning("Settings", $"Failed to open data folder '{target}'.", ex);
             _showErrorDialog(ex.Message);
         }
     }
@@ -1200,6 +1212,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            AppDiagnostics.Error("Settings", "Failed while saving global settings.", ex);
             lock (_autoSaveSync)
             {
                 _saveLoopRunning = false;
@@ -1231,6 +1244,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
         if (!response.Success)
         {
+            AppDiagnostics.Warning("Settings", $"UpdateSettings IPC failed; reverting settings: {response.ErrorMessage}");
             RunOnUiThread(RevertToLoadedSettings);
             _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
             return;
@@ -1319,7 +1333,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         EnableBehaviorMonitoring = settings.EnableBehaviorMonitoring;
         SelectedMaxTelemetryStorage = FindNearestTelemetryStorageOption(settings.MaxTelemetryStorageMb);
 
-        SelectedLogLevel = NormalizeLogLevel(settings.LogLevel);
+        string normalizedLogLevel = NormalizeLogLevel(settings.LogLevel);
+        SelectedLogLevel = normalizedLogLevel;
+        bool debugEnabled = DiagnosticLogPaths.IsDebugLogLevel(normalizedLogLevel);
+        AppDiagnostics.SetDebugEnabled(debugEnabled);
+        DebugLoggingChanged?.Invoke(debugEnabled);
 
         SandvisorLocalizer.SetLanguage(settings.UiLanguage);
         SelectedLanguageOption = FindLanguageOption(SandvisorLocalizer.ConfiguredLanguage);

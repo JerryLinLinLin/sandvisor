@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -20,9 +21,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly record struct LogFileCandidate(string FullPath, DateTime LastWriteUtc);
 
     private const string DiagnosticsDirectoryName = "diagnostics";
-    private const string LogsDirectoryName = "logs";
     private const string RedactedSecretPlaceholder = "[REDACTED]";
-    private const int MaxDiagnosticLogFiles = 10;
+    private const int MaxDiagnosticLogFiles = 24;
     private const long MaxDiagnosticLogFileBytes = 5L * 1024 * 1024;
     private const int DiagnosticCopyBufferSizeBytes = 65536;
 
@@ -41,6 +41,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly SandboxStorageCoordinator _storageCoordinator;
     private readonly SandboxTelemetryCoordinator _telemetryCoordinator;
     private readonly ILogger<SandboxOrchestrator> _logger;
+    private readonly Action<bool>? _onDebugLogLevelChanged;
     private readonly bool _ownsDependencies;
     private readonly CancellationTokenSource _orchestratorCts = new();
     private readonly Lock _gpuCacheLock = new();
@@ -57,7 +58,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         BaseImageBuilder baseImageBuilder,
         WarmStandbyPool warmStandbyPool,
         ILogger<SandboxOrchestrator>? logger = null,
-        bool ownsDependencies = false)
+        bool ownsDependencies = false,
+        Action<bool>? onDebugLogLevelChanged = null)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(hcsComputeManager);
@@ -72,9 +74,10 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _vhdxManager = vhdxManager;
         _warmStandbyPool = warmStandbyPool;
         _logger = logger ?? NullLogger<SandboxOrchestrator>.Instance;
+        _onDebugLogLevelChanged = onDebugLogLevelChanged;
         _ownsDependencies = ownsDependencies;
 
-        _guestControlClient = new GuestControlClient();
+        _guestControlClient = new GuestControlClient(_logger);
         _warmStandbyPool.AttachActivityLog(_activityLog);
         _provisioningService = new BaseImageProvisioningService(
             _configStore,
@@ -103,13 +106,15 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _warmStandbyPool,
             _guestControlClient,
             _runtimeCoordinator,
-            _activityLog);
+            _activityLog,
+            _logger);
         _telemetryCoordinator = new SandboxTelemetryCoordinator(
             _configStore,
             _guestControlClient,
             _runtimeCoordinator,
             new VhdxOfflineDiffer(),
-            _activityLog);
+            _activityLog,
+            logger: _logger);
         _runtimeCoordinator.AttachTelemetryPoller(_telemetryCoordinator.PollRunningSessionAsync);
         _runtimeCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
         _storageCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
@@ -126,7 +131,10 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _configStore.EnsureDirectoryStructure();
         SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
         SandvisorLocalizer.SetLanguage(state.Settings.UiLanguage);
-        _activityLog.IsDebugEnabled = IsDebugLogLevel(state.Settings.LogLevel);
+        bool isDebug = DiagnosticLogPaths.IsDebugLogLevel(state.Settings.LogLevel);
+        _activityLog.IsDebugEnabled = isDebug;
+        _onDebugLogLevelChanged?.Invoke(isDebug);
+        _runtimeCoordinator.SetDebugLoggingEnabled(isDebug);
         _runtimeCoordinator.SetDefaultBehaviorMonitoringEnabled(state.Settings.EnableBehaviorMonitoring);
         _telemetryCoordinator.SetMaxTelemetryStorageMb(state.Settings.MaxTelemetryStorageMb);
 
@@ -382,9 +390,21 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             .ConfigureAwait(false);
 
         SandvisorLocalizer.SetLanguage(updated.UiLanguage);
-        _activityLog.IsDebugEnabled = IsDebugLogLevel(updated.LogLevel);
+        bool isDebug = DiagnosticLogPaths.IsDebugLogLevel(updated.LogLevel);
+        _activityLog.IsDebugEnabled = isDebug;
+        _onDebugLogLevelChanged?.Invoke(isDebug);
+        _runtimeCoordinator.SetDebugLoggingEnabled(isDebug);
         _runtimeCoordinator.SetDefaultBehaviorMonitoringEnabled(updated.EnableBehaviorMonitoring);
         _telemetryCoordinator.SetMaxTelemetryStorageMb(updated.MaxTelemetryStorageMb);
+        await _runtimeCoordinator.SyncRunningSessionsDebugLoggingAsync(isDebug, cancellationToken).ConfigureAwait(false);
+
+        LogSettingsUpdated(
+            _logger,
+            updated.LogLevel,
+            isDebug,
+            updated.EnableWarmStandby,
+            updated.EnableBehaviorMonitoring,
+            updated.MaxTelemetryStorageMb);
 
         if (HostEnvironmentService.IsRunningElevated() || !updated.EnableWarmStandby)
         {
@@ -429,6 +449,12 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         IReadOnlyList<ActivityLogEntry> activityEntries = _activityLog.GetSnapshot();
         SandvisorStateDocument redactedState = CreateRedactedStateDocument(state);
 
+        // Best-effort snapshot of live GuestAgent diagnostics for every running sandbox before zipping logs/.
+        await _runtimeCoordinator
+            .TryCollectAndPersistRunningGuestDiagnosticsAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        int exportedLogFiles = 0;
         string tempZipPath = outputZipPath + string.Create(CultureInfo.InvariantCulture, $".{Guid.NewGuid():N}.tmp");
         try
         {
@@ -476,16 +502,18 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                         cancellationToken).ConfigureAwait(false);
                 }
 
-                await AppendRecentLogFilesAsync(archive, cancellationToken).ConfigureAwait(false);
+                exportedLogFiles = await AppendRecentLogFilesAsync(archive, cancellationToken).ConfigureAwait(false);
             }
 
             File.Move(tempZipPath, outputZipPath, overwrite: true);
         }
         catch
         {
-            HostEnvironmentService.TryDeleteFileBestEffort(tempZipPath);
+            HostEnvironmentService.TryDeleteFileBestEffort(tempZipPath, _logger);
             throw;
         }
+
+        LogDiagnosticsExported(_logger, outputZipPath, exportedLogFiles, runningSandboxes.Count);
 
         _activityLog.RecordDebug(
             ActivityCategory.System,
@@ -568,12 +596,12 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         return sb.ToString();
     }
 
-    private async Task AppendRecentLogFilesAsync(ZipArchive archive, CancellationToken cancellationToken)
+    private async Task<int> AppendRecentLogFilesAsync(ZipArchive archive, CancellationToken cancellationToken)
     {
-        string logsDirectory = Path.Combine(_configStore.DataRootPath, LogsDirectoryName);
+        string logsDirectory = DiagnosticLogPaths.GetServiceLogsDirectory(_configStore.DataRootPath);
         if (!Directory.Exists(logsDirectory))
         {
-            return;
+            return 0;
         }
 
         List<LogFileCandidate> candidates = [];
@@ -609,19 +637,22 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 }
             }
         }
-        catch (IOException)
+        catch (IOException ex)
         {
-            return;
+            LogDiagnosticsLogScanWarning(_logger, logsDirectory, ex);
+            return 0;
         }
-        catch (UnauthorizedAccessException)
+        catch (UnauthorizedAccessException ex)
         {
-            return;
+            LogDiagnosticsLogScanWarning(_logger, logsDirectory, ex);
+            return 0;
         }
 
         candidates.Sort(static (left, right) => right.LastWriteUtc.CompareTo(left.LastWriteUtc));
 
         int fileLimit = Math.Min(candidates.Count, MaxDiagnosticLogFiles);
         byte[] copyBuffer = new byte[DiagnosticCopyBufferSizeBytes];
+        int copiedFiles = 0;
 
         for (int i = 0; i < fileLimit; i++)
         {
@@ -666,21 +697,20 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                         .ConfigureAwait(false);
                     remainingToCopy -= bytesRead;
                 }
+
+                copiedFiles++;
             }
-            catch (IOException)
+            catch (IOException ex)
             {
-                // Skip files that become unreadable mid-export rather than aborting the bundle.
+                LogDiagnosticsLogFileSkipped(_logger, sourcePath, ex);
             }
-            catch (UnauthorizedAccessException)
+            catch (UnauthorizedAccessException ex)
             {
-                // Skip files that deny read access mid-export.
+                LogDiagnosticsLogFileSkipped(_logger, sourcePath, ex);
             }
         }
-    }
 
-    private static bool IsDebugLogLevel(string? logLevel)
-    {
-        return string.Equals(logLevel?.Trim(), "debug", StringComparison.OrdinalIgnoreCase);
+        return copiedFiles;
     }
 
     private static string ResolveDiagnosticsOutputPath(string dataRootPath, string? requestedPath)
@@ -810,4 +840,44 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         Level = LogLevel.Error,
         Message = "IPC command '{Command}' (requestId={RequestId}) failed.")]
     private static partial void LogRequestFailed(ILogger logger, string command, string requestId, Exception exception);
+
+    [LoggerMessage(
+        EventId = 2040,
+        Level = LogLevel.Debug,
+        Message = "Updated global settings (logLevel={LogLevel}, debugEnabled={DebugEnabled}, warmStandby={WarmStandby}, behaviorMonitoring={BehaviorMonitoring}, maxTelemetryMb={MaxTelemetryMb}).")]
+    private static partial void LogSettingsUpdated(
+        ILogger logger,
+        string logLevel,
+        bool debugEnabled,
+        bool warmStandby,
+        bool behaviorMonitoring,
+        int maxTelemetryMb);
+
+    [LoggerMessage(
+        EventId = 2041,
+        Level = LogLevel.Debug,
+        Message = "Exported diagnostics bundle '{BundlePath}' (logFiles={LogFileCount}, runningSandboxes={RunningSandboxCount}).")]
+    private static partial void LogDiagnosticsExported(
+        ILogger logger,
+        string bundlePath,
+        int logFileCount,
+        int runningSandboxCount);
+
+    [LoggerMessage(
+        EventId = 2042,
+        Level = LogLevel.Warning,
+        Message = "Failed to enumerate logs directory '{LogsDirectory}' while exporting diagnostics.")]
+    private static partial void LogDiagnosticsLogScanWarning(
+        ILogger logger,
+        string logsDirectory,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2043,
+        Level = LogLevel.Warning,
+        Message = "Skipped unreadable log file '{LogFilePath}' while exporting diagnostics.")]
+    private static partial void LogDiagnosticsLogFileSkipped(
+        ILogger logger,
+        string logFilePath,
+        Exception exception);
 }

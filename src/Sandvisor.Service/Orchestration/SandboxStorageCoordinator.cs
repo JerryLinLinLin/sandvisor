@@ -1,4 +1,6 @@
 using System.Globalization;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -9,7 +11,7 @@ using Sandvisor.Core.Virtualization;
 
 namespace Sandvisor.Service.Orchestration;
 
-internal sealed class SandboxStorageCoordinator
+internal sealed partial class SandboxStorageCoordinator
 {
     private const int CloneCopyBufferSizeBytes = 1024 * 1024;
 
@@ -21,6 +23,7 @@ internal sealed class SandboxStorageCoordinator
     private readonly GuestControlClient _guestControlClient;
     private readonly SandboxRuntimeCoordinator _runtime;
     private readonly ActivityLogStore? _activityLog;
+    private readonly ILogger _logger;
     private Action<string>? _deleteSandboxTelemetry;
 
     public SandboxStorageCoordinator(
@@ -31,7 +34,8 @@ internal sealed class SandboxStorageCoordinator
         WarmStandbyPool warmStandbyPool,
         GuestControlClient guestControlClient,
         SandboxRuntimeCoordinator runtime,
-        ActivityLogStore? activityLog = null)
+        ActivityLogStore? activityLog = null,
+        ILogger? logger = null)
     {
         _configStore = configStore;
         _vhdxManager = vhdxManager;
@@ -41,6 +45,7 @@ internal sealed class SandboxStorageCoordinator
         _guestControlClient = guestControlClient;
         _runtime = runtime;
         _activityLog = activityLog;
+        _logger = logger ?? NullLogger.Instance;
     }
 
     public void AttachTelemetryCleanup(Action<string> deleteSandboxTelemetry)
@@ -143,7 +148,8 @@ internal sealed class SandboxStorageCoordinator
         string templateVhdxPath = Path.Combine(_configStore.TemplatesDirectory, $"{templateId}.vhdx");
 
         _vhdxManager.CreateDifferencingVhdx(templateVhdxPath, baseImage.VhdxPath);
-        HostEnvironmentService.TryGrantVmGroupAccess(baseImage.VhdxPath);
+        HostEnvironmentService.TryGrantVmGroupAccess(baseImage.VhdxPath, _logger);
+        LogTemplateDiskCreated(_logger, templateId, baseImage.Id, templateVhdxPath);
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         var template = new SoftwareTemplateRecord(
@@ -264,10 +270,12 @@ internal sealed class SandboxStorageCoordinator
                     UpdatedAtUtc: now);
 
                 await _configStore.UpsertTemplateAsync(clonedTemplate, cancellationToken).ConfigureAwait(false);
+                LogTemplateCloned(_logger, clonedTemplateId, sourceTemplate.Id, clonedVhdxPath);
             }
-            catch
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, clonedVhdxPath);
+                LogTemplateCloneFailed(_logger, sourceTemplate.Id, clonedVhdxPath, ex);
+                HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, clonedVhdxPath, _logger);
                 throw;
             }
 
@@ -953,7 +961,8 @@ internal sealed class SandboxStorageCoordinator
 
             string frozenVhdxPath = Path.Combine(_configStore.SnapshotsDirectory, profile.Id, $"{snapshotId}.vhdx");
             _vhdxManager.CreateSnapshot(profile.ActiveVhdxPath, frozenVhdxPath, profile.ActiveVhdxPath);
-            HostEnvironmentService.TryGrantVmGroupAccess(frozenVhdxPath);
+            HostEnvironmentService.TryGrantVmGroupAccess(frozenVhdxPath, _logger);
+            LogSnapshotCreated(_logger, profile.Id, snapshotId, frozenVhdxPath);
 
             var snapshotRecord = new SnapshotRecord(
                 Id: snapshotId,
@@ -1052,6 +1061,7 @@ internal sealed class SandboxStorageCoordinator
                 profile.ActiveVhdxPath,
                 snapshot.FrozenVhdxPath,
                 profile.ActiveVhdxPath);
+            LogSnapshotRolledBack(_logger, profile.Id, snapshot.Id, profile.ActiveVhdxPath);
 
             SandboxProfile updatedProfile = await _configStore.UpdateSandboxAsync(
                 profile.Id,
@@ -1285,6 +1295,7 @@ internal sealed class SandboxStorageCoordinator
             long savedBytes = await _vhdxManager
                 .CompactOfflineAsync(profile.ActiveVhdxPath, cancellationToken)
                 .ConfigureAwait(false);
+            LogDiskCompacted(_logger, profile.Id, profile.ActiveVhdxPath, savedBytes);
 
             string reclaimedMb = (savedBytes / (1024 * 1024)).ToString("N0", CultureInfo.InvariantCulture);
             _activityLog?.Record(
@@ -1639,6 +1650,12 @@ internal sealed class SandboxStorageCoordinator
                 cancellationToken).ConfigureAwait(false);
             session.EffectiveNetwork = nextNetwork;
             liveApplied.Add("NetworkAcl");
+            LogLiveNetworkAclApplied(
+                _logger,
+                session.SandboxId,
+                session.NetworkEndpoint.EndpointId,
+                nextNetwork.Mode,
+                nextNetwork.WhitelistRules?.Count ?? 0);
         }
 
         if (!ArePortMappingsEqual(currentNetwork.PortMappings, nextNetwork.PortMappings))
@@ -1714,6 +1731,7 @@ internal sealed class SandboxStorageCoordinator
                     SharedFolderRule rule = toAdd[i];
                     if (!Directory.Exists(rule.HostPath))
                     {
+                        LogMissingSharedFolderHostPath(_logger, session.SandboxId, rule.HostPath);
                         continue;
                     }
 
@@ -1739,6 +1757,7 @@ internal sealed class SandboxStorageCoordinator
                         GuestMountPoint: mountPoint,
                         ReadOnly: rule.ReadOnly,
                         Share: share));
+                    LogLivePlan9MountAdded(_logger, session.SandboxId, share.AccessName, mountPoint, rule.ReadOnly);
                 }
 
                 liveApplied.Add("SharedFolders");
@@ -1763,8 +1782,9 @@ internal sealed class SandboxStorageCoordinator
             // Merge active.vhdx writes down into snapshotFullPath (mergeDepth = 1).
             _vhdxManager.MergeIntoParent(fullActivePath);
         }
-        catch
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            LogSnapshotMergeFailed(_logger, fullActivePath, snapshotFullPath, ex);
             // Preserve read-only protection if merge failed before modifying active.vhdx.
             if (File.Exists(snapshotFullPath))
             {
@@ -2088,4 +2108,105 @@ internal sealed class SandboxStorageCoordinator
 
         return null;
     }
+
+    [LoggerMessage(
+        EventId = 2201,
+        Level = LogLevel.Debug,
+        Message = "Created differencing VHDX for template {TemplateId} from base image {BaseImageId} at '{VhdxPath}'.")]
+    private static partial void LogTemplateDiskCreated(
+        ILogger logger,
+        string templateId,
+        string baseImageId,
+        string vhdxPath);
+
+    [LoggerMessage(
+        EventId = 2202,
+        Level = LogLevel.Debug,
+        Message = "Cloned template {SourceTemplateId} to {ClonedTemplateId} at '{VhdxPath}'.")]
+    private static partial void LogTemplateCloned(
+        ILogger logger,
+        string clonedTemplateId,
+        string sourceTemplateId,
+        string vhdxPath);
+
+    [LoggerMessage(
+        EventId = 2203,
+        Level = LogLevel.Warning,
+        Message = "Failed to clone template {SourceTemplateId} to '{ClonedVhdxPath}'; rolling back partial VHDX.")]
+    private static partial void LogTemplateCloneFailed(
+        ILogger logger,
+        string sourceTemplateId,
+        string clonedVhdxPath,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2204,
+        Level = LogLevel.Debug,
+        Message = "Created snapshot {SnapshotId} for sandbox {SandboxId} at '{FrozenVhdxPath}'.")]
+    private static partial void LogSnapshotCreated(
+        ILogger logger,
+        string sandboxId,
+        string snapshotId,
+        string frozenVhdxPath);
+
+    [LoggerMessage(
+        EventId = 2205,
+        Level = LogLevel.Debug,
+        Message = "Rolled back sandbox {SandboxId} to snapshot {SnapshotId} ('{ActiveVhdxPath}').")]
+    private static partial void LogSnapshotRolledBack(
+        ILogger logger,
+        string sandboxId,
+        string snapshotId,
+        string activeVhdxPath);
+
+    [LoggerMessage(
+        EventId = 2206,
+        Level = LogLevel.Warning,
+        Message = "Merging active VHDX '{ActiveVhdxPath}' into snapshot '{SnapshotVhdxPath}' failed.")]
+    private static partial void LogSnapshotMergeFailed(
+        ILogger logger,
+        string activeVhdxPath,
+        string snapshotVhdxPath,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2207,
+        Level = LogLevel.Debug,
+        Message = "Compacted VHDX '{VhdxPath}' for sandbox {SandboxId}, reclaiming {SavedBytes} bytes.")]
+    private static partial void LogDiskCompacted(
+        ILogger logger,
+        string sandboxId,
+        string vhdxPath,
+        long savedBytes);
+
+    [LoggerMessage(
+        EventId = 2208,
+        Level = LogLevel.Debug,
+        Message = "Applied live HCN ACL update on sandbox {SandboxId} (endpoint={EndpointId}, mode={NetworkMode}, rules={WhitelistCount}).")]
+    private static partial void LogLiveNetworkAclApplied(
+        ILogger logger,
+        string sandboxId,
+        Guid endpointId,
+        NetworkIsolationMode networkMode,
+        int whitelistCount);
+
+    [LoggerMessage(
+        EventId = 2209,
+        Level = LogLevel.Warning,
+        Message = "Skipped live Plan 9 shared folder mount for sandbox {SandboxId}: host directory '{HostPath}' does not exist.")]
+    private static partial void LogMissingSharedFolderHostPath(
+        ILogger logger,
+        string sandboxId,
+        string hostPath);
+
+    [LoggerMessage(
+        EventId = 2210,
+        Level = LogLevel.Debug,
+        Message = "Hot-mounted Plan 9 share '{AccessName}' at '{MountPoint}' (readOnly={ReadOnly}) on sandbox {SandboxId}.")]
+    private static partial void LogLivePlan9MountAdded(
+        ILogger logger,
+        string sandboxId,
+        string accessName,
+        string mountPoint,
+        bool readOnly);
 }

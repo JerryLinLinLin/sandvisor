@@ -81,6 +81,7 @@ public static class GuestControlCommands
     public const string DumpProcessMemory = "DumpProcessMemory";
     public const string FlushVolumes = "FlushVolumes";
     public const string UpgradeAgent = "UpgradeAgent";
+    public const string GetDiagnostics = "GetDiagnostics";
     public const string ShutdownGuest = "ShutdownGuest";
 }
 
@@ -205,7 +206,8 @@ public sealed record GuestControlRequest(
     bool DeleteAfterRead = false,
     bool? TelemetryEnabled = null,
     bool? TrackInteractiveShellChildren = null,
-    IReadOnlyList<string>? WatchLaunchPaths = null);
+    IReadOnlyList<string>? WatchLaunchPaths = null,
+    bool? DebugLoggingEnabled = null);
 
 public sealed record GuestControlResponse(
     string RequestId,
@@ -220,7 +222,8 @@ public sealed record GuestControlResponse(
     string? ContentBase64 = null,
     long? TotalFileBytes = null,
     bool? IsEndOfFile = null,
-    string? AgentSha256 = null);
+    string? AgentSha256 = null,
+    string? DiagnosticsLog = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

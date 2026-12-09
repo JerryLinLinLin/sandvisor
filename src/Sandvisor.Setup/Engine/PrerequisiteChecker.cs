@@ -155,6 +155,29 @@ internal static class PrerequisiteChecker
             }
         }
 
+        if (failedRequiredCount > 0 || warningCount > 0)
+        {
+            for (int i = 0; i < requiredChecks.Length; i++)
+            {
+                if (requiredChecks[i].Status != PrerequisiteStatus.Passed)
+                {
+                    SetupDiagnosticLog.Error(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Prerequisite failed [{requiredChecks[i].Id}/{requiredChecks[i].Reason}]: {requiredChecks[i].Title} - {requiredChecks[i].Detail}"));
+                }
+            }
+
+            for (int i = 0; i < recommendedChecks.Length; i++)
+            {
+                if (recommendedChecks[i].Status != PrerequisiteStatus.Passed)
+                {
+                    SetupDiagnosticLog.Warning(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Prerequisite warning [{recommendedChecks[i].Id}/{recommendedChecks[i].Reason}]: {recommendedChecks[i].Title} - {recommendedChecks[i].Detail}"));
+                }
+            }
+        }
+
         return new PrerequisiteReport(
             RequiredChecks: requiredChecks,
             RecommendedChecks: recommendedChecks,

@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Globalization;
 using System.IO.Pipes;
 using System.Security.Principal;
 using Sandvisor.App.Localization;
@@ -23,6 +25,7 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
     private readonly string _pipeName;
     private readonly SandvisorConfigStore _localStore;
     private volatile bool _isServiceConnected;
+    private int _offlineWarningLogged;
     private bool _disposed;
 
     public event Action<bool>? ConnectionStateChanged;
@@ -48,6 +51,7 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
             ? request with { ClientLanguage = SandvisorLocalizer.EffectiveLanguage }
             : request;
 
+        long startTimestamp = Stopwatch.GetTimestamp();
         try
         {
             await using var pipe = new NamedPipeClientStream(
@@ -65,16 +69,78 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
                 cancellationToken);
 
             SetConnectionState(true);
+            double elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
 
-            return response ?? new IpcResponse(
-                localizedRequest.RequestId,
-                Success: false,
-                ErrorMessage: Loc.Instance.ServiceEmptyResponse);
+            if (response is null)
+            {
+                AppDiagnostics.Warning(
+                    "IPC",
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Command '{localizedRequest.Command}' returned null response after {elapsedMs:F1}ms."));
+                return new IpcResponse(
+                    localizedRequest.RequestId,
+                    Success: false,
+                    ErrorMessage: Loc.Instance.ServiceEmptyResponse);
+            }
+
+            if (response.Success)
+            {
+                AppDiagnostics.Debug(
+                    "IPC",
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Command '{localizedRequest.Command}' succeeded in {elapsedMs:F1}ms."));
+            }
+            else
+            {
+                AppDiagnostics.Debug(
+                    "IPC",
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Command '{localizedRequest.Command}' returned failure in {elapsedMs:F1}ms: {response.ErrorMessage}"));
+            }
+
+            return response;
         }
         catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException)
         {
+            double elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
+            bool isRepeatedGetStatusPoll = string.Equals(localizedRequest.Command, IpcCommands.GetStatus, StringComparison.Ordinal)
+                && Interlocked.CompareExchange(ref _offlineWarningLogged, 1, 0) != 0;
+
             SetConnectionState(false);
+
+            if (isRepeatedGetStatusPoll)
+            {
+                AppDiagnostics.Debug(
+                    "IPC",
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Command '{localizedRequest.Command}' fell back to offline mode after {elapsedMs:F1}ms: {ex.GetType().Name}: {ex.Message}"));
+            }
+            else
+            {
+                AppDiagnostics.Warning(
+                    "IPC",
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Command '{localizedRequest.Command}' failed after {elapsedMs:F1}ms; using offline handler."),
+                    ex);
+            }
+
             return await HandleOfflinePreviewAsync(localizedRequest, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+        {
+            double elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
+            AppDiagnostics.Error(
+                "IPC",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Unexpected IPC exception for '{localizedRequest.Command}' after {elapsedMs:F1}ms."),
+                ex);
+            throw;
         }
     }
 
@@ -91,12 +157,18 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
 
     private void SetConnectionState(bool connected)
     {
+        if (connected)
+        {
+            Interlocked.Exchange(ref _offlineWarningLogged, 0);
+        }
+
         if (_isServiceConnected == connected)
         {
             return;
         }
 
         _isServiceConnected = connected;
+        AppDiagnostics.Info("IPC", $"Sandvisor.Service connection state changed: connected={connected}.");
         ConnectionStateChanged?.Invoke(connected);
     }
 
@@ -123,6 +195,7 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or KeyNotFoundException)
         {
+            AppDiagnostics.Error("IPC", $"Offline handler failed for command '{request.Command}'.", ex);
             return new IpcResponse(request.RequestId, Success: false, ErrorMessage: ex.Message);
         }
     }

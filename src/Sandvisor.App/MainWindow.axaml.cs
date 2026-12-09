@@ -10,6 +10,7 @@ using Avalonia.Platform.Storage;
 using Avalonia.Styling;
 using Avalonia.Threading;
 using Sandvisor.App.Localization;
+using Sandvisor.App.Services;
 using Sandvisor.App.ViewModels;
 
 namespace Sandvisor.App;
@@ -272,9 +273,21 @@ public sealed partial class MainWindow : Window
 
     private async void OnPollTimerTick(object? sender, EventArgs e)
     {
-        if (!_viewModel.IsBusy)
+        if (_viewModel.IsBusy || _cleanedUp)
+        {
+            return;
+        }
+
+        try
         {
             await _viewModel.RefreshStateAsync();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Error("Polling", "Background state poll tick failed.", ex);
         }
     }
 

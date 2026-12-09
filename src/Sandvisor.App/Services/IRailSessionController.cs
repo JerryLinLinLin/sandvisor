@@ -43,5 +43,9 @@ public interface IRailSessionController : IDisposable
 
     int GetTrackedWindowCount(string sandboxId);
 
+    void SetDebugLoggingEnabled(bool enabled)
+    {
+    }
+
     Task ReconcileRunningSandboxesAsync(IReadOnlySet<string> activeSandboxIds) => Task.CompletedTask;
 }

@@ -530,6 +530,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
         if (!response.Success)
         {
+            AppDiagnostics.Warning("Library", $"CreateTemplate failed for '{name}': {response.ErrorMessage}");
             _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
             return;
         }
@@ -553,6 +554,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         ActivityStatusChanged?.Invoke();
         try
         {
+            AppDiagnostics.Debug("Library", $"Starting maintenance editor for template='{template.Id}' ({template.Name}).");
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(
                     Guid.NewGuid().ToString("N"),
@@ -561,6 +563,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Library", $"StartTemplateMaintenance failed for '{template.Id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -608,6 +611,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Library", $"CloneTemplate failed for '{template.Id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -640,6 +644,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
         if (!response.Success)
         {
+            AppDiagnostics.Warning("Library", $"SealTemplate failed for '{templateId}': {response.ErrorMessage}");
             _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
             return;
         }
@@ -669,6 +674,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Library", $"SealTemplate failed for '{template.Id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -733,11 +739,13 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         IsInspecting = true;
         try
         {
+            AppDiagnostics.Debug("Library", $"Inspecting ISO '{path}'.");
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.InspectIso, Path: path));
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Library", $"InspectIso failed for '{path}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -811,11 +819,13 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             Name: name,
             CreateDefaultTemplate: false);
 
+        AppDiagnostics.Debug("Library", $"Starting base image build '{name}' from '{isoPath}' index={edition.ImageIndex}.");
         IpcResponse response = await _backend.SendAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.BuildBaseImage, BuildBaseImage: request));
 
         if (!response.Success)
         {
+            AppDiagnostics.Warning("Library", $"BuildBaseImage failed for '{name}': {response.ErrorMessage}");
             IsBuilding = false;
             BuildProgressStage = string.Empty;
             ActivityStatusChanged?.Invoke();
@@ -884,6 +894,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Library", $"DeleteTemplate failed for '{template.Id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -912,6 +923,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Library", $"DeleteBaseImage failed for '{image.Id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -945,6 +957,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
                 if (!pollResponse.Success)
                 {
+                    AppDiagnostics.Warning("Library", $"GetBuildProgress failed for op='{operationId}': {pollResponse.ErrorMessage}");
                     _showErrorDialog(pollResponse.ErrorMessage ?? Loc.Instance.CommonError);
                     break;
                 }
@@ -956,10 +969,12 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
                     {
                         if (!string.IsNullOrWhiteSpace(progress.ErrorMessage))
                         {
+                            AppDiagnostics.Error("Library", $"Base image build op='{operationId}' failed: {progress.ErrorMessage}");
                             _showErrorDialog(progress.ErrorMessage);
                         }
                         else
                         {
+                            AppDiagnostics.Debug("Library", $"Base image build op='{operationId}' completed.");
                             _showToast(Loc.Instance.LibraryTabBaseImages, Loc.Instance.LibraryBuildCompleted);
                             await _refreshStateAsync();
                         }

@@ -163,12 +163,12 @@ internal static partial class HostEnvironmentService
         {
             foreach (string vhdxFile in Directory.EnumerateFiles(configStore.EphemeralDirectory, "*.vhdx"))
             {
-                TryDeleteDiskBestEffort(vhdxManager, vhdxFile);
+                TryDeleteDiskBestEffort(vhdxManager, vhdxFile, logger);
             }
 
             foreach (string vmgsFile in Directory.EnumerateFiles(configStore.EphemeralDirectory, "*.vmgs"))
             {
-                TryDeleteFileBestEffort(vmgsFile);
+                TryDeleteFileBestEffort(vmgsFile, logger);
             }
         }
         catch (IOException ex)
@@ -181,7 +181,10 @@ internal static partial class HostEnvironmentService
         }
     }
 
-    public static void TryGrantParentChainAccess(VhdxManager vhdxManager, string leafVhdxPath)
+    public static void TryGrantParentChainAccess(
+        VhdxManager vhdxManager,
+        string leafVhdxPath,
+        ILogger? logger = null)
     {
         try
         {
@@ -191,29 +194,41 @@ internal static partial class HostEnvironmentService
                 ComputeCore.GrantVmGroupAccess(chain[i]);
             }
         }
-        catch (HcsOperationException)
+        catch (HcsOperationException ex)
         {
-            // Best-effort ACL sync for parent disks.
+            if (logger is not null)
+            {
+                LogDiskAclGrantWarning(logger, leafVhdxPath, ex);
+            }
         }
-        catch (IOException)
+        catch (IOException ex)
         {
-            // Missing parent errors surface during HCS create.
+            if (logger is not null)
+            {
+                LogDiskAclGrantWarning(logger, leafVhdxPath, ex);
+            }
         }
     }
 
-    public static void TryGrantVmGroupAccess(string vhdxPath)
+    public static void TryGrantVmGroupAccess(string vhdxPath, ILogger? logger = null)
     {
         try
         {
             ComputeCore.GrantVmGroupAccess(vhdxPath);
         }
-        catch (HcsOperationException)
+        catch (HcsOperationException ex)
         {
-            // Ignore when running outside elevated VMMS context (e.g. non-admin tests).
+            if (logger is not null)
+            {
+                LogDiskAclGrantDebug(logger, vhdxPath, ex);
+            }
         }
     }
 
-    public static void TryDeleteDiskBestEffort(VhdxManager vhdxManager, string vhdxPath)
+    public static void TryDeleteDiskBestEffort(
+        VhdxManager vhdxManager,
+        string vhdxPath,
+        ILogger? logger = null)
     {
         if (string.IsNullOrWhiteSpace(vhdxPath))
         {
@@ -238,20 +253,28 @@ internal static partial class HostEnvironmentService
             {
                 Thread.Sleep(RetryDelayMs);
             }
-            catch (IOException)
+            catch (IOException ex)
             {
-                // Best-effort VHDX cleanup after bounded retries.
+                if (logger is not null)
+                {
+                    LogBestEffortCleanupWarning(logger, vhdxPath, ex);
+                }
+
                 return;
             }
-            catch (UnauthorizedAccessException)
+            catch (UnauthorizedAccessException ex)
             {
-                // Best-effort VHDX cleanup after bounded retries.
+                if (logger is not null)
+                {
+                    LogBestEffortCleanupWarning(logger, vhdxPath, ex);
+                }
+
                 return;
             }
         }
     }
 
-    public static void TryDeleteFileBestEffort(string filePath)
+    public static void TryDeleteFileBestEffort(string filePath, ILogger? logger = null)
     {
         if (string.IsNullOrWhiteSpace(filePath))
         {
@@ -265,17 +288,23 @@ internal static partial class HostEnvironmentService
                 File.Delete(filePath);
             }
         }
-        catch (IOException)
+        catch (IOException ex)
         {
-            // Best-effort file cleanup.
+            if (logger is not null)
+            {
+                LogBestEffortCleanupWarning(logger, filePath, ex);
+            }
         }
-        catch (UnauthorizedAccessException)
+        catch (UnauthorizedAccessException ex)
         {
-            // Best-effort file cleanup.
+            if (logger is not null)
+            {
+                LogBestEffortCleanupWarning(logger, filePath, ex);
+            }
         }
     }
 
-    public static void TryDeleteDirectoryBestEffort(string directoryPath)
+    public static void TryDeleteDirectoryBestEffort(string directoryPath, ILogger? logger = null)
     {
         if (string.IsNullOrWhiteSpace(directoryPath))
         {
@@ -289,13 +318,19 @@ internal static partial class HostEnvironmentService
                 Directory.Delete(directoryPath, recursive: true);
             }
         }
-        catch (IOException)
+        catch (IOException ex)
         {
-            // Best-effort directory cleanup.
+            if (logger is not null)
+            {
+                LogBestEffortCleanupWarning(logger, directoryPath, ex);
+            }
         }
-        catch (UnauthorizedAccessException)
+        catch (UnauthorizedAccessException ex)
         {
-            // Best-effort directory cleanup.
+            if (logger is not null)
+            {
+                LogBestEffortCleanupWarning(logger, directoryPath, ex);
+            }
         }
     }
 
@@ -458,4 +493,22 @@ internal static partial class HostEnvironmentService
         Level = LogLevel.Warning,
         Message = "Orphaned resource cleanup encountered a warning for '{Resource}'.")]
     private static partial void LogOrphanCleanupWarning(ILogger logger, string resource, Exception exception);
+
+    [LoggerMessage(
+        EventId = 2018,
+        Level = LogLevel.Warning,
+        Message = "Best-effort VM group ACL grant for VHDX parent chain '{VhdxPath}' failed.")]
+    private static partial void LogDiskAclGrantWarning(ILogger logger, string vhdxPath, Exception exception);
+
+    [LoggerMessage(
+        EventId = 2019,
+        Level = LogLevel.Debug,
+        Message = "Best-effort VM group ACL grant for '{VhdxPath}' skipped or unavailable.")]
+    private static partial void LogDiskAclGrantDebug(ILogger logger, string vhdxPath, Exception exception);
+
+    [LoggerMessage(
+        EventId = 2020,
+        Level = LogLevel.Warning,
+        Message = "Best-effort cleanup failed for path '{Path}'.")]
+    private static partial void LogBestEffortCleanupWarning(ILogger logger, string path, Exception exception);
 }

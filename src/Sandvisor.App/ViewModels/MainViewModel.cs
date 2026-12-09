@@ -129,6 +129,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.ThemeModeChanged += OnThemeModeChanged;
         Settings.ToastPositionChanged += OnToastPositionChanged;
         Settings.AnimationsChanged += OnAnimationsChanged;
+        Settings.DebugLoggingChanged += OnDebugLoggingChanged;
         Settings.RequestOpenCustomNetworkDialog += OnSettingsRequestOpenCustomNetworkDialogAsync;
         Settings.RequestOpenTemplateCustomNetworkDialog += OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
         Library.ActivityStatusChanged += OnChildActivityStatusChanged;
@@ -586,6 +587,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         if (!response.Success)
         {
+            AppDiagnostics.Warning("StateRefresh", $"GetStatus failed: {response.ErrorMessage}");
             ShowToast(Loc.Instance.CommonError, response.ErrorMessage ?? Loc.Instance.CommonError, isError: true);
             return;
         }
@@ -630,6 +632,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             Library.UpdateFromState(state, _lastRunning);
             Library.SyncLiveBuildProgress(response.BuildProgress);
             Settings.UpdateFromState(state, IsServiceConnected);
+            bool debugEnabled = Settings.IsLogLevelDebug;
+            AppDiagnostics.SetDebugEnabled(debugEnabled);
+            _railController.SetDebugLoggingEnabled(debugEnabled);
             Inspector.IsAnimationEnabled = Settings.EnableAnimations;
 
             if (!IsOnboardingActive
@@ -735,6 +740,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
+                AppDiagnostics.Warning("DropIntake", $"Rejected dropped path '{rawPath}': {ex.Message}", ex);
                 ShowErrorDialog(ex.Message);
                 return;
             }
@@ -754,6 +760,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             return;
         }
+
+        AppDiagnostics.Debug(
+            "DropIntake",
+            $"Accepted {normalizedPaths.Count} path(s) targetSandbox='{effectiveTargetId ?? "<new>"}' lifecycleOverride={lifecycleOverride?.ToString() ?? "<none>"} hostInstallWarning={hostInstallWarning is not null}.");
 
         // Enforce F-05 host-installed warning for ALL entry points (Home drop well, Paste, Browse, Explorer context menu, AND existing sandbox rows).
         if (hostInstallWarning is not null)
@@ -909,6 +919,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.ThemeModeChanged -= OnThemeModeChanged;
         Settings.ToastPositionChanged -= OnToastPositionChanged;
         Settings.AnimationsChanged -= OnAnimationsChanged;
+        Settings.DebugLoggingChanged -= OnDebugLoggingChanged;
         Settings.RequestOpenCustomNetworkDialog -= OnSettingsRequestOpenCustomNetworkDialogAsync;
         Settings.RequestOpenTemplateCustomNetworkDialog -= OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
         Library.ActivityStatusChanged -= OnChildActivityStatusChanged;
@@ -1103,6 +1114,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            AppDiagnostics.Warning("Network", "Failed to enumerate host network adapters.", ex);
         }
 
         _customNetworkApplyCallback = onApply;
@@ -1192,11 +1204,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 TemplateId: null,
                 NetworkOverride: null);
 
+            AppDiagnostics.Debug("Launch", $"Launching sandbox row '{row.SandboxId}' ({row.Name}).");
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.LaunchSandbox, Launch: launchRequest));
 
             if (!response.Success || response.LaunchedSandbox is null)
             {
+                AppDiagnostics.Warning("Launch", $"LaunchSandbox failed for '{row.SandboxId}': {response.ErrorMessage}");
                 ShowErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1235,12 +1249,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Sandboxes.SetSandboxBusy(row.SandboxId, SandboxBusyAction.Stopping);
         try
         {
+            AppDiagnostics.Info("SandboxStop", $"Stopping sandbox '{row.SandboxId}' ({row.Name}).");
             await _railController.DisconnectSandboxAsync(row.SandboxId);
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.StopSandbox, SandboxId: row.SandboxId));
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("SandboxStop", $"StopSandbox failed for '{row.SandboxId}': {response.ErrorMessage}");
                 ShowErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1283,6 +1299,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             if (!saveResp.Success)
             {
+                AppDiagnostics.Warning("Wizard", $"SaveSandbox failed for '{profile.Name}': {saveResp.ErrorMessage}");
                 ShowErrorDialog(saveResp.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1367,6 +1384,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 CustomNetworkProfile: customNet,
                 AdditionalTargetPaths: additionalTargetPaths);
 
+            AppDiagnostics.Debug(
+                "Launch",
+                $"Launching {normalizedPaths.Count} path(s) target='{hasTargetSandbox}' sandboxId='{targetSandboxId ?? "<new>"}' lifecycle={lifecycle}.");
+
             DateTimeOffset launchStartedUtc = DateTimeOffset.UtcNow;
             IpcResponse response;
             if (hasFilesToCopy && !isTargetAlreadyRunning)
@@ -1400,6 +1421,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             if (!response.Success || response.LaunchedSandbox is null)
             {
+                AppDiagnostics.Warning("Launch", $"LaunchSandbox failed for '{normalizedPaths[0]}': {response.ErrorMessage}");
                 ShowErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1576,6 +1598,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException)
         {
+            AppDiagnostics.Debug("Launch", $"Launch copy phase monitor stopped: {ex.Message}");
         }
     }
 
@@ -1724,6 +1747,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             or UnauthorizedAccessException
             or System.Runtime.InteropServices.COMException)
         {
+            AppDiagnostics.Error(
+                "RailAttach",
+                $"Failed to attach RAIL display session for sandbox='{launched.SandboxId}' ({launched.Name}).",
+                ex);
             Activity.RecordClientEvent(
                 ActivityCategory.Sandbox,
                 ActivitySeverity.Error,
@@ -1854,6 +1881,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
+                AppDiagnostics.Debug("LaunchReadiness", $"Status poll error for sandbox='{sandboxId}': {ex.Message}");
             }
 
             if (readyTcs.Task.IsCompleted || waitToken.IsCancellationRequested)
@@ -1897,6 +1925,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
+                    AppDiagnostics.Debug("LaunchReadiness", $"Telemetry poll error for sandbox='{sandboxId}': {ex.Message}");
                 }
             }
 
@@ -1943,6 +1972,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
+                AppDiagnostics.Warning("DropIntake", $"Rejected choose-target path '{rawPaths[i]}': {ex.Message}", ex);
                 ShowErrorDialog(ex.Message);
                 return;
             }
@@ -2622,6 +2652,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private void OnRailSessionError(string sandboxId, string message)
     {
+        AppDiagnostics.Error("RailSession", $"Session error sandbox='{sandboxId}': {message}");
         RunOnUiThread(() =>
         {
             Activity.RecordClientEvent(
@@ -2704,6 +2735,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (stillRunning && RailSessionManager.IsUnexpectedDisconnectReason(disconnectReason, extendedDisconnectReason))
         {
             string message = SandvisorLocalizer.Format("RailErr.DisconnectedUnexpectedly", disconnectReason);
+            AppDiagnostics.Warning(
+                "RailSession",
+                $"Unexpected disconnect while sandbox='{sandboxId}' still running: reason={disconnectReason} extended={extendedDisconnectReason}.");
             Activity.RecordClientEvent(
                 ActivityCategory.Sandbox,
                 ActivitySeverity.Error,
@@ -2755,6 +2789,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             Inspector.IsAnimationEnabled = Settings.EnableAnimations;
             OnPropertyChanged(nameof(EnableAnimations));
         });
+    }
+
+    private void OnDebugLoggingChanged(bool debugEnabled)
+    {
+        AppDiagnostics.SetDebugEnabled(debugEnabled);
+        _railController.SetDebugLoggingEnabled(debugEnabled);
     }
 
     private void OnLanguageChanged()

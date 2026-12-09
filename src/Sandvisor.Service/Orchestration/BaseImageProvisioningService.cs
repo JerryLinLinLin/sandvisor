@@ -108,6 +108,7 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             .InspectIsoEditionsAsync(isoPath, cancellationToken)
             .ConfigureAwait(false);
 
+        LogIsoInspected(_logger, isoPath, editions.Count);
         return new IpcResponse(requestId, Success: true, IsoEditions: editions);
     }
 
@@ -511,9 +512,10 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
+            LogBaseImageBuildCanceled(_logger, operationId, buildRequest.Name);
             if (!buildPersisted)
             {
-                HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, outputVhdxPath);
+                HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, outputVhdxPath, _logger);
             }
 
             string canceledText = SandvisorLocalizer.Get("BuildStep.Canceled");
@@ -523,7 +525,7 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         {
             if (!buildPersisted)
             {
-                HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, outputVhdxPath);
+                HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, outputVhdxPath, _logger);
             }
 
             LogBaseImageBuildFailed(_logger, operationId, ex);
@@ -531,7 +533,7 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         }
         finally
         {
-            HostEnvironmentService.TryDeleteDirectoryBestEffort(workDir);
+            HostEnvironmentService.TryDeleteDirectoryBestEffort(workDir, _logger);
         }
     }
 
@@ -588,14 +590,16 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         }
         catch (HttpRequestException ex)
         {
-            HostEnvironmentService.TryDeleteFileBestEffort(tempPath);
+            LogWinFspDownloadFailed(_logger, SandvisorConstants.WinFspDownloadUrl, ex);
+            HostEnvironmentService.TryDeleteFileBestEffort(tempPath, _logger);
             throw new InvalidOperationException(
                 $"WinFsp installer '{SandvisorConstants.WinFspInstallerFileName}' was not found in cache and automatic download from '{SandvisorConstants.WinFspDownloadUrl}' failed ({ex.Message}). Connect to the internet or place '{SandvisorConstants.WinFspInstallerFileName}' in '{_configStore.CacheDirectory}'.",
                 ex);
         }
         catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
-            HostEnvironmentService.TryDeleteFileBestEffort(tempPath);
+            LogWinFspDownloadFailed(_logger, SandvisorConstants.WinFspDownloadUrl, ex);
+            HostEnvironmentService.TryDeleteFileBestEffort(tempPath, _logger);
             throw new TimeoutException(
                 $"Timed out downloading WinFsp installer from '{SandvisorConstants.WinFspDownloadUrl}'. Place '{SandvisorConstants.WinFspInstallerFileName}' in '{_configStore.CacheDirectory}' to build offline.",
                 ex);
@@ -705,6 +709,7 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             {
                 if (!guestShutdownInitiated)
                 {
+                    LogSpecializationGuestShutdownFallback(_logger, computeSystemId);
                     using var shutdownCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     shutdownCts.CancelAfter(s_provisioningVmShutdownTimeout);
 
@@ -717,18 +722,21 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                LogSpecializationShutdownForcedTerminate(_logger, computeSystemId, "Shutdown timed out");
                 await _hcsComputeManager
                     .TerminateVmAsync(systemHandle, computeSystemId, CancellationToken.None)
                     .ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
+                LogSpecializationShutdownForcedTerminate(_logger, computeSystemId, "Exit wait timed out");
                 await _hcsComputeManager
                     .TerminateVmAsync(systemHandle, computeSystemId, CancellationToken.None)
                     .ConfigureAwait(false);
             }
-            catch (HcsOperationException)
+            catch (HcsOperationException ex)
             {
+                LogSpecializationShutdownForcedTerminate(_logger, computeSystemId, ex.Message);
                 await _hcsComputeManager
                     .TerminateVmAsync(systemHandle, computeSystemId, CancellationToken.None)
                     .ConfigureAwait(false);
@@ -881,4 +889,37 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         Level = LogLevel.Information,
         Message = "Base image {BaseImageId} built, specialized, and sealed.")]
     private static partial void LogBaseImageSealed(ILogger logger, string baseImageId);
+
+    [LoggerMessage(
+        EventId = 2024,
+        Level = LogLevel.Debug,
+        Message = "Inspected Windows ISO '{IsoPath}': discovered {EditionCount} edition(s).")]
+    private static partial void LogIsoInspected(ILogger logger, string isoPath, int editionCount);
+
+    [LoggerMessage(
+        EventId = 2025,
+        Level = LogLevel.Warning,
+        Message = "Base image build operation {OperationId} ('{ImageName}') was canceled.")]
+    private static partial void LogBaseImageBuildCanceled(ILogger logger, string operationId, string imageName);
+
+    [LoggerMessage(
+        EventId = 2026,
+        Level = LogLevel.Warning,
+        Message = "Automatic WinFsp download from '{DownloadUrl}' failed.")]
+    private static partial void LogWinFspDownloadFailed(ILogger logger, string downloadUrl, Exception exception);
+
+    [LoggerMessage(
+        EventId = 2027,
+        Level = LogLevel.Warning,
+        Message = "GuestAgent shutdown did not initiate for specialization VM '{ComputeSystemId}'; falling back to HCS shutdown.")]
+    private static partial void LogSpecializationGuestShutdownFallback(ILogger logger, string computeSystemId);
+
+    [LoggerMessage(
+        EventId = 2028,
+        Level = LogLevel.Warning,
+        Message = "Forcing termination of specialization VM '{ComputeSystemId}' ({Reason}).")]
+    private static partial void LogSpecializationShutdownForcedTerminate(
+        ILogger logger,
+        string computeSystemId,
+        string reason);
 }

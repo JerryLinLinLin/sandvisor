@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -138,7 +139,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private readonly HcsComputeManager _hcsComputeManager;
     private readonly HcnNetworkManager _hcnNetworkManager;
     private readonly VhdxManager _vhdxManager;
-    private readonly GuestControlClient _guestControlClient = new();
+    private readonly GuestControlClient _guestControlClient;
     private readonly ILogger<WarmStandbyPool> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly CancellationTokenSource _poolCts = new();
@@ -174,6 +175,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         _hcnNetworkManager = hcnNetworkManager;
         _vhdxManager = vhdxManager;
         _logger = logger ?? NullLogger<WarmStandbyPool>.Instance;
+        _guestControlClient = new GuestControlClient(_logger);
     }
 
     public void AttachActivityLog(ActivityLogStore activityLog)
@@ -303,6 +305,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             {
                 string invalidatedVmId = _standby.Handle.ComputeSystemId;
                 NetworkIsolationMode invalidatedNetwork = _standby.Handle.NetworkMode;
+                LogStandbyInvalidated(_logger, invalidatedVmId, templateId);
                 await TeardownCurrentStandbyUnlockedAsync().ConfigureAwait(false);
                 _activityLog?.RecordDebug(
                     ActivityCategory.Standby,
@@ -365,6 +368,18 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     _standby = null;
                     Volatile.Write(ref _estimatedMemoryMb, 0);
                     triggerReplenish = true;
+                }
+                else
+                {
+                    LogStandbyClaimMismatch(
+                        _logger,
+                        candidate.ComputeSystemId,
+                        candidate.TemplateId,
+                        templateId,
+                        candidate.NetworkMode,
+                        networkMode,
+                        candidate.GpuMode,
+                        gpuMode);
                 }
             }
         }
@@ -822,7 +837,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 }
             }
 
-            // Configure GuestAgent telemetry state before pausing standby (best-effort, non-fatal).
+            // Configure GuestAgent telemetry and debug logging state before pausing standby (best-effort, non-fatal).
             SandvisorGlobalSettings currentSettings = await _configStore
                 .GetSettingsAsync(cancellationToken)
                 .ConfigureAwait(false);
@@ -831,6 +846,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 telemetryEnabled: currentSettings.EnableBehaviorMonitoring,
                 trackInteractiveShellChildren: false,
                 watchLaunchPaths: null,
+                debugLoggingEnabled: DiagnosticLogPaths.IsDebugLogLevel(currentSettings.LogLevel),
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             // Pause immediately once GuestAgent is ready so the idle standby VM consumes 0% CPU,
@@ -989,6 +1005,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             {
                 return;
             }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                LogStandbyMonitorError(_logger, entry.Handle.ComputeSystemId, ex);
+            }
         }
     }
 
@@ -1129,13 +1149,19 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                         .ConfigureAwait(false);
                 }
             }
-            catch (HcsOperationException)
+            catch (HcsOperationException ex) when (ex.HResult is ComputeCore.HcsErrorSystemAlreadyStopped
+                or ComputeCore.HcsErrorTerminated
+                or ComputeCore.HcsErrorSystemNotFound)
             {
-                // Best-effort termination during standby teardown.
+                // Expected if VM already stopped.
             }
-            catch (OperationCanceledException)
+            catch (HcsOperationException ex)
             {
-                // Best-effort termination timeout.
+                LogStandbyTeardownWarning(_logger, computeSystemId, "HcsTerminate", ex);
+            }
+            catch (OperationCanceledException ex)
+            {
+                LogStandbyTeardownWarning(_logger, computeSystemId, "HcsTerminateTimeout", ex);
             }
             finally
             {
@@ -1151,9 +1177,9 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     .DeleteEndpointAsync(endpoint.EndpointId, CancellationToken.None)
                     .ConfigureAwait(false);
             }
-            catch (HcnOperationException)
+            catch (HcnOperationException ex)
             {
-                // Best-effort HCN endpoint cleanup.
+                LogStandbyTeardownWarning(_logger, computeSystemId, "HcnDeleteEndpoint", ex);
             }
             catch (ObjectDisposedException)
             {
@@ -1161,8 +1187,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             }
         }
 
-        HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, ephemeralVhdxPath);
-        HostEnvironmentService.TryDeleteFileBestEffort(vmgsPath);
+        HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, ephemeralVhdxPath, _logger);
+        HostEnvironmentService.TryDeleteFileBestEffort(vmgsPath, _logger);
     }
 
     private async Task<int?> TryQueryLiveMemoryMbAsync(
@@ -1197,13 +1223,13 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 ComputeCore.GrantVmGroupAccess(chain[i]);
             }
         }
-        catch (HcsOperationException)
+        catch (HcsOperationException ex)
         {
-            // Non-fatal if ACL is already present or running outside full VMMS context.
+            LogStandbyParentAclWarning(_logger, parentVhdxPath, ex);
         }
-        catch (IOException)
+        catch (IOException ex)
         {
-            // Parent chain verification errors will surface during HCS create.
+            LogStandbyParentAclWarning(_logger, parentVhdxPath, ex);
         }
     }
 
@@ -1363,7 +1389,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
     [LoggerMessage(
         EventId = 1007,
-        Level = LogLevel.Information,
+        Level = LogLevel.Warning,
         Message = "No partitionable host GPUs found for warm standby VM {ComputeSystemId} (requested={RequestedGpuMode}); pre-booting without GPU-PV.")]
     private static partial void LogStandbyGpuDegraded(
         ILogger logger,
@@ -1379,5 +1405,56 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         string computeSystemId,
         string shareAccessName,
         string guestMountPoint,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 1009,
+        Level = LogLevel.Debug,
+        Message = "Invalidated warm standby VM {ComputeSystemId} for template {TemplateId}.")]
+    private static partial void LogStandbyInvalidated(
+        ILogger logger,
+        string computeSystemId,
+        string templateId);
+
+    [LoggerMessage(
+        EventId = 1010,
+        Level = LogLevel.Debug,
+        Message = "Warm standby VM {ComputeSystemId} skipped due to config mismatch (standby={StandbyTemplateId}/{StandbyNetwork}/{StandbyGpu}, requested={RequestedTemplateId}/{RequestedNetwork}/{RequestedGpu}).")]
+    private static partial void LogStandbyClaimMismatch(
+        ILogger logger,
+        string computeSystemId,
+        string standbyTemplateId,
+        string requestedTemplateId,
+        NetworkIsolationMode standbyNetwork,
+        NetworkIsolationMode requestedNetwork,
+        GpuMode standbyGpu,
+        GpuMode requestedGpu);
+
+    [LoggerMessage(
+        EventId = 1011,
+        Level = LogLevel.Warning,
+        Message = "Standby monitor poll failed for VM {ComputeSystemId}.")]
+    private static partial void LogStandbyMonitorError(
+        ILogger logger,
+        string computeSystemId,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 1012,
+        Level = LogLevel.Warning,
+        Message = "Warm standby teardown step '{Step}' failed for VM {ComputeSystemId}.")]
+    private static partial void LogStandbyTeardownWarning(
+        ILogger logger,
+        string computeSystemId,
+        string step,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 1013,
+        Level = LogLevel.Warning,
+        Message = "Failed to sync VM group ACL on warm standby parent chain '{ParentVhdxPath}'.")]
+    private static partial void LogStandbyParentAclWarning(
+        ILogger logger,
+        string parentVhdxPath,
         Exception exception);
 }

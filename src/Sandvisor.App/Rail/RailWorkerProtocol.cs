@@ -8,6 +8,7 @@ public static class RailWorkerCommandKinds
     public const string Init = "Init";
     public const string Launch = "Launch";
     public const string UpdateBorder = "UpdateBorder";
+    public const string SetLogLevel = "SetLogLevel";
     public const string Disconnect = "Disconnect";
 }
 
@@ -28,7 +29,8 @@ public sealed record RailWorkerCommand(
     string? BorderAccentHex = null,
     string? SandboxLabel = null,
     int GracePeriodSeconds = 30,
-    string? UiLanguage = null);
+    string? UiLanguage = null,
+    bool? DebugLoggingEnabled = null);
 
 public sealed record RailWorkerEvent(
     string Kind,

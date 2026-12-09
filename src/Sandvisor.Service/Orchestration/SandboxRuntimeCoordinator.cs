@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Text;
 using Microsoft.Extensions.Logging;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -35,6 +37,7 @@ internal sealed partial class SandboxRuntimeCoordinator
     private const string DefaultExplorerWorkingDirectory = @"C:\Users";
     private const string HostDriverStoreSharePrefix = "HostDriverStore";
     private const string GuestHostDriverStoreRoot = @"C:\Windows\System32\HostDriverStore\FileRepository";
+    private const int MaxRetainedGuestLogFiles = 8;
 
     private static readonly TimeSpan s_guestBootReadyTimeout = TimeSpan.FromSeconds(120);
     private static readonly TimeSpan s_processPollInterval = TimeSpan.FromMilliseconds(1500);
@@ -42,6 +45,8 @@ internal sealed partial class SandboxRuntimeCoordinator
     private static readonly TimeSpan s_gracefulShutdownTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan s_templateUnlockWaitTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_templateUnlockPollInterval = TimeSpan.FromMilliseconds(200);
+    private static readonly TimeSpan s_guestDiagnosticsPullTimeout = TimeSpan.FromSeconds(3);
+    private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly SandvisorConfigStore _configStore;
     private readonly HcsComputeManager _hcsComputeManager;
@@ -58,6 +63,7 @@ internal sealed partial class SandboxRuntimeCoordinator
     private Func<ActiveSandboxSession, CancellationToken, Task>? _pollTelemetryAsync;
     private Action<string>? _onSandboxTelemetryCleanup;
     private bool _defaultBehaviorMonitoringEnabled = true;
+    private int _debugLoggingEnabled;
     private int _activeCopyCount;
 
     private readonly ConcurrentDictionary<string, ActiveSandboxSession> _runningSessions =
@@ -111,9 +117,128 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     internal bool DefaultBehaviorMonitoringEnabled => Volatile.Read(ref _defaultBehaviorMonitoringEnabled);
 
+    internal bool IsDebugLoggingEnabled => Volatile.Read(ref _debugLoggingEnabled) != 0;
+
     internal void SetDefaultBehaviorMonitoringEnabled(bool enabled)
     {
         Volatile.Write(ref _defaultBehaviorMonitoringEnabled, enabled);
+    }
+
+    internal void SetDebugLoggingEnabled(bool enabled)
+    {
+        Volatile.Write(ref _debugLoggingEnabled, enabled ? 1 : 0);
+    }
+
+    public async Task SyncRunningSessionsDebugLoggingAsync(
+        bool debugEnabled,
+        CancellationToken cancellationToken = default)
+    {
+        foreach (ActiveSandboxSession session in _runningSessions.Values)
+        {
+            if (session.IsTemplateMaintenance || session.RuntimeVmId == Guid.Empty)
+            {
+                continue;
+            }
+
+            _ = await _guestControlClient.ConfigureTelemetryAsync(
+                session.RuntimeVmId,
+                telemetryEnabled: null,
+                trackInteractiveShellChildren: null,
+                watchLaunchPaths: null,
+                debugLoggingEnabled: debugEnabled,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async Task TryCollectAndPersistRunningGuestDiagnosticsAsync(
+        CancellationToken cancellationToken = default)
+    {
+        foreach (ActiveSandboxSession session in _runningSessions.Values)
+        {
+            if (session.RuntimeVmId == Guid.Empty)
+            {
+                continue;
+            }
+
+            await TryCollectAndPersistGuestDiagnosticsAsync(
+                session.SandboxId,
+                session.RuntimeVmId,
+                forcePersist: true,
+                reason: "export",
+                cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    internal async Task TryCollectAndPersistGuestDiagnosticsAsync(
+        string sandboxId,
+        Guid runtimeVmId,
+        bool forcePersist,
+        string reason,
+        CancellationToken cancellationToken = default)
+    {
+        if (runtimeVmId == Guid.Empty || string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return;
+        }
+
+        string? diagnosticsLog;
+        try
+        {
+            diagnosticsLog = await _guestControlClient.TryGetDiagnosticsAsync(
+                runtimeVmId,
+                s_guestDiagnosticsPullTimeout,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogGuestDiagnosticsPullError(_logger, sandboxId, runtimeVmId, reason, ex);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(diagnosticsLog))
+        {
+            return;
+        }
+
+        bool hasWarningsOrErrors = ContainsWarningOrErrorTag(diagnosticsLog);
+        if (!forcePersist && !IsDebugLoggingEnabled && !hasWarningsOrErrors)
+        {
+            return;
+        }
+
+        string logsDir = DiagnosticLogPaths.GetServiceLogsDirectory(_configStore.DataRootPath);
+        string safeToken = DiagnosticLogPaths.SanitizeFileToken(sandboxId, "sandbox");
+        string targetPath = Path.Combine(logsDir, $"guest-{safeToken}.log");
+
+        var content = new StringBuilder(diagnosticsLog.Length + 256);
+        content.AppendLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"# Sandvisor Guest Diagnostics | CapturedAtUtc={DateTimeOffset.UtcNow:O} | SandboxId={sandboxId} | RuntimeVmId={runtimeVmId:D} | Reason={reason}"));
+        content.AppendLine(diagnosticsLog);
+
+        try
+        {
+            Directory.CreateDirectory(logsDir);
+            await File.WriteAllTextAsync(targetPath, content.ToString(), s_utf8NoBom, cancellationToken)
+                .ConfigureAwait(false);
+            RollingDiagnosticLogger.PrunePrefixFiles(logsDir, "guest", MaxRetainedGuestLogFiles);
+            LogGuestDiagnosticsPersisted(_logger, sandboxId, reason, targetPath, content.Length);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LogGuestDiagnosticsPersistFailed(_logger, sandboxId, targetPath, ex);
+        }
+    }
+
+    private static bool ContainsWarningOrErrorTag(string diagnosticsLog)
+    {
+        return diagnosticsLog.Contains("[WRN]", StringComparison.Ordinal)
+            || diagnosticsLog.Contains("[ERR]", StringComparison.Ordinal)
+            || diagnosticsLog.Contains("[CRT]", StringComparison.Ordinal);
     }
 
     public async Task SetRunningSessionTelemetryEnabledAsync(
@@ -435,6 +560,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
                 catch (Exception ex)
                 {
+                    LogTemplateMaintenanceFailed(_logger, template.Id, template.Name, ex);
                     _activityLog?.CompleteOperation(
                         maintOpId,
                         ActivitySeverity.Error,
@@ -884,8 +1010,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                     State: state,
                     Sandbox: updatedProfile);
             }
-            catch
+            catch (Exception ex)
             {
+                LogSaveStateFailed(_logger, trimmedId, saveStateFilePath, ex);
                 // Avoid leaving a dead Draining zombie session after watcher/tunnel teardown or VM pause.
                 if (teardownStarted && !removed)
                 {
@@ -958,6 +1085,16 @@ internal sealed partial class SandboxRuntimeCoordinator
             await StopWatcherAsync(session, calledFromWatcher).ConfigureAwait(false);
             await session.RdpTunnel.DisposeAsync().ConfigureAwait(false);
 
+            if (session.RuntimeVmId != Guid.Empty)
+            {
+                await TryCollectAndPersistGuestDiagnosticsAsync(
+                    session.SandboxId,
+                    session.RuntimeVmId,
+                    forcePersist: false,
+                    reason: "teardown",
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+
             await ShutdownOrTerminateVmAsync(
                 session.SystemHandle,
                 session.ComputeSystemId,
@@ -1013,7 +1150,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 // Best-effort replenishment after maintenance stops; next timer or launch retries.
-                _ = ex;
+                LogMaintenanceReconcileWarning(_logger, sandboxId, ex);
             }
         }
     }
@@ -1093,7 +1230,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             // Keep shutdown resilient; SealTemplate IPC can still retry explicitly.
-            _ = ex;
+            LogMaintenanceSealBestEffortFailed(_logger, session.MaintenanceTemplateId ?? session.SandboxId, ex);
         }
     }
 
@@ -1195,13 +1332,15 @@ internal sealed partial class SandboxRuntimeCoordinator
                     activeVmDetail = $" Active Sandvisor compute systems detected: {string.Join(", ", vmDescriptions)}.";
                 }
             }
-            catch (HcsOperationException)
+            catch (HcsOperationException ex)
             {
                 // Ignore secondary enumeration failures while reporting the VHDX lock error.
+                LogVhdxLockEnumerationFailed(_logger, vhdxPath, ex);
             }
         }
 
         string baseMessage = SandvisorLocalizer.Format("ServiceErr.TemplateDiskLocked", templateName);
+        LogVhdxExclusiveAccessTimedOut(_logger, vhdxPath, templateName, activeVmDetail);
         throw new IOException(
             string.IsNullOrEmpty(activeVmDetail) ? baseMessage : $"{baseMessage}{activeVmDetail}",
             lastSharingError);
@@ -1671,6 +1810,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
         catch (Exception ex)
         {
+            LogSandboxLaunchFailed(_logger, effectiveProfile.Id, effectiveProfile.Name, bootPath, ex);
             _activityLog?.CompleteOperation(
                 launchOpId,
                 ActivitySeverity.Error,
@@ -1730,6 +1870,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         HcnEndpointAllocation? endpoint = fromStandby ? standbyVm!.NetworkEndpoint : null;
         SafeHcsSystemHandle? systemHandle = fromStandby ? standbyVm!.SystemHandle : null;
         LoopbackHvSocketTunnel? rdpTunnel = null;
+        bool guestAgentReached = fromStandby && standbyVm!.GuestAgentReady;
         bool committed = false;
 
         try
@@ -1745,6 +1886,18 @@ internal sealed partial class SandboxRuntimeCoordinator
                 restoringSavedState: restoringSavedState,
                 plannedMounts: plannedMounts,
                 plannedCopies: plannedCopies);
+
+            LogSandboxBootPlan(
+                _logger,
+                profile.Id,
+                computeSystemId,
+                fromStandby,
+                restoringSavedState,
+                profile.Network.Mode,
+                effectiveGpu.Mode,
+                hasGpuPv,
+                plannedMounts.Count,
+                plannedCopies.Count);
 
             List<HcsPlan9Share> extraBootShares = [];
             for (int i = 0; i < plannedMounts.Count; i++)
@@ -1991,6 +2144,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                     throw new TimeoutException(
                         $"Timed out waiting for Sandvisor.GuestAgent inside VM '{vmGuid}' to respond over HvSocket.");
                 }
+
+                guestAgentReached = true;
             }
 
             // Auto-upgrade legacy GuestAgent binaries over HvSocket before mounting Plan 9 shares.
@@ -2110,6 +2265,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 telemetryEnabled: initialTelemetryEnabled,
                 trackInteractiveShellChildren: trackInteractiveShellChildren,
                 watchLaunchPaths: watchPaths is { Count: > 0 } ? watchPaths : null,
+                debugLoggingEnabled: IsDebugLoggingEnabled,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             // P0-1: Interactive GUI apps are NOT spawned in Session 0!
@@ -2203,6 +2359,20 @@ internal sealed partial class SandboxRuntimeCoordinator
         {
             if (!committed)
             {
+                if (guestAgentReached
+                    && vmGuid != Guid.Empty
+                    && systemHandle is not null
+                    && !systemHandle.IsClosed
+                    && !systemHandle.IsInvalid)
+                {
+                    await TryCollectAndPersistGuestDiagnosticsAsync(
+                        profile.Id,
+                        vmGuid,
+                        forcePersist: true,
+                        reason: "launch-failure",
+                        CancellationToken.None).ConfigureAwait(false);
+                }
+
                 if (rdpTunnel is not null)
                 {
                     await rdpTunnel.DisposeAsync().ConfigureAwait(false);
@@ -2219,9 +2389,10 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 .ConfigureAwait(false);
                         }
                     }
-                    catch (HcsOperationException)
+                    catch (HcsOperationException ex)
                     {
                         // Best-effort rollback of failed launch.
+                        LogLaunchRollbackTerminateWarning(_logger, profile.Id, computeSystemId, ex);
                     }
                     finally
                     {
@@ -2236,8 +2407,8 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 if (profile.LifecycleMode == LifecycleMode.Ephemeral)
                 {
-                    HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, vhdxPath);
-                    HostEnvironmentService.TryDeleteFileBestEffort(vmgsPath);
+                    HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, vhdxPath, _logger);
+                    HostEnvironmentService.TryDeleteFileBestEffort(vmgsPath, _logger);
                 }
             }
         }
@@ -2473,6 +2644,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     CultureInfo.InvariantCulture,
                     $"vmId={session.ComputeSystemId}\nsandboxId={session.SandboxId}\ntemplateId={session.TemplateId}\nmode={session.LifecycleMode}\nnetwork={session.EffectiveNetwork.Mode}\ntargetCount={targetPaths.Count}\nplan9={session.HasPlan9Device}"));
 
+            LogSessionReused(_logger, session.SandboxId, session.ComputeSystemId, targetPaths.Count);
             return session.ToRunningInfo(launchDescriptor);
         }
         finally
@@ -2521,6 +2693,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 return;
             }
 
+            string? lastTelemetryPollErrorKey = null;
+
             while (!watcherToken.IsCancellationRequested)
             {
                 Task delayTask = Task.Delay(_processPollInterval, watcherToken);
@@ -2554,6 +2728,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     try
                     {
                         await _pollTelemetryAsync(session, watcherToken).ConfigureAwait(false);
+                        lastTelemetryPollErrorKey = null;
                     }
                     catch (OperationCanceledException) when (watcherToken.IsCancellationRequested)
                     {
@@ -2562,7 +2737,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                     catch (Exception ex) when (ex is not OutOfMemoryException)
                     {
                         // Telemetry polling is best-effort and never interrupts lifecycle monitoring.
-                        _ = ex;
+                        string errorKey = $"{ex.GetType().Name}:{ex.Message}";
+                        if (!string.Equals(lastTelemetryPollErrorKey, errorKey, StringComparison.Ordinal))
+                        {
+                            lastTelemetryPollErrorKey = errorKey;
+                            LogTelemetryPollWarning(_logger, session.SandboxId, ex);
+                        }
                     }
                 }
 
@@ -2765,7 +2945,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             }
                             catch (Exception ex) when (ex is not OutOfMemoryException)
                             {
-                                _ = ex;
+                                LogMaintenanceReconcileWarning(_logger, session.SandboxId, ex);
                             }
                         },
                         CancellationToken.None);
@@ -3378,7 +3558,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
         {
             // Best-effort cleanup of ephemeral telemetry database on teardown.
-            _ = ex;
+            LogTelemetryCleanupWarning(_logger, sandboxId, ex);
         }
     }
 
@@ -3520,9 +3700,10 @@ internal sealed partial class SandboxRuntimeCoordinator
                 .DeleteEndpointAsync(endpointId, CancellationToken.None)
                 .ConfigureAwait(false);
         }
-        catch (HcnOperationException)
+        catch (HcnOperationException ex)
         {
             // Best-effort HCN endpoint cleanup.
+            LogEndpointDeleteWarning(_logger, endpointId, ex);
         }
         catch (ObjectDisposedException)
         {
@@ -3683,7 +3864,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     [LoggerMessage(
         EventId = 2022,
-        Level = LogLevel.Information,
+        Level = LogLevel.Warning,
         Message = "No partitionable host GPUs found for sandbox {SandboxId} (requested={RequestedGpuMode}); degrading to software rendering without GPU-PV.")]
     private static partial void LogColdBootGpuDegraded(
         ILogger logger,
@@ -3699,5 +3880,168 @@ internal sealed partial class SandboxRuntimeCoordinator
         string sandboxId,
         string computeSystemId,
         string savedStatePath,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2024,
+        Level = LogLevel.Debug,
+        Message = "Booting sandbox {SandboxId} (vm={ComputeSystemId}, fromStandby={FromStandby}, restoreSavedState={RestoreSavedState}, network={NetworkMode}, gpu={EffectiveGpuMode}, hasGpuPv={HasGpuPv}, plan9Mounts={MountCount}, copies={CopyCount}).")]
+    private static partial void LogSandboxBootPlan(
+        ILogger logger,
+        string sandboxId,
+        string computeSystemId,
+        bool fromStandby,
+        bool restoreSavedState,
+        NetworkIsolationMode networkMode,
+        GpuMode effectiveGpuMode,
+        bool hasGpuPv,
+        int mountCount,
+        int copyCount);
+
+    [LoggerMessage(
+        EventId = 2025,
+        Level = LogLevel.Error,
+        Message = "Sandbox launch failed for {SandboxId} ('{SandboxName}', bootPath={BootPath}).")]
+    private static partial void LogSandboxLaunchFailed(
+        ILogger logger,
+        string sandboxId,
+        string sandboxName,
+        string bootPath,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2026,
+        Level = LogLevel.Error,
+        Message = "Template maintenance failed for template {TemplateId} ('{TemplateName}').")]
+    private static partial void LogTemplateMaintenanceFailed(
+        ILogger logger,
+        string templateId,
+        string templateName,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2027,
+        Level = LogLevel.Error,
+        Message = "Saving VM state failed for sandbox {SandboxId} (path='{SaveStatePath}').")]
+    private static partial void LogSaveStateFailed(
+        ILogger logger,
+        string sandboxId,
+        string saveStatePath,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2028,
+        Level = LogLevel.Warning,
+        Message = "Failed to terminate VM {ComputeSystemId} during launch rollback for sandbox {SandboxId}.")]
+    private static partial void LogLaunchRollbackTerminateWarning(
+        ILogger logger,
+        string sandboxId,
+        string computeSystemId,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2029,
+        Level = LogLevel.Warning,
+        Message = "Warm standby reconciliation after maintenance teardown for '{SandboxId}' failed.")]
+    private static partial void LogMaintenanceReconcileWarning(
+        ILogger logger,
+        string sandboxId,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2030,
+        Level = LogLevel.Warning,
+        Message = "Best-effort template sealing failed after maintenance stop for '{TemplateId}'.")]
+    private static partial void LogMaintenanceSealBestEffortFailed(
+        ILogger logger,
+        string templateId,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2031,
+        Level = LogLevel.Warning,
+        Message = "Timed out waiting for exclusive VHDX access on '{VhdxPath}' (template='{TemplateName}').{ActiveVmDetail}")]
+    private static partial void LogVhdxExclusiveAccessTimedOut(
+        ILogger logger,
+        string vhdxPath,
+        string templateName,
+        string activeVmDetail);
+
+    [LoggerMessage(
+        EventId = 2032,
+        Level = LogLevel.Debug,
+        Message = "Failed to enumerate active HCS compute systems while diagnosing lock on '{VhdxPath}'.")]
+    private static partial void LogVhdxLockEnumerationFailed(
+        ILogger logger,
+        string vhdxPath,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2033,
+        Level = LogLevel.Debug,
+        Message = "Reused running sandbox {SandboxId} (vm={ComputeSystemId}) for {TargetCount} target(s).")]
+    private static partial void LogSessionReused(
+        ILogger logger,
+        string sandboxId,
+        string computeSystemId,
+        int targetCount);
+
+    [LoggerMessage(
+        EventId = 2034,
+        Level = LogLevel.Warning,
+        Message = "Telemetry poll for running sandbox {SandboxId} failed.")]
+    private static partial void LogTelemetryPollWarning(
+        ILogger logger,
+        string sandboxId,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2035,
+        Level = LogLevel.Warning,
+        Message = "Ephemeral telemetry cleanup failed for sandbox {SandboxId}.")]
+    private static partial void LogTelemetryCleanupWarning(
+        ILogger logger,
+        string sandboxId,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2036,
+        Level = LogLevel.Warning,
+        Message = "Best-effort HCN endpoint deletion failed for endpoint {EndpointId}.")]
+    private static partial void LogEndpointDeleteWarning(
+        ILogger logger,
+        Guid endpointId,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2037,
+        Level = LogLevel.Debug,
+        Message = "Persisted GuestAgent diagnostics for sandbox {SandboxId} (reason={Reason}, path='{LogPath}', chars={CharCount}).")]
+    private static partial void LogGuestDiagnosticsPersisted(
+        ILogger logger,
+        string sandboxId,
+        string reason,
+        string logPath,
+        int charCount);
+
+    [LoggerMessage(
+        EventId = 2038,
+        Level = LogLevel.Warning,
+        Message = "Failed to pull GuestAgent diagnostics for sandbox {SandboxId} (vm={RuntimeVmId}, reason={Reason}).")]
+    private static partial void LogGuestDiagnosticsPullError(
+        ILogger logger,
+        string sandboxId,
+        Guid runtimeVmId,
+        string reason,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2039,
+        Level = LogLevel.Warning,
+        Message = "Failed to persist GuestAgent diagnostics for sandbox {SandboxId} to '{LogPath}'.")]
+    private static partial void LogGuestDiagnosticsPersistFailed(
+        ILogger logger,
+        string sandboxId,
+        string logPath,
         Exception exception);
 }

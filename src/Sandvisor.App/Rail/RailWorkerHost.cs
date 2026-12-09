@@ -8,6 +8,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Themes.Simple;
 using Avalonia.Threading;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
@@ -17,7 +18,8 @@ namespace Sandvisor.App.Rail;
 public readonly record struct RailWorkerOptions(
     string SandboxId,
     string PipeName,
-    int? ParentProcessId);
+    int? ParentProcessId,
+    bool DebugLoggingEnabled = false);
 
 /// <summary>
 /// Isolated out-of-process RAIL worker entry point (<c>Sandvisor.App.exe --rail-worker</c>).
@@ -31,6 +33,7 @@ public static class RailWorkerHost
     public const string SandboxIdFlag = "--sandbox-id";
     public const string PipeFlag = "--pipe";
     public const string ParentPidFlag = "--parent-pid";
+    public const string DebugFlag = "--debug";
 
     public static bool IsWorkerCommandLine(IReadOnlyList<string> args)
     {
@@ -52,6 +55,7 @@ public static class RailWorkerHost
         ArgumentNullException.ThrowIfNull(args);
 
         bool hasWorkerFlag = false;
+        bool debugLoggingEnabled = false;
         string? sandboxId = null;
         string? pipeName = null;
         int? parentPid = null;
@@ -62,6 +66,10 @@ public static class RailWorkerHost
             if (string.Equals(current, WorkerFlag, StringComparison.OrdinalIgnoreCase))
             {
                 hasWorkerFlag = true;
+            }
+            else if (string.Equals(current, DebugFlag, StringComparison.OrdinalIgnoreCase))
+            {
+                debugLoggingEnabled = true;
             }
             else if (string.Equals(current, SandboxIdFlag, StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
             {
@@ -90,7 +98,7 @@ public static class RailWorkerHost
             return false;
         }
 
-        options = new RailWorkerOptions(sandboxId.Trim(), pipeName.Trim(), parentPid);
+        options = new RailWorkerOptions(sandboxId.Trim(), pipeName.Trim(), parentPid, debugLoggingEnabled);
         return true;
     }
 
@@ -101,24 +109,94 @@ public static class RailWorkerHost
             return 2;
         }
 
-        // Assign a per-sandbox AppUserModelID BEFORE Avalonia/MsRdpEx initializes so Windows
-        // groups this sandbox's RAIL windows separately from Sandvisor.DesktopApp.
-        _ = ProcessAppUserModelId.TrySet(ProcessAppUserModelId.BuildWorkerAppUserModelId(options.SandboxId));
+        string logsDirectory = DiagnosticLogPaths.GetUserLogsDirectory();
+        RollingDiagnosticLogger.PrunePrefixFiles(logsDirectory, "rail-worker", 10);
+        string sandboxToken = DiagnosticLogPaths.SanitizeFileToken(options.SandboxId, "sandbox");
+        using var logger = new RollingDiagnosticLogger(
+            logsDirectory,
+            $"rail-worker-{sandboxToken}",
+            options.DebugLoggingEnabled,
+            maxRetainedFiles: 10);
 
-        return AppBuilder.Configure(() => new RailWorkerApplication(options))
-            .UsePlatformDetect()
-            .LogToTrace()
-            .StartWithClassicDesktopLifetime([], ShutdownMode.OnExplicitShutdown);
+        void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
+        {
+            var ex = e.ExceptionObject as Exception;
+            string message = ex is null
+                ? $"Unhandled worker exception (isTerminating={e.IsTerminating}): {e.ExceptionObject}"
+                : $"Unhandled worker exception (isTerminating={e.IsTerminating}).";
+            if (e.IsTerminating)
+            {
+                logger.Critical("WorkerUnhandledException", message, ex);
+            }
+            else
+            {
+                logger.Error("WorkerUnhandledException", message, ex);
+            }
+        }
+
+        void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
+        {
+            logger.Error("WorkerTaskScheduler", "Unobserved task exception in RAIL worker.", e.Exception);
+        }
+
+        AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
+        TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+
+        try
+        {
+            string compactDisplaySummary = CaptureStartupDisplaySummary(logger, options);
+
+            // Assign a per-sandbox AppUserModelID BEFORE Avalonia/MsRdpEx initializes so Windows
+            // groups this sandbox's RAIL windows separately from Sandvisor.DesktopApp.
+            _ = ProcessAppUserModelId.TrySet(ProcessAppUserModelId.BuildWorkerAppUserModelId(options.SandboxId));
+
+            int exitCode = AppBuilder.Configure(() => new RailWorkerApplication(options, logger, compactDisplaySummary))
+                .UsePlatformDetect()
+                .LogToTrace()
+                .StartWithClassicDesktopLifetime([], ShutdownMode.OnExplicitShutdown);
+
+            logger.Info("WorkerShutdown", $"RAIL worker exiting sandbox='{options.SandboxId}' exitCode={exitCode}.");
+            return exitCode;
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.UnhandledException -= OnUnhandledException;
+            TaskScheduler.UnobservedTaskException -= OnUnobservedTaskException;
+        }
     }
 
-    private sealed class RailWorkerApplication(RailWorkerOptions options) : Application
+    private static string CaptureStartupDisplaySummary(RollingDiagnosticLogger logger, RailWorkerOptions options)
+    {
+        logger.Info(
+            "WorkerStartup",
+            $"Starting RAIL worker sandbox='{options.SandboxId}' pipe='{options.PipeName}' parentPid={options.ParentProcessId?.ToString(CultureInfo.InvariantCulture) ?? "none"} debug={options.DebugLoggingEnabled} arch={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}.");
+
+        try
+        {
+            HostDisplayTopologySnapshot snapshot = HostDisplayTopology.Capture();
+            logger.Info("DisplayTopology", snapshot.FormatSummary());
+            return snapshot.FormatCompactLine();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            logger.Warning("DisplayTopology", "Failed to capture startup display topology.", ex);
+            return $"displays=unavailable ({ex.Message})";
+        }
+    }
+
+    private sealed class RailWorkerApplication(
+        RailWorkerOptions options,
+        RollingDiagnosticLogger logger,
+        string compactDisplaySummary) : Application
     {
         private readonly RailWorkerOptions _options = options;
+        private readonly RollingDiagnosticLogger _logger = logger;
+        private readonly string _compactDisplaySummary = compactDisplaySummary;
 
         public override void Initialize()
         {
             // SimpleTheme supplies the default Window ControlTemplate (PART_ContentPresenter)
-            // required for RailSessionManager's hidden host Window to realize RdpClientView.
+            // required for Full-Desktop template editing windows to realize RdpClientView.
             Styles.Add(new SimpleTheme());
         }
 
@@ -127,7 +205,7 @@ public static class RailWorkerHost
             if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
             {
                 desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
-                var coordinator = new RailWorkerSessionCoordinator(_options, desktop);
+                var coordinator = new RailWorkerSessionCoordinator(_options, desktop, _logger, _compactDisplaySummary);
                 desktop.Exit += (_, _) => coordinator.Dispose();
 
                 _ = coordinator.RunAsync();
@@ -143,7 +221,9 @@ public static class RailWorkerHost
 
         private readonly RailWorkerOptions _options;
         private readonly IClassicDesktopStyleApplicationLifetime _desktop;
-        private readonly RailSessionManager _railManager = new();
+        private readonly RollingDiagnosticLogger _logger;
+        private readonly string _compactDisplaySummary;
+        private readonly RailSessionManager _railManager;
         private readonly SemaphoreSlim _writeLock = new(1, 1);
         private readonly SemaphoreSlim _launchGate = new(1, 1);
         private readonly CancellationTokenSource _sessionCts = new();
@@ -162,10 +242,15 @@ public static class RailWorkerHost
 
         public RailWorkerSessionCoordinator(
             RailWorkerOptions options,
-            IClassicDesktopStyleApplicationLifetime desktop)
+            IClassicDesktopStyleApplicationLifetime desktop,
+            RollingDiagnosticLogger logger,
+            string compactDisplaySummary)
         {
             _options = options;
             _desktop = desktop;
+            _logger = logger;
+            _compactDisplaySummary = compactDisplaySummary;
+            _railManager = new RailSessionManager(logger);
 
             _railManager.WindowCountChanged += OnRailWindowCountChanged;
             _railManager.SessionError += OnRailSessionError;
@@ -201,6 +286,7 @@ public static class RailWorkerHost
             }
             catch (Exception ex) when (ex is IOException or TimeoutException or UnauthorizedAccessException)
             {
+                _logger.Error("WorkerPipe", $"Worker pipe connection/run failed for sandbox='{_options.SandboxId}' ({_compactDisplaySummary}).", ex);
                 if (Volatile.Read(ref _initSucceeded) == 0 || Volatile.Read(ref _disconnectRequested) != 0)
                 {
                     RequestShutdown(1);
@@ -276,6 +362,10 @@ public static class RailWorkerHost
                     {
                         HandleUpdateBorderCommand(command);
                     }
+                    else if (string.Equals(command.Kind, RailWorkerCommandKinds.SetLogLevel, StringComparison.OrdinalIgnoreCase))
+                    {
+                        HandleSetLogLevelCommand(command);
+                    }
                     else if (string.Equals(command.Kind, RailWorkerCommandKinds.Disconnect, StringComparison.OrdinalIgnoreCase))
                     {
                         await HandleDisconnectCommandAsync(command).ConfigureAwait(false);
@@ -288,6 +378,7 @@ public static class RailWorkerHost
             }
             catch (Exception ex) when (ex is IOException or ObjectDisposedException or JsonException or InvalidDataException)
             {
+                _logger.Warning("WorkerPipe", $"Worker control pipe loop ended with exception for sandbox='{_options.SandboxId}'.", ex);
             }
 
             ClosePipe();
@@ -302,6 +393,11 @@ public static class RailWorkerHost
 
         private async Task HandleInitCommandAsync(RailWorkerCommand command)
         {
+            if (command.DebugLoggingEnabled is bool debugEnabled)
+            {
+                _logger.SetDebugEnabled(debugEnabled);
+            }
+
             if (!string.IsNullOrWhiteSpace(command.UiLanguage))
             {
                 SandvisorLocalizer.SetLanguage(command.UiLanguage);
@@ -309,6 +405,7 @@ public static class RailWorkerHost
 
             if (command.Sandbox is null)
             {
+                _logger.Error("WorkerInit", $"Init command missing Sandbox payload for sandbox='{_options.SandboxId}' ({_compactDisplaySummary}).");
                 _initCompletedTcs.TrySetResult(false);
                 await TrySendEventAsync(new RailWorkerEvent(
                     RailWorkerEventKinds.CommandResult,
@@ -322,6 +419,10 @@ public static class RailWorkerHost
 
             _sandbox = command.Sandbox;
             _redirection = command.Redirection ?? new DeviceRedirectionSettings();
+
+            _logger.Debug(
+                "WorkerInit",
+                $"Initializing RAIL session sandbox='{_sandbox.SandboxId}' port={_sandbox.LocalRdpTunnelPort} fullDesktop={_sandbox.UseFullDesktopRdp} exe='{command.Launch?.ExecutablePath}' file='{command.Launch?.FilePath}'.");
 
             try
             {
@@ -337,6 +438,7 @@ public static class RailWorkerHost
 
                 Volatile.Write(ref _initSucceeded, 1);
                 _initCompletedTcs.TrySetResult(true);
+                _logger.Info("WorkerInit", $"RAIL session initialized for sandbox='{_sandbox.SandboxId}'.");
 
                 await TrySendEventAsync(new RailWorkerEvent(
                     RailWorkerEventKinds.CommandResult,
@@ -346,6 +448,10 @@ public static class RailWorkerHost
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
+                _logger.Error(
+                    "WorkerInit",
+                    $"RAIL session Init failed for sandbox='{_options.SandboxId}' ({_compactDisplaySummary}).",
+                    ex);
                 _initCompletedTcs.TrySetResult(false);
                 await TrySendEventAsync(new RailWorkerEvent(
                     RailWorkerEventKinds.CommandResult,
@@ -359,6 +465,11 @@ public static class RailWorkerHost
 
         private async Task HandleLaunchCommandAsync(RailWorkerCommand command)
         {
+            if (command.DebugLoggingEnabled is bool debugEnabled)
+            {
+                _logger.SetDebugEnabled(debugEnabled);
+            }
+
             if (!string.IsNullOrWhiteSpace(command.UiLanguage))
             {
                 SandvisorLocalizer.SetLanguage(command.UiLanguage);
@@ -369,6 +480,7 @@ public static class RailWorkerHost
                 bool initialized = await _initCompletedTcs.Task.WaitAsync(_sessionCts.Token).ConfigureAwait(false);
                 if (!initialized || _sandbox is null)
                 {
+                    _logger.Warning("WorkerLaunch", $"Rejected Launch command; session inactive for sandbox='{_options.SandboxId}'.");
                     await TrySendEventAsync(new RailWorkerEvent(
                         RailWorkerEventKinds.CommandResult,
                         _options.SandboxId,
@@ -383,6 +495,9 @@ public static class RailWorkerHost
                 {
                     RunningSandboxInfo targetSandbox = command.Sandbox ?? _sandbox;
                     DeviceRedirectionSettings redirection = command.Redirection ?? _redirection;
+                    _logger.Debug(
+                        "WorkerLaunch",
+                        $"Launching guest target sandbox='{targetSandbox.SandboxId}' exe='{command.Launch?.ExecutablePath}' file='{command.Launch?.FilePath}'.");
                     await _railManager.ConnectAndLaunchAsync(
                         targetSandbox,
                         redirection,
@@ -406,6 +521,7 @@ public static class RailWorkerHost
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
+                _logger.Error("WorkerLaunch", $"Guest Launch command failed for sandbox='{_options.SandboxId}' ({_compactDisplaySummary}).", ex);
                 await TrySendEventAsync(new RailWorkerEvent(
                     RailWorkerEventKinds.CommandResult,
                     _options.SandboxId,
@@ -428,9 +544,19 @@ public static class RailWorkerHost
                 command.SandboxLabel);
         }
 
+        private void HandleSetLogLevelCommand(RailWorkerCommand command)
+        {
+            if (command.DebugLoggingEnabled is bool debugEnabled)
+            {
+                _logger.SetDebugEnabled(debugEnabled);
+                _logger.Info("Worker", $"Runtime debug logging updated: enabled={debugEnabled}.");
+            }
+        }
+
         private async Task HandleDisconnectCommandAsync(RailWorkerCommand command)
         {
             Volatile.Write(ref _disconnectRequested, 1);
+            _logger.Info("Worker", $"Disconnect requested for sandbox='{_options.SandboxId}'.");
             _sessionCts.Cancel();
 
             try
@@ -485,6 +611,7 @@ public static class RailWorkerHost
 
         private void OnRailSessionError(string sandboxId, string message)
         {
+            _logger.Error("RailSession", $"Session error sandbox='{sandboxId}' ({_compactDisplaySummary}): {message}");
             _ = TrySendEventAsync(new RailWorkerEvent(
                 RailWorkerEventKinds.SessionError,
                 sandboxId,
@@ -494,6 +621,20 @@ public static class RailWorkerHost
 
         private void OnRailSessionDisconnected(string sandboxId, int disconnectReason, int extendedDisconnectReason)
         {
+            bool unexpected = RailSessionManager.IsUnexpectedDisconnectReason(disconnectReason, extendedDisconnectReason);
+            if (unexpected)
+            {
+                _logger.Warning(
+                    "RailSession",
+                    $"Session disconnected unexpectedly sandbox='{sandboxId}' reason={disconnectReason} extended={extendedDisconnectReason} ({_compactDisplaySummary}).");
+            }
+            else
+            {
+                _logger.Info(
+                    "RailSession",
+                    $"Session disconnected sandbox='{sandboxId}' reason={disconnectReason} extended={extendedDisconnectReason}.");
+            }
+
             _ = HandleSessionDisconnectedAsync(sandboxId, disconnectReason, extendedDisconnectReason);
         }
 

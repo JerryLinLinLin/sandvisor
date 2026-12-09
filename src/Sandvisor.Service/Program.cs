@@ -1,11 +1,13 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Console;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
+using Sandvisor.Service.Diagnostics;
 using Sandvisor.Service.Ipc;
 using Sandvisor.Service.Orchestration;
 
@@ -105,67 +107,136 @@ internal static partial class Program
             return 0;
         }
 
-        IHostBuilder hostBuilder = new HostBuilder()
-            .ConfigureLogging(logging =>
+        using var fileLoggerProvider = new RollingFileLoggerProvider(options.DataRootPath);
+
+        UnhandledExceptionEventHandler unhandledExceptionHandler = (_, eventArgs) =>
+        {
+            if (eventArgs.ExceptionObject is Exception ex)
             {
-                logging.ClearProviders();
-                logging.SetMinimumLevel(LogLevel.Information);
-                logging.AddSimpleConsole(console =>
+                fileLoggerProvider.RecordUnhandledError(
+                    "Sandvisor.Service.UnhandledException",
+                    $"Unhandled AppDomain exception (isTerminating={eventArgs.IsTerminating}).",
+                    ex,
+                    isCritical: true);
+            }
+            else
+            {
+                fileLoggerProvider.RecordUnhandledError(
+                    "Sandvisor.Service.UnhandledException",
+                    $"Unhandled non-Exception object (isTerminating={eventArgs.IsTerminating}): {eventArgs.ExceptionObject}",
+                    exception: null,
+                    isCritical: true);
+            }
+        };
+
+        EventHandler<UnobservedTaskExceptionEventArgs> unobservedTaskHandler = (_, eventArgs) =>
+        {
+            fileLoggerProvider.RecordUnhandledError(
+                "Sandvisor.Service.UnobservedTaskException",
+                "Unobserved background task exception.",
+                eventArgs.Exception,
+                isCritical: false);
+        };
+
+        AppDomain.CurrentDomain.UnhandledException += unhandledExceptionHandler;
+        TaskScheduler.UnobservedTaskException += unobservedTaskHandler;
+
+        bool fatalLogged = false;
+        try
+        {
+            IHostBuilder hostBuilder = new HostBuilder()
+                .ConfigureLogging(logging =>
                 {
-                    console.SingleLine = true;
-                    console.TimestampFormat = "HH:mm:ss ";
+                    logging.ClearProviders();
+                    logging.SetMinimumLevel(LogLevel.Debug);
+                    logging.AddSimpleConsole(console =>
+                    {
+                        console.SingleLine = true;
+                        console.TimestampFormat = "HH:mm:ss ";
+                    });
+                    logging.AddFilter<ConsoleLoggerProvider>(null, LogLevel.Information);
+                    logging.AddProvider(fileLoggerProvider);
+                })
+                .ConfigureServices(services =>
+                {
+                    services.AddSingleton(options);
+                    services.AddSingleton(fileLoggerProvider);
+                    services.AddSingleton(_ => new SandvisorConfigStore(options.DataRootPath));
+                    services.AddSingleton(_ => new VhdxManager());
+                    services.AddSingleton(sp => new BaseImageBuilder(sp.GetRequiredService<VhdxManager>()));
+                    services.AddSingleton(_ => new HcsComputeManager());
+                    services.AddSingleton(_ => new HcnNetworkManager());
+                    services.AddSingleton(sp => new WarmStandbyPool(
+                        sp.GetRequiredService<SandvisorConfigStore>(),
+                        sp.GetRequiredService<HcsComputeManager>(),
+                        sp.GetRequiredService<HcnNetworkManager>(),
+                        sp.GetRequiredService<VhdxManager>(),
+                        sp.GetRequiredService<ILogger<WarmStandbyPool>>()));
+                    services.AddSingleton(sp => new SandboxOrchestrator(
+                        sp.GetRequiredService<SandvisorConfigStore>(),
+                        sp.GetRequiredService<HcsComputeManager>(),
+                        sp.GetRequiredService<HcnNetworkManager>(),
+                        sp.GetRequiredService<VhdxManager>(),
+                        sp.GetRequiredService<BaseImageBuilder>(),
+                        sp.GetRequiredService<WarmStandbyPool>(),
+                        sp.GetRequiredService<ILogger<SandboxOrchestrator>>(),
+                        ownsDependencies: false,
+                        onDebugLogLevelChanged: fileLoggerProvider.SetDebugEnabled));
+                    services.AddSingleton(sp => new NamedPipeIpcServer(
+                        sp.GetRequiredService<SandboxOrchestrator>(),
+                        options.PipeName,
+                        allowedUserSid: null,
+                        sp.GetRequiredService<ILogger<NamedPipeIpcServer>>()));
+                    services.AddSingleton<IHostedService>(sp => new SandvisorControlHostedService(
+                        sp.GetRequiredService<SandboxOrchestrator>(),
+                        sp.GetRequiredService<NamedPipeIpcServer>(),
+                        options,
+                        sp.GetRequiredService<ILogger<SandvisorControlHostedService>>()));
                 });
-            })
-            .ConfigureServices(services =>
-            {
-                services.AddSingleton(options);
-                services.AddSingleton(_ => new SandvisorConfigStore(options.DataRootPath));
-                services.AddSingleton(_ => new VhdxManager());
-                services.AddSingleton(sp => new BaseImageBuilder(sp.GetRequiredService<VhdxManager>()));
-                services.AddSingleton(_ => new HcsComputeManager());
-                services.AddSingleton(_ => new HcnNetworkManager());
-                services.AddSingleton(sp => new WarmStandbyPool(
-                    sp.GetRequiredService<SandvisorConfigStore>(),
-                    sp.GetRequiredService<HcsComputeManager>(),
-                    sp.GetRequiredService<HcnNetworkManager>(),
-                    sp.GetRequiredService<VhdxManager>(),
-                    sp.GetRequiredService<ILogger<WarmStandbyPool>>()));
-                services.AddSingleton(sp => new SandboxOrchestrator(
-                    sp.GetRequiredService<SandvisorConfigStore>(),
-                    sp.GetRequiredService<HcsComputeManager>(),
-                    sp.GetRequiredService<HcnNetworkManager>(),
-                    sp.GetRequiredService<VhdxManager>(),
-                    sp.GetRequiredService<BaseImageBuilder>(),
-                    sp.GetRequiredService<WarmStandbyPool>(),
-                    sp.GetRequiredService<ILogger<SandboxOrchestrator>>(),
-                    ownsDependencies: false));
-                services.AddSingleton(sp => new NamedPipeIpcServer(
-                    sp.GetRequiredService<SandboxOrchestrator>(),
-                    options.PipeName,
-                    allowedUserSid: null,
-                    sp.GetRequiredService<ILogger<NamedPipeIpcServer>>()));
-                services.AddSingleton<IHostedService>(sp => new SandvisorControlHostedService(
-                    sp.GetRequiredService<SandboxOrchestrator>(),
-                    sp.GetRequiredService<NamedPipeIpcServer>(),
-                    options,
-                    sp.GetRequiredService<ILogger<SandvisorControlHostedService>>()));
-            });
 
-        if (options.ConsoleMode)
-        {
-            hostBuilder.UseConsoleLifetime();
-        }
-        else
-        {
-            hostBuilder.UseWindowsService(serviceOptions =>
+            if (options.ConsoleMode)
             {
-                serviceOptions.ServiceName = SandvisorConstants.ServiceName;
-            });
-        }
+                hostBuilder.UseConsoleLifetime();
+            }
+            else
+            {
+                hostBuilder.UseWindowsService(serviceOptions =>
+                {
+                    serviceOptions.ServiceName = SandvisorConstants.ServiceName;
+                });
+            }
 
-        using IHost host = hostBuilder.Build();
-        await host.RunAsync().ConfigureAwait(false);
-        return 0;
+            using IHost host = hostBuilder.Build();
+            try
+            {
+                await host.RunAsync().ConfigureAwait(false);
+                return 0;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                fatalLogged = true;
+                fileLoggerProvider.RecordUnhandledError(
+                    "Sandvisor.Service.Host",
+                    "Sandvisor.Service host terminated with an unhandled exception.",
+                    ex,
+                    isCritical: true);
+                throw;
+            }
+        }
+        catch (Exception ex) when (!fatalLogged && ex is not OutOfMemoryException)
+        {
+            fileLoggerProvider.RecordUnhandledError(
+                "Sandvisor.Service.Host",
+                "Sandvisor.Service failed during host initialization.",
+                ex,
+                isCritical: true);
+            throw;
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.UnhandledException -= unhandledExceptionHandler;
+            TaskScheduler.UnobservedTaskException -= unobservedTaskHandler;
+        }
     }
 
     private static ServiceHostOptions ParseArguments(string[] args)

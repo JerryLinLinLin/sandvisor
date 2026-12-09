@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Security.Principal;
 using System.Text.Json;
@@ -231,6 +232,8 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                     return;
                 }
 
+                LogClientConnected(_logger, clientId, caller.ProcessId, caller.Sid);
+
                 while (!cancellationToken.IsCancellationRequested && pipe.IsConnected)
                 {
                     IpcRequest? request;
@@ -265,6 +268,10 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                         break;
                     }
 
+                    long dispatchStart = Stopwatch.GetTimestamp();
+                    string commandName = string.IsNullOrWhiteSpace(request.Command) ? "(empty)" : request.Command.Trim();
+                    string requestId = string.IsNullOrWhiteSpace(request.RequestId) ? "(none)" : request.RequestId.Trim();
+
                     IpcResponse response;
                     try
                     {
@@ -276,13 +283,29 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                     }
                     catch (Exception ex) when (ex is not OutOfMemoryException)
                     {
-                        LogDispatchError(_logger, request.Command, caller.ProcessId, ex);
+                        LogDispatchError(_logger, commandName, caller.ProcessId, ex);
                         response = new IpcResponse(
                             RequestId: string.IsNullOrWhiteSpace(request.RequestId)
                                 ? Guid.NewGuid().ToString("N")
                                 : request.RequestId,
                             Success: false,
                             ErrorMessage: ex.Message);
+                    }
+
+                    double elapsedMs = Stopwatch.GetElapsedTime(dispatchStart).TotalMilliseconds;
+                    if (!response.Success)
+                    {
+                        LogCommandReturnedError(
+                            _logger,
+                            commandName,
+                            requestId,
+                            caller.ProcessId,
+                            elapsedMs,
+                            response.ErrorMessage ?? "Unknown error");
+                    }
+                    else
+                    {
+                        LogCommandCompleted(_logger, commandName, requestId, caller.ProcessId, elapsedMs);
                     }
 
                     try
@@ -293,8 +316,9 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                             SandvisorIpcJsonContext.Default.IpcResponse,
                             cancellationToken).ConfigureAwait(false);
                     }
-                    catch (IOException)
+                    catch (IOException ex)
                     {
+                        LogResponseWriteIoError(_logger, commandName, caller.ProcessId, ex);
                         break;
                     }
                 }
@@ -355,4 +379,43 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         Level = LogLevel.Error,
         Message = "Unhandled exception while dispatching IPC command '{Command}' from PID {ProcessId}.")]
     private static partial void LogDispatchError(ILogger logger, string command, int processId, Exception exception);
+
+    [LoggerMessage(
+        EventId = 3008,
+        Level = LogLevel.Debug,
+        Message = "Accepted authenticated IPC client #{ClientId} (pid={ProcessId}, sid={UserSid}).")]
+    private static partial void LogClientConnected(ILogger logger, long clientId, int processId, string userSid);
+
+    [LoggerMessage(
+        EventId = 3009,
+        Level = LogLevel.Debug,
+        Message = "IPC command '{Command}' (requestId={RequestId}, pid={ProcessId}) succeeded in {ElapsedMs:F1} ms.")]
+    private static partial void LogCommandCompleted(
+        ILogger logger,
+        string command,
+        string requestId,
+        int processId,
+        double elapsedMs);
+
+    [LoggerMessage(
+        EventId = 3010,
+        Level = LogLevel.Warning,
+        Message = "IPC command '{Command}' (requestId={RequestId}, pid={ProcessId}) returned failure in {ElapsedMs:F1} ms: {ErrorMessage}")]
+    private static partial void LogCommandReturnedError(
+        ILogger logger,
+        string command,
+        string requestId,
+        int processId,
+        double elapsedMs,
+        string errorMessage);
+
+    [LoggerMessage(
+        EventId = 3011,
+        Level = LogLevel.Debug,
+        Message = "I/O error writing IPC response for '{Command}' to client PID {ProcessId}.")]
+    private static partial void LogResponseWriteIoError(
+        ILogger logger,
+        string command,
+        int processId,
+        Exception exception);
 }
