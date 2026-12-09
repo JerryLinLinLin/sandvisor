@@ -1,7 +1,6 @@
+using System.Collections.Frozen;
 using System.ComponentModel;
 using System.Globalization;
-using System.Reflection;
-using System.Text.Json;
 using System.Text.Json.Serialization;
 using Avalonia;
 using Avalonia.Threading;
@@ -11,14 +10,18 @@ namespace Sandvisor.App.Localization;
 
 /// <summary>
 /// Native AOT-safe compiled-binding localization facade exposing strongly-typed
-/// string properties across en-US and zh-CN. Subscribes to
+/// string properties across all loaded localization catalogs. Subscribes to
 /// <see cref="SandvisorLocalizer.LanguageChanged"/> so live language switches
 /// refresh the entire Avalonia visual tree instantaneously without restarting.
 /// </summary>
 public sealed partial class Loc : INotifyPropertyChanged
 {
-    private static readonly Dictionary<string, string> s_appEnglishStrings = LoadAppLocale("en-US");
-    private static readonly Dictionary<string, string> s_appSimplifiedChineseStrings = LoadAppLocale("zh-CN");
+    private static readonly FrozenDictionary<string, FrozenDictionary<string, string>> s_appCatalogs =
+        LocaleCatalogLoader.LoadEmbeddedJsonLocales(
+            typeof(Loc).Assembly,
+            "AppLocales",
+            AppLocaleJsonContext.Default.DictionaryStringString,
+            StringComparer.OrdinalIgnoreCase);
 
     public static Loc Instance { get; } = new();
 
@@ -744,30 +747,28 @@ public sealed partial class Loc : INotifyPropertyChanged
 
     public static bool HasAppKey(string? key)
     {
-        return !string.IsNullOrWhiteSpace(key)
-            && (s_appEnglishStrings.ContainsKey(key) || s_appSimplifiedChineseStrings.ContainsKey(key));
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return false;
+        }
+
+        foreach (FrozenDictionary<string, string> catalog in s_appCatalogs.Values)
+        {
+            if (catalog.ContainsKey(key))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public static string GetApp(string key)
     {
-        Dictionary<string, string> active = string.Equals(
+        return SandvisorLocalizer.LookupFromCatalogs(
+            s_appCatalogs,
             SandvisorLocalizer.EffectiveLanguage,
-            SandvisorLocalizer.SimplifiedChineseLanguageCode,
-            StringComparison.OrdinalIgnoreCase)
-            ? s_appSimplifiedChineseStrings
-            : s_appEnglishStrings;
-
-        if (active.TryGetValue(key, out string? value) && !string.IsNullOrEmpty(value))
-        {
-            return value;
-        }
-
-        if (s_appEnglishStrings.TryGetValue(key, out string? fallback) && !string.IsNullOrEmpty(fallback))
-        {
-            return fallback;
-        }
-
-        return key;
+            key);
     }
 
     public static string FormatApp(string key, params object?[] args)
@@ -826,35 +827,6 @@ public sealed partial class Loc : INotifyPropertyChanged
 
         Dispatcher.UIThread.Post(() =>
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(string.Empty)));
-    }
-
-    private static Dictionary<string, string> LoadAppLocale(string languageCode)
-    {
-        Assembly assembly = typeof(Loc).Assembly;
-        string suffix = $".{languageCode}.json";
-        string[] names = assembly.GetManifestResourceNames();
-
-        for (int i = 0; i < names.Length; i++)
-        {
-            if (names[i].EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
-            {
-                using Stream? stream = assembly.GetManifestResourceStream(names[i]);
-                if (stream is null)
-                {
-                    break;
-                }
-
-                Dictionary<string, string>? parsed = JsonSerializer.Deserialize(
-                    stream,
-                    AppLocaleJsonContext.Default.DictionaryStringString);
-                if (parsed is not null)
-                {
-                    return new Dictionary<string, string>(parsed, StringComparer.OrdinalIgnoreCase);
-                }
-            }
-        }
-
-        return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     }
 
     [JsonSerializable(typeof(Dictionary<string, string>))]

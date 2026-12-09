@@ -1,45 +1,16 @@
+using System.Collections.Frozen;
+using System.Collections.ObjectModel;
 using System.Globalization;
-using System.Reflection;
-using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace Sandvisor.Core.Localization;
 
 /// <summary>
-/// Native AOT-safe i18n string catalog supporting English (en-US, neutral default)
-/// and Simplified Chinese (zh-CN), loaded from embedded JSON locale files with zero
-/// reflection and live runtime language switching.
+/// Native AOT-safe multi-locale string catalog loaded dynamically from embedded JSON
+/// locale files with BCP-47 culture resolution, per-key fallback, and live runtime switching.
 /// </summary>
 public static partial class SandvisorLocalizer
 {
-    public const string AutoLanguageCode = "auto";
-    public const string EnglishLanguageCode = "en-US";
-    public const string SimplifiedChineseLanguageCode = "zh-CN";
-
-    private static readonly Dictionary<string, string> s_englishStrings = LoadLocale("en-US");
-    private static readonly Dictionary<string, string> s_simplifiedChineseStrings = LoadLocale("zh-CN");
-    private static readonly AsyncLocal<string?> s_scopedLanguage = new();
-
-    private static string s_configuredLanguage = AutoLanguageCode;
-    private static string s_effectiveLanguage = ResolveEffectiveLanguage(AutoLanguageCode);
-
-    public static event Action? LanguageChanged;
-
-    public static string ConfiguredLanguage => s_configuredLanguage;
-
-    public static string EffectiveLanguage => s_scopedLanguage.Value ?? s_effectiveLanguage;
-
-    public static IDisposable BeginScope(string? languageCode)
-    {
-        string? previous = s_scopedLanguage.Value;
-        if (!string.IsNullOrWhiteSpace(languageCode))
-        {
-            s_scopedLanguage.Value = ResolveEffectiveLanguage(languageCode);
-        }
-
-        return new LanguageScope(previous);
-    }
-
     private sealed class LanguageScope(string? previous) : IDisposable
     {
         private bool _disposed;
@@ -54,23 +25,109 @@ public static partial class SandvisorLocalizer
         }
     }
 
-    public static IReadOnlyList<string> SupportedLanguageCodes { get; } =
+    [JsonSourceGenerationOptions]
+    [JsonSerializable(typeof(Dictionary<string, string>))]
+    private sealed partial class LocaleJsonContext : JsonSerializerContext;
+
+    public static event Action? LanguageChanged;
+
+    public const string AutoLanguageCode = "auto";
+    public const string EnglishLanguageCode = "en-US";
+    public const string SimplifiedChineseLanguageCode = "zh-CN";
+
+    private const int MaxFallbackChainDepth = 4;
+
+    private static readonly LanguageDescriptor[] s_knownLanguageDescriptors =
     [
-        AutoLanguageCode,
-        EnglishLanguageCode,
-        SimplifiedChineseLanguageCode,
+        new LanguageDescriptor(EnglishLanguageCode, "English", ["en"], EnglishLanguageCode),
+        new LanguageDescriptor(SimplifiedChineseLanguageCode, "简体中文", ["zh-Hans", "zh-CN", "zh-SG"], EnglishLanguageCode),
     ];
+
+    private static readonly FrozenDictionary<string, FrozenDictionary<string, string>> s_catalogs =
+        LoadCoreCatalogs();
+    private static readonly FrozenDictionary<string, string> s_neutralCatalog =
+        GetNeutralCatalog(s_catalogs);
+    private static readonly ReadOnlyCollection<LanguageDescriptor> s_supportedLanguages =
+        BuildSupportedLanguages(s_catalogs);
+    private static readonly FrozenDictionary<string, LanguageDescriptor> s_descriptorsByCode =
+        BuildDescriptorIndex(s_supportedLanguages);
+    private static readonly ReadOnlyCollection<string> s_supportedLanguageCodes =
+        BuildSupportedLanguageCodes(s_supportedLanguages);
+    private static readonly AsyncLocal<string?> s_scopedLanguage = new();
+    private static readonly Lock s_languageLock = new();
+
+    private static string s_configuredLanguage = AutoLanguageCode;
+    private static string s_effectiveLanguage = ResolveEffectiveLanguage(AutoLanguageCode);
+
+    public static IReadOnlyList<LanguageDescriptor> SupportedLanguages => s_supportedLanguages;
+
+    public static IReadOnlyList<string> SupportedLanguageCodes => s_supportedLanguageCodes;
+
+    public static string ConfiguredLanguage
+    {
+        get
+        {
+            lock (s_languageLock)
+            {
+                return s_configuredLanguage;
+            }
+        }
+    }
+
+    public static string EffectiveLanguage
+    {
+        get
+        {
+            string? scoped = s_scopedLanguage.Value;
+            if (scoped is not null)
+            {
+                return scoped;
+            }
+
+            lock (s_languageLock)
+            {
+                return s_effectiveLanguage;
+            }
+        }
+    }
+
+    public static LanguageDescriptor? GetLanguageDescriptor(string? languageCode)
+    {
+        if (string.IsNullOrWhiteSpace(languageCode))
+        {
+            return null;
+        }
+
+        return s_descriptorsByCode.TryGetValue(languageCode.Trim(), out LanguageDescriptor? descriptor)
+            ? descriptor
+            : null;
+    }
+
+    public static IDisposable BeginScope(string? languageCode)
+    {
+        string? previous = s_scopedLanguage.Value;
+        if (!string.IsNullOrWhiteSpace(languageCode))
+        {
+            s_scopedLanguage.Value = ResolveEffectiveLanguage(languageCode);
+        }
+
+        return new LanguageScope(previous);
+    }
 
     public static void SetLanguage(string? languageCode)
     {
         string normalized = NormalizeConfiguredCode(languageCode);
         string effective = ResolveEffectiveLanguage(normalized);
 
-        bool changed = !string.Equals(s_configuredLanguage, normalized, StringComparison.Ordinal)
-            || !string.Equals(s_effectiveLanguage, effective, StringComparison.Ordinal);
+        bool changed;
+        lock (s_languageLock)
+        {
+            changed = !string.Equals(s_configuredLanguage, normalized, StringComparison.Ordinal)
+                || !string.Equals(s_effectiveLanguage, effective, StringComparison.Ordinal);
 
-        s_configuredLanguage = normalized;
-        s_effectiveLanguage = effective;
+            s_configuredLanguage = normalized;
+            s_effectiveLanguage = effective;
+        }
 
         if (changed)
         {
@@ -80,23 +137,76 @@ public static partial class SandvisorLocalizer
 
     public static string Get(string key)
     {
-        string effective = EffectiveLanguage;
-        Dictionary<string, string> active = string.Equals(effective, SimplifiedChineseLanguageCode, StringComparison.OrdinalIgnoreCase)
-            ? s_simplifiedChineseStrings
-            : s_englishStrings;
+        return LookupFromCatalogs(s_catalogs, EffectiveLanguage, key);
+    }
 
-        if (active.TryGetValue(key, out string? value))
+    public static string LookupFromCatalogs(
+        IReadOnlyDictionary<string, FrozenDictionary<string, string>> catalogs,
+        string languageCode,
+        string key,
+        IReadOnlyList<LanguageDescriptor>? supportedLanguages = null,
+        string neutralCode = EnglishLanguageCode)
+    {
+        ArgumentNullException.ThrowIfNull(catalogs);
+
+        if (string.IsNullOrEmpty(key))
         {
-            return value;
+            return key ?? string.Empty;
         }
 
-        return s_englishStrings.TryGetValue(key, out string? neutral) ? neutral : key;
+        string currentCode = string.IsNullOrWhiteSpace(languageCode) ? neutralCode : languageCode;
+
+        for (int depth = 0; depth < MaxFallbackChainDepth; depth++)
+        {
+            if (catalogs.TryGetValue(currentCode, out FrozenDictionary<string, string>? catalog)
+                && catalog.TryGetValue(key, out string? value)
+                && !string.IsNullOrEmpty(value))
+            {
+                return value;
+            }
+
+            LanguageDescriptor? descriptor = FindDescriptor(currentCode, supportedLanguages);
+            if (descriptor is null
+                || string.IsNullOrWhiteSpace(descriptor.FallbackCode)
+                || string.Equals(descriptor.FallbackCode, currentCode, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            currentCode = descriptor.FallbackCode;
+        }
+
+        if (catalogs.TryGetValue(neutralCode, out FrozenDictionary<string, string>? neutral)
+            && neutral.TryGetValue(key, out string? neutralValue)
+            && !string.IsNullOrEmpty(neutralValue))
+        {
+            return neutralValue;
+        }
+
+        return key;
     }
 
     public static bool HasKey(string key)
     {
-        return !string.IsNullOrWhiteSpace(key)
-            && (s_englishStrings.ContainsKey(key) || s_simplifiedChineseStrings.ContainsKey(key));
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return false;
+        }
+
+        if (s_neutralCatalog.ContainsKey(key))
+        {
+            return true;
+        }
+
+        foreach (FrozenDictionary<string, string> catalog in s_catalogs.Values)
+        {
+            if (catalog.ContainsKey(key))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public static string Format(string key, params object[] args)
@@ -143,65 +253,262 @@ public static partial class SandvisorLocalizer
     public static string ResolveEffectiveLanguage(string? configuredCode)
     {
         if (string.IsNullOrWhiteSpace(configuredCode)
-            || string.Equals(configuredCode, AutoLanguageCode, StringComparison.OrdinalIgnoreCase))
+            || string.Equals(configuredCode.Trim(), AutoLanguageCode, StringComparison.OrdinalIgnoreCase))
         {
-            CultureInfo uiCulture = CultureInfo.CurrentUICulture;
-            return IsSimplifiedChinese(uiCulture) ? SimplifiedChineseLanguageCode : EnglishLanguageCode;
+            return ResolveLanguageCode(CultureInfo.CurrentUICulture.Name, s_supportedLanguages);
         }
 
-        return configuredCode.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
-            ? SimplifiedChineseLanguageCode
-            : EnglishLanguageCode;
+        return ResolveLanguageCode(configuredCode, s_supportedLanguages);
+    }
+
+    public static string ResolveLanguageCode(
+        string? cultureName,
+        IReadOnlyList<LanguageDescriptor> supportedLanguages,
+        string defaultCode = EnglishLanguageCode)
+    {
+        ArgumentNullException.ThrowIfNull(supportedLanguages);
+
+        if (string.IsNullOrWhiteSpace(cultureName))
+        {
+            return defaultCode;
+        }
+
+        string normalized = cultureName.Trim().Replace('_', '-');
+
+        // 1. Exact BCP-47 code match.
+        for (int i = 0; i < supportedLanguages.Count; i++)
+        {
+            if (string.Equals(supportedLanguages[i].Code, normalized, StringComparison.OrdinalIgnoreCase))
+            {
+                return supportedLanguages[i].Code;
+            }
+        }
+
+        // 2. Longest subtag-boundary match against CulturePrefixes.
+        string? bestPrefixMatch = null;
+        int bestPrefixLength = -1;
+        for (int i = 0; i < supportedLanguages.Count; i++)
+        {
+            LanguageDescriptor descriptor = supportedLanguages[i];
+            for (int j = 0; j < descriptor.CulturePrefixes.Count; j++)
+            {
+                string prefix = descriptor.CulturePrefixes[j];
+                if (string.IsNullOrWhiteSpace(prefix))
+                {
+                    continue;
+                }
+
+                if (MatchesBcp47Prefix(normalized, prefix) && prefix.Length > bestPrefixLength)
+                {
+                    bestPrefixMatch = descriptor.Code;
+                    bestPrefixLength = prefix.Length;
+                }
+            }
+        }
+
+        if (bestPrefixMatch is not null)
+        {
+            return bestPrefixMatch;
+        }
+
+        // 3. Unambiguous primary ISO language subtag match for descriptors that do not
+        // declare narrower subtag-specific prefixes (preventing zh-TW/zh-Hant/zh-HK from
+        // being routed to zh-CN when zh-TW is not loaded).
+        ReadOnlySpan<char> primarySubtag = ExtractPrimarySubtag(normalized);
+        if (!primarySubtag.IsEmpty)
+        {
+            string? uniqueMatch = null;
+            int matchCount = 0;
+
+            for (int i = 0; i < supportedLanguages.Count; i++)
+            {
+                LanguageDescriptor descriptor = supportedLanguages[i];
+                if (!ExtractPrimarySubtag(descriptor.Code).Equals(primarySubtag, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (HasRestrictiveSubtagPrefixes(descriptor, primarySubtag))
+                {
+                    continue;
+                }
+
+                uniqueMatch = descriptor.Code;
+                matchCount++;
+            }
+
+            if (matchCount == 1 && uniqueMatch is not null)
+            {
+                return uniqueMatch;
+            }
+        }
+
+        // 4. Neutral fallback.
+        return defaultCode;
     }
 
     private static string NormalizeConfiguredCode(string? code)
     {
-        if (string.IsNullOrWhiteSpace(code) || string.Equals(code, AutoLanguageCode, StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(code)
+            || string.Equals(code.Trim(), AutoLanguageCode, StringComparison.OrdinalIgnoreCase))
         {
             return AutoLanguageCode;
         }
 
-        return code.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
-            ? SimplifiedChineseLanguageCode
-            : EnglishLanguageCode;
+        return ResolveLanguageCode(code, s_supportedLanguages);
     }
 
-    private static bool IsSimplifiedChinese(CultureInfo culture)
+    private static LanguageDescriptor? FindDescriptor(
+        string code,
+        IReadOnlyList<LanguageDescriptor>? supportedLanguages)
     {
-        string name = culture.Name;
-        return name.StartsWith("zh-Hans", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(name, "zh-CN", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(name, "zh-SG", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(name, "zh", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static Dictionary<string, string> LoadLocale(string localeCode)
-    {
-        Assembly assembly = typeof(SandvisorLocalizer).Assembly;
-        string suffix = $".{localeCode}.json";
-        string? resourceName = assembly
-            .GetManifestResourceNames()
-            .FirstOrDefault(name => name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
-
-        if (resourceName is null)
+        if (supportedLanguages is null)
         {
-            throw new InvalidOperationException($"Embedded locale resource ending with '{suffix}' was not found.");
+            return s_descriptorsByCode.TryGetValue(code, out LanguageDescriptor? known) ? known : null;
         }
 
-        using Stream? stream = assembly.GetManifestResourceStream(resourceName);
-        if (stream is null)
+        for (int i = 0; i < supportedLanguages.Count; i++)
         {
-            throw new InvalidOperationException($"Failed to open embedded locale stream '{resourceName}'.");
+            if (string.Equals(supportedLanguages[i].Code, code, StringComparison.OrdinalIgnoreCase))
+            {
+                return supportedLanguages[i];
+            }
         }
 
-        Dictionary<string, string>? parsed = JsonSerializer.Deserialize(
-            stream,
-            LocaleJsonContext.Default.DictionaryStringString);
-
-        return parsed ?? new Dictionary<string, string>(StringComparer.Ordinal);
+        return null;
     }
 
-    [JsonSourceGenerationOptions]
-    [JsonSerializable(typeof(Dictionary<string, string>))]
-    private sealed partial class LocaleJsonContext : JsonSerializerContext;
+    private static bool MatchesBcp47Prefix(string tag, string prefix)
+    {
+        if (string.Equals(tag, prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return tag.Length > prefix.Length
+            && tag.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            && tag[prefix.Length] == '-';
+    }
+
+    private static ReadOnlySpan<char> ExtractPrimarySubtag(string tag)
+    {
+        ReadOnlySpan<char> span = tag.AsSpan();
+        int dashIndex = span.IndexOf('-');
+        return dashIndex > 0 ? span[..dashIndex] : span;
+    }
+
+    private static bool HasRestrictiveSubtagPrefixes(LanguageDescriptor descriptor, ReadOnlySpan<char> primarySubtag)
+    {
+        if (descriptor.CulturePrefixes.Count == 0)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < descriptor.CulturePrefixes.Count; i++)
+        {
+            if (descriptor.CulturePrefixes[i].AsSpan().Equals(primarySubtag, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static FrozenDictionary<string, FrozenDictionary<string, string>> LoadCoreCatalogs()
+    {
+        FrozenDictionary<string, FrozenDictionary<string, string>> catalogs =
+            LocaleCatalogLoader.LoadEmbeddedJsonLocales(
+                typeof(SandvisorLocalizer).Assembly,
+                "Locales",
+                LocaleJsonContext.Default.DictionaryStringString);
+
+        if (!catalogs.ContainsKey(EnglishLanguageCode))
+        {
+            throw new InvalidOperationException(
+                $"Embedded neutral locale resource '{EnglishLanguageCode}.json' was not found.");
+        }
+
+        return catalogs;
+    }
+
+    private static FrozenDictionary<string, string> GetNeutralCatalog(
+        FrozenDictionary<string, FrozenDictionary<string, string>> catalogs)
+    {
+        return catalogs[EnglishLanguageCode];
+    }
+
+    private static ReadOnlyCollection<LanguageDescriptor> BuildSupportedLanguages(
+        FrozenDictionary<string, FrozenDictionary<string, string>> catalogs)
+    {
+        var result = new List<LanguageDescriptor>(catalogs.Count);
+        var addedCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < s_knownLanguageDescriptors.Length; i++)
+        {
+            LanguageDescriptor descriptor = s_knownLanguageDescriptors[i];
+            if (catalogs.ContainsKey(descriptor.Code) && addedCodes.Add(descriptor.Code))
+            {
+                result.Add(descriptor);
+            }
+        }
+
+        var extraCodes = new List<string>();
+        foreach (string code in catalogs.Keys)
+        {
+            if (addedCodes.Add(code))
+            {
+                extraCodes.Add(code);
+            }
+        }
+
+        extraCodes.Sort(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < extraCodes.Count; i++)
+        {
+            string code = extraCodes[i];
+            result.Add(new LanguageDescriptor(code, ResolveNativeName(code), [], EnglishLanguageCode));
+        }
+
+        return result.AsReadOnly();
+    }
+
+    private static FrozenDictionary<string, LanguageDescriptor> BuildDescriptorIndex(
+        ReadOnlyCollection<LanguageDescriptor> descriptors)
+    {
+        var map = new Dictionary<string, LanguageDescriptor>(descriptors.Count, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < descriptors.Count; i++)
+        {
+            map[descriptors[i].Code] = descriptors[i];
+        }
+
+        return map.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static ReadOnlyCollection<string> BuildSupportedLanguageCodes(ReadOnlyCollection<LanguageDescriptor> descriptors)
+    {
+        var codes = new List<string>(descriptors.Count + 1)
+        {
+            AutoLanguageCode,
+        };
+
+        for (int i = 0; i < descriptors.Count; i++)
+        {
+            codes.Add(descriptors[i].Code);
+        }
+
+        return codes.AsReadOnly();
+    }
+
+    private static string ResolveNativeName(string languageCode)
+    {
+        try
+        {
+            string nativeName = CultureInfo.GetCultureInfo(languageCode).NativeName;
+            return string.IsNullOrWhiteSpace(nativeName) ? languageCode : nativeName;
+        }
+        catch (CultureNotFoundException)
+        {
+            return languageCode;
+        }
+    }
 }

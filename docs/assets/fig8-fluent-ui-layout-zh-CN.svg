@@ -1,0 +1,174 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 548" width="1080" height="548">
+  <defs>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif; }
+      .h1 { font-size: 17px; font-weight: 600; fill: #1D1D1F; }
+      .win-t { font-size: 12px; font-weight: 600; fill: #1D1D1F; }
+      .sec { font-size: 12px; font-weight: 600; fill: #1D1D1F; }
+      .hero { font-size: 13.5px; font-weight: 600; fill: #1D1D1F; text-anchor: middle; }
+      .nav { font-size: 11.5px; fill: #6E6E73; }
+      .nav-a { font-size: 11.5px; font-weight: 600; fill: #1D1D1F; }
+      .meta { font-size: 10.5px; fill: #6E6E73; }
+      .meta-c { font-size: 10.5px; fill: #6E6E73; text-anchor: middle; }
+      .node-c { font-size: 12.5px; font-weight: 600; fill: #1D1D1F; text-anchor: middle; }
+      .pill-w { font-size: 10px; font-weight: 600; fill: #FFFFFF; text-anchor: middle; }
+      .pill-d { font-size: 10px; font-weight: 500; fill: #6E6E73; text-anchor: middle; }
+      .num { font-size: 10.5px; font-weight: 700; fill: #FFFFFF; text-anchor: middle; dominant-baseline: central; }
+      .ic { fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="a-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0071E3"/>
+    </marker>
+    <!-- Official Lucide Icons (ISC License) -->
+    <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
+    <symbol id="i-house" viewBox="0 0 24 24"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m17 8-5-5-5 5"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/></symbol>
+    <symbol id="i-disc" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-window" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M14 4v4"/><path d="M18 4v4"/><path d="M2 8h20"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
+  </defs>
+
+  <rect width="1080" height="548" fill="#FFFFFF"/>
+  <text x="40" y="38" class="f h1">图 8  Windows 11 Fluent 桌面主界面与独立原生窗口布局</text>
+
+  <!-- Main Window Frame -->
+  <rect x="40" y="60" width="724" height="456" rx="10" fill="#F5F5F7" stroke="#D2D2D7" stroke-width="1.3"/>
+
+  <!-- Title Bar -->
+  <line x1="40" y1="94" x2="764" y2="94" stroke="#E5E5EA"/>
+  <text x="58" y="81" class="f win-t">Sandvisor</text>
+  <text x="236" y="81" class="f meta">快速启动</text>
+  <text x="702" y="81" class="f meta">─    □    ✕</text>
+
+  <!-- (1) Collapsible Left Navigation Rail -->
+  <rect x="52" y="106" width="172" height="398" rx="8" fill="#FFFFFF" stroke="#E5E5EA"/>
+  <circle cx="70" cy="126" r="10" fill="#1D1D1F"/><text x="70" y="126" class="f num">1</text>
+  <text x="86" y="130" class="f sec">可折叠导航</text>
+  <use href="#i-sidebar" x="196" y="118" width="15" height="15" class="ic" stroke="#6E6E73"/>
+
+  <!-- Active Home Item -->
+  <rect x="60" y="144" width="156" height="28" rx="6" fill="#F5F5F7"/>
+  <rect x="60" y="150" width="3" height="16" rx="1.5" fill="#0071E3"/>
+  <use href="#i-house" x="72" y="151" width="14" height="14" class="ic" stroke="#1D1D1F"/>
+  <text x="94" y="162" class="f nav-a">快速启动</text>
+
+  <!-- Primary Workspace Views -->
+  <use href="#i-box" x="72" y="182" width="14" height="14" class="ic" stroke="#6E6E73"/>
+  <text x="94" y="193" class="f nav">沙盒实例</text>
+
+  <use href="#i-layers" x="72" y="210" width="14" height="14" class="ic" stroke="#6E6E73"/>
+  <text x="94" y="221" class="f nav">软件模板</text>
+
+  <use href="#i-disc" x="72" y="238" width="14" height="14" class="ic" stroke="#6E6E73"/>
+  <text x="94" y="249" class="f nav">基础镜像</text>
+
+  <use href="#i-search" x="72" y="266" width="14" height="14" class="ic" stroke="#0071E3"/>
+  <text x="94" y="277" class="f nav" fill="#0071E3">行为检查器</text>
+
+  <use href="#i-activity" x="72" y="294" width="14" height="14" class="ic" stroke="#6E6E73"/>
+  <text x="94" y="305" class="f nav">活动日志</text>
+
+  <!-- Bottom Divider + Standby Status + Anchored Settings -->
+  <line x1="66" y1="398" x2="210" y2="398" stroke="#E5E5EA"/>
+
+  <rect x="60" y="408" width="156" height="44" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <circle cx="74" cy="424" r="4" fill="#0071E3"/>
+  <text x="84" y="428" class="f meta" fill="#1D1D1F">待机实例就绪</text>
+  <text x="70" y="443" class="f meta">拖入后数秒启动</text>
+
+  <use href="#i-settings" x="72" y="466" width="14" height="14" class="ic" stroke="#6E6E73"/>
+  <text x="94" y="477" class="f nav">系统设置</text>
+
+  <!-- Unified Side-by-Side Quick Launch Composer -->
+  <rect x="236" y="106" width="516" height="236" rx="10" fill="#FFFFFF" stroke="#D2D2D7" stroke-width="1.2"/>
+
+  <!-- (2) Left: Recessed Drop Zone -->
+  <rect x="244" y="114" width="272" height="220" rx="8" fill="#F5F5F7" stroke="#0071E3" stroke-width="1.4" stroke-dasharray="6 4"/>
+  <circle cx="264" cy="134" r="10" fill="#0071E3"/><text x="264" y="134" class="f num">2</text>
+
+  <use href="#i-upload" x="366" y="152" width="28" height="28" class="ic" stroke="#0071E3"/>
+  <text x="380" y="202" class="f hero">拖入文件、安装包或文件夹</text>
+  <text x="380" y="220" class="f meta-c">独立复制到沙盒或按 Ctrl+V 粘贴</text>
+
+  <rect x="318" y="242" width="34" height="34" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <use href="#i-file" x="327" y="251" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <rect x="363" y="242" width="34" height="34" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <use href="#i-folder" x="372" y="251" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <rect x="408" y="242" width="34" height="34" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <use href="#i-clip" x="417" y="251" width="16" height="16" class="ic" stroke="#6E6E73"/>
+
+  <!-- (3) Right: Attached Destination & Launch Preferences -->
+  <circle cx="540" cy="134" r="10" fill="#1D1D1F"/><text x="540" y="134" class="f num">3</text>
+  <text x="558" y="138" class="f sec">目标与启动偏好</text>
+
+  <text x="530" y="160" class="f meta">运行目标</text>
+  <rect x="530" y="166" width="208" height="24" rx="5" fill="#F5F5F7"/>
+  <rect x="532" y="168" width="102" height="20" rx="4" fill="#1D1D1F"/>
+  <text x="583" y="182" class="f pill-w">新建沙盒</text>
+  <text x="685" y="182" class="f pill-d">已有沙盒</text>
+
+  <text x="530" y="206" class="f meta">关闭后</text>
+  <rect x="530" y="212" width="208" height="24" rx="5" fill="#F5F5F7"/>
+  <rect x="532" y="214" width="102" height="20" rx="4" fill="#1D1D1F"/>
+  <text x="583" y="228" class="f pill-w">自动清空</text>
+  <text x="685" y="228" class="f pill-d">保留数据</text>
+
+  <text x="530" y="252" class="f meta">网络权限</text>
+  <rect x="530" y="258" width="208" height="24" rx="5" fill="#F5F5F7"/>
+  <text x="563" y="272" class="f pill-d">断网</text>
+  <rect x="596" y="260" width="76" height="20" rx="4" fill="#0071E3"/>
+  <text x="634" y="272" class="f pill-w">仅公网</text>
+  <text x="705" y="272" class="f pill-d">自定义</text>
+
+  <text x="530" y="298" class="f meta">软件环境</text>
+  <rect x="530" y="304" width="208" height="24" rx="5" fill="#F5F5F7" stroke="#D2D2D7"/>
+  <text x="634" y="320" class="f pill-d" fill="#1D1D1F">纯净系统  ▾</text>
+
+  <!-- (4) Flat Hairline Sandbox List -->
+  <rect x="236" y="354" width="516" height="150" rx="8" fill="#FFFFFF" stroke="#E5E5EA"/>
+  <circle cx="256" cy="374" r="10" fill="#1D1D1F"/><text x="256" y="374" class="f num">4</text>
+  <text x="274" y="378" class="f sec">常用与运行中的沙盒（拖入列表行直接打开）</text>
+
+  <line x1="236" y1="394" x2="752" y2="394" stroke="#E5E5EA"/>
+  <circle cx="256" cy="422" r="4" fill="#0071E3"/>
+  <text x="270" y="426" class="f win-t">开发测试区</text>
+  <text x="524" y="426" class="f meta">2 个窗口  支持实时调整</text>
+  <text x="738" y="426" class="f meta" fill="#0071E3" text-anchor="end">检查器</text>
+
+  <line x1="250" y1="448" x2="738" y2="448" stroke="#E5E5EA"/>
+  <circle cx="256" cy="476" r="4" fill="#86868B"/>
+  <text x="270" y="480" class="f win-t">网银与财务工具</text>
+  <text x="524" y="480" class="f meta">持久化  已保存还原点</text>
+  <text x="738" y="480" class="f meta" text-anchor="end">启动</text>
+
+  <!-- Launch Flow Arrow to Detached RAIL Window -->
+  <line x1="766" y1="224" x2="804" y2="224" stroke="#0071E3" stroke-width="1.8" marker-end="url(#a-blue)"/>
+
+  <!-- (5) Detached Native RAIL Application Window -->
+  <rect x="810" y="106" width="234" height="354" rx="10" fill="#FFFFFF" stroke="#0071E3" stroke-width="2"/>
+  <line x1="810" y1="142" x2="1044" y2="142" stroke="#E5E5EA"/>
+  <circle cx="830" cy="124" r="10" fill="#0071E3"/><text x="830" y="124" class="f num">5</text>
+  <use href="#i-window" x="848" y="116" width="16" height="16" class="ic" stroke="#0071E3"/>
+  <text x="870" y="128" class="f win-t">[沙盒] 目标应用窗口</text>
+
+  <rect x="826" y="158" width="202" height="154" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="927" y="228" class="f node-c">独立 RAIL 窗口进程</text>
+  <text x="927" y="248" class="f meta-c">DWM 隔离色边框与层级贴合</text>
+
+  <rect x="826" y="326" width="202" height="54" rx="6" fill="#F5F5F7" stroke="#0071E3" stroke-width="1.1"/>
+  <use href="#i-shield" x="836" y="345" width="15" height="15" class="ic" stroke="#0071E3"/>
+  <text x="936" y="350" class="f node-c">管理员权限弹窗投射</text>
+  <text x="936" y="368" class="f meta-c">同色边框与权限进程追踪</text>
+
+  <rect x="826" y="392" width="202" height="52" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="927" y="414" class="f node-c">退出自动清理或保存</text>
+  <text x="927" y="432" class="f meta-c">联合监测窗口与进程树退出</text>
+</svg>

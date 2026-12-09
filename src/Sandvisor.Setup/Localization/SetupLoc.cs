@@ -1,150 +1,176 @@
+using System.Collections.Frozen;
+using System.Collections.ObjectModel;
 using System.Globalization;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using Sandvisor.Setup.Engine;
 
 namespace Sandvisor.Setup.Localization;
 
-public sealed class SetupLoc : ObservableObject
+/// <summary>
+/// Native AOT-safe multi-locale string provider for Sandvisor Setup, loaded dynamically
+/// from embedded JSON locale files with BCP-47 culture resolution and per-key fallback.
+/// </summary>
+public sealed partial class SetupLoc : ObservableObject
 {
-    private bool _isChinese;
+    private sealed record LocaleRule(
+        string Code,
+        IReadOnlyList<string> CulturePrefixes,
+        string FallbackCode = EnglishLanguageCode);
+
+    [JsonSourceGenerationOptions]
+    [JsonSerializable(typeof(Dictionary<string, string>))]
+    private sealed partial class SetupLocaleJsonContext : JsonSerializerContext;
+
+    public const string AutoLanguageCode = "auto";
+    public const string EnglishLanguageCode = "en-US";
+    public const string SimplifiedChineseLanguageCode = "zh-CN";
+
+    private const string LocalesMarker = ".Locales.";
+    private const string JsonExtension = ".json";
+    private const int MaxFallbackChainDepth = 4;
+
+    private static readonly LocaleRule[] s_knownRules =
+    [
+        new LocaleRule(EnglishLanguageCode, ["en"], EnglishLanguageCode),
+        new LocaleRule(SimplifiedChineseLanguageCode, ["zh-Hans", "zh-CN", "zh-SG"], EnglishLanguageCode),
+    ];
+
+    private static readonly FrozenDictionary<string, FrozenDictionary<string, string>> s_catalogs =
+        LoadEmbeddedLocales();
+    private static readonly ReadOnlyCollection<LocaleRule> s_supportedRules =
+        BuildSupportedRules(s_catalogs);
+    private static readonly FrozenDictionary<string, LocaleRule> s_rulesByCode =
+        BuildRuleIndex(s_supportedRules);
+    private static readonly ReadOnlyCollection<string> s_supportedLanguageCodes =
+        BuildSupportedLanguageCodes(s_supportedRules);
+
+    private string _currentLanguageCode;
 
     public SetupLoc(string? initialLanguage = null)
     {
-        if (!string.IsNullOrWhiteSpace(initialLanguage))
-        {
-            _isChinese = initialLanguage.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
-        }
-        else
-        {
-            _isChinese = CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
-        }
+        _currentLanguageCode = ResolveEffectiveLanguage(initialLanguage);
     }
 
-    public bool IsChinese
-    {
-        get => _isChinese;
-        set
-        {
-            if (SetProperty(ref _isChinese, value))
-            {
-                OnPropertyChanged(string.Empty);
-            }
-        }
-    }
+    public static IReadOnlyList<string> SupportedLanguageCodes => s_supportedLanguageCodes;
 
-    public string CurrentLanguageCode => _isChinese ? "zh-CN" : "en-US";
+    public string CurrentLanguageCode => _currentLanguageCode;
 
-    public string WindowTitle => _isChinese ? "Sandvisor 安装程序" : "Sandvisor Setup";
+    public string WindowTitle => Get("Window.Title");
 
     public string ProductName => InstallerEngine.ProductName;
 
-    public string LanguageSwitchLabel => _isChinese ? "EN" : "中文";
+    public string LanguageSwitchLabel => GetForLanguage(GetNextLanguageCode(), "Language.ShortLabel");
 
-    public string LanguageSwitchTooltip => _isChinese ? "Switch to English" : "切换为中文";
+    public string LanguageSwitchTooltip => GetForLanguage(GetNextLanguageCode(), "Language.SwitchToTooltip");
 
-    public string ThemeSwitchTooltip => _isChinese ? "切换浅色/深色主题" : "Toggle light or dark theme";
+    public string ThemeSwitchTooltip => Get("Tooltip.ThemeSwitch");
 
-    public string CloseTooltip => _isChinese ? "关闭" : "Close";
+    public string CloseTooltip => Get("Tooltip.Close");
 
-    public string BrowseFolderTooltip => _isChinese ? "选择安装目录" : "Browse install folder";
+    public string BrowseFolderTooltip => Get("Tooltip.BrowseFolder");
 
-    public string InstallLocationLabel => _isChinese ? "安装位置" : "Install location";
+    public string InstallLocationLabel => Get("Ready.InstallLocation");
 
-    public string OptionContextMenu => _isChinese
-        ? "添加资源管理器右键菜单"
-        : "Add File Explorer context menu";
+    public string OptionContextMenu => Get("Ready.OptionContextMenu");
 
-    public string OptionShortcuts => _isChinese
-        ? "创建桌面和开始菜单快捷方式"
-        : "Create Desktop and Start Menu shortcuts";
+    public string OptionShortcuts => Get("Ready.OptionShortcuts");
 
-    public string ActionInstall => _isChinese ? "安装" : "Install";
+    public string ActionInstall => Get("Action.Install");
 
-    public string ActionUpgrade => _isChinese ? "升级" : "Upgrade";
+    public string ActionUpgrade => Get("Action.Upgrade");
 
-    public string ActionRepair => _isChinese ? "修复" : "Repair";
+    public string ActionRepair => Get("Action.Repair");
 
-    public string ActionReinstall => _isChinese ? "重新安装" : "Reinstall";
+    public string ActionReinstall => Get("Action.Reinstall");
 
-    public string ActionUninstall => _isChinese ? "卸载" : "Uninstall";
+    public string ActionUninstall => Get("Action.Uninstall");
 
-    public string ActionBack => _isChinese ? "返回" : "Back";
+    public string ActionBack => Get("Action.Back");
 
-    public string ActionCancel => _isChinese ? "取消" : "Cancel";
+    public string ActionCancel => Get("Action.Cancel");
 
-    public string ActionLaunch => _isChinese ? "启动 Sandvisor" : "Launch Sandvisor";
+    public string ActionLaunch => Get("Action.Launch");
 
-    public string ActionDone => _isChinese ? "完成" : "Done";
+    public string ActionDone => Get("Action.Done");
 
-    public string ActionClose => _isChinese ? "关闭" : "Close";
+    public string ActionClose => Get("Action.Close");
 
-    public string ActionTryAgain => _isChinese ? "重试" : "Try again";
+    public string ActionTryAgain => Get("Action.TryAgain");
 
-    public string ActionDetails => _isChinese ? "查看详情" : "Details";
+    public string ActionDetails => Get("Action.Details");
 
-    public string ActionRecheck => _isChinese ? "重新检测" : "Re-check";
+    public string ActionRecheck => Get("Action.Recheck");
 
-    public string CopyCommandTooltip => _isChinese ? "复制命令" : "Copy command";
+    public string CopyCommandTooltip => Get("Tooltip.CopyCommand");
 
-    public string CopiedCommandTooltip => _isChinese ? "已复制" : "Copied";
+    public string CopiedCommandTooltip => Get("Tooltip.CopiedCommand");
 
-    public string PrerequisitesModalTitle => _isChinese ? "系统环境检测" : "System requirements";
+    public string PrerequisitesModalTitle => Get("Prerequisites.ModalTitle");
 
-    public string PrerequisitesRequiredSection => _isChinese ? "必要条件" : "Required";
+    public string PrerequisitesRequiredSection => Get("Prerequisites.RequiredSection");
 
-    public string PrerequisitesRecommendedSection => _isChinese ? "建议配置" : "Recommended";
+    public string PrerequisitesRecommendedSection => Get("Prerequisites.RecommendedSection");
 
-    public string InstallBlockedTooltip => _isChinese
-        ? "请先满足全部必要系统条件后再安装"
-        : "Resolve all required system checks before installing";
+    public string InstallBlockedTooltip => Get("Ready.InstallBlockedTooltip");
 
-    public string UninstallTitle => _isChinese ? "卸载 Sandvisor" : "Uninstall Sandvisor";
+    public string UninstallTitle => Get("Uninstall.Title");
 
-    public string UninstallDescription => _isChinese
-        ? "将移除 Sandvisor 应用程序、Windows 服务、快捷方式及资源管理器右键菜单。"
-        : "Sandvisor, its Windows service, shortcuts, and File Explorer context menu will be removed.";
+    public string UninstallDescription => Get("Uninstall.Description");
 
-    public string OptionPurgeData => _isChinese
-        ? @"删除沙盒数据与基础镜像 (C:\ProgramData\Sandvisor)"
-        : @"Remove sandbox data and base images (C:\ProgramData\Sandvisor)";
+    public string OptionPurgeData => Get("Uninstall.OptionPurgeData");
 
-    public string OptionPurgeDataHint => _isChinese
-        ? "保持未勾选以保留您的 Windows 基础镜像与持久化沙盒。"
-        : "Leave unchecked to preserve your Windows base images and persistent sandboxes.";
+    public string OptionPurgeDataHint => Get("Uninstall.OptionPurgeDataHint");
 
-    public string ProgressInstallingTitle => _isChinese ? "正在安装 Sandvisor..." : "Installing Sandvisor...";
+    public string ProgressInstallingTitle => Get("Progress.InstallingTitle");
 
-    public string ProgressUpgradingTitle => _isChinese ? "正在升级 Sandvisor..." : "Upgrading Sandvisor...";
+    public string ProgressUpgradingTitle => Get("Progress.UpgradingTitle");
 
-    public string ProgressRepairingTitle => _isChinese ? "正在修复 Sandvisor..." : "Repairing Sandvisor...";
+    public string ProgressRepairingTitle => Get("Progress.RepairingTitle");
 
-    public string ProgressReinstallingTitle => _isChinese ? "正在重新安装 Sandvisor..." : "Reinstalling Sandvisor...";
+    public string ProgressReinstallingTitle => Get("Progress.ReinstallingTitle");
 
-    public string ProgressUninstallingTitle => _isChinese ? "正在卸载 Sandvisor..." : "Removing Sandvisor...";
+    public string ProgressUninstallingTitle => Get("Progress.UninstallingTitle");
 
-    public string CompleteInstalledTitle => _isChinese ? "Sandvisor 已就绪" : "Sandvisor is ready";
+    public string CompleteInstalledTitle => Get("Complete.InstalledTitle");
 
-    public string CompleteRemovedTitle => _isChinese ? "Sandvisor 已移除" : "Sandvisor has been removed";
+    public string CompleteRemovedTitle => Get("Complete.RemovedTitle");
 
-    public string CompleteRemovedDataKept => _isChinese
-        ? @"程序文件与服务已移除，C:\ProgramData\Sandvisor 中的数据已保留。"
-        : @"Program files and services removed. Data in C:\ProgramData\Sandvisor was preserved.";
+    public string CompleteRemovedDataKept => Get("Complete.RemovedDataKept");
 
-    public string CompleteRemovedDataPurged => _isChinese
-        ? "程序文件、服务及沙盒数据已全部移除。"
-        : "Program files, services, and sandbox data have been removed.";
+    public string CompleteRemovedDataPurged => Get("Complete.RemovedDataPurged");
 
-    public string ErrorInstallTitle => _isChinese ? "安装未能完成" : "Installation failed";
+    public string ErrorInstallTitle => Get("Error.InstallTitle");
 
-    public string ErrorUninstallTitle => _isChinese ? "卸载未能完成" : "Uninstall failed";
+    public string ErrorUninstallTitle => Get("Error.UninstallTitle");
 
-    public string RollbackSucceededNote => _isChinese
-        ? "已自动回滚并恢复先前的 Sandvisor 安装状态。"
-        : "Previous Sandvisor installation was automatically restored.";
+    public string RollbackSucceededNote => Get("Error.RollbackSucceededNote");
 
-    public string RollbackPartialNote => _isChinese
-        ? "尝试自动回滚时遇到部分错误，请检查服务与安装目录状态。"
-        : "Automatic rollback encountered errors; verify the service and install directory.";
+    public string RollbackPartialNote => Get("Error.RollbackPartialNote");
+
+    public void SetLanguage(string? languageCode)
+    {
+        string resolved = ResolveEffectiveLanguage(languageCode);
+        if (string.Equals(_currentLanguageCode, resolved, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _currentLanguageCode = resolved;
+        OnPropertyChanged(string.Empty);
+    }
+
+    public void CycleLanguage()
+    {
+        SetLanguage(GetNextLanguageCode());
+    }
+
+    public string Get(string key)
+    {
+        return GetForLanguage(_currentLanguageCode, key);
+    }
 
     public string FormatInstalledVersion(string? installedVersion, string targetVersion)
     {
@@ -154,114 +180,102 @@ public sealed class SetupLoc : ObservableObject
         }
 
         bool sameVersion = InstallerEngine.CompareVersions(installedVersion, targetVersion) == 0;
-
         if (sameVersion)
         {
-            return _isChinese
-                ? $"已安装 v{targetVersion}"
-                : $"Installed v{targetVersion}";
+            return Format("Version.InstalledSameFormat", targetVersion);
         }
 
-        return _isChinese
-            ? $"已安装 v{installedVersion} → v{targetVersion}"
-            : $"Installed v{installedVersion} → v{targetVersion}";
+        return Format("Version.InstalledUpgradeFormat", installedVersion, targetVersion);
     }
 
     internal string FormatPrerequisiteSummary(PrerequisiteReport report)
     {
         if (!report.CanInstall)
         {
-            return _isChinese
-                ? $"有 {report.FailedRequiredCount} 项必要条件未满足"
-                : report.FailedRequiredCount == 1
-                    ? "1 requirement not met"
-                    : $"{report.FailedRequiredCount} requirements not met";
+            return report.FailedRequiredCount == 1
+                ? Get("Prerequisites.SummaryFailedSingle")
+                : Format("Prerequisites.SummaryFailedFormat", report.FailedRequiredCount);
         }
 
         if (report.HasWarnings)
         {
-            return _isChinese
-                ? $"满足安装条件，有 {report.WarningCount} 项建议"
-                : report.WarningCount == 1
-                    ? "Ready to install, 1 recommendation"
-                    : $"Ready to install, {report.WarningCount} recommendations";
+            return report.WarningCount == 1
+                ? Get("Prerequisites.SummaryWarningSingle")
+                : Format("Prerequisites.SummaryWarningFormat", report.WarningCount);
         }
 
-        return _isChinese
-            ? "系统满足全部安装条件"
-            : "System meets all requirements";
+        return Get("Prerequisites.SummaryAllMet");
     }
 
     internal string FormatPrerequisiteTitle(PrerequisiteItem item)
     {
-        if (!_isChinese)
-        {
-            return item.Title;
-        }
-
         return item.Id switch
         {
-            PrerequisiteCheckId.WindowsVersion => "Windows 11（64 位）",
-            PrerequisiteCheckId.HardwareVirtualization => "硬件虚拟化",
-            PrerequisiteCheckId.VirtualMachinePlatform => "虚拟机平台",
-            PrerequisiteCheckId.VirtualNetworking => "虚拟网络",
-            PrerequisiteCheckId.WindowsComponents => "Windows 磁盘与窗口组件",
-            PrerequisiteCheckId.InstallDriveSpace => "安装磁盘空间",
-            PrerequisiteCheckId.SandboxStorageSpace => "沙盒存储空间",
-            PrerequisiteCheckId.NatAndFirewall => "网络共享与防火墙",
-            PrerequisiteCheckId.SystemMemory => "系统内存",
-            PrerequisiteCheckId.GpuAcceleration => "显卡加速",
+            PrerequisiteCheckId.WindowsVersion => Get("Prereq.Title.WindowsVersion"),
+            PrerequisiteCheckId.HardwareVirtualization => Get("Prereq.Title.HardwareVirtualization"),
+            PrerequisiteCheckId.VirtualMachinePlatform => Get("Prereq.Title.VirtualMachinePlatform"),
+            PrerequisiteCheckId.VirtualNetworking => Get("Prereq.Title.VirtualNetworking"),
+            PrerequisiteCheckId.WindowsComponents => Get("Prereq.Title.WindowsComponents"),
+            PrerequisiteCheckId.InstallDriveSpace => Get("Prereq.Title.InstallDriveSpace"),
+            PrerequisiteCheckId.SandboxStorageSpace => Get("Prereq.Title.SandboxStorageSpace"),
+            PrerequisiteCheckId.NatAndFirewall => Get("Prereq.Title.NatAndFirewall"),
+            PrerequisiteCheckId.SystemMemory => Get("Prereq.Title.SystemMemory"),
+            PrerequisiteCheckId.GpuAcceleration => Get("Prereq.Title.GpuAcceleration"),
             _ => item.Title,
         };
     }
 
     internal string FormatPrerequisiteDetail(PrerequisiteItem item)
     {
-        if (!_isChinese)
-        {
-            return item.Detail;
-        }
+        string driveLabel = item.DriveLabel ?? string.Empty;
+        string measuredSize = PrerequisiteChecker.FormatBytes(item.MeasuredBytes);
 
         return item.Reason switch
         {
             PrerequisiteReason.Passed => item.Id switch
             {
-                PrerequisiteCheckId.WindowsVersion => $"Windows 11 x64（版本 {item.OsBuildNumber}）",
-                PrerequisiteCheckId.HardwareVirtualization => "硬件虚拟化与 Windows 虚拟化引擎已启用",
-                PrerequisiteCheckId.VirtualMachinePlatform => "虚拟机平台与主机计算服务已就绪",
-                PrerequisiteCheckId.VirtualNetworking => "主机虚拟网络服务可用",
-                PrerequisiteCheckId.WindowsComponents => "所需的 Windows 磁盘与窗口组件完整",
-                PrerequisiteCheckId.InstallDriveSpace => $"{item.DriveLabel} 盘可用空间 {PrerequisiteChecker.FormatBytes(item.MeasuredBytes)}",
-                PrerequisiteCheckId.SandboxStorageSpace => $"{item.DriveLabel} 盘可用空间 {PrerequisiteChecker.FormatBytes(item.MeasuredBytes)}，可用于存放镜像和沙盒",
-                PrerequisiteCheckId.NatAndFirewall => "网络共享与 Windows 防火墙服务正常",
-                PrerequisiteCheckId.SystemMemory => $"已检测到 {PrerequisiteChecker.FormatBytes(item.MeasuredBytes)} 内存",
-                PrerequisiteCheckId.GpuAcceleration => $"检测到 {item.DeviceCount} 个兼容显卡，支持沙盒硬件加速",
+                PrerequisiteCheckId.WindowsVersion => Format("Prereq.Detail.Passed.WindowsVersion", item.OsBuildNumber),
+                PrerequisiteCheckId.HardwareVirtualization => Get("Prereq.Detail.Passed.HardwareVirtualization"),
+                PrerequisiteCheckId.VirtualMachinePlatform => Get("Prereq.Detail.Passed.VirtualMachinePlatform"),
+                PrerequisiteCheckId.VirtualNetworking => Get("Prereq.Detail.Passed.VirtualNetworking"),
+                PrerequisiteCheckId.WindowsComponents => Get("Prereq.Detail.Passed.WindowsComponents"),
+                PrerequisiteCheckId.InstallDriveSpace => Format("Prereq.Detail.Passed.InstallDriveSpace", driveLabel, measuredSize),
+                PrerequisiteCheckId.SandboxStorageSpace => Format("Prereq.Detail.Passed.SandboxStorageSpace", driveLabel, measuredSize),
+                PrerequisiteCheckId.NatAndFirewall => Get("Prereq.Detail.Passed.NatAndFirewall"),
+                PrerequisiteCheckId.SystemMemory => Format("Prereq.Detail.Passed.SystemMemory", measuredSize),
+                PrerequisiteCheckId.GpuAcceleration => item.DeviceCount == 1
+                    ? Get("Prereq.Detail.Passed.GpuAccelerationSingle")
+                    : Format("Prereq.Detail.Passed.GpuAccelerationPlural", item.DeviceCount),
                 _ => item.Detail,
             },
-            PrerequisiteReason.WindowsUnsupportedArchitecture => $"需要 64 位 x64 版 Windows 11（当前为 {item.DetectedArchitecture}）",
-            PrerequisiteReason.WindowsBuildTooOld => $"需要 Windows 11 版本 22000 或更高（当前为 {item.OsBuildNumber}）",
-            PrerequisiteReason.VirtualizationUnsupportedArchitecture => "需要支持硬件虚拟化的 64 位 x64 处理器",
-            PrerequisiteReason.VirtualizationDriverNotRunning => "Windows 虚拟化驱动未运行，请启用虚拟机平台后重启电脑",
-            PrerequisiteReason.HypervisorNotRunning => "硬件虚拟化已开启，但 Windows 虚拟化引擎未启动，请以管理员身份运行下方命令后重启电脑",
-            PrerequisiteReason.NestedVirtualizationUnavailable => "当前运行在未开启嵌套虚拟化的虚拟机中，请在宿主机启用嵌套虚拟化或在物理电脑上安装",
-            PrerequisiteReason.BiosVirtualizationDisabled => "BIOS 或 UEFI 中尚未开启硬件虚拟化（Intel VT-x 或 AMD-V），请进入主板设置开启后重启电脑",
-            PrerequisiteReason.SlatNotSupported => "处理器不支持二级地址转换（SLAT），无法运行硬件隔离沙盒",
-            PrerequisiteReason.VirtualMachinePlatformMissing => "尚未启用 Windows 虚拟机平台，请以管理员身份运行下方命令后重启电脑",
-            PrerequisiteReason.VmComputeDisabled => "Hyper-V 主机计算服务已被禁用，请先恢复启用",
-            PrerequisiteReason.HvSocketControlNotRunning => "虚拟机通信驱动未运行，请启用虚拟机平台后重启电脑",
-            PrerequisiteReason.VirtualNetworkingMissing => "缺少 Windows 虚拟网络组件，请启用虚拟机平台后重启电脑",
-            PrerequisiteReason.HnsDisabled => "主机网络服务已被禁用，请先恢复启用",
-            PrerequisiteReason.WindowsComponentsMissing => $"缺少必要的 Windows 系统文件（{item.MissingComponents}），请修复系统文件后重试",
-            PrerequisiteReason.InstallDriveUnavailable => "无法访问所选的安装磁盘，请选择有效的本地磁盘路径",
-            PrerequisiteReason.InstallDriveLowSpace => $"{item.DriveLabel} 盘仅剩 {PrerequisiteChecker.FormatBytes(item.MeasuredBytes)} 可用空间（至少需要 500 MB）",
-            PrerequisiteReason.SandboxStorageUnavailable => @"无法检测 C:\ProgramData 的可用空间",
-            PrerequisiteReason.SandboxStorageLowSpace => $"{item.DriveLabel} 盘仅剩 {PrerequisiteChecker.FormatBytes(item.MeasuredBytes)} 可用空间（建议预留 20 GB 或以上）",
-            PrerequisiteReason.NatFirewallBfeDisabled => "基础筛选引擎服务已被禁用，可能影响沙盒网络隔离与上网功能",
-            PrerequisiteReason.NatFirewallSharedAccessDisabled => "Internet 连接共享服务已被禁用，沙盒可能无法访问外网",
-            PrerequisiteReason.NatFirewallComponentsMissing => "Windows 防火墙或网络共享服务未运行，沙盒上网或网络隔离规则可能受限",
-            PrerequisiteReason.SystemMemoryUnknown => "无法检测系统内存大小，建议配备 8 GB 或以上内存",
-            PrerequisiteReason.SystemMemoryLow => $"当前内存为 {PrerequisiteChecker.FormatBytes(item.MeasuredBytes)}（建议配备 8 GB 或以上内存以流畅运行沙盒）",
-            PrerequisiteReason.GpuAccelerationUnavailable => "未检测到支持虚拟化加速的显卡，沙盒将使用软件渲染",
+            PrerequisiteReason.WindowsUnsupportedArchitecture => Format(
+                "Prereq.Detail.WindowsUnsupportedArchitecture",
+                item.DetectedArchitecture ?? string.Empty),
+            PrerequisiteReason.WindowsBuildTooOld => Format("Prereq.Detail.WindowsBuildTooOld", item.OsBuildNumber),
+            PrerequisiteReason.VirtualizationUnsupportedArchitecture => Get("Prereq.Detail.VirtualizationUnsupportedArchitecture"),
+            PrerequisiteReason.VirtualizationDriverNotRunning => Get("Prereq.Detail.VirtualizationDriverNotRunning"),
+            PrerequisiteReason.HypervisorNotRunning => Get("Prereq.Detail.HypervisorNotRunning"),
+            PrerequisiteReason.NestedVirtualizationUnavailable => Get("Prereq.Detail.NestedVirtualizationUnavailable"),
+            PrerequisiteReason.BiosVirtualizationDisabled => Get("Prereq.Detail.BiosVirtualizationDisabled"),
+            PrerequisiteReason.SlatNotSupported => Get("Prereq.Detail.SlatNotSupported"),
+            PrerequisiteReason.VirtualMachinePlatformMissing => Get("Prereq.Detail.VirtualMachinePlatformMissing"),
+            PrerequisiteReason.VmComputeDisabled => Get("Prereq.Detail.VmComputeDisabled"),
+            PrerequisiteReason.HvSocketControlNotRunning => Get("Prereq.Detail.HvSocketControlNotRunning"),
+            PrerequisiteReason.VirtualNetworkingMissing => Get("Prereq.Detail.VirtualNetworkingMissing"),
+            PrerequisiteReason.HnsDisabled => Get("Prereq.Detail.HnsDisabled"),
+            PrerequisiteReason.WindowsComponentsMissing => Format(
+                "Prereq.Detail.WindowsComponentsMissing",
+                item.MissingComponents ?? string.Empty),
+            PrerequisiteReason.InstallDriveUnavailable => Get("Prereq.Detail.InstallDriveUnavailable"),
+            PrerequisiteReason.InstallDriveLowSpace => Format("Prereq.Detail.InstallDriveLowSpace", driveLabel, measuredSize),
+            PrerequisiteReason.SandboxStorageUnavailable => Get("Prereq.Detail.SandboxStorageUnavailable"),
+            PrerequisiteReason.SandboxStorageLowSpace => Format("Prereq.Detail.SandboxStorageLowSpace", driveLabel, measuredSize),
+            PrerequisiteReason.NatFirewallBfeDisabled => Get("Prereq.Detail.NatFirewallBfeDisabled"),
+            PrerequisiteReason.NatFirewallSharedAccessDisabled => Get("Prereq.Detail.NatFirewallSharedAccessDisabled"),
+            PrerequisiteReason.NatFirewallComponentsMissing => Get("Prereq.Detail.NatFirewallComponentsMissing"),
+            PrerequisiteReason.SystemMemoryUnknown => Get("Prereq.Detail.SystemMemoryUnknown"),
+            PrerequisiteReason.SystemMemoryLow => Format("Prereq.Detail.SystemMemoryLow", measuredSize),
+            PrerequisiteReason.GpuAccelerationUnavailable => Get("Prereq.Detail.GpuAccelerationUnavailable"),
             _ => item.Detail,
         };
     }
@@ -270,30 +284,325 @@ public sealed class SetupLoc : ObservableObject
     {
         return step switch
         {
-            SetupStep.ValidatingPayload => _isChinese ? "正在检查安装包..." : "Validating installer payload...",
-            SetupStep.ExtractingFiles => _isChinese ? "正在解压文件..." : "Extracting files...",
-            SetupStep.VerifyingIntegrity => _isChinese ? "正在校验文件完整性..." : "Verifying file integrity...",
-            SetupStep.StoppingProcesses => _isChinese ? "正在关闭运行中的 Sandvisor..." : "Stopping Sandvisor...",
-            SetupStep.StoppingActiveSandboxes => _isChinese
-                ? "正在安全关闭运行中的沙盒并停止服务..."
-                : "Safely shutting down active sandboxes and stopping service...",
-            SetupStep.StoppingService => _isChinese ? "正在停止 SandvisorService..." : "Stopping SandvisorService...",
-            SetupStep.BackingUpPrevious => _isChinese ? "正在备份现有版本..." : "Backing up previous installation...",
-            SetupStep.DeployingFiles => _isChinese ? "正在部署程序文件..." : "Deploying application files...",
-            SetupStep.RegisteringService => _isChinese ? "正在注册 Windows 服务..." : "Registering Windows Service...",
-            SetupStep.StartingService => _isChinese ? "正在启动 SandvisorService..." : "Starting SandvisorService...",
-            SetupStep.ConfiguringSystem => _isChinese ? "正在配置系统与环境变量..." : "Configuring system registration...",
-            SetupStep.CreatingShortcuts => _isChinese ? "正在创建快捷方式..." : "Creating shortcuts...",
-            SetupStep.RegisteringContextMenu => _isChinese ? "正在注册右键菜单..." : "Adding File Explorer context menu...",
-            SetupStep.RollingBack => _isChinese ? "正在回滚更改..." : "Rolling back changes...",
-            SetupStep.RemovingService => _isChinese ? "正在停止并移除 SandvisorService..." : "Removing SandvisorService...",
-            SetupStep.RemovingContextMenu => _isChinese ? "正在移除右键菜单..." : "Removing File Explorer context menu...",
-            SetupStep.RemovingShortcuts => _isChinese ? "正在移除快捷方式..." : "Removing shortcuts...",
-            SetupStep.RemovingRegistry => _isChinese ? "正在清理注册表与 PATH..." : "Cleaning up system registration...",
-            SetupStep.RemovingFiles => _isChinese ? "正在移除程序文件..." : "Removing program files...",
-            SetupStep.RemovingData => _isChinese ? "正在删除沙盒数据与基础镜像..." : "Removing sandbox data and base images...",
-            SetupStep.Completed => _isChinese ? "完成" : "Done",
+            SetupStep.ValidatingPayload => Get("Step.ValidatingPayload"),
+            SetupStep.ExtractingFiles => Get("Step.ExtractingFiles"),
+            SetupStep.VerifyingIntegrity => Get("Step.VerifyingIntegrity"),
+            SetupStep.StoppingProcesses => Get("Step.StoppingProcesses"),
+            SetupStep.StoppingActiveSandboxes => Get("Step.StoppingActiveSandboxes"),
+            SetupStep.StoppingService => Get("Step.StoppingService"),
+            SetupStep.BackingUpPrevious => Get("Step.BackingUpPrevious"),
+            SetupStep.DeployingFiles => Get("Step.DeployingFiles"),
+            SetupStep.RegisteringService => Get("Step.RegisteringService"),
+            SetupStep.StartingService => Get("Step.StartingService"),
+            SetupStep.ConfiguringSystem => Get("Step.ConfiguringSystem"),
+            SetupStep.CreatingShortcuts => Get("Step.CreatingShortcuts"),
+            SetupStep.RegisteringContextMenu => Get("Step.RegisteringContextMenu"),
+            SetupStep.RollingBack => Get("Step.RollingBack"),
+            SetupStep.RemovingService => Get("Step.RemovingService"),
+            SetupStep.RemovingContextMenu => Get("Step.RemovingContextMenu"),
+            SetupStep.RemovingShortcuts => Get("Step.RemovingShortcuts"),
+            SetupStep.RemovingRegistry => Get("Step.RemovingRegistry"),
+            SetupStep.RemovingFiles => Get("Step.RemovingFiles"),
+            SetupStep.RemovingData => Get("Step.RemovingData"),
+            SetupStep.Completed => Get("Step.Completed"),
             _ => string.Empty,
         };
+    }
+
+    private string Format(string key, params object[] args)
+    {
+        return string.Format(CultureInfo.CurrentCulture, Get(key), args);
+    }
+
+    private string GetNextLanguageCode()
+    {
+        if (s_supportedLanguageCodes.Count <= 1)
+        {
+            return _currentLanguageCode;
+        }
+
+        int currentIndex = -1;
+        for (int i = 0; i < s_supportedLanguageCodes.Count; i++)
+        {
+            if (string.Equals(s_supportedLanguageCodes[i], _currentLanguageCode, StringComparison.OrdinalIgnoreCase))
+            {
+                currentIndex = i;
+                break;
+            }
+        }
+
+        int nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % s_supportedLanguageCodes.Count;
+        return s_supportedLanguageCodes[nextIndex];
+    }
+
+    private static string GetForLanguage(string languageCode, string key)
+    {
+        if (string.IsNullOrEmpty(key))
+        {
+            return key ?? string.Empty;
+        }
+
+        string currentCode = string.IsNullOrWhiteSpace(languageCode) ? EnglishLanguageCode : languageCode;
+
+        for (int depth = 0; depth < MaxFallbackChainDepth; depth++)
+        {
+            if (s_catalogs.TryGetValue(currentCode, out FrozenDictionary<string, string>? catalog)
+                && catalog.TryGetValue(key, out string? value)
+                && !string.IsNullOrEmpty(value))
+            {
+                return value;
+            }
+
+            if (!s_rulesByCode.TryGetValue(currentCode, out LocaleRule? rule)
+                || string.IsNullOrWhiteSpace(rule.FallbackCode)
+                || string.Equals(rule.FallbackCode, currentCode, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            currentCode = rule.FallbackCode;
+        }
+
+        if (s_catalogs.TryGetValue(EnglishLanguageCode, out FrozenDictionary<string, string>? neutral)
+            && neutral.TryGetValue(key, out string? neutralValue)
+            && !string.IsNullOrEmpty(neutralValue))
+        {
+            return neutralValue;
+        }
+
+        return key;
+    }
+
+    private static string ResolveEffectiveLanguage(string? requestedLanguage)
+    {
+        if (string.IsNullOrWhiteSpace(requestedLanguage)
+            || string.Equals(requestedLanguage.Trim(), AutoLanguageCode, StringComparison.OrdinalIgnoreCase))
+        {
+            return ResolveLanguageCode(CultureInfo.CurrentUICulture.Name);
+        }
+
+        return ResolveLanguageCode(requestedLanguage);
+    }
+
+    private static string ResolveLanguageCode(string? cultureName)
+    {
+        if (string.IsNullOrWhiteSpace(cultureName))
+        {
+            return EnglishLanguageCode;
+        }
+
+        string normalized = cultureName.Trim().Replace('_', '-');
+
+        // 1. Exact BCP-47 match.
+        for (int i = 0; i < s_supportedRules.Count; i++)
+        {
+            if (string.Equals(s_supportedRules[i].Code, normalized, StringComparison.OrdinalIgnoreCase))
+            {
+                return s_supportedRules[i].Code;
+            }
+        }
+
+        // 2. Longest subtag-boundary CulturePrefixes match.
+        string? bestPrefixMatch = null;
+        int bestPrefixLength = -1;
+        for (int i = 0; i < s_supportedRules.Count; i++)
+        {
+            LocaleRule rule = s_supportedRules[i];
+            for (int j = 0; j < rule.CulturePrefixes.Count; j++)
+            {
+                string prefix = rule.CulturePrefixes[j];
+                if (MatchesBcp47Prefix(normalized, prefix) && prefix.Length > bestPrefixLength)
+                {
+                    bestPrefixMatch = rule.Code;
+                    bestPrefixLength = prefix.Length;
+                }
+            }
+        }
+
+        if (bestPrefixMatch is not null)
+        {
+            return bestPrefixMatch;
+        }
+
+        // 3. Unambiguous primary ISO language subtag match for non-subtag-restricted locales.
+        ReadOnlySpan<char> primarySubtag = ExtractPrimarySubtag(normalized);
+        if (!primarySubtag.IsEmpty)
+        {
+            string? uniqueMatch = null;
+            int matchCount = 0;
+
+            for (int i = 0; i < s_supportedRules.Count; i++)
+            {
+                LocaleRule rule = s_supportedRules[i];
+                if (!ExtractPrimarySubtag(rule.Code).Equals(primarySubtag, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (HasRestrictiveSubtagPrefixes(rule, primarySubtag))
+                {
+                    continue;
+                }
+
+                uniqueMatch = rule.Code;
+                matchCount++;
+            }
+
+            if (matchCount == 1 && uniqueMatch is not null)
+            {
+                return uniqueMatch;
+            }
+        }
+
+        return EnglishLanguageCode;
+    }
+
+    private static bool MatchesBcp47Prefix(string tag, string prefix)
+    {
+        if (string.Equals(tag, prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return tag.Length > prefix.Length
+            && tag.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            && tag[prefix.Length] == '-';
+    }
+
+    private static ReadOnlySpan<char> ExtractPrimarySubtag(string tag)
+    {
+        ReadOnlySpan<char> span = tag.AsSpan();
+        int dashIndex = span.IndexOf('-');
+        return dashIndex > 0 ? span[..dashIndex] : span;
+    }
+
+    private static bool HasRestrictiveSubtagPrefixes(LocaleRule rule, ReadOnlySpan<char> primarySubtag)
+    {
+        if (rule.CulturePrefixes.Count == 0)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < rule.CulturePrefixes.Count; i++)
+        {
+            if (rule.CulturePrefixes[i].AsSpan().Equals(primarySubtag, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static FrozenDictionary<string, FrozenDictionary<string, string>> LoadEmbeddedLocales()
+    {
+        Assembly assembly = typeof(SetupLoc).Assembly;
+        string[] resourceNames = assembly.GetManifestResourceNames();
+        var catalogs = new Dictionary<string, FrozenDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < resourceNames.Length; i++)
+        {
+            string resourceName = resourceNames[i];
+            if (!resourceName.EndsWith(JsonExtension, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            int markerIndex = resourceName.LastIndexOf(LocalesMarker, StringComparison.OrdinalIgnoreCase);
+            if (markerIndex < 0)
+            {
+                continue;
+            }
+
+            int codeStart = markerIndex + LocalesMarker.Length;
+            int codeLength = resourceName.Length - codeStart - JsonExtension.Length;
+            if (codeLength <= 0)
+            {
+                continue;
+            }
+
+            string localeCode = resourceName.Substring(codeStart, codeLength);
+            if (string.IsNullOrWhiteSpace(localeCode) || localeCode.Contains('.'))
+            {
+                continue;
+            }
+
+            using Stream? stream = assembly.GetManifestResourceStream(resourceName);
+            if (stream is null)
+            {
+                continue;
+            }
+
+            Dictionary<string, string>? parsed = JsonSerializer.Deserialize(
+                stream,
+                SetupLocaleJsonContext.Default.DictionaryStringString);
+
+            catalogs[localeCode] = parsed is { Count: > 0 }
+                ? parsed.ToFrozenDictionary(StringComparer.Ordinal)
+                : FrozenDictionary<string, string>.Empty;
+        }
+
+        if (!catalogs.ContainsKey(EnglishLanguageCode))
+        {
+            throw new InvalidOperationException(
+                $"Embedded Setup locale resource '{EnglishLanguageCode}.json' was not found.");
+        }
+
+        return catalogs.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static ReadOnlyCollection<LocaleRule> BuildSupportedRules(
+        FrozenDictionary<string, FrozenDictionary<string, string>> catalogs)
+    {
+        var rules = new List<LocaleRule>(catalogs.Count);
+        var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < s_knownRules.Length; i++)
+        {
+            LocaleRule known = s_knownRules[i];
+            if (catalogs.ContainsKey(known.Code) && added.Add(known.Code))
+            {
+                rules.Add(known);
+            }
+        }
+
+        var extraCodes = new List<string>();
+        foreach (string code in catalogs.Keys)
+        {
+            if (added.Add(code))
+            {
+                extraCodes.Add(code);
+            }
+        }
+
+        extraCodes.Sort(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < extraCodes.Count; i++)
+        {
+            rules.Add(new LocaleRule(extraCodes[i], [], EnglishLanguageCode));
+        }
+
+        return rules.AsReadOnly();
+    }
+
+    private static FrozenDictionary<string, LocaleRule> BuildRuleIndex(ReadOnlyCollection<LocaleRule> rules)
+    {
+        var map = new Dictionary<string, LocaleRule>(rules.Count, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < rules.Count; i++)
+        {
+            map[rules[i].Code] = rules[i];
+        }
+
+        return map.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static ReadOnlyCollection<string> BuildSupportedLanguageCodes(ReadOnlyCollection<LocaleRule> rules)
+    {
+        var codes = new List<string>(rules.Count);
+        for (int i = 0; i < rules.Count; i++)
+        {
+            codes.Add(rules[i].Code);
+        }
+
+        return codes.AsReadOnly();
     }
 }

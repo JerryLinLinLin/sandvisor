@@ -1,7 +1,11 @@
+using System.Collections.Frozen;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using Microsoft.Win32;
+using Sandvisor.App.Localization;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
@@ -16,6 +20,19 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
     private sealed partial class TestLocaleJsonContext : JsonSerializerContext;
 
     private const int ExpectedSeparatorBeforeFlag = 0x20;
+
+    private static readonly string[] s_disallowedTerms =
+    [
+        "宿主机",
+        "冷启动",
+        "cold boot",
+        "零侵入",
+        "无注入",
+        "无 DLL 注入",
+        "zero-injection",
+        "DLL-less",
+        "without DLL injection",
+    ];
 
     private readonly string _testRegistryBasePath;
     private readonly string _tempRoot;
@@ -115,8 +132,32 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
     }
 
     [Fact]
-    public void SandvisorLocalizerSwitchesLanguagesLiveWithCompleteKeyParity()
+    public void SandvisorLocalizerSwitchesLanguagesLiveAndExposesDynamicRegistry()
     {
+        IReadOnlyList<LanguageDescriptor> supported = SandvisorLocalizer.SupportedLanguages;
+        Assert.True(supported.Count >= 2);
+
+        LanguageDescriptor english = Assert.Single(
+            supported,
+            static d => string.Equals(d.Code, SandvisorLocalizer.EnglishLanguageCode, StringComparison.Ordinal));
+        Assert.Equal("English", english.NativeName);
+        Assert.Contains("en", english.CulturePrefixes);
+
+        LanguageDescriptor zhCn = Assert.Single(
+            supported,
+            static d => string.Equals(d.Code, SandvisorLocalizer.SimplifiedChineseLanguageCode, StringComparison.Ordinal));
+        Assert.Equal("简体中文", zhCn.NativeName);
+        Assert.Contains("zh-Hans", zhCn.CulturePrefixes);
+        Assert.Contains("zh-CN", zhCn.CulturePrefixes);
+        Assert.Contains("zh-SG", zhCn.CulturePrefixes);
+
+        Assert.Equal(supported.Count + 1, SandvisorLocalizer.SupportedLanguageCodes.Count);
+        Assert.Equal(SandvisorLocalizer.AutoLanguageCode, SandvisorLocalizer.SupportedLanguageCodes[0]);
+        for (int i = 0; i < supported.Count; i++)
+        {
+            Assert.Equal(supported[i].Code, SandvisorLocalizer.SupportedLanguageCodes[i + 1]);
+        }
+
         int changeEventCount = 0;
         void OnLanguageChanged()
         {
@@ -172,38 +213,106 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         {
             SandvisorLocalizer.LanguageChanged -= OnLanguageChanged;
         }
+    }
 
-        Dictionary<string, string> enCatalog = LoadEmbeddedLocaleCatalog("en-US");
-        Dictionary<string, string> zhCatalog = LoadEmbeddedLocaleCatalog("zh-CN");
+    [Fact]
+    public void SandvisorLocalizerResolvesBcp47CulturesAndPerKeyFallbacks()
+    {
+        IReadOnlyList<LanguageDescriptor> builtIn = SandvisorLocalizer.SupportedLanguages;
 
-        Assert.NotEmpty(enCatalog);
-        Assert.Equal(enCatalog.Count, zhCatalog.Count);
+        // Exact & prefix matches.
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("en-US", builtIn));
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("en-GB", builtIn));
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("en", builtIn));
+        Assert.Equal("zh-CN", SandvisorLocalizer.ResolveLanguageCode("zh-CN", builtIn));
+        Assert.Equal("zh-CN", SandvisorLocalizer.ResolveLanguageCode("zh-Hans", builtIn));
+        Assert.Equal("zh-CN", SandvisorLocalizer.ResolveLanguageCode("zh-Hans-CN", builtIn));
+        Assert.Equal("zh-CN", SandvisorLocalizer.ResolveLanguageCode("zh-SG", builtIn));
 
-        var missingInChinese = new List<string>();
-        foreach (KeyValuePair<string, string> pair in enCatalog)
+        // Traditional Chinese tags must not be hijacked into zh-CN when zh-TW is not loaded.
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("zh-TW", builtIn));
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("zh-Hant", builtIn));
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("zh-HK", builtIn));
+
+        // Unknown / empty cultures fall back cleanly to en-US.
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("ja-JP", builtIn));
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("de-DE", builtIn));
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode(string.Empty, builtIn));
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode(null, builtIn));
+
+        // Future locales (zh-TW with explicit Hant prefixes, ja-JP with unambiguous primary subtag,
+        // and ambiguous pt-BR/pt-PT) resolve deterministically.
+        LanguageDescriptor[] extended =
+        [
+            new LanguageDescriptor("en-US", "English", ["en"], "en-US"),
+            new LanguageDescriptor("zh-CN", "简体中文", ["zh-Hans", "zh-CN", "zh-SG"], "en-US"),
+            new LanguageDescriptor("zh-TW", "繁體中文", ["zh-Hant", "zh-TW", "zh-HK"], "zh-CN"),
+            new LanguageDescriptor("ja-JP", "日本語", [], "en-US"),
+            new LanguageDescriptor("pt-BR", "Português (Brasil)", [], "en-US"),
+            new LanguageDescriptor("pt-PT", "Português (Portugal)", [], "en-US"),
+        ];
+
+        Assert.Equal("zh-TW", SandvisorLocalizer.ResolveLanguageCode("zh-Hant-HK", extended));
+        Assert.Equal("zh-TW", SandvisorLocalizer.ResolveLanguageCode("zh-HK", extended));
+        Assert.Equal("ja-JP", SandvisorLocalizer.ResolveLanguageCode("ja", extended));
+        Assert.Equal("pt-BR", SandvisorLocalizer.ResolveLanguageCode("pt-BR", extended));
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("pt-AO", extended));
+
+        // Per-key fallback chain: activeLocale -> descriptor.FallbackCode -> en-US -> key.
+        var syntheticCatalogs = new Dictionary<string, FrozenDictionary<string, string>>(StringComparer.OrdinalIgnoreCase)
         {
-            Assert.False(string.IsNullOrWhiteSpace(pair.Value), $"Empty en-US value for key '{pair.Key}'.");
-            if (!zhCatalog.TryGetValue(pair.Key, out string? zhValue))
+            ["en-US"] = new Dictionary<string, string>(StringComparer.Ordinal)
             {
-                missingInChinese.Add(pair.Key);
-            }
-            else
+                ["Key.All"] = "English All",
+                ["Key.ZhFallback"] = "English Fallback",
+                ["Key.EnOnly"] = "English Only",
+            }.ToFrozenDictionary(StringComparer.Ordinal),
+            ["zh-CN"] = new Dictionary<string, string>(StringComparer.Ordinal)
             {
-                Assert.False(string.IsNullOrWhiteSpace(zhValue), $"Empty zh-CN value for key '{pair.Key}'.");
-            }
-        }
+                ["Key.All"] = "简体全部",
+                ["Key.ZhFallback"] = "简体回退",
+            }.ToFrozenDictionary(StringComparer.Ordinal),
+            ["zh-TW"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["Key.All"] = "繁體全部",
+            }.ToFrozenDictionary(StringComparer.Ordinal),
+        };
 
-        var extraInChinese = new List<string>();
-        foreach (string key in zhCatalog.Keys)
-        {
-            if (!enCatalog.ContainsKey(key))
-            {
-                extraInChinese.Add(key);
-            }
-        }
+        Assert.Equal("繁體全部", SandvisorLocalizer.LookupFromCatalogs(syntheticCatalogs, "zh-TW", "Key.All", extended));
+        Assert.Equal("简体回退", SandvisorLocalizer.LookupFromCatalogs(syntheticCatalogs, "zh-TW", "Key.ZhFallback", extended));
+        Assert.Equal("English Only", SandvisorLocalizer.LookupFromCatalogs(syntheticCatalogs, "zh-TW", "Key.EnOnly", extended));
+        Assert.Equal("Key.Missing", SandvisorLocalizer.LookupFromCatalogs(syntheticCatalogs, "zh-TW", "Key.Missing", extended));
+    }
 
-        Assert.Empty(missingInChinese);
-        Assert.Empty(extraInChinese);
+    [Fact]
+    public void AllProjectLocaleCatalogsHaveCompleteKeyPlaceholderAndTerminologyParity()
+    {
+        // 1. Embedded Sandvisor.Core catalogs.
+        FrozenDictionary<string, FrozenDictionary<string, string>> coreCatalogs =
+            LocaleCatalogLoader.LoadEmbeddedJsonLocales(
+                typeof(SandvisorLocalizer).Assembly,
+                "Locales",
+                TestLocaleJsonContext.Default.DictionaryStringString);
+        AssertCatalogSetParity("Sandvisor.Core", coreCatalogs, forbidMiddot: false);
+
+        // 2. Embedded Sandvisor.App catalogs.
+        FrozenDictionary<string, FrozenDictionary<string, string>> appCatalogs =
+            LocaleCatalogLoader.LoadEmbeddedJsonLocales(
+                typeof(Loc).Assembly,
+                "AppLocales",
+                TestLocaleJsonContext.Default.DictionaryStringString);
+        AssertCatalogSetParity("Sandvisor.App", appCatalogs, forbidMiddot: true);
+
+        string repoRoot = FindRepositoryRoot();
+
+        // 3. Sandvisor.Setup JSON locale files on disk.
+        string setupLocalesDir = Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Localization", "Locales");
+        Dictionary<string, FrozenDictionary<string, string>> setupCatalogs = LoadJsonLocalesFromDirectory(setupLocalesDir);
+        AssertCatalogSetParity("Sandvisor.Setup", setupCatalogs, forbidMiddot: false);
+
+        // 4. Sandvisor.ShellExt linked/local JSON locale files.
+        Dictionary<string, FrozenDictionary<string, string>> shellExtCatalogs = LoadShellExtLocaleCatalogs(repoRoot);
+        AssertCatalogSetParity("Sandvisor.ShellExt", shellExtCatalogs, forbidMiddot: false);
     }
 
     public void Dispose()
@@ -289,21 +398,200 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         Assert.Null(key);
     }
 
-    private static Dictionary<string, string> LoadEmbeddedLocaleCatalog(string localeCode)
+    private static void AssertCatalogSetParity(
+        string projectName,
+        IReadOnlyDictionary<string, FrozenDictionary<string, string>> catalogs,
+        bool forbidMiddot)
     {
-        Assembly assembly = typeof(SandvisorLocalizer).Assembly;
-        string suffix = $".{localeCode}.json";
-        string resourceName = assembly
-            .GetManifestResourceNames()
-            .Single(name => name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
+        Assert.True(catalogs.Count >= 2, $"{projectName}: expected at least en-US and zh-CN catalogs.");
+        Assert.True(
+            catalogs.TryGetValue(SandvisorLocalizer.EnglishLanguageCode, out FrozenDictionary<string, string>? neutral),
+            $"{projectName}: missing neutral en-US catalog.");
+        Assert.NotEmpty(neutral);
 
-        using Stream? stream = assembly.GetManifestResourceStream(resourceName);
-        Assert.NotNull(stream);
+        foreach (KeyValuePair<string, FrozenDictionary<string, string>> entry in catalogs)
+        {
+            string localeCode = entry.Key;
+            FrozenDictionary<string, string> catalog = entry.Value;
+            Assert.NotEmpty(catalog);
 
-        Dictionary<string, string>? catalog = JsonSerializer.Deserialize(
+            List<string> missingKeys = neutral.Keys
+                .Except(catalog.Keys, StringComparer.Ordinal)
+                .OrderBy(static k => k, StringComparer.Ordinal)
+                .ToList();
+            List<string> extraKeys = catalog.Keys
+                .Except(neutral.Keys, StringComparer.Ordinal)
+                .OrderBy(static k => k, StringComparer.Ordinal)
+                .ToList();
+
+            Assert.True(
+                missingKeys.Count == 0,
+                $"{projectName} ({localeCode}): missing keys vs en-US -> {string.Join(", ", missingKeys)}");
+            Assert.True(
+                extraKeys.Count == 0,
+                $"{projectName} ({localeCode}): extra keys vs en-US -> {string.Join(", ", extraKeys)}");
+
+            foreach (KeyValuePair<string, string> pair in neutral)
+            {
+                string key = pair.Key;
+                string neutralValue = pair.Value;
+                string localizedValue = catalog[key];
+
+                if (!string.IsNullOrWhiteSpace(neutralValue))
+                {
+                    Assert.False(
+                        string.IsNullOrWhiteSpace(localizedValue),
+                        $"{projectName} ({localeCode}): empty translation for key '{key}'.");
+                }
+
+                string expectedPlaceholders = ExtractPlaceholderSignature(neutralValue);
+                string actualPlaceholders = ExtractPlaceholderSignature(localizedValue);
+                Assert.True(
+                    string.Equals(expectedPlaceholders, actualPlaceholders, StringComparison.Ordinal),
+                    $"{projectName} ({localeCode}): placeholder mismatch for '{key}' (en-US=[{expectedPlaceholders}], {localeCode}=[{actualPlaceholders}]).");
+
+                if (forbidMiddot)
+                {
+                    Assert.False(
+                        localizedValue.Contains('·'),
+                        $"{projectName} ({localeCode}): middot found in key '{key}'.");
+                }
+
+                for (int i = 0; i < s_disallowedTerms.Length; i++)
+                {
+                    Assert.False(
+                        localizedValue.Contains(s_disallowedTerms[i], StringComparison.OrdinalIgnoreCase),
+                        $"{projectName} ({localeCode}): disallowed term '{s_disallowedTerms[i]}' found in key '{key}'.");
+                }
+            }
+        }
+    }
+
+    private static string ExtractPlaceholderSignature(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return string.Empty;
+        }
+
+        MatchCollection matches = FormatPlaceholderRegex().Matches(text);
+        if (matches.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var indices = new HashSet<int>();
+        for (int i = 0; i < matches.Count; i++)
+        {
+            if (int.TryParse(matches[i].Groups[1].Value, out int index))
+            {
+                indices.Add(index);
+            }
+        }
+
+        List<int> sorted = [.. indices];
+        sorted.Sort();
+        return string.Join(',', sorted);
+    }
+
+    private static Dictionary<string, FrozenDictionary<string, string>> LoadJsonLocalesFromDirectory(string directory)
+    {
+        Assert.True(Directory.Exists(directory), $"Locale directory not found: '{directory}'.");
+
+        string[] files = Directory.GetFiles(directory, "*.json", SearchOption.TopDirectoryOnly);
+        var catalogs = new Dictionary<string, FrozenDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < files.Length; i++)
+        {
+            string filePath = files[i];
+            string localeCode = Path.GetFileNameWithoutExtension(filePath);
+            catalogs[localeCode] = LoadJsonFileCatalog(filePath);
+        }
+
+        return catalogs;
+    }
+
+    private static Dictionary<string, FrozenDictionary<string, string>> LoadShellExtLocaleCatalogs(string repoRoot)
+    {
+        string shellExtDir = Path.Combine(repoRoot, "src", "Sandvisor.ShellExt");
+        string csprojPath = Path.Combine(shellExtDir, "Sandvisor.ShellExt.csproj");
+        Assert.True(File.Exists(csprojPath), $"ShellExt project not found: '{csprojPath}'.");
+
+        var catalogs = new Dictionary<string, FrozenDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+
+        string localLocalesDir = Path.Combine(shellExtDir, "Locales");
+        if (Directory.Exists(localLocalesDir))
+        {
+            foreach (KeyValuePair<string, FrozenDictionary<string, string>> pair in LoadJsonLocalesFromDirectory(localLocalesDir))
+            {
+                catalogs[pair.Key] = pair.Value;
+            }
+        }
+
+        XDocument doc = XDocument.Load(csprojPath);
+        foreach (XElement element in doc.Descendants("EmbeddedResource"))
+        {
+            string? include = element.Attribute("Include")?.Value;
+            if (string.IsNullOrWhiteSpace(include) || !include.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (include.Contains('*') || include.Contains('?'))
+            {
+                string? includeDir = Path.GetDirectoryName(include);
+                string searchPattern = Path.GetFileName(include);
+                string resolvedDir = Path.GetFullPath(Path.Combine(shellExtDir, includeDir ?? string.Empty));
+                Assert.True(Directory.Exists(resolvedDir), $"Linked ShellExt locale directory missing: '{resolvedDir}'.");
+
+                string[] matchedFiles = Directory.GetFiles(resolvedDir, searchPattern, SearchOption.TopDirectoryOnly);
+                Assert.NotEmpty(matchedFiles);
+                for (int i = 0; i < matchedFiles.Length; i++)
+                {
+                    string localeCode = Path.GetFileNameWithoutExtension(matchedFiles[i]);
+                    catalogs[localeCode] = LoadJsonFileCatalog(matchedFiles[i]);
+                }
+            }
+            else
+            {
+                string resolvedPath = Path.GetFullPath(Path.Combine(shellExtDir, include));
+                Assert.True(File.Exists(resolvedPath), $"Linked ShellExt locale file missing: '{resolvedPath}'.");
+
+                string localeCode = Path.GetFileNameWithoutExtension(resolvedPath);
+                catalogs[localeCode] = LoadJsonFileCatalog(resolvedPath);
+            }
+        }
+
+        return catalogs;
+    }
+
+    private static FrozenDictionary<string, string> LoadJsonFileCatalog(string filePath)
+    {
+        using FileStream stream = File.OpenRead(filePath);
+        Dictionary<string, string>? parsed = JsonSerializer.Deserialize(
             stream,
             TestLocaleJsonContext.Default.DictionaryStringString);
-        Assert.NotNull(catalog);
-        return catalog;
+        Assert.NotNull(parsed);
+        return parsed.ToFrozenDictionary(StringComparer.Ordinal);
     }
+
+    private static string FindRepositoryRoot()
+    {
+        DirectoryInfo? current = new DirectoryInfo(AppContext.BaseDirectory);
+        while (current is not null)
+        {
+            if (File.Exists(Path.Combine(current.FullName, "Sandvisor.slnx")))
+            {
+                return current.FullName;
+            }
+
+            current = current.Parent;
+        }
+
+        throw new InvalidOperationException(
+            $"Could not locate Sandvisor.slnx walking upward from '{AppContext.BaseDirectory}'.");
+    }
+
+    [GeneratedRegex(@"\{(\d+)(?:,[^}]+)?(?::[^}]+)?\}")]
+    private static partial Regex FormatPlaceholderRegex();
 }

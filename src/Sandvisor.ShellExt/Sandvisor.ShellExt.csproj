@@ -8,7 +8,6 @@
     <RootNamespace>Sandvisor.ShellExt</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
-    <EmbeddedResource Include="..\Sandvisor.Core\Localization\Locales\en-US.json" Link="Locales\en-US.json" />
-    <EmbeddedResource Include="..\Sandvisor.Core\Localization\Locales\zh-CN.json" Link="Locales\zh-CN.json" />
+    <EmbeddedResource Include="..\Sandvisor.Core\Localization\Locales\*.json" Link="Locales\%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>
