@@ -759,10 +759,11 @@ internal sealed partial class SandboxStorageCoordinator
 
                     List<string> liveApplied = [];
                     List<string> restartRequiredFields = [];
+                    string? vpnWarning = null;
 
                     if (isRunning && runningSession is not null)
                     {
-                        await ApplyRunningSandboxChangesAsync(
+                        vpnWarning = await ApplyRunningSandboxChangesAsync(
                             runningSession,
                             existing,
                             normalized,
@@ -790,6 +791,7 @@ internal sealed partial class SandboxStorageCoordinator
                         : clearedSavedStateForHardwareOrNetwork
                             ? SandvisorLocalizer.Get("ServiceErr.SavedStateClearedConfigChanged")
                             : null;
+                    warningMessage = SandboxRuntimeCoordinator.CombineWarningMessages(warningMessage, vpnWarning);
 
                     SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
                     return new IpcResponse(
@@ -1393,10 +1395,11 @@ internal sealed partial class SandboxStorageCoordinator
 
             if (runningSession is not null)
             {
+                string? vpnWarning;
                 await runningSession.SessionLock.WaitAsync(cancellationToken).ConfigureAwait(false);
                 try
                 {
-                    await ApplyNetworkChangeOnRunningSessionAsync(
+                    vpnWarning = await ApplyNetworkChangeOnRunningSessionAsync(
                         runningSession,
                         aclRequest.Network,
                         liveApplied,
@@ -1411,6 +1414,8 @@ internal sealed partial class SandboxStorageCoordinator
                 {
                     runningSession.SessionLock.Release();
                 }
+
+                warningMessage = SandboxRuntimeCoordinator.CombineWarningMessages(warningMessage, vpnWarning);
             }
 
             SandboxProfile updatedProfile = persistedProfile
@@ -1476,7 +1481,7 @@ internal sealed partial class SandboxStorageCoordinator
         List<string> liveApplied = [];
         List<string> ignoredRestartFields = [];
 
-        await ApplyRunningSandboxChangesAsync(
+        string? vpnWarning = await ApplyRunningSandboxChangesAsync(
             runningSession,
             previousProfile: null,
             targetProfile,
@@ -1499,6 +1504,7 @@ internal sealed partial class SandboxStorageCoordinator
             State: state,
             Sandbox: BuildTransientSandboxProfile(runningSession, incomingProfile),
             RequiresRestart: false,
+            WarningMessage: vpnWarning,
             LiveAppliedChanges: liveApplied.Count > 0 ? liveApplied : null);
     }
 
@@ -1539,7 +1545,7 @@ internal sealed partial class SandboxStorageCoordinator
             EnableBehaviorMonitoring: session.IsTelemetryEnabled);
     }
 
-    private async Task ApplyRunningSandboxChangesAsync(
+    private async Task<string?> ApplyRunningSandboxChangesAsync(
         ActiveSandboxSession session,
         SandboxProfile? previousProfile,
         SandboxProfile updatedProfile,
@@ -1558,9 +1564,10 @@ internal sealed partial class SandboxStorageCoordinator
             }
 
             // 2. Network -> live-apply compatible NAT ACL changes; flag restart for NIC topology changes.
+            string? vpnWarning = null;
             if (!AreNetworkConfigsEqual(session.EffectiveNetwork, updatedProfile.Network))
             {
-                await ApplyNetworkChangeOnRunningSessionAsync(
+                vpnWarning = await ApplyNetworkChangeOnRunningSessionAsync(
                     session,
                     updatedProfile.Network,
                     liveApplied,
@@ -1610,6 +1617,8 @@ internal sealed partial class SandboxStorageCoordinator
                     restartRequiredFields.Add("LifecycleMode");
                 }
             }
+
+            return vpnWarning;
         }
         finally
         {
@@ -1617,7 +1626,7 @@ internal sealed partial class SandboxStorageCoordinator
         }
     }
 
-    private async Task ApplyNetworkChangeOnRunningSessionAsync(
+    private async Task<string?> ApplyNetworkChangeOnRunningSessionAsync(
         ActiveSandboxSession session,
         NetworkProfileConfig nextNetwork,
         List<string> liveApplied,
@@ -1627,7 +1636,7 @@ internal sealed partial class SandboxStorageCoordinator
         NetworkProfileConfig currentNetwork = session.EffectiveNetwork;
         if (AreNetworkConfigsEqual(currentNetwork, nextNetwork))
         {
-            return;
+            return null;
         }
 
         if (currentNetwork.Mode == NetworkIsolationMode.VpnTunnel
@@ -1651,7 +1660,11 @@ internal sealed partial class SandboxStorageCoordinator
                 LogLiveVpnAdapterSwitched(_logger, session.SandboxId, targetLabel);
             }
 
-            return;
+            return _runtime.EvaluateAndLogVpnAvailabilityWarning(
+                session.SandboxId,
+                session.Name,
+                session.EffectiveNetwork,
+                _activityLog);
         }
 
         if (currentNetwork.Mode == NetworkIsolationMode.AirGapped
@@ -1671,7 +1684,11 @@ internal sealed partial class SandboxStorageCoordinator
                 LogLiveVpnTunnelEnabled(_logger, session.SandboxId, targetLabel);
             }
 
-            return;
+            return _runtime.EvaluateAndLogVpnAvailabilityWarning(
+                session.SandboxId,
+                session.Name,
+                session.EffectiveNetwork,
+                _activityLog);
         }
 
         if (currentNetwork.Mode == NetworkIsolationMode.VpnTunnel
@@ -1694,7 +1711,7 @@ internal sealed partial class SandboxStorageCoordinator
             session.EffectiveNetwork = nextNetwork;
             liveApplied.Add("NetworkAcl");
             LogLiveVpnTunnelDisabled(_logger, session.SandboxId);
-            return;
+            return null;
         }
 
         bool topologyCompatible = CanUpdateEndpointAclLive(currentNetwork, nextNetwork)
@@ -1705,7 +1722,7 @@ internal sealed partial class SandboxStorageCoordinator
         {
             reportRestartNeeded(
                 SandvisorLocalizer.Format("ServiceErr.SettingsRestartWarning", "Network"));
-            return;
+            return null;
         }
 
         bool aclOrModeChanged = currentNetwork.Mode != nextNetwork.Mode
@@ -1732,6 +1749,8 @@ internal sealed partial class SandboxStorageCoordinator
             reportRestartNeeded(
                 SandvisorLocalizer.Format("ServiceErr.SettingsRestartWarning", "PortMappings"));
         }
+
+        return null;
     }
 
     private async Task ApplySharedFolderChangesOnRunningSessionAsync(

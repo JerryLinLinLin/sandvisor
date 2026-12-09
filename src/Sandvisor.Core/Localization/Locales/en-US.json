@@ -187,6 +187,8 @@
   "ServiceErr.NoExtractableArtifacts": "No extractable files were found for this sandbox.",
   "ServiceErr.VpnRuntimeMissingOnHost": "Required VPN tunnel runtime file '{0}' was not found alongside Sandvisor.Service.",
   "ServiceErr.VpnRuntimeCorruptedOnHost": "VPN tunnel runtime file '{0}' failed SHA-256 integrity verification.",
+  "ServiceWarn.VpnNotConfiguredBlocked": "No VPN adapter selected — sandbox network is blocked.",
+  "ServiceWarn.VpnUnavailableBlocked": "VPN \"{0}\" is unavailable — sandbox network is blocked until it reconnects.",
   "BuildStep.Preparing": "Preparing base image build",
   "BuildStep.MountIso": "Reading Windows 11 ISO and checking editions",
   "BuildStep.MountIsoDone": "Verified Windows 11 ISO",

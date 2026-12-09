@@ -78,6 +78,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
         public IReadOnlyList<HostVpnAdapterInfo> HostVpnAdapters { get; set; } = [];
 
+        public string? LaunchWarningMessage { get; set; }
+
         public Queue<BuildProgressInfo> BuildProgressSequence { get; } = new();
 
         public List<IpcRequest> SentRequests { get; } = [];
@@ -401,7 +403,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             return new IpcResponse(
                 request.RequestId,
                 Success: true,
-                LaunchedSandbox: launched);
+                LaunchedSandbox: launched,
+                WarningMessage: LaunchWarningMessage);
         }
 
         private IpcResponse HandleUpdateSettings(IpcRequest request)
@@ -1963,7 +1966,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             await viewModel.SetNetworkCustomCommand.ExecuteAsync(null);
             PumpUi(window);
             Assert.True(viewModel.IsCustomNetworkDialogOpen);
-            viewModel.CustomNetworkDialog.SelectBridgeCommand.Execute(null);
+            viewModel.CustomNetworkDialog.NetworkEditor.SelectModeCommand.Execute("Transparent");
             viewModel.CustomNetworkDialog.ApplyCommand.Execute(null);
             PumpUi(window);
             Assert.False(viewModel.IsCustomNetworkDialogOpen);
@@ -2006,12 +2009,12 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             // Integrated Network tab inside Sandboxes enumerates physical adapters when switched to Transparent.
             viewModel.NavigateSandboxesCommand.Execute(null);
             viewModel.Sandboxes.SelectTabNetworkCommand.Execute(null);
-            await viewModel.Sandboxes.RefreshHostAdaptersCommand.ExecuteAsync(null);
+            await viewModel.Sandboxes.NetworkEditor.RefreshPhysicalAdaptersCommand.ExecuteAsync(null);
             PumpUi(window);
 
             Assert.True(viewModel.Sandboxes.IsTabNetwork);
             Assert.Contains(backend.SentRequests, req => req.Command == IpcCommands.EnumerateHostAdapters);
-            Assert.Contains(viewModel.Sandboxes.HostAdapters, a => string.Equals(a.AdapterName, "Ethernet", StringComparison.Ordinal));
+            Assert.Contains(viewModel.Sandboxes.NetworkEditor.HostAdapters, a => string.Equals(a.AdapterName, "Ethernet", StringComparison.Ordinal));
         }
         finally
         {
@@ -2208,7 +2211,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
 
             Assert.True(viewModel.NewSandboxWizard.IsStep2);
-            viewModel.NewSandboxWizard.SelectNetworkModeCommand.Execute("StandardNat");
+            viewModel.NewSandboxWizard.NetworkEditor.SelectModeCommand.Execute("StandardNat");
             viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
             PumpUi(window);
 
@@ -2274,11 +2277,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal(8192, sb.EditMemoryLimitMb);
 
             // Immediate edits across Network & Folders auto-save right away and coalesce with pending edits.
-            sb.EditNetworkMode = NetworkIsolationMode.StandardNat;
-            sb.NewRuleDescription = "Local Proxy";
-            sb.NewRuleRemotePrefix = "192.168.1.10/32";
-            sb.NewRuleRemotePorts = "7890";
-            sb.AddWhitelistRuleCommand.Execute(null);
+            sb.NetworkEditor.SelectedMode = NetworkIsolationMode.StandardNat;
+            sb.NetworkEditor.NewRuleDescription = "Local Proxy";
+            sb.NetworkEditor.NewRuleRemotePrefix = "192.168.1.10/32";
+            sb.NetworkEditor.NewRuleRemotePorts = "7890";
+            sb.NetworkEditor.AddWhitelistRuleCommand.Execute(null);
 
             sb.NewShareHostPath = @"D:\Projects\Samples";
             Assert.Equal(@"C:\SandvisorShares\Samples", sb.NewShareGuestMountPath);
@@ -2288,8 +2291,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
 
             Assert.Equal("Edited Lab Live", sb.EditName);
-            Assert.Equal(NetworkIsolationMode.StandardNat, sb.EditNetworkMode);
-            Assert.Contains(sb.EditWhitelistRules, r => r.Description == "Local Proxy");
+            Assert.Equal(NetworkIsolationMode.StandardNat, sb.NetworkEditor.SelectedMode);
+            Assert.Contains(sb.NetworkEditor.WhitelistRules, r => r.Description == "Local Proxy");
             Assert.Contains(sb.EditSharedFolders, f => f.GuestMountPath == @"C:\SandvisorShares\Samples");
             Assert.Equal(8, sb.EditProcessorCount);
             Assert.Equal(8192, sb.EditMemoryLimitMb);
@@ -3483,9 +3486,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             await viewModel.Settings.SetDefaultNetworkCustomCommand.ExecuteAsync(null);
             PumpUi(window);
             Assert.True(viewModel.IsCustomNetworkDialogOpen);
-            Assert.Equal("10.0.0.0/24", viewModel.CustomNetworkDialog.WhitelistPrefixText);
+            Assert.Contains(
+                viewModel.CustomNetworkDialog.NetworkEditor.WhitelistRules,
+                r => string.Equals(r.RemoteAddressPrefix, "10.0.0.0/24", StringComparison.Ordinal));
 
-            viewModel.CustomNetworkDialog.SelectBridgeCommand.Execute(null);
+            viewModel.CustomNetworkDialog.NetworkEditor.SelectModeCommand.Execute("Transparent");
             viewModel.CustomNetworkDialog.ApplyCommand.Execute(null);
             await viewModel.Settings.WaitForPendingSaveAsync();
             PumpUi(window);
@@ -3919,9 +3924,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
             Assert.True(viewModel.IsCustomNetworkDialogOpen);
 
-            viewModel.CustomNetworkDialog.SelectNatCommand.Execute(null);
-            viewModel.CustomNetworkDialog.WhitelistPrefixText = "10.20.30.0/24";
-            viewModel.CustomNetworkDialog.WhitelistPortsText = "443,8443";
+            viewModel.CustomNetworkDialog.NetworkEditor.SelectModeCommand.Execute("StandardNat");
+            viewModel.CustomNetworkDialog.NetworkEditor.NewRuleRemotePrefix = "10.20.30.0/24";
+            viewModel.CustomNetworkDialog.NetworkEditor.NewRuleRemotePorts = "443,8443";
+            viewModel.CustomNetworkDialog.NetworkEditor.AddWhitelistRuleCommand.Execute(null);
             viewModel.CustomNetworkDialog.ApplyCommand.Execute(null);
             await viewModel.Settings.WaitForPendingSaveAsync();
             PumpUi(window);
@@ -6757,36 +6763,36 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             AssertTopLevelHintWithoutInlineBanner(sandboxesView);
             Assert.True(viewModel.Sandboxes.CanEditTemporaryNetworkLive);
             Assert.Equal(1.0, viewModel.Sandboxes.NetworkTabOpacity);
-            Assert.True(viewModel.Sandboxes.CanSelectNetInternetOnly);
-            Assert.True(viewModel.Sandboxes.CanSelectNetStandardNat);
-            Assert.False(viewModel.Sandboxes.CanSelectNetAirGapped);
-            Assert.False(viewModel.Sandboxes.CanSelectNetTransparent);
-            Assert.False(viewModel.Sandboxes.CanSelectNetVpnTunnel);
-            Assert.False(viewModel.Sandboxes.CanEditPortForwarding);
+            Assert.True(viewModel.Sandboxes.NetworkEditor.CanSelectInternetOnly);
+            Assert.True(viewModel.Sandboxes.NetworkEditor.CanSelectStandardNat);
+            Assert.False(viewModel.Sandboxes.NetworkEditor.CanSelectAirGapped);
+            Assert.False(viewModel.Sandboxes.NetworkEditor.CanSelectTransparent);
+            Assert.False(viewModel.Sandboxes.NetworkEditor.CanSelectVpnTunnel);
+            Assert.False(viewModel.Sandboxes.NetworkEditor.CanEditPortForwarding);
             Assert.True(FindNetworkModeCard(sandboxesView, "InternetOnly").IsEnabled);
             Assert.True(FindNetworkModeCard(sandboxesView, "StandardNat").IsEnabled);
             Assert.False(FindNetworkModeCard(sandboxesView, "AirGapped").IsEnabled);
             Assert.False(FindNetworkModeCard(sandboxesView, "Transparent").IsEnabled);
             Assert.False(FindNetworkModeCard(sandboxesView, "VpnTunnel").IsEnabled);
 
-            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("AirGapped");
-            Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Sandboxes.EditNetworkMode);
-            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("Transparent");
-            Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Sandboxes.EditNetworkMode);
-            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("VpnTunnel");
-            Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Sandboxes.EditNetworkMode);
+            viewModel.Sandboxes.NetworkEditor.SelectModeCommand.Execute("AirGapped");
+            Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Sandboxes.NetworkEditor.SelectedMode);
+            viewModel.Sandboxes.NetworkEditor.SelectModeCommand.Execute("Transparent");
+            Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Sandboxes.NetworkEditor.SelectedMode);
+            viewModel.Sandboxes.NetworkEditor.SelectModeCommand.Execute("VpnTunnel");
+            Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Sandboxes.NetworkEditor.SelectedMode);
 
-            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("StandardNat");
+            viewModel.Sandboxes.NetworkEditor.SelectModeCommand.Execute("StandardNat");
             await viewModel.Sandboxes.WaitForPendingSaveAsync();
             PumpUi(window);
-            Assert.Equal(NetworkIsolationMode.StandardNat, viewModel.Sandboxes.EditNetworkMode);
+            Assert.Equal(NetworkIsolationMode.StandardNat, viewModel.Sandboxes.NetworkEditor.SelectedMode);
             Assert.Equal(NetworkIsolationMode.StandardNat, backend.RunningSandboxes.Single(r => r.SandboxId == TempRufusId).NetworkMode);
             Assert.DoesNotContain(backend.PersistedSandboxes, s => s.Id == TempRufusId);
 
-            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("InternetOnly");
+            viewModel.Sandboxes.NetworkEditor.SelectModeCommand.Execute("InternetOnly");
             await viewModel.Sandboxes.WaitForPendingSaveAsync();
             PumpUi(window);
-            Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Sandboxes.EditNetworkMode);
+            Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Sandboxes.NetworkEditor.SelectedMode);
 
             // AirGapped / VpnTunnel temp sandbox: live AirGapped <-> VpnTunnel + live VPN adapter switching, no inline banner!
             viewModel.Sandboxes.SelectSandboxById(TempAirGappedId);
@@ -6795,36 +6801,36 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(viewModel.Sandboxes.CanEditTemporaryNetworkLive);
             Assert.Equal(1.0, viewModel.Sandboxes.NetworkTabOpacity);
             AssertTopLevelHintWithoutInlineBanner(sandboxesView);
-            Assert.True(viewModel.Sandboxes.CanSelectNetAirGapped);
-            Assert.True(viewModel.Sandboxes.CanSelectNetVpnTunnel);
-            Assert.False(viewModel.Sandboxes.CanSelectNetInternetOnly);
-            Assert.False(viewModel.Sandboxes.CanSelectNetStandardNat);
-            Assert.False(viewModel.Sandboxes.CanSelectNetTransparent);
+            Assert.True(viewModel.Sandboxes.NetworkEditor.CanSelectAirGapped);
+            Assert.True(viewModel.Sandboxes.NetworkEditor.CanSelectVpnTunnel);
+            Assert.False(viewModel.Sandboxes.NetworkEditor.CanSelectInternetOnly);
+            Assert.False(viewModel.Sandboxes.NetworkEditor.CanSelectStandardNat);
+            Assert.False(viewModel.Sandboxes.NetworkEditor.CanSelectTransparent);
             Assert.True(FindNetworkModeCard(sandboxesView, "AirGapped").IsEnabled);
             Assert.True(FindNetworkModeCard(sandboxesView, "VpnTunnel").IsEnabled);
             Assert.False(FindNetworkModeCard(sandboxesView, "InternetOnly").IsEnabled);
             Assert.False(FindNetworkModeCard(sandboxesView, "StandardNat").IsEnabled);
             Assert.False(FindNetworkModeCard(sandboxesView, "Transparent").IsEnabled);
 
-            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("InternetOnly");
-            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.Sandboxes.EditNetworkMode);
-            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("StandardNat");
-            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.Sandboxes.EditNetworkMode);
-            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("Transparent");
-            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.Sandboxes.EditNetworkMode);
+            viewModel.Sandboxes.NetworkEditor.SelectModeCommand.Execute("InternetOnly");
+            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.Sandboxes.NetworkEditor.SelectedMode);
+            viewModel.Sandboxes.NetworkEditor.SelectModeCommand.Execute("StandardNat");
+            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.Sandboxes.NetworkEditor.SelectedMode);
+            viewModel.Sandboxes.NetworkEditor.SelectModeCommand.Execute("Transparent");
+            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.Sandboxes.NetworkEditor.SelectedMode);
 
-            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("VpnTunnel");
+            viewModel.Sandboxes.NetworkEditor.SelectModeCommand.Execute("VpnTunnel");
             await viewModel.Sandboxes.WaitForPendingSaveAsync();
             PumpUi(window);
-            Assert.Equal(NetworkIsolationMode.VpnTunnel, viewModel.Sandboxes.EditNetworkMode);
+            Assert.Equal(NetworkIsolationMode.VpnTunnel, viewModel.Sandboxes.NetworkEditor.SelectedMode);
             RunningSandboxInfo liveTempVpn = Assert.Single(backend.RunningSandboxes, r => r.SandboxId == TempAirGappedId);
             Assert.Equal(NetworkIsolationMode.VpnTunnel, liveTempVpn.NetworkMode);
             Assert.Equal("{11111111-1111-1111-1111-111111111111}", liveTempVpn.EffectiveNetwork?.VpnAdapterId);
             Assert.Equal("wg0", liveTempVpn.EffectiveNetwork?.VpnAdapterName);
             Assert.DoesNotContain(backend.PersistedSandboxes, s => s.Id == TempAirGappedId);
 
-            VpnAdapterOptionItem tempMetaAdapter = Assert.Single(viewModel.Sandboxes.HostVpnAdapters, a => a.Name == "Meta");
-            viewModel.Sandboxes.EditSelectedVpnAdapter = tempMetaAdapter;
+            VpnAdapterOptionItem tempMetaAdapter = Assert.Single(viewModel.Sandboxes.NetworkEditor.HostVpnAdapters, a => a.Name == "Meta");
+            viewModel.Sandboxes.NetworkEditor.SelectedVpnAdapter = tempMetaAdapter;
             await viewModel.Sandboxes.WaitForPendingSaveAsync();
             PumpUi(window);
             RunningSandboxInfo liveTempVpnSwitched = Assert.Single(backend.RunningSandboxes, r => r.SandboxId == TempAirGappedId);
@@ -6833,10 +6839,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal("Meta", liveTempVpnSwitched.EffectiveNetwork?.VpnAdapterName);
             Assert.DoesNotContain(backend.PersistedSandboxes, s => s.Id == TempAirGappedId);
 
-            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("AirGapped");
+            viewModel.Sandboxes.NetworkEditor.SelectModeCommand.Execute("AirGapped");
             await viewModel.Sandboxes.WaitForPendingSaveAsync();
             PumpUi(window);
-            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.Sandboxes.EditNetworkMode);
+            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.Sandboxes.NetworkEditor.SelectedMode);
             Assert.Equal(NetworkIsolationMode.AirGapped, backend.RunningSandboxes.Single(r => r.SandboxId == TempAirGappedId).NetworkMode);
 
             // Folders & Devices tab on temp sandboxes: no duplicate inline banner; Plan 9 disabled temp sandbox stays dimmed.
@@ -7523,52 +7529,76 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             await viewModel.RefreshStateAsync();
             PumpUi(window);
 
-            // 1. SandboxesView Network tab: VpnTunnel reveals VPN adapter picker + status row and hides Whitelist/PortMapping.
+            // 1. SandboxesView Network tab (`SandboxNetworkEditor`): unified 5-mode order & per-mode sub-options.
             viewModel.NavigateSandboxesCommand.Execute(null);
             viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
             viewModel.Sandboxes.SelectTabNetworkCommand.Execute(null);
+            await viewModel.Sandboxes.RefreshHostAdaptersAsync(TestContext.Current.CancellationToken);
             await viewModel.Sandboxes.RefreshHostVpnAdaptersAsync(TestContext.Current.CancellationToken);
             PumpUi(window);
 
             Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.EnumerateHostVpnAdapters);
 
             SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
-            ComboBox? vpnCombo = sandboxesView.FindControl<ComboBox>("SandboxVpnAdapterComboBox");
-            TextBlock? vpnStatusText = sandboxesView.FindControl<TextBlock>("SandboxVpnAdapterStatusText");
+            NetworkConfigEditor? sandboxNetworkEditor = sandboxesView.FindControl<NetworkConfigEditor>("SandboxNetworkEditor");
+            Assert.NotNull(sandboxNetworkEditor);
+            Assert.Equal(
+                ["AirGapped", "InternetOnly", "VpnTunnel", "Transparent", "StandardNat"],
+                GetVisibleNetworkModeOrder(sandboxNetworkEditor));
+
+            ComboBox? vpnCombo = sandboxNetworkEditor.FindControl<ComboBox>("VpnAdapterComboBox");
+            TextBlock? vpnStatusText = sandboxNetworkEditor.FindControl<TextBlock>("VpnAdapterStatusText");
+            ComboBox? physicalCombo = sandboxNetworkEditor.FindControl<ComboBox>("PhysicalAdapterComboBox");
             Assert.NotNull(vpnCombo);
             Assert.NotNull(vpnStatusText);
-            Assert.False(vpnCombo.IsEffectivelyVisible);
-            Assert.True(viewModel.Sandboxes.ShowNatRulesSection);
-            Assert.Contains(
-                sandboxesView.GetVisualDescendants().OfType<TextBlock>(),
-                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, Loc.Instance.NetworkWhitelistSectionTitle, StringComparison.Ordinal));
-            Assert.Contains(
-                sandboxesView.GetVisualDescendants().OfType<TextBlock>(),
-                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, Loc.Instance.NetworkPortMappingsSectionTitle, StringComparison.Ordinal));
+            Assert.NotNull(physicalCombo);
 
-            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("VpnTunnel");
+            // Seed sandbox starts in InternetOnly: NAT rules, VPN picker, and physical adapter picker are all hidden.
+            Assert.True(viewModel.Sandboxes.NetworkEditor.IsInternetOnlySelected);
+            Assert.False(viewModel.Sandboxes.NetworkEditor.IsStandardNatSelected);
+            Assert.False(vpnCombo.IsEffectivelyVisible);
+            Assert.False(vpnStatusText.IsEffectivelyVisible);
+            Assert.False(physicalCombo.IsEffectivelyVisible);
+            AssertNatRuleSectionsVisibility(sandboxNetworkEditor, expectedVisible: false);
+
+            // StandardNat reveals Whitelist Rules + Port Forwarding while keeping adapter pickers hidden.
+            viewModel.Sandboxes.NetworkEditor.SelectModeCommand.Execute("StandardNat");
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.NetworkEditor.IsStandardNatSelected);
+            Assert.False(vpnCombo.IsEffectivelyVisible);
+            Assert.False(physicalCombo.IsEffectivelyVisible);
+            AssertNatRuleSectionsVisibility(sandboxNetworkEditor, expectedVisible: true);
+
+            // Transparent reveals PhysicalAdapterComboBox while hiding VPN picker and NAT rules.
+            viewModel.Sandboxes.NetworkEditor.SelectModeCommand.Execute("Transparent");
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.NetworkEditor.IsTransparentSelected);
+            Assert.True(physicalCombo.IsEffectivelyVisible);
+            Assert.False(vpnCombo.IsEffectivelyVisible);
+            AssertNatRuleSectionsVisibility(sandboxNetworkEditor, expectedVisible: false);
+
+            // VpnTunnel reveals VpnAdapterComboBox + VpnAdapterStatusText while hiding physical picker and NAT rules.
+            viewModel.Sandboxes.NetworkEditor.SelectModeCommand.Execute("VpnTunnel");
             await viewModel.Sandboxes.WaitForPendingSaveAsync();
             PumpUi(window);
 
-            Assert.True(viewModel.Sandboxes.IsEditNetVpnTunnel);
-            Assert.False(viewModel.Sandboxes.ShowNatRulesSection);
+            Assert.True(viewModel.Sandboxes.NetworkEditor.IsVpnTunnelSelected);
             Assert.True(vpnCombo.IsEffectivelyVisible);
             Assert.True(vpnStatusText.IsEffectivelyVisible);
-            Assert.Equal(2, viewModel.Sandboxes.HostVpnAdapters.Count);
-            Assert.DoesNotContain(
-                sandboxesView.GetVisualDescendants().OfType<TextBlock>(),
-                tb => tb.IsEffectivelyVisible
-                    && (string.Equals(tb.Text, Loc.Instance.NetworkWhitelistSectionTitle, StringComparison.Ordinal)
-                        || string.Equals(tb.Text, Loc.Instance.NetworkPortMappingsSectionTitle, StringComparison.Ordinal)));
+            Assert.False(physicalCombo.IsEffectivelyVisible);
+            Assert.Equal(2, viewModel.Sandboxes.NetworkEditor.HostVpnAdapters.Count);
+            AssertNatRuleSectionsVisibility(sandboxNetworkEditor, expectedVisible: false);
 
             StackPanel statusPanel = Assert.IsType<StackPanel>(vpnStatusText.Parent);
             Avalonia.Controls.Shapes.Ellipse statusDot = Assert.Single(
                 statusPanel.Children.OfType<Avalonia.Controls.Shapes.Ellipse>());
 
             // Default selection picks online wg0 -> green status dot + EN connected IP status.
-            Assert.Equal(onlineWg0.Id, viewModel.Sandboxes.EditSelectedVpnAdapter?.Id);
-            Assert.True(viewModel.Sandboxes.IsSelectedVpnAdapterUp);
-            Assert.False(viewModel.Sandboxes.IsSelectedVpnAdapterOffline);
+            Assert.Equal(onlineWg0.Id, viewModel.Sandboxes.NetworkEditor.SelectedVpnAdapter?.Id);
+            Assert.True(viewModel.Sandboxes.NetworkEditor.IsSelectedVpnAdapterUp);
+            Assert.False(viewModel.Sandboxes.NetworkEditor.IsSelectedVpnAdapterOffline);
             Assert.Contains("On", statusDot.Classes);
             Assert.DoesNotContain("Warn", statusDot.Classes);
             Assert.Equal("Connected — 10.66.0.2", vpnStatusText.Text);
@@ -7579,13 +7609,13 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal("wg0", savedVpnProfile.Network.VpnAdapterName);
 
             // Switch to offline Meta -> warning dot + EN disconnected status.
-            VpnAdapterOptionItem metaOption = Assert.Single(viewModel.Sandboxes.HostVpnAdapters, a => a.Id == offlineMeta.Id);
-            viewModel.Sandboxes.EditSelectedVpnAdapter = metaOption;
+            VpnAdapterOptionItem metaOption = Assert.Single(viewModel.Sandboxes.NetworkEditor.HostVpnAdapters, a => a.Id == offlineMeta.Id);
+            viewModel.Sandboxes.NetworkEditor.SelectedVpnAdapter = metaOption;
             await viewModel.Sandboxes.WaitForPendingSaveAsync();
             PumpUi(window);
 
-            Assert.False(viewModel.Sandboxes.IsSelectedVpnAdapterUp);
-            Assert.True(viewModel.Sandboxes.IsSelectedVpnAdapterOffline);
+            Assert.False(viewModel.Sandboxes.NetworkEditor.IsSelectedVpnAdapterUp);
+            Assert.True(viewModel.Sandboxes.NetworkEditor.IsSelectedVpnAdapterOffline);
             Assert.DoesNotContain("On", statusDot.Classes);
             Assert.Contains("Warn", statusDot.Classes);
             Assert.Equal("Disconnected — sandbox traffic blocked", vpnStatusText.Text);
@@ -7597,8 +7627,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal("未连接 — 沙盒网络已自动阻断", vpnStatusText.Text);
             Assert.Contains("Warn", statusDot.Classes);
 
-            VpnAdapterOptionItem wg0Option = Assert.Single(viewModel.Sandboxes.HostVpnAdapters, a => a.Id == onlineWg0.Id);
-            viewModel.Sandboxes.EditSelectedVpnAdapter = wg0Option;
+            VpnAdapterOptionItem wg0Option = Assert.Single(viewModel.Sandboxes.NetworkEditor.HostVpnAdapters, a => a.Id == onlineWg0.Id);
+            viewModel.Sandboxes.NetworkEditor.SelectedVpnAdapter = wg0Option;
             await viewModel.Sandboxes.WaitForPendingSaveAsync();
             PumpUi(window);
 
@@ -7606,7 +7636,16 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Contains("On", statusDot.Classes);
             Assert.DoesNotContain("Warn", statusDot.Classes);
 
-            // 2. MainViewModel Home -> CustomNetworkDialog: select VPN Tunnel, pick wg0, apply, verify button label (EN & ZH).
+            // Switching back to InternetOnly hides NAT rules and adapter pickers cleanly.
+            viewModel.Sandboxes.NetworkEditor.SelectModeCommand.Execute("InternetOnly");
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.NetworkEditor.IsInternetOnlySelected);
+            Assert.False(vpnCombo.IsEffectivelyVisible);
+            Assert.False(physicalCombo.IsEffectivelyVisible);
+            AssertNatRuleSectionsVisibility(sandboxNetworkEditor, expectedVisible: false);
+
+            // 2. Home -> CustomNetworkDialog (`CustomDialogNetworkEditor`): defaults to VpnTunnel, 3-mode order, VPN & multi-rule Custom NAT.
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
             viewModel.NavigateHomeCommand.Execute(null);
             PumpUi(window);
@@ -7615,27 +7654,41 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
 
             Border? customNetBackdrop = window.FindControl<Border>("CustomNetworkBackdrop");
-            Button? vpnOptionCard = window.FindControl<Button>("CustomNetVpnOptionCard");
-            ComboBox? dialogVpnCombo = window.FindControl<ComboBox>("CustomNetVpnAdapterComboBox");
+            NetworkConfigEditor? customDialogEditor = window.FindControl<NetworkConfigEditor>("CustomDialogNetworkEditor");
             Assert.NotNull(customNetBackdrop);
-            Assert.NotNull(vpnOptionCard);
-            Assert.NotNull(dialogVpnCombo);
+            Assert.NotNull(customDialogEditor);
             Assert.True(viewModel.IsCustomNetworkDialogOpen);
             Assert.True(customNetBackdrop.IsEffectivelyVisible);
-            Assert.NotNull(vpnOptionCard.Command);
 
-            vpnOptionCard.Command.Execute(null);
-            PumpUi(window);
+            Button? dialogOfflineCard = customDialogEditor.FindControl<Button>("NetworkModeOfflineCard");
+            Button? dialogInternetCard = customDialogEditor.FindControl<Button>("NetworkModeInternetCard");
+            ComboBox? dialogVpnCombo = customDialogEditor.FindControl<ComboBox>("VpnAdapterComboBox");
+            TextBlock? dialogVpnStatusText = customDialogEditor.FindControl<TextBlock>("VpnAdapterStatusText");
+            ComboBox? dialogPhysicalCombo = customDialogEditor.FindControl<ComboBox>("PhysicalAdapterComboBox");
+            Assert.NotNull(dialogOfflineCard);
+            Assert.NotNull(dialogInternetCard);
+            Assert.NotNull(dialogVpnCombo);
+            Assert.NotNull(dialogVpnStatusText);
+            Assert.NotNull(dialogPhysicalCombo);
 
-            Assert.True(viewModel.CustomNetworkDialog.IsVpnSelected);
+            // With no prior custom profile, CustomNetworkDialog defaults to VpnTunnel and exposes 3 custom modes in exact order.
+            Assert.False(dialogOfflineCard.IsEffectivelyVisible);
+            Assert.False(dialogInternetCard.IsEffectivelyVisible);
+            Assert.Equal(
+                ["VpnTunnel", "Transparent", "StandardNat"],
+                GetVisibleNetworkModeOrder(customDialogEditor));
+            Assert.True(viewModel.CustomNetworkDialog.NetworkEditor.IsVpnTunnelSelected);
             Assert.True(dialogVpnCombo.IsEffectivelyVisible);
-            Assert.Equal(2, viewModel.CustomNetworkDialog.HostVpnAdapters.Count);
+            Assert.True(dialogVpnStatusText.IsEffectivelyVisible);
+            Assert.False(dialogPhysicalCombo.IsEffectivelyVisible);
+            AssertNatRuleSectionsVisibility(customDialogEditor, expectedVisible: false);
+            Assert.Equal(2, viewModel.CustomNetworkDialog.NetworkEditor.HostVpnAdapters.Count);
 
-            VpnAdapterOptionItem dialogWg0 = Assert.Single(viewModel.CustomNetworkDialog.HostVpnAdapters, a => a.Id == onlineWg0.Id);
-            viewModel.CustomNetworkDialog.SelectedVpnAdapter = dialogWg0;
+            VpnAdapterOptionItem dialogWg0 = Assert.Single(viewModel.CustomNetworkDialog.NetworkEditor.HostVpnAdapters, a => a.Id == onlineWg0.Id);
+            viewModel.CustomNetworkDialog.NetworkEditor.SelectedVpnAdapter = dialogWg0;
             PumpUi(window);
-            Assert.True(viewModel.CustomNetworkDialog.IsSelectedVpnAdapterUp);
-            Assert.Equal("Connected — 10.66.0.2", viewModel.CustomNetworkDialog.SelectedVpnAdapterStatusText);
+            Assert.True(viewModel.CustomNetworkDialog.NetworkEditor.IsSelectedVpnAdapterUp);
+            Assert.Equal("Connected — 10.66.0.2", viewModel.CustomNetworkDialog.NetworkEditor.SelectedVpnAdapterStatusText);
 
             viewModel.CustomNetworkDialog.ApplyCommand.Execute(null);
             PumpUi(window);
@@ -7657,12 +7710,278 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
             Assert.Equal($"{Loc.Instance.HomePrefCustomNet} ({Loc.Instance.HomeCustomNetSummaryVpn})", viewModel.HomeCustomNetworkButtonLabel);
             Assert.Contains("VPN 隧道", viewModel.HomeCustomNetworkButtonLabel, StringComparison.Ordinal);
+
+            // Re-open CustomNetworkDialog -> verify Bridge picker & multi-rule Whitelist + Port Forwarding under Custom NAT.
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            await viewModel.SetNetworkCustomCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            NetworkConfigEditorViewModel dialogEditorVm = viewModel.CustomNetworkDialog.NetworkEditor;
+            dialogEditorVm.SelectModeCommand.Execute("Transparent");
+            PumpUi(window);
+            Assert.True(dialogPhysicalCombo.IsEffectivelyVisible);
+            Assert.False(dialogVpnCombo.IsEffectivelyVisible);
+            AssertNatRuleSectionsVisibility(customDialogEditor, expectedVisible: false);
+
+            dialogEditorVm.SelectModeCommand.Execute("StandardNat");
+            PumpUi(window);
+            Assert.False(dialogPhysicalCombo.IsEffectivelyVisible);
+            Assert.False(dialogVpnCombo.IsEffectivelyVisible);
+            AssertNatRuleSectionsVisibility(customDialogEditor, expectedVisible: true);
+
+            dialogEditorVm.NewRuleDescription = "Corp API";
+            dialogEditorVm.NewRuleRemotePrefix = "10.10.0.0/16";
+            dialogEditorVm.SelectedNewRuleProtocol = dialogEditorVm.ProtocolOptions.Single(p => p.Value == "TCP");
+            dialogEditorVm.NewRuleRemotePorts = "443";
+            dialogEditorVm.AddWhitelistRuleCommand.Execute(null);
+
+            dialogEditorVm.NewRuleDescription = "Internal DNS";
+            dialogEditorVm.NewRuleRemotePrefix = "10.10.0.53/32";
+            dialogEditorVm.SelectedNewRuleProtocol = dialogEditorVm.ProtocolOptions.Single(p => p.Value == "UDP");
+            dialogEditorVm.NewRuleRemotePorts = "53";
+            dialogEditorVm.AddWhitelistRuleCommand.Execute(null);
+
+            dialogEditorVm.NewPortProtocol = "TCP";
+            dialogEditorVm.NewInternalPortText = "8080";
+            dialogEditorVm.NewExternalPortText = "18080";
+            dialogEditorVm.AddPortMappingCommand.Execute(null);
+
+            dialogEditorVm.NewPortProtocol = "UDP";
+            dialogEditorVm.NewInternalPortText = "5353";
+            dialogEditorVm.NewExternalPortText = "15353";
+            dialogEditorVm.AddPortMappingCommand.Execute(null);
+
+            viewModel.CustomNetworkDialog.ApplyCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.False(viewModel.IsCustomNetworkDialogOpen);
+            Assert.Equal(NetworkIsolationMode.StandardNat, viewModel.SelectedNetworkMode);
+            Assert.Equal($"{Loc.Instance.HomePrefCustomNet} ({Loc.Instance.HomeCustomNetSummaryNat})", viewModel.HomeCustomNetworkButtonLabel);
+
+            // Re-opening restores the full multi-rule Custom NAT profile cleanly.
+            await viewModel.SetNetworkCustomCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.Equal(NetworkIsolationMode.StandardNat, dialogEditorVm.SelectedMode);
+            Assert.Equal(2, dialogEditorVm.WhitelistRules.Count);
+            Assert.Contains(dialogEditorVm.WhitelistRules, r => r.Description == "Corp API" && r.RemoteAddressPrefix == "10.10.0.0/16" && r.RemotePorts == "443");
+            Assert.Contains(dialogEditorVm.WhitelistRules, r => r.Description == "Internal DNS" && r.RemoteAddressPrefix == "10.10.0.53/32" && r.RemotePorts == "53");
+            Assert.Equal(2, dialogEditorVm.PortMappings.Count);
+            Assert.Contains(dialogEditorVm.PortMappings, m => m.Rule is { Protocol: "TCP", InternalPort: 8080, ExternalPort: 18080 });
+            Assert.Contains(dialogEditorVm.PortMappings, m => m.Rule is { Protocol: "UDP", InternalPort: 5353, ExternalPort: 15353 });
+            viewModel.CustomNetworkDialog.CancelCommand.Execute(null);
+            PumpUi(window);
         }
         finally
         {
             window.AllowExit = true;
             window.Close();
         }
+    }
+
+    [AvaloniaFact]
+    public async Task UnifiedWizardNetworkEditorPersistsAllModesAndLaunchSurfacesVpnStartupWarningToast()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        var onlineWg0 = new HostVpnAdapterInfo(
+            Id: "{11111111-1111-1111-1111-111111111111}",
+            Name: "wg0",
+            Description: "WireGuard Tunnel",
+            IsUp: true,
+            IsLikelyVpn: true,
+            HasDefaultRoute: true,
+            Ipv4Address: "10.66.0.2");
+        var offlineMeta = new HostVpnAdapterInfo(
+            Id: "{22222222-2222-2222-2222-222222222222}",
+            Name: "Meta",
+            Description: "Clash Meta TUN",
+            IsUp: false,
+            IsLikelyVpn: true,
+            HasDefaultRoute: false);
+
+        var backend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.EnglishLanguageCode))
+        {
+            HostVpnAdapters = [onlineWg0, offlineMeta],
+        };
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            NewSandboxWizardView wizardView = FindSingleDescendant<NewSandboxWizardView>(window);
+            NetworkConfigEditor? wizardNetworkEditor = wizardView.FindControl<NetworkConfigEditor>("WizardNetworkEditor");
+            Assert.NotNull(wizardNetworkEditor);
+
+            ComboBox? wizardVpnCombo = wizardNetworkEditor.FindControl<ComboBox>("VpnAdapterComboBox");
+            TextBlock? wizardVpnStatusText = wizardNetworkEditor.FindControl<TextBlock>("VpnAdapterStatusText");
+            ComboBox? wizardPhysicalCombo = wizardNetworkEditor.FindControl<ComboBox>("PhysicalAdapterComboBox");
+            Assert.NotNull(wizardVpnCombo);
+            Assert.NotNull(wizardVpnStatusText);
+            Assert.NotNull(wizardPhysicalCombo);
+
+            // 1. Wizard Step 2 (`WizardNetworkEditor`): unified 5-mode order, sub-options visibility, and StandardNat persistence.
+            viewModel.OpenNewSandboxWizardCommand.Execute(null);
+            await viewModel.NewSandboxWizard.RefreshAdaptersAsync();
+            viewModel.NewSandboxWizard.Name = "Wizard Custom NAT Lab";
+            viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.NewSandboxWizard.IsStep2);
+            Assert.Equal(
+                ["AirGapped", "InternetOnly", "VpnTunnel", "Transparent", "StandardNat"],
+                GetVisibleNetworkModeOrder(wizardNetworkEditor));
+
+            // Default InternetOnly hides NAT rules and adapter pickers.
+            NetworkConfigEditorViewModel wizardNetVm = viewModel.NewSandboxWizard.NetworkEditor;
+            Assert.True(wizardNetVm.IsInternetOnlySelected);
+            Assert.False(wizardVpnCombo.IsEffectivelyVisible);
+            Assert.False(wizardVpnStatusText.IsEffectivelyVisible);
+            Assert.False(wizardPhysicalCombo.IsEffectivelyVisible);
+            AssertNatRuleSectionsVisibility(wizardNetworkEditor, expectedVisible: false);
+
+            // StandardNat reveals Whitelist Rules + Port Forwarding and persists both on submit.
+            wizardNetVm.SelectModeCommand.Execute("StandardNat");
+            PumpUi(window);
+            Assert.True(wizardNetVm.IsStandardNatSelected);
+            Assert.False(wizardVpnCombo.IsEffectivelyVisible);
+            Assert.False(wizardPhysicalCombo.IsEffectivelyVisible);
+            AssertNatRuleSectionsVisibility(wizardNetworkEditor, expectedVisible: true);
+
+            wizardNetVm.NewRuleDescription = "Artifact Mirror";
+            wizardNetVm.NewRuleRemotePrefix = "10.42.0.0/24";
+            wizardNetVm.SelectedNewRuleProtocol = wizardNetVm.ProtocolOptions.Single(p => p.Value == "TCP");
+            wizardNetVm.NewRuleRemotePorts = "443,8443";
+            wizardNetVm.AddWhitelistRuleCommand.Execute(null);
+
+            wizardNetVm.NewPortProtocol = "TCP";
+            wizardNetVm.NewInternalPortText = "3000";
+            wizardNetVm.NewExternalPortText = "13000";
+            wizardNetVm.AddPortMappingCommand.Execute(null);
+
+            viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
+            await viewModel.NewSandboxWizard.CreateOnlyCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            SandboxProfile savedNatProfile = Assert.Single(backend.PersistedSandboxes, s => s.Name == "Wizard Custom NAT Lab");
+            Assert.Equal(NetworkIsolationMode.StandardNat, savedNatProfile.Network.Mode);
+            NetworkWhitelistRule savedNatRule = Assert.Single(savedNatProfile.Network.WhitelistRules!);
+            Assert.Equal("Artifact Mirror", savedNatRule.Description);
+            Assert.Equal("10.42.0.0/24", savedNatRule.RemoteAddressPrefix);
+            Assert.Equal("TCP", savedNatRule.Protocol);
+            Assert.Equal("443,8443", savedNatRule.RemotePorts);
+            PortMappingRule savedNatPort = Assert.Single(savedNatProfile.Network.PortMappings!);
+            Assert.Equal(new PortMappingRule("TCP", 3000, 13000), savedNatPort);
+
+            // 2. Wizard Step 2: Transparent reveals PhysicalAdapterComboBox and persists ExternalAdapterName.
+            viewModel.OpenNewSandboxWizardCommand.Execute(null);
+            await viewModel.NewSandboxWizard.RefreshAdaptersAsync();
+            viewModel.NewSandboxWizard.Name = "Wizard Bridge Lab";
+            viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
+            wizardNetVm.SelectModeCommand.Execute("Transparent");
+            PumpUi(window);
+
+            Assert.True(wizardNetVm.IsTransparentSelected);
+            Assert.True(wizardPhysicalCombo.IsEffectivelyVisible);
+            Assert.False(wizardVpnCombo.IsEffectivelyVisible);
+            AssertNatRuleSectionsVisibility(wizardNetworkEditor, expectedVisible: false);
+
+            AdapterOptionItem ethernetOption = Assert.Single(
+                wizardNetVm.HostAdapters,
+                a => string.Equals(a.AdapterName, "Ethernet", StringComparison.Ordinal));
+            wizardNetVm.SelectedPhysicalAdapter = ethernetOption;
+
+            viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
+            await viewModel.NewSandboxWizard.CreateOnlyCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            SandboxProfile savedBridgeProfile = Assert.Single(backend.PersistedSandboxes, s => s.Name == "Wizard Bridge Lab");
+            Assert.Equal(NetworkIsolationMode.Transparent, savedBridgeProfile.Network.Mode);
+            Assert.Equal("Ethernet", savedBridgeProfile.Network.ExternalAdapterName);
+
+            // 3. Wizard Step 2: VpnTunnel reveals VpnAdapterComboBox + VpnAdapterStatusText and persists VpnAdapterId/Name.
+            viewModel.OpenNewSandboxWizardCommand.Execute(null);
+            await viewModel.NewSandboxWizard.RefreshAdaptersAsync();
+            viewModel.NewSandboxWizard.Name = "Wizard VPN Lab";
+            viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
+            wizardNetVm.SelectModeCommand.Execute("VpnTunnel");
+            PumpUi(window);
+
+            Assert.True(wizardNetVm.IsVpnTunnelSelected);
+            Assert.True(wizardVpnCombo.IsEffectivelyVisible);
+            Assert.True(wizardVpnStatusText.IsEffectivelyVisible);
+            Assert.False(wizardPhysicalCombo.IsEffectivelyVisible);
+            AssertNatRuleSectionsVisibility(wizardNetworkEditor, expectedVisible: false);
+            Assert.Equal("Connected — 10.66.0.2", wizardVpnStatusText.Text);
+
+            VpnAdapterOptionItem wizardWg0 = Assert.Single(wizardNetVm.HostVpnAdapters, a => a.Id == onlineWg0.Id);
+            wizardNetVm.SelectedVpnAdapter = wizardWg0;
+
+            viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
+            await viewModel.NewSandboxWizard.CreateOnlyCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            SandboxProfile savedVpnProfile = Assert.Single(backend.PersistedSandboxes, s => s.Name == "Wizard VPN Lab");
+            Assert.Equal(NetworkIsolationMode.VpnTunnel, savedVpnProfile.Network.Mode);
+            Assert.Equal(onlineWg0.Id, savedVpnProfile.Network.VpnAdapterId);
+            Assert.Equal("wg0", savedVpnProfile.Network.VpnAdapterName);
+
+            // 4. LaunchSandbox WarningMessage surfaces a Warning toast; null WarningMessage emits no warning toast.
+            const string ExpectedVpnWarning = "VPN \"wg0\" is unavailable — sandbox network is blocked until it reconnects.";
+            backend.LaunchWarningMessage = ExpectedVpnWarning;
+            viewModel.Notifications.Clear();
+
+            viewModel.Sandboxes.SelectSandboxById(savedVpnProfile.Id);
+            await viewModel.Sandboxes.LaunchSelectedCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            NotificationToastItem warningToast = Assert.Single(
+                viewModel.Notifications,
+                t => t.Severity == ToastSeverity.Warning);
+            Assert.True(warningToast.IsWarning);
+            Assert.Equal(Loc.Instance.NetworkVpnWarningTitle, warningToast.Title);
+            Assert.Equal(ExpectedVpnWarning, warningToast.Body);
+
+            backend.LaunchWarningMessage = null;
+            viewModel.Notifications.Clear();
+
+            await viewModel.Sandboxes.LaunchSelectedCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.DoesNotContain(viewModel.Notifications, t => t.Severity == ToastSeverity.Warning);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    private static string[] GetVisibleNetworkModeOrder(NetworkConfigEditor editor)
+    {
+        return editor.GetVisualDescendants()
+            .OfType<Button>()
+            .Where(static b => b.IsEffectivelyVisible && b.Classes.Contains("ChoiceCard"))
+            .Select(static b => (string)b.CommandParameter!)
+            .ToArray();
+    }
+
+    private static void AssertNatRuleSectionsVisibility(NetworkConfigEditor editor, bool expectedVisible)
+    {
+        bool whitelistVisible = editor.GetVisualDescendants()
+            .OfType<TextBlock>()
+            .Any(static tb => tb.IsEffectivelyVisible
+                && string.Equals(tb.Text, Loc.Instance.NetworkWhitelistSectionTitle, StringComparison.Ordinal));
+        bool portForwardingVisible = editor.GetVisualDescendants()
+            .OfType<TextBlock>()
+            .Any(static tb => tb.IsEffectivelyVisible
+                && string.Equals(tb.Text, Loc.Instance.NetworkPortMappingsSectionTitle, StringComparison.Ordinal));
+
+        Assert.Equal(expectedVisible, whitelistVisible);
+        Assert.Equal(expectedVisible, portForwardingVisible);
     }
 
     [Fact]

@@ -51,6 +51,7 @@
           <SolidColorBrush x:Key="ToggleKnobBrush" Color="#FFFFFF" />
           <SolidColorBrush x:Key="ToastBgBrush" Color="#FFFFFF" />
           <SolidColorBrush x:Key="ToastBorderBrush" Color="#570066CC" />
+          <SolidColorBrush x:Key="ToastWarningBorderBrush" Color="#66D97706" />
           <SolidColorBrush x:Key="ToastErrorBorderBrush" Color="#61DC2626" />
           <BoxShadows x:Key="ToastShadow">0 10 28 -4 #2E0F172A, 0 2 8 0 #180F172A</BoxShadows>
           <BoxShadows x:Key="DrawerShadow">-8 0 24 -8 #1C0F172A</BoxShadows>
@@ -106,6 +107,7 @@
           <SolidColorBrush x:Key="ToggleKnobBrush" Color="#FFFFFF" />
           <SolidColorBrush x:Key="ToastBgBrush" Color="#FFFFFF" />
           <SolidColorBrush x:Key="ToastBorderBrush" Color="#570066CC" />
+          <SolidColorBrush x:Key="ToastWarningBorderBrush" Color="#66D97706" />
           <SolidColorBrush x:Key="ToastErrorBorderBrush" Color="#61DC2626" />
           <BoxShadows x:Key="ToastShadow">0 10 28 -4 #2E0F172A, 0 2 8 0 #180F172A</BoxShadows>
           <BoxShadows x:Key="DrawerShadow">-8 0 24 -8 #1C0F172A</BoxShadows>
@@ -162,6 +164,7 @@
           <SolidColorBrush x:Key="ToggleKnobBrush" Color="#FFFFFF" />
           <SolidColorBrush x:Key="ToastBgBrush" Color="#252830" />
           <SolidColorBrush x:Key="ToastBorderBrush" Color="#7A4B9EFF" />
+          <SolidColorBrush x:Key="ToastWarningBorderBrush" Color="#85F59E0B" />
           <SolidColorBrush x:Key="ToastErrorBorderBrush" Color="#85EF4444" />
           <BoxShadows x:Key="ToastShadow">0 14 34 -4 #CC000000, 0 4 12 0 #8F000000</BoxShadows>
           <BoxShadows x:Key="DrawerShadow">-10 0 28 -8 #7A000000</BoxShadows>
@@ -1169,6 +1172,9 @@
   </Style>
   <Style Selector="Border.ToastCard.Info">
     <Setter Property="BorderBrush" Value="{DynamicResource ToastBorderBrush}" />
+  </Style>
+  <Style Selector="Border.ToastCard.Warning">
+    <Setter Property="BorderBrush" Value="{DynamicResource ToastWarningBorderBrush}" />
   </Style>
   <Style Selector="Border.ToastCard.Error">
     <Setter Property="BorderBrush" Value="{DynamicResource ToastErrorBorderBrush}" />

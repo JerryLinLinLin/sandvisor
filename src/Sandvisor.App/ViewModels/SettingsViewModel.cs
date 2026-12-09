@@ -893,7 +893,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         if (RequestOpenCustomNetworkDialog is not null)
         {
-            await RequestOpenCustomNetworkDialog.Invoke(DefaultCustomNetworkProfile);
+            NetworkProfileConfig? initial = DefaultCustomNetworkProfile
+                ?? (IsDefaultNetNat ? new NetworkProfileConfig(DefaultNetworkMode) : null);
+            await RequestOpenCustomNetworkDialog.Invoke(initial);
         }
     }
 
@@ -926,7 +928,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         if (RequestOpenTemplateCustomNetworkDialog is not null)
         {
-            await RequestOpenTemplateCustomNetworkDialog.Invoke(TemplateCustomNetworkProfile);
+            NetworkProfileConfig? initial = TemplateCustomNetworkProfile
+                ?? (IsTemplateNetNat ? new NetworkProfileConfig(TemplateNetworkMode) : null);
+            await RequestOpenTemplateCustomNetworkDialog.Invoke(initial);
         }
     }
 

@@ -7,7 +7,7 @@
 # Sandvisor
 
 <p>
-  輕量級的 Windows 11 硬體隔離桌面沙盒，數秒啟動、低資源佔用，應用程式以原生視窗直接呈現於桌面，並內建即時行為監視。
+  硬體隔離的 Windows 11 桌面沙盒，數秒啟動，應用程式以原生視窗直接呈現於桌面，並內建即時行為監視。
 </p>
 
 <p>
@@ -42,8 +42,8 @@
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-quick-launch-dark.png">
         <img src="docs/images/feature-quick-launch-light.png" alt="Sandvisor 拖曳快速啟動與帶彩色隔離邊框的原生桌面視窗">
       </picture>
-      <p><strong>輕量低開銷，硬體隔離數秒啟動</strong></p>
-      <p>將任意應用程式、安裝程式、壓縮檔、文件或資料夾拖曳進 Sandvisor（或透過檔案總管右鍵選單開啟），即可在獨立的 Windows 11 虛擬機器中執行，不需在本機安裝核心驅動程式。整體設計輕量精簡、支援閒置記憶體自動回收且背景幾乎不佔資源，數秒內即可就緒；沙盒內的軟體與 UAC 權限提示會以帶彩色邊框的原生視窗直接顯示在桌面上，關閉後自動清除所有變更。</p>
+      <p><strong>完整的 Windows 環境與硬體級隔離</strong></p>
+      <p>將任意應用程式、安裝程式、壓縮檔、文件或資料夾拖曳進 Sandvisor（或透過檔案總管右鍵選單開啟），即可在獨立的 Windows 11 硬體虛擬化環境中執行，無需在本機安裝任何驅動程式。每個沙盒都是完整的 Windows 系統，同時支援使用者模式應用程式與核心模式元件，可安全測試安裝程式、系統服務與核心驅動程式。沙盒數秒即可啟動且背景開銷低，軟體與 UAC 權限提示會以帶彩色邊框的原生視窗直接顯示在桌面上，關閉後自動清除所有變更。</p>
     </td>
     <td width="50%" valign="top">
       <picture>
@@ -60,16 +60,16 @@
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-network-isolation-dark.png">
         <img src="docs/images/feature-network-isolation-light.png" alt="Sandvisor 單一沙盒網路隔離模式與即時設定面板">
       </picture>
-      <p><strong>彈性的網路與資料隔離</strong></p>
-      <p>可為每個沙盒分別選擇完全斷網、僅連外網（封鎖對本機與區域網路的存取）、自訂 NAT 規則或橋接模式。共用資料夾與剪貼簿原則皆可獨立控制，網路規則、視窗邊框色彩與行為監視開關均支援於執行中即時調整，無需重新啟動沙盒。</p>
+      <p><strong>彈性的網路、VPN 與資料隔離</strong></p>
+      <p>可為每個沙盒分別選擇完全斷網、僅連外網（封鎖對本機與區域網路的存取）、自訂 NAT 規則或橋接模式。您也可以指定本機的 VPN 虛擬網路卡（如 WireGuard、Clash/Mihomo TUN、Tailscale、OpenVPN 或企業 VPN），讓沙盒的所有流量經由該 VPN 轉發，支援執行中即時連線、切換或中斷，並在 VPN 斷線時自動封鎖流量。共用資料夾、剪貼簿原則、視窗邊框色彩與行為監視皆可獨立控制，並於執行中即時調整，無需重新啟動沙盒。</p>
     </td>
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-templates-dark.png">
         <img src="docs/images/feature-templates-light.png" alt="Sandvisor 可重複使用的軟體範本與快照管理">
       </picture>
-      <p><strong>輕量軟體範本與一鍵快照</strong></p>
-      <p>只需匯入一次 Windows 11 ISO，即可共用同一份基礎磁碟建立輕量的軟體範本，只記錄增量變更而不重複佔用完整系統空間。臨時檢查可使用關閉即自動清除的一次性沙盒，長期作業則可建立持久沙盒，支援休眠與一鍵快照，隨時還原至先前狀態。</p>
+      <p><strong>高度可自訂，支援快照與狀態保存</strong></p>
+      <p>只需匯入一次 Windows 11 ISO，即可共用同一份基礎磁碟建立可重複使用的軟體範本，僅儲存增量變更。每個沙盒的網路、裝置、共用資料夾以及 CPU 與記憶體等運算配置皆可獨立自訂。臨時檢查可使用關閉即自動清除的一次性沙盒，長期作業則可建立持久沙盒，隨時保存快照與休眠狀態，一鍵還原或從上次中斷處繼續工作。</p>
     </td>
   </tr>
 </table>
@@ -78,20 +78,23 @@
 
 | 功能特性 | Sandvisor | Windows Sandbox | Sandboxie-Plus | 傳統虛擬機（Hyper-V / VMware） |
 | :--- | :---: | :---: | :---: | :---: |
-| 硬體級隔離（無需本機核心驅動程式） | ✅ | ✅ | ❌ | ✅ |
-| 輕量低開銷，數秒內啟動 | ✅ | ⚠️¹ | ✅ | ❌ |
-| 原生視窗直接呈現於桌面 | ✅ | ❌ | ✅ | ⚠️² |
-| 自動清除與支援快照的持久工作區 | ✅ | ❌ | ⚠️³ | ✅ |
+| 硬體級隔離與安全性 | ✅ | ✅ | ❌ | ✅ |
+| 完整 Windows 環境與核心驅動程式支援 | ✅ | ⚠️¹ | ❌ | ✅ |
+| 數秒啟動 | ✅ | ⚠️² | ✅ | ❌ |
+| 原生視窗直接呈現於桌面 | ✅ | ❌ | ✅ | ⚠️³ |
 | 內建行為監視與關聯圖 | ✅ | ❌ | ❌ | ❌ |
-| 一鍵切換斷網 / 僅連外網 / 自訂網路 | ✅ | ⚠️⁴ | ⚠️⁵ | ✅ |
-| 輕量可重複使用的軟體範本 | ✅ | ❌ | ❌ | ⚠️⁶ |
+| 斷網 / 僅連外網 / 自訂網路隔離 | ✅ | ⚠️⁴ | ⚠️⁵ | ✅ |
+| 指定本機 VPN 網路卡轉發與斷線封鎖 | ✅ | ❌ | ⚠️⁶ | ❌ |
+| 高度可自訂（範本、快照與狀態保存） | ✅ | ❌ | ⚠️⁷ | ⚠️⁸ |
 
-¹ Windows Sandbox 每次都必須重新啟動系統，通常需要 5 至 15 秒。<br>
-² 傳統虛擬機預設在獨立桌面視窗中顯示，若要以個別應用程式視窗呈現，需額外安裝整合工具並手動設定。<br>
-³ Sandboxie-Plus 支援自動清除與持久沙盒，但不提供磁碟快照與休眠功能。<br>
+¹ Windows Sandbox 使用精簡版系統映像檔且重新啟動即清除狀態，需要重新啟動才能生效的驅動程式或安裝程式無法完成。<br>
+² Windows Sandbox 每次都必須重新啟動系統，通常需要 5 至 15 秒。<br>
+³ 傳統虛擬機預設在獨立桌面視窗中顯示，若要以個別應用程式視窗呈現，需額外安裝整合工具並手動設定。<br>
 ⁴ Windows Sandbox 僅提供網路開關，無法在連線至網際網路的同時隔離本機與區域網路。<br>
 ⁵ Sandboxie-Plus 透過本機網路上的個別沙盒防火牆規則過濾連線，未建立獨立的虛擬網路。<br>
-⁶ 傳統虛擬機支援連結複製，但需要手動建立基礎映像檔並自行維護。
+⁶ Sandboxie-Plus 僅在應用程式層將沙盒繫結至指定網路卡，繞過一般系統網路介面的程式仍可能逸出。<br>
+⁷ Sandboxie-Plus 支援個別沙盒設定與持久沙盒，但不提供可重複使用的系統範本、磁碟快照與狀態保存。<br>
+⁸ 傳統虛擬機支援快照、狀態保存與自訂硬體配置，但可重複使用的範本需要手動建立基礎映像檔並自行維護。
 
 ## 系統需求
 
@@ -105,12 +108,9 @@
 
 ## 快速開始
 
-1. 前往 [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest) 下載 `Sandvisor-Setup-<version>-win-x64.exe` 與 `SHA256SUMS.txt`，安裝前先核對 SHA-256 雜湊值。
-2. 執行輕量獨立的安裝程式，無需預先安裝 .NET 執行階段或額外虛擬機管理工具。
-3. 依照三步驟初次設定精靈完成準備：
-   - 匯入一份官方 Windows 11 專業版、企業版或教育版 x64 ISO，建立共用的基礎系統映像檔。
-   - 等待左下角狀態列的背景預熱顯示為就緒。
-   - 將任意應用程式、安裝程式、壓縮檔、文件或資料夾拖曳進 Sandvisor，或在檔案總管按右鍵選擇於沙盒中執行。
+1. 前往 [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest) 下載最新版安裝程式。
+2. 執行安裝程式（`Sandvisor-Setup-<version>-win-x64.exe`）。
+3. 依照內建的初次設定精靈匯入 Windows 11 ISO，即可開始使用沙盒。
 
 ## 相關文件
 

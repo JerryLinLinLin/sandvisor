@@ -378,11 +378,13 @@
         <DataTemplate x:DataType="vm:NotificationToastItem">
           <Border Classes="ToastCard"
                   Classes.Info="{Binding IsInfo}"
+                  Classes.Warning="{Binding IsWarning}"
                   Classes.Error="{Binding IsError}">
             <Grid ColumnDefinitions="Auto,*,Auto">
               <Ellipse Grid.Column="0"
                        Classes="StatusDot"
                        Classes.Blue="{Binding IsInfo}"
+                       Classes.Warn="{Binding IsWarning}"
                        Classes.Danger="{Binding IsError}"
                        VerticalAlignment="Top"
                        Margin="0,5,10,0" />
@@ -421,11 +423,12 @@
             Padding="20">
       <views:NewSandboxWizardView Classes="ModalCard"
                                   DataContext="{Binding NewSandboxWizard}"
-                                  HorizontalAlignment="Center"
+                                  HorizontalAlignment="Stretch"
+                                  MaxWidth="600"
                                   VerticalAlignment="Center" />
     </Border>
 
-    <!-- OVERLAY 2B: HOME CUSTOM NETWORK CONFIGURATION DIALOG -->
+    <!-- OVERLAY 2B: CUSTOM NETWORK CONFIGURATION DIALOG (Home & Settings Defaults) -->
     <Border x:Name="CustomNetworkBackdrop"
             Classes="ModalBackdrop"
             Background="{DynamicResource MaskBgBrush}"
@@ -433,184 +436,64 @@
             ZIndex="85"
             Padding="20">
       <Border Classes="ModalCard"
-              Width="450"
-              MaxWidth="480"
-              HorizontalAlignment="Center"
+              HorizontalAlignment="Stretch"
+              MaxWidth="620"
               VerticalAlignment="Center"
               CornerRadius="12"
               Background="{DynamicResource MainBgBrush}"
               BorderBrush="{DynamicResource PopBorderBrush}"
               BorderThickness="1"
               BoxShadow="0 16 40 -8 #380F172A"
-              Padding="22,20,22,18"
+              ClipToBounds="True"
               DataContext="{Binding CustomNetworkDialog}"
               x:DataType="vm:CustomNetworkDialogViewModel">
-        <StackPanel Spacing="14">
-          <StackPanel Spacing="4">
-            <TextBlock Text="{Binding HomeCustomNetTitle, Source={x:Static loc:Loc.Instance}}"
-                       FontSize="15.5"
-                       FontWeight="SemiBold" />
-            <TextBlock Text="{Binding HomeCustomNetSubtitle, Source={x:Static loc:Loc.Instance}}"
-                       FontSize="12.5"
-                       Foreground="{DynamicResource InkSecondaryBrush}"
-                       TextWrapping="Wrap" />
-          </StackPanel>
-
-          <!-- Mode Cards: Custom NAT, Local Network Bridge, VPN Tunnel -->
-          <StackPanel Spacing="6">
-            <TextBlock Text="{Binding HomeCustomNetModeLabel, Source={x:Static loc:Loc.Instance}}"
-                       FontSize="12"
-                       FontWeight="Medium"
-                       Foreground="{DynamicResource InkSecondaryBrush}" />
-            <Grid RowDefinitions="Auto,10,Auto" ColumnDefinitions="*,10,*">
-              <Button Grid.Row="0" Grid.Column="0"
-                      Classes="ChoiceCard"
-                      Classes.Selected="{Binding IsNatSelected}"
-                      Command="{Binding SelectNatCommand}">
-                <StackPanel Spacing="4">
-                  <TextBlock Text="{Binding HomeCustomNetNatOption, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="13"
-                             FontWeight="SemiBold" />
-                  <TextBlock Text="{Binding HomeCustomNetNatDesc, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="11.5"
-                             Foreground="{DynamicResource InkSecondaryBrush}"
-                             TextWrapping="Wrap" />
-                </StackPanel>
-              </Button>
-
-              <Button Grid.Row="0" Grid.Column="2"
-                      Classes="ChoiceCard"
-                      Classes.Selected="{Binding IsBridgeSelected}"
-                      Command="{Binding SelectBridgeCommand}">
-                <StackPanel Spacing="4">
-                  <TextBlock Text="{Binding HomeCustomNetBridgeOption, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="13"
-                             FontWeight="SemiBold" />
-                  <TextBlock Text="{Binding HomeCustomNetBridgeDesc, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="11.5"
-                             Foreground="{DynamicResource InkSecondaryBrush}"
-                             TextWrapping="Wrap" />
-                </StackPanel>
-              </Button>
-
-              <Button x:Name="CustomNetVpnOptionCard"
-                      Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="3"
-                      Classes="ChoiceCard"
-                      Classes.Selected="{Binding IsVpnSelected}"
-                      Command="{Binding SelectVpnCommand}">
-                <StackPanel Spacing="4">
-                  <TextBlock Text="{Binding HomeCustomNetVpnOption, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="13"
-                             FontWeight="SemiBold" />
-                  <TextBlock Text="{Binding HomeCustomNetVpnDesc, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="11.5"
-                             Foreground="{DynamicResource InkSecondaryBrush}"
-                             TextWrapping="Wrap" />
-                </StackPanel>
-              </Button>
-            </Grid>
-          </StackPanel>
-
-          <!-- Physical Adapter Dropdown (Transparent Bridge Mode Only) -->
-          <StackPanel Spacing="6" IsVisible="{Binding IsBridgeSelected}">
-            <TextBlock Text="{Binding HomeCustomNetAdapterLabel, Source={x:Static loc:Loc.Instance}}"
-                       FontSize="12"
-                       FontWeight="Medium"
-                       Foreground="{DynamicResource InkSecondaryBrush}" />
-            <ComboBox Classes="SelectField"
-                      HorizontalAlignment="Stretch"
-                      ItemsSource="{Binding HostAdapters}"
-                      SelectedItem="{Binding SelectedAdapter}">
-              <ComboBox.ItemTemplate>
-                <DataTemplate x:DataType="vm:AdapterOptionItem">
-                  <TextBlock Text="{Binding Label}" />
-                </DataTemplate>
-              </ComboBox.ItemTemplate>
-            </ComboBox>
-          </StackPanel>
-
-          <!-- Host VPN Adapter Picker (VPN Tunnel Mode Only) -->
-          <StackPanel Spacing="6" IsVisible="{Binding IsVpnSelected}">
-            <StackPanel Orientation="Horizontal" Spacing="6">
-              <TextBlock Text="{Binding NetworkVpnAdapterLabel, Source={x:Static loc:Loc.Instance}}"
-                         FontSize="12"
-                         FontWeight="Medium"
+        <Grid RowDefinitions="Auto,*,Auto">
+          <!-- Dialog Header -->
+          <Border Grid.Row="0"
+                  Padding="22,18,22,14"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,0,0,1">
+            <StackPanel Spacing="4">
+              <TextBlock Text="{Binding HomeCustomNetTitle, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="15.5"
+                         FontWeight="SemiBold" />
+              <TextBlock Text="{Binding HomeCustomNetSubtitle, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
                          Foreground="{DynamicResource InkSecondaryBrush}"
-                         VerticalAlignment="Center" />
-              <controls:InfoTip Tip="{Binding TipNetworkVpnTunnel, Source={x:Static loc:Loc.Instance}}" />
+                         TextWrapping="Wrap" />
             </StackPanel>
-            <Grid ColumnDefinitions="*,8,Auto">
-              <Panel Grid.Column="0" VerticalAlignment="Center">
-                <ComboBox x:Name="CustomNetVpnAdapterComboBox"
-                          Classes="SelectField"
-                          HorizontalAlignment="Stretch"
-                          IsVisible="{Binding HasHostVpnAdapters}"
-                          ItemsSource="{Binding HostVpnAdapters}"
-                          SelectedItem="{Binding SelectedVpnAdapter}">
-                  <ComboBox.ItemTemplate>
-                    <DataTemplate x:DataType="vm:VpnAdapterOptionItem">
-                      <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
-                    </DataTemplate>
-                  </ComboBox.ItemTemplate>
-                </ComboBox>
-                <TextBlock Text="{Binding NetworkVpnNoAdaptersFound, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="12.5"
-                           Foreground="{DynamicResource InkMutedBrush}"
-                           VerticalAlignment="Center"
-                           IsVisible="{Binding HasNoHostVpnAdapters}" />
-              </Panel>
-              <Button Grid.Column="2"
-                      Classes="IconBtn Bordered"
-                      Command="{Binding RefreshVpnAdaptersCommand}"
-                      ToolTip.Tip="{Binding NetworkRefreshVpnAdaptersTooltip, Source={x:Static loc:Loc.Instance}}">
-                <controls:SvgIcon Kind="Refresh" IconSize="15" />
-              </Button>
-            </Grid>
+          </Border>
+
+          <!-- Unified Custom Network Editor (Scrollable up to 520px) -->
+          <ScrollViewer Grid.Row="1"
+                        MaxHeight="520"
+                        HorizontalScrollBarVisibility="Disabled"
+                        VerticalScrollBarVisibility="Auto">
+            <Border Padding="22,16,22,18">
+              <controls:NetworkConfigEditor x:Name="CustomDialogNetworkEditor"
+                                            DataContext="{Binding NetworkEditor}" />
+            </Border>
+          </ScrollViewer>
+
+          <!-- Dialog Footer Actions -->
+          <Border Grid.Row="2"
+                  Padding="22,14"
+                  CornerRadius="0,0,11,11"
+                  Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,1,0,0">
             <StackPanel Orientation="Horizontal"
-                        Spacing="7"
-                        VerticalAlignment="Center"
-                        IsVisible="{Binding HasSelectedVpnAdapter}">
-              <Ellipse Classes="StatusDot"
-                       Classes.On="{Binding IsSelectedVpnAdapterUp}"
-                       Classes.Warn="{Binding IsSelectedVpnAdapterOffline}" />
-              <TextBlock Text="{Binding SelectedVpnAdapterStatusText}"
-                         FontSize="12"
-                         Foreground="{DynamicResource InkSecondaryBrush}"
-                         VerticalAlignment="Center" />
+                        HorizontalAlignment="Right"
+                        Spacing="8">
+              <Button Classes="BtnQuiet"
+                      Command="{Binding CancelCommand}"
+                      Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+              <Button Classes="BtnPrimary"
+                      Command="{Binding ApplyCommand}"
+                      Content="{Binding HomeCustomNetApply, Source={x:Static loc:Loc.Instance}}" />
             </StackPanel>
-          </StackPanel>
-
-          <!-- Optional Allowed Host / LAN Endpoint (Standard NAT Only) -->
-          <StackPanel Spacing="6" IsVisible="{Binding IsNatSelected}">
-            <TextBlock Text="{Binding HomeCustomNetDomainsLabel, Source={x:Static loc:Loc.Instance}}"
-                       FontSize="12"
-                       FontWeight="Medium"
-                       Foreground="{DynamicResource InkSecondaryBrush}" />
-            <Grid ColumnDefinitions="*,8,120">
-              <TextBox Grid.Column="0"
-                       Classes="Field"
-                       Text="{Binding WhitelistPrefixText}"
-                       PlaceholderText="{Binding HomeCustomNetDomainsHint, Source={x:Static loc:Loc.Instance}}" />
-              <TextBox Grid.Column="2"
-                       Classes="Field"
-                       Text="{Binding WhitelistPortsText}"
-                       PlaceholderText="{Binding HomeCustomNetPortsHint, Source={x:Static loc:Loc.Instance}}" />
-            </Grid>
-          </StackPanel>
-
-          <!-- Dialog Actions -->
-          <StackPanel Orientation="Horizontal"
-                      HorizontalAlignment="Right"
-                      Spacing="8"
-                      Margin="0,4,0,0">
-            <Button Classes="BtnQuiet"
-                    Command="{Binding CancelCommand}"
-                    Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
-            <Button Classes="BtnPrimary"
-                    Command="{Binding ApplyCommand}"
-                    Content="{Binding HomeCustomNetApply, Source={x:Static loc:Loc.Instance}}" />
-          </StackPanel>
-        </StackPanel>
+          </Border>
+        </Grid>
       </Border>
     </Border>
 

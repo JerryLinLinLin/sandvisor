@@ -11,6 +11,7 @@ using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
@@ -804,6 +805,101 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
         Assert.False(adsResponse.Success);
         Assert.NotNull(adsResponse.ErrorMessage);
         Assert.Contains("Alternate data streams", adsResponse.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void SandboxRuntimeCoordinator_EvaluateVpnAvailabilityWarning_ReturnsExpectedLocalizedWarnings()
+    {
+        static ResolvedHostVpnAdapter CreateAdapter(bool isUp)
+        {
+            return new ResolvedHostVpnAdapter(
+                Id: "{11111111-1111-1111-1111-111111111111}",
+                Name: "wg0",
+                Description: "WireGuard Tunnel",
+                IsUp: isUp,
+                IsLikelyVpn: true,
+                Ipv4InterfaceIndex: 42,
+                Ipv6InterfaceIndex: null,
+                Ipv4Address: IPAddress.Parse("10.66.0.2"),
+                Ipv6Address: null,
+                DnsServersV4: [],
+                DnsServersV6: [],
+                HasIpv4DefaultRoute: isUp,
+                HasIpv6DefaultRoute: false);
+        }
+
+        static ResolvedHostVpnAdapter? ThrowIfCalled(string? adapterId, string? adapterName) =>
+            throw new InvalidOperationException("Non-VPN modes must not probe host VPN adapters.");
+
+        // 1. Non-VPN modes (and null network) never warn and never probe VPN adapters.
+        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(null, ThrowIfCalled));
+        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            ThrowIfCalled));
+        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            ThrowIfCalled));
+        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            new NetworkProfileConfig(NetworkIsolationMode.StandardNat),
+            ThrowIfCalled));
+        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            new NetworkProfileConfig(NetworkIsolationMode.Transparent, ExternalAdapterName: "Ethernet"),
+            ThrowIfCalled));
+
+        var configuredWg0 = new NetworkProfileConfig(
+            Mode: NetworkIsolationMode.VpnTunnel,
+            VpnAdapterId: "{11111111-1111-1111-1111-111111111111}",
+            VpnAdapterName: "wg0");
+        var unconfiguredVpn = new NetworkProfileConfig(Mode: NetworkIsolationMode.VpnTunnel);
+
+        // 2. VpnTunnel with a resolved Up adapter produces no warning.
+        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            configuredWg0,
+            (_, _) => CreateAdapter(isUp: true)));
+
+        // 3. EN localized warnings for unconfigured, missing, and disconnected VPN adapters.
+        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.EnglishLanguageCode))
+        {
+            string? unconfiguredWarning = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+                unconfiguredVpn,
+                ThrowIfCalled);
+            Assert.Equal(SandvisorLocalizer.Get("ServiceWarn.VpnNotConfiguredBlocked"), unconfiguredWarning);
+
+            string? missingWarning = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+                configuredWg0,
+                (_, _) => null);
+            Assert.Equal(SandvisorLocalizer.Format("ServiceWarn.VpnUnavailableBlocked", "wg0"), missingWarning);
+
+            string? downWarning = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+                configuredWg0,
+                (_, _) => CreateAdapter(isUp: false));
+            Assert.Equal(SandvisorLocalizer.Format("ServiceWarn.VpnUnavailableBlocked", "wg0"), downWarning);
+        }
+
+        // 4. ZH localized warnings for unconfigured, missing, and disconnected VPN adapters.
+        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.SimplifiedChineseLanguageCode))
+        {
+            string? unconfiguredZh = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+                unconfiguredVpn,
+                ThrowIfCalled);
+            Assert.NotNull(unconfiguredZh);
+            Assert.Contains("未选择 VPN 网卡", unconfiguredZh, StringComparison.Ordinal);
+            Assert.Equal(SandvisorLocalizer.Get("ServiceWarn.VpnNotConfiguredBlocked"), unconfiguredZh);
+
+            string? missingZh = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+                configuredWg0,
+                (_, _) => null);
+            Assert.NotNull(missingZh);
+            Assert.Contains("VPN「wg0」不可用", missingZh, StringComparison.Ordinal);
+            Assert.Equal(SandvisorLocalizer.Format("ServiceWarn.VpnUnavailableBlocked", "wg0"), missingZh);
+
+            string? downZh = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+                configuredWg0,
+                (_, _) => CreateAdapter(isUp: false));
+            Assert.NotNull(downZh);
+            Assert.Contains("VPN「wg0」不可用", downZh, StringComparison.Ordinal);
+            Assert.Equal(SandvisorLocalizer.Format("ServiceWarn.VpnUnavailableBlocked", "wg0"), downZh);
+        }
     }
 
     [Fact]

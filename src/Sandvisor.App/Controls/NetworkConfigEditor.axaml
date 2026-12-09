@@ -1,0 +1,419 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Controls.NetworkConfigEditor"
+             x:DataType="vm:NetworkConfigEditorViewModel">
+
+  <UserControl.Styles>
+    <Style Selector="controls|SvgIcon.NetworkModeIcon">
+      <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+    </Style>
+    <Style Selector="Button.ChoiceCard.Selected controls|SvgIcon.NetworkModeIcon">
+      <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+  </UserControl.Styles>
+
+  <StackPanel Spacing="0">
+    <!-- Unified Network Mode Cards (5 Modes when IncludeBasicModes=true; 3 Custom Modes when IncludeBasicModes=false) -->
+    <Grid RowDefinitions="Auto,Auto,Auto" ColumnDefinitions="*,8,*">
+      <!-- Row 0 Col 0: Offline (AirGapped) -->
+      <Button x:Name="NetworkModeOfflineCard"
+              Grid.Row="0" Grid.Column="0"
+              Margin="0,0,0,8"
+              IsVisible="{Binding IncludeBasicModes}"
+              Classes="ChoiceCard"
+              Classes.Selected="{Binding IsAirGappedSelected}"
+              IsEnabled="{Binding CanSelectAirGapped}"
+              ToolTip.Tip="{Binding AirGappedDisabledTooltip}"
+              ToolTip.ShowOnDisabled="True"
+              Command="{Binding SelectModeCommand}"
+              CommandParameter="AirGapped">
+        <StackPanel Spacing="3">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding NetworkModeAirGappedTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="13"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center"
+                       Margin="0,0,8,0" />
+            <controls:SvgIcon Grid.Column="1"
+                              Classes="NetworkModeIcon"
+                              Kind="Ban"
+                              IconSize="14"
+                              VerticalAlignment="Center" />
+          </Grid>
+          <TextBlock Text="{Binding NetworkModeAirGappedSub, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     TextWrapping="Wrap" />
+        </StackPanel>
+      </Button>
+
+      <!-- Row 0 Col 2: Internet Only (InternetOnly) -->
+      <Button x:Name="NetworkModeInternetCard"
+              Grid.Row="0" Grid.Column="2"
+              Margin="0,0,0,8"
+              IsVisible="{Binding IncludeBasicModes}"
+              Classes="ChoiceCard"
+              Classes.Selected="{Binding IsInternetOnlySelected}"
+              IsEnabled="{Binding CanSelectInternetOnly}"
+              ToolTip.Tip="{Binding InternetOnlyDisabledTooltip}"
+              ToolTip.ShowOnDisabled="True"
+              Command="{Binding SelectModeCommand}"
+              CommandParameter="InternetOnly">
+        <StackPanel Spacing="3">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding NetworkModeInternetOnlyTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="13"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center"
+                       Margin="0,0,8,0" />
+            <controls:SvgIcon Grid.Column="1"
+                              Classes="NetworkModeIcon"
+                              Kind="Globe"
+                              IconSize="14"
+                              VerticalAlignment="Center" />
+          </Grid>
+          <TextBlock Text="{Binding NetworkModeInternetOnlySub, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     TextWrapping="Wrap" />
+        </StackPanel>
+      </Button>
+
+      <!-- Row 1 Col 0: VPN Tunnel (VpnTunnel) -->
+      <Button x:Name="NetworkModeVpnTunnelCard"
+              Grid.Row="1" Grid.Column="0"
+              Margin="0,0,0,8"
+              Classes="ChoiceCard"
+              Classes.Selected="{Binding IsVpnTunnelSelected}"
+              IsEnabled="{Binding CanSelectVpnTunnel}"
+              ToolTip.Tip="{Binding VpnTunnelDisabledTooltip}"
+              ToolTip.ShowOnDisabled="True"
+              Command="{Binding SelectModeCommand}"
+              CommandParameter="VpnTunnel">
+        <StackPanel Spacing="3">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding NetworkModeVpnTunnelTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="13"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center"
+                       Margin="0,0,8,0" />
+            <controls:SvgIcon Grid.Column="1"
+                              Classes="NetworkModeIcon"
+                              Kind="Lock"
+                              IconSize="14"
+                              VerticalAlignment="Center" />
+          </Grid>
+          <TextBlock Text="{Binding NetworkModeVpnTunnelSub, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     TextWrapping="Wrap" />
+        </StackPanel>
+      </Button>
+
+      <!-- Row 1 Col 2: Local Network Bridge (Transparent) -->
+      <Button x:Name="NetworkModeBridgeCard"
+              Grid.Row="1" Grid.Column="2"
+              Margin="0,0,0,8"
+              Classes="ChoiceCard"
+              Classes.Selected="{Binding IsTransparentSelected}"
+              IsEnabled="{Binding CanSelectTransparent}"
+              ToolTip.Tip="{Binding TransparentDisabledTooltip}"
+              ToolTip.ShowOnDisabled="True"
+              Command="{Binding SelectModeCommand}"
+              CommandParameter="Transparent">
+        <StackPanel Spacing="3">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding NetworkModeTransparentTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="13"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center"
+                       Margin="0,0,8,0" />
+            <controls:SvgIcon Grid.Column="1"
+                              Classes="NetworkModeIcon"
+                              Kind="Network"
+                              IconSize="14"
+                              VerticalAlignment="Center" />
+          </Grid>
+          <TextBlock Text="{Binding NetworkModeTransparentSub, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     TextWrapping="Wrap" />
+        </StackPanel>
+      </Button>
+
+      <!-- Row 2 Col 0..2: Custom NAT (StandardNat) -->
+      <Button x:Name="NetworkModeCustomNatCard"
+              Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="3"
+              Classes="ChoiceCard"
+              Classes.Selected="{Binding IsStandardNatSelected}"
+              IsEnabled="{Binding CanSelectStandardNat}"
+              ToolTip.Tip="{Binding StandardNatDisabledTooltip}"
+              ToolTip.ShowOnDisabled="True"
+              Command="{Binding SelectModeCommand}"
+              CommandParameter="StandardNat">
+        <StackPanel Spacing="3">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding NetworkModeStandardNatTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="13"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center"
+                       Margin="0,0,8,0" />
+            <controls:SvgIcon Grid.Column="1"
+                              Classes="NetworkModeIcon"
+                              Kind="Sliders"
+                              IconSize="14"
+                              VerticalAlignment="Center" />
+          </Grid>
+          <TextBlock Text="{Binding NetworkModeStandardNatSub, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     TextWrapping="Wrap" />
+        </StackPanel>
+      </Button>
+    </Grid>
+
+    <!-- Sub-Options: VPN Tunnel (Host VPN Adapter Picker + Quiet Status Row) -->
+    <StackPanel IsVisible="{Binding IsVpnTunnelSelected}" Spacing="8" Margin="0,14,0,0">
+      <StackPanel Orientation="Horizontal" Spacing="6" Margin="2,0,2,0">
+        <TextBlock Classes="SecTitle"
+                   Text="{Binding NetworkVpnAdapterLabel, Source={x:Static loc:Loc.Instance}}"
+                   VerticalAlignment="Center" />
+        <controls:InfoTip Tip="{Binding TipNetworkVpnTunnel, Source={x:Static loc:Loc.Instance}}" />
+      </StackPanel>
+
+      <Grid ColumnDefinitions="*,8,Auto">
+        <Panel Grid.Column="0" VerticalAlignment="Center">
+          <ComboBox x:Name="VpnAdapterComboBox"
+                    Classes="SelectField"
+                    HorizontalAlignment="Stretch"
+                    IsVisible="{Binding HasHostVpnAdapters}"
+                    ItemsSource="{Binding HostVpnAdapters}"
+                    SelectedItem="{Binding SelectedVpnAdapter}">
+            <ComboBox.ItemTemplate>
+              <DataTemplate x:DataType="vm:VpnAdapterOptionItem">
+                <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+              </DataTemplate>
+            </ComboBox.ItemTemplate>
+          </ComboBox>
+          <TextBlock Text="{Binding NetworkVpnNoAdaptersFound, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12.5"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     VerticalAlignment="Center"
+                     IsVisible="{Binding HasNoHostVpnAdapters}" />
+        </Panel>
+        <Button Grid.Column="2"
+                Classes="IconBtn Bordered"
+                Command="{Binding RefreshVpnAdaptersCommand}"
+                ToolTip.Tip="{Binding NetworkRefreshVpnAdaptersTooltip, Source={x:Static loc:Loc.Instance}}">
+          <controls:SvgIcon Kind="Refresh" IconSize="15" />
+        </Button>
+      </Grid>
+
+      <StackPanel Orientation="Horizontal"
+                  Spacing="7"
+                  VerticalAlignment="Center"
+                  Margin="2,0,0,0"
+                  IsVisible="{Binding HasSelectedVpnAdapter}">
+        <Ellipse Classes="StatusDot"
+                 Classes.On="{Binding IsSelectedVpnAdapterUp}"
+                 Classes.Warn="{Binding IsSelectedVpnAdapterOffline}" />
+        <TextBlock x:Name="VpnAdapterStatusText"
+                   Text="{Binding SelectedVpnAdapterStatusText}"
+                   FontSize="12"
+                   Foreground="{DynamicResource InkSecondaryBrush}"
+                   TextWrapping="Wrap"
+                   VerticalAlignment="Center" />
+      </StackPanel>
+    </StackPanel>
+
+    <!-- Sub-Options: Local Network Bridge (Physical Network Adapter Picker) -->
+    <StackPanel IsVisible="{Binding IsTransparentSelected}" Spacing="8" Margin="0,14,0,0">
+      <TextBlock Classes="SecTitle"
+                 Margin="2,0,2,0"
+                 Text="{Binding NetworkExternalAdapterLabel, Source={x:Static loc:Loc.Instance}}" />
+
+      <Grid ColumnDefinitions="*,8,Auto">
+        <ComboBox x:Name="PhysicalAdapterComboBox"
+                  Grid.Column="0"
+                  Classes="SelectField"
+                  HorizontalAlignment="Stretch"
+                  ItemsSource="{Binding HostAdapters}"
+                  SelectedItem="{Binding SelectedPhysicalAdapter}">
+          <ComboBox.ItemTemplate>
+            <DataTemplate x:DataType="vm:AdapterOptionItem">
+              <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+            </DataTemplate>
+          </ComboBox.ItemTemplate>
+        </ComboBox>
+        <Button Grid.Column="2"
+                Classes="IconBtn Bordered"
+                Command="{Binding RefreshPhysicalAdaptersCommand}"
+                ToolTip.Tip="{Binding NetworkRefreshAdaptersTooltip, Source={x:Static loc:Loc.Instance}}">
+          <controls:SvgIcon Kind="Refresh" IconSize="15" />
+        </Button>
+      </Grid>
+    </StackPanel>
+
+    <!-- Sub-Options: Custom NAT Only (Allowed Addresses + Port Forwarding) -->
+    <StackPanel IsVisible="{Binding IsStandardNatSelected}" Spacing="0" Margin="0,14,0,0">
+      <!-- Allowed Addresses -->
+      <StackPanel Orientation="Horizontal" Spacing="6" Margin="2,0,2,8">
+        <TextBlock Classes="SecTitle"
+                   Text="{Binding NetworkWhitelistSectionTitle, Source={x:Static loc:Loc.Instance}}"
+                   VerticalAlignment="Center" />
+        <controls:InfoTip Tip="{Binding TipNetworkWhitelist, Source={x:Static loc:Loc.Instance}}" />
+      </StackPanel>
+
+      <Border Classes="FlatListHeader" IsVisible="{Binding HasWhitelistRules}">
+        <ItemsControl ItemsSource="{Binding WhitelistRules}">
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:WhitelistRuleItemViewModel">
+              <Border Classes="FlatRow Compact">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Grid.Column="0"
+                             Classes="RowName"
+                             Text="{Binding Description}"
+                             TextTrimming="CharacterEllipsis"
+                             Margin="0,0,10,0"
+                             VerticalAlignment="Center" />
+                  <StackPanel Grid.Column="1"
+                              Orientation="Horizontal"
+                              Spacing="12"
+                              VerticalAlignment="Center">
+                    <TextBlock Classes="MonoMeta"
+                               Text="{Binding RemoteAddressPrefix}"
+                               VerticalAlignment="Center" />
+                    <TextBlock Classes="RowMeta" VerticalAlignment="Center">
+                      <Run Text="{Binding ProtocolDisplay}" />
+                      <Run Text=" " />
+                      <Run Text="{Binding RemotePorts}" />
+                    </TextBlock>
+                    <Button Classes="IconBtn Danger"
+                            Command="{Binding $parent[controls:NetworkConfigEditor].((vm:NetworkConfigEditorViewModel)DataContext).RemoveWhitelistRuleCommand}"
+                            CommandParameter="{Binding}"
+                            ToolTip.Tip="{Binding NetworkRemoveRuleTooltip, Source={x:Static loc:Loc.Instance}}">
+                      <controls:SvgIcon Kind="Close" IconSize="14" />
+                    </Button>
+                  </StackPanel>
+                </Grid>
+              </Border>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </Border>
+
+      <Grid ColumnDefinitions="1.1*,8,1*,8,82,8,74,8,Auto" Margin="0,8,0,6">
+        <TextBox Grid.Column="0"
+                 Classes="Field"
+                 PlaceholderText="{Binding NetworkRuleDescPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                 Text="{Binding NewRuleDescription}" />
+        <TextBox Grid.Column="2"
+                 Classes="Field"
+                 PlaceholderText="{Binding NetworkRemotePrefixPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                 Text="{Binding NewRuleRemotePrefix}" />
+        <ComboBox Grid.Column="4"
+                  Classes="SelectField"
+                  ItemsSource="{Binding ProtocolOptions}"
+                  SelectedItem="{Binding SelectedNewRuleProtocol}">
+          <ComboBox.ItemTemplate>
+            <DataTemplate x:DataType="vm:ProtocolOptionItem">
+              <TextBlock Text="{Binding Label}" />
+            </DataTemplate>
+          </ComboBox.ItemTemplate>
+        </ComboBox>
+        <TextBox Grid.Column="6"
+                 Classes="Field"
+                 PlaceholderText="{Binding NetworkRemotePortsPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                 Text="{Binding NewRuleRemotePorts}" />
+        <Button Grid.Column="8"
+                Classes="IconBtn Bordered"
+                Command="{Binding AddWhitelistRuleCommand}"
+                ToolTip.Tip="{Binding NetworkAddRuleTooltip, Source={x:Static loc:Loc.Instance}}">
+          <controls:SvgIcon Kind="Plus" IconSize="15" />
+        </Button>
+      </Grid>
+
+      <!-- Port Forwarding (Supports Temporary-Sandbox Dim & Disabled State) -->
+      <Border Background="Transparent"
+              ToolTip.Tip="{Binding PortForwardingDisabledTooltip}"
+              ToolTip.ShowOnDisabled="True">
+        <StackPanel Spacing="0"
+                    Opacity="{Binding PortForwardingOpacity}"
+                    IsHitTestVisible="{Binding CanEditPortForwarding}">
+          <StackPanel Orientation="Horizontal" Spacing="6" Margin="2,10,2,8">
+            <TextBlock Classes="SecTitle"
+                       Text="{Binding NetworkPortMappingsSectionTitle, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <controls:InfoTip Tip="{Binding TipNetworkPortMappings, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+
+          <Border Classes="FlatListHeader" IsVisible="{Binding HasPortMappings}">
+            <ItemsControl ItemsSource="{Binding PortMappings}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:PortMappingItemViewModel">
+                  <Border Classes="FlatRow Compact">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <TextBlock Grid.Column="0"
+                                 Classes="MonoMeta"
+                                 Text="{Binding MappingDisplay}"
+                                 VerticalAlignment="Center" />
+                      <Button Grid.Column="1"
+                              Classes="IconBtn Danger"
+                              IsEnabled="{Binding $parent[controls:NetworkConfigEditor].((vm:NetworkConfigEditorViewModel)DataContext).CanEditPortForwarding}"
+                              Command="{Binding $parent[controls:NetworkConfigEditor].((vm:NetworkConfigEditorViewModel)DataContext).RemovePortMappingCommand}"
+                              CommandParameter="{Binding}"
+                              ToolTip.Tip="{Binding NetworkRemovePortTooltip, Source={x:Static loc:Loc.Instance}}">
+                        <controls:SvgIcon Kind="Close" IconSize="14" />
+                      </Button>
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Border>
+
+          <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+            <ComboBox Classes="SelectField"
+                      Width="82"
+                      IsEnabled="{Binding CanEditPortForwarding}"
+                      ItemsSource="{Binding PortProtocolOptions}"
+                      SelectedItem="{Binding NewPortProtocol}" />
+            <TextBox Classes="Field"
+                     Width="106"
+                     IsEnabled="{Binding CanEditPortForwarding}"
+                     PlaceholderText="{Binding NetworkGuestPortPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                     Text="{Binding NewInternalPortText}" />
+            <TextBlock Text="→"
+                       FontSize="13"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       VerticalAlignment="Center" />
+            <TextBox Classes="Field"
+                     Width="106"
+                     IsEnabled="{Binding CanEditPortForwarding}"
+                     PlaceholderText="{Binding NetworkHostPortPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                     Text="{Binding NewExternalPortText}" />
+            <Button Classes="IconBtn Bordered"
+                    IsEnabled="{Binding CanEditPortForwarding}"
+                    Command="{Binding AddPortMappingCommand}"
+                    ToolTip.Tip="{Binding NetworkAddPortTooltip, Source={x:Static loc:Loc.Instance}}">
+              <controls:SvgIcon Kind="Plus" IconSize="15" />
+            </Button>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+    </StackPanel>
+  </StackPanel>
+</UserControl>

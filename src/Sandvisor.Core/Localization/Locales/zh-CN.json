@@ -187,6 +187,8 @@
   "ServiceErr.NoExtractableArtifacts": "未找到该沙盒可提取的文件。",
   "ServiceErr.VpnRuntimeMissingOnHost": "未在 Sandvisor.Service 同级目录下找到所需的 VPN 隧道运行组件“{0}”。",
   "ServiceErr.VpnRuntimeCorruptedOnHost": "VPN 隧道运行组件“{0}”未通过 SHA-256 完整性校验。",
+  "ServiceWarn.VpnNotConfiguredBlocked": "未选择 VPN 网卡，沙盒已断网。",
+  "ServiceWarn.VpnUnavailableBlocked": "VPN「{0}」不可用，沙盒已断网，重连后自动恢复。",
   "BuildStep.Preparing": "正在准备构建环境",
   "BuildStep.MountIso": "正在读取 Windows 11 ISO 并校验版本",
   "BuildStep.MountIsoDone": "已校验 Windows 11 ISO 镜像",

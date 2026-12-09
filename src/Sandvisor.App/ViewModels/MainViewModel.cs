@@ -111,11 +111,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         CustomNetworkDialog = new CustomNetworkDialogViewModel(
             OnCustomNetworkDialogApplied,
             CloseCustomNetworkDialog,
+            EnumerateHostPhysicalAdaptersSafeAsync,
             EnumerateHostVpnAdaptersSafeAsync);
 
         NewSandboxWizard = new NewSandboxWizardViewModel(
             CreateSandboxFromWizardAsync,
             CloseWizard,
+            EnumerateHostPhysicalAdaptersSafeAsync,
             EnumerateHostVpnAdaptersSafeAsync);
 
         Onboarding = new OnboardingViewModel(
@@ -677,7 +679,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             await Sandboxes.RefreshSelectedTelemetryAsync(cancellationToken);
         }
 
-        if (IsSandboxesSelected && Sandboxes.IsTabNetwork && Sandboxes.IsEditNetVpnTunnel)
+        if (IsSandboxesSelected && Sandboxes.IsTabNetwork && Sandboxes.NetworkEditor.IsVpnTunnelSelected)
         {
             await Sandboxes.RefreshHostVpnAdaptersAsync(cancellationToken);
         }
@@ -1044,21 +1046,24 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         IReadOnlyList<SoftwareTemplateRecord> templates = _lastState?.Templates ?? [];
         SandvisorGlobalSettings? settings = _lastState?.Settings;
+        NetworkIsolationMode defaultNetworkMode = settings?.DefaultNetworkMode ?? NetworkIsolationMode.InternetOnly;
+        NetworkProfileConfig initialNetwork = settings?.DefaultCustomNetworkProfile is { } customDefault
+            && customDefault.Mode == defaultNetworkMode
+            ? customDefault
+            : new NetworkProfileConfig(defaultNetworkMode);
 
         NewSandboxWizard.Reset(
             templates,
             Sandboxes.Sandboxes.Count,
             settings?.DefaultTemplateId,
             settings?.DefaultLifecycleMode ?? LifecycleMode.Persistent,
-            settings?.DefaultNetworkMode ?? NetworkIsolationMode.InternetOnly,
+            initialNetwork,
             settings?.DefaultBorderAccentHex,
             settings?.DefaultClipboardMode ?? ClipboardMode.Disabled,
-            settings?.EnableBehaviorMonitoring ?? true,
-            defaultVpnAdapterId: settings?.DefaultCustomNetworkProfile?.VpnAdapterId,
-            defaultVpnAdapterName: settings?.DefaultCustomNetworkProfile?.VpnAdapterName);
+            settings?.EnableBehaviorMonitoring ?? true);
 
         IsWizardOpen = true;
-        _ = NewSandboxWizard.RefreshVpnAdaptersCommand.ExecuteAsync(null);
+        _ = NewSandboxWizard.RefreshAdaptersAsync();
     }
 
     [RelayCommand]
@@ -1123,7 +1128,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task SetNetworkCustomAsync()
     {
-        await OpenCustomNetworkDialogAsync(_customHomeNetworkConfig, ApplyCustomHomeNetwork);
+        NetworkProfileConfig? initial = _customHomeNetworkConfig
+            ?? (IsNetworkCustom ? new NetworkProfileConfig(SelectedNetworkMode) : null);
+        await OpenCustomNetworkDialogAsync(initial, ApplyCustomHomeNetwork);
     }
 
     private Task OnSettingsRequestOpenCustomNetworkDialogAsync(NetworkProfileConfig? currentProfile)
@@ -1140,26 +1147,37 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         NetworkProfileConfig? initialConfig,
         Action<NetworkProfileConfig> onApply)
     {
-        IReadOnlyList<string> adapters = [];
+        IReadOnlyList<string> adapters = await EnumerateHostPhysicalAdaptersSafeAsync(CancellationToken.None);
+        IReadOnlyList<HostVpnAdapterInfo> vpnAdapters = await EnumerateHostVpnAdaptersSafeAsync(CancellationToken.None);
+
+        _customNetworkApplyCallback = onApply;
+        CustomNetworkDialog.LoadFrom(initialConfig, adapters, vpnAdapters);
+        IsCustomNetworkDialogOpen = true;
+    }
+
+    private async Task<IReadOnlyList<string>> EnumerateHostPhysicalAdaptersSafeAsync(
+        CancellationToken cancellationToken)
+    {
         try
         {
             IpcResponse adapterResponse = await _backend.SendAsync(
-                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.EnumerateHostAdapters));
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.EnumerateHostAdapters),
+                cancellationToken);
             if (adapterResponse.Success && adapterResponse.HostNetworkAdapters is not null)
             {
-                adapters = adapterResponse.HostNetworkAdapters;
+                return adapterResponse.HostNetworkAdapters;
             }
+        }
+        catch (OperationCanceledException)
+        {
+            return [];
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             AppDiagnostics.Warning("Network", "Failed to enumerate host network adapters.", ex);
         }
 
-        IReadOnlyList<HostVpnAdapterInfo> vpnAdapters = await EnumerateHostVpnAdaptersSafeAsync(CancellationToken.None);
-
-        _customNetworkApplyCallback = onApply;
-        CustomNetworkDialog.LoadFrom(initialConfig, adapters, vpnAdapters);
-        IsCustomNetworkDialogOpen = true;
+        return [];
     }
 
     private async Task<IReadOnlyList<HostVpnAdapterInfo>> EnumerateHostVpnAdaptersSafeAsync(
@@ -1284,6 +1302,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 ShowToast(response.LaunchedSandbox.Name, SandvisorLocalizer.Format("Home.LaunchedStatus", response.LaunchedSandbox.Name));
             }
 
+            if (!string.IsNullOrWhiteSpace(response.WarningMessage))
+            {
+                ShowToast(Loc.Instance.NetworkVpnWarningTitle, response.WarningMessage, ToastSeverity.Warning);
+            }
+
             await RefreshStateAsync();
         }
         finally
@@ -1368,6 +1391,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             CurrentSection = NavigationSection.Sandboxes;
 
             ShowToast(Loc.Instance.WizardTitle, Loc.FormatApp("Sandboxes.CreatedStatus", profile.Name));
+
+            if (!saveResp.RequiresRestart && !string.IsNullOrWhiteSpace(saveResp.WarningMessage))
+            {
+                ShowToast(Loc.Instance.NetworkVpnWarningTitle, saveResp.WarningMessage, ToastSeverity.Warning);
+            }
 
             if (launchImmediately)
             {
@@ -1509,6 +1537,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 ShowToast(
                     response.LaunchedSandbox.Name,
                     SandvisorLocalizer.Format("Home.LaunchedStatus", response.LaunchedSandbox.Name));
+            }
+
+            if (!string.IsNullOrWhiteSpace(response.WarningMessage))
+            {
+                ShowToast(Loc.Instance.NetworkVpnWarningTitle, response.WarningMessage, ToastSeverity.Warning);
             }
 
             if (!cancellationToken.IsCancellationRequested)
@@ -2345,14 +2378,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private void ShowToast(string title, string body)
     {
-        ShowToast(title, body, isError: false);
+        ShowToast(title, body, ToastSeverity.Info);
     }
 
     private void ShowToast(string title, string body, bool isError)
     {
+        ShowToast(title, body, isError ? ToastSeverity.Error : ToastSeverity.Info);
+    }
+
+    private void ShowToast(string title, string body, ToastSeverity severity)
+    {
         RunOnUiThread(() =>
         {
-            var toast = new NotificationToastItem(title, body, isError);
+            var toast = new NotificationToastItem(title, body, severity);
             Notifications.Add(toast);
             while (Notifications.Count > 4)
             {
@@ -2365,7 +2403,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task AutoDismissToastAsync(NotificationToastItem toast)
     {
-        await Task.Delay(3400);
+        await Task.Delay(toast.IsWarning ? 5000 : 3400);
         RunOnUiThread(() => Notifications.Remove(toast));
     }
 
