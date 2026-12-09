@@ -1,6 +1,9 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.Core.Models;
 
 namespace Sandvisor.Service.Orchestration;
@@ -51,6 +54,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
     private readonly Lock _syncLock = new();
     private readonly SqliteConnection _connection;
+    private readonly ILogger _logger;
 
     private string _sandboxName;
     private Guid _lastRuntimeVmId;
@@ -65,7 +69,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     public SandboxTelemetryDatabase(
         string sandboxId,
         string sandboxName,
-        string dbPath)
+        string dbPath,
+        ILogger? logger = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
         ArgumentException.ThrowIfNullOrWhiteSpace(dbPath);
@@ -75,6 +80,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SandboxId = sandboxId.Trim();
         DbPath = Path.GetFullPath(dbPath);
         _sandboxName = string.IsNullOrWhiteSpace(sandboxName) ? SandboxId : sandboxName.Trim();
+        _logger = logger ?? NullLogger.Instance;
 
         string? parentDir = Path.GetDirectoryName(DbPath);
         if (!string.IsNullOrWhiteSpace(parentDir))
@@ -394,6 +400,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
             if (insertedEvents > 0)
             {
+                LogTelemetryBatchMerged(_logger, SandboxId, insertedEvents, _globalSequence);
                 _insertsSinceQuotaCheck += insertedEvents;
                 EnforceRollingQuotaIfDueLocked(maxStorageBytes);
             }
@@ -483,9 +490,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             {
                 _connection.Close();
             }
-            catch (SqliteException)
+            catch (SqliteException ex)
             {
                 // Best-effort close on shutdown.
+                LogDatabaseCloseWarning(_logger, SandboxId, DbPath, ex);
             }
 
             _connection.Dispose();
@@ -647,6 +655,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
         if (!int.TryParse(rawSchemaVersion.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int storedVersion))
         {
+            LogUnsupportedSchemaVersion(_logger, SandboxId, DbPath, rawSchemaVersion);
             throw new SqliteException(
                 $"Telemetry database '{DbPath}' contains an unrecognized schema_version '{rawSchemaVersion}'.",
                 SQLitePCL.raw.SQLITE_SCHEMA);
@@ -654,6 +663,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
         if (storedVersion > CurrentSchemaVersionNumber)
         {
+            LogUnsupportedSchemaVersion(_logger, SandboxId, DbPath, rawSchemaVersion);
             throw new SqliteException(
                 $"Telemetry database '{DbPath}' has unsupported future schema version {storedVersion} (max supported {CurrentSchemaVersionNumber}).",
                 SQLitePCL.raw.SQLITE_SCHEMA);
@@ -852,6 +862,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
 
         tx.Commit();
+        LogLegacySchemaMigrated(_logger, SandboxId, DbPath, legacyRows.Count);
     }
 
     private void TryBackupLegacyDatabaseBestEffort(string backupSuffix)
@@ -875,16 +886,19 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             backupConnection.Open();
             _connection.BackupDatabase(backupConnection);
         }
-        catch (SqliteException)
+        catch (SqliteException ex)
         {
+            LogLegacyBackupWarning(_logger, SandboxId, backupPath, ex);
             TryDeleteFileWithRetry(backupPath);
         }
-        catch (IOException)
+        catch (IOException ex)
         {
+            LogLegacyBackupWarning(_logger, SandboxId, backupPath, ex);
             TryDeleteFileWithRetry(backupPath);
         }
-        catch (UnauthorizedAccessException)
+        catch (UnauthorizedAccessException ex)
         {
+            LogLegacyBackupWarning(_logger, SandboxId, backupPath, ex);
             TryDeleteFileWithRetry(backupPath);
         }
     }
@@ -1696,6 +1710,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             return;
         }
 
+        long startedAt = Stopwatch.GetTimestamp();
         using (SqliteTransaction tx = _connection.BeginTransaction())
         {
             DeleteOldestRowsFractionLocked(tx, "file_events");
@@ -1706,6 +1721,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
         ExecuteNonQueryLocked(string.Create(CultureInfo.InvariantCulture, $"PRAGMA incremental_vacuum({VacuumMaxPages});"));
         ExecuteNonQueryLocked("PRAGMA wal_checkpoint(TRUNCATE);");
+        if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            double elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
+            LogTelemetryQuotaEvicted(_logger, SandboxId, totalBytes, maxStorageBytes, elapsedMs);
+        }
     }
 
     private void DeleteOldestRowsFractionLocked(SqliteTransaction tx, string tableName)
@@ -1880,4 +1900,65 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             }
         }
     }
+
+    [LoggerMessage(
+        EventId = 2301,
+        Level = LogLevel.Debug,
+        Message = "Merged {InsertedEvents} telemetry event(s) for sandbox {SandboxId} (globalSequence={GlobalSequence}).")]
+    private static partial void LogTelemetryBatchMerged(
+        ILogger logger,
+        string sandboxId,
+        int insertedEvents,
+        long globalSequence);
+
+    [LoggerMessage(
+        EventId = 2302,
+        Level = LogLevel.Warning,
+        Message = "SQLite close returned a warning for sandbox {SandboxId} ('{DbPath}').")]
+    private static partial void LogDatabaseCloseWarning(
+        ILogger logger,
+        string sandboxId,
+        string dbPath,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2303,
+        Level = LogLevel.Warning,
+        Message = "Telemetry database for sandbox {SandboxId} ('{DbPath}') has unsupported schema_version '{SchemaVersion}'.")]
+    private static partial void LogUnsupportedSchemaVersion(
+        ILogger logger,
+        string sandboxId,
+        string dbPath,
+        string schemaVersion);
+
+    [LoggerMessage(
+        EventId = 2304,
+        Level = LogLevel.Information,
+        Message = "Migrated legacy v1 telemetry processes table for sandbox {SandboxId} ('{DbPath}', rows={RowCount}).")]
+    private static partial void LogLegacySchemaMigrated(
+        ILogger logger,
+        string sandboxId,
+        string dbPath,
+        int rowCount);
+
+    [LoggerMessage(
+        EventId = 2305,
+        Level = LogLevel.Warning,
+        Message = "Best-effort legacy v1 telemetry database backup failed for sandbox {SandboxId} ('{BackupPath}').")]
+    private static partial void LogLegacyBackupWarning(
+        ILogger logger,
+        string sandboxId,
+        string backupPath,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2306,
+        Level = LogLevel.Debug,
+        Message = "Evicted oldest telemetry events for sandbox {SandboxId} (sizeBytes={TotalBytes}, quotaBytes={MaxStorageBytes}) in {ElapsedMs:F1} ms.")]
+    private static partial void LogTelemetryQuotaEvicted(
+        ILogger logger,
+        string sandboxId,
+        long totalBytes,
+        long maxStorageBytes,
+        double elapsedMs);
 }

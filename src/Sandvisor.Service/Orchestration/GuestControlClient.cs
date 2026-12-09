@@ -1,8 +1,10 @@
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -22,6 +24,7 @@ internal sealed partial class GuestControlClient
     private static readonly TimeSpan s_pingTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan s_pingRetryDelay = TimeSpan.FromMilliseconds(150);
     private static readonly TimeSpan s_telemetryTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan s_diagnosticsTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_flushVolumesTimeout = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_memoryDumpTimeout = TimeSpan.FromSeconds(120);
     private static readonly TimeSpan s_upgradeReadyTimeout = TimeSpan.FromSeconds(25);
@@ -33,6 +36,13 @@ internal sealed partial class GuestControlClient
     private static long s_cachedHostAgentLength;
     private static string? s_cachedHostAgentSha256;
 
+    private readonly ILogger _logger;
+
+    public GuestControlClient(ILogger? logger = null)
+    {
+        _logger = logger ?? NullLogger.Instance;
+    }
+
     public static string ExpectedGuestAgentVersion { get; } = ResolveExpectedGuestAgentVersion();
 
     public async Task<bool> WaitForGuestAgentReadyAsync(
@@ -41,6 +51,10 @@ internal sealed partial class GuestControlClient
         Task? vmExitTask = null,
         CancellationToken cancellationToken = default)
     {
+        long waitStartedAt = Stopwatch.GetTimestamp();
+        int attempts = 0;
+        LogWaitingForGuestAgent(_logger, runtimeVmId, timeout.TotalSeconds);
+
         using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadlineCts.CancelAfter(timeout);
 
@@ -48,9 +62,15 @@ internal sealed partial class GuestControlClient
         {
             if (vmExitTask is not null && vmExitTask.IsCompleted)
             {
+                LogGuestAgentWaitVmExited(
+                    _logger,
+                    runtimeVmId,
+                    attempts,
+                    Stopwatch.GetElapsedTime(waitStartedAt).TotalMilliseconds);
                 return false;
             }
 
+            attempts++;
             try
             {
                 GuestControlResponse response = await SendRequestAsync(
@@ -61,6 +81,17 @@ internal sealed partial class GuestControlClient
 
                 if (response.Success)
                 {
+                    if (_logger.IsEnabled(LogLevel.Debug))
+                    {
+                        double elapsedMs = Stopwatch.GetElapsedTime(waitStartedAt).TotalMilliseconds;
+                        LogGuestAgentReady(
+                            _logger,
+                            runtimeVmId,
+                            response.GuestAgentVersion ?? "unknown",
+                            attempts,
+                            elapsedMs);
+                    }
+
                     return true;
                 }
             }
@@ -70,6 +101,11 @@ internal sealed partial class GuestControlClient
             }
             catch (OperationCanceledException) when (deadlineCts.IsCancellationRequested)
             {
+                LogGuestAgentWaitTimedOut(
+                    _logger,
+                    runtimeVmId,
+                    attempts,
+                    Stopwatch.GetElapsedTime(waitStartedAt).TotalMilliseconds);
                 return false;
             }
             catch (OperationCanceledException)
@@ -97,6 +133,11 @@ internal sealed partial class GuestControlClient
                     Task completed = await Task.WhenAny(delayTask, vmExitTask).ConfigureAwait(false);
                     if (completed == vmExitTask)
                     {
+                        LogGuestAgentWaitVmExited(
+                            _logger,
+                            runtimeVmId,
+                            attempts,
+                            Stopwatch.GetElapsedTime(waitStartedAt).TotalMilliseconds);
                         return false;
                     }
                 }
@@ -107,10 +148,20 @@ internal sealed partial class GuestControlClient
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                LogGuestAgentWaitTimedOut(
+                    _logger,
+                    runtimeVmId,
+                    attempts,
+                    Stopwatch.GetElapsedTime(waitStartedAt).TotalMilliseconds);
                 return false;
             }
         }
 
+        LogGuestAgentWaitTimedOut(
+            _logger,
+            runtimeVmId,
+            attempts,
+            Stopwatch.GetElapsedTime(waitStartedAt).TotalMilliseconds);
         return false;
     }
 
@@ -167,8 +218,11 @@ internal sealed partial class GuestControlClient
     {
         ArgumentNullException.ThrowIfNull(request);
 
+        TimeSpan effectiveTimeout = timeout ?? s_defaultRequestTimeout;
+        long startedAt = Stopwatch.GetTimestamp();
+
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(timeout ?? s_defaultRequestTimeout);
+        timeoutCts.CancelAfter(effectiveTimeout);
 
         try
         {
@@ -189,14 +243,94 @@ internal sealed partial class GuestControlClient
                 SandvisorIpcJsonContext.Default.GuestControlResponse,
                 timeoutCts.Token).ConfigureAwait(false);
 
-            return response ?? throw new IOException(
-                $"GuestAgent closed HvSocket control channel without replying to '{request.Command}'.");
+            if (response is null)
+            {
+                throw new IOException(
+                    $"GuestAgent closed HvSocket control channel without replying to '{request.Command}'.");
+            }
+
+            double elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
+            if (!response.Success)
+            {
+                LogGuestRpcReturnedError(
+                    _logger,
+                    runtimeVmId,
+                    request.Command,
+                    elapsedMs,
+                    response.ErrorMessage ?? "Unknown error");
+            }
+            else if (!IsHighFrequencyPollingCommand(request.Command) || elapsedMs >= 500.0)
+            {
+                LogGuestRpcCompleted(_logger, runtimeVmId, request.Command, elapsedMs);
+            }
+
+            return response;
         }
         catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
+            double elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
+            if (!IsHighFrequencyPollingCommand(request.Command))
+            {
+                LogGuestRpcTimedOut(_logger, runtimeVmId, request.Command, elapsedMs, effectiveTimeout.TotalSeconds);
+            }
+            else
+            {
+                LogGuestRpcTransportDebug(_logger, runtimeVmId, request.Command, elapsedMs, ex);
+            }
+
             throw new TimeoutException(
-                $"GuestControl request '{request.Command}' timed out after {(timeout ?? s_defaultRequestTimeout).TotalSeconds:F1}s.",
+                $"GuestControl request '{request.Command}' timed out after {effectiveTimeout.TotalSeconds:F1}s.",
                 ex);
+        }
+        catch (Exception ex) when (ex is SocketException or IOException)
+        {
+            double elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
+            LogGuestRpcTransportDebug(_logger, runtimeVmId, request.Command, elapsedMs, ex);
+            throw;
+        }
+    }
+
+    public async Task<string?> TryGetDiagnosticsAsync(
+        Guid runtimeVmId,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (runtimeVmId == Guid.Empty)
+        {
+            return null;
+        }
+
+        try
+        {
+            GuestControlResponse response = await SendRequestAsync(
+                runtimeVmId,
+                new GuestControlRequest(Guid.NewGuid().ToString("N"), GuestControlCommands.GetDiagnostics),
+                timeout ?? s_diagnosticsTimeout,
+                cancellationToken).ConfigureAwait(false);
+
+            return response.Success && !string.IsNullOrWhiteSpace(response.DiagnosticsLog)
+                ? response.DiagnosticsLog
+                : null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+        catch (TimeoutException)
+        {
+            return null;
+        }
+        catch (SocketException)
+        {
+            return null;
+        }
+        catch (IOException)
+        {
+            return null;
         }
     }
 
@@ -322,6 +456,7 @@ internal sealed partial class GuestControlClient
         bool? telemetryEnabled = null,
         bool? trackInteractiveShellChildren = null,
         IReadOnlyList<string>? watchLaunchPaths = null,
+        bool? debugLoggingEnabled = null,
         CancellationToken cancellationToken = default)
     {
         if (runtimeVmId == Guid.Empty)
@@ -338,7 +473,8 @@ internal sealed partial class GuestControlClient
                     Command: GuestControlCommands.ConfigureTelemetry,
                     TelemetryEnabled: telemetryEnabled,
                     TrackInteractiveShellChildren: trackInteractiveShellChildren,
-                    WatchLaunchPaths: watchLaunchPaths is { Count: > 0 } ? watchLaunchPaths : null),
+                    WatchLaunchPaths: watchLaunchPaths is { Count: > 0 } ? watchLaunchPaths : null,
+                    DebugLoggingEnabled: debugLoggingEnabled),
                 s_telemetryTimeout,
                 cancellationToken).ConfigureAwait(false);
 
@@ -348,20 +484,9 @@ internal sealed partial class GuestControlClient
         {
             throw;
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or SocketException or IOException)
         {
-            return false;
-        }
-        catch (TimeoutException)
-        {
-            return false;
-        }
-        catch (SocketException)
-        {
-            return false;
-        }
-        catch (IOException)
-        {
+            LogConfigureTelemetryFailed(_logger, runtimeVmId, ex);
             return false;
         }
     }
@@ -487,6 +612,8 @@ internal sealed partial class GuestControlClient
     {
         ArgumentNullException.ThrowIfNull(baseImage);
 
+        ILogger effectiveLogger = logger ?? _logger;
+
         if (vmGuid == Guid.Empty)
         {
             return false;
@@ -496,6 +623,7 @@ internal sealed partial class GuestControlClient
             .ConfigureAwait(false);
         if (!ready)
         {
+            LogGuestUpgradePingFailed(effectiveLogger, vmGuid);
             return false;
         }
 
@@ -505,11 +633,13 @@ internal sealed partial class GuestControlClient
 
         if (IsGuestAgentUpToDate(currentVersion, currentSha256, ExpectedGuestAgentVersion, hostSha256))
         {
+            LogGuestAgentUpToDate(effectiveLogger, vmGuid, currentVersion ?? ExpectedGuestAgentVersion);
             return true;
         }
 
         if (string.IsNullOrWhiteSpace(hostSha256) || !File.Exists(hostAgentPath))
         {
+            LogHostAgentBinaryMissing(effectiveLogger, vmGuid, hostAgentPath);
             return false;
         }
 
@@ -521,6 +651,7 @@ internal sealed partial class GuestControlClient
         try
         {
             string expectedSha256 = hostSha256;
+            LogGuestUpgradeStarting(effectiveLogger, vmGuid, oldVersion, ExpectedGuestAgentVersion, stagedPath);
 
             await SendFileAsync(
                 vmGuid,
@@ -545,6 +676,7 @@ internal sealed partial class GuestControlClient
                 }
                 else if (upgradeResponse.ErrorMessage?.Contains("Unsupported", StringComparison.OrdinalIgnoreCase) == true)
                 {
+                    LogGuestUpgradeLegacyFallback(effectiveLogger, vmGuid, oldVersion);
                     upgradeTriggered = await TriggerLegacyGuestUpgradeAsync(
                         vmGuid,
                         guestExePath,
@@ -554,11 +686,7 @@ internal sealed partial class GuestControlClient
                 }
                 else
                 {
-                    if (logger is not null)
-                    {
-                        LogGuestUpgradeRejected(logger, vmGuid, oldVersion, upgradeResponse.ErrorMessage ?? "Unknown error");
-                    }
-
+                    LogGuestUpgradeRejected(effectiveLogger, vmGuid, oldVersion, upgradeResponse.ErrorMessage ?? "Unknown error");
                     return false;
                 }
             }
@@ -599,10 +727,7 @@ internal sealed partial class GuestControlClient
                 if (upgradedReady
                     && IsGuestAgentUpToDate(upgradedVersion, upgradedSha256, ExpectedGuestAgentVersion, expectedSha256))
                 {
-                    if (logger is not null)
-                    {
-                        LogGuestUpgradeSucceeded(logger, vmGuid, oldVersion, ExpectedGuestAgentVersion);
-                    }
+                    LogGuestUpgradeSucceeded(effectiveLogger, vmGuid, oldVersion, ExpectedGuestAgentVersion);
 
                     activityLog?.Record(
                         ActivityCategory.System,
@@ -618,11 +743,7 @@ internal sealed partial class GuestControlClient
                 }
             }
 
-            if (logger is not null)
-            {
-                LogGuestUpgradeTimeout(logger, vmGuid, oldVersion, ExpectedGuestAgentVersion);
-            }
-
+            LogGuestUpgradeTimeout(effectiveLogger, vmGuid, oldVersion, ExpectedGuestAgentVersion);
             return false;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -635,11 +756,7 @@ internal sealed partial class GuestControlClient
             or InvalidOperationException
             or UnauthorizedAccessException)
         {
-            if (logger is not null)
-            {
-                LogGuestUpgradeFailed(logger, vmGuid, oldVersion, ex);
-            }
-
+            LogGuestUpgradeFailed(effectiveLogger, vmGuid, oldVersion, ex);
             return false;
         }
     }
@@ -687,68 +804,85 @@ internal sealed partial class GuestControlClient
         ArgumentException.ThrowIfNullOrWhiteSpace(hostFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(guestDestinationPath);
 
-        await using var fileStream = new FileStream(
-            hostFilePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read,
-            bufferSize: FileTransferChunkBytes,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        long startedAt = Stopwatch.GetTimestamp();
+        long totalLength = 0;
 
-        // Stream all chunks over ONE persistent HvSocket connection to avoid per-chunk handshakes.
-        await using HvSocketStream stream = await HvSocketClient.ConnectAsync(
-            runtimeVmId,
-            SandvisorConstants.ControlChannelServiceId,
-            s_connectTimeout,
-            cancellationToken).ConfigureAwait(false);
-
-        long totalLength = fileStream.Length;
-        byte[] buffer = new byte[Math.Min(FileTransferChunkBytes, (int)Math.Max(1L, totalLength))];
-        long offset = 0;
-
-        do
+        try
         {
-            int bytesRead = await fileStream
-                .ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)
-                .ConfigureAwait(false);
+            await using var fileStream = new FileStream(
+                hostFilePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                bufferSize: FileTransferChunkBytes,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
 
-            bool isFinal = offset + bytesRead >= totalLength;
-            string payloadBase64 = bytesRead > 0
-                ? Convert.ToBase64String(buffer, 0, bytesRead)
-                : string.Empty;
+            // Stream all chunks over ONE persistent HvSocket connection to avoid per-chunk handshakes.
+            await using HvSocketStream stream = await HvSocketClient.ConnectAsync(
+                runtimeVmId,
+                SandvisorConstants.ControlChannelServiceId,
+                s_connectTimeout,
+                cancellationToken).ConfigureAwait(false);
 
-            var chunkRequest = new GuestControlRequest(
-                RequestId: Guid.NewGuid().ToString("N"),
-                Command: GuestControlCommands.ReceiveFile,
-                DestinationPath: guestDestinationPath,
-                ContentBase64: payloadBase64,
-                IsFinalChunk: isFinal,
-                FileOffset: offset,
-                GrantUserAccess: grantUserAccess);
+            totalLength = fileStream.Length;
+            byte[] buffer = new byte[Math.Min(FileTransferChunkBytes, (int)Math.Max(1L, totalLength))];
+            long offset = 0;
 
-            using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            chunkTimeoutCts.CancelAfter(s_defaultRequestTimeout);
-
-            await IpcFraming.SendAsync(
-                stream,
-                chunkRequest,
-                SandvisorIpcJsonContext.Default.GuestControlRequest,
-                chunkTimeoutCts.Token).ConfigureAwait(false);
-
-            GuestControlResponse? response = await IpcFraming.ReceiveAsync(
-                stream,
-                SandvisorIpcJsonContext.Default.GuestControlResponse,
-                chunkTimeoutCts.Token).ConfigureAwait(false);
-
-            if (response is null || !response.Success)
+            do
             {
-                throw new IOException(
-                    $"GuestAgent failed to receive file chunk for '{guestDestinationPath}' at offset {offset}: {response?.ErrorMessage ?? "Connection closed."}");
-            }
+                int bytesRead = await fileStream
+                    .ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)
+                    .ConfigureAwait(false);
 
-            offset += bytesRead;
+                bool isFinal = offset + bytesRead >= totalLength;
+                string payloadBase64 = bytesRead > 0
+                    ? Convert.ToBase64String(buffer, 0, bytesRead)
+                    : string.Empty;
+
+                var chunkRequest = new GuestControlRequest(
+                    RequestId: Guid.NewGuid().ToString("N"),
+                    Command: GuestControlCommands.ReceiveFile,
+                    DestinationPath: guestDestinationPath,
+                    ContentBase64: payloadBase64,
+                    IsFinalChunk: isFinal,
+                    FileOffset: offset,
+                    GrantUserAccess: grantUserAccess);
+
+                using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                chunkTimeoutCts.CancelAfter(s_defaultRequestTimeout);
+
+                await IpcFraming.SendAsync(
+                    stream,
+                    chunkRequest,
+                    SandvisorIpcJsonContext.Default.GuestControlRequest,
+                    chunkTimeoutCts.Token).ConfigureAwait(false);
+
+                GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+                    stream,
+                    SandvisorIpcJsonContext.Default.GuestControlResponse,
+                    chunkTimeoutCts.Token).ConfigureAwait(false);
+
+                if (response is null || !response.Success)
+                {
+                    throw new IOException(
+                        $"GuestAgent failed to receive file chunk for '{guestDestinationPath}' at offset {offset}: {response?.ErrorMessage ?? "Connection closed."}");
+                }
+
+                offset += bytesRead;
+            }
+            while (offset < totalLength);
+
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                double elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
+                LogSendFileCompleted(_logger, runtimeVmId, guestDestinationPath, totalLength, elapsedMs);
+            }
         }
-        while (offset < totalLength);
+        catch (Exception ex) when (ex is not OutOfMemoryException && !(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
+        {
+            LogSendFileFailed(_logger, runtimeVmId, guestDestinationPath, totalLength, ex);
+            throw;
+        }
     }
 
     public async Task ReadFileAsync(
@@ -769,6 +903,8 @@ internal sealed partial class GuestControlClient
         }
 
         string tempPath = fullDestinationPath + $".{Guid.NewGuid():N}.tmp";
+        long startedAt = Stopwatch.GetTimestamp();
+        long totalReadBytes = 0;
 
         try
         {
@@ -836,14 +972,25 @@ internal sealed partial class GuestControlClient
                     }
                 }
 
+                totalReadBytes = offset;
                 await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
 
             File.Move(tempPath, fullDestinationPath, overwrite: true);
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                double elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
+                LogReadFileCompleted(_logger, runtimeVmId, guestFilePath, totalReadBytes, elapsedMs);
+            }
         }
-        catch
+        catch (Exception ex)
         {
             HostEnvironmentService.TryDeleteFileBestEffort(tempPath);
+            if (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
+            {
+                LogReadFileFailed(_logger, runtimeVmId, guestFilePath, ex);
+            }
+
             throw;
         }
     }
@@ -1003,6 +1150,13 @@ internal sealed partial class GuestControlClient
         return Convert.ToHexStringLower(hash);
     }
 
+    private static bool IsHighFrequencyPollingCommand(string command)
+    {
+        return string.Equals(command, GuestControlCommands.Ping, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, GuestControlCommands.GetActiveProcesses, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, GuestControlCommands.GetTelemetry, StringComparison.OrdinalIgnoreCase);
+    }
+
     [LoggerMessage(
         EventId = 2101,
         Level = LogLevel.Information,
@@ -1041,5 +1195,169 @@ internal sealed partial class GuestControlClient
         ILogger logger,
         Guid vmGuid,
         string oldVersion,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2105,
+        Level = LogLevel.Debug,
+        Message = "Waiting for GuestAgent readiness inside VM {VmGuid} (timeout={TimeoutSeconds:F0}s).")]
+    private static partial void LogWaitingForGuestAgent(ILogger logger, Guid vmGuid, double timeoutSeconds);
+
+    [LoggerMessage(
+        EventId = 2106,
+        Level = LogLevel.Debug,
+        Message = "GuestAgent v{AgentVersion} inside VM {VmGuid} became ready after {Attempts} ping(s) in {ElapsedMs:F0} ms.")]
+    private static partial void LogGuestAgentReady(
+        ILogger logger,
+        Guid vmGuid,
+        string agentVersion,
+        int attempts,
+        double elapsedMs);
+
+    [LoggerMessage(
+        EventId = 2107,
+        Level = LogLevel.Warning,
+        Message = "VM {VmGuid} exited before GuestAgent became ready (attempts={Attempts}, elapsed={ElapsedMs:F0} ms).")]
+    private static partial void LogGuestAgentWaitVmExited(
+        ILogger logger,
+        Guid vmGuid,
+        int attempts,
+        double elapsedMs);
+
+    [LoggerMessage(
+        EventId = 2108,
+        Level = LogLevel.Warning,
+        Message = "Timed out waiting for GuestAgent inside VM {VmGuid} (attempts={Attempts}, elapsed={ElapsedMs:F0} ms).")]
+    private static partial void LogGuestAgentWaitTimedOut(
+        ILogger logger,
+        Guid vmGuid,
+        int attempts,
+        double elapsedMs);
+
+    [LoggerMessage(
+        EventId = 2109,
+        Level = LogLevel.Debug,
+        Message = "GuestControl RPC '{Command}' to VM {VmGuid} succeeded in {ElapsedMs:F1} ms.")]
+    private static partial void LogGuestRpcCompleted(
+        ILogger logger,
+        Guid vmGuid,
+        string command,
+        double elapsedMs);
+
+    [LoggerMessage(
+        EventId = 2110,
+        Level = LogLevel.Warning,
+        Message = "GuestControl RPC '{Command}' to VM {VmGuid} returned error in {ElapsedMs:F1} ms: {ErrorMessage}")]
+    private static partial void LogGuestRpcReturnedError(
+        ILogger logger,
+        Guid vmGuid,
+        string command,
+        double elapsedMs,
+        string errorMessage);
+
+    [LoggerMessage(
+        EventId = 2111,
+        Level = LogLevel.Warning,
+        Message = "GuestControl RPC '{Command}' to VM {VmGuid} timed out after {ElapsedMs:F0} ms (limit={TimeoutSeconds:F1}s).")]
+    private static partial void LogGuestRpcTimedOut(
+        ILogger logger,
+        Guid vmGuid,
+        string command,
+        double elapsedMs,
+        double timeoutSeconds);
+
+    [LoggerMessage(
+        EventId = 2112,
+        Level = LogLevel.Debug,
+        Message = "GuestControl HvSocket transport error on '{Command}' to VM {VmGuid} after {ElapsedMs:F0} ms.")]
+    private static partial void LogGuestRpcTransportDebug(
+        ILogger logger,
+        Guid vmGuid,
+        string command,
+        double elapsedMs,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2113,
+        Level = LogLevel.Warning,
+        Message = "Failed to configure GuestAgent telemetry/diagnostics inside VM {VmGuid}.")]
+    private static partial void LogConfigureTelemetryFailed(ILogger logger, Guid vmGuid, Exception exception);
+
+    [LoggerMessage(
+        EventId = 2114,
+        Level = LogLevel.Warning,
+        Message = "Skipped GuestAgent upgrade check for VM {VmGuid} because identity ping failed.")]
+    private static partial void LogGuestUpgradePingFailed(ILogger logger, Guid vmGuid);
+
+    [LoggerMessage(
+        EventId = 2115,
+        Level = LogLevel.Debug,
+        Message = "GuestAgent v{AgentVersion} inside VM {VmGuid} is already up to date.")]
+    private static partial void LogGuestAgentUpToDate(ILogger logger, Guid vmGuid, string agentVersion);
+
+    [LoggerMessage(
+        EventId = 2116,
+        Level = LogLevel.Warning,
+        Message = "Cannot upgrade GuestAgent inside VM {VmGuid}: host binary '{HostAgentPath}' is missing or unreadable.")]
+    private static partial void LogHostAgentBinaryMissing(ILogger logger, Guid vmGuid, string hostAgentPath);
+
+    [LoggerMessage(
+        EventId = 2117,
+        Level = LogLevel.Debug,
+        Message = "Starting GuestAgent upgrade inside VM {VmGuid} (v{OldVersion} -> v{ExpectedVersion}, staging='{StagedPath}').")]
+    private static partial void LogGuestUpgradeStarting(
+        ILogger logger,
+        Guid vmGuid,
+        string oldVersion,
+        string expectedVersion,
+        string stagedPath);
+
+    [LoggerMessage(
+        EventId = 2118,
+        Level = LogLevel.Debug,
+        Message = "GuestAgent v{OldVersion} inside VM {VmGuid} does not support UpgradeAgent; falling back to legacy Task Scheduler upgrade.")]
+    private static partial void LogGuestUpgradeLegacyFallback(ILogger logger, Guid vmGuid, string oldVersion);
+
+    [LoggerMessage(
+        EventId = 2119,
+        Level = LogLevel.Debug,
+        Message = "Sent file to VM {VmGuid} at '{GuestDestinationPath}' ({TotalBytes} bytes) in {ElapsedMs:F0} ms.")]
+    private static partial void LogSendFileCompleted(
+        ILogger logger,
+        Guid vmGuid,
+        string guestDestinationPath,
+        long totalBytes,
+        double elapsedMs);
+
+    [LoggerMessage(
+        EventId = 2120,
+        Level = LogLevel.Warning,
+        Message = "Failed to send file to VM {VmGuid} at '{GuestDestinationPath}' ({TotalBytes} bytes).")]
+    private static partial void LogSendFileFailed(
+        ILogger logger,
+        Guid vmGuid,
+        string guestDestinationPath,
+        long totalBytes,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2121,
+        Level = LogLevel.Debug,
+        Message = "Read file from VM {VmGuid} at '{GuestFilePath}' ({TotalBytes} bytes) in {ElapsedMs:F0} ms.")]
+    private static partial void LogReadFileCompleted(
+        ILogger logger,
+        Guid vmGuid,
+        string guestFilePath,
+        long totalBytes,
+        double elapsedMs);
+
+    [LoggerMessage(
+        EventId = 2122,
+        Level = LogLevel.Warning,
+        Message = "Failed to read file from VM {VmGuid} at '{GuestFilePath}'.")]
+    private static partial void LogReadFileFailed(
+        ILogger logger,
+        Guid vmGuid,
+        string guestFilePath,
         Exception exception);
 }

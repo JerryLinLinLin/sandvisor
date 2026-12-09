@@ -815,11 +815,14 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         {
             await ApplySummaryAsync(summary, forcePageRefresh: false, cancellationToken);
         }
-        else if (!response.Success
-            && _summary is not null
-            && !string.Equals(_summary.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+        else if (!response.Success)
         {
-            ClearTelemetryViews();
+            AppDiagnostics.Debug("Inspector", $"GetSandboxTelemetrySummary failed for '{sandboxId}': {response.ErrorMessage}");
+            if (_summary is not null
+                && !string.Equals(_summary.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                ClearTelemetryViews();
+            }
         }
     }
 
@@ -1495,11 +1498,13 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         IsScanningOffline = true;
         try
         {
+            AppDiagnostics.Debug("Inspector", $"Starting offline disk scan for sandbox='{sandboxId}'.");
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.RunOfflineDiskScan, SandboxId: sandboxId));
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Inspector", $"RunOfflineDiskScan failed for '{sandboxId}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1549,11 +1554,13 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 GuestPaths: null,
                 OutputZipPath: targetPath);
 
+            AppDiagnostics.Debug("Inspector", $"Extracting all artifacts for sandbox='{sandboxId}' to '{targetPath}'.");
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.ExtractArtifacts, ExtractArtifacts: req));
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Inspector", $"ExtractArtifacts (all) failed for '{sandboxId}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1632,11 +1639,13 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 GuestPaths: [guestPath],
                 OutputZipPath: targetPath);
 
+            AppDiagnostics.Debug("Inspector", $"Extracting artifact '{guestPath}' from sandbox='{SelectedSandbox.SandboxId}'.");
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.ExtractArtifacts, ExtractArtifacts: req));
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Inspector", $"ExtractArtifacts (single '{guestPath}') failed for '{SelectedSandbox.SandboxId}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1685,11 +1694,13 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 ProcessId: pid,
                 OutputFilePath: targetPath);
 
+            AppDiagnostics.Debug("Inspector", $"Dumping process memory pid={pid} in sandbox='{SelectedSandbox.SandboxId}' to '{targetPath}'.");
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.DumpProcessMemory, DumpProcessMemory: req));
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Inspector", $"DumpProcessMemory failed for '{SelectedSandbox.SandboxId}' pid={pid}: {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1964,6 +1975,11 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
         if (!response.Success || response.TelemetryPage is not TelemetryPageResponse page)
         {
+            if (!response.Success)
+            {
+                AppDiagnostics.Debug("Inspector", $"QuerySandboxTelemetryPage failed for '{sandboxId}' tab={tab}: {response.ErrorMessage}");
+            }
+
             return;
         }
 

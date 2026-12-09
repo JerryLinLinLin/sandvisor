@@ -3,11 +3,11 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
-using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Threading;
 using Devolutions.MsRdpEx.Avalonia;
 using MSTSCLib;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -33,24 +33,16 @@ public sealed partial class RailSessionManager : IDisposable
     private const int SmCyVirtualScreen = 79;
     private const int MinDesktopDimension = 1024;
     private const int MaxDesktopDimension = 8192;
-    private const int GwlExStyle = -20;
-    private const int WsExTransparent = 0x00000020;
-    private const int WsExToolWindow = 0x00000080;
-    private const int WsExAppWindow = 0x00040000;
-    private const int WsExLayered = 0x00080000;
-    private const int WsExNoActivate = 0x08000000;
-    private const uint LwaAlpha = 0x00000002;
-    private const uint SwpNoActivate = 0x0010;
-    private const uint SwpFrameChanged = 0x0020;
-    private const uint SwpNoOwnerZOrder = 0x0200;
-    private static readonly nint s_hwndBottom = new(1);
 
-    private readonly SandboxBorderManager _borderManager = new();
+    private readonly RollingDiagnosticLogger? _diagnosticLogger;
+    private readonly SandboxBorderManager _borderManager;
     private readonly ConcurrentDictionary<string, RailSessionInstance> _sessions = new(StringComparer.OrdinalIgnoreCase);
     private bool _disposed;
 
-    public RailSessionManager()
+    public RailSessionManager(RollingDiagnosticLogger? diagnosticLogger = null)
     {
+        _diagnosticLogger = diagnosticLogger;
+        _borderManager = new SandboxBorderManager(diagnosticLogger);
         _borderManager.VisibleWindowCountChanged += OnBorderVisibleWindowCountChanged;
     }
 
@@ -135,6 +127,7 @@ public sealed partial class RailSessionManager : IDisposable
                 redirection,
                 password,
                 _borderManager,
+                _diagnosticLogger,
                 count => WindowCountChanged?.Invoke(sandbox.SandboxId, count),
                 err => SessionError?.Invoke(sandbox.SandboxId, err),
                 (reason, extendedReason) =>
@@ -143,11 +136,23 @@ public sealed partial class RailSessionManager : IDisposable
                     SessionDisconnected?.Invoke(sandbox.SandboxId, reason, extendedReason);
                 });
             _sessions[sandbox.SandboxId] = created;
-            created.StartHiddenHostWindow();
+            created.StartHost();
             return created;
         });
 
-        await instance.WaitForLoginAsync(cancellationToken);
+        try
+        {
+            await instance.WaitForLoginAsync(cancellationToken);
+        }
+        catch
+        {
+            if (_sessions.TryRemove(new KeyValuePair<string, RailSessionInstance>(sandbox.SandboxId, instance)))
+            {
+                await DisposeSessionOnUiThreadAsync(instance);
+            }
+
+            throw;
+        }
 
         if (!string.IsNullOrWhiteSpace(guestExecutablePath) || !string.IsNullOrWhiteSpace(guestFilePath))
         {
@@ -352,32 +357,6 @@ public sealed partial class RailSessionManager : IDisposable
         return Dispatcher.UIThread.InvokeAsync(session.Dispose).GetTask();
     }
 
-    private static void HideHostWindowOffscreen(Window window)
-    {
-        nint hwnd = window.TryGetPlatformHandle()?.Handle ?? nint.Zero;
-        if (hwnd == nint.Zero)
-        {
-            return;
-        }
-
-        int exStyle = GetWindowLongW(hwnd, GwlExStyle);
-        int updatedExStyle = (exStyle & ~WsExAppWindow)
-            | WsExToolWindow
-            | WsExNoActivate
-            | WsExTransparent
-            | WsExLayered;
-        _ = SetWindowLongW(hwnd, GwlExStyle, updatedExStyle);
-        _ = SetLayeredWindowAttributes(hwnd, 0, 0, LwaAlpha);
-        _ = SetWindowPos(
-            hwnd,
-            s_hwndBottom,
-            -32000,
-            -32000,
-            1,
-            1,
-            SwpNoActivate | SwpNoOwnerZOrder | SwpFrameChanged);
-    }
-
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial uint GetDpiForSystem();
@@ -386,45 +365,22 @@ public sealed partial class RailSessionManager : IDisposable
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int GetSystemMetrics(int nIndex);
 
-    [LibraryImport("user32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int GetWindowLongW(nint hWnd, int nIndex);
-
-    [LibraryImport("user32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int SetWindowLongW(nint hWnd, int nIndex, int dwNewLong);
-
-    [LibraryImport("user32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetLayeredWindowAttributes(nint hwnd, uint crKey, byte bAlpha, uint dwFlags);
-
-    [LibraryImport("user32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetWindowPos(
-        nint hWnd,
-        nint hWndInsertAfter,
-        int x,
-        int y,
-        int cx,
-        int cy,
-        uint uFlags);
-
     private sealed class RailSessionInstance : IDisposable
     {
         private readonly RunningSandboxInfo _sandbox;
         private readonly DeviceRedirectionSettings _redirection;
         private readonly string _password;
         private readonly SandboxBorderManager _borderManager;
+        private readonly RollingDiagnosticLogger? _diagnosticLogger;
         private readonly Action<int> _onWindowCountChanged;
         private readonly Action<string> _onError;
         private readonly Action<int, int> _onDisconnected;
         private readonly TaskCompletionSource _loginCompletedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly HashSet<nint> _trackedWindows = [];
 
-        private Window? _hiddenHostWindow;
+        private Window? _desktopHostWindow;
         private RdpClientView? _rdpView;
+        private NativeHiddenRailHost? _nativeHost;
         private IMsRdpClient10? _client;
         private RdpClientEventSubscription? _subscription;
         private HostToGuestClipboardGuard? _clipboardGuard;
@@ -440,6 +396,7 @@ public sealed partial class RailSessionManager : IDisposable
             DeviceRedirectionSettings redirection,
             string password,
             SandboxBorderManager borderManager,
+            RollingDiagnosticLogger? diagnosticLogger,
             Action<int> onWindowCountChanged,
             Action<string> onError,
             Action<int, int> onDisconnected)
@@ -448,81 +405,30 @@ public sealed partial class RailSessionManager : IDisposable
             _redirection = redirection;
             _password = password;
             _borderManager = borderManager;
+            _diagnosticLogger = diagnosticLogger;
             _onWindowCountChanged = onWindowCountChanged;
             _onError = onError;
             _onDisconnected = onDisconnected;
         }
 
-        public bool IsConnected => _rdpView is { IsLoginCompleted: true } && !_disposed;
+        public bool IsConnected => _isConnected && !_disposed;
 
         public int TrackedWindowCount => _trackedWindows.Count;
 
-        public void StartHiddenHostWindow()
+        public void StartHost()
         {
             if (_redirection.Clipboard == ClipboardMode.HostToGuestOnly)
             {
                 _clipboardGuard = new HostToGuestClipboardGuard();
             }
 
-            _rdpView = new RdpClientView
-            {
-                DisplayMode = RdpDisplayMode.FitToWindow,
-            };
-            _rdpView.ClientReady += OnClientReady;
-            _rdpView.LoginCompleted += OnLoginCompleted;
-            _rdpView.Disconnected += OnViewDisconnected;
-
             if (IsFullDesktopMode)
             {
-                _hiddenHostWindow = new Window
-                {
-                    Width = 1280,
-                    Height = 800,
-                    MinWidth = 840,
-                    MinHeight = 540,
-                    WindowStartupLocation = WindowStartupLocation.CenterScreen,
-                    ShowInTaskbar = true,
-                    CanResize = true,
-                    Content = _rdpView,
-                    Title = $"Sandvisor — {_sandbox.Name}",
-                };
-
-                try
-                {
-                    using Stream iconStream = Avalonia.Platform.AssetLoader.Open(new Uri("avares://Sandvisor.App/Assets/sandvisor.ico"));
-                    _hiddenHostWindow.Icon = new WindowIcon(iconStream);
-                }
-                catch (Exception ex) when (ex is IOException or FileNotFoundException or InvalidOperationException)
-                {
-                }
-
-                _hiddenHostWindow.Resized += OnDesktopWindowResized;
-                _hiddenHostWindow.Closed += OnDesktopWindowClosed;
-                _hiddenHostWindow.Show();
+                StartFullDesktopHost();
                 return;
             }
 
-            _hiddenHostWindow = new Window
-            {
-                Width = 1,
-                Height = 1,
-                MinWidth = 1,
-                MinHeight = 1,
-                Position = new PixelPoint(-32000, -32000),
-                WindowStartupLocation = WindowStartupLocation.Manual,
-                ShowInTaskbar = false,
-                CanResize = false,
-                WindowDecorations = WindowDecorations.None,
-                Opacity = 0,
-                IsHitTestVisible = false,
-                Content = _rdpView,
-                Title = $"Sandvisor RAIL Host ({_sandbox.Name})",
-            };
-
-            _hiddenHostWindow.Opened += (_, _) => HideHostWindowOffscreen(_hiddenHostWindow);
-            _hiddenHostWindow.Show();
-            HideHostWindowOffscreen(_hiddenHostWindow);
-            _borderManager.SetProcessRailAutoDiscovery(_sandbox.SandboxId, _sandbox.Name, _sandbox.BorderAccentHex);
+            StartNativeHiddenRailHost();
         }
 
         public async Task WaitForLoginAsync(CancellationToken cancellationToken)
@@ -572,6 +478,10 @@ public sealed partial class RailSessionManager : IDisposable
                     ? SandvisorConstants.GuestAgentInstalledPath
                     : _sandbox.GuestAgentExecutablePath;
 
+                _diagnosticLogger?.Debug(
+                    "RailSession",
+                    $"ServerStartProgram sandbox='{_sandbox.SandboxId}' exe='{executablePath}' file='{filePath}' workdir='{workingDirectory}' graceSeconds={gracePeriodSeconds}.");
+
                 ITSRemoteProgram3 remoteProgram = _client.RemoteProgram3;
                 remoteProgram.ServerStartProgram(
                     new BinaryString(guestAgentPath),
@@ -593,23 +503,18 @@ public sealed partial class RailSessionManager : IDisposable
             }
 
             _disposed = true;
+            _isConnected = false;
             _desktopResizeDebounceCts?.Cancel();
             _desktopResizeDebounceCts?.Dispose();
             _desktopResizeDebounceCts = null;
-            if (_hiddenHostWindow is not null)
+
+            if (_desktopHostWindow is not null)
             {
-                _hiddenHostWindow.Resized -= OnDesktopWindowResized;
-                _hiddenHostWindow.Closed -= OnDesktopWindowClosed;
+                _desktopHostWindow.Resized -= OnDesktopWindowResized;
+                _desktopHostWindow.Closed -= OnDesktopWindowClosed;
             }
 
-            _borderManager.ClearProcessRailAutoDiscovery(_sandbox.SandboxId);
-            _borderManager.DetachAllForSandbox(_sandbox.SandboxId);
-            foreach (nint hwnd in _trackedWindows.ToArray())
-            {
-                _borderManager.DetachBorder(hwnd);
-            }
-
-            _trackedWindows.Clear();
+            CleanupTrackedWindows();
             _clipboardGuard?.Dispose();
             _clipboardGuard = null;
 
@@ -628,18 +533,110 @@ public sealed partial class RailSessionManager : IDisposable
                         _rdpView.Disconnect();
                     }
                 }
-                catch (InvalidOperationException)
+                catch (InvalidOperationException ex)
                 {
+                    _diagnosticLogger?.Debug("RailSession", $"RdpClientView.Disconnect ignored on dispose: {ex.Message}");
                 }
 
                 _rdpView.Dispose();
                 _rdpView = null;
             }
+            else if (_client is not null)
+            {
+                try
+                {
+                    if (_client.Connected != 0)
+                    {
+                        _client.Disconnect();
+                    }
+                }
+                catch (Exception ex) when (ex is COMException or InvalidOperationException)
+                {
+                    _diagnosticLogger?.Debug("RailSession", $"IMsRdpClient10.Disconnect ignored on dispose: {ex.Message}");
+                }
+            }
 
-            _hiddenHostWindow?.Close();
-            _hiddenHostWindow = null;
             _client = null;
+            _nativeHost?.Dispose();
+            _nativeHost = null;
+            _desktopHostWindow?.Close();
+            _desktopHostWindow = null;
             _loginCompletedTcs.TrySetCanceled();
+        }
+
+        private void StartFullDesktopHost()
+        {
+            _rdpView = new RdpClientView
+            {
+                DisplayMode = RdpDisplayMode.FitToWindow,
+            };
+            _rdpView.ClientReady += OnClientReady;
+            _rdpView.LoginCompleted += OnLoginCompleted;
+            _rdpView.Disconnected += OnViewDisconnected;
+
+            _desktopHostWindow = new Window
+            {
+                Width = 1280,
+                Height = 800,
+                MinWidth = 840,
+                MinHeight = 540,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                ShowInTaskbar = true,
+                CanResize = true,
+                Content = _rdpView,
+                Title = $"Sandvisor — {_sandbox.Name}",
+            };
+
+            try
+            {
+                using Stream iconStream = Avalonia.Platform.AssetLoader.Open(new Uri("avares://Sandvisor.App/Assets/sandvisor.ico"));
+                _desktopHostWindow.Icon = new WindowIcon(iconStream);
+            }
+            catch (Exception ex) when (ex is IOException or FileNotFoundException or InvalidOperationException)
+            {
+                _diagnosticLogger?.Debug("RailSession", $"Failed to load full-desktop window icon: {ex.Message}");
+            }
+
+            _desktopHostWindow.Resized += OnDesktopWindowResized;
+            _desktopHostWindow.Closed += OnDesktopWindowClosed;
+            _desktopHostWindow.Show();
+            _diagnosticLogger?.Info("RailSession", $"Opened full-desktop template editor window for sandbox='{_sandbox.SandboxId}'.");
+        }
+
+        private void StartNativeHiddenRailHost()
+        {
+            try
+            {
+                _borderManager.SetProcessRailAutoDiscovery(_sandbox.SandboxId, _sandbox.Name, _sandbox.BorderAccentHex);
+
+                _nativeHost = new NativeHiddenRailHost(_diagnosticLogger, _sandbox.SandboxId);
+                _nativeHost.Start();
+
+                _client = _nativeHost.Client
+                    ?? throw new InvalidOperationException(SandvisorLocalizer.Get("RailErr.SessionNotActive"));
+
+                VirtualDesktopSize desktopSize = QueryVirtualDesktopSize();
+                uint scalePercent = QueryDesktopScaleFactorPercent();
+                ConfigureClientSettings(_client, desktopSize, scalePercent);
+                SubscribeToClientEvents(_client, subscribeLoginCompleted: true);
+
+                _diagnosticLogger?.Info(
+                    "RailSession",
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Connecting native headless RAIL session sandbox='{_sandbox.SandboxId}' port={_sandbox.LocalRdpTunnelPort} desktop={desktopSize.Width}x{desktopSize.Height} scale={scalePercent}% hostHwnd=0x{_nativeHost.HostWindowHandle:X}."));
+
+                _client.Connect();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                _diagnosticLogger?.Error(
+                    "RailSession",
+                    $"Failed to start native headless RAIL session for sandbox='{_sandbox.SandboxId}'.",
+                    ex);
+                _loginCompletedTcs.TrySetException(ex);
+                _onError(ex.Message);
+            }
         }
 
         private void OnClientReady(object? sender, EventArgs e)
@@ -651,107 +648,209 @@ public sealed partial class RailSessionManager : IDisposable
 
             try
             {
-                VirtualDesktopSize desktopSize = IsFullDesktopMode
-                    ? QueryDesktopWindowSize()
-                    : QueryVirtualDesktopSize();
+                VirtualDesktopSize desktopSize = QueryDesktopWindowSize();
+                uint scalePercent = QueryDesktopScaleFactorPercent();
 
                 _client = _rdpView.GetClient<IMsRdpClient10>();
-                _client.Server = new BinaryString("127.0.0.1");
-                _client.UserName = new BinaryString(string.IsNullOrWhiteSpace(_sandbox.GuestUsername)
-                    ? SandvisorConstants.DefaultGuestUsername
-                    : _sandbox.GuestUsername);
-                _client.DesktopWidth = desktopSize.Width;
-                _client.DesktopHeight = desktopSize.Height;
+                ConfigureClientSettings(_client, desktopSize, scalePercent);
+                SubscribeToClientEvents(_client, subscribeLoginCompleted: false);
 
-                if (_client.AdvancedSettings is IMsRdpClientAdvancedSettings7 adv7)
-                {
-                    adv7.RDPPort = _sandbox.LocalRdpTunnelPort;
-                    adv7.EnableCredSspSupport = true;
-                    adv7.AuthenticationLevel = 0; // Local loopback-to-HvSocket tunnel; skip untrusted CA dialog
-                    adv7.SmartSizing = IsFullDesktopMode;
-                    adv7.RedirectClipboard = _redirection.Clipboard != ClipboardMode.Disabled;
-                    adv7.AudioRedirectionMode = _redirection.RedirectAudioOutput ? 0u : 2u;
-                    adv7.AudioCaptureRedirectionMode = _redirection.RedirectMicrophone;
-                    adv7.RedirectPrinters = _redirection.RedirectPrinters;
-                    adv7.RedirectPorts = _redirection.RedirectComPorts;
-                    adv7.RedirectDrives = false;
-                    adv7.Compress = 1;
-                    adv7.BitmapPeristence = 1;
-                    adv7.EnableAutoReconnect = false;
-                    adv7.MaxReconnectAttempts = 0;
-                }
-
-                if (MSTSCLibExtensions.TryGetInterface(_client, out IMsRdpClientNonScriptable5? nonScriptable5) && nonScriptable5 is not null)
-                {
-                    nonScriptable5.UseMultimon = !IsFullDesktopMode;
-                    nonScriptable5.DisableRemoteAppCapsCheck = true;
-                    nonScriptable5.AllowPromptingForCredentials = false;
-                    nonScriptable5.DisableConnectionBar = true;
-                }
-
-                if (MSTSCLibExtensions.TryGetInterface(_client, out IMsRdpClientNonScriptable? nonScriptable) && nonScriptable is not null)
-                {
-                    nonScriptable.ClearTextPassword = new BinaryString(_password);
-                }
-
-                if (MSTSCLibExtensions.TryGetInterface(_client, out IMsRdpExtendedSettings? extended) && extended is not null)
-                {
-                    extended.SetProperty(new BinaryString("DesktopScaleFactor"), QueryDesktopScaleFactorPercent());
-                    extended.SetProperty(new BinaryString("EnableHardwareMode"), true);
-                }
-
-                ITSRemoteProgram3 remoteProgram = _client.RemoteProgram3;
-                remoteProgram.RemoteProgramMode = !IsFullDesktopMode;
-
-                _subscription = _client.Subscribe();
-                _subscription.RemoteWindowDisplayed += OnRemoteWindowDisplayed;
-                _subscription.RemoteProgramResultReceived += OnRemoteProgramResultReceived;
-                _subscription.FatalError += code =>
-                {
-                    string message = SandvisorLocalizer.Format("RailErr.FatalError", code);
-                    _loginCompletedTcs.TrySetException(new InvalidOperationException(message));
-                    _onError(message);
-                };
-                _subscription.LogonError += code =>
-                {
-                    // Microsoft IMsTscAxEvents::OnLogonError emits informational/progress codes:
-                    // -2 = LOGON_MSG_SESSION_CONTINUE (normal logon progress), -6 = LOGON_MSG_RECONNECT_SHOWN.
-                    if (code is -2 or -6 or 0)
-                    {
-                        return;
-                    }
-
-                    string message = SandvisorLocalizer.Format("RailErr.LogonFailed", code);
-                    _loginCompletedTcs.TrySetException(new InvalidOperationException(message));
-                    _onError(message);
-                };
-                _subscription.DisconnectedWithDetails += (_, args) =>
-                {
-                    int reason = args.DisconnectReason;
-                    int extendedReason = args.ExtendedDisconnectReason ?? 0;
-
-                    if (!_loginCompletedTcs.Task.IsCompleted)
-                    {
-                        _loginCompletedTcs.TrySetException(
-                            new InvalidOperationException(
-                                SandvisorLocalizer.Format("RailErr.DisconnectedBeforeLogin", reason)));
-                    }
-
-                    NotifyDisconnectedOnce(reason, extendedReason);
-                };
+                _diagnosticLogger?.Info(
+                    "RailSession",
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Connecting full-desktop RDP session sandbox='{_sandbox.SandboxId}' port={_sandbox.LocalRdpTunnelPort} desktop={desktopSize.Width}x{desktopSize.Height} scale={scalePercent}%."));
 
                 _rdpView.ConnectConfigured(false);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
+                _diagnosticLogger?.Error(
+                    "RailSession",
+                    $"Full-desktop OnClientReady failed for sandbox='{_sandbox.SandboxId}'.",
+                    ex);
                 _loginCompletedTcs.TrySetException(ex);
                 _onError(ex.Message);
             }
         }
 
+        private void ConfigureClientSettings(
+            IMsRdpClient10 client,
+            VirtualDesktopSize desktopSize,
+            uint scalePercent)
+        {
+            client.Server = new BinaryString("127.0.0.1");
+            client.UserName = new BinaryString(string.IsNullOrWhiteSpace(_sandbox.GuestUsername)
+                ? SandvisorConstants.DefaultGuestUsername
+                : _sandbox.GuestUsername);
+            client.DesktopWidth = desktopSize.Width;
+            client.DesktopHeight = desktopSize.Height;
+
+            IMsRdpClientAdvancedSettings8 adv = client.AdvancedSettings9;
+            adv.RDPPort = _sandbox.LocalRdpTunnelPort;
+            adv.EnableCredSspSupport = true;
+            adv.AuthenticationLevel = 0; // Local loopback-to-HvSocket tunnel; skip untrusted CA dialog
+            adv.SmartSizing = IsFullDesktopMode;
+            adv.RedirectClipboard = _redirection.Clipboard != ClipboardMode.Disabled;
+            adv.AudioRedirectionMode = _redirection.RedirectAudioOutput ? 0u : 2u;
+            adv.AudioCaptureRedirectionMode = _redirection.RedirectMicrophone;
+            adv.RedirectPrinters = _redirection.RedirectPrinters;
+            adv.RedirectPorts = _redirection.RedirectComPorts;
+            adv.RedirectDrives = false;
+            adv.Compress = 1;
+            adv.BitmapPeristence = 1;
+            adv.EnableAutoReconnect = false;
+            adv.MaxReconnectAttempts = 0;
+            adv.DisplayConnectionBar = false;
+            if (!IsFullDesktopMode)
+            {
+                // Prevent mstscax from calling SetParent(UIMainClass, NULL) on multi-monitor UseMultimon start.
+                adv.ContainerHandledFullScreen = 1;
+            }
+
+            if (!IsFullDesktopMode)
+            {
+                client.SecuredSettings3.KeyboardHookMode = 0;
+            }
+
+            if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpClientNonScriptable5? nonScriptable5) && nonScriptable5 is not null)
+            {
+                nonScriptable5.UseMultimon = !IsFullDesktopMode;
+                nonScriptable5.DisableRemoteAppCapsCheck = true;
+                nonScriptable5.AllowPromptingForCredentials = false;
+                nonScriptable5.DisableConnectionBar = true;
+            }
+
+            if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpClientNonScriptable? nonScriptable) && nonScriptable is not null)
+            {
+                nonScriptable.ClearTextPassword = new BinaryString(_password);
+            }
+
+            if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpExtendedSettings? extended) && extended is not null)
+            {
+                extended.SetProperty(new BinaryString("DesktopScaleFactor"), scalePercent);
+                extended.SetProperty(new BinaryString("EnableHardwareMode"), true);
+            }
+
+            ITSRemoteProgram3 remoteProgram = client.RemoteProgram3;
+            remoteProgram.RemoteProgramMode = !IsFullDesktopMode;
+        }
+
+        private void SubscribeToClientEvents(IMsRdpClient10 client, bool subscribeLoginCompleted)
+        {
+            _subscription = client.Subscribe();
+            _subscription.Connecting += () =>
+            {
+                _diagnosticLogger?.Debug("RailEvents", $"OnConnecting sandbox='{_sandbox.SandboxId}'.");
+            };
+            _subscription.Connected += () =>
+            {
+                _diagnosticLogger?.Debug("RailEvents", $"OnConnected sandbox='{_sandbox.SandboxId}'.");
+            };
+            if (subscribeLoginCompleted)
+            {
+                _subscription.LoginCompleted += () => OnLoginCompleted(this, EventArgs.Empty);
+            }
+
+            _subscription.AuthenticationWarningDisplayed += () =>
+            {
+                _diagnosticLogger?.Warning("RailEvents", $"AuthenticationWarningDisplayed sandbox='{_sandbox.SandboxId}'.");
+            };
+            _subscription.FullScreenRequested += () =>
+            {
+                // Deliberately ignore fullscreen requests so the hidden host container is never shown or moved.
+                _diagnosticLogger?.Debug("RailEvents", $"Ignored FullScreenRequested sandbox='{_sandbox.SandboxId}' fullDesktop={IsFullDesktopMode}.");
+            };
+            _subscription.LeaveFullScreenRequested += () =>
+            {
+                _diagnosticLogger?.Debug("RailEvents", $"Ignored LeaveFullScreenRequested sandbox='{_sandbox.SandboxId}'.");
+            };
+            _subscription.EnteredFullScreen += () =>
+            {
+                _diagnosticLogger?.Warning("RailEvents", $"Ignored EnteredFullScreen sandbox='{_sandbox.SandboxId}' fullDesktop={IsFullDesktopMode}.");
+            };
+            _subscription.LeftFullScreen += () =>
+            {
+                _diagnosticLogger?.Debug("RailEvents", $"Ignored LeftFullScreen sandbox='{_sandbox.SandboxId}'.");
+            };
+            _subscription.RemoteWindowDisplayed += OnRemoteWindowDisplayed;
+            _subscription.RemoteProgramResultReceived += OnRemoteProgramResultReceived;
+            _subscription.FatalError += code =>
+            {
+                string message = SandvisorLocalizer.Format("RailErr.FatalError", code);
+                _diagnosticLogger?.Error("RailEvents", $"FatalError code={code} sandbox='{_sandbox.SandboxId}': {message}");
+                _loginCompletedTcs.TrySetException(new InvalidOperationException(message));
+                _onError(message);
+            };
+            _subscription.LogonError += code =>
+            {
+                // Microsoft IMsTscAxEvents::OnLogonError emits informational/progress codes:
+                // -2 = LOGON_MSG_SESSION_CONTINUE (normal logon progress), -6 = LOGON_MSG_RECONNECT_SHOWN.
+                if (code is -2 or -6 or 0)
+                {
+                    _diagnosticLogger?.Debug("RailEvents", $"Informational LogonError code={code} sandbox='{_sandbox.SandboxId}'.");
+                    return;
+                }
+
+                string message = SandvisorLocalizer.Format("RailErr.LogonFailed", code);
+                _diagnosticLogger?.Error("RailEvents", $"LogonError code={code} sandbox='{_sandbox.SandboxId}': {message}");
+                _loginCompletedTcs.TrySetException(new InvalidOperationException(message));
+                _onError(message);
+            };
+            _subscription.DisconnectedWithDetails += (_, args) =>
+            {
+                int reason = args.DisconnectReason;
+                int extendedReason = args.ExtendedDisconnectReason ?? 0;
+                _isConnected = false;
+
+                bool unexpected = IsUnexpectedDisconnectReason(reason, extendedReason);
+                string detailsMessage = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"DisconnectedWithDetails sandbox='{_sandbox.SandboxId}' reason={reason} extended={extendedReason} detail='{args.DisconnectErrorMessage}' unexpected={unexpected}");
+
+                if (unexpected)
+                {
+                    _diagnosticLogger?.Warning("RailEvents", detailsMessage);
+                }
+                else
+                {
+                    _diagnosticLogger?.Info("RailEvents", detailsMessage);
+                }
+
+                CleanupTrackedWindows();
+                _onWindowCountChanged(0);
+
+                if (!_loginCompletedTcs.Task.IsCompleted)
+                {
+                    _loginCompletedTcs.TrySetException(
+                        new InvalidOperationException(
+                            SandvisorLocalizer.Format("RailErr.DisconnectedBeforeLogin", reason)));
+                }
+
+                NotifyDisconnectedOnce(reason, extendedReason);
+                Dispatcher.UIThread.Post(Dispose);
+            };
+        }
+
+        private void CleanupTrackedWindows()
+        {
+            _borderManager.ClearProcessRailAutoDiscovery(_sandbox.SandboxId);
+            _borderManager.DetachAllForSandbox(_sandbox.SandboxId);
+            foreach (nint hwnd in _trackedWindows.ToArray())
+            {
+                _borderManager.DetachBorder(hwnd);
+            }
+
+            _trackedWindows.Clear();
+        }
+
         private void OnLoginCompleted(object? sender, EventArgs e)
         {
             _isConnected = true;
+            _diagnosticLogger?.Info(
+                "RailSession",
+                $"LoginCompleted sandbox='{_sandbox.SandboxId}' fullDesktop={IsFullDesktopMode}.");
+
             if (IsFullDesktopMode && _rdpView is not null && !_disposed)
             {
                 try
@@ -768,6 +867,7 @@ public sealed partial class RailSessionManager : IDisposable
                 }
                 catch (Exception ex) when (ex is COMException or InvalidOperationException)
                 {
+                    _diagnosticLogger?.Debug("RailSession", $"Initial full-desktop TryUpdateSessionDisplaySettings skipped: {ex.Message}");
                 }
             }
 
@@ -785,14 +885,14 @@ public sealed partial class RailSessionManager : IDisposable
 
         private VirtualDesktopSize QueryDesktopWindowSize()
         {
-            if (_hiddenHostWindow is null)
+            if (_desktopHostWindow is null)
             {
                 return new VirtualDesktopSize(1280, 800);
             }
 
-            double scaling = _hiddenHostWindow.RenderScaling > 0 ? _hiddenHostWindow.RenderScaling : 1.0;
-            int pxWidth = (int)Math.Round(_hiddenHostWindow.ClientSize.Width * scaling);
-            int pxHeight = (int)Math.Round(_hiddenHostWindow.ClientSize.Height * scaling);
+            double scaling = _desktopHostWindow.RenderScaling > 0 ? _desktopHostWindow.RenderScaling : 1.0;
+            int pxWidth = (int)Math.Round(_desktopHostWindow.ClientSize.Width * scaling);
+            int pxHeight = (int)Math.Round(_desktopHostWindow.ClientSize.Height * scaling);
             if (pxWidth < 640 || pxHeight < 480)
             {
                 pxWidth = (int)Math.Round(1280 * scaling);
@@ -842,6 +942,7 @@ public sealed partial class RailSessionManager : IDisposable
                         }
                         catch (Exception ex) when (ex is COMException or InvalidOperationException)
                         {
+                            _diagnosticLogger?.Debug("RailSession", $"Debounced TryUpdateSessionDisplaySettings skipped: {ex.Message}");
                         }
                     });
                 }
@@ -858,23 +959,28 @@ public sealed partial class RailSessionManager : IDisposable
                 return;
             }
 
+            _diagnosticLogger?.Info("RailSession", $"Full-desktop editor window closed by user for sandbox='{_sandbox.SandboxId}'.");
+            if (_desktopHostWindow is not null)
+            {
+                _desktopHostWindow.Resized -= OnDesktopWindowResized;
+                _desktopHostWindow.Closed -= OnDesktopWindowClosed;
+                _desktopHostWindow = null;
+            }
+
             _isConnected = false;
             _onWindowCountChanged(0);
             NotifyDisconnectedOnce(disconnectReason: 1, extendedDisconnectReason: 0);
+            Dispatcher.UIThread.Post(Dispose);
         }
 
         private void OnViewDisconnected(object? sender, EventArgs e)
         {
-            _borderManager.ClearProcessRailAutoDiscovery(_sandbox.SandboxId);
-            _borderManager.DetachAllForSandbox(_sandbox.SandboxId);
-            foreach (nint hwnd in _trackedWindows.ToArray())
-            {
-                _borderManager.DetachBorder(hwnd);
-            }
-
-            _trackedWindows.Clear();
+            _diagnosticLogger?.Info("RailSession", $"RdpClientView.Disconnected raised for sandbox='{_sandbox.SandboxId}'.");
+            _isConnected = false;
+            CleanupTrackedWindows();
             _onWindowCountChanged(0);
             NotifyDisconnectedOnce(disconnectReason: 0, extendedDisconnectReason: 0);
+            Dispatcher.UIThread.Post(Dispose);
         }
 
         private void NotifyDisconnectedOnce(int disconnectReason, int extendedDisconnectReason)
@@ -915,6 +1021,12 @@ public sealed partial class RailSessionManager : IDisposable
             {
                 return;
             }
+
+            _diagnosticLogger?.Debug(
+                "RailEvents",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"OnRemoteWindowDisplayed sandbox='{_sandbox.SandboxId}' displayed={displayed} hwnd=0x{hwnd:X} attr={attribute}."));
 
             if (displayed)
             {
@@ -971,12 +1083,22 @@ public sealed partial class RailSessionManager : IDisposable
             RemoteProgramResult result,
             bool isExecutable)
         {
+            string programText = program?.ToString() ?? string.Empty;
             if (result != RemoteProgramResult.remoteAppResultOk)
             {
+                _diagnosticLogger?.Error(
+                    "RailEvents",
+                    $"RemoteProgramResultReceived failed sandbox='{_sandbox.SandboxId}' program='{programText}' result={result} isExecutable={isExecutable}.");
                 _onError(SandvisorLocalizer.Format(
                     "RailErr.RemoteAppLaunchFailed",
-                    program?.ToString() ?? string.Empty,
+                    programText,
                     result));
+            }
+            else
+            {
+                _diagnosticLogger?.Debug(
+                    "RailEvents",
+                    $"RemoteProgramResultReceived OK sandbox='{_sandbox.SandboxId}' program='{programText}' isExecutable={isExecutable}.");
             }
         }
     }

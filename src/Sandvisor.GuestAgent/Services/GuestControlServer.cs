@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.Globalization;
 using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
@@ -9,6 +10,7 @@ using System.Security;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.Extensions.Logging;
@@ -110,6 +112,7 @@ public sealed class GuestControlServer : IAsyncDisposable
 
     private const string FallbackAgentVersion = "1.4.0";
     private const int MaxReadFileChunkBytes = 1024 * 1024;
+    private const int MaxDiagnosticsPayloadBytes = 256 * 1024;
     private const uint TokenQuery = 0x0008u;
     private const uint TokenAdjustPrivileges = 0x0020u;
     private const uint SePrivilegeEnabled = 0x00000002u;
@@ -139,7 +142,9 @@ public sealed class GuestControlServer : IAsyncDisposable
     private readonly Action? _customStop;
     private readonly string? _railTrackerPipeName;
     private readonly bool _applyGuestSessionHardening;
+    private readonly GuestDiagnosticRingBuffer? _diagnosticRingBuffer;
     private readonly ILogger<GuestControlServer>? _logger;
+    private readonly DateTimeOffset _startedAtUtc = DateTimeOffset.UtcNow;
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly ConcurrentDictionary<long, Task> _activeClients = new();
     private readonly ConcurrentDictionary<long, Task> _activeRailPipeClients = new();
@@ -176,7 +181,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         KernelTelemetryCollector? telemetryCollector = null,
         bool ownsTelemetryCollector = true,
         Action<string>? scheduleServiceRestartAction = null,
-        bool applyGuestSessionHardening = false)
+        bool applyGuestSessionHardening = false,
+        GuestDiagnosticRingBuffer? diagnosticRingBuffer = null)
     {
         _mountManager = mountManager ?? new Plan9MountManager();
         _ownsMountManager = mountManager is null || ownsMountManager;
@@ -186,6 +192,7 @@ public sealed class GuestControlServer : IAsyncDisposable
         _scheduleServiceRestartAction = scheduleServiceRestartAction ?? ScheduleDetachedServiceRestart;
         _logger = logger;
         _applyGuestSessionHardening = applyGuestSessionHardening;
+        _diagnosticRingBuffer = diagnosticRingBuffer;
         _railTrackerPipeName = string.IsNullOrWhiteSpace(railTrackerPipeName)
             ? null
             : railTrackerPipeName.Trim();
@@ -201,7 +208,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         string? railTrackerPipeName = null,
         KernelTelemetryCollector? telemetryCollector = null,
         bool ownsTelemetryCollector = true,
-        Action<string>? scheduleServiceRestartAction = null)
+        Action<string>? scheduleServiceRestartAction = null,
+        GuestDiagnosticRingBuffer? diagnosticRingBuffer = null)
         : this(
             mountManager,
             ownsMountManager,
@@ -210,7 +218,9 @@ public sealed class GuestControlServer : IAsyncDisposable
             railTrackerPipeName,
             telemetryCollector ?? new KernelTelemetryCollector(enableEtwSession: false),
             telemetryCollector is null || ownsTelemetryCollector,
-            scheduleServiceRestartAction)
+            scheduleServiceRestartAction,
+            applyGuestSessionHardening: false,
+            diagnosticRingBuffer: diagnosticRingBuffer)
     {
         ArgumentNullException.ThrowIfNull(tcpListener);
         _tcpListener = tcpListener;
@@ -227,7 +237,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         string? railTrackerPipeName = null,
         KernelTelemetryCollector? telemetryCollector = null,
         bool ownsTelemetryCollector = true,
-        Action<string>? scheduleServiceRestartAction = null)
+        Action<string>? scheduleServiceRestartAction = null,
+        GuestDiagnosticRingBuffer? diagnosticRingBuffer = null)
         : this(
             mountManager,
             ownsMountManager,
@@ -236,7 +247,9 @@ public sealed class GuestControlServer : IAsyncDisposable
             railTrackerPipeName,
             telemetryCollector ?? new KernelTelemetryCollector(enableEtwSession: false),
             telemetryCollector is null || ownsTelemetryCollector,
-            scheduleServiceRestartAction)
+            scheduleServiceRestartAction,
+            applyGuestSessionHardening: false,
+            diagnosticRingBuffer: diagnosticRingBuffer)
     {
         ArgumentNullException.ThrowIfNull(acceptClientStreamAsync);
         _customAcceptAsync = acceptClientStreamAsync;
@@ -268,7 +281,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         string? railTrackerPipeName = null,
         KernelTelemetryCollector? telemetryCollector = null,
         bool ownsTelemetryCollector = true,
-        Action<string>? scheduleServiceRestartAction = null)
+        Action<string>? scheduleServiceRestartAction = null,
+        GuestDiagnosticRingBuffer? diagnosticRingBuffer = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(listenPort);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(listenPort, ushort.MaxValue);
@@ -284,7 +298,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             railTrackerPipeName: railTrackerPipeName,
             telemetryCollector: telemetryCollector,
             ownsTelemetryCollector: ownsTelemetryCollector,
-            scheduleServiceRestartAction: scheduleServiceRestartAction);
+            scheduleServiceRestartAction: scheduleServiceRestartAction,
+            diagnosticRingBuffer: diagnosticRingBuffer);
     }
 
     internal static void ApplyGuestSessionHardeningBestEffort(ILogger? logger = null)
@@ -628,6 +643,8 @@ public sealed class GuestControlServer : IAsyncDisposable
                     await HandleFlushVolumesAsync(requestId, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.UpgradeAgent, StringComparison.OrdinalIgnoreCase) =>
                     await HandleUpgradeAgentAsync(request, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.GetDiagnostics, StringComparison.OrdinalIgnoreCase) =>
+                    HandleGetDiagnostics(requestId),
                 string c when c.Equals(GuestControlCommands.ShutdownGuest, StringComparison.OrdinalIgnoreCase) =>
                     await HandleShutdownGuestAsync(requestId, cancellationToken).ConfigureAwait(false),
                 _ => new GuestControlResponse(
@@ -1274,16 +1291,113 @@ public sealed class GuestControlServer : IAsyncDisposable
             _telemetryCollector.SetTelemetryEnabled(request.TelemetryEnabled.Value);
         }
 
+        if (request.DebugLoggingEnabled is bool debugLoggingEnabled)
+        {
+            _diagnosticRingBuffer?.SetDebugEnabled(debugLoggingEnabled);
+        }
+
         if (_logger is not null)
         {
             GuestControlServerLog.TelemetryConfigured(
                 _logger,
                 _telemetryCollector.IsTelemetryEnabled,
                 _telemetryCollector.TrackInteractiveShellChildren,
-                request.WatchLaunchPaths?.Count ?? 0);
+                request.WatchLaunchPaths?.Count ?? 0,
+                _diagnosticRingBuffer?.IsDebugEnabled ?? false);
         }
 
         return new GuestControlResponse(request.RequestId, Success: true);
+    }
+
+    private GuestControlResponse HandleGetDiagnostics(string requestId)
+    {
+        (int activeProcesses, bool processTreeExited) = ReadProcessState();
+        int interactiveSessionCount;
+        lock (_processLock)
+        {
+            interactiveSessionCount = _interactiveRailSessions.Count;
+        }
+
+        TimeSpan uptime = DateTimeOffset.UtcNow - _startedAtUtc;
+        IReadOnlyList<string> ringEntries = _diagnosticRingBuffer?.GetSnapshot() ?? [];
+        string railExecTail = GuestDiagnosticRingBuffer.ReadRailExecLogTail(
+            GuestDiagnosticRingBuffer.DefaultRailExecTailBytes);
+
+        var sb = new StringBuilder(4096);
+        sb.AppendLine("Sandvisor GuestAgent Diagnostics");
+        sb.AppendLine("================================");
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"CapturedAtUtc: {DateTimeOffset.UtcNow:O}"));
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"GuestAgentVersion: {AgentVersion}"));
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ProcessId: {Environment.ProcessId}"));
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"OSVersion: {Environment.OSVersion}"));
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"StartedAtUtc: {_startedAtUtc:O}"));
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"UptimeSeconds: {uptime.TotalSeconds:F1}"));
+        sb.AppendLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"DebugLoggingEnabled: {_diagnosticRingBuffer?.IsDebugEnabled ?? false}"));
+        sb.AppendLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"TelemetryEnabled: {_telemetryCollector.IsTelemetryEnabled} (TrackShellChildren={_telemetryCollector.TrackInteractiveShellChildren})"));
+        sb.AppendLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"Sessions: InteractiveRail={interactiveSessionCount}, ActiveProcesses={activeProcesses}, ProcessTreeExited={processTreeExited}, ActiveControlClients={_activeClients.Count}"));
+        sb.AppendLine();
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"GuestAgent Log Ring Buffer ({ringEntries.Count} entries)"));
+        sb.AppendLine("----------------------------------------");
+
+        if (ringEntries.Count == 0)
+        {
+            sb.AppendLine("(no entries)");
+        }
+        else
+        {
+            for (int i = 0; i < ringEntries.Count; i++)
+            {
+                sb.AppendLine(ringEntries[i]);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(railExecTail))
+        {
+            sb.AppendLine();
+            sb.AppendLine("sandvisor-rail-exec.log Tail");
+            sb.AppendLine("----------------------------");
+            sb.AppendLine(railExecTail);
+        }
+
+        string combined = CapUtf8Payload(sb.ToString(), MaxDiagnosticsPayloadBytes);
+
+        return new GuestControlResponse(
+            RequestId: requestId,
+            Success: true,
+            GuestAgentVersion: AgentVersion,
+            DiagnosticsLog: combined);
+    }
+
+    private static string CapUtf8Payload(string text, int maxUtf8Bytes)
+    {
+        if (string.IsNullOrEmpty(text) || Encoding.UTF8.GetByteCount(text) <= maxUtf8Bytes)
+        {
+            return text;
+        }
+
+        const string TruncationMarker = "\r\n[... truncated to fit 256 KB diagnostics payload cap ...]\r\n";
+        byte[] fullBytes = Encoding.UTF8.GetBytes(text);
+        int markerBytes = Encoding.UTF8.GetByteCount(TruncationMarker);
+        int keepTailBytes = Math.Max(0, maxUtf8Bytes - markerBytes);
+        if (keepTailBytes == 0)
+        {
+            return TruncationMarker.Trim();
+        }
+
+        int startOffset = fullBytes.Length - keepTailBytes;
+        while (startOffset < fullBytes.Length && (fullBytes[startOffset] & 0xC0) == 0x80)
+        {
+            startOffset++;
+        }
+
+        string tail = Encoding.UTF8.GetString(fullBytes, startOffset, fullBytes.Length - startOffset);
+        return TruncationMarker.TrimStart() + tail;
     }
 
     private static async Task<GuestControlResponse> HandleReadFileAsync(
@@ -3105,12 +3219,13 @@ internal static partial class GuestControlServerLog
     [LoggerMessage(
         EventId = 3016,
         Level = LogLevel.Information,
-        Message = "Updated telemetry configuration (Enabled={Enabled}, TrackInteractiveShellChildren={TrackInteractiveShellChildren}, AddedWatchPaths={AddedWatchPaths}).")]
+        Message = "Updated telemetry configuration (Enabled={Enabled}, TrackInteractiveShellChildren={TrackInteractiveShellChildren}, AddedWatchPaths={AddedWatchPaths}, DebugLoggingEnabled={DebugLoggingEnabled}).")]
     internal static partial void TelemetryConfigured(
         ILogger logger,
         bool enabled,
         bool trackInteractiveShellChildren,
-        int addedWatchPaths);
+        int addedWatchPaths,
+        bool debugLoggingEnabled);
 
     [LoggerMessage(
         EventId = 3017,

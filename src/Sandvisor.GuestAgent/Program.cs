@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Console;
 using Sandvisor.Core.Models;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.GuestAgent.WinFsp;
@@ -26,48 +27,93 @@ internal static class Program
 
         GuestControlServer.TryDeletePreviousBinaryLeftover();
 
-        IHostBuilder hostBuilder = Host.CreateDefaultBuilder(args)
-            .ConfigureLogging(logging =>
-            {
-                logging.ClearProviders();
-                logging.AddSimpleConsole(console =>
-                {
-                    console.SingleLine = true;
-                    console.TimestampFormat = "HH:mm:ss ";
-                });
-                logging.SetMinimumLevel(LogLevel.Information);
-            })
-            .ConfigureServices(services =>
-            {
-                services.AddSingleton(options);
-                services.AddSingleton(sp => new Plan9MountManager(
-                    transportFactory: null,
-                    startWinFspDispatcher: true,
-                    loggerFactory: sp.GetRequiredService<ILoggerFactory>()));
-                services.AddSingleton(sp => new KernelTelemetryCollector(
-                    sp.GetRequiredService<ILogger<KernelTelemetryCollector>>()));
-                services.AddSingleton(sp => CreateRdpBridge(
-                    options,
-                    sp.GetRequiredService<ILogger<GuestRdpBridge>>()));
-                services.AddSingleton(sp => CreateControlServer(
-                    options,
-                    sp.GetRequiredService<Plan9MountManager>(),
-                    sp.GetRequiredService<KernelTelemetryCollector>(),
-                    sp.GetRequiredService<ILogger<GuestControlServer>>()));
-                services.AddHostedService<GuestAgentHostedService>();
-            });
+        using var diagnosticRingBuffer = new GuestDiagnosticRingBuffer();
 
-        if (!options.ConsoleMode)
+        UnhandledExceptionEventHandler unhandledExceptionHandler = (_, eventArgs) =>
         {
-            hostBuilder.UseWindowsService(serviceOptions =>
+            if (eventArgs.ExceptionObject is Exception ex)
             {
-                serviceOptions.ServiceName = SandvisorConstants.GuestAgentServiceName;
-            });
-        }
+                diagnosticRingBuffer.Append(
+                    LogLevel.Critical,
+                    "Sandvisor.GuestAgent.UnhandledException",
+                    $"Unhandled AppDomain exception (isTerminating={eventArgs.IsTerminating}).",
+                    ex);
+            }
+            else
+            {
+                diagnosticRingBuffer.Append(
+                    LogLevel.Critical,
+                    "Sandvisor.GuestAgent.UnhandledException",
+                    $"Unhandled non-Exception object (isTerminating={eventArgs.IsTerminating}): {eventArgs.ExceptionObject}");
+            }
+        };
 
-        using IHost host = hostBuilder.Build();
-        await host.RunAsync().ConfigureAwait(false);
-        return 0;
+        EventHandler<UnobservedTaskExceptionEventArgs> unobservedTaskHandler = (_, eventArgs) =>
+        {
+            diagnosticRingBuffer.Append(
+                LogLevel.Error,
+                "Sandvisor.GuestAgent.UnobservedTaskException",
+                "Unobserved background task exception.",
+                eventArgs.Exception);
+        };
+
+        AppDomain.CurrentDomain.UnhandledException += unhandledExceptionHandler;
+        TaskScheduler.UnobservedTaskException += unobservedTaskHandler;
+
+        try
+        {
+            IHostBuilder hostBuilder = Host.CreateDefaultBuilder(args)
+                .ConfigureLogging(logging =>
+                {
+                    logging.ClearProviders();
+                    logging.SetMinimumLevel(LogLevel.Debug);
+                    logging.AddSimpleConsole(console =>
+                    {
+                        console.SingleLine = true;
+                        console.TimestampFormat = "HH:mm:ss ";
+                    });
+                    logging.AddFilter<ConsoleLoggerProvider>(null, LogLevel.Information);
+                    logging.AddProvider(diagnosticRingBuffer);
+                })
+                .ConfigureServices(services =>
+                {
+                    services.AddSingleton(options);
+                    services.AddSingleton(diagnosticRingBuffer);
+                    services.AddSingleton(sp => new Plan9MountManager(
+                        transportFactory: null,
+                        startWinFspDispatcher: true,
+                        loggerFactory: sp.GetRequiredService<ILoggerFactory>()));
+                    services.AddSingleton(sp => new KernelTelemetryCollector(
+                        sp.GetRequiredService<ILogger<KernelTelemetryCollector>>()));
+                    services.AddSingleton(sp => CreateRdpBridge(
+                        options,
+                        sp.GetRequiredService<ILogger<GuestRdpBridge>>()));
+                    services.AddSingleton(sp => CreateControlServer(
+                        options,
+                        sp.GetRequiredService<Plan9MountManager>(),
+                        sp.GetRequiredService<KernelTelemetryCollector>(),
+                        sp.GetRequiredService<GuestDiagnosticRingBuffer>(),
+                        sp.GetRequiredService<ILogger<GuestControlServer>>()));
+                    services.AddHostedService<GuestAgentHostedService>();
+                });
+
+            if (!options.ConsoleMode)
+            {
+                hostBuilder.UseWindowsService(serviceOptions =>
+                {
+                    serviceOptions.ServiceName = SandvisorConstants.GuestAgentServiceName;
+                });
+            }
+
+            using IHost host = hostBuilder.Build();
+            await host.RunAsync().ConfigureAwait(false);
+            return 0;
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.UnhandledException -= unhandledExceptionHandler;
+            TaskScheduler.UnobservedTaskException -= unobservedTaskHandler;
+        }
     }
 
     private static GuestRdpBridge CreateRdpBridge(
@@ -83,6 +129,7 @@ internal static class Program
         GuestAgentOptions options,
         Plan9MountManager mountManager,
         KernelTelemetryCollector telemetryCollector,
+        GuestDiagnosticRingBuffer diagnosticRingBuffer,
         ILogger<GuestControlServer> logger)
     {
         return options.ControlListenPort is int tcpPort
@@ -93,7 +140,8 @@ internal static class Program
                 logger: logger,
                 railTrackerPipeName: options.RailTrackerPipeName,
                 telemetryCollector: telemetryCollector,
-                ownsTelemetryCollector: false)
+                ownsTelemetryCollector: false,
+                diagnosticRingBuffer: diagnosticRingBuffer)
             : new GuestControlServer(
                 mountManager,
                 ownsMountManager: false,
@@ -101,7 +149,8 @@ internal static class Program
                 railTrackerPipeName: options.RailTrackerPipeName ?? SandvisorConstants.GuestRailTrackerPipeName,
                 telemetryCollector: telemetryCollector,
                 ownsTelemetryCollector: false,
-                applyGuestSessionHardening: !options.ConsoleMode);
+                applyGuestSessionHardening: !options.ConsoleMode,
+                diagnosticRingBuffer: diagnosticRingBuffer);
     }
 
     private static void PrintUsage()

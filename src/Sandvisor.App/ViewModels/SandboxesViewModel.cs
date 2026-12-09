@@ -1429,6 +1429,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
         if (!response.Success)
         {
+            AppDiagnostics.Warning("Sandboxes", $"EnumerateHostAdapters failed: {response.ErrorMessage}");
             return;
         }
 
@@ -1651,11 +1652,13 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 TemplateId: string.IsNullOrWhiteSpace(profile.TemplateId) ? null : profile.TemplateId,
                 NetworkOverride: profile.Network?.Mode);
 
+            AppDiagnostics.Debug("Sandboxes", $"Launching selected sandbox '{profile.Id}' ({profile.Name}).");
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.LaunchSandbox, Launch: launchReq));
 
             if (!response.Success || response.LaunchedSandbox is null)
             {
+                AppDiagnostics.Warning("Sandboxes", $"LaunchSandbox failed for '{profile.Id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1692,12 +1695,14 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         SetSandboxBusy(id, SandboxBusyAction.Stopping);
         try
         {
+            AppDiagnostics.Info("Sandboxes", $"Stopping sandbox '{id}' ({name}).");
             await _railController.DisconnectSandboxAsync(id);
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.StopSandbox, SandboxId: id));
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Sandboxes", $"StopSandbox failed for '{id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1726,12 +1731,14 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         SetSandboxBusy(id, SandboxBusyAction.SavingState);
         try
         {
+            AppDiagnostics.Info("Sandboxes", $"Hibernating sandbox '{id}' ({name}).");
             await _railController.DisconnectSandboxAsync(id);
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.SaveSandboxState, SandboxId: id));
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Sandboxes", $"SaveSandboxState failed for '{id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1771,6 +1778,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Sandboxes", $"CreateSnapshot failed for '{sandboxId}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1850,6 +1858,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Sandboxes", $"CompactSandbox failed for '{sandboxId}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1891,12 +1900,14 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         SetSandboxBusy(sandboxId, SandboxBusyAction.Starting);
         try
         {
+            AppDiagnostics.Info("Sandboxes", $"Restarting sandbox '{sandboxId}' ({sandboxName}).");
             await _railController.DisconnectSandboxAsync(sandboxId);
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.RestartSandbox, SandboxId: sandboxId));
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Sandboxes", $"RestartSandbox failed for '{sandboxId}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1938,6 +1949,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Sandboxes", $"RollbackSnapshot failed for '{sandboxId}' snapshot='{snapshot.Id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1965,6 +1977,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Sandboxes", $"DeleteSnapshot failed for '{sandboxId}' snapshot='{snapshot.Id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -1983,12 +1996,14 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         SetSandboxBusy(id, SandboxBusyAction.Deleting);
         try
         {
+            AppDiagnostics.Info("Sandboxes", $"Deleting sandbox '{id}' ({name}).");
             await _railController.DisconnectSandboxAsync(id);
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.DeleteSandbox, SandboxId: id));
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Sandboxes", $"DeleteSandbox failed for '{id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -2139,6 +2154,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            AppDiagnostics.Error("Sandboxes", "Failed while saving sandbox profile changes.", ex);
             lock (_autoSaveSync)
             {
                 _saveLoopRunning = false;
@@ -2189,6 +2205,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Sandboxes", $"SaveSandbox failed for '{updated.Id}': {response.ErrorMessage}");
                 RunOnUiThread(() =>
                 {
                     RevertToLastLoadedProfile();

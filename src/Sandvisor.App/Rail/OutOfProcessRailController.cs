@@ -6,6 +6,7 @@ using System.IO.Pipes;
 using System.Security.Principal;
 using System.Text.Json;
 using Sandvisor.App.Services;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -30,6 +31,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
     private readonly string? _workerExecutableOverride;
     private readonly ConcurrentDictionary<string, WorkerSession> _workers = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _sandboxGates = new(StringComparer.OrdinalIgnoreCase);
+    private int _debugLoggingEnabled;
     private bool _disposed;
 
     public event Action<string, int>? WindowCountChanged;
@@ -106,6 +108,10 @@ public sealed class OutOfProcessRailController : IRailSessionController
 
                     try
                     {
+                        AppDiagnostics.Debug(
+                            "RailController",
+                            $"Sending Launch command to live RAIL worker sandbox='{sandbox.SandboxId}' exe='{launch.ExecutablePath}' file='{launch.FilePath}'.");
+
                         var launchCommand = new RailWorkerCommand(
                             CommandId: Guid.NewGuid().ToString("N"),
                             Kind: RailWorkerCommandKinds.Launch,
@@ -113,7 +119,8 @@ public sealed class OutOfProcessRailController : IRailSessionController
                             Redirection: redirection,
                             Launch: launch,
                             GracePeriodSeconds: effectiveGraceSeconds,
-                            UiLanguage: SandvisorLocalizer.EffectiveLanguage);
+                            UiLanguage: SandvisorLocalizer.EffectiveLanguage,
+                            DebugLoggingEnabled: Volatile.Read(ref _debugLoggingEnabled) != 0);
 
                         RailWorkerEvent launchResult = await existing
                             .SendCommandAndWaitAsync(launchCommand, cancellationToken)
@@ -121,19 +128,23 @@ public sealed class OutOfProcessRailController : IRailSessionController
 
                         if (!launchResult.Success)
                         {
-                            throw new InvalidOperationException(
-                                launchResult.ErrorMessage
-                                ?? SandvisorLocalizer.Format("RailErr.RemoteAppLaunchFailed", sandbox.Name, "error"));
+                            string message = launchResult.ErrorMessage
+                                ?? SandvisorLocalizer.Format("RailErr.RemoteAppLaunchFailed", sandbox.Name, "error");
+                            AppDiagnostics.Warning("RailController", $"Launch command failed for sandbox='{sandbox.SandboxId}': {message}");
+                            throw new InvalidOperationException(message);
                         }
 
+                        AppDiagnostics.Debug("RailController", $"Launch command succeeded for sandbox='{sandbox.SandboxId}'.");
                         return;
                     }
-                    catch (IOException)
+                    catch (IOException ex)
                     {
+                        AppDiagnostics.Warning("RailController", $"Live RAIL worker pipe I/O failed during Launch for sandbox='{sandbox.SandboxId}'; respawning worker.", ex);
                         // Worker exited between check and send; clean up and respawn below.
                     }
-                    catch (ObjectDisposedException)
+                    catch (ObjectDisposedException ex)
                     {
+                        AppDiagnostics.Debug("RailController", $"Live RAIL worker disposed during Launch for sandbox='{sandbox.SandboxId}': {ex.Message}");
                     }
                 }
 
@@ -167,6 +178,8 @@ public sealed class OutOfProcessRailController : IRailSessionController
             return;
         }
 
+        AppDiagnostics.Debug("RailController", $"Disconnecting RAIL worker for sandbox='{sandboxId}'.");
+
         if (!_sandboxGates.TryGetValue(sandboxId, out SemaphoreSlim? gate))
         {
             if (_workers.TryRemove(sandboxId, out WorkerSession? untracked))
@@ -191,6 +204,30 @@ public sealed class OutOfProcessRailController : IRailSessionController
             if (!_workers.ContainsKey(sandboxId))
             {
                 TryEvictEphemeralGate(sandboxId, gate);
+            }
+        }
+    }
+
+    public void SetDebugLoggingEnabled(bool enabled)
+    {
+        int nextValue = enabled ? 1 : 0;
+        int previousValue = Interlocked.Exchange(ref _debugLoggingEnabled, nextValue);
+        if (previousValue == nextValue || _disposed)
+        {
+            return;
+        }
+
+        AppDiagnostics.Info("RailController", $"RAIL debug logging {(enabled ? "enabled" : "disabled")}; broadcasting to {_workers.Count} live worker(s).");
+
+        foreach (WorkerSession session in _workers.Values)
+        {
+            if (session.IsAlive)
+            {
+                var command = new RailWorkerCommand(
+                    CommandId: Guid.NewGuid().ToString("N"),
+                    Kind: RailWorkerCommandKinds.SetLogLevel,
+                    DebugLoggingEnabled: enabled);
+                _ = session.TrySendOneWayAsync(command);
             }
         }
     }
@@ -293,6 +330,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
 
         Process? process = null;
         WorkerSession? session = null;
+        bool debugLogging = Volatile.Read(ref _debugLoggingEnabled) != 0;
         try
         {
             var startInfo = new ProcessStartInfo
@@ -311,10 +349,39 @@ public sealed class OutOfProcessRailController : IRailSessionController
             startInfo.ArgumentList.Add(RailWorkerHost.ParentPidFlag);
             startInfo.ArgumentList.Add(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
 
+            string? msRdpExLogPath = null;
+            if (debugLogging)
+            {
+                startInfo.ArgumentList.Add(RailWorkerHost.DebugFlag);
+
+                string userLogsDir = DiagnosticLogPaths.GetUserLogsDirectory();
+                try
+                {
+                    Directory.CreateDirectory(userLogsDir);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    AppDiagnostics.Warning("RailController", $"Unable to create user logs directory '{userLogsDir}'.", ex);
+                }
+
+                RollingDiagnosticLogger.PrunePrefixFiles(userLogsDir, "msrdpex", 8);
+                string sandboxToken = DiagnosticLogPaths.SanitizeFileToken(sandbox.SandboxId, "sandbox");
+                string stamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+                msRdpExLogPath = Path.Combine(userLogsDir, $"msrdpex-{sandboxToken}-{stamp}.log");
+
+                startInfo.Environment["MSRDPEX_LOG_ENABLED"] = "1";
+                startInfo.Environment["MSRDPEX_LOG_LEVEL"] = "DEBUG";
+                startInfo.Environment["MSRDPEX_LOG_FILE_PATH"] = msRdpExLogPath;
+            }
+
             process = Process.Start(startInfo)
                 ?? throw new InvalidOperationException(SandvisorLocalizer.Get("RailErr.WorkerStartFailed"));
 
-            await WaitForWorkerConnectionAsync(serverPipe, process, cancellationToken).ConfigureAwait(false);
+            AppDiagnostics.Debug(
+                "RailController",
+                $"Spawned RAIL worker pid={process.Id} sandbox='{sandbox.SandboxId}' fullDesktop={sandbox.UseFullDesktopRdp} debug={debugLogging} msRdpExLog='{msRdpExLogPath ?? "none"}'.");
+
+            await WaitForWorkerConnectionAsync(serverPipe, process, sandbox.SandboxId, cancellationToken).ConfigureAwait(false);
 
             CallerIdentityInfo caller = PipeSecurityHelper.VerifyClientCaller(serverPipe, currentUserSid);
             if (caller.ProcessId != process.Id)
@@ -322,6 +389,8 @@ public sealed class OutOfProcessRailController : IRailSessionController
                 throw new UnauthorizedAccessException(
                     $"Rejected unexpected RAIL worker pipe caller PID {caller.ProcessId}; expected PID {process.Id}.");
             }
+
+            AppDiagnostics.Debug("RailController", $"RAIL worker pipe connected and authenticated pid={process.Id} sandbox='{sandbox.SandboxId}'.");
 
             session = new WorkerSession(
                 sandbox.SandboxId,
@@ -344,7 +413,8 @@ public sealed class OutOfProcessRailController : IRailSessionController
                 Redirection: redirection,
                 Launch: launch,
                 GracePeriodSeconds: gracePeriodSeconds,
-                UiLanguage: SandvisorLocalizer.EffectiveLanguage);
+                UiLanguage: SandvisorLocalizer.EffectiveLanguage,
+                DebugLoggingEnabled: debugLogging);
 
             RailWorkerEvent initResult = await session
                 .SendCommandAndWaitAsync(initCommand, cancellationToken)
@@ -356,10 +426,12 @@ public sealed class OutOfProcessRailController : IRailSessionController
                     initResult.ErrorMessage ?? SandvisorLocalizer.Get("RailErr.WorkerStartFailed"));
             }
 
+            AppDiagnostics.Info("RailController", $"RAIL worker initialized sandbox='{sandbox.SandboxId}' pid={session.ProcessId}.");
             return session;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            AppDiagnostics.Error("RailController", $"Failed to spawn/initialize RAIL worker for sandbox='{sandbox.SandboxId}'.", ex);
             if (session is not null)
             {
                 await session.TerminateAndDisposeAsync().ConfigureAwait(false);
@@ -386,6 +458,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
     private static async Task WaitForWorkerConnectionAsync(
         NamedPipeServerStream serverPipe,
         Process workerProcess,
+        string sandboxId,
         CancellationToken cancellationToken)
     {
         using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -399,9 +472,23 @@ public sealed class OutOfProcessRailController : IRailSessionController
         {
             if (connectCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
+                AppDiagnostics.Error("RailController", $"Timed out waiting for RAIL worker pipe connection sandbox='{sandboxId}' pid={workerProcess.Id}.");
                 throw new InvalidOperationException(SandvisorLocalizer.Get("RailErr.WorkerTimeout"));
             }
 
+            int? exitCode = null;
+            try
+            {
+                if (workerProcess.HasExited)
+                {
+                    exitCode = workerProcess.ExitCode;
+                }
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
+            AppDiagnostics.Error("RailController", $"RAIL worker exited before connecting sandbox='{sandboxId}' pid={workerProcess.Id} exitCode={exitCode?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}.");
             connectCts.Cancel();
             throw new InvalidOperationException(SandvisorLocalizer.Get("RailErr.WorkerExitedEarly"));
         }
@@ -412,6 +499,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
+            AppDiagnostics.Error("RailController", $"Timed out awaiting RAIL worker pipe handshake sandbox='{sandboxId}' pid={workerProcess.Id}.");
             throw new InvalidOperationException(SandvisorLocalizer.Get("RailErr.WorkerTimeout"));
         }
     }
@@ -463,6 +551,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
 
     private void OnWorkerSessionError(string sandboxId, string message)
     {
+        AppDiagnostics.Error("RailController", $"RAIL worker reported session error for sandbox='{sandboxId}': {message}");
         if (!_disposed)
         {
             SessionError?.Invoke(sandboxId, message);
@@ -471,6 +560,20 @@ public sealed class OutOfProcessRailController : IRailSessionController
 
     private void OnWorkerDisconnected(WorkerSession session, int disconnectReason, int extendedDisconnectReason)
     {
+        bool unexpected = RailSessionManager.IsUnexpectedDisconnectReason(disconnectReason, extendedDisconnectReason);
+        if (unexpected)
+        {
+            AppDiagnostics.Warning(
+                "RailController",
+                $"RAIL worker disconnected unexpectedly sandbox='{session.SandboxId}' pid={session.ProcessId} reason={disconnectReason} extended={extendedDisconnectReason}.");
+        }
+        else
+        {
+            AppDiagnostics.Info(
+                "RailController",
+                $"RAIL worker disconnected sandbox='{session.SandboxId}' pid={session.ProcessId} reason={disconnectReason} extended={extendedDisconnectReason}.");
+        }
+
         RemoveWorkerIfCurrent(session.SandboxId, session);
         if (!_workers.ContainsKey(session.SandboxId)
             && _sandboxGates.TryGetValue(session.SandboxId, out SemaphoreSlim? gate)
@@ -511,6 +614,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
     {
         private readonly string _sandboxId;
         private readonly Process _process;
+        private readonly int _processId;
         private readonly NamedPipeServerStream _pipe;
         private readonly Action<string, int> _onWindowCountChanged;
         private readonly Action<string, string> _onSessionError;
@@ -536,6 +640,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
         {
             _sandboxId = sandboxId;
             _process = process;
+            _processId = process.Id;
             _pipe = pipe;
             _onWindowCountChanged = onWindowCountChanged;
             _onSessionError = onSessionError;
@@ -543,6 +648,8 @@ public sealed class OutOfProcessRailController : IRailSessionController
         }
 
         public string SandboxId => _sandboxId;
+
+        public int ProcessId => _processId;
 
         public int TrackedWindowCount => Volatile.Read(ref _trackedWindowCount);
 
@@ -719,6 +826,10 @@ public sealed class OutOfProcessRailController : IRailSessionController
             }
             catch (Exception ex) when (ex is IOException or ObjectDisposedException or JsonException or InvalidDataException)
             {
+                if (Volatile.Read(ref _suppressDisconnectEvent) == 0)
+                {
+                    AppDiagnostics.Warning("RailController", $"RAIL worker pipe read error sandbox='{_sandboxId}' pid={_processId}.", ex);
+                }
             }
             finally
             {
@@ -727,6 +838,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
 
                 if (Volatile.Read(ref _suppressDisconnectEvent) == 0)
                 {
+                    AppDiagnostics.Warning("RailController", $"RAIL worker pipe closed unexpectedly sandbox='{_sandboxId}' pid={_processId}; emitting disconnect 2308.");
                     // Worker pipe closed without an explicit SessionDisconnected frame (transport drop or worker exit).
                     NotifyDisconnectedOnce(disconnectReason: 2308, extendedDisconnectReason: 0);
                 }

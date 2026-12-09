@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
@@ -33,6 +34,10 @@ internal static partial class RailProcessLauncher
     private const int WtsSessionDisconnected = 4;
     private const uint WtsCurrentSession = 0xFFFFFFFFu;
     private const string RailExecLogFileName = "sandvisor-rail-exec.log";
+    private const long MaxRailExecLogBytes = 256L * 1024;
+    private const int TrimmedRailExecTailBytes = 64 * 1024;
+
+    private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private static readonly TimeSpan s_pipeIoTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan s_pollInterval = TimeSpan.FromMilliseconds(350);
@@ -68,6 +73,15 @@ internal static partial class RailProcessLauncher
         NamedPipeClientStream? trackerPipe = await TryConnectTrackerPipeAsync(
             options.PipeName,
             cancellationToken).ConfigureAwait(false);
+
+        if (trackerPipe is null && !string.IsNullOrWhiteSpace(options.PipeName))
+        {
+            AppendDiagnosticLog(
+                options,
+                "WRN",
+                $"RAIL tracker pipe '{options.PipeName}' unavailable; lifecycle tracking degraded.",
+                exception: null);
+        }
 
         await using (trackerPipe)
         await using (var jobTracker = new ProcessTreeJobTracker(killOnClose: true))
@@ -117,7 +131,7 @@ internal static partial class RailProcessLauncher
             }
             catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
             {
-                AppendDiagnosticLog(options, "LaunchTarget failed", ex);
+                AppendDiagnosticLog(options, "ERR", "LaunchTarget failed", ex);
                 _ = await TrySendTrackerMessageAsync(
                     trackerPipe,
                     new RailTrackerMessage(
@@ -165,6 +179,7 @@ internal static partial class RailProcessLauncher
                     {
                         AppendDiagnosticLog(
                             options,
+                            "WRN",
                             string.Create(
                                 CultureInfo.InvariantCulture,
                                 $"Session 0 attach-pid for elevated PID {launchedPid} failed: {attachAck?.ErrorMessage ?? "RAIL tracker pipe unavailable"}."),
@@ -190,18 +205,44 @@ internal static partial class RailProcessLauncher
                     initialSession0Active = Math.Max(initialSession0Active, startAck.Session0ActiveProcessCount);
                 }
 
-                bool exitedDueToDisconnect = await MonitorSessionUntilIdleAsync(
-                    options,
-                    trackerPipe,
-                    jobTracker,
-                    launch,
-                    sessionId,
-                    launchedPid,
-                    initialActiveCount,
-                    hasElevatedAttach,
-                    initialSession0Active,
-                    graceSeconds,
-                    cancellationToken).ConfigureAwait(false);
+                bool exitedDueToDisconnect;
+                try
+                {
+                    exitedDueToDisconnect = await MonitorSessionUntilIdleAsync(
+                        options,
+                        trackerPipe,
+                        jobTracker,
+                        launch,
+                        sessionId,
+                        launchedPid,
+                        initialActiveCount,
+                        hasElevatedAttach,
+                        initialSession0Active,
+                        graceSeconds,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+                {
+                    AppendDiagnosticLog(
+                        options,
+                        "ERR",
+                        string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Unexpected --rail-exec monitoring failure for session {sessionId} (pid={launchedPid})."),
+                        ex);
+                    throw;
+                }
+
+                if (exitedDueToDisconnect)
+                {
+                    AppendDiagnosticLog(
+                        options,
+                        "WRN",
+                        string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Interactive RDP session remained disconnected; terminating --rail-exec session {sessionId} (pid={launchedPid})."),
+                        exception: null);
+                }
 
                 _ = await TrySendTrackerMessageAsync(
                     trackerPipe,
@@ -533,23 +574,47 @@ internal static partial class RailProcessLauncher
         }
     }
 
-    private static void AppendDiagnosticLog(RailExecOptions options, string summary, Exception? exception)
+    private static void AppendDiagnosticLog(
+        RailExecOptions options,
+        string levelTag,
+        string summary,
+        Exception? exception)
     {
         try
         {
             string logPath = string.IsNullOrWhiteSpace(options.DiagnosticLogPath)
                 ? Path.Combine(Path.GetTempPath(), RailExecLogFileName)
                 : options.DiagnosticLogPath;
+
+            string? parentDir = Path.GetDirectoryName(logPath);
+            if (!string.IsNullOrWhiteSpace(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
+
+            TrimDiagnosticLogIfOversized(logPath);
+
             string nativeCode = exception is Win32Exception win32
                 ? string.Create(CultureInfo.InvariantCulture, $" (Win32={win32.NativeErrorCode})")
                 : string.Empty;
             string detail = exception is not null
                 ? $"{Environment.NewLine}{exception.GetType().FullName}{nativeCode}: {exception.Message}{Environment.NewLine}{exception.StackTrace}"
                 : string.Empty;
+            bool hasArgs = !string.IsNullOrWhiteSpace(options.Arguments);
             string entry = string.Create(
                 CultureInfo.InvariantCulture,
-                $"[{DateTimeOffset.UtcNow:O}] {summary} | exe='{options.ExecutablePath}' file='{options.FilePath}' workdir='{options.WorkingDirectory}' args='{options.Arguments}'{detail}{Environment.NewLine}");
-            File.AppendAllText(logPath, entry);
+                $"[{DateTimeOffset.UtcNow:O}] [{levelTag}] {summary} | exe='{options.ExecutablePath}' file='{options.FilePath}' workdir='{options.WorkingDirectory}' hasArgs={hasArgs}{detail}{Environment.NewLine}");
+
+            using var stream = new FileStream(
+                logPath,
+                FileMode.Append,
+                FileAccess.Write,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.None);
+            byte[] bytes = s_utf8NoBom.GetBytes(entry);
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush();
         }
         catch (IOException)
         {
@@ -558,6 +623,76 @@ internal static partial class RailProcessLauncher
         catch (UnauthorizedAccessException)
         {
             // Best-effort diagnostic logging.
+        }
+    }
+
+    private static void TrimDiagnosticLogIfOversized(string logPath)
+    {
+        try
+        {
+            var info = new FileInfo(logPath);
+            if (!info.Exists || info.Length <= MaxRailExecLogBytes)
+            {
+                return;
+            }
+
+            byte[] tailBytes;
+            int tailRead;
+            using (var readStream = new FileStream(
+                logPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete))
+            {
+                long length = readStream.Length;
+                if (length <= MaxRailExecLogBytes)
+                {
+                    return;
+                }
+
+                int bytesToKeep = (int)Math.Min(length, TrimmedRailExecTailBytes);
+                readStream.Seek(length - bytesToKeep, SeekOrigin.Begin);
+                tailBytes = new byte[bytesToKeep];
+                tailRead = 0;
+                while (tailRead < bytesToKeep)
+                {
+                    int read = readStream.Read(tailBytes, tailRead, bytesToKeep - tailRead);
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+
+                    tailRead += read;
+                }
+            }
+
+            string tailText = Encoding.UTF8.GetString(tailBytes, 0, tailRead);
+            int firstNewLine = tailText.IndexOf('\n');
+            if (firstNewLine >= 0 && firstNewLine + 1 < tailText.Length)
+            {
+                tailText = tailText[(firstNewLine + 1)..];
+            }
+
+            string header = string.Create(
+                CultureInfo.InvariantCulture,
+                $"[{DateTimeOffset.UtcNow:O}] [INF] Rolled sandvisor-rail-exec.log after exceeding {MaxRailExecLogBytes} bytes.{Environment.NewLine}");
+
+            using var writeStream = new FileStream(
+                logPath,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.ReadWrite | FileShare.Delete);
+            byte[] combined = s_utf8NoBom.GetBytes(header + tailText);
+            writeStream.Write(combined, 0, combined.Length);
+            writeStream.Flush();
+        }
+        catch (IOException)
+        {
+            // Best-effort log size cap.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort log size cap.
         }
     }
 

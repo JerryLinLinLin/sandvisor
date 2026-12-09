@@ -575,6 +575,9 @@ internal sealed class InstallerEngine
             ? ResolveDifferentInstallLocation(existingInstall.InstallLocation, installDir)
             : null;
         string previousServiceExePath = Path.Combine(previousInstallDir ?? installDir, "Sandvisor.Service.exe");
+        SetupDiagnosticLog.Info(string.Create(
+            CultureInfo.InvariantCulture,
+            $"Starting install/upgrade (installerVersion={CurrentVersion}, existingInstalled={existingInstall.IsInstalled}, existingVersion={existingInstall.InstalledVersion ?? "none"}, targetDir='{installDir}', previousDir='{previousInstallDir ?? "none"}', installService={request.InstallService}, shortcuts={request.CreateShortcuts}, contextMenu={request.InstallContextMenu})."));
         Report(progress, 5, SetupStep.ValidatingPayload);
 
         // Stage and verify payload BEFORE touching any running service or existing install
@@ -669,9 +672,14 @@ internal sealed class InstallerEngine
             TryDeleteDirectory(stagingDir);
 
             Report(progress, 100, SetupStep.Completed);
+            SetupDiagnosticLog.Info($"Install/upgrade completed successfully at '{installDir}' (version={CurrentVersion}, deployedFiles={deployedRelativePaths.Count}).");
         }
         catch (Exception ex) when (ex is not OperationCanceledException && ex is not OutOfMemoryException)
         {
+            SetupDiagnosticLog.Error(
+                $"Install/upgrade failed at '{installDir}' (mutatedInstallDir={startedMutatingInstallDir}).",
+                ex);
+
             if (startedMutatingInstallDir)
             {
                 Report(progress, 80, SetupStep.RollingBack);
@@ -683,6 +691,10 @@ internal sealed class InstallerEngine
                     serviceExistedBefore,
                     serviceWasRunningBefore,
                     previousServiceExePath).ConfigureAwait(false);
+
+                SetupDiagnosticLog.Warning(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Rollback completed for '{installDir}' (rollbackSucceeded={rollbackSucceeded}, restoredFiles={backedUpRelativePaths.Count})."));
 
                 TryDeleteDirectory(stagingDir);
                 TryDeleteDirectory(rollbackDir);
@@ -703,40 +715,56 @@ internal sealed class InstallerEngine
         ArgumentNullException.ThrowIfNull(request);
 
         string installDir = ValidateInstallDirectory(request.InstallDirectory);
+        SetupDiagnosticLog.Info(string.Create(
+            CultureInfo.InvariantCulture,
+            $"Starting uninstall (installerVersion={CurrentVersion}, installDir='{installDir}', purgeData={request.PurgeData})."));
 
-        Report(progress, 10, SetupStep.StoppingProcesses);
-        await StopRunningSandvisorProcessesAsync(installDir, additionalInstallDir: null, cancellationToken)
-            .ConfigureAwait(false);
-
-        Report(progress, 25, SetupStep.RemovingService);
-        await ServiceControlManager.DeleteServiceAsync(
-            s_serviceStopTimeout,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
-
-        Report(progress, 42, SetupStep.RemovingContextMenu);
-        await RunContextMenuCommandAsync(installDir, install: false, cancellationToken).ConfigureAwait(false);
-        RemoveClassicContextMenuFallbackKeys();
-
-        Report(progress, 55, SetupStep.RemovingShortcuts);
-        ShortcutHelper.RemoveShortcuts();
-
-        Report(progress, 68, SetupStep.RemovingRegistry);
-        RemoveFromMachinePath(installDir);
-        UnregisterAutoStartRunEntry();
-        UnregisterAppPaths();
-        UnregisterUninstallEntry();
-
-        Report(progress, 82, SetupStep.RemovingFiles);
-        await DeleteDirectoryWithRetryAsync(installDir, allowRebootFallback: true, cancellationToken).ConfigureAwait(false);
-
-        if (request.PurgeData && Directory.Exists(DefaultDataRoot))
+        try
         {
-            Report(progress, 92, SetupStep.RemovingData);
-            await DeleteDirectoryWithRetryAsync(DefaultDataRoot, allowRebootFallback: true, cancellationToken)
+            Report(progress, 10, SetupStep.StoppingProcesses);
+            await StopRunningSandvisorProcessesAsync(installDir, additionalInstallDir: null, cancellationToken)
                 .ConfigureAwait(false);
-        }
 
-        Report(progress, 100, SetupStep.Completed);
+            Report(progress, 25, SetupStep.RemovingService);
+            await ServiceControlManager.DeleteServiceAsync(
+                s_serviceStopTimeout,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            Report(progress, 42, SetupStep.RemovingContextMenu);
+            await RunContextMenuCommandAsync(installDir, install: false, cancellationToken).ConfigureAwait(false);
+            RemoveClassicContextMenuFallbackKeys();
+
+            Report(progress, 55, SetupStep.RemovingShortcuts);
+            ShortcutHelper.RemoveShortcuts();
+
+            Report(progress, 68, SetupStep.RemovingRegistry);
+            RemoveFromMachinePath(installDir);
+            UnregisterAutoStartRunEntry();
+            UnregisterAppPaths();
+            UnregisterUninstallEntry();
+
+            Report(progress, 82, SetupStep.RemovingFiles);
+            await DeleteDirectoryWithRetryAsync(installDir, allowRebootFallback: true, cancellationToken).ConfigureAwait(false);
+
+            if (request.PurgeData && Directory.Exists(DefaultDataRoot))
+            {
+                Report(progress, 92, SetupStep.RemovingData);
+                await DeleteDirectoryWithRetryAsync(DefaultDataRoot, allowRebootFallback: true, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            // Do not recreate C:\ProgramData\Sandvisor\logs\setup.log after a full data purge.
+            Report(progress, 100, SetupStep.Completed, logStep: !request.PurgeData);
+            if (!request.PurgeData)
+            {
+                SetupDiagnosticLog.Info($"Uninstall completed successfully for '{installDir}' (data preserved).");
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && ex is not OutOfMemoryException)
+        {
+            SetupDiagnosticLog.Error($"Uninstall failed for '{installDir}' (purgeData={request.PurgeData}).", ex);
+            throw;
+        }
     }
 
     public static void LaunchInstalledApp(string installDir)
@@ -1334,6 +1362,7 @@ internal sealed class InstallerEngine
         }
         catch (Exception ex) when (ex is Win32Exception or TimeoutException)
         {
+            SetupDiagnosticLog.Warning("Rollback: failed to stop SandvisorService before restoring binaries.", ex);
             succeeded = false;
         }
 
@@ -1347,8 +1376,9 @@ internal sealed class InstallerEngine
                     File.Delete(deployedPath);
                 }
             }
-            catch (IOException)
+            catch (IOException ex)
             {
+                SetupDiagnosticLog.Warning($"Rollback: failed to remove deployed file '{deployedPath}'.", ex);
                 succeeded = false;
             }
         }
@@ -1371,8 +1401,9 @@ internal sealed class InstallerEngine
                     File.Move(backupFile, originalPath, overwrite: true);
                 }
             }
-            catch (IOException)
+            catch (IOException ex)
             {
+                SetupDiagnosticLog.Warning($"Rollback: failed to restore backup file '{originalPath}'.", ex);
                 succeeded = false;
             }
         }
@@ -1396,6 +1427,7 @@ internal sealed class InstallerEngine
             }
             catch (Exception ex) when (ex is Win32Exception or TimeoutException or InvalidOperationException)
             {
+                SetupDiagnosticLog.Warning($"Rollback: failed to restore SandvisorService using '{serviceExe}'.", ex);
                 succeeded = false;
             }
         }
@@ -2020,8 +2052,17 @@ internal sealed class InstallerEngine
             returnLength: null);
     }
 
-    private static void Report(IProgress<SetupProgress>? progress, int percent, SetupStep step)
+    private static void Report(
+        IProgress<SetupProgress>? progress,
+        int percent,
+        SetupStep step,
+        bool logStep = true)
     {
+        if (logStep)
+        {
+            SetupDiagnosticLog.Info(string.Create(CultureInfo.InvariantCulture, $"Step [{percent}%]: {step}"));
+        }
+
         progress?.Report(new SetupProgress(percent, step));
     }
 }

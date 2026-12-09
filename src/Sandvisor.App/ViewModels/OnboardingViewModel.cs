@@ -349,12 +349,14 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         IsInspecting = true;
         try
         {
+            AppDiagnostics.Debug("Onboarding", $"Inspecting ISO '{path}'.");
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.InspectIso, Path: path),
                 cancellationToken);
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Onboarding", $"InspectIso failed for '{path}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -467,11 +469,13 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
             Name: name,
             CreateDefaultTemplate: true);
 
+        AppDiagnostics.Debug("Onboarding", $"Starting onboarding base image build '{name}' from '{isoPath}' index={SelectedEdition.ImageIndex}.");
         IpcResponse response = await _backend.SendAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.BuildBaseImage, BuildBaseImage: request));
 
         if (!response.Success)
         {
+            AppDiagnostics.Warning("Onboarding", $"BuildBaseImage failed for '{name}': {response.ErrorMessage}");
             IsBuilding = false;
             CurrentStep = OnboardingStep.PickEdition;
             _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
@@ -548,6 +552,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                AppDiagnostics.Warning("Onboarding", $"CreateTemplate failed for '{templateName}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
@@ -604,6 +609,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 
                 if (!pollResponse.Success)
                 {
+                    AppDiagnostics.Warning("Onboarding", $"GetBuildProgress failed for op='{operationId}': {pollResponse.ErrorMessage}");
                     IsBuilding = false;
                     CurrentStep = OnboardingStep.PickEdition;
                     _showErrorDialog(pollResponse.ErrorMessage ?? Loc.Instance.CommonError);
@@ -635,10 +641,13 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         IsBuilding = false;
         if (!string.IsNullOrWhiteSpace(progress.ErrorMessage))
         {
+            AppDiagnostics.Error("Onboarding", $"Onboarding build op='{progress.OperationId}' failed: {progress.ErrorMessage}");
             CurrentStep = OnboardingStep.PickEdition;
             _showErrorDialog(progress.ErrorMessage);
             return;
         }
+
+        AppDiagnostics.Debug("Onboarding", $"Onboarding build op='{progress.OperationId}' completed.");
 
         BuildProgressPercent = 100;
         await _refreshStateAsync();

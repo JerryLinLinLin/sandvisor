@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Sandvisor.Core.Diagnostics;
 
 namespace Sandvisor.App.Rail;
 
@@ -82,16 +83,19 @@ public sealed partial class SandboxBorderManager : IDisposable
     private static int s_classRegistered;
     private static AutoDiscoveryBinding? s_processAutoDiscovery;
 
+    private readonly RollingDiagnosticLogger? _diagnosticLogger;
     private readonly ConcurrentDictionary<nint, TrackedWindowState> _ownedWindows = new();
+    private readonly ConcurrentDictionary<nint, string> _loggedEvaluationReasons = new();
     private nint _foregroundEventHook;
     private nint _objectEventHook;
     private bool _disposed;
 
     public event Action<string, int>? VisibleWindowCountChanged;
 
-    public SandboxBorderManager()
+    public SandboxBorderManager(RollingDiagnosticLogger? diagnosticLogger = null)
     {
-        EnsureWindowClassRegistered();
+        _diagnosticLogger = diagnosticLogger;
+        EnsureWindowClassRegistered(_diagnosticLogger);
         unsafe
         {
             // Scope foreground tracking strictly to EventSystemForeground so host focus switches update Z-order,
@@ -113,6 +117,16 @@ public sealed partial class SandboxBorderManager : IDisposable
                 (uint)Environment.ProcessId,
                 0,
                 WineventOutOfContext);
+        }
+
+        if (_foregroundEventHook == nint.Zero)
+        {
+            _diagnosticLogger?.Warning("RailBorder", "SetWinEventHook(EventSystemForeground) returned null; Z-order border refresh may be degraded.");
+        }
+
+        if (_objectEventHook == nint.Zero)
+        {
+            _diagnosticLogger?.Warning("RailBorder", "SetWinEventHook(EventObjectCreate..EventObjectNameChange) returned null; border event tracking may be degraded.");
         }
     }
 
@@ -195,33 +209,64 @@ public sealed partial class SandboxBorderManager : IDisposable
 
     public static bool IsTrackableAppWindow(nint hwnd)
     {
-        return TryGetTrackableAppWindowBounds(hwnd, out _);
+        return TryGetTrackableAppWindowBounds(hwnd, out _, out _, out _, out _);
     }
 
-    private static bool TryGetTrackableAppWindowBounds(nint hwnd, out Rect rect)
+    private static bool TryGetTrackableAppWindowBounds(
+        nint hwnd,
+        out Rect rect,
+        out string rejectionReason,
+        out string windowTitle,
+        out uint exStyle)
     {
         rect = default;
-        if (hwnd == nint.Zero
-            || s_instancesByOverlay.ContainsKey(hwnd)
-            || !IsWindow(hwnd)
-            || !IsWindowVisible(hwnd)
-            || IsIconic(hwnd))
+        windowTitle = string.Empty;
+        exStyle = 0;
+
+        if (hwnd == nint.Zero)
         {
+            rejectionReason = "ZeroHwnd";
+            return false;
+        }
+
+        if (s_instancesByOverlay.ContainsKey(hwnd))
+        {
+            rejectionReason = "OwnOverlayHwnd";
+            return false;
+        }
+
+        if (!IsWindow(hwnd))
+        {
+            rejectionReason = "NotWindow";
+            return false;
+        }
+
+        if (!IsWindowVisible(hwnd))
+        {
+            rejectionReason = "NotVisible";
+            return false;
+        }
+
+        if (IsIconic(hwnd))
+        {
+            rejectionReason = "Minimized";
             return false;
         }
 
         if (DwmGetWindowAttributeInt(hwnd, DwmwaCloaked, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
         {
+            rejectionReason = string.Create(CultureInfo.InvariantCulture, $"DwmCloaked({cloaked})");
             return false;
         }
 
         if (!TryGetVisibleWindowBounds(hwnd, out rect))
         {
+            rejectionReason = "NoVisibleBounds";
             return false;
         }
 
-        string title = ReadWindowTitle(hwnd);
-        uint exStyle = unchecked((uint)GetWindowLongW(hwnd, GwlExStyle));
+        windowTitle = ReadWindowTitle(hwnd);
+        exStyle = unchecked((uint)GetWindowLongW(hwnd, GwlExStyle));
 
         int virtualLeft = GetSystemMetrics(SmXVirtualScreen);
         int virtualTop = GetSystemMetrics(SmYVirtualScreen);
@@ -231,8 +276,8 @@ public sealed partial class SandboxBorderManager : IDisposable
         int virtualRight = virtualWidth > 0 ? virtualLeft + virtualWidth : int.MaxValue;
         int virtualBottom = virtualHeight > 0 ? virtualTop + virtualHeight : int.MaxValue;
 
-        return EvaluateTrackableAppWindow(
-            title,
+        return EvaluateTrackableAppWindowWithReason(
+            windowTitle,
             exStyle,
             rect.Left,
             rect.Top,
@@ -241,7 +286,8 @@ public sealed partial class SandboxBorderManager : IDisposable
             virtualLeft,
             virtualTop,
             virtualRight,
-            virtualBottom);
+            virtualBottom,
+            out rejectionReason);
     }
 
     public static bool EvaluateTrackableAppWindow(
@@ -256,8 +302,36 @@ public sealed partial class SandboxBorderManager : IDisposable
         int virtualRight = int.MaxValue,
         int virtualBottom = int.MaxValue)
     {
+        return EvaluateTrackableAppWindowWithReason(
+            title,
+            exStyle,
+            left,
+            top,
+            right,
+            bottom,
+            virtualLeft,
+            virtualTop,
+            virtualRight,
+            virtualBottom,
+            out _);
+    }
+
+    private static bool EvaluateTrackableAppWindowWithReason(
+        string? title,
+        uint exStyle,
+        int left,
+        int top,
+        int right,
+        int bottom,
+        int virtualLeft,
+        int virtualTop,
+        int virtualRight,
+        int virtualBottom,
+        out string rejectionReason)
+    {
         if (IsIgnoredHelperWindowTitle(title))
         {
+            rejectionReason = "IgnoredHelperTitle";
             return false;
         }
 
@@ -265,16 +339,19 @@ public sealed partial class SandboxBorderManager : IDisposable
         int height = bottom - top;
         if (width < MinWindowWidth || height < MinWindowHeight)
         {
+            rejectionReason = string.Create(CultureInfo.InvariantCulture, $"BelowMinSize({width}x{height})");
             return false;
         }
 
         if (right <= virtualLeft || bottom <= virtualTop || left >= virtualRight || top >= virtualBottom)
         {
+            rejectionReason = "OutsideVirtualDesktop";
             return false;
         }
 
         if (left <= OffscreenCoordinateThreshold || top <= OffscreenCoordinateThreshold)
         {
+            rejectionReason = string.Create(CultureInfo.InvariantCulture, $"OffscreenOrigin({left},{top})");
             return false;
         }
 
@@ -286,14 +363,17 @@ public sealed partial class SandboxBorderManager : IDisposable
         {
             if (!hasMeaningfulTitle || width < MinToolWindowWidth || height < MinToolWindowHeight)
             {
+                rejectionReason = string.Create(CultureInfo.InvariantCulture, $"UntrackedToolWindow({width}x{height},titleLen={trimmedTitle.Length})");
                 return false;
             }
         }
         else if (!hasMeaningfulTitle && (width < MinToolWindowWidth || height < MinToolWindowHeight))
         {
+            rejectionReason = string.Create(CultureInfo.InvariantCulture, $"UntitledSmallWindow({width}x{height})");
             return false;
         }
 
+        rejectionReason = string.Empty;
         return true;
     }
 
@@ -302,6 +382,7 @@ public sealed partial class SandboxBorderManager : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (IsIgnoredHelperWindow(targetHwnd))
         {
+            LogWindowEvaluationOnce(targetHwnd, "IgnoredHelperOnAttach", sandboxId);
             return;
         }
 
@@ -332,6 +413,12 @@ public sealed partial class SandboxBorderManager : IDisposable
 
         if (overlayHwnd == nint.Zero)
         {
+            int err = Marshal.GetLastWin32Error();
+            _diagnosticLogger?.Warning(
+                "RailBorder",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"CreateWindowExW failed for border overlay targeting hwnd=0x{targetHwnd:X} sandbox='{sandboxId}' win32Error={err}."));
             return;
         }
 
@@ -342,6 +429,13 @@ public sealed partial class SandboxBorderManager : IDisposable
         s_trackedWindows[targetHwnd] = state;
         s_trackedByOverlay[overlayHwnd] = state;
         s_instancesByOverlay[overlayHwnd] = this;
+
+        if (_diagnosticLogger?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
+        {
+            _diagnosticLogger.Debug(
+                "RailBorder",
+                DescribeWindow("AttachBorder", targetHwnd, sandboxId, "CreatedOverlay", overlayHwnd));
+        }
 
         SyncOverlayGeometry(state);
     }
@@ -361,6 +455,7 @@ public sealed partial class SandboxBorderManager : IDisposable
 
     public void DetachBorder(nint targetHwnd)
     {
+        _loggedEvaluationReasons.TryRemove(targetHwnd, out _);
         if (_ownedWindows.TryRemove(targetHwnd, out TrackedWindowState? state))
         {
             bool wasVisible = state.IsOverlayVisible;
@@ -373,6 +468,12 @@ public sealed partial class SandboxBorderManager : IDisposable
             {
                 DestroyWindow(state.OverlayHwnd);
             }
+
+            _diagnosticLogger?.Debug(
+                "RailBorder",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"DetachBorder hwnd=0x{targetHwnd:X} overlay=0x{state.OverlayHwnd:X} sandbox='{state.SandboxId}' wasVisible={wasVisible}."));
 
             if (wasVisible)
             {
@@ -447,6 +548,8 @@ public sealed partial class SandboxBorderManager : IDisposable
         {
             DetachBorder(hwnd);
         }
+
+        _loggedEvaluationReasons.Clear();
     }
 
     internal static uint ParseHexToColorRef(string hex)
@@ -467,6 +570,63 @@ public sealed partial class SandboxBorderManager : IDisposable
 
         // Default Apple Pro Blue #0066CC -> COLORREF 0x00CC6600
         return 0x00CC6600;
+    }
+
+    private static unsafe string ReadWindowClassName(nint hwnd)
+    {
+        char* classBuffer = stackalloc char[64];
+        int length = GetClassNameW(hwnd, classBuffer, 64);
+        return length > 0 ? new string(classBuffer, 0, length) : string.Empty;
+    }
+
+    private void LogWindowEvaluationOnce(nint hwnd, string reason, string sandboxId, nint overlayHwnd = 0)
+    {
+        if (_diagnosticLogger is null || !_diagnosticLogger.IsEnabled(DiagnosticLogSeverity.Debug))
+        {
+            return;
+        }
+
+        if (_loggedEvaluationReasons.TryGetValue(hwnd, out string? previousReason)
+            && string.Equals(previousReason, reason, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (_loggedEvaluationReasons.Count > 256)
+        {
+            _loggedEvaluationReasons.Clear();
+        }
+
+        _loggedEvaluationReasons[hwnd] = reason;
+        _diagnosticLogger.Debug("RailBorder", DescribeWindow("Evaluate", hwnd, sandboxId, reason, overlayHwnd));
+    }
+
+    private static string DescribeWindow(
+        string action,
+        nint hwnd,
+        string sandboxId,
+        string reason,
+        nint overlayHwnd = 0,
+        Rect? overrideRect = null,
+        string? overrideTitle = null,
+        uint? overrideExStyle = null)
+    {
+        string className = IsWindow(hwnd) ? ReadWindowClassName(hwnd) : "<not-window>";
+        string title = overrideTitle ?? (IsWindow(hwnd) ? ReadWindowTitle(hwnd) : string.Empty);
+        uint exStyle = overrideExStyle ?? (IsWindow(hwnd) ? unchecked((uint)GetWindowLongW(hwnd, GwlExStyle)) : 0u);
+        Rect rect = default;
+        if (overrideRect.HasValue)
+        {
+            rect = overrideRect.Value;
+        }
+        else if (IsWindow(hwnd))
+        {
+            _ = TryGetVisibleWindowBounds(hwnd, out rect);
+        }
+
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{action} hwnd=0x{hwnd:X} overlay=0x{overlayHwnd:X} sandbox='{sandboxId}' class='{className}' title='{title}' exStyle=0x{exStyle:X8} bounds=({rect.Left},{rect.Top})-({rect.Right},{rect.Bottom}) [{rect.Right - rect.Left}x{rect.Bottom - rect.Top}] reason={reason}");
     }
 
     private static unsafe string ReadWindowTitle(nint hwnd)
@@ -582,24 +742,36 @@ public sealed partial class SandboxBorderManager : IDisposable
         state.IsOverlayVisible = isVisible;
         if (s_instancesByOverlay.TryGetValue(state.OverlayHwnd, out SandboxBorderManager? owner))
         {
+            if (!isVisible && owner._diagnosticLogger?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
+            {
+                owner._diagnosticLogger.Debug(
+                    "RailBorder",
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"OverlayHidden hwnd=0x{state.TargetHwnd:X} overlay=0x{state.OverlayHwnd:X} sandbox='{state.SandboxId}'."));
+            }
+
             owner.NotifyVisibleWindowCountChanged(state.SandboxId);
         }
     }
 
     private static void SyncOverlayGeometry(TrackedWindowState state)
     {
+        _ = s_instancesByOverlay.TryGetValue(state.OverlayHwnd, out SandboxBorderManager? owner);
         if (!IsWindow(state.TargetHwnd))
         {
-            if (s_instancesByOverlay.TryGetValue(state.OverlayHwnd, out SandboxBorderManager? owner))
-            {
-                owner.DetachBorder(state.TargetHwnd);
-            }
-
+            owner?.DetachBorder(state.TargetHwnd);
             return;
         }
 
-        if (!TryGetTrackableAppWindowBounds(state.TargetHwnd, out Rect rect))
+        if (!TryGetTrackableAppWindowBounds(
+                state.TargetHwnd,
+                out Rect rect,
+                out string rejectionReason,
+                out string title,
+                out uint exStyle))
         {
+            owner?.LogWindowEvaluationOnce(state.TargetHwnd, rejectionReason, state.SandboxId, state.OverlayHwnd);
             if (state.IsOverlayVisible)
             {
                 ShowWindow(state.OverlayHwnd, SwHide);
@@ -614,6 +786,7 @@ public sealed partial class SandboxBorderManager : IDisposable
         int height = rect.Bottom - rect.Top;
         if (width < MinWindowWidth || height < MinWindowHeight)
         {
+            owner?.LogWindowEvaluationOnce(state.TargetHwnd, $"BelowMinSize({width}x{height})", state.SandboxId, state.OverlayHwnd);
             if (state.IsOverlayVisible)
             {
                 ShowWindow(state.OverlayHwnd, SwHide);
@@ -671,10 +844,29 @@ public sealed partial class SandboxBorderManager : IDisposable
             InvalidateRect(state.OverlayHwnd, nint.Zero, true);
         }
 
+        if (!wasVisible && owner is not null)
+        {
+            owner._loggedEvaluationReasons.TryRemove(state.TargetHwnd, out _);
+            if (owner._diagnosticLogger?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
+            {
+                owner._diagnosticLogger.Debug(
+                    "RailBorder",
+                    DescribeWindow(
+                        "OverlayShown",
+                        state.TargetHwnd,
+                        state.SandboxId,
+                        "Trackable",
+                        state.OverlayHwnd,
+                        rect,
+                        title,
+                        exStyle));
+            }
+        }
+
         SetOverlayVisibility(state, isVisible: true);
     }
 
-    private static void EnsureWindowClassRegistered()
+    private static void EnsureWindowClassRegistered(RollingDiagnosticLogger? diagnosticLogger)
     {
         if (Interlocked.Exchange(ref s_classRegistered, 1) != 0)
         {
@@ -692,7 +884,17 @@ public sealed partial class SandboxBorderManager : IDisposable
                     Instance = GetModuleHandleW(null),
                     ClassName = classNamePtr,
                 };
-                RegisterClassExW(in wc);
+                ushort atom = RegisterClassExW(in wc);
+                if (atom == 0)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err != 1410)
+                    {
+                        diagnosticLogger?.Warning(
+                            "RailBorder",
+                            string.Create(CultureInfo.InvariantCulture, $"RegisterClassExW('{s_windowClassName}') failed with win32Error={err}."));
+                    }
+                }
             }
         }
     }
@@ -730,11 +932,16 @@ public sealed partial class SandboxBorderManager : IDisposable
             return 0;
         }
 
-        if (!s_trackedWindows.ContainsKey(hwnd)
-            && IsProcessRailWindow(hwnd)
-            && !IsIgnoredHelperWindow(hwnd))
+        if (!s_trackedWindows.ContainsKey(hwnd) && IsProcessRailWindow(hwnd))
         {
-            auto.Owner.AttachBorder(hwnd, auto.SandboxId, auto.Label, auto.AccentColorHex);
+            if (IsIgnoredHelperWindow(hwnd))
+            {
+                auto.Owner.LogWindowEvaluationOnce(hwnd, "IgnoredHelperOnEnum", auto.SandboxId);
+            }
+            else
+            {
+                auto.Owner.AttachBorder(hwnd, auto.SandboxId, auto.Label, auto.AccentColorHex);
+            }
         }
 
         return 1;
@@ -777,10 +984,16 @@ public sealed partial class SandboxBorderManager : IDisposable
                 AutoDiscoveryBinding? auto = Volatile.Read(ref s_processAutoDiscovery);
                 if (auto is not null
                     && !auto.Owner._disposed
-                    && IsProcessRailWindow(hwnd)
-                    && !IsIgnoredHelperWindow(hwnd))
+                    && IsProcessRailWindow(hwnd))
                 {
-                    auto.Owner.AttachBorder(hwnd, auto.SandboxId, auto.Label, auto.AccentColorHex);
+                    if (IsIgnoredHelperWindow(hwnd))
+                    {
+                        auto.Owner.LogWindowEvaluationOnce(hwnd, "IgnoredHelperOnWinEvent", auto.SandboxId);
+                    }
+                    else
+                    {
+                        auto.Owner.AttachBorder(hwnd, auto.SandboxId, auto.Label, auto.AccentColorHex);
+                    }
                 }
             }
 
@@ -1078,7 +1291,7 @@ public sealed partial class SandboxBorderManager : IDisposable
         nint hInstance,
         nint lpParam);
 
-    [LibraryImport("user32.dll")]
+    [LibraryImport("user32.dll", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial ushort RegisterClassExW(in WndClassExW lpwcx);
 
