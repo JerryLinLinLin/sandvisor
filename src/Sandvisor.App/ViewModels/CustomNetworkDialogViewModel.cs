@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Sandvisor.App.Localization;
+using Sandvisor.App.Services;
 using Sandvisor.Core.Models;
 
 namespace Sandvisor.App.ViewModels;
@@ -10,13 +11,18 @@ public sealed partial class CustomNetworkDialogViewModel : ObservableObject
 {
     private readonly Action<NetworkProfileConfig> _onApply;
     private readonly Action _onClose;
+    private readonly Func<CancellationToken, Task<IReadOnlyList<HostVpnAdapterInfo>>>? _refreshVpnAdaptersAsync;
+    private string? _savedVpnAdapterId;
+    private string? _savedVpnAdapterName;
 
     public CustomNetworkDialogViewModel(
         Action<NetworkProfileConfig> onApply,
-        Action onClose)
+        Action onClose,
+        Func<CancellationToken, Task<IReadOnlyList<HostVpnAdapterInfo>>>? refreshVpnAdaptersAsync = null)
     {
         _onApply = onApply;
         _onClose = onClose;
+        _refreshVpnAdaptersAsync = refreshVpnAdaptersAsync;
 
         SelectedMode = NetworkIsolationMode.StandardNat;
         WhitelistPrefixText = string.Empty;
@@ -25,17 +31,41 @@ public sealed partial class CustomNetworkDialogViewModel : ObservableObject
 
     public ObservableCollection<AdapterOptionItem> HostAdapters { get; } = [];
 
+    public ObservableCollection<VpnAdapterOptionItem> HostVpnAdapters { get; } = [];
+
+    public bool HasHostVpnAdapters => HostVpnAdapters.Count > 0;
+
+    public bool HasNoHostVpnAdapters => HostVpnAdapters.Count == 0;
+
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNatSelected))]
     [NotifyPropertyChangedFor(nameof(IsBridgeSelected))]
+    [NotifyPropertyChangedFor(nameof(IsVpnSelected))]
     public partial NetworkIsolationMode SelectedMode { get; set; }
 
     public bool IsNatSelected => SelectedMode == NetworkIsolationMode.StandardNat;
 
     public bool IsBridgeSelected => SelectedMode == NetworkIsolationMode.Transparent;
 
+    public bool IsVpnSelected => SelectedMode == NetworkIsolationMode.VpnTunnel;
+
     [ObservableProperty]
     public partial AdapterOptionItem? SelectedAdapter { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasSelectedVpnAdapter))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedVpnAdapterUp))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedVpnAdapterOffline))]
+    [NotifyPropertyChangedFor(nameof(SelectedVpnAdapterStatusText))]
+    public partial VpnAdapterOptionItem? SelectedVpnAdapter { get; set; }
+
+    public bool HasSelectedVpnAdapter => SelectedVpnAdapter is not null;
+
+    public bool IsSelectedVpnAdapterUp => SelectedVpnAdapter is { IsUp: true };
+
+    public bool IsSelectedVpnAdapterOffline => SelectedVpnAdapter is { IsDisconnected: true };
+
+    public string SelectedVpnAdapterStatusText => SelectedVpnAdapter?.StatusText ?? string.Empty;
 
     [ObservableProperty]
     public partial string WhitelistPrefixText { get; set; }
@@ -43,11 +73,17 @@ public sealed partial class CustomNetworkDialogViewModel : ObservableObject
     [ObservableProperty]
     public partial string WhitelistPortsText { get; set; }
 
-    public void LoadFrom(NetworkProfileConfig? existing, IReadOnlyList<string> physicalAdapters)
+    public void LoadFrom(
+        NetworkProfileConfig? existing,
+        IReadOnlyList<string> physicalAdapters,
+        IReadOnlyList<HostVpnAdapterInfo>? vpnAdapters = null)
     {
-        SelectedMode = existing?.Mode == NetworkIsolationMode.Transparent
-            ? NetworkIsolationMode.Transparent
-            : NetworkIsolationMode.StandardNat;
+        SelectedMode = existing?.Mode switch
+        {
+            NetworkIsolationMode.Transparent => NetworkIsolationMode.Transparent,
+            NetworkIsolationMode.VpnTunnel => NetworkIsolationMode.VpnTunnel,
+            _ => NetworkIsolationMode.StandardNat,
+        };
 
         HostAdapters.Clear();
         HostAdapters.Add(new AdapterOptionItem(null));
@@ -62,6 +98,10 @@ public sealed partial class CustomNetworkDialogViewModel : ObservableObject
         string? preferredAdapter = existing?.ExternalAdapterName;
         SelectedAdapter = FindAdapter(preferredAdapter) ?? HostAdapters[0];
 
+        _savedVpnAdapterId = existing?.VpnAdapterId;
+        _savedVpnAdapterName = existing?.VpnAdapterName;
+        ApplyVpnAdapters(vpnAdapters ?? [], _savedVpnAdapterId, _savedVpnAdapterName);
+
         if (existing?.WhitelistRules is { Count: > 0 } rules)
         {
             WhitelistPrefixText = rules[0].RemoteAddressPrefix;
@@ -74,6 +114,21 @@ public sealed partial class CustomNetworkDialogViewModel : ObservableObject
         }
     }
 
+    public void RefreshLocalizedText()
+    {
+        for (int i = 0; i < HostAdapters.Count; i++)
+        {
+            HostAdapters[i].RefreshLocalizedText();
+        }
+
+        for (int i = 0; i < HostVpnAdapters.Count; i++)
+        {
+            HostVpnAdapters[i].RefreshLocalizedText();
+        }
+
+        OnPropertyChanged(nameof(SelectedVpnAdapterStatusText));
+    }
+
     [RelayCommand]
     private void SelectNat()
     {
@@ -84,6 +139,37 @@ public sealed partial class CustomNetworkDialogViewModel : ObservableObject
     private void SelectBridge()
     {
         SelectedMode = NetworkIsolationMode.Transparent;
+    }
+
+    [RelayCommand]
+    private void SelectVpn()
+    {
+        SelectedMode = NetworkIsolationMode.VpnTunnel;
+        if (HostVpnAdapters.Count == 0 && _refreshVpnAdaptersAsync is not null)
+        {
+            _ = RefreshVpnAdaptersAsync();
+        }
+    }
+
+    [RelayCommand]
+    private async Task RefreshVpnAdaptersAsync()
+    {
+        if (_refreshVpnAdaptersAsync is null)
+        {
+            return;
+        }
+
+        try
+        {
+            IReadOnlyList<HostVpnAdapterInfo> adapters = await _refreshVpnAdaptersAsync(CancellationToken.None);
+            string? preferredId = SelectedVpnAdapter?.Id ?? _savedVpnAdapterId;
+            string? preferredName = SelectedVpnAdapter?.Name ?? _savedVpnAdapterName;
+            ApplyVpnAdapters(adapters, preferredId, preferredName);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Network", "Failed to refresh host VPN adapters in custom network dialog.", ex);
+        }
     }
 
     [RelayCommand]
@@ -116,13 +202,48 @@ public sealed partial class CustomNetworkDialogViewModel : ObservableObject
             ? SelectedAdapter.AdapterName
             : null;
 
+        string? vpnAdapterId = SelectedMode == NetworkIsolationMode.VpnTunnel
+            ? SelectedVpnAdapter?.Id
+            : null;
+        string? vpnAdapterName = SelectedMode == NetworkIsolationMode.VpnTunnel
+            ? SelectedVpnAdapter?.Name
+            : null;
+
         var config = new NetworkProfileConfig(
             Mode: SelectedMode,
             ExternalAdapterName: adapterName,
-            WhitelistRules: rules);
+            WhitelistRules: rules,
+            VpnAdapterId: vpnAdapterId,
+            VpnAdapterName: vpnAdapterName);
 
         _onClose();
         _onApply(config);
+    }
+
+    private void ApplyVpnAdapters(
+        IReadOnlyList<HostVpnAdapterInfo> adapters,
+        string? preferredId,
+        string? preferredName)
+    {
+        VpnAdapterOptionItem.ReconcileInPlace(
+            HostVpnAdapters,
+            adapters,
+            preserveAdapterId: _savedVpnAdapterId,
+            preserveAdapterName: _savedVpnAdapterName);
+
+        VpnAdapterOptionItem? match = VpnAdapterOptionItem.FindMatching(HostVpnAdapters, preferredId, preferredName)
+            ?? VpnAdapterOptionItem.PickDefaultOption(HostVpnAdapters);
+        if (!ReferenceEquals(SelectedVpnAdapter, match))
+        {
+            SelectedVpnAdapter = match;
+        }
+
+        OnPropertyChanged(nameof(HasHostVpnAdapters));
+        OnPropertyChanged(nameof(HasNoHostVpnAdapters));
+        OnPropertyChanged(nameof(HasSelectedVpnAdapter));
+        OnPropertyChanged(nameof(IsSelectedVpnAdapterUp));
+        OnPropertyChanged(nameof(IsSelectedVpnAdapterOffline));
+        OnPropertyChanged(nameof(SelectedVpnAdapterStatusText));
     }
 
     private AdapterOptionItem? FindAdapter(string? name)

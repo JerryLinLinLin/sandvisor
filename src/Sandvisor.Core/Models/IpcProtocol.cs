@@ -17,6 +17,7 @@ public static class SandvisorConstants
     // Dedicated HvSocket Service GUIDs following Microsoft's AF_HYPERV port-template convention
     public static readonly Guid ControlChannelServiceId = new("53414E44-0001-4B56-8000-53414E445649");
     public static readonly Guid RdpTunnelServiceId = new("53414E44-0002-4B56-8000-53414E445649");
+    public static readonly Guid VpnTunnelServiceId = new("53414E44-0003-4B56-8000-53414E445649");
 
     // Standard Windows HCS Plan 9 HvSocket port (maps to 0000C351-FACB-11E6-BD58-64006A7986D3)
     public const uint Plan9Port = 50001;
@@ -26,6 +27,21 @@ public static class SandvisorConstants
     public const string DefaultGuestUsername = "admin";
     public const string WinFspDownloadUrl = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi";
     public const string WinFspInstallerFileName = "winfsp-2.2.26323.msi";
+    public const string WinFspExpectedSha256 = "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19";
+
+    public const string WintunDllFileName = "wintun.dll";
+    public const string WintunExpectedSha256 = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
+    public const string HevSocks5TunnelFileName = "hev-socks5-tunnel.exe";
+    public const string HevSocks5TunnelExpectedSha256 = "e4f3bdbde1bb7449c31b0c84894bc2c494482b3284a99c021479dbfcf5806578";
+    public const string HevSocks5TunnelDownloadUrl = "https://github.com/heiher/hev-socks5-tunnel/releases/download/2.21.0/hev-socks5-tunnel-win-x64.zip";
+    public const string HevSocks5TunnelZipExpectedSha256 = "cd29efd53b03948e234bf94cd111e11e3504156e6b1f8c5d575c15dfbbc5bf5e";
+
+    public const string GuestVpnAdapterName = "SandvisorVPN";
+    public const string GuestVpnIpv4Address = "10.253.0.2";
+    public const string GuestVpnGatewayIpv4 = "10.253.0.1";
+    public const string GuestVpnIpv6Address = "fd53:5650:4e00::2";
+    public const string GuestVpnGatewayIpv6 = "fd53:5650:4e00::1";
+    public const int GuestVpnMtu = 1400;
 
     public static Guid PortToHvSocketServiceId(uint port) =>
         new((int)port, unchecked((short)0xFACB), 0x11E6, 0xBD, 0x58, 0x64, 0x00, 0x6A, 0x79, 0x86, 0xD3);
@@ -56,6 +72,7 @@ public static class IpcCommandNames
     public const string CompactSandboxDisk = "CompactSandboxDisk";
     public const string UpdateNetworkAcl = "UpdateNetworkAcl";
     public const string EnumerateHostAdapters = "EnumerateHostAdapters";
+    public const string EnumerateHostVpnAdapters = "EnumerateHostVpnAdapters";
     public const string GetActivityLog = "GetActivityLog";
     public const string ClearActivityLog = "ClearActivityLog";
     public const string ExportDiagnostics = "ExportDiagnostics";
@@ -82,6 +99,8 @@ public static class GuestControlCommands
     public const string FlushVolumes = "FlushVolumes";
     public const string UpgradeAgent = "UpgradeAgent";
     public const string GetDiagnostics = "GetDiagnostics";
+    public const string CheckFileSha256 = "CheckFileSha256";
+    public const string ConfigureVpnTunnel = "ConfigureVpnTunnel";
     public const string ShutdownGuest = "ShutdownGuest";
 }
 
@@ -158,6 +177,7 @@ public sealed record IpcResponse(
     string? WarningMessage = null,
     IReadOnlyList<string>? LiveAppliedChanges = null,
     IReadOnlyList<string>? HostNetworkAdapters = null,
+    IReadOnlyList<HostVpnAdapterInfo>? HostVpnAdapters = null,
     IReadOnlyList<ActivityLogEntry>? ActivityEntries = null,
     string? DiagnosticBundlePath = null,
     SandboxTelemetrySnapshot? Telemetry = null,
@@ -207,7 +227,9 @@ public sealed record GuestControlRequest(
     bool? TelemetryEnabled = null,
     bool? TrackInteractiveShellChildren = null,
     IReadOnlyList<string>? WatchLaunchPaths = null,
-    bool? DebugLoggingEnabled = null);
+    bool? DebugLoggingEnabled = null,
+    bool? VpnTunnelEnabled = null,
+    int? VpnMtu = null);
 
 public sealed record GuestControlResponse(
     string RequestId,
@@ -223,7 +245,10 @@ public sealed record GuestControlResponse(
     long? TotalFileBytes = null,
     bool? IsEndOfFile = null,
     string? AgentSha256 = null,
-    string? DiagnosticsLog = null);
+    string? DiagnosticsLog = null,
+    string? FileSha256 = null,
+    bool? FileExists = null,
+    bool? VpnTunnelActive = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
@@ -258,4 +283,6 @@ public sealed record GuestControlResponse(
 [JsonSerializable(typeof(AppActivationMessage))]
 [JsonSerializable(typeof(GuestControlRequest))]
 [JsonSerializable(typeof(GuestControlResponse))]
+[JsonSerializable(typeof(HostVpnAdapterInfo))]
+[JsonSerializable(typeof(IReadOnlyList<HostVpnAdapterInfo>))]
 public sealed partial class SandvisorIpcJsonContext : JsonSerializerContext;

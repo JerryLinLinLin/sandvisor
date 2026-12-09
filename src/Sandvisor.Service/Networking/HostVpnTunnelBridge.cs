@@ -1,0 +1,1787 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Text;
+using Microsoft.Extensions.Logging;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
+
+namespace Sandvisor.Service.Networking;
+
+/// <summary>
+/// Host-side HvSocket multiplexed egress proxy for <see cref="NetworkIsolationMode.VpnTunnel"/>.
+/// Receives multiplexed SOCKS5 TCP CONNECT and UDP-in-TCP datagrams from <c>Sandvisor.GuestAgent</c>,
+/// enforces host/LAN/peer-sandbox access barriers and Kill-Switch teardown, rewrites virtual guest DNS
+/// queries to the target VPN adapter's DNS server, and pins all outbound sockets onto the selected VPN interface.
+/// </summary>
+public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
+{
+    private readonly record struct AdapterPolicyState(
+        ResolvedHostVpnAdapter? Adapter,
+        VpnEgressAccessPolicy Policy,
+        long ExpiresAtTimestamp);
+
+    private readonly record struct VirtualDnsKey(
+        IPAddress UpstreamIp,
+        ushort UpstreamPort,
+        ushort TransactionId)
+    {
+        public bool Equals(VirtualDnsKey other) =>
+            UpstreamPort == other.UpstreamPort
+            && TransactionId == other.TransactionId
+            && UpstreamIp.Equals(other.UpstreamIp);
+
+        public override int GetHashCode() => HashCode.Combine(UpstreamIp, UpstreamPort, TransactionId);
+    }
+
+    private readonly record struct UpstreamEndpointKey(
+        IPAddress UpstreamIp,
+        ushort UpstreamPort)
+    {
+        public bool Equals(UpstreamEndpointKey other) =>
+            UpstreamPort == other.UpstreamPort && UpstreamIp.Equals(other.UpstreamIp);
+
+        public override int GetHashCode() => HashCode.Combine(UpstreamIp, UpstreamPort);
+    }
+
+    private readonly record struct VirtualDnsMapping(
+        IPAddress VirtualGatewayIp,
+        ushort VirtualGatewayPort,
+        long RecordedAtTimestamp);
+
+    private sealed class UdpSessionState : IAsyncDisposable
+    {
+        private readonly Lock _socketLock = new();
+        private readonly Lock _dnsMapLock = new();
+        private readonly Dictionary<VirtualDnsKey, VirtualDnsMapping> _dnsByTxId = [];
+        private readonly Dictionary<UpstreamEndpointKey, VirtualDnsMapping> _dnsLatestByUpstream = [];
+
+        public UdpSessionState(CancellationToken bridgeToken)
+        {
+            SessionCts = CancellationTokenSource.CreateLinkedTokenSource(bridgeToken);
+            WriteLock = new SemaphoreSlim(1, 1);
+        }
+
+        public CancellationTokenSource SessionCts { get; }
+
+        public SemaphoreSlim WriteLock { get; }
+
+        public Socket? UdpV4Socket { get; private set; }
+
+        public long UdpV4SocketKey { get; set; }
+
+        public Task? UdpV4ReceiveTask { get; set; }
+
+        public Socket? UdpV6Socket { get; private set; }
+
+        public long UdpV6SocketKey { get; set; }
+
+        public Task? UdpV6ReceiveTask { get; set; }
+
+        public bool TryGetOrAttachSocket(
+            AddressFamily family,
+            Func<Socket> socketFactory,
+            Action<Socket> startReceiveLoop,
+            out Socket socket,
+            out long existingSocketKey)
+        {
+            lock (_socketLock)
+            {
+                Socket? existing = family == AddressFamily.InterNetworkV6 ? UdpV6Socket : UdpV4Socket;
+                if (existing is not null)
+                {
+                    socket = existing;
+                    existingSocketKey = family == AddressFamily.InterNetworkV6 ? UdpV6SocketKey : UdpV4SocketKey;
+                    return false;
+                }
+
+                socket = socketFactory();
+                if (family == AddressFamily.InterNetworkV6)
+                {
+                    UdpV6Socket = socket;
+                }
+                else
+                {
+                    UdpV4Socket = socket;
+                }
+
+                startReceiveLoop(socket);
+                existingSocketKey = family == AddressFamily.InterNetworkV6 ? UdpV6SocketKey : UdpV4SocketKey;
+                return true;
+            }
+        }
+
+        public void RecordVirtualDnsRewrite(
+            IPAddress upstreamIp,
+            ushort upstreamPort,
+            ushort? txId,
+            IPAddress virtualGatewayIp,
+            ushort virtualGatewayPort)
+        {
+            long now = Stopwatch.GetTimestamp();
+            var mapping = new VirtualDnsMapping(virtualGatewayIp, virtualGatewayPort, now);
+
+            lock (_dnsMapLock)
+            {
+                if (_dnsByTxId.Count >= MaxDnsMappingsPerSession)
+                {
+                    PruneExpiredDnsMappingsLocked();
+                }
+
+                if (txId.HasValue)
+                {
+                    _dnsByTxId[new VirtualDnsKey(upstreamIp, upstreamPort, txId.Value)] = mapping;
+                }
+
+                _dnsLatestByUpstream[new UpstreamEndpointKey(upstreamIp, upstreamPort)] = mapping;
+            }
+        }
+
+        public void ResolveReplyEndpoint(
+            IPAddress upstreamIp,
+            ushort upstreamPort,
+            ReadOnlySpan<byte> payload,
+            out IPAddress reportedSourceIp,
+            out ushort reportedSourcePort)
+        {
+            long now = Stopwatch.GetTimestamp();
+            ushort? txId = payload.Length >= 2 ? BinaryPrimitives.ReadUInt16BigEndian(payload[..2]) : null;
+
+            lock (_dnsMapLock)
+            {
+                if (txId.HasValue
+                    && _dnsByTxId.Remove(new VirtualDnsKey(upstreamIp, upstreamPort, txId.Value), out VirtualDnsMapping exact)
+                    && Stopwatch.GetElapsedTime(exact.RecordedAtTimestamp) <= s_dnsMappingTtl)
+                {
+                    reportedSourceIp = exact.VirtualGatewayIp;
+                    reportedSourcePort = exact.VirtualGatewayPort;
+                    return;
+                }
+
+                if (_dnsLatestByUpstream.TryGetValue(
+                        new UpstreamEndpointKey(upstreamIp, upstreamPort),
+                        out VirtualDnsMapping latest)
+                    && Stopwatch.GetElapsedTime(latest.RecordedAtTimestamp) <= s_dnsMappingTtl)
+                {
+                    reportedSourceIp = latest.VirtualGatewayIp;
+                    reportedSourcePort = latest.VirtualGatewayPort;
+                    return;
+                }
+            }
+
+            reportedSourceIp = upstreamIp;
+            reportedSourcePort = upstreamPort;
+        }
+
+        private void PruneExpiredDnsMappingsLocked()
+        {
+            List<VirtualDnsKey>? expiredTxKeys = null;
+            foreach (KeyValuePair<VirtualDnsKey, VirtualDnsMapping> entry in _dnsByTxId)
+            {
+                if (Stopwatch.GetElapsedTime(entry.Value.RecordedAtTimestamp) > s_dnsMappingTtl)
+                {
+                    expiredTxKeys ??= [];
+                    expiredTxKeys.Add(entry.Key);
+                }
+            }
+
+            if (expiredTxKeys is not null)
+            {
+                for (int i = 0; i < expiredTxKeys.Count; i++)
+                {
+                    _ = _dnsByTxId.Remove(expiredTxKeys[i]);
+                }
+            }
+
+            if (_dnsByTxId.Count >= MaxDnsMappingsPerSession)
+            {
+                _dnsByTxId.Clear();
+            }
+
+            List<UpstreamEndpointKey>? expiredLatestKeys = null;
+            foreach (KeyValuePair<UpstreamEndpointKey, VirtualDnsMapping> entry in _dnsLatestByUpstream)
+            {
+                if (Stopwatch.GetElapsedTime(entry.Value.RecordedAtTimestamp) > s_dnsMappingTtl)
+                {
+                    expiredLatestKeys ??= [];
+                    expiredLatestKeys.Add(entry.Key);
+                }
+            }
+
+            if (expiredLatestKeys is not null)
+            {
+                for (int i = 0; i < expiredLatestKeys.Count; i++)
+                {
+                    _ = _dnsLatestByUpstream.Remove(expiredLatestKeys[i]);
+                }
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                await SessionCts.CancelAsync().ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed.
+            }
+
+            Socket? v4Socket;
+            Socket? v6Socket;
+            Task? v4Task;
+            Task? v6Task;
+
+            lock (_socketLock)
+            {
+                v4Socket = UdpV4Socket;
+                v6Socket = UdpV6Socket;
+                v4Task = UdpV4ReceiveTask;
+                v6Task = UdpV6ReceiveTask;
+                UdpV4Socket = null;
+                UdpV6Socket = null;
+            }
+
+            CloseSocketBestEffort(v4Socket);
+            CloseSocketBestEffort(v6Socket);
+
+            if (v4Task is not null)
+            {
+                await AwaitTaskIgnoreShutdownErrorsAsync(v4Task).ConfigureAwait(false);
+            }
+
+            if (v6Task is not null)
+            {
+                await AwaitTaskIgnoreShutdownErrorsAsync(v6Task).ConfigureAwait(false);
+            }
+
+            WriteLock.Dispose();
+            SessionCts.Dispose();
+        }
+    }
+
+    // Verified against Windows SDK 10.0.26100.0 shared/ws2ipdef.h lines 156 and 796.
+    // Microsoft Learn: IP_UNICAST_IF uses network byte order; IPV6_UNICAST_IF uses host byte order.
+    private const int IpUnicastIf = 31;
+    private const int Ipv6UnicastIf = 31;
+    private const int SioUdpConnReset = unchecked((int)0x9800000C);
+    private const int RelayBufferSize = 65536;
+    private const int MaxDnsMappingsPerSession = 256;
+    private const ushort StandardDnsPort = 53;
+
+    private static readonly IPAddress s_virtualDnsGatewayV4 = IPAddress.Parse(SandvisorConstants.GuestVpnGatewayIpv4);
+    private static readonly IPAddress s_virtualDnsGatewayV6 = IPAddress.Parse(SandvisorConstants.GuestVpnGatewayIpv6);
+    private static readonly IPAddress s_fallbackDnsV4 = IPAddress.Parse("1.1.1.1");
+    private static readonly IPAddress s_fallbackDnsV6 = IPAddress.Parse("2606:4700:4700::1111");
+
+    private static readonly TimeSpan s_hvSocketConnectTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan s_tcpConnectTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_dnsResolveTimeout = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan s_adapterCacheTtl = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan s_killSwitchPollInterval = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan s_dnsMappingTtl = TimeSpan.FromSeconds(30);
+
+    private readonly Func<CancellationToken, Task<Stream>> _transportFactory;
+    private readonly Func<string?, string?, ResolvedHostVpnAdapter?> _adapterResolver;
+    private readonly Func<ResolvedHostVpnAdapter?, VpnEgressAccessPolicy> _policyBuilder;
+    private readonly bool _allowLoopbackForTests;
+    private readonly ushort _dnsPortOverride;
+    private readonly ILogger? _logger;
+    private readonly Lock _cacheLock = new();
+    private readonly CancellationTokenSource _shutdownCts = new();
+    private readonly ConcurrentDictionary<long, Socket> _activeSockets = new();
+
+    private string? _vpnAdapterId;
+    private string? _vpnAdapterName;
+    private AdapterPolicyState? _cachedState;
+    private bool _wasAdapterUsable;
+    private string? _lastObservedAdapterId;
+    private int? _lastObservedV4IfIndex;
+    private IPAddress? _lastObservedV4Ip;
+    private int? _lastObservedV6IfIndex;
+    private IPAddress? _lastObservedV6Ip;
+
+    private VpnTunnelMux? _activeMux;
+    private Task? _reconnectLoopTask;
+    private long _nextSocketKey;
+    private int _started;
+    private int _networkEventsSubscribed;
+    private int _disposed;
+
+    public HostVpnTunnelBridge(
+        Guid runtimeVmId,
+        string? vpnAdapterId,
+        string? vpnAdapterName,
+        ILogger? logger = null)
+        : this(
+            async ct => await HvSocketClient.ConnectAsync(
+                runtimeVmId,
+                SandvisorConstants.VpnTunnelServiceId,
+                s_hvSocketConnectTimeout,
+                ct).ConfigureAwait(false),
+            HostVpnAdapterDiscovery.ResolveAdapterBinding,
+            HostVpnAdapterDiscovery.BuildHostAndNonVpnBlockedPolicy,
+            vpnAdapterId,
+            vpnAdapterName,
+            allowLoopbackForTests: false,
+            dnsPortOverride: StandardDnsPort,
+            logger: logger)
+    {
+        if (runtimeVmId == Guid.Empty)
+        {
+            throw new ArgumentException("Runtime VM ID must be non-empty.", nameof(runtimeVmId));
+        }
+    }
+
+    internal HostVpnTunnelBridge(
+        Func<CancellationToken, Task<Stream>> transportFactory,
+        Func<string?, string?, ResolvedHostVpnAdapter?>? adapterResolver = null,
+        Func<ResolvedHostVpnAdapter?, VpnEgressAccessPolicy>? policyBuilder = null,
+        string? vpnAdapterId = null,
+        string? vpnAdapterName = null,
+        bool allowLoopbackForTests = false,
+        ushort dnsPortOverride = StandardDnsPort,
+        ILogger? logger = null)
+    {
+        ArgumentNullException.ThrowIfNull(transportFactory);
+
+        _transportFactory = transportFactory;
+        _adapterResolver = adapterResolver ?? HostVpnAdapterDiscovery.ResolveAdapterBinding;
+        _policyBuilder = policyBuilder ?? HostVpnAdapterDiscovery.BuildHostAndNonVpnBlockedPolicy;
+        _vpnAdapterId = string.IsNullOrWhiteSpace(vpnAdapterId) ? null : vpnAdapterId.Trim();
+        _vpnAdapterName = string.IsNullOrWhiteSpace(vpnAdapterName) ? null : vpnAdapterName.Trim();
+        _allowLoopbackForTests = allowLoopbackForTests;
+        _dnsPortOverride = dnsPortOverride == 0 ? StandardDnsPort : dnsPortOverride;
+        _logger = logger;
+    }
+
+    public bool IsRunning => Volatile.Read(ref _started) != 0 && Volatile.Read(ref _disposed) == 0;
+
+    public bool IsMuxConnected => Volatile.Read(ref _activeMux)?.IsConnected == true;
+
+    public int ActiveOutboundSocketCount => _activeSockets.Count;
+
+    public void Start()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        if (Interlocked.CompareExchange(ref _started, 1, 0) != 0)
+        {
+            throw new InvalidOperationException("HostVpnTunnelBridge has already been started.");
+        }
+
+        if (Interlocked.Exchange(ref _networkEventsSubscribed, 1) == 0)
+        {
+            NetworkChange.NetworkAddressChanged += OnNetworkEnvironmentChanged;
+            NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+        }
+
+        _ = GetOrRefreshAdapterState();
+        _reconnectLoopTask = Task.Run(() => ReconnectLoopAsync(_shutdownCts.Token), CancellationToken.None);
+    }
+
+    public void UpdateTargetAdapter(string? adapterId, string? adapterName)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        string? normalizedId = string.IsNullOrWhiteSpace(adapterId) ? null : adapterId.Trim();
+        string? normalizedName = string.IsNullOrWhiteSpace(adapterName) ? null : adapterName.Trim();
+
+        lock (_cacheLock)
+        {
+            _vpnAdapterId = normalizedId;
+            _vpnAdapterName = normalizedName;
+            _cachedState = null;
+            _wasAdapterUsable = false;
+            _lastObservedAdapterId = null;
+            _lastObservedV4IfIndex = null;
+            _lastObservedV4Ip = null;
+            _lastObservedV6IfIndex = null;
+            _lastObservedV6Ip = null;
+        }
+
+        AbortAllActiveConnections();
+        _ = GetOrRefreshAdapterState();
+
+        if (_logger is not null && _logger.IsEnabled(LogLevel.Information))
+        {
+            string targetIdDisplay = normalizedId ?? "(none)";
+            string targetNameDisplay = normalizedName ?? "(none)";
+            HostVpnTunnelBridgeLog.TargetAdapterUpdated(_logger, targetIdDisplay, targetNameDisplay);
+        }
+    }
+
+    internal void InvalidateAndEvaluateKillSwitchForTesting()
+    {
+        lock (_cacheLock)
+        {
+            _cachedState = null;
+        }
+
+        _ = GetOrRefreshAdapterState();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _networkEventsSubscribed, 0) != 0)
+        {
+            NetworkChange.NetworkAddressChanged -= OnNetworkEnvironmentChanged;
+            NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+        }
+
+        try
+        {
+            await _shutdownCts.CancelAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed.
+        }
+
+        AbortAllActiveConnections();
+
+        VpnTunnelMux? mux = Interlocked.Exchange(ref _activeMux, null);
+        if (mux is not null)
+        {
+            await DisposeMuxBestEffortAsync(mux).ConfigureAwait(false);
+        }
+
+        if (_reconnectLoopTask is not null)
+        {
+            await AwaitTaskIgnoreShutdownErrorsAsync(_reconnectLoopTask).ConfigureAwait(false);
+            _reconnectLoopTask = null;
+        }
+
+        _shutdownCts.Dispose();
+    }
+
+    private void OnNetworkEnvironmentChanged(object? sender, EventArgs e)
+    {
+        HandleHostNetworkChanged();
+    }
+
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
+    {
+        HandleHostNetworkChanged();
+    }
+
+    private void HandleHostNetworkChanged()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        lock (_cacheLock)
+        {
+            _cachedState = null;
+        }
+
+        try
+        {
+            _ = GetOrRefreshAdapterState();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Ignore transient enumeration failure inside network notification callback.
+        }
+    }
+
+    private (ResolvedHostVpnAdapter? Adapter, VpnEgressAccessPolicy Policy) GetOrRefreshAdapterState()
+    {
+        long now = Stopwatch.GetTimestamp();
+        string? adapterId;
+        string? adapterName;
+
+        lock (_cacheLock)
+        {
+            if (_cachedState is AdapterPolicyState cached && now < cached.ExpiresAtTimestamp)
+            {
+                return (cached.Adapter, cached.Policy);
+            }
+
+            adapterId = _vpnAdapterId;
+            adapterName = _vpnAdapterName;
+        }
+
+        ResolvedHostVpnAdapter? resolved = _adapterResolver(adapterId, adapterName);
+        VpnEgressAccessPolicy policy = _policyBuilder(resolved);
+        long expiresAt = now + (long)(s_adapterCacheTtl.TotalSeconds * Stopwatch.Frequency);
+        bool killSwitchTriggered = false;
+        string? lostAdapterName = null;
+
+        lock (_cacheLock)
+        {
+            // Only commit cache if target adapter didn't change concurrently.
+            if (!string.Equals(_vpnAdapterId, adapterId, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(_vpnAdapterName, adapterName, StringComparison.OrdinalIgnoreCase))
+            {
+                if (_cachedState is AdapterPolicyState newer)
+                {
+                    return (newer.Adapter, newer.Policy);
+                }
+
+                return (resolved, policy);
+            }
+
+            _cachedState = new AdapterPolicyState(resolved, policy, expiresAt);
+
+            bool nowUsable = resolved is not null && resolved.IsUp;
+            if (_wasAdapterUsable)
+            {
+                bool bindingChanged = !nowUsable
+                    || !string.Equals(resolved!.Id, _lastObservedAdapterId, StringComparison.OrdinalIgnoreCase)
+                    || resolved.Ipv4InterfaceIndex != _lastObservedV4IfIndex
+                    || !Equals(resolved.Ipv4Address, _lastObservedV4Ip)
+                    || resolved.Ipv6InterfaceIndex != _lastObservedV6IfIndex
+                    || !Equals(resolved.Ipv6Address, _lastObservedV6Ip);
+
+                if (bindingChanged)
+                {
+                    killSwitchTriggered = true;
+                    lostAdapterName = _vpnAdapterName ?? _lastObservedAdapterId ?? "(unknown)";
+                }
+            }
+
+            _wasAdapterUsable = nowUsable;
+            _lastObservedAdapterId = resolved?.Id;
+            _lastObservedV4IfIndex = resolved?.Ipv4InterfaceIndex;
+            _lastObservedV4Ip = resolved?.Ipv4Address;
+            _lastObservedV6IfIndex = resolved?.Ipv6InterfaceIndex;
+            _lastObservedV6Ip = resolved?.Ipv6Address;
+        }
+
+        if (killSwitchTriggered)
+        {
+            AbortAllActiveConnections();
+            if (_logger is not null && _logger.IsEnabled(LogLevel.Warning))
+            {
+                string safeAdapterName = lostAdapterName ?? "(unknown)";
+                HostVpnTunnelBridgeLog.KillSwitchActivated(_logger, safeAdapterName);
+            }
+        }
+
+        return (resolved, policy);
+    }
+
+    private void AbortAllActiveConnections()
+    {
+        foreach (KeyValuePair<long, Socket> entry in _activeSockets)
+        {
+            if (_activeSockets.TryRemove(entry.Key, out Socket? socket))
+            {
+                CloseSocketBestEffort(socket);
+            }
+        }
+
+        Volatile.Read(ref _activeMux)?.ResetAllActiveStreams();
+    }
+
+    private long TrackSocket(Socket socket)
+    {
+        long key = Interlocked.Increment(ref _nextSocketKey);
+        _activeSockets[key] = socket;
+        if (Volatile.Read(ref _disposed) != 0 && _activeSockets.TryRemove(key, out _))
+        {
+            CloseSocketBestEffort(socket);
+        }
+
+        return key;
+    }
+
+    private void UntrackSocket(long key, Socket? socket)
+    {
+        _ = _activeSockets.TryRemove(key, out _);
+        CloseSocketBestEffort(socket);
+    }
+
+    private async Task ReconnectLoopAsync(CancellationToken shutdownToken)
+    {
+        int consecutiveFailures = 0;
+
+        while (!shutdownToken.IsCancellationRequested)
+        {
+            long attemptStart = Stopwatch.GetTimestamp();
+            VpnTunnelMux? mux = null;
+
+            try
+            {
+                Stream transport = await _transportFactory(shutdownToken).ConfigureAwait(false);
+                if (shutdownToken.IsCancellationRequested)
+                {
+                    await transport.DisposeAsync().ConfigureAwait(false);
+                    break;
+                }
+
+                mux = new VpnTunnelMux(transport, HandleIncomingStreamAsync, ownsTransport: true);
+                Volatile.Write(ref _activeMux, mux);
+
+                if (_logger is not null && _logger.IsEnabled(LogLevel.Debug))
+                {
+                    HostVpnTunnelBridgeLog.MuxConnected(_logger);
+                }
+
+                _ = GetOrRefreshAdapterState();
+
+                while (!shutdownToken.IsCancellationRequested && !mux.Completion.IsCompleted)
+                {
+                    using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
+                    waitCts.CancelAfter(s_killSwitchPollInterval);
+                    try
+                    {
+                        await mux.Completion.WaitAsync(waitCts.Token).ConfigureAwait(false);
+                        break;
+                    }
+                    catch (OperationCanceledException) when (!shutdownToken.IsCancellationRequested)
+                    {
+                        _ = GetOrRefreshAdapterState();
+                    }
+                }
+
+                consecutiveFailures = Stopwatch.GetElapsedTime(attemptStart) >= TimeSpan.FromSeconds(2)
+                    ? 0
+                    : consecutiveFailures + 1;
+            }
+            catch (OperationCanceledException) when (shutdownToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or TimeoutException or ObjectDisposedException or OperationCanceledException)
+            {
+                consecutiveFailures++;
+                if (_logger is not null && _logger.IsEnabled(LogLevel.Debug))
+                {
+                    HostVpnTunnelBridgeLog.MuxTransportRetry(_logger, consecutiveFailures, ex.Message);
+                }
+            }
+            finally
+            {
+                if (mux is not null)
+                {
+                    _ = Interlocked.CompareExchange(ref _activeMux, null, mux);
+                    await DisposeMuxBestEffortAsync(mux).ConfigureAwait(false);
+                }
+            }
+
+            if (shutdownToken.IsCancellationRequested)
+            {
+                break;
+            }
+
+            int delayMs = consecutiveFailures switch
+            {
+                <= 0 => 100,
+                1 => 150,
+                2 => 300,
+                3 => 600,
+                _ => 1200,
+            };
+
+            try
+            {
+                await Task.Delay(delayMs, shutdownToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    private async Task HandleIncomingStreamAsync(VpnMuxStream muxStream, CancellationToken bridgeToken)
+    {
+        VpnSocks5Request? maybeRequest = await VpnSocks5Protocol
+            .ReadServerHandshakeAsync(muxStream, bridgeToken)
+            .ConfigureAwait(false);
+
+        if (maybeRequest is null)
+        {
+            return;
+        }
+
+        VpnSocks5Request request = maybeRequest.Value;
+        (ResolvedHostVpnAdapter? adapter, VpnEgressAccessPolicy policy) = GetOrRefreshAdapterState();
+        if (adapter is null || !adapter.IsUp)
+        {
+            await SendReplyBestEffortAsync(muxStream, VpnSocks5Protocol.ReplyNetworkUnreachable, bridgeToken)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        switch (request.Command)
+        {
+            case VpnSocks5Protocol.CmdConnect:
+                await HandleTcpConnectAsync(muxStream, request, adapter, policy, bridgeToken).ConfigureAwait(false);
+                break;
+
+            case VpnSocks5Protocol.CmdUdpInTcp:
+                await HandleUdpInTcpAsync(muxStream, request, bridgeToken).ConfigureAwait(false);
+                break;
+
+            default:
+                await SendReplyBestEffortAsync(muxStream, VpnSocks5Protocol.ReplyCommandNotSupported, bridgeToken)
+                    .ConfigureAwait(false);
+                break;
+        }
+    }
+
+    private async Task HandleTcpConnectAsync(
+        VpnMuxStream muxStream,
+        VpnSocks5Request request,
+        ResolvedHostVpnAdapter adapter,
+        VpnEgressAccessPolicy policy,
+        CancellationToken bridgeToken)
+    {
+        IPAddress? targetIp = request.IpAddress;
+        ushort targetPort = request.Port;
+        bool isDnsQuery = targetPort == StandardDnsPort || targetPort == _dnsPortOverride;
+
+        if (request.AddressType == VpnSocks5Protocol.AtypDomain)
+        {
+            if (string.IsNullOrWhiteSpace(request.DomainName))
+            {
+                await SendReplyBestEffortAsync(muxStream, VpnSocks5Protocol.ReplyAddressTypeNotSupported, bridgeToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            string domain = request.DomainName.Trim();
+            if (IPAddress.TryParse(domain, out IPAddress? parsedDomainIp))
+            {
+                targetIp = parsedDomainIp;
+            }
+            else
+            {
+                targetIp = await TryResolveDomainViaPinnedDnsAsync(domain, adapter, policy, bridgeToken)
+                    .ConfigureAwait(false);
+                if (targetIp is null)
+                {
+                    await SendReplyBestEffortAsync(muxStream, VpnSocks5Protocol.ReplyAddressTypeNotSupported, bridgeToken)
+                        .ConfigureAwait(false);
+                    return;
+                }
+            }
+        }
+
+        if (targetIp is null)
+        {
+            await SendReplyBestEffortAsync(muxStream, VpnSocks5Protocol.ReplyAddressTypeNotSupported, bridgeToken)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        if (targetIp.IsIPv4MappedToIPv6)
+        {
+            targetIp = targetIp.MapToIPv4();
+        }
+
+        // Rewrite virtual guest DNS IP (10.253.0.1 / fd53:5650:4e00::1) on port 53 to VPN DNS server.
+        if (IsVirtualDnsGateway(targetIp) && targetPort == StandardDnsPort)
+        {
+            if (!TrySelectDnsForwardTarget(targetIp, adapter, out IPAddress? dnsIp))
+            {
+                await SendReplyBestEffortAsync(muxStream, VpnSocks5Protocol.ReplyNetworkUnreachable, bridgeToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            targetIp = dnsIp;
+            targetPort = _dnsPortOverride;
+            isDnsQuery = true;
+        }
+
+        // IPv6 leak guard & IPv4 presence check.
+        if (targetIp.AddressFamily == AddressFamily.InterNetworkV6 && !SupportsIpv6(adapter))
+        {
+            await SendReplyBestEffortAsync(muxStream, VpnSocks5Protocol.ReplyNetworkUnreachable, bridgeToken)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        if (targetIp.AddressFamily == AddressFamily.InterNetwork && !SupportsIpv4(adapter))
+        {
+            await SendReplyBestEffortAsync(muxStream, VpnSocks5Protocol.ReplyNetworkUnreachable, bridgeToken)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        if (!_allowLoopbackForTests && policy.IsBlocked(targetIp, isDnsQuery))
+        {
+            await SendReplyBestEffortAsync(muxStream, VpnSocks5Protocol.ReplyNotAllowedByRuleset, bridgeToken)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        var outboundSocket = new Socket(targetIp.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+        {
+            NoDelay = true,
+        };
+
+        long socketKey = TrackSocket(outboundSocket);
+        try
+        {
+            PinSocketToAdapter(outboundSocket, targetIp.AddressFamily, adapter, bindAlwaysForUdp: false);
+
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(bridgeToken);
+            connectCts.CancelAfter(s_tcpConnectTimeout);
+
+            try
+            {
+                await outboundSocket.ConnectAsync(new IPEndPoint(targetIp, targetPort), connectCts.Token)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!bridgeToken.IsCancellationRequested)
+            {
+                await SendReplyBestEffortAsync(muxStream, VpnSocks5Protocol.ReplyHostUnreachable, bridgeToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+            catch (SocketException ex)
+            {
+                byte replyCode = MapSocketErrorToSocksReply(ex.SocketErrorCode);
+                await SendReplyBestEffortAsync(muxStream, replyCode, bridgeToken).ConfigureAwait(false);
+                return;
+            }
+
+            var boundEp = outboundSocket.LocalEndPoint as IPEndPoint;
+            await VpnSocks5Protocol.WriteServerReplyAsync(
+                muxStream,
+                VpnSocks5Protocol.ReplySucceeded,
+                boundEp?.Address,
+                (ushort)(boundEp?.Port ?? 0),
+                bridgeToken).ConfigureAwait(false);
+
+            using var relayCts = CancellationTokenSource.CreateLinkedTokenSource(bridgeToken);
+            Task streamToSocket = RelayMuxToTcpSocketAsync(muxStream, outboundSocket, relayCts);
+            Task socketToStream = RelayTcpSocketToMuxAsync(outboundSocket, muxStream, relayCts);
+
+            await Task.WhenAll(streamToSocket, socketToStream).ConfigureAwait(false);
+        }
+        finally
+        {
+            UntrackSocket(socketKey, outboundSocket);
+        }
+    }
+
+    private async Task HandleUdpInTcpAsync(
+        VpnMuxStream muxStream,
+        VpnSocks5Request request,
+        CancellationToken bridgeToken)
+    {
+        _ = request;
+        await VpnSocks5Protocol.WriteServerReplyAsync(
+            muxStream,
+            VpnSocks5Protocol.ReplySucceeded,
+            IPAddress.Any,
+            0,
+            bridgeToken).ConfigureAwait(false);
+
+        await using var session = new UdpSessionState(bridgeToken);
+        CancellationToken sessionToken = session.SessionCts.Token;
+        byte[] payloadBuffer = ArrayPool<byte>.Shared.Rent(VpnSocks5Protocol.MaxUdpPayloadBytes);
+
+        try
+        {
+            while (!sessionToken.IsCancellationRequested)
+            {
+                VpnUdpInTcpDatagram? maybeDatagram = await VpnSocks5Protocol
+                    .ReadUdpInTcpDatagramAsync(muxStream, payloadBuffer, sessionToken)
+                    .ConfigureAwait(false);
+
+                if (maybeDatagram is null)
+                {
+                    break;
+                }
+
+                VpnUdpInTcpDatagram datagram = maybeDatagram.Value;
+                (ResolvedHostVpnAdapter? adapter, VpnEgressAccessPolicy policy) = GetOrRefreshAdapterState();
+                if (adapter is null || !adapter.IsUp)
+                {
+                    AbortAllActiveConnections();
+                    break;
+                }
+
+                IPAddress? targetIp = datagram.DestinationIp;
+                ushort targetPort = datagram.DestinationPort;
+                if (targetIp is null)
+                {
+                    if (string.IsNullOrWhiteSpace(datagram.DestinationDomain))
+                    {
+                        continue;
+                    }
+
+                    string domain = datagram.DestinationDomain.Trim();
+                    if (IPAddress.TryParse(domain, out IPAddress? parsedIp))
+                    {
+                        targetIp = parsedIp;
+                    }
+                    else
+                    {
+                        targetIp = await TryResolveDomainViaPinnedDnsAsync(domain, adapter, policy, sessionToken)
+                            .ConfigureAwait(false);
+                        if (targetIp is null)
+                        {
+                            continue;
+                        }
+                    }
+                }
+
+                if (targetIp.IsIPv4MappedToIPv6)
+                {
+                    targetIp = targetIp.MapToIPv4();
+                }
+
+                bool isDnsQuery;
+                if (IsVirtualDnsGateway(targetIp) && targetPort == StandardDnsPort)
+                {
+                    if (!TrySelectDnsForwardTarget(targetIp, adapter, out IPAddress? dnsIp))
+                    {
+                        continue;
+                    }
+
+                    ushort? txId = datagram.PayloadLength >= 2
+                        ? BinaryPrimitives.ReadUInt16BigEndian(payloadBuffer.AsSpan(0, 2))
+                        : null;
+
+                    session.RecordVirtualDnsRewrite(
+                        upstreamIp: dnsIp,
+                        upstreamPort: _dnsPortOverride,
+                        txId: txId,
+                        virtualGatewayIp: targetIp,
+                        virtualGatewayPort: StandardDnsPort);
+
+                    targetIp = dnsIp;
+                    targetPort = _dnsPortOverride;
+                    isDnsQuery = true;
+                }
+                else
+                {
+                    isDnsQuery = targetPort == StandardDnsPort || targetPort == _dnsPortOverride;
+
+                    if (targetIp.AddressFamily == AddressFamily.InterNetworkV6 && !SupportsIpv6(adapter))
+                    {
+                        continue;
+                    }
+
+                    if (targetIp.AddressFamily == AddressFamily.InterNetwork && !SupportsIpv4(adapter))
+                    {
+                        continue;
+                    }
+                }
+
+                if (!_allowLoopbackForTests && policy.IsBlocked(targetIp, isDnsQuery))
+                {
+                    continue;
+                }
+
+                Socket? udpSocket = GetOrCreateSessionUdpSocket(session, targetIp.AddressFamily, adapter, muxStream);
+                if (udpSocket is null)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    _ = await udpSocket.SendToAsync(
+                        payloadBuffer.AsMemory(0, datagram.PayloadLength),
+                        SocketFlags.None,
+                        new IPEndPoint(targetIp, targetPort),
+                        sessionToken).ConfigureAwait(false);
+                }
+                catch (SocketException)
+                {
+                    // Drop individual failed UDP sends cleanly without killing session unless canceled.
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on session close or kill-switch abort.
+        }
+        catch (IOException)
+        {
+            // Expected when mux stream closes or resets.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Expected during teardown.
+        }
+        finally
+        {
+            if (session.UdpV4SocketKey != 0)
+            {
+                _ = _activeSockets.TryRemove(session.UdpV4SocketKey, out _);
+            }
+
+            if (session.UdpV6SocketKey != 0)
+            {
+                _ = _activeSockets.TryRemove(session.UdpV6SocketKey, out _);
+            }
+
+            ArrayPool<byte>.Shared.Return(payloadBuffer);
+        }
+    }
+
+    private Socket? GetOrCreateSessionUdpSocket(
+        UdpSessionState session,
+        AddressFamily family,
+        ResolvedHostVpnAdapter adapter,
+        VpnMuxStream muxStream)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || session.SessionCts.IsCancellationRequested)
+        {
+            return null;
+        }
+
+        try
+        {
+            _ = session.TryGetOrAttachSocket(
+                family,
+                socketFactory: () =>
+                {
+                    var sock = new Socket(family, SocketType.Dgram, ProtocolType.Udp);
+                    try
+                    {
+                        try
+                        {
+                            sock.IOControl(SioUdpConnReset, new byte[4], null);
+                        }
+                        catch (SocketException)
+                        {
+                            // Ignore if platform doesn't support SIO_UDP_CONNRESET.
+                        }
+
+                        PinSocketToAdapter(sock, family, adapter, bindAlwaysForUdp: true);
+                        long key = TrackSocket(sock);
+                        if (family == AddressFamily.InterNetworkV6)
+                        {
+                            session.UdpV6SocketKey = key;
+                        }
+                        else
+                        {
+                            session.UdpV4SocketKey = key;
+                        }
+
+                        return sock;
+                    }
+                    catch
+                    {
+                        sock.Dispose();
+                        throw;
+                    }
+                },
+                startReceiveLoop: createdSocket =>
+                {
+                    Task recvTask = Task.Run(
+                        () => ReceiveUdpRepliesLoopAsync(createdSocket, family, session, muxStream),
+                        CancellationToken.None);
+
+                    if (family == AddressFamily.InterNetworkV6)
+                    {
+                        session.UdpV6ReceiveTask = recvTask;
+                    }
+                    else
+                    {
+                        session.UdpV4ReceiveTask = recvTask;
+                    }
+                },
+                out Socket result,
+                out _);
+
+            return result;
+        }
+        catch (SocketException)
+        {
+            lock (_cacheLock)
+            {
+                _cachedState = null;
+            }
+
+            return null;
+        }
+        catch (ObjectDisposedException)
+        {
+            return null;
+        }
+    }
+
+    private async Task ReceiveUdpRepliesLoopAsync(
+        Socket udpSocket,
+        AddressFamily family,
+        UdpSessionState session,
+        VpnMuxStream muxStream)
+    {
+        byte[] recvBuffer = ArrayPool<byte>.Shared.Rent(VpnSocks5Protocol.MaxUdpPayloadBytes);
+        var remoteAny = new IPEndPoint(family == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
+        CancellationToken token = session.SessionCts.Token;
+
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                SocketReceiveFromResult result = await udpSocket
+                    .ReceiveFromAsync(recvBuffer, SocketFlags.None, remoteAny, token)
+                    .ConfigureAwait(false);
+
+                if (result.ReceivedBytes <= 0 || result.RemoteEndPoint is not IPEndPoint senderEp)
+                {
+                    continue;
+                }
+
+                IPAddress sourceIp = senderEp.Address;
+                if (sourceIp.IsIPv4MappedToIPv6)
+                {
+                    sourceIp = sourceIp.MapToIPv4();
+                }
+
+                ushort sourcePort = unchecked((ushort)senderEp.Port);
+                ReadOnlyMemory<byte> payloadSlice = recvBuffer.AsMemory(0, result.ReceivedBytes);
+                session.ResolveReplyEndpoint(
+                    sourceIp,
+                    sourcePort,
+                    payloadSlice.Span,
+                    out IPAddress reportedSourceIp,
+                    out ushort reportedSourcePort);
+
+                await session.WriteLock.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    await VpnSocks5Protocol.WriteUdpInTcpDatagramAsync(
+                        muxStream,
+                        reportedSourceIp,
+                        reportedSourcePort,
+                        payloadSlice,
+                        token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    session.WriteLock.Release();
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on session close.
+        }
+        catch (SocketException)
+        {
+            // Socket closed by Kill-Switch or session teardown.
+        }
+        catch (IOException)
+        {
+            // Mux stream closed.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Disposed concurrently.
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(recvBuffer);
+        }
+    }
+
+    private async Task<IPAddress?> TryResolveDomainViaPinnedDnsAsync(
+        string domain,
+        ResolvedHostVpnAdapter adapter,
+        VpnEgressAccessPolicy policy,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(domain) || domain.Length > 253)
+        {
+            return null;
+        }
+
+        if (!TrySelectDnsForwardTarget(s_virtualDnsGatewayV4, adapter, out IPAddress? dnsServerIp))
+        {
+            if (!TrySelectDnsForwardTarget(s_virtualDnsGatewayV6, adapter, out dnsServerIp))
+            {
+                return null;
+            }
+        }
+
+        if (dnsServerIp is null)
+        {
+            return null;
+        }
+
+        if (!_allowLoopbackForTests && policy.IsBlocked(dnsServerIp, isDnsQuery: true))
+        {
+            return null;
+        }
+
+        ushort queryType = SupportsIpv4(adapter) ? (ushort)1 : (ushort)28; // A (1) or AAAA (28)
+        IPAddress? resolved = await QuerySingleDnsRecordTypeAsync(
+            domain,
+            queryType,
+            dnsServerIp,
+            adapter,
+            cancellationToken).ConfigureAwait(false);
+
+        if (resolved is null && queryType == 1 && SupportsIpv6(adapter))
+        {
+            resolved = await QuerySingleDnsRecordTypeAsync(
+                domain,
+                28,
+                dnsServerIp,
+                adapter,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        return resolved;
+    }
+
+    private async Task<IPAddress?> QuerySingleDnsRecordTypeAsync(
+        string domain,
+        ushort qType,
+        IPAddress dnsServerIp,
+        ResolvedHostVpnAdapter adapter,
+        CancellationToken cancellationToken)
+    {
+        ushort txId = unchecked((ushort)Random.Shared.Next(1, ushort.MaxValue));
+        byte[]? queryPacket = BuildDnsQueryPacket(domain, qType, txId);
+        if (queryPacket is null)
+        {
+            return null;
+        }
+
+        var udpSocket = new Socket(dnsServerIp.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+        long socketKey = TrackSocket(udpSocket);
+
+        try
+        {
+            PinSocketToAdapter(udpSocket, dnsServerIp.AddressFamily, adapter, bindAlwaysForUdp: true);
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(s_dnsResolveTimeout);
+
+            var dnsEndpoint = new IPEndPoint(dnsServerIp, _dnsPortOverride);
+            _ = await udpSocket.SendToAsync(queryPacket, SocketFlags.None, dnsEndpoint, timeoutCts.Token)
+                .ConfigureAwait(false);
+
+            byte[] responseBuffer = new byte[1024];
+            SocketReceiveFromResult recv = await udpSocket
+                .ReceiveFromAsync(
+                    responseBuffer,
+                    SocketFlags.None,
+                    new IPEndPoint(dnsServerIp.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0),
+                    timeoutCts.Token)
+                .ConfigureAwait(false);
+
+            return ParseFirstAddressFromDnsResponse(responseBuffer.AsSpan(0, recv.ReceivedBytes), txId);
+        }
+        catch (Exception ex) when (ex is SocketException or OperationCanceledException or ObjectDisposedException)
+        {
+            return null;
+        }
+        finally
+        {
+            UntrackSocket(socketKey, udpSocket);
+        }
+    }
+
+    private static byte[]? BuildDnsQueryPacket(string domain, ushort qType, ushort txId)
+    {
+        string trimmed = domain.TrimEnd('.');
+        if (trimmed.Length == 0 || trimmed.Length > 253)
+        {
+            return null;
+        }
+
+        string[] labels = trimmed.Split('.');
+        int qnameLength = 1; // Trailing zero byte.
+        for (int i = 0; i < labels.Length; i++)
+        {
+            int labelByteCount = Encoding.ASCII.GetByteCount(labels[i]);
+            if (labelByteCount is <= 0 or > 63)
+            {
+                return null;
+            }
+
+            qnameLength += 1 + labelByteCount;
+        }
+
+        byte[] packet = new byte[12 + qnameLength + 4];
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(0, 2), txId);
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(2, 2), 0x0100); // Standard query, Recursion Desired.
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(4, 2), 1); // QDCOUNT = 1
+
+        int offset = 12;
+        for (int i = 0; i < labels.Length; i++)
+        {
+            int len = Encoding.ASCII.GetBytes(labels[i], packet.AsSpan(offset + 1));
+            packet[offset] = (byte)len;
+            offset += 1 + len;
+        }
+
+        packet[offset++] = 0; // Root label terminator.
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(offset, 2), qType);
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(offset + 2, 2), 1); // QCLASS = IN
+        return packet;
+    }
+
+    private static IPAddress? ParseFirstAddressFromDnsResponse(ReadOnlySpan<byte> response, ushort expectedTxId)
+    {
+        if (response.Length < 12)
+        {
+            return null;
+        }
+
+        ushort txId = BinaryPrimitives.ReadUInt16BigEndian(response[..2]);
+        ushort flags = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(2, 2));
+        if (txId != expectedTxId || (flags & 0x8000) == 0 || (flags & 0x000F) != 0)
+        {
+            return null;
+        }
+
+        ushort qdCount = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(4, 2));
+        ushort anCount = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(6, 2));
+        if (anCount == 0)
+        {
+            return null;
+        }
+
+        int offset = 12;
+        for (int i = 0; i < qdCount; i++)
+        {
+            if (!TrySkipDnsName(response, ref offset) || offset + 4 > response.Length)
+            {
+                return null;
+            }
+
+            offset += 4; // QTYPE + QCLASS
+        }
+
+        for (int i = 0; i < anCount; i++)
+        {
+            if (!TrySkipDnsName(response, ref offset) || offset + 10 > response.Length)
+            {
+                return null;
+            }
+
+            ushort type = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(offset, 2));
+            ushort @class = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(offset + 2, 2));
+            ushort rdLength = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(offset + 8, 2));
+            offset += 10;
+
+            if (offset + rdLength > response.Length)
+            {
+                return null;
+            }
+
+            if (@class == 1)
+            {
+                if (type == 1 && rdLength == 4)
+                {
+                    return new IPAddress(response.Slice(offset, 4));
+                }
+
+                if (type == 28 && rdLength == 16)
+                {
+                    return new IPAddress(response.Slice(offset, 16));
+                }
+            }
+
+            offset += rdLength;
+        }
+
+        return null;
+    }
+
+    private static bool TrySkipDnsName(ReadOnlySpan<byte> packet, ref int offset)
+    {
+        for (int guard = 0; guard < 128 && offset < packet.Length; guard++)
+        {
+            byte len = packet[offset];
+            if (len == 0)
+            {
+                offset++;
+                return true;
+            }
+
+            if ((len & 0xC0) == 0xC0)
+            {
+                if (offset + 2 > packet.Length)
+                {
+                    return false;
+                }
+
+                offset += 2;
+                return true;
+            }
+
+            if ((len & 0xC0) != 0)
+            {
+                return false;
+            }
+
+            offset += 1 + len;
+            if (offset > packet.Length)
+            {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    private void PinSocketToAdapter(
+        Socket socket,
+        AddressFamily family,
+        ResolvedHostVpnAdapter adapter,
+        bool bindAlwaysForUdp)
+    {
+        if (!_allowLoopbackForTests)
+        {
+            if (family == AddressFamily.InterNetworkV6)
+            {
+                int v6IfIndex = adapter.Ipv6InterfaceIndex
+                    ?? throw new SocketException((int)SocketError.NetworkUnreachable);
+                IPAddress localV6 = adapter.Ipv6Address
+                    ?? throw new SocketException((int)SocketError.NetworkUnreachable);
+
+                // Verified: IPV6_UNICAST_IF expects IF_INDEX in HOST byte order.
+                socket.SetSocketOption(SocketOptionLevel.IPv6, (SocketOptionName)Ipv6UnicastIf, v6IfIndex);
+                socket.Bind(new IPEndPoint(localV6, 0));
+            }
+            else
+            {
+                int v4IfIndex = adapter.Ipv4InterfaceIndex
+                    ?? throw new SocketException((int)SocketError.NetworkUnreachable);
+                IPAddress localV4 = adapter.Ipv4Address
+                    ?? throw new SocketException((int)SocketError.NetworkUnreachable);
+
+                // Verified: IP_UNICAST_IF expects IF_INDEX in NETWORK byte order.
+                int netOrderIfIndex = IPAddress.HostToNetworkOrder(v4IfIndex);
+                socket.SetSocketOption(SocketOptionLevel.IP, (SocketOptionName)IpUnicastIf, netOrderIfIndex);
+                socket.Bind(new IPEndPoint(localV4, 0));
+            }
+
+            return;
+        }
+
+        if (bindAlwaysForUdp)
+        {
+            IPAddress anyIp = family == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any;
+            socket.Bind(new IPEndPoint(anyIp, 0));
+        }
+    }
+
+    private bool SupportsIpv4(ResolvedHostVpnAdapter adapter) =>
+        _allowLoopbackForTests
+            ? (adapter.Ipv4InterfaceIndex is > 0 || adapter.Ipv4Address is not null)
+            : (adapter.Ipv4InterfaceIndex is > 0 && adapter.Ipv4Address is not null);
+
+    private static bool SupportsIpv6(ResolvedHostVpnAdapter adapter) =>
+        adapter.Ipv6InterfaceIndex is > 0 && adapter.Ipv6Address is not null;
+
+    private static bool IsVirtualDnsGateway(IPAddress address) =>
+        address.Equals(s_virtualDnsGatewayV4) || address.Equals(s_virtualDnsGatewayV6);
+
+    private bool TrySelectDnsForwardTarget(
+        IPAddress requestedVirtualGateway,
+        ResolvedHostVpnAdapter adapter,
+        [NotNullWhen(true)] out IPAddress? selectedDns)
+    {
+        if (requestedVirtualGateway.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            if (SupportsIpv6(adapter))
+            {
+                IPAddress? v6Candidate = FindUsableDns(adapter.DnsServersV6, allowV6LinkLocal: false);
+                if (v6Candidate is not null)
+                {
+                    selectedDns = v6Candidate;
+                    return true;
+                }
+            }
+
+            // If VPN is IPv4-only (or has no usable IPv6 DNS), rewrite IPv6 virtual DNS to VPN IPv4 DNS
+            // so guest DNS lookups never stall waiting on unreachable IPv6 resolvers.
+            if (SupportsIpv4(adapter))
+            {
+                IPAddress? v4Candidate = FindUsableDns(adapter.DnsServersV4, allowV6LinkLocal: false);
+                selectedDns = v4Candidate ?? s_fallbackDnsV4;
+                return true;
+            }
+
+            if (SupportsIpv6(adapter))
+            {
+                selectedDns = s_fallbackDnsV6;
+                return true;
+            }
+
+            selectedDns = null;
+            return false;
+        }
+
+        if (SupportsIpv4(adapter))
+        {
+            IPAddress? v4Candidate = FindUsableDns(adapter.DnsServersV4, allowV6LinkLocal: false);
+            selectedDns = v4Candidate ?? s_fallbackDnsV4;
+            return true;
+        }
+
+        if (SupportsIpv6(adapter))
+        {
+            IPAddress? v6Candidate = FindUsableDns(adapter.DnsServersV6, allowV6LinkLocal: false);
+            selectedDns = v6Candidate ?? s_fallbackDnsV6;
+            return true;
+        }
+
+        selectedDns = null;
+        return false;
+    }
+
+    private IPAddress? FindUsableDns(IReadOnlyList<IPAddress> candidates, bool allowV6LinkLocal)
+    {
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            IPAddress dns = candidates[i];
+            if (!_allowLoopbackForTests && IPAddress.IsLoopback(dns))
+            {
+                continue;
+            }
+
+            if (!allowV6LinkLocal && dns.IsIPv6LinkLocal)
+            {
+                continue;
+            }
+
+            if (IsVirtualDnsGateway(dns))
+            {
+                continue;
+            }
+
+            return dns;
+        }
+
+        return null;
+    }
+
+    private static byte MapSocketErrorToSocksReply(SocketError error) => error switch
+    {
+        SocketError.ConnectionRefused => VpnSocks5Protocol.ReplyConnectionRefused,
+        SocketError.NetworkUnreachable or SocketError.NetworkDown or SocketError.NetworkReset =>
+            VpnSocks5Protocol.ReplyNetworkUnreachable,
+        SocketError.HostUnreachable or SocketError.HostDown or SocketError.TimedOut =>
+            VpnSocks5Protocol.ReplyHostUnreachable,
+        SocketError.AccessDenied => VpnSocks5Protocol.ReplyNotAllowedByRuleset,
+        _ => VpnSocks5Protocol.ReplyGeneralFailure,
+    };
+
+    private static async Task SendReplyBestEffortAsync(
+        VpnMuxStream stream,
+        byte replyCode,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await VpnSocks5Protocol
+                .WriteServerReplyAsync(stream, replyCode, IPAddress.Any, 0, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+        {
+            // Mux stream already closing.
+        }
+    }
+
+    private static async Task RelayMuxToTcpSocketAsync(
+        VpnMuxStream muxStream,
+        Socket socket,
+        CancellationTokenSource relayCts)
+    {
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(RelayBufferSize);
+        try
+        {
+            while (true)
+            {
+                int read = await muxStream.ReadAsync(buffer.AsMemory(0, RelayBufferSize), relayCts.Token)
+                    .ConfigureAwait(false);
+                if (read == 0)
+                {
+                    try
+                    {
+                        socket.Shutdown(SocketShutdown.Send);
+                    }
+                    catch (SocketException)
+                    {
+                        // Socket already closed.
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // Socket already disposed.
+                    }
+
+                    break;
+                }
+
+                int sent = 0;
+                while (sent < read)
+                {
+                    int n = await socket.SendAsync(
+                        buffer.AsMemory(sent, read - sent),
+                        SocketFlags.None,
+                        relayCts.Token).ConfigureAwait(false);
+                    if (n <= 0)
+                    {
+                        CancelTokenSafely(relayCts);
+                        return;
+                    }
+
+                    sent += n;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Relay canceled.
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+        {
+            CancelTokenSafely(relayCts);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static async Task RelayTcpSocketToMuxAsync(
+        Socket socket,
+        VpnMuxStream muxStream,
+        CancellationTokenSource relayCts)
+    {
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(RelayBufferSize);
+        try
+        {
+            while (true)
+            {
+                int read = await socket.ReceiveAsync(
+                    buffer.AsMemory(0, RelayBufferSize),
+                    SocketFlags.None,
+                    relayCts.Token).ConfigureAwait(false);
+
+                if (read == 0)
+                {
+                    await muxStream.ShutdownWriteAsync(relayCts.Token).ConfigureAwait(false);
+                    break;
+                }
+
+                await muxStream.WriteAsync(buffer.AsMemory(0, read), relayCts.Token)
+                    .ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Relay canceled.
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+        {
+            CancelTokenSafely(relayCts);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static void CancelTokenSafely(CancellationTokenSource cts)
+    {
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed.
+        }
+    }
+
+    private static void CloseSocketBestEffort(Socket? socket)
+    {
+        if (socket is null)
+        {
+            return;
+        }
+
+        try
+        {
+            socket.Close();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already closed.
+        }
+        catch (SocketException)
+        {
+            // Ignore shutdown socket errors.
+        }
+    }
+
+    private static async Task DisposeMuxBestEffortAsync(VpnTunnelMux mux)
+    {
+        try
+        {
+            await mux.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+        {
+            // Best-effort mux teardown.
+        }
+    }
+
+    private static async Task AwaitTaskIgnoreShutdownErrorsAsync(Task task)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException or IOException)
+        {
+            // Expected during bridge shutdown.
+        }
+    }
+}
+
+internal static partial class HostVpnTunnelBridgeLog
+{
+    [LoggerMessage(
+        EventId = 2301,
+        Level = LogLevel.Information,
+        Message = "Updated VPN tunnel target adapter binding to Id='{AdapterId}', Name='{AdapterName}'.")]
+    internal static partial void TargetAdapterUpdated(ILogger logger, string adapterId, string adapterName);
+
+    [LoggerMessage(
+        EventId = 2302,
+        Level = LogLevel.Warning,
+        Message = "VPN Kill-Switch activated: adapter '{AdapterName}' became unavailable or changed; aborted all active tunnel streams and sockets.")]
+    internal static partial void KillSwitchActivated(ILogger logger, string adapterName);
+
+    [LoggerMessage(
+        EventId = 2303,
+        Level = LogLevel.Debug,
+        Message = "VPN tunnel mux connected to guest.")]
+    internal static partial void MuxConnected(ILogger logger);
+
+    [LoggerMessage(
+        EventId = 2304,
+        Level = LogLevel.Debug,
+        Message = "VPN tunnel mux transport disconnected (attempt={Attempt}): {Reason}")]
+    internal static partial void MuxTransportRetry(ILogger logger, int attempt, string reason);
+}

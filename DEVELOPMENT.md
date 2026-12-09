@@ -51,6 +51,8 @@ Build all Native AOT binaries and bundle them into a standalone Windows x64 inst
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version 1.0.0
 ```
 
+`Build-Installer.ps1` automatically fetches, SHA-256 verifies, and caches (`artifacts/vendor-cache/`) the bundled WinFsp MSI and VPN tunnel runtimes (`wintun.dll`, `hev-socks5-tunnel.exe`).
+
 Outputs are written to `artifacts/installer/`:
 
 - `Sandvisor-Setup-<version>-win-x64.exe`

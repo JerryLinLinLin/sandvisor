@@ -76,6 +76,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
         public IReadOnlyList<IsoEditionInfo>? CustomIsoEditions { get; set; }
 
+        public IReadOnlyList<HostVpnAdapterInfo> HostVpnAdapters { get; set; } = [];
+
         public Queue<BuildProgressInfo> BuildProgressSequence { get; } = new();
 
         public List<IpcRequest> SentRequests { get; } = [];
@@ -85,6 +87,17 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         public IReadOnlyList<RunningSandboxInfo> RunningSandboxes => _running;
 
         public Func<IpcRequest, CancellationToken, Task<IpcResponse?>>? CustomHandler { get; set; }
+
+        public async Task<IReadOnlyList<HostVpnAdapterInfo>> EnumerateHostVpnAdaptersAsync(
+            CancellationToken cancellationToken = default)
+        {
+            IpcResponse response = await SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.EnumerateHostVpnAdapters),
+                cancellationToken);
+            return response.Success && response.HostVpnAdapters is not null
+                ? response.HostVpnAdapters
+                : [];
+        }
 
         public async Task<IpcResponse> SendAsync(IpcRequest request, CancellationToken cancellationToken = default)
         {
@@ -122,6 +135,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                     request.RequestId,
                     Success: true,
                     HostNetworkAdapters: ["Ethernet", "Wi-Fi"]),
+
+                IpcCommands.EnumerateHostVpnAdapters => new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    HostVpnAdapters: HostVpnAdapters),
 
                 IpcCommands.GetActivityLog => new IpcResponse(
                     request.RequestId,
@@ -254,6 +272,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 {
                     nextNet = incomingNet;
                 }
+                else if (currentNet.Mode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel
+                    && incoming.Network is { Mode: NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel } incomingVpnNet)
+                {
+                    nextNet = incomingVpnNet;
+                }
 
                 IReadOnlyList<SharedFolderRule> currentShares = currentRunning.ActiveSharedFolders ?? [];
                 IReadOnlyList<SharedFolderRule> nextShares = currentRunning.HasPlan9Device
@@ -273,7 +296,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
                 if (!SandboxesViewModel.AreNetworksEquivalent(currentNet, nextNet))
                 {
-                    tempLiveChanges.Add("NetworkAcl");
+                    tempLiveChanges.Add(
+                        currentNet.Mode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel
+                            ? "VpnTunnel"
+                            : "NetworkAcl");
                 }
 
                 if (currentRunning.HasPlan9Device && !currentShares.SequenceEqual(nextShares))
@@ -6223,7 +6249,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         SandvisorStateDocument baseSeed = CreateSeedState(SandvisorLocalizer.SimplifiedChineseLanguageCode);
 
         // Configure persistent sandboxes so ALL left-rail badges & network icons
-        // (Hourglass, Moon, Shield, Ban, Globe, Network) render simultaneously!
+        // (Hourglass, Moon, Sliders, Ban, Globe, Network) render simultaneously!
         SandboxProfile reviewHibernated = baseSeed.Sandboxes[0] with
         {
             SavedStateFilePath = @"C:\ProgramData\Sandvisor\sandboxes\sbx-review-lab\state.vmrs",
@@ -6531,7 +6557,27 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             LastSequence: 22,
             ProcessIconsBase64: iconMap);
 
-        var backend = new RecordingBackendClient(seedState, seedRunning);
+        var backend = new RecordingBackendClient(seedState, seedRunning)
+        {
+            HostVpnAdapters =
+            [
+                new HostVpnAdapterInfo(
+                    Id: "{11111111-1111-1111-1111-111111111111}",
+                    Name: "wg0",
+                    Description: "WireGuard Tunnel",
+                    IsUp: true,
+                    IsLikelyVpn: true,
+                    HasDefaultRoute: true,
+                    Ipv4Address: "10.66.0.2"),
+                new HostVpnAdapterInfo(
+                    Id: "{22222222-2222-2222-2222-222222222222}",
+                    Name: "Meta",
+                    Description: "Clash Meta TUN",
+                    IsUp: false,
+                    IsLikelyVpn: true,
+                    HasDefaultRoute: false),
+            ],
+        };
         backend.SetTelemetry(TempRufusId, r4Snapshot);
 
         using var rail = new RecordingRailSessionController();
@@ -6564,7 +6610,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.NotNull(sandboxListRail);
             Assert.Contains("CollapsibleRail", sandboxListRail.Classes);
 
-            // All 6 left-rail icons (Hourglass, Moon, Shield, Ban, Globe, Network) render visibly with ZERO "—" chains!
+            // All 6 left-rail icons (Hourglass, Moon, Sliders, Ban, Globe, Network) render visibly with ZERO "—" chains!
             List<IconKind> visibleRailIcons = sandboxListRail
                 .GetVisualDescendants()
                 .OfType<SvgIcon>()
@@ -6575,7 +6621,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             {
                 IconKind.Hourglass,
                 IconKind.Moon,
-                IconKind.Shield,
+                IconKind.Sliders,
                 IconKind.Ban,
                 IconKind.Globe,
                 IconKind.Network,
@@ -6684,17 +6730,50 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
             Assert.True(backend.RunningSandboxes.Single(r => r.SandboxId == TempRufusId).IsTelemetryEnabled);
 
-            // Network tab on InternetOnly temp sandbox: InternetOnly <-> StandardNat live, AirGapped/Transparent/Ports disabled!
+            static Button FindNetworkModeCard(SandboxesView view, string modeParameter)
+            {
+                return Assert.Single(
+                    view.GetVisualDescendants().OfType<Button>(),
+                    b => b.IsEffectivelyVisible
+                        && b.Classes.Contains("ChoiceCard")
+                        && string.Equals(b.CommandParameter as string, modeParameter, StringComparison.Ordinal));
+            }
+
+            static void AssertTopLevelHintWithoutInlineBanner(SandboxesView view)
+            {
+                Assert.Single(
+                    view.GetVisualDescendants().OfType<TextBlock>(),
+                    tb => tb.IsEffectivelyVisible
+                        && string.Equals(tb.Text, Loc.Instance.SandboxesTemporaryReadOnlyHint, StringComparison.Ordinal));
+                Assert.DoesNotContain(
+                    view.GetVisualDescendants().OfType<Border>(),
+                    b => b.IsEffectivelyVisible && b.Classes.Contains("SubtleNoticeBanner"));
+            }
+
+            // Network tab on InternetOnly temp sandbox: InternetOnly <-> StandardNat live; AirGapped/Transparent/VpnTunnel/Ports disabled; no duplicate inline banner!
             viewModel.Sandboxes.SelectTabNetworkCommand.Execute(null);
+            await viewModel.Sandboxes.RefreshHostVpnAdaptersAsync(TestContext.Current.CancellationToken);
             PumpUi(window);
+            AssertTopLevelHintWithoutInlineBanner(sandboxesView);
             Assert.True(viewModel.Sandboxes.CanEditTemporaryNetworkLive);
-            Assert.False(viewModel.Sandboxes.ShowTemporaryNetworkUnavailableBanner);
-            Assert.False(viewModel.Sandboxes.CanEditNonNatNetworkModes);
+            Assert.Equal(1.0, viewModel.Sandboxes.NetworkTabOpacity);
+            Assert.True(viewModel.Sandboxes.CanSelectNetInternetOnly);
+            Assert.True(viewModel.Sandboxes.CanSelectNetStandardNat);
+            Assert.False(viewModel.Sandboxes.CanSelectNetAirGapped);
+            Assert.False(viewModel.Sandboxes.CanSelectNetTransparent);
+            Assert.False(viewModel.Sandboxes.CanSelectNetVpnTunnel);
             Assert.False(viewModel.Sandboxes.CanEditPortForwarding);
+            Assert.True(FindNetworkModeCard(sandboxesView, "InternetOnly").IsEnabled);
+            Assert.True(FindNetworkModeCard(sandboxesView, "StandardNat").IsEnabled);
+            Assert.False(FindNetworkModeCard(sandboxesView, "AirGapped").IsEnabled);
+            Assert.False(FindNetworkModeCard(sandboxesView, "Transparent").IsEnabled);
+            Assert.False(FindNetworkModeCard(sandboxesView, "VpnTunnel").IsEnabled);
 
             viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("AirGapped");
             Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Sandboxes.EditNetworkMode);
             viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("Transparent");
+            Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Sandboxes.EditNetworkMode);
+            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("VpnTunnel");
             Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Sandboxes.EditNetworkMode);
 
             viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("StandardNat");
@@ -6709,31 +6788,87 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
             Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Sandboxes.EditNetworkMode);
 
-            // AirGapped temp sandbox: entire Network tab marked unavailable & dimmed!
+            // AirGapped / VpnTunnel temp sandbox: live AirGapped <-> VpnTunnel + live VPN adapter switching, no inline banner!
             viewModel.Sandboxes.SelectSandboxById(TempAirGappedId);
             PumpUi(window);
             Assert.True(viewModel.Sandboxes.IsSelectedSandboxTemporary);
-            Assert.False(viewModel.Sandboxes.CanEditTemporaryNetworkLive);
-            Assert.True(viewModel.Sandboxes.ShowTemporaryNetworkUnavailableBanner);
-            Assert.True(viewModel.Sandboxes.NetworkTabOpacity < 0.5);
-            Assert.Contains(
-                sandboxesView.GetVisualDescendants().OfType<TextBlock>(),
-                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, Loc.Instance.SandboxesTempNetworkUnavailableBanner, StringComparison.Ordinal));
+            Assert.True(viewModel.Sandboxes.CanEditTemporaryNetworkLive);
+            Assert.Equal(1.0, viewModel.Sandboxes.NetworkTabOpacity);
+            AssertTopLevelHintWithoutInlineBanner(sandboxesView);
+            Assert.True(viewModel.Sandboxes.CanSelectNetAirGapped);
+            Assert.True(viewModel.Sandboxes.CanSelectNetVpnTunnel);
+            Assert.False(viewModel.Sandboxes.CanSelectNetInternetOnly);
+            Assert.False(viewModel.Sandboxes.CanSelectNetStandardNat);
+            Assert.False(viewModel.Sandboxes.CanSelectNetTransparent);
+            Assert.True(FindNetworkModeCard(sandboxesView, "AirGapped").IsEnabled);
+            Assert.True(FindNetworkModeCard(sandboxesView, "VpnTunnel").IsEnabled);
+            Assert.False(FindNetworkModeCard(sandboxesView, "InternetOnly").IsEnabled);
+            Assert.False(FindNetworkModeCard(sandboxesView, "StandardNat").IsEnabled);
+            Assert.False(FindNetworkModeCard(sandboxesView, "Transparent").IsEnabled);
 
-            // Compute tab on temp sandbox: dimmed + unavailable banner visible + Light screenshot.
+            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("InternetOnly");
+            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.Sandboxes.EditNetworkMode);
+            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("StandardNat");
+            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.Sandboxes.EditNetworkMode);
+            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("Transparent");
+            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.Sandboxes.EditNetworkMode);
+
+            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("VpnTunnel");
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.Equal(NetworkIsolationMode.VpnTunnel, viewModel.Sandboxes.EditNetworkMode);
+            RunningSandboxInfo liveTempVpn = Assert.Single(backend.RunningSandboxes, r => r.SandboxId == TempAirGappedId);
+            Assert.Equal(NetworkIsolationMode.VpnTunnel, liveTempVpn.NetworkMode);
+            Assert.Equal("{11111111-1111-1111-1111-111111111111}", liveTempVpn.EffectiveNetwork?.VpnAdapterId);
+            Assert.Equal("wg0", liveTempVpn.EffectiveNetwork?.VpnAdapterName);
+            Assert.DoesNotContain(backend.PersistedSandboxes, s => s.Id == TempAirGappedId);
+
+            VpnAdapterOptionItem tempMetaAdapter = Assert.Single(viewModel.Sandboxes.HostVpnAdapters, a => a.Name == "Meta");
+            viewModel.Sandboxes.EditSelectedVpnAdapter = tempMetaAdapter;
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+            RunningSandboxInfo liveTempVpnSwitched = Assert.Single(backend.RunningSandboxes, r => r.SandboxId == TempAirGappedId);
+            Assert.Equal(NetworkIsolationMode.VpnTunnel, liveTempVpnSwitched.NetworkMode);
+            Assert.Equal("{22222222-2222-2222-2222-222222222222}", liveTempVpnSwitched.EffectiveNetwork?.VpnAdapterId);
+            Assert.Equal("Meta", liveTempVpnSwitched.EffectiveNetwork?.VpnAdapterName);
+            Assert.DoesNotContain(backend.PersistedSandboxes, s => s.Id == TempAirGappedId);
+
+            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("AirGapped");
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.Sandboxes.EditNetworkMode);
+            Assert.Equal(NetworkIsolationMode.AirGapped, backend.RunningSandboxes.Single(r => r.SandboxId == TempAirGappedId).NetworkMode);
+
+            // Folders & Devices tab on temp sandboxes: no duplicate inline banner; Plan 9 disabled temp sandbox stays dimmed.
+            viewModel.Sandboxes.SelectTabFoldersCommand.Execute(null);
+            PumpUi(window);
+            AssertTopLevelHintWithoutInlineBanner(sandboxesView);
+            Assert.False(viewModel.Sandboxes.CanEditTemporarySharesLive);
+            Assert.True(viewModel.Sandboxes.FoldersTabOpacity < 1.0);
+
             viewModel.Sandboxes.SelectSandboxById(TempRufusId);
+            PumpUi(window);
+            AssertTopLevelHintWithoutInlineBanner(sandboxesView);
+            Assert.True(viewModel.Sandboxes.CanEditTemporarySharesLive);
+            Assert.Equal(1.0, viewModel.Sandboxes.FoldersTabOpacity);
+
+            // Compute tab on temp sandbox: dimmed & non-interactive with only top-level hint (no inline banner) + Light screenshot.
             viewModel.Sandboxes.SelectTabComputeCommand.Execute(null);
             PumpUi(window);
-            Assert.True(viewModel.Sandboxes.ComputeTabOpacity < 0.5);
-            Assert.Contains(
-                sandboxesView.GetVisualDescendants().OfType<TextBlock>(),
-                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, Loc.Instance.SandboxesTempComputeUnavailableBanner, StringComparison.Ordinal));
+            AssertTopLevelHintWithoutInlineBanner(sandboxesView);
+            Assert.True(viewModel.Sandboxes.ComputeTabOpacity < 1.0);
+            Assert.False(viewModel.Sandboxes.CanEditPersistentOnlyFields);
+            StackPanel dimmedComputePanel = Assert.Single(
+                sandboxesView.GetVisualDescendants().OfType<StackPanel>(),
+                sp => sp.IsEffectivelyVisible && sp.Opacity < 1.0 && !sp.IsHitTestVisible);
+            Assert.Equal(viewModel.Sandboxes.ComputeTabOpacity, dimmedComputePanel.Opacity);
             viewModel.Notifications.Clear();
             CaptureIfRequested(window, screenshotDir, "r4-sandboxes-temp-compute-light.png");
 
-            // Snapshots tab on temp sandbox: unavailable card visible!
+            // Snapshots tab on temp sandbox: centered unavailable empty-state card visible!
             viewModel.Sandboxes.SelectTabSnapshotsCommand.Execute(null);
             PumpUi(window);
+            AssertTopLevelHintWithoutInlineBanner(sandboxesView);
             Assert.Contains(
                 sandboxesView.GetVisualDescendants().OfType<TextBlock>(),
                 tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, Loc.Instance.SandboxesTempSnapshotsUnavailableTitle, StringComparison.Ordinal));
@@ -7158,6 +7293,370 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(selectedNew.IsSelected);
 
             AssertNoJargonInVisibleText(inspectorView);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task NetworkIconsHomeAndSandboxesListMatchAllFiveModes()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        (string SandboxId, string Name, NetworkIsolationMode Mode, IconKind ExpectedIcon, string ExpectedEnTooltip, string ExpectedZhTooltip)[] expectedModes =
+        [
+            ("sbx-net-airgapped", "Offline Lab", NetworkIsolationMode.AirGapped, IconKind.Ban, "Offline", "断网"),
+            ("sbx-net-internet", "Internet Lab", NetworkIsolationMode.InternetOnly, IconKind.Globe, "Internet Only", "仅外网"),
+            ("sbx-net-nat", "Custom NAT Lab", NetworkIsolationMode.StandardNat, IconKind.Sliders, "Custom NAT", "自定义 NAT"),
+            ("sbx-net-bridge", "LAN Bridge Lab", NetworkIsolationMode.Transparent, IconKind.Network, "Local Network Bridge", "局域网桥接"),
+            ("sbx-net-vpn", "VPN Tunnel Lab", NetworkIsolationMode.VpnTunnel, IconKind.Lock, "VPN Tunnel", "VPN 隧道"),
+        ];
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        SandvisorStateDocument baseSeed = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+        List<SandboxProfile> fiveModeSandboxes = [];
+        foreach ((string sandboxId, string name, NetworkIsolationMode mode, _, _, _) in expectedModes)
+        {
+            fiveModeSandboxes.Add(new SandboxProfile(
+                Id: sandboxId,
+                Name: name,
+                TemplateId: CleanTemplateId,
+                LifecycleMode: LifecycleMode.Persistent,
+                ActiveVhdxPath: $@"C:\ProgramData\Sandvisor\sandboxes\{sandboxId}\active.vhdx",
+                SavedStateFilePath: null,
+                Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
+                Gpu: new GpuSettings(GpuMode.Default, EnableHostDriverStore: true),
+                Network: new NetworkProfileConfig(mode),
+                Redirection: new DeviceRedirectionSettings(),
+                SharedFolders: [],
+                Snapshots: [],
+                BorderAccentHex: "#0066CC",
+                PinnedOnHome: true,
+                CreatedAtUtc: now,
+                LastUsedAtUtc: now));
+        }
+
+        SandvisorStateDocument seedState = baseSeed with { Sandboxes = fiveModeSandboxes };
+        var backend = new RecordingBackendClient(seedState);
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            static void AssertRenderedIconsAndTooltips(
+                MainWindow hostWindow,
+                MainViewModel vm,
+                (string SandboxId, string Name, NetworkIsolationMode Mode, IconKind ExpectedIcon, string ExpectedEnTooltip, string ExpectedZhTooltip)[] modes,
+                bool expectChinese)
+            {
+                vm.NavigateHomeCommand.Execute(null);
+                PumpUi(hostWindow);
+
+                HomeView homeView = FindSingleDescendant<HomeView>(hostWindow);
+                List<Border> homeRows = homeView
+                    .GetVisualDescendants()
+                    .OfType<Border>()
+                    .Where(b => b.IsEffectivelyVisible && b.Classes.Contains("SandboxRow"))
+                    .ToList();
+                Assert.Equal(modes.Length, homeRows.Count);
+
+                foreach ((string sandboxId, _, _, IconKind expectedIcon, string expectedEnTooltip, string expectedZhTooltip) in modes)
+                {
+                    string expectedTooltip = expectChinese ? expectedZhTooltip : expectedEnTooltip;
+                    HomeSandboxRowViewModel homeVm = Assert.Single(vm.HomeSandboxes, r => r.SandboxId == sandboxId);
+                    Assert.Equal(expectedIcon, homeVm.NetworkIcon);
+                    Assert.Equal(expectedTooltip, homeVm.NetworkTooltip);
+
+                    Border row = Assert.Single(homeRows, r => ReferenceEquals(r.DataContext, homeVm));
+                    Border iconHost = Assert.Single(
+                        row.GetVisualDescendants().OfType<Border>(),
+                        b => b.IsEffectivelyVisible
+                            && string.Equals(ToolTip.GetTip(b) as string, expectedTooltip, StringComparison.Ordinal));
+                    SvgIcon renderedIcon = Assert.Single(
+                        iconHost.GetVisualDescendants().OfType<SvgIcon>(),
+                        icon => icon.IsEffectivelyVisible);
+                    Assert.Equal(expectedIcon, renderedIcon.Kind);
+                }
+
+                vm.NavigateSandboxesCommand.Execute(null);
+                PumpUi(hostWindow);
+
+                SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(hostWindow);
+                Border? sandboxListRail = sandboxesView.FindControl<Border>("SandboxListRail");
+                Assert.NotNull(sandboxListRail);
+
+                List<Button> listButtons = sandboxListRail
+                    .GetVisualDescendants()
+                    .OfType<Button>()
+                    .Where(b => b.IsEffectivelyVisible && b.Classes.Contains("SbListItem"))
+                    .ToList();
+                Assert.Equal(modes.Length, listButtons.Count);
+
+                foreach ((string sandboxId, _, _, IconKind expectedIcon, string expectedEnTooltip, string expectedZhTooltip) in modes)
+                {
+                    string expectedTooltip = expectChinese ? expectedZhTooltip : expectedEnTooltip;
+                    SandboxListItemViewModel listVm = Assert.Single(vm.Sandboxes.Sandboxes, s => s.Id == sandboxId);
+                    Assert.Equal(expectedIcon, listVm.NetworkIcon);
+                    Assert.Equal(expectedTooltip, listVm.NetworkTooltip);
+
+                    Button rowBtn = Assert.Single(listButtons, b => ReferenceEquals(b.DataContext, listVm));
+                    Border iconHost = Assert.Single(
+                        rowBtn.GetVisualDescendants().OfType<Border>(),
+                        b => b.IsEffectivelyVisible
+                            && string.Equals(ToolTip.GetTip(b) as string, expectedTooltip, StringComparison.Ordinal));
+                    SvgIcon renderedIcon = Assert.Single(
+                        iconHost.GetVisualDescendants().OfType<SvgIcon>(),
+                        icon => icon.IsEffectivelyVisible);
+                    Assert.Equal(expectedIcon, renderedIcon.Kind);
+                }
+            }
+
+            AssertRenderedIconsAndTooltips(window, viewModel, expectedModes, expectChinese: false);
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+            AssertRenderedIconsAndTooltips(window, viewModel, expectedModes, expectChinese: true);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SettingsAboutLicensesButtonOpensAndClosesEmbeddedNoticesModal()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        var backend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.EnglishLanguageCode));
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+            Button? viewLicensesBtn = settingsView.FindControl<Button>("ViewLicensesButton");
+            Assert.NotNull(viewLicensesBtn);
+            Assert.True(viewLicensesBtn.IsEffectivelyVisible);
+            Assert.NotNull(viewLicensesBtn.Command);
+
+            Border? licensesBackdrop = window.FindControl<Border>("LicensesBackdrop");
+            Assert.NotNull(licensesBackdrop);
+            Assert.False(viewModel.IsLicensesDialogOpen);
+            Assert.False(licensesBackdrop.IsEffectivelyVisible);
+
+            viewLicensesBtn.Command.Execute(viewLicensesBtn.CommandParameter);
+            PumpUi(window);
+
+            Assert.True(viewModel.IsLicensesDialogOpen);
+            Assert.True(licensesBackdrop.IsEffectivelyVisible);
+
+            SelectableTextBlock? noticesBlock = window.FindControl<SelectableTextBlock>("ThirdPartyLicensesTextBlock");
+            Assert.NotNull(noticesBlock);
+            Assert.True(noticesBlock.IsEffectivelyVisible);
+
+            string notices = noticesBlock.Text ?? string.Empty;
+            Assert.NotEqual(Loc.Instance.SettingsLicensesUnavailable, notices);
+            Assert.Contains("WinFsp", notices, StringComparison.Ordinal);
+            Assert.Contains("Wintun", notices, StringComparison.Ordinal);
+            Assert.Contains("HevSocks5Tunnel", notices, StringComparison.Ordinal);
+            Assert.Contains("lwIP", notices, StringComparison.Ordinal);
+            Assert.Contains("Avalonia", notices, StringComparison.Ordinal);
+
+            window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            PumpUi(window);
+
+            Assert.False(viewModel.IsLicensesDialogOpen);
+            Assert.False(licensesBackdrop.IsEffectivelyVisible);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task VpnTunnelNetworkUiSandboxesTabAndCustomNetworkDialogWorkEndToEnd()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        var onlineWg0 = new HostVpnAdapterInfo(
+            Id: "{11111111-1111-1111-1111-111111111111}",
+            Name: "wg0",
+            Description: "WireGuard Tunnel",
+            IsUp: true,
+            IsLikelyVpn: true,
+            HasDefaultRoute: true,
+            Ipv4Address: "10.66.0.2");
+        var offlineMeta = new HostVpnAdapterInfo(
+            Id: "{22222222-2222-2222-2222-222222222222}",
+            Name: "Meta",
+            Description: "Clash Meta TUN",
+            IsUp: false,
+            IsLikelyVpn: true,
+            HasDefaultRoute: false);
+
+        var backend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.EnglishLanguageCode))
+        {
+            HostVpnAdapters = [onlineWg0, offlineMeta],
+        };
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. SandboxesView Network tab: VpnTunnel reveals VPN adapter picker + status row and hides Whitelist/PortMapping.
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
+            viewModel.Sandboxes.SelectTabNetworkCommand.Execute(null);
+            await viewModel.Sandboxes.RefreshHostVpnAdaptersAsync(TestContext.Current.CancellationToken);
+            PumpUi(window);
+
+            Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.EnumerateHostVpnAdapters);
+
+            SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
+            ComboBox? vpnCombo = sandboxesView.FindControl<ComboBox>("SandboxVpnAdapterComboBox");
+            TextBlock? vpnStatusText = sandboxesView.FindControl<TextBlock>("SandboxVpnAdapterStatusText");
+            Assert.NotNull(vpnCombo);
+            Assert.NotNull(vpnStatusText);
+            Assert.False(vpnCombo.IsEffectivelyVisible);
+            Assert.True(viewModel.Sandboxes.ShowNatRulesSection);
+            Assert.Contains(
+                sandboxesView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, Loc.Instance.NetworkWhitelistSectionTitle, StringComparison.Ordinal));
+            Assert.Contains(
+                sandboxesView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, Loc.Instance.NetworkPortMappingsSectionTitle, StringComparison.Ordinal));
+
+            viewModel.Sandboxes.SetEditNetworkModeCommand.Execute("VpnTunnel");
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            Assert.True(viewModel.Sandboxes.IsEditNetVpnTunnel);
+            Assert.False(viewModel.Sandboxes.ShowNatRulesSection);
+            Assert.True(vpnCombo.IsEffectivelyVisible);
+            Assert.True(vpnStatusText.IsEffectivelyVisible);
+            Assert.Equal(2, viewModel.Sandboxes.HostVpnAdapters.Count);
+            Assert.DoesNotContain(
+                sandboxesView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => tb.IsEffectivelyVisible
+                    && (string.Equals(tb.Text, Loc.Instance.NetworkWhitelistSectionTitle, StringComparison.Ordinal)
+                        || string.Equals(tb.Text, Loc.Instance.NetworkPortMappingsSectionTitle, StringComparison.Ordinal)));
+
+            StackPanel statusPanel = Assert.IsType<StackPanel>(vpnStatusText.Parent);
+            Avalonia.Controls.Shapes.Ellipse statusDot = Assert.Single(
+                statusPanel.Children.OfType<Avalonia.Controls.Shapes.Ellipse>());
+
+            // Default selection picks online wg0 -> green status dot + EN connected IP status.
+            Assert.Equal(onlineWg0.Id, viewModel.Sandboxes.EditSelectedVpnAdapter?.Id);
+            Assert.True(viewModel.Sandboxes.IsSelectedVpnAdapterUp);
+            Assert.False(viewModel.Sandboxes.IsSelectedVpnAdapterOffline);
+            Assert.Contains("On", statusDot.Classes);
+            Assert.DoesNotContain("Warn", statusDot.Classes);
+            Assert.Equal("Connected — 10.66.0.2", vpnStatusText.Text);
+
+            SandboxProfile savedVpnProfile = Assert.Single(backend.PersistedSandboxes, s => s.Id == ReviewSandboxId);
+            Assert.Equal(NetworkIsolationMode.VpnTunnel, savedVpnProfile.Network.Mode);
+            Assert.Equal(onlineWg0.Id, savedVpnProfile.Network.VpnAdapterId);
+            Assert.Equal("wg0", savedVpnProfile.Network.VpnAdapterName);
+
+            // Switch to offline Meta -> warning dot + EN disconnected status.
+            VpnAdapterOptionItem metaOption = Assert.Single(viewModel.Sandboxes.HostVpnAdapters, a => a.Id == offlineMeta.Id);
+            viewModel.Sandboxes.EditSelectedVpnAdapter = metaOption;
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.Sandboxes.IsSelectedVpnAdapterUp);
+            Assert.True(viewModel.Sandboxes.IsSelectedVpnAdapterOffline);
+            Assert.DoesNotContain("On", statusDot.Classes);
+            Assert.Contains("Warn", statusDot.Classes);
+            Assert.Equal("Disconnected — sandbox traffic blocked", vpnStatusText.Text);
+
+            // Live switch to ZH updates offline & online VPN status text cleanly.
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+
+            Assert.Equal("未连接 — 沙盒网络已自动阻断", vpnStatusText.Text);
+            Assert.Contains("Warn", statusDot.Classes);
+
+            VpnAdapterOptionItem wg0Option = Assert.Single(viewModel.Sandboxes.HostVpnAdapters, a => a.Id == onlineWg0.Id);
+            viewModel.Sandboxes.EditSelectedVpnAdapter = wg0Option;
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            Assert.Equal("已连接 — 10.66.0.2", vpnStatusText.Text);
+            Assert.Contains("On", statusDot.Classes);
+            Assert.DoesNotContain("Warn", statusDot.Classes);
+
+            // 2. MainViewModel Home -> CustomNetworkDialog: select VPN Tunnel, pick wg0, apply, verify button label (EN & ZH).
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+
+            await viewModel.SetNetworkCustomCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Border? customNetBackdrop = window.FindControl<Border>("CustomNetworkBackdrop");
+            Button? vpnOptionCard = window.FindControl<Button>("CustomNetVpnOptionCard");
+            ComboBox? dialogVpnCombo = window.FindControl<ComboBox>("CustomNetVpnAdapterComboBox");
+            Assert.NotNull(customNetBackdrop);
+            Assert.NotNull(vpnOptionCard);
+            Assert.NotNull(dialogVpnCombo);
+            Assert.True(viewModel.IsCustomNetworkDialogOpen);
+            Assert.True(customNetBackdrop.IsEffectivelyVisible);
+            Assert.NotNull(vpnOptionCard.Command);
+
+            vpnOptionCard.Command.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.CustomNetworkDialog.IsVpnSelected);
+            Assert.True(dialogVpnCombo.IsEffectivelyVisible);
+            Assert.Equal(2, viewModel.CustomNetworkDialog.HostVpnAdapters.Count);
+
+            VpnAdapterOptionItem dialogWg0 = Assert.Single(viewModel.CustomNetworkDialog.HostVpnAdapters, a => a.Id == onlineWg0.Id);
+            viewModel.CustomNetworkDialog.SelectedVpnAdapter = dialogWg0;
+            PumpUi(window);
+            Assert.True(viewModel.CustomNetworkDialog.IsSelectedVpnAdapterUp);
+            Assert.Equal("Connected — 10.66.0.2", viewModel.CustomNetworkDialog.SelectedVpnAdapterStatusText);
+
+            viewModel.CustomNetworkDialog.ApplyCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.False(viewModel.IsCustomNetworkDialogOpen);
+            Assert.False(customNetBackdrop.IsEffectivelyVisible);
+            Assert.Equal(NetworkIsolationMode.VpnTunnel, viewModel.SelectedNetworkMode);
+            Assert.True(viewModel.IsNetworkCustom);
+            Assert.Equal($"{Loc.Instance.HomePrefCustomNet} ({Loc.Instance.HomeCustomNetSummaryVpn})", viewModel.HomeCustomNetworkButtonLabel);
+            Assert.Contains("VPN Tunnel", viewModel.HomeCustomNetworkButtonLabel, StringComparison.Ordinal);
+
+            HomeView homeView = FindSingleDescendant<HomeView>(window);
+            Assert.Contains(
+                homeView.GetVisualDescendants().OfType<Button>(),
+                b => b.IsEffectivelyVisible
+                    && string.Equals(b.Content as string, viewModel.HomeCustomNetworkButtonLabel, StringComparison.Ordinal));
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+            Assert.Equal($"{Loc.Instance.HomePrefCustomNet} ({Loc.Instance.HomeCustomNetSummaryVpn})", viewModel.HomeCustomNetworkButtonLabel);
+            Assert.Contains("VPN 隧道", viewModel.HomeCustomNetworkButtonLabel, StringComparison.Ordinal);
         }
         finally
         {

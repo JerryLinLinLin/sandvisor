@@ -167,7 +167,9 @@ public sealed partial class WfpIsolationManager : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(gatewayIpv4);
         ArgumentNullException.ThrowIfNull(config);
 
-        if (config.Mode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.Transparent)
+        if (config.Mode is NetworkIsolationMode.AirGapped
+            or NetworkIsolationMode.Transparent
+            or NetworkIsolationMode.VpnTunnel)
         {
             RemoveSandboxPolicy(endpointId);
             return;

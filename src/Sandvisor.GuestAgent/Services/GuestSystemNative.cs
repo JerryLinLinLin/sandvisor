@@ -415,6 +415,11 @@ internal static unsafe partial class GuestSystemNative
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial int RegFlushKey(nint keyHandle);
 
+    [LibraryImport("dnsapi.dll", EntryPoint = "DnsFlushResolverCache", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool DnsFlushResolverCache();
+
     [LibraryImport("dbghelp.dll", EntryPoint = "MiniDumpWriteDump", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -713,32 +713,16 @@
 
         <!-- TAB 2: INTEGRATED NETWORK TAB -->
         <StackPanel IsVisible="{Binding IsTabNetwork}" Spacing="0">
-          <!-- Subtle Inline Notice When Temporary Sandbox Started In Offline / Bridge Mode -->
-          <Border Classes="SubtleNoticeBanner"
-                  IsVisible="{Binding ShowTemporaryNetworkUnavailableBanner}">
-            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-              <controls:SvgIcon Kind="Info"
-                                IconSize="14"
-                                Foreground="{DynamicResource InkSecondaryBrush}"
-                                VerticalAlignment="Center" />
-              <TextBlock Text="{Binding SandboxesTempNetworkUnavailableBanner, Source={x:Static loc:Loc.Instance}}"
-                         FontSize="12.5"
-                         Foreground="{DynamicResource InkSecondaryBrush}"
-                         TextWrapping="Wrap"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-          </Border>
-
           <StackPanel Spacing="0"
                       Opacity="{Binding NetworkTabOpacity}"
                       IsHitTestVisible="{Binding CanEditTemporaryNetworkLive}">
-          <!-- 4-Mode Selector Grid -->
-          <Grid RowDefinitions="Auto,8,Auto" ColumnDefinitions="*,8,*" Margin="0,12,0,14">
+          <!-- 5-Mode Selector Grid -->
+          <Grid RowDefinitions="Auto,8,Auto,8,Auto" ColumnDefinitions="*,8,*" Margin="0,12,0,14">
             <Button Grid.Row="0" Grid.Column="0"
                     Classes="ChoiceCard"
                     Classes.Selected="{Binding IsEditNetAirGapped}"
-                    IsEnabled="{Binding CanEditNonNatNetworkModes}"
-                    ToolTip.Tip="{Binding TemporaryNetworkModeTooltip}"
+                    IsEnabled="{Binding CanSelectNetAirGapped}"
+                    ToolTip.Tip="{Binding NetAirGappedTooltip}"
                     ToolTip.ShowOnDisabled="True"
                     Command="{Binding SetEditNetworkModeCommand}"
                     CommandParameter="AirGapped">
@@ -756,6 +740,9 @@
             <Button Grid.Row="0" Grid.Column="2"
                     Classes="ChoiceCard"
                     Classes.Selected="{Binding IsEditNetInternetOnly}"
+                    IsEnabled="{Binding CanSelectNetInternetOnly}"
+                    ToolTip.Tip="{Binding NetInternetOnlyTooltip}"
+                    ToolTip.ShowOnDisabled="True"
                     Command="{Binding SetEditNetworkModeCommand}"
                     CommandParameter="InternetOnly">
               <StackPanel Spacing="2">
@@ -772,6 +759,9 @@
             <Button Grid.Row="2" Grid.Column="0"
                     Classes="ChoiceCard"
                     Classes.Selected="{Binding IsEditNetStandardNat}"
+                    IsEnabled="{Binding CanSelectNetStandardNat}"
+                    ToolTip.Tip="{Binding NetStandardNatTooltip}"
+                    ToolTip.ShowOnDisabled="True"
                     Command="{Binding SetEditNetworkModeCommand}"
                     CommandParameter="StandardNat">
               <StackPanel Spacing="2">
@@ -788,8 +778,8 @@
             <Button Grid.Row="2" Grid.Column="2"
                     Classes="ChoiceCard"
                     Classes.Selected="{Binding IsEditNetTransparent}"
-                    IsEnabled="{Binding CanEditNonNatNetworkModes}"
-                    ToolTip.Tip="{Binding TemporaryNetworkModeTooltip}"
+                    IsEnabled="{Binding CanSelectNetTransparent}"
+                    ToolTip.Tip="{Binding NetTransparentTooltip}"
                     ToolTip.ShowOnDisabled="True"
                     Command="{Binding SetEditNetworkModeCommand}"
                     CommandParameter="Transparent">
@@ -798,6 +788,26 @@
                            FontSize="13"
                            FontWeight="SemiBold" />
                 <TextBlock Text="{Binding NetworkModeTransparentSub, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkMutedBrush}"
+                           TextWrapping="Wrap" />
+              </StackPanel>
+            </Button>
+
+            <Button x:Name="NetworkModeVpnTunnelCard"
+                    Grid.Row="4" Grid.Column="0" Grid.ColumnSpan="3"
+                    Classes="ChoiceCard"
+                    Classes.Selected="{Binding IsEditNetVpnTunnel}"
+                    IsEnabled="{Binding CanSelectNetVpnTunnel}"
+                    ToolTip.Tip="{Binding NetVpnTunnelTooltip}"
+                    ToolTip.ShowOnDisabled="True"
+                    Command="{Binding SetEditNetworkModeCommand}"
+                    CommandParameter="VpnTunnel">
+              <StackPanel Spacing="2">
+                <TextBlock Text="{Binding NetworkModeVpnTunnelTitle, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="13"
+                           FontWeight="SemiBold" />
+                <TextBlock Text="{Binding NetworkModeVpnTunnelSub, Source={x:Static loc:Loc.Instance}}"
                            FontSize="12"
                            Foreground="{DynamicResource InkMutedBrush}"
                            TextWrapping="Wrap" />
@@ -832,7 +842,69 @@
             </Grid>
           </Border>
 
-          <!-- Whitelist Rules -->
+          <!-- Host VPN Adapter Selector & Quiet Status (VPN Tunnel Mode) -->
+          <StackPanel Spacing="0" IsVisible="{Binding IsEditNetVpnTunnel}">
+            <Border Classes="PropRow">
+              <Grid ColumnDefinitions="*,Auto,8,Auto">
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                  <TextBlock Classes="PropKey"
+                             Text="{Binding NetworkVpnAdapterLabel, Source={x:Static loc:Loc.Instance}}"
+                             VerticalAlignment="Center" />
+                  <controls:InfoTip Tip="{Binding TipNetworkVpnTunnel, Source={x:Static loc:Loc.Instance}}" />
+                </StackPanel>
+                <Panel Grid.Column="1" VerticalAlignment="Center">
+                  <ComboBox x:Name="SandboxVpnAdapterComboBox"
+                            Classes="SelectField"
+                            Width="240"
+                            IsVisible="{Binding HasHostVpnAdapters}"
+                            ItemsSource="{Binding HostVpnAdapters}"
+                            SelectedItem="{Binding EditSelectedVpnAdapter}">
+                    <ComboBox.ItemTemplate>
+                      <DataTemplate x:DataType="vm:VpnAdapterOptionItem">
+                        <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+                      </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                  </ComboBox>
+                  <TextBlock Text="{Binding NetworkVpnNoAdaptersFound, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12.5"
+                             Foreground="{DynamicResource InkMutedBrush}"
+                             VerticalAlignment="Center"
+                             IsVisible="{Binding HasNoHostVpnAdapters}" />
+                </Panel>
+                <Button Grid.Column="3"
+                        Classes="IconBtn Bordered"
+                        Command="{Binding RefreshHostVpnAdaptersCommand}"
+                        ToolTip.Tip="{Binding NetworkRefreshVpnAdaptersTooltip, Source={x:Static loc:Loc.Instance}}">
+                  <controls:SvgIcon Kind="Refresh" IconSize="15" />
+                </Button>
+              </Grid>
+            </Border>
+
+            <Border Classes="PropRow" IsVisible="{Binding HasSelectedVpnAdapter}">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Grid.Column="0"
+                           Classes="PropKey"
+                           Text="{Binding NetworkVpnAdapterStatusLabel, Source={x:Static loc:Loc.Instance}}"
+                           VerticalAlignment="Center" />
+                <StackPanel Grid.Column="1"
+                            Orientation="Horizontal"
+                            Spacing="8"
+                            VerticalAlignment="Center">
+                  <Ellipse Classes="StatusDot"
+                           Classes.On="{Binding IsSelectedVpnAdapterUp}"
+                           Classes.Warn="{Binding IsSelectedVpnAdapterOffline}" />
+                  <TextBlock x:Name="SandboxVpnAdapterStatusText"
+                             Text="{Binding SelectedVpnAdapterStatusText}"
+                             FontSize="12.5"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             VerticalAlignment="Center" />
+                </StackPanel>
+              </Grid>
+            </Border>
+          </StackPanel>
+
+          <!-- Whitelist Rules & Port Forwarding (Internet Only / Custom NAT Only) -->
+          <StackPanel Spacing="0" IsVisible="{Binding ShowNatRulesSection}">
           <StackPanel Orientation="Horizontal" Spacing="6" Margin="2,8,2,8">
             <TextBlock Classes="SecTitle"
                        Text="{Binding NetworkWhitelistSectionTitle, Source={x:Static loc:Loc.Instance}}"
@@ -975,25 +1047,11 @@
             </StackPanel>
           </Border>
           </StackPanel>
+          </StackPanel>
         </StackPanel>
 
         <!-- TAB 3: FOLDERS & DEVICES -->
         <StackPanel IsVisible="{Binding IsTabFolders}" Spacing="0">
-          <Border Classes="SubtleNoticeBanner"
-                  IsVisible="{Binding ShowTemporarySharesUnavailableBanner}">
-            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-              <controls:SvgIcon Kind="Info"
-                                IconSize="14"
-                                Foreground="{DynamicResource InkSecondaryBrush}"
-                                VerticalAlignment="Center" />
-              <TextBlock Text="{Binding SandboxesTempSharesUnavailableBanner, Source={x:Static loc:Loc.Instance}}"
-                         FontSize="12.5"
-                         Foreground="{DynamicResource InkSecondaryBrush}"
-                         TextWrapping="Wrap"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-          </Border>
-
           <StackPanel Spacing="0"
                       Opacity="{Binding FoldersTabOpacity}"
                       IsHitTestVisible="{Binding CanEditTemporarySharesLive}">
@@ -1148,22 +1206,10 @@
         </StackPanel>
 
         <!-- TAB 4: COMPUTE -->
-        <StackPanel IsVisible="{Binding IsTabCompute}" Spacing="0">
-          <Border Classes="SubtleNoticeBanner"
-                  IsVisible="{Binding IsSelectedSandboxTemporary}">
-            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-              <controls:SvgIcon Kind="Info"
-                                IconSize="14"
-                                Foreground="{DynamicResource InkSecondaryBrush}"
-                                VerticalAlignment="Center" />
-              <TextBlock Text="{Binding SandboxesTempComputeUnavailableBanner, Source={x:Static loc:Loc.Instance}}"
-                         FontSize="12.5"
-                         Foreground="{DynamicResource InkSecondaryBrush}"
-                         TextWrapping="Wrap"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-          </Border>
-
+        <StackPanel IsVisible="{Binding IsTabCompute}"
+                    Spacing="0"
+                    Background="Transparent"
+                    ToolTip.Tip="{Binding TemporaryPersistentOnlyTooltip}">
           <StackPanel Spacing="0"
                       Opacity="{Binding ComputeTabOpacity}"
                       IsHitTestVisible="{Binding CanEditPersistentOnlyFields}">

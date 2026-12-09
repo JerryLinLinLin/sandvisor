@@ -1584,16 +1584,6 @@
     <Setter Property="Opacity" Value="1.0" />
   </Style>
 
-  <!-- Subtle Inline Unavailable / Notice Banner -->
-  <Style Selector="Border.SubtleNoticeBanner">
-    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
-    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
-    <Setter Property="BorderThickness" Value="1" />
-    <Setter Property="CornerRadius" Value="8" />
-    <Setter Property="Padding" Value="12,9" />
-    <Setter Property="Margin" Value="0,12,0,10" />
-  </Style>
-
   <!-- Inspector Process Tree Expand/Collapse Chevron & Badges -->
   <Style Selector="Button.TreeToggleBtn">
     <Setter Property="Width" Value="18" />

@@ -88,7 +88,7 @@ public sealed class HcnNetworkManager : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
         ArgumentNullException.ThrowIfNull(networkConfig);
 
-        if (networkConfig.Mode == NetworkIsolationMode.AirGapped)
+        if (networkConfig.Mode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel)
         {
             return null;
         }
@@ -271,7 +271,9 @@ public sealed class HcnNetworkManager : IDisposable
     {
         ArgumentNullException.ThrowIfNull(networkConfig);
 
-        if (networkConfig.Mode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.Transparent)
+        if (networkConfig.Mode is NetworkIsolationMode.AirGapped
+            or NetworkIsolationMode.Transparent
+            or NetworkIsolationMode.VpnTunnel)
         {
             return [];
         }
@@ -392,7 +394,9 @@ public sealed class HcnNetworkManager : IDisposable
     {
         ArgumentNullException.ThrowIfNull(networkConfig);
 
-        if (networkConfig.Mode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.Transparent)
+        if (networkConfig.Mode is NetworkIsolationMode.AirGapped
+            or NetworkIsolationMode.Transparent
+            or NetworkIsolationMode.VpnTunnel)
         {
             return [];
         }

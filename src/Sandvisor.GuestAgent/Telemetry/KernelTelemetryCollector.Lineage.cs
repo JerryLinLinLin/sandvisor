@@ -70,6 +70,7 @@ public sealed partial class KernelTelemetryCollector
         "WUDFHost.exe",
         "smartscreen.exe",
         "Sandvisor.GuestAgent.exe",
+        "hev-socks5-tunnel.exe",
     };
 
     private static readonly HashSet<string> s_brokerHostProcesses = new(StringComparer.OrdinalIgnoreCase)
@@ -270,7 +271,7 @@ public sealed partial class KernelTelemetryCollector
 
     public void RegisterExplorerProcess(int processId)
     {
-        if (processId <= 0 || processId == _currentProcessId || Volatile.Read(ref _disposed) != 0)
+        if (processId <= 0 || IsExcludedProcessId(processId) || Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
@@ -295,7 +296,7 @@ public sealed partial class KernelTelemetryCollector
     public void RegisterJobTrackedProcess(int pid)
     {
         if (pid <= 4
-            || pid == _currentProcessId
+            || IsExcludedProcessId(pid)
             || Volatile.Read(ref _disposed) != 0
             || !IsTelemetryEnabled
             || _trackedPidSet.ContainsKey(pid))
@@ -343,7 +344,7 @@ public sealed partial class KernelTelemetryCollector
         for (int i = 0; i < activeProcessIds.Count; i++)
         {
             int pid = activeProcessIds[i];
-            if (pid > 4 && pid != _currentProcessId && !_trackedPidSet.ContainsKey(pid))
+            if (pid > 4 && !IsExcludedProcessId(pid) && !_trackedPidSet.ContainsKey(pid))
             {
                 RegisterJobTrackedProcess(pid);
             }
@@ -377,7 +378,7 @@ public sealed partial class KernelTelemetryCollector
         string? creationMethod,
         string? packageFullName = null)
     {
-        if (processId <= 0 || processId == _currentProcessId || Volatile.Read(ref _disposed) != 0)
+        if (processId <= 0 || IsExcludedProcessId(processId) || Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
@@ -469,7 +470,7 @@ public sealed partial class KernelTelemetryCollector
             {
                 RecordKnownParentLocked(processId, overrideParentPid, effectiveCreatorPid);
             }
-            else if (effectiveCreatorPid > 4 && effectiveCreatorPid != knownParentPid && effectiveCreatorPid != _currentProcessId)
+            else if (effectiveCreatorPid > 4 && effectiveCreatorPid != knownParentPid && !IsExcludedProcessId(effectiveCreatorPid))
             {
                 RecordKnownParentLocked(processId, knownParentPid, effectiveCreatorPid);
             }
@@ -694,7 +695,7 @@ public sealed partial class KernelTelemetryCollector
         DateTimeOffset? exitedAtUtc = null,
         ulong processStartKey = 0)
     {
-        if (processId <= 0 || processId == _currentProcessId || !IsTelemetryEnabled)
+        if (processId <= 0 || IsExcludedProcessId(processId) || !IsTelemetryEnabled)
         {
             return;
         }
@@ -796,7 +797,7 @@ public sealed partial class KernelTelemetryCollector
         long rawTimestamp)
     {
         _ = sessionId;
-        if (processId <= 0 || processId == _currentProcessId || !IsTelemetryEnabled)
+        if (processId <= 0 || IsExcludedProcessId(processId) || !IsTelemetryEnabled)
         {
             return;
         }
@@ -809,7 +810,7 @@ public sealed partial class KernelTelemetryCollector
         bool parentOrCreatorTracked =
             _trackedPidSet.ContainsKey(processId)
             || (parentProcessId > 4 && _trackedPidSet.ContainsKey(parentProcessId))
-            || (creatorProcessId > 4 && creatorProcessId != _currentProcessId && _trackedPidSet.ContainsKey(creatorProcessId));
+            || (creatorProcessId > 4 && !IsExcludedProcessId(creatorProcessId) && _trackedPidSet.ContainsKey(creatorProcessId));
 
         string? commandLine = null;
         if (parentOrCreatorTracked
@@ -867,7 +868,7 @@ public sealed partial class KernelTelemetryCollector
         out ulong trackedInstanceKey)
     {
         trackedInstanceKey = 0ul;
-        if (processId <= 0 || processId == _currentProcessId || !IsTelemetryEnabled)
+        if (processId <= 0 || IsExcludedProcessId(processId) || !IsTelemetryEnabled)
         {
             return false;
         }
@@ -1044,7 +1045,7 @@ public sealed partial class KernelTelemetryCollector
                 isTrackedRoot = false;
             }
             else if (effectiveCreatorPid > 4
-                && effectiveCreatorPid != _currentProcessId
+                && !IsExcludedProcessId(effectiveCreatorPid)
                 && effectiveCreatorPid != parentProcessId
                 && IsTrackedParentLocked(effectiveCreatorPid, parentStartKey: 0))
             {
@@ -1059,7 +1060,7 @@ public sealed partial class KernelTelemetryCollector
             // Also annotate PPID spoofing even when parentProcessId happened to be tracked if creator != parent.
             if (isTracked
                 && effectiveCreatorPid > 4
-                && effectiveCreatorPid != _currentProcessId
+                && !IsExcludedProcessId(effectiveCreatorPid)
                 && effectiveCreatorPid != parentProcessId
                 && IsTrackedParentLocked(effectiveCreatorPid, parentStartKey: 0)
                 && string.IsNullOrWhiteSpace(effectiveCreationMethod)
@@ -1193,8 +1194,8 @@ public sealed partial class KernelTelemetryCollector
         if (targetPid <= 4
             || headerPid <= 4
             || headerPid == targetPid
-            || headerPid == _currentProcessId
-            || targetPid == _currentProcessId
+            || IsExcludedProcessId(headerPid)
+            || IsExcludedProcessId(targetPid)
             || !IsTelemetryEnabled)
         {
             return;
@@ -1242,8 +1243,8 @@ public sealed partial class KernelTelemetryCollector
     {
         if (clientPid <= 4
             || createdPid <= 4
-            || clientPid == _currentProcessId
-            || createdPid == _currentProcessId
+            || IsExcludedProcessId(clientPid)
+            || IsExcludedProcessId(createdPid)
             || !IsTelemetryEnabled)
         {
             return;
@@ -1282,7 +1283,7 @@ public sealed partial class KernelTelemetryCollector
     {
         if (string.IsNullOrWhiteSpace(serviceName)
             || clientPid <= 4
-            || clientPid == _currentProcessId
+            || IsExcludedProcessId(clientPid)
             || !IsTelemetryEnabled)
         {
             return;
@@ -1307,7 +1308,7 @@ public sealed partial class KernelTelemetryCollector
     private void HandleServiceStarted(int servicePid, string serviceName, string? imageName)
     {
         if (servicePid <= 4
-            || servicePid == _currentProcessId
+            || IsExcludedProcessId(servicePid)
             || !IsTelemetryEnabled
             || string.IsNullOrWhiteSpace(serviceName))
         {
@@ -1394,7 +1395,7 @@ public sealed partial class KernelTelemetryCollector
         lock (_stateLock)
         {
             int creatorPid = 0;
-            if (headerPid > 4 && headerPid != _currentProcessId && IsTrackedParentLocked(headerPid, parentStartKey: 0))
+            if (headerPid > 4 && !IsExcludedProcessId(headerPid) && IsTrackedParentLocked(headerPid, parentStartKey: 0))
             {
                 creatorPid = headerPid;
             }
@@ -1419,7 +1420,7 @@ public sealed partial class KernelTelemetryCollector
     private void HandleScheduledTaskProcessStarted(string taskName, string? actionPath, int targetPid)
     {
         if (targetPid <= 4
-            || targetPid == _currentProcessId
+            || IsExcludedProcessId(targetPid)
             || !IsTelemetryEnabled
             || string.IsNullOrWhiteSpace(taskName))
         {
@@ -1469,7 +1470,7 @@ public sealed partial class KernelTelemetryCollector
         lock (_stateLock)
         {
             bool headerTracked = headerPid > 4
-                && headerPid != _currentProcessId
+                && !IsExcludedProcessId(headerPid)
                 && IsTrackedParentLocked(headerPid, parentStartKey: 0);
             bool headerExplorer = trackInteractiveShell && headerPid > 4 && _explorerPids.Contains(headerPid);
 
@@ -1488,7 +1489,7 @@ public sealed partial class KernelTelemetryCollector
             }
         }
 
-        if (!shouldCorrelate || targetPid <= 4 || targetPid == _currentProcessId)
+        if (!shouldCorrelate || targetPid <= 4 || IsExcludedProcessId(targetPid))
         {
             return;
         }
@@ -1518,7 +1519,7 @@ public sealed partial class KernelTelemetryCollector
     {
         _ = praid;
         if (processId <= 4
-            || processId == _currentProcessId
+            || IsExcludedProcessId(processId)
             || !IsTelemetryEnabled
             || string.IsNullOrWhiteSpace(packageFullName))
         {
@@ -1843,7 +1844,7 @@ public sealed partial class KernelTelemetryCollector
             {
                 int childPid = children[i];
                 if (childPid <= 0
-                    || childPid == _currentProcessId
+                    || IsExcludedProcessId(childPid)
                     || _trackedPids.Contains(childPid))
                 {
                     continue;
@@ -2103,7 +2104,7 @@ public sealed partial class KernelTelemetryCollector
         do
         {
             int pid = unchecked((int)entry.Th32ProcessId);
-            if (pid <= 0 || pid == _currentProcessId)
+            if (pid <= 0 || IsExcludedProcessId(pid))
             {
                 continue;
             }
@@ -2506,7 +2507,7 @@ public sealed partial class KernelTelemetryCollector
         _allKnownParents[childPid] = parentPid;
         AddChildToParentIndexLocked(parentPid, childPid);
 
-        if (creatorPid > 4 && creatorPid != _currentProcessId && creatorPid != parentPid)
+        if (creatorPid > 4 && !IsExcludedProcessId(creatorPid) && creatorPid != parentPid)
         {
             AddChildToParentIndexLocked(creatorPid, childPid);
         }

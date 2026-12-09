@@ -1,5 +1,6 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.App.Controls"
              xmlns:conv="clr-namespace:Sandvisor.App.Converters"
              xmlns:loc="clr-namespace:Sandvisor.App.Localization"
              xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
@@ -131,7 +132,7 @@
           <StackPanel IsVisible="{Binding IsStep2}" Spacing="0">
             <TextBlock Classes="WizLabel"
                        Text="{Binding WizardNetworkAccessLabel, Source={x:Static loc:Loc.Instance}}" />
-            <Grid RowDefinitions="Auto,10,Auto" ColumnDefinitions="*,10,*" Margin="0,0,0,16">
+            <Grid RowDefinitions="Auto,10,Auto,10,Auto" ColumnDefinitions="*,10,*" Margin="0,0,0,14">
               <Button Grid.Row="0" Grid.Column="0"
                       Classes="ChoiceCard"
                       Classes.Selected="{Binding IsNetOffline}"
@@ -195,7 +196,72 @@
                              TextWrapping="Wrap" />
                 </StackPanel>
               </Button>
+
+              <Button Grid.Row="4" Grid.Column="0" Grid.ColumnSpan="3"
+                      Classes="ChoiceCard"
+                      Classes.Selected="{Binding IsNetVpn}"
+                      Command="{Binding SelectNetworkModeCommand}"
+                      CommandParameter="VpnTunnel">
+                <StackPanel Spacing="3">
+                  <TextBlock Text="{Binding WizardNetVpnTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13.5"
+                             FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding WizardNetVpnDesc, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+              </Button>
             </Grid>
+
+            <!-- Host VPN Adapter Selector (VPN Tunnel Mode Only) -->
+            <StackPanel IsVisible="{Binding IsNetVpn}" Spacing="6" Margin="0,0,0,14">
+              <StackPanel Orientation="Horizontal" Spacing="6">
+                <TextBlock Classes="WizLabel"
+                           Margin="0"
+                           Text="{Binding NetworkVpnAdapterLabel, Source={x:Static loc:Loc.Instance}}"
+                           VerticalAlignment="Center" />
+                <controls:InfoTip Tip="{Binding TipNetworkVpnTunnel, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+              <Grid ColumnDefinitions="*,8,Auto">
+                <Panel Grid.Column="0" VerticalAlignment="Center">
+                  <ComboBox Classes="SelectField"
+                            HorizontalAlignment="Stretch"
+                            IsVisible="{Binding HasHostVpnAdapters}"
+                            ItemsSource="{Binding HostVpnAdapters}"
+                            SelectedItem="{Binding SelectedVpnAdapter}">
+                    <ComboBox.ItemTemplate>
+                      <DataTemplate x:DataType="vm:VpnAdapterOptionItem">
+                        <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+                      </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                  </ComboBox>
+                  <TextBlock Text="{Binding NetworkVpnNoAdaptersFound, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12.5"
+                             Foreground="{DynamicResource InkMutedBrush}"
+                             VerticalAlignment="Center"
+                             IsVisible="{Binding HasNoHostVpnAdapters}" />
+                </Panel>
+                <Button Grid.Column="2"
+                        Classes="IconBtn Bordered"
+                        Command="{Binding RefreshVpnAdaptersCommand}"
+                        ToolTip.Tip="{Binding NetworkRefreshVpnAdaptersTooltip, Source={x:Static loc:Loc.Instance}}">
+                  <controls:SvgIcon Kind="Refresh" IconSize="15" />
+                </Button>
+              </Grid>
+              <StackPanel Orientation="Horizontal"
+                          Spacing="7"
+                          VerticalAlignment="Center"
+                          IsVisible="{Binding HasSelectedVpnAdapter}">
+                <Ellipse Classes="StatusDot"
+                         Classes.On="{Binding IsSelectedVpnAdapterUp}"
+                         Classes.Warn="{Binding IsSelectedVpnAdapterOffline}" />
+                <TextBlock Text="{Binding SelectedVpnAdapterStatusText}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           VerticalAlignment="Center" />
+              </StackPanel>
+            </StackPanel>
 
             <TextBlock Classes="WizLabel"
                        Text="{Binding WizardClipboardLabel, Source={x:Static loc:Loc.Instance}}" />

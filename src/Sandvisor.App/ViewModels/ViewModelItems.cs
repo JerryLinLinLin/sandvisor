@@ -348,8 +348,10 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
     public IconKind NetworkIcon => NetworkMode switch
     {
         NetworkIsolationMode.AirGapped => IconKind.Ban,
-        NetworkIsolationMode.InternetOnly => IconKind.Shield,
+        NetworkIsolationMode.InternetOnly => IconKind.Globe,
+        NetworkIsolationMode.StandardNat => IconKind.Sliders,
         NetworkIsolationMode.Transparent => IconKind.Network,
+        NetworkIsolationMode.VpnTunnel => IconKind.Lock,
         _ => IconKind.Globe,
     };
 
@@ -359,6 +361,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         NetworkIsolationMode.InternetOnly => Loc.Instance.NetworkModeInternetOnlyTitle,
         NetworkIsolationMode.StandardNat => Loc.Instance.NetworkModeStandardNatTitle,
         NetworkIsolationMode.Transparent => Loc.Instance.NetworkModeTransparentTitle,
+        NetworkIsolationMode.VpnTunnel => Loc.Instance.NetworkModeVpnTunnelTitle,
         _ => Loc.Instance.NetworkModeInternetOnlyTitle,
     };
 
@@ -513,8 +516,10 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
     public IconKind NetworkIcon => (Profile.Network?.Mode ?? NetworkIsolationMode.InternetOnly) switch
     {
         NetworkIsolationMode.AirGapped => IconKind.Ban,
-        NetworkIsolationMode.InternetOnly => IconKind.Shield,
+        NetworkIsolationMode.InternetOnly => IconKind.Globe,
+        NetworkIsolationMode.StandardNat => IconKind.Sliders,
         NetworkIsolationMode.Transparent => IconKind.Network,
+        NetworkIsolationMode.VpnTunnel => IconKind.Lock,
         _ => IconKind.Globe,
     };
 
@@ -524,6 +529,7 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
         NetworkIsolationMode.InternetOnly => Loc.Instance.NetworkModeInternetOnlyTitle,
         NetworkIsolationMode.StandardNat => Loc.Instance.NetworkModeStandardNatTitle,
         NetworkIsolationMode.Transparent => Loc.Instance.NetworkModeTransparentTitle,
+        NetworkIsolationMode.VpnTunnel => Loc.Instance.NetworkModeVpnTunnelTitle,
         _ => Loc.Instance.NetworkModeInternetOnlyTitle,
     };
 
@@ -571,6 +577,7 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
             NetworkIsolationMode.AirGapped => Loc.Instance.NetworkModeAirGappedShort,
             NetworkIsolationMode.StandardNat => Loc.Instance.NetworkModeStandardNatShort,
             NetworkIsolationMode.Transparent => Loc.Instance.NetworkModeTransparentShort,
+            NetworkIsolationMode.VpnTunnel => Loc.Instance.NetworkModeVpnTunnelShort,
             _ => Loc.Instance.NetworkModeInternetOnlyShort,
         };
     }
@@ -691,6 +698,314 @@ public sealed partial class AdapterOptionItem : ObservableObject
     public override string ToString()
     {
         return Label;
+    }
+}
+
+public sealed partial class VpnAdapterOptionItem : ObservableObject
+{
+    public VpnAdapterOptionItem(HostVpnAdapterInfo adapter, bool isMissing = false)
+    {
+        Adapter = adapter;
+        IsMissing = isMissing;
+    }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(Id))]
+    [NotifyPropertyChangedFor(nameof(Name))]
+    [NotifyPropertyChangedFor(nameof(IsUp))]
+    [NotifyPropertyChangedFor(nameof(IsDisconnected))]
+    [NotifyPropertyChangedFor(nameof(HasDefaultRoute))]
+    [NotifyPropertyChangedFor(nameof(DisplayIp))]
+    [NotifyPropertyChangedFor(nameof(Label))]
+    [NotifyPropertyChangedFor(nameof(StatusText))]
+    public partial HostVpnAdapterInfo Adapter { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsUp))]
+    [NotifyPropertyChangedFor(nameof(IsDisconnected))]
+    [NotifyPropertyChangedFor(nameof(HasDefaultRoute))]
+    [NotifyPropertyChangedFor(nameof(Label))]
+    [NotifyPropertyChangedFor(nameof(StatusText))]
+    public partial bool IsMissing { get; set; }
+
+    public string Id => Adapter.Id;
+
+    public string Name => Adapter.Name;
+
+    public bool IsUp => !IsMissing && Adapter.IsUp;
+
+    public bool IsDisconnected => !IsUp;
+
+    public bool HasDefaultRoute => !IsMissing && Adapter.HasDefaultRoute;
+
+    public string? DisplayIp => !string.IsNullOrWhiteSpace(Adapter.Ipv4Address)
+        ? Adapter.Ipv4Address
+        : Adapter.Ipv6Address;
+
+    public string Label
+    {
+        get
+        {
+            if (IsMissing)
+            {
+                return $"{Adapter.Name} ({Loc.Instance.NetworkVpnAdapterNotFoundShort})";
+            }
+
+            if (Adapter.IsUp)
+            {
+                return !string.IsNullOrWhiteSpace(DisplayIp)
+                    ? $"{Adapter.Name} ({DisplayIp})"
+                    : Adapter.Name;
+            }
+
+            return $"{Adapter.Name} ({Loc.Instance.NetworkVpnAdapterDisconnectedShort})";
+        }
+    }
+
+    public string StatusText
+    {
+        get
+        {
+            if (IsMissing)
+            {
+                return Loc.Instance.NetworkVpnStatusMissing;
+            }
+
+            if (!Adapter.IsUp)
+            {
+                return Loc.Instance.NetworkVpnStatusDisconnected;
+            }
+
+            if (!Adapter.HasDefaultRoute)
+            {
+                return !string.IsNullOrWhiteSpace(DisplayIp)
+                    ? Loc.FormatApp("Network.VpnStatusConnectedSplitTunnelIpFormat", DisplayIp)
+                    : Loc.Instance.NetworkVpnStatusConnectedSplitTunnel;
+            }
+
+            return !string.IsNullOrWhiteSpace(DisplayIp)
+                ? Loc.FormatApp("Network.VpnStatusConnectedIpFormat", DisplayIp)
+                : Loc.Instance.NetworkVpnStatusConnected;
+        }
+    }
+
+    public bool Update(HostVpnAdapterInfo adapter, bool isMissing)
+    {
+        bool changed = !Equals(Adapter, adapter) || IsMissing != isMissing;
+        if (!changed)
+        {
+            return false;
+        }
+
+        Adapter = adapter;
+        IsMissing = isMissing;
+        return true;
+    }
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+        OnPropertyChanged(nameof(StatusText));
+    }
+
+    public override string ToString()
+    {
+        return Label;
+    }
+
+    public static bool ReconcileInPlace(
+        ObservableCollection<VpnAdapterOptionItem> target,
+        IReadOnlyList<HostVpnAdapterInfo> discovered,
+        string? preserveAdapterId = null,
+        string? preserveAdapterName = null)
+    {
+        List<(HostVpnAdapterInfo Adapter, bool IsMissing)> desired = new(discovered.Count + 1);
+        HashSet<string> seenIds = new(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < discovered.Count; i++)
+        {
+            HostVpnAdapterInfo info = discovered[i];
+            if (string.IsNullOrWhiteSpace(info.Id) && string.IsNullOrWhiteSpace(info.Name))
+            {
+                continue;
+            }
+
+            string key = !string.IsNullOrWhiteSpace(info.Id) ? info.Id : info.Name;
+            if (!seenIds.Add(key))
+            {
+                continue;
+            }
+
+            desired.Add((info, false));
+        }
+
+        if ((!string.IsNullOrWhiteSpace(preserveAdapterId) || !string.IsNullOrWhiteSpace(preserveAdapterName))
+            && !ContainsMatching(desired, preserveAdapterId, preserveAdapterName))
+        {
+            string fallbackId = !string.IsNullOrWhiteSpace(preserveAdapterId)
+                ? preserveAdapterId.Trim()
+                : preserveAdapterName!.Trim();
+            string fallbackName = !string.IsNullOrWhiteSpace(preserveAdapterName)
+                ? preserveAdapterName.Trim()
+                : preserveAdapterId!.Trim();
+            desired.Add((
+                new HostVpnAdapterInfo(
+                    Id: fallbackId,
+                    Name: fallbackName,
+                    Description: string.Empty,
+                    IsUp: false,
+                    IsLikelyVpn: true,
+                    HasDefaultRoute: false),
+                true));
+        }
+
+        bool changed = false;
+
+        for (int i = target.Count - 1; i >= 0; i--)
+        {
+            if (FindDesiredIndex(desired, target[i].Id) < 0)
+            {
+                target.RemoveAt(i);
+                changed = true;
+            }
+        }
+
+        for (int i = 0; i < desired.Count; i++)
+        {
+            (HostVpnAdapterInfo wantedAdapter, bool wantedMissing) = desired[i];
+            int existingIdx = FindTargetIndex(target, wantedAdapter.Id);
+            if (existingIdx < 0)
+            {
+                target.Insert(i, new VpnAdapterOptionItem(wantedAdapter, wantedMissing));
+                changed = true;
+            }
+            else
+            {
+                if (target[existingIdx].Update(wantedAdapter, wantedMissing))
+                {
+                    changed = true;
+                }
+
+                if (existingIdx != i && i < target.Count)
+                {
+                    target.Move(existingIdx, i);
+                    changed = true;
+                }
+            }
+        }
+
+        return changed;
+    }
+
+    public static VpnAdapterOptionItem? FindMatching(
+        IReadOnlyList<VpnAdapterOptionItem> options,
+        string? adapterId,
+        string? adapterName)
+    {
+        if (!string.IsNullOrWhiteSpace(adapterId))
+        {
+            for (int i = 0; i < options.Count; i++)
+            {
+                if (string.Equals(options[i].Id, adapterId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return options[i];
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(adapterName))
+        {
+            for (int i = 0; i < options.Count; i++)
+            {
+                if (string.Equals(options[i].Name, adapterName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return options[i];
+                }
+            }
+        }
+
+        return null;
+    }
+
+    public static VpnAdapterOptionItem? PickDefaultOption(IReadOnlyList<VpnAdapterOptionItem> options)
+    {
+        for (int i = 0; i < options.Count; i++)
+        {
+            if (options[i].Adapter.IsLikelyVpn && options[i].IsUp)
+            {
+                return options[i];
+            }
+        }
+
+        for (int i = 0; i < options.Count; i++)
+        {
+            if (options[i].IsUp)
+            {
+                return options[i];
+            }
+        }
+
+        for (int i = 0; i < options.Count; i++)
+        {
+            if (options[i].Adapter.IsLikelyVpn && !options[i].IsMissing)
+            {
+                return options[i];
+            }
+        }
+
+        return options.Count > 0 ? options[0] : null;
+    }
+
+    private static bool ContainsMatching(
+        List<(HostVpnAdapterInfo Adapter, bool IsMissing)> list,
+        string? adapterId,
+        string? adapterName)
+    {
+        for (int i = 0; i < list.Count; i++)
+        {
+            HostVpnAdapterInfo item = list[i].Adapter;
+            if (!string.IsNullOrWhiteSpace(adapterId)
+                && string.Equals(item.Id, adapterId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(adapterName)
+                && string.Equals(item.Name, adapterName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static int FindDesiredIndex(
+        List<(HostVpnAdapterInfo Adapter, bool IsMissing)> desired,
+        string id)
+    {
+        for (int i = 0; i < desired.Count; i++)
+        {
+            if (string.Equals(desired[i].Adapter.Id, id, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static int FindTargetIndex(ObservableCollection<VpnAdapterOptionItem> target, string id)
+    {
+        for (int i = 0; i < target.Count; i++)
+        {
+            if (string.Equals(target[i].Id, id, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
     }
 }
 

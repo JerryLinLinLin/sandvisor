@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Sandvisor.App.Localization;
+using Sandvisor.App.Services;
 using Sandvisor.Core.Models;
 
 namespace Sandvisor.App.ViewModels;
@@ -19,15 +20,20 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
 {
     private readonly Func<SandboxProfile, bool, Task> _onSubmitAsync;
     private readonly Action _onClose;
+    private readonly Func<CancellationToken, Task<IReadOnlyList<HostVpnAdapterInfo>>>? _refreshVpnAdaptersAsync;
     private int _defaultSandboxSequenceNumber = 1;
     private bool _defaultBehaviorMonitoring = true;
+    private string? _defaultVpnAdapterId;
+    private string? _defaultVpnAdapterName;
 
     public NewSandboxWizardViewModel(
         Func<SandboxProfile, bool, Task> onSubmitAsync,
-        Action onClose)
+        Action onClose,
+        Func<CancellationToken, Task<IReadOnlyList<HostVpnAdapterInfo>>>? refreshVpnAdaptersAsync = null)
     {
         _onSubmitAsync = onSubmitAsync;
         _onClose = onClose;
+        _refreshVpnAdaptersAsync = refreshVpnAdaptersAsync;
 
         (LightweightSpec, BalancedSpec, PerformanceSpec) = ComputeDynamicProfiles(
             Environment.ProcessorCount,
@@ -72,6 +78,12 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         PerformanceSpec.MemoryGb);
 
     public ObservableCollection<TemplateOptionItem> TemplateOptions { get; } = [];
+
+    public ObservableCollection<VpnAdapterOptionItem> HostVpnAdapters { get; } = [];
+
+    public bool HasHostVpnAdapters => HostVpnAdapters.Count > 0;
+
+    public bool HasNoHostVpnAdapters => HostVpnAdapters.Count == 0;
 
     public IReadOnlyList<ClipboardOptionItem> ClipboardOptions { get; }
 
@@ -119,6 +131,7 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsNetInternet))]
     [NotifyPropertyChangedFor(nameof(IsNetNat))]
     [NotifyPropertyChangedFor(nameof(IsNetBridge))]
+    [NotifyPropertyChangedFor(nameof(IsNetVpn))]
     [NotifyPropertyChangedFor(nameof(SummaryNetwork))]
     [NotifyPropertyChangedFor(nameof(SummaryText))]
     public partial NetworkIsolationMode NetworkMode { get; set; }
@@ -130,6 +143,23 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
     public bool IsNetNat => NetworkMode == NetworkIsolationMode.StandardNat;
 
     public bool IsNetBridge => NetworkMode == NetworkIsolationMode.Transparent;
+
+    public bool IsNetVpn => NetworkMode == NetworkIsolationMode.VpnTunnel;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasSelectedVpnAdapter))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedVpnAdapterUp))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedVpnAdapterOffline))]
+    [NotifyPropertyChangedFor(nameof(SelectedVpnAdapterStatusText))]
+    public partial VpnAdapterOptionItem? SelectedVpnAdapter { get; set; }
+
+    public bool HasSelectedVpnAdapter => SelectedVpnAdapter is not null;
+
+    public bool IsSelectedVpnAdapterUp => SelectedVpnAdapter is { IsUp: true };
+
+    public bool IsSelectedVpnAdapterOffline => SelectedVpnAdapter is { IsDisconnected: true };
+
+    public string SelectedVpnAdapterStatusText => SelectedVpnAdapter?.StatusText ?? string.Empty;
 
     [ObservableProperty]
     public partial ClipboardOptionItem? SelectedClipboard { get; set; }
@@ -195,11 +225,16 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         NetworkIsolationMode defaultNetworkMode,
         string? defaultBorderHex,
         ClipboardMode defaultClipboardMode = ClipboardMode.Disabled,
-        bool defaultBehaviorMonitoring = true)
+        bool defaultBehaviorMonitoring = true,
+        IReadOnlyList<HostVpnAdapterInfo>? hostVpnAdapters = null,
+        string? defaultVpnAdapterId = null,
+        string? defaultVpnAdapterName = null)
     {
         CurrentStep = 1;
         _defaultSandboxSequenceNumber = Math.Max(1, existingSandboxCount + 1);
         _defaultBehaviorMonitoring = defaultBehaviorMonitoring;
+        _defaultVpnAdapterId = defaultVpnAdapterId;
+        _defaultVpnAdapterName = defaultVpnAdapterName;
         Name = string.Empty;
         OnPropertyChanged(nameof(DefaultNamePlaceholder));
         LifecycleMode = defaultLifecycleMode == LifecycleMode.Ephemeral
@@ -225,6 +260,7 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         }
 
         SelectedTemplate = match ?? (TemplateOptions.Count > 0 ? TemplateOptions[0] : null);
+        ApplyVpnAdapters(hostVpnAdapters ?? [], _defaultVpnAdapterId, _defaultVpnAdapterName);
         NotifySummaryChanged();
     }
 
@@ -240,6 +276,12 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
             ClipboardOptions[i].RefreshLocalizedText();
         }
 
+        for (int i = 0; i < HostVpnAdapters.Count; i++)
+        {
+            HostVpnAdapters[i].RefreshLocalizedText();
+        }
+
+        OnPropertyChanged(nameof(SelectedVpnAdapterStatusText));
         OnPropertyChanged(nameof(LightweightSpecText));
         OnPropertyChanged(nameof(BalancedSpecText));
         OnPropertyChanged(nameof(PerformanceSpecText));
@@ -299,6 +341,33 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         if (Enum.TryParse(modeName, ignoreCase: true, out NetworkIsolationMode mode))
         {
             NetworkMode = mode;
+            if (mode == NetworkIsolationMode.VpnTunnel
+                && HostVpnAdapters.Count == 0
+                && _refreshVpnAdaptersAsync is not null)
+            {
+                _ = RefreshVpnAdaptersAsync();
+            }
+        }
+    }
+
+    [RelayCommand]
+    private async Task RefreshVpnAdaptersAsync()
+    {
+        if (_refreshVpnAdaptersAsync is null)
+        {
+            return;
+        }
+
+        try
+        {
+            IReadOnlyList<HostVpnAdapterInfo> adapters = await _refreshVpnAdaptersAsync(CancellationToken.None);
+            string? preferredId = SelectedVpnAdapter?.Id ?? _defaultVpnAdapterId;
+            string? preferredName = SelectedVpnAdapter?.Name ?? _defaultVpnAdapterName;
+            ApplyVpnAdapters(adapters, preferredId, preferredName);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Wizard", "Failed to enumerate host VPN adapters in new sandbox wizard.", ex);
         }
     }
 
@@ -395,7 +464,10 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
                     Mode: spec.GpuMode,
                     DeviceInterfacePath: null,
                     EnableHostDriverStore: spec.GpuMode != GpuMode.Disabled),
-                Network: new NetworkProfileConfig(NetworkMode),
+                Network: new NetworkProfileConfig(
+                    Mode: NetworkMode,
+                    VpnAdapterId: NetworkMode == NetworkIsolationMode.VpnTunnel ? SelectedVpnAdapter?.Id : null,
+                    VpnAdapterName: NetworkMode == NetworkIsolationMode.VpnTunnel ? SelectedVpnAdapter?.Name : null),
                 Redirection: new DeviceRedirectionSettings(
                     Clipboard: SelectedClipboard?.Value ?? ClipboardMode.Disabled,
                     RedirectAudioOutput: true,
@@ -417,6 +489,32 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         {
             IsSubmitting = false;
         }
+    }
+
+    private void ApplyVpnAdapters(
+        IReadOnlyList<HostVpnAdapterInfo> adapters,
+        string? preferredId,
+        string? preferredName)
+    {
+        VpnAdapterOptionItem.ReconcileInPlace(
+            HostVpnAdapters,
+            adapters,
+            preserveAdapterId: _defaultVpnAdapterId,
+            preserveAdapterName: _defaultVpnAdapterName);
+
+        VpnAdapterOptionItem? match = VpnAdapterOptionItem.FindMatching(HostVpnAdapters, preferredId, preferredName)
+            ?? VpnAdapterOptionItem.PickDefaultOption(HostVpnAdapters);
+        if (!ReferenceEquals(SelectedVpnAdapter, match))
+        {
+            SelectedVpnAdapter = match;
+        }
+
+        OnPropertyChanged(nameof(HasHostVpnAdapters));
+        OnPropertyChanged(nameof(HasNoHostVpnAdapters));
+        OnPropertyChanged(nameof(HasSelectedVpnAdapter));
+        OnPropertyChanged(nameof(IsSelectedVpnAdapterUp));
+        OnPropertyChanged(nameof(IsSelectedVpnAdapterOffline));
+        OnPropertyChanged(nameof(SelectedVpnAdapterStatusText));
     }
 
     private ClipboardOptionItem FindClipboardOption(ClipboardMode mode)

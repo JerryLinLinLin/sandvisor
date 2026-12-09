@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Reflection;
 using Avalonia;
 using Avalonia.Layout;
 using Avalonia.Threading;
@@ -16,6 +17,8 @@ namespace Sandvisor.App.ViewModels;
 
 public sealed partial class MainViewModel : ObservableObject, IDisposable
 {
+    private static readonly Lazy<string?> s_embeddedLicensesNotice = new(TryLoadThirdPartyLicensesText);
+
     private readonly ISandvisorBackendClient _backend;
     private readonly IRailSessionController _railController;
     private readonly bool _ownsBackend;
@@ -107,11 +110,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         CustomNetworkDialog = new CustomNetworkDialogViewModel(
             OnCustomNetworkDialogApplied,
-            CloseCustomNetworkDialog);
+            CloseCustomNetworkDialog,
+            EnumerateHostVpnAdaptersSafeAsync);
 
         NewSandboxWizard = new NewSandboxWizardViewModel(
             CreateSandboxFromWizardAsync,
-            CloseWizard);
+            CloseWizard,
+            EnumerateHostVpnAdaptersSafeAsync);
 
         Onboarding = new OnboardingViewModel(
             _backend,
@@ -132,6 +137,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.DebugLoggingChanged += OnDebugLoggingChanged;
         Settings.RequestOpenCustomNetworkDialog += OnSettingsRequestOpenCustomNetworkDialogAsync;
         Settings.RequestOpenTemplateCustomNetworkDialog += OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
+        Settings.RequestOpenLicensesDialog += OpenLicensesDialog;
         Library.ActivityStatusChanged += OnChildActivityStatusChanged;
         Sandboxes.ActivityStatusChanged += OnChildActivityStatusChanged;
     }
@@ -312,14 +318,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         get
         {
-            if (!IsNetworkCustom || _customHomeNetworkConfig is null)
+            if (!IsNetworkCustom)
             {
                 return Loc.Instance.HomePrefCustomNet;
             }
 
-            string modeTag = _customHomeNetworkConfig.Mode == NetworkIsolationMode.Transparent
-                ? Loc.Instance.HomeCustomNetSummaryBridge
-                : Loc.Instance.HomeCustomNetSummaryNat;
+            NetworkIsolationMode customMode = _customHomeNetworkConfig?.Mode ?? SelectedNetworkMode;
+            string modeTag = customMode switch
+            {
+                NetworkIsolationMode.Transparent => Loc.Instance.HomeCustomNetSummaryBridge,
+                NetworkIsolationMode.VpnTunnel => Loc.Instance.HomeCustomNetSummaryVpn,
+                _ => Loc.Instance.HomeCustomNetSummaryNat,
+            };
             return $"{Loc.Instance.HomePrefCustomNet} ({modeTag})";
         }
     }
@@ -344,7 +354,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public bool IsNetworkInternetOnly => SelectedNetworkMode == NetworkIsolationMode.InternetOnly;
 
-    public bool IsNetworkCustom => SelectedNetworkMode is NetworkIsolationMode.StandardNat or NetworkIsolationMode.Transparent;
+    public bool IsNetworkCustom => SelectedNetworkMode is NetworkIsolationMode.StandardNat
+        or NetworkIsolationMode.Transparent
+        or NetworkIsolationMode.VpnTunnel;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(SelectedTemplateId))]
@@ -379,6 +391,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     public partial bool IsCustomNetworkDialogOpen { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsLicensesDialogOpen { get; set; }
+
+    public string ThirdPartyLicensesText => s_embeddedLicensesNotice.Value ?? Loc.Instance.SettingsLicensesUnavailable;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasActiveDialog))]
@@ -660,6 +677,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             await Sandboxes.RefreshSelectedTelemetryAsync(cancellationToken);
         }
 
+        if (IsSandboxesSelected && Sandboxes.IsTabNetwork && Sandboxes.IsEditNetVpnTunnel)
+        {
+            await Sandboxes.RefreshHostVpnAdaptersAsync(cancellationToken);
+        }
+
         if (IsInspectorSelected)
         {
             await Inspector.RefreshTelemetryAsync(cancellationToken);
@@ -922,6 +944,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.DebugLoggingChanged -= OnDebugLoggingChanged;
         Settings.RequestOpenCustomNetworkDialog -= OnSettingsRequestOpenCustomNetworkDialogAsync;
         Settings.RequestOpenTemplateCustomNetworkDialog -= OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
+        Settings.RequestOpenLicensesDialog -= OpenLicensesDialog;
         Library.ActivityStatusChanged -= OnChildActivityStatusChanged;
         Sandboxes.ActivityStatusChanged -= OnChildActivityStatusChanged;
 
@@ -1030,9 +1053,24 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             settings?.DefaultNetworkMode ?? NetworkIsolationMode.InternetOnly,
             settings?.DefaultBorderAccentHex,
             settings?.DefaultClipboardMode ?? ClipboardMode.Disabled,
-            settings?.EnableBehaviorMonitoring ?? true);
+            settings?.EnableBehaviorMonitoring ?? true,
+            defaultVpnAdapterId: settings?.DefaultCustomNetworkProfile?.VpnAdapterId,
+            defaultVpnAdapterName: settings?.DefaultCustomNetworkProfile?.VpnAdapterName);
 
         IsWizardOpen = true;
+        _ = NewSandboxWizard.RefreshVpnAdaptersCommand.ExecuteAsync(null);
+    }
+
+    [RelayCommand]
+    private void OpenLicensesDialog()
+    {
+        IsLicensesDialogOpen = true;
+    }
+
+    [RelayCommand]
+    private void CloseLicensesDialog()
+    {
+        IsLicensesDialogOpen = false;
     }
 
     // ---------- Home Composer Commands ----------
@@ -1117,9 +1155,29 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             AppDiagnostics.Warning("Network", "Failed to enumerate host network adapters.", ex);
         }
 
+        IReadOnlyList<HostVpnAdapterInfo> vpnAdapters = await EnumerateHostVpnAdaptersSafeAsync(CancellationToken.None);
+
         _customNetworkApplyCallback = onApply;
-        CustomNetworkDialog.LoadFrom(initialConfig, adapters);
+        CustomNetworkDialog.LoadFrom(initialConfig, adapters, vpnAdapters);
         IsCustomNetworkDialogOpen = true;
+    }
+
+    private async Task<IReadOnlyList<HostVpnAdapterInfo>> EnumerateHostVpnAdaptersSafeAsync(
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _backend.EnumerateHostVpnAdaptersAsync(cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return [];
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Network", "Failed to enumerate host VPN adapters.", ex);
+            return [];
+        }
     }
 
     private void OnCustomNetworkDialogApplied(NetworkProfileConfig config)
@@ -1366,7 +1424,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     : SelectedLifecycleMode);
 
             NetworkProfileConfig? customNet = !hasTargetSandbox && IsNetworkCustom
-                ? (_customHomeNetworkConfig ?? new NetworkProfileConfig(NetworkIsolationMode.StandardNat))
+                ? (_customHomeNetworkConfig ?? new NetworkProfileConfig(SelectedNetworkMode))
                 : null;
 
             IReadOnlyList<string>? additionalTargetPaths = normalizedPaths.Count > 1
@@ -2758,8 +2816,35 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             NetworkIsolationMode.InternetOnly => Loc.Instance.HomePrefInternetOnly,
             NetworkIsolationMode.StandardNat => Loc.Instance.HomeCustomNetSummaryNat,
             NetworkIsolationMode.Transparent => Loc.Instance.HomeCustomNetSummaryBridge,
+            NetworkIsolationMode.VpnTunnel => Loc.Instance.HomeCustomNetSummaryVpn,
             _ => Loc.Instance.HomePrefInternetOnly,
         };
+    }
+
+    private static string? TryLoadThirdPartyLicensesText()
+    {
+        Assembly assembly = typeof(MainViewModel).Assembly;
+        using Stream? stream = assembly.GetManifestResourceStream("Sandvisor.App.THIRD-PARTY-NOTICES.txt");
+        if (stream is not null)
+        {
+            using var reader = new StreamReader(stream);
+            return reader.ReadToEnd().Trim();
+        }
+
+        string sidecarPath = Path.Combine(AppContext.BaseDirectory, "THIRD-PARTY-NOTICES.txt");
+        if (File.Exists(sidecarPath))
+        {
+            try
+            {
+                return File.ReadAllText(sidecarPath).Trim();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                AppDiagnostics.Warning("About", $"Failed to read third-party notices from '{sidecarPath}'.", ex);
+            }
+        }
+
+        return null;
     }
 
     private void OnThemeModeChanged()
@@ -2826,6 +2911,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             Library.RefreshLocalizedText();
             Activity.RefreshLocalizedText();
             Settings.RefreshLocalizedText();
+            CustomNetworkDialog.RefreshLocalizedText();
             NewSandboxWizard.RefreshLocalizedText();
             Onboarding.RefreshLocalizedText();
 
@@ -2833,6 +2919,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(HomeDropHeading));
             OnPropertyChanged(nameof(HomeCustomNetworkButtonLabel));
             OnPropertyChanged(nameof(SelectedExistingSandboxSummary));
+            OnPropertyChanged(nameof(ThirdPartyLicensesText));
             NotifySidebarStatusChanged();
         });
     }

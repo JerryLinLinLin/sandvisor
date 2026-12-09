@@ -116,6 +116,12 @@ jobs:
           restore-keys: |
             nuget-win-
 
+      - name: Cache Bundled Vendor Runtimes
+        uses: actions/cache@v6
+        with:
+          path: artifacts/vendor-cache
+          key: vendor-win-x64-${{ hashFiles('scripts/Build-Installer.ps1') }}
+
       - name: Build Standalone Native AOT Installer
         shell: pwsh
         run: |

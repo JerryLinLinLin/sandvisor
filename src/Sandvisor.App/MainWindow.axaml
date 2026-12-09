@@ -456,14 +456,14 @@
                        TextWrapping="Wrap" />
           </StackPanel>
 
-          <!-- Mode Cards: Standard NAT vs Physical Bridge -->
+          <!-- Mode Cards: Custom NAT, Local Network Bridge, VPN Tunnel -->
           <StackPanel Spacing="6">
             <TextBlock Text="{Binding HomeCustomNetModeLabel, Source={x:Static loc:Loc.Instance}}"
                        FontSize="12"
                        FontWeight="Medium"
                        Foreground="{DynamicResource InkSecondaryBrush}" />
-            <Grid ColumnDefinitions="*,10,*">
-              <Button Grid.Column="0"
+            <Grid RowDefinitions="Auto,10,Auto" ColumnDefinitions="*,10,*">
+              <Button Grid.Row="0" Grid.Column="0"
                       Classes="ChoiceCard"
                       Classes.Selected="{Binding IsNatSelected}"
                       Command="{Binding SelectNatCommand}">
@@ -478,7 +478,7 @@
                 </StackPanel>
               </Button>
 
-              <Button Grid.Column="2"
+              <Button Grid.Row="0" Grid.Column="2"
                       Classes="ChoiceCard"
                       Classes.Selected="{Binding IsBridgeSelected}"
                       Command="{Binding SelectBridgeCommand}">
@@ -487,6 +487,22 @@
                              FontSize="13"
                              FontWeight="SemiBold" />
                   <TextBlock Text="{Binding HomeCustomNetBridgeDesc, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+              </Button>
+
+              <Button x:Name="CustomNetVpnOptionCard"
+                      Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="3"
+                      Classes="ChoiceCard"
+                      Classes.Selected="{Binding IsVpnSelected}"
+                      Command="{Binding SelectVpnCommand}">
+                <StackPanel Spacing="4">
+                  <TextBlock Text="{Binding HomeCustomNetVpnOption, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13"
+                             FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding HomeCustomNetVpnDesc, Source={x:Static loc:Loc.Instance}}"
                              FontSize="11.5"
                              Foreground="{DynamicResource InkSecondaryBrush}"
                              TextWrapping="Wrap" />
@@ -511,6 +527,57 @@
                 </DataTemplate>
               </ComboBox.ItemTemplate>
             </ComboBox>
+          </StackPanel>
+
+          <!-- Host VPN Adapter Picker (VPN Tunnel Mode Only) -->
+          <StackPanel Spacing="6" IsVisible="{Binding IsVpnSelected}">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <TextBlock Text="{Binding NetworkVpnAdapterLabel, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <controls:InfoTip Tip="{Binding TipNetworkVpnTunnel, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <Grid ColumnDefinitions="*,8,Auto">
+              <Panel Grid.Column="0" VerticalAlignment="Center">
+                <ComboBox x:Name="CustomNetVpnAdapterComboBox"
+                          Classes="SelectField"
+                          HorizontalAlignment="Stretch"
+                          IsVisible="{Binding HasHostVpnAdapters}"
+                          ItemsSource="{Binding HostVpnAdapters}"
+                          SelectedItem="{Binding SelectedVpnAdapter}">
+                  <ComboBox.ItemTemplate>
+                    <DataTemplate x:DataType="vm:VpnAdapterOptionItem">
+                      <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+                    </DataTemplate>
+                  </ComboBox.ItemTemplate>
+                </ComboBox>
+                <TextBlock Text="{Binding NetworkVpnNoAdaptersFound, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource InkMutedBrush}"
+                           VerticalAlignment="Center"
+                           IsVisible="{Binding HasNoHostVpnAdapters}" />
+              </Panel>
+              <Button Grid.Column="2"
+                      Classes="IconBtn Bordered"
+                      Command="{Binding RefreshVpnAdaptersCommand}"
+                      ToolTip.Tip="{Binding NetworkRefreshVpnAdaptersTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Refresh" IconSize="15" />
+              </Button>
+            </Grid>
+            <StackPanel Orientation="Horizontal"
+                        Spacing="7"
+                        VerticalAlignment="Center"
+                        IsVisible="{Binding HasSelectedVpnAdapter}">
+              <Ellipse Classes="StatusDot"
+                       Classes.On="{Binding IsSelectedVpnAdapterUp}"
+                       Classes.Warn="{Binding IsSelectedVpnAdapterOffline}" />
+              <TextBlock Text="{Binding SelectedVpnAdapterStatusText}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
           </StackPanel>
 
           <!-- Optional Allowed Host / LAN Endpoint (Standard NAT Only) -->
@@ -727,6 +794,75 @@
                     Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
           </StackPanel>
         </StackPanel>
+      </Border>
+    </Border>
+
+    <!-- OVERLAY 2E: THIRD-PARTY LICENSES MODAL -->
+    <Border x:Name="LicensesBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding IsLicensesDialogOpen}"
+            ZIndex="86"
+            Padding="20"
+            PointerPressed="OnLicensesBackdropPointerPressed">
+      <Border x:Name="LicensesModalCard"
+              Classes="ModalCard"
+              HorizontalAlignment="Stretch"
+              MaxWidth="660"
+              MaxHeight="560"
+              VerticalAlignment="Center"
+              CornerRadius="12"
+              Background="{DynamicResource MainBgBrush}"
+              BorderBrush="{DynamicResource PopBorderBrush}"
+              BorderThickness="1"
+              BoxShadow="0 16 40 -8 #380F172A"
+              Padding="22,20,22,18">
+        <Grid RowDefinitions="Auto,*,Auto">
+          <!-- Header -->
+          <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="0,0,0,14">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding SettingsLicensesModalTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="15.5"
+                       FontWeight="SemiBold"
+                       VerticalAlignment="Center" />
+            <Button Grid.Column="1"
+                    Classes="IconBtn"
+                    Command="{Binding CloseLicensesDialogCommand}"
+                    ToolTip.Tip="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}">
+              <controls:SvgIcon Kind="Close" IconSize="15" />
+            </Button>
+          </Grid>
+
+          <!-- Body: Recessed Scrollable Monospace Notices -->
+          <Border Grid.Row="1"
+                  Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                  Padding="2">
+            <ScrollViewer HorizontalScrollBarVisibility="Disabled"
+                          VerticalScrollBarVisibility="Auto">
+              <SelectableTextBlock x:Name="ThirdPartyLicensesTextBlock"
+                                   Text="{Binding ThirdPartyLicensesText}"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="12"
+                                   LineHeight="18"
+                                   Foreground="{DynamicResource InkSecondaryBrush}"
+                                   TextWrapping="Wrap"
+                                   Padding="14,12" />
+            </ScrollViewer>
+          </Border>
+
+          <!-- Footer -->
+          <StackPanel Grid.Row="2"
+                      Orientation="Horizontal"
+                      HorizontalAlignment="Right"
+                      Margin="0,14,0,0">
+            <Button Classes="BtnPrimary"
+                    Command="{Binding CloseLicensesDialogCommand}"
+                    Content="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+        </Grid>
       </Border>
     </Border>
 

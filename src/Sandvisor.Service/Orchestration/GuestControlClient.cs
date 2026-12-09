@@ -29,6 +29,7 @@ internal sealed partial class GuestControlClient
     private static readonly TimeSpan s_memoryDumpTimeout = TimeSpan.FromSeconds(120);
     private static readonly TimeSpan s_upgradeReadyTimeout = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan s_upgradePollDelay = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan s_vpnConfigureTimeout = TimeSpan.FromSeconds(30);
     private static readonly Lock s_hostAgentHashLock = new();
 
     private static string? s_cachedHostAgentPath;
@@ -552,6 +553,139 @@ internal sealed partial class GuestControlClient
         catch (IOException)
         {
             return false;
+        }
+    }
+
+    public async Task<(bool FileExists, string? FileSha256)> CheckFileSha256Async(
+        Guid runtimeVmId,
+        string guestFilePath,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(guestFilePath);
+
+        GuestControlResponse response = await SendRequestAsync(
+            runtimeVmId,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.CheckFileSha256,
+                DestinationPath: guestFilePath),
+            s_defaultRequestTimeout,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success)
+        {
+            throw new InvalidOperationException(
+                $"GuestAgent failed to check SHA-256 for '{guestFilePath}': {response.ErrorMessage ?? "Unknown error."}");
+        }
+
+        bool exists = response.FileExists ?? !string.IsNullOrWhiteSpace(response.FileSha256);
+        return (exists, response.FileSha256);
+    }
+
+    public async Task<bool> ConfigureVpnTunnelAsync(
+        Guid runtimeVmId,
+        bool enabled,
+        int mtu = SandvisorConstants.GuestVpnMtu,
+        CancellationToken cancellationToken = default)
+    {
+        GuestControlResponse response = await SendRequestAsync(
+            runtimeVmId,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.ConfigureVpnTunnel,
+                VpnTunnelEnabled: enabled,
+                VpnMtu: enabled ? mtu : null),
+            s_vpnConfigureTimeout,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success)
+        {
+            string verb = enabled ? "enable" : "disable";
+            throw new InvalidOperationException(
+                $"GuestAgent failed to {verb} VPN tunnel: {response.ErrorMessage ?? "Unknown error."}");
+        }
+
+        return response.VpnTunnelActive ?? enabled;
+    }
+
+    public async Task EnsureVpnRuntimeDeployedAsync(
+        Guid runtimeVmId,
+        CancellationToken cancellationToken = default)
+    {
+        if (runtimeVmId == Guid.Empty)
+        {
+            throw new ArgumentException("Runtime VM ID must be non-empty.", nameof(runtimeVmId));
+        }
+
+        string guestInstallDir = Path.GetDirectoryName(SandvisorConstants.GuestAgentInstalledPath)
+            ?? @"C:\Program Files\Sandvisor";
+
+        await EnsureVpnRuntimeComponentAsync(
+            runtimeVmId,
+            guestInstallDir,
+            SandvisorConstants.WintunDllFileName,
+            SandvisorConstants.WintunExpectedSha256,
+            cancellationToken).ConfigureAwait(false);
+
+        await EnsureVpnRuntimeComponentAsync(
+            runtimeVmId,
+            guestInstallDir,
+            SandvisorConstants.HevSocks5TunnelFileName,
+            SandvisorConstants.HevSocks5TunnelExpectedSha256,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task EnsureVpnRuntimeComponentAsync(
+        Guid runtimeVmId,
+        string guestInstallDir,
+        string fileName,
+        string expectedSha256,
+        CancellationToken cancellationToken)
+    {
+        string hostPath = Path.Combine(AppContext.BaseDirectory, fileName);
+        if (!File.Exists(hostPath))
+        {
+            throw new FileNotFoundException(
+                SandvisorLocalizer.Format("ServiceErr.VpnRuntimeMissingOnHost", fileName),
+                hostPath);
+        }
+
+        string hostSha256 = await ComputeFileSha256HexAsync(hostPath, cancellationToken).ConfigureAwait(false);
+        if (!string.Equals(hostSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException(
+                SandvisorLocalizer.Format("ServiceErr.VpnRuntimeCorruptedOnHost", fileName));
+        }
+
+        string guestPath = Path.Combine(guestInstallDir, fileName);
+        (bool guestExists, string? guestSha256) = await CheckFileSha256Async(
+            runtimeVmId,
+            guestPath,
+            cancellationToken).ConfigureAwait(false);
+
+        if (guestExists && string.Equals(guestSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        LogDeployingVpnRuntimeComponent(_logger, runtimeVmId, fileName, guestPath);
+        await SendFileAsync(
+            runtimeVmId,
+            hostPath,
+            guestPath,
+            grantUserAccess: false,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        (bool verifiedExists, string? verifiedSha256) = await CheckFileSha256Async(
+            runtimeVmId,
+            guestPath,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!verifiedExists
+            || !string.Equals(verifiedSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new IOException(
+                $"GuestAgent deployed '{guestPath}', but SHA-256 verification inside VM failed (expected '{expectedSha256}', actual '{verifiedSha256 ?? "missing"}').");
         }
     }
 
@@ -1360,4 +1494,14 @@ internal sealed partial class GuestControlClient
         Guid vmGuid,
         string guestFilePath,
         Exception exception);
+
+    [LoggerMessage(
+        EventId = 2123,
+        Level = LogLevel.Debug,
+        Message = "Deploying VPN runtime file '{FileName}' into VM {VmGuid} at '{GuestPath}'.")]
+    private static partial void LogDeployingVpnRuntimeComponent(
+        ILogger logger,
+        Guid vmGuid,
+        string fileName,
+        string guestPath);
 }

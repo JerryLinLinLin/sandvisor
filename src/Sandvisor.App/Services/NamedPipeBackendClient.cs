@@ -1,11 +1,14 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
+using System.Net.NetworkInformation;
 using System.Security.Principal;
 using Sandvisor.App.Localization;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 
 namespace Sandvisor.App.Services;
@@ -144,6 +147,17 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
         }
     }
 
+    public async Task<IReadOnlyList<HostVpnAdapterInfo>> EnumerateHostVpnAdaptersAsync(
+        CancellationToken cancellationToken = default)
+    {
+        IpcResponse response = await SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.EnumerateHostVpnAdapters),
+            cancellationToken);
+        return response.Success && response.HostVpnAdapters is not null
+            ? response.HostVpnAdapters
+            : [];
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -187,6 +201,10 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
                     request.RequestId,
                     Success: true,
                     HostNetworkAdapters: []),
+                IpcCommands.EnumerateHostVpnAdapters => new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    HostVpnAdapters: EnumerateHostVpnAdaptersSafe()),
                 _ => new IpcResponse(
                     request.RequestId,
                     Success: false,
@@ -279,6 +297,18 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
             return GpuDiscovery.EnumeratePartitionableGpus();
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or InvalidOperationException)
+        {
+            return [];
+        }
+    }
+
+    private static IReadOnlyList<HostVpnAdapterInfo> EnumerateHostVpnAdaptersSafe()
+    {
+        try
+        {
+            return HostVpnAdapterDiscovery.EnumerateHostVpnAdapters();
+        }
+        catch (Exception ex) when (ex is NetworkInformationException or Win32Exception or DllNotFoundException or EntryPointNotFoundException or InvalidOperationException)
         {
             return [];
         }

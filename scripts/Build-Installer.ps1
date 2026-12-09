@@ -5,9 +5,11 @@
 .DESCRIPTION
     Publishes Sandvisor.App, Sandvisor.Service, Sandvisor.GuestAgent, sandvisor-cli, and Sandvisor.ShellExt
     as Native AOT binaries for the target RuntimeIdentifier (default: win-x64) with unified SemVer and PE
-    version metadata, generates a SHA-256 verification manifest, compresses them into payload.zip, embeds
-    payload.zip into Sandvisor.Setup, and produces a standalone Native AOT executable at
-    artifacts/installer/Sandvisor-Setup-<version>-<runtime>.exe alongside artifacts/installer/SHA256SUMS.txt.
+    version metadata, stages and SHA-256 verifies bundled vendor runtimes (WinFsp MSI, HevSocks5Tunnel,
+    and Wintun) via a local cache under artifacts/vendor-cache, generates a SHA-256 verification manifest,
+    compresses them into payload.zip, embeds payload.zip into Sandvisor.Setup, and produces a standalone
+    Native AOT executable at artifacts/installer/Sandvisor-Setup-<version>-<runtime>.exe alongside
+    artifacts/installer/SHA256SUMS.txt.
 
 .PARAMETER Configuration
     MSBuild configuration (default: Release).
@@ -96,6 +98,7 @@ if (-not [string]::IsNullOrWhiteSpace($programFilesX86)) {
 }
 
 $workRoot = Join-Path -Path $repoRoot -ChildPath 'artifacts\installer-work'
+$vendorCacheDir = Join-Path -Path $repoRoot -ChildPath 'artifacts\vendor-cache'
 $publishRoot = Join-Path -Path $workRoot -ChildPath 'publish'
 $payloadDir = Join-Path -Path $workRoot -ChildPath 'payload'
 $payloadZipPath = Join-Path -Path $workRoot -ChildPath 'payload.zip'
@@ -108,6 +111,236 @@ if (Test-Path -LiteralPath $workRoot) {
 New-Item -ItemType Directory -Path $publishRoot -Force | Out-Null
 New-Item -ItemType Directory -Path $payloadDir -Force | Out-Null
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
+
+function Test-FileSha256 {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Path,
+        [Parameter(Mandatory)]
+        [string]$ExpectedSha256
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $false
+    }
+
+    $actualHash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    return $actualHash -eq $ExpectedSha256.ToLowerInvariant()
+}
+
+function Invoke-VerifiedDownload {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Url,
+        [Parameter(Mandatory)]
+        [string]$DestinationPath,
+        [Parameter(Mandatory)]
+        [string]$ExpectedSha256
+    )
+
+    $destDir = Split-Path -Path $DestinationPath -Parent
+    New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+
+    $tempPath = Join-Path -Path $destDir -ChildPath ("$([System.IO.Path]::GetFileName($DestinationPath)).$([Guid]::NewGuid().ToString('N')).tmp")
+    $previousProgressPreference = $ProgressPreference
+    $ProgressPreference = 'SilentlyContinue'
+
+    try {
+        $maxAttempts = 3
+        $lastError = $null
+
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            try {
+                if (Test-Path -LiteralPath $tempPath) {
+                    Remove-Item -LiteralPath $tempPath -Force
+                }
+
+                Write-Host "    Downloading $Url (attempt $attempt/$maxAttempts)..."
+                Invoke-WebRequest -Uri $Url -OutFile $tempPath -UseBasicParsing
+                $lastError = $null
+                break
+            }
+            catch {
+                $lastError = $_
+                if ($attempt -lt $maxAttempts) {
+                    Start-Sleep -Seconds (2 * $attempt)
+                }
+            }
+        }
+
+        if ($null -ne $lastError) {
+            throw "Failed to download '$Url' after $maxAttempts attempts: $($lastError.Exception.Message)"
+        }
+
+        $actualHash = (Get-FileHash -LiteralPath $tempPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualHash -ne $ExpectedSha256.ToLowerInvariant()) {
+            throw "SHA-256 verification failed for downloaded file '$Url'. Expected '$($ExpectedSha256.ToLowerInvariant())', got '$actualHash'."
+        }
+
+        Move-Item -LiteralPath $tempPath -Destination $DestinationPath -Force
+    }
+    finally {
+        $ProgressPreference = $previousProgressPreference
+        if (Test-Path -LiteralPath $tempPath) {
+            Remove-Item -LiteralPath $tempPath -Force
+        }
+    }
+}
+
+function Expand-VerifiedZipEntry {
+    param(
+        [Parameter(Mandatory)]
+        [string]$ZipPath,
+        [Parameter(Mandatory)]
+        [string]$EntryFileName,
+        [Parameter(Mandatory)]
+        [string]$DestinationPath,
+        [Parameter(Mandatory)]
+        [string]$ExpectedSha256
+    )
+
+    $destDir = Split-Path -Path $DestinationPath -Parent
+    New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+
+    $tempPath = Join-Path -Path $destDir -ChildPath ("$EntryFileName.$([Guid]::NewGuid().ToString('N')).tmp")
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+
+    try {
+        $matchingEntries = @(
+            $archive.Entries | Where-Object {
+                -not [string]::IsNullOrEmpty($_.Name) -and
+                $_.Name.Equals($EntryFileName, [System.StringComparison]::OrdinalIgnoreCase)
+            }
+        )
+
+        if ($matchingEntries.Count -eq 0) {
+            throw "Archive '$ZipPath' does not contain expected entry '$EntryFileName'."
+        }
+
+        if ($matchingEntries.Count -gt 1) {
+            throw "Archive '$ZipPath' contains multiple entries named '$EntryFileName'."
+        }
+
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($matchingEntries[0], $tempPath, $true)
+        $actualHash = (Get-FileHash -LiteralPath $tempPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualHash -ne $ExpectedSha256.ToLowerInvariant()) {
+            throw "SHA-256 verification failed for extracted entry '$EntryFileName' from '$ZipPath'. Expected '$($ExpectedSha256.ToLowerInvariant())', got '$actualHash'."
+        }
+
+        Move-Item -LiteralPath $tempPath -Destination $DestinationPath -Force
+    }
+    finally {
+        $archive.Dispose()
+        if (Test-Path -LiteralPath $tempPath) {
+            Remove-Item -LiteralPath $tempPath -Force
+        }
+    }
+}
+
+function Stage-BundledVendorFiles {
+    param(
+        [Parameter(Mandatory)]
+        [string]$TargetRuntime,
+        [Parameter(Mandatory)]
+        [string]$VendorCacheDir,
+        [Parameter(Mandatory)]
+        [string]$DestinationPayloadDir
+    )
+
+    if (-not $TargetRuntime.Equals('win-x64', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Unsupported Runtime '$TargetRuntime' for bundled VPN tunnel runtimes (hev-socks5-tunnel.exe and wintun.dll). Only 'win-x64' is supported."
+    }
+
+    New-Item -ItemType Directory -Path $VendorCacheDir -Force | Out-Null
+    Write-Host '==> Staging and verifying bundled vendor runtimes...' -ForegroundColor Cyan
+
+    # WinFsp v2.2 MSI (offline Windows guest base-image provisioning)
+    $winFspFileName = 'winfsp-2.2.26323.msi'
+    $winFspUrl = 'https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi'
+    $winFspSha256 = '36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19'
+    $cachedWinFspPath = Join-Path -Path $VendorCacheDir -ChildPath $winFspFileName
+    $programDataWinFspPath = 'C:\ProgramData\Sandvisor\cache\winfsp-2.2.26323.msi'
+
+    if (Test-FileSha256 -Path $cachedWinFspPath -ExpectedSha256 $winFspSha256) {
+        Write-Host "    Using cached $winFspFileName (SHA-256 verified)."
+    }
+    elseif (Test-FileSha256 -Path $programDataWinFspPath -ExpectedSha256 $winFspSha256) {
+        Write-Host "    Copying verified $winFspFileName from $programDataWinFspPath to vendor cache..."
+        $tempWinFspPath = Join-Path -Path $VendorCacheDir -ChildPath ("$winFspFileName.$([Guid]::NewGuid().ToString('N')).tmp")
+        try {
+            Copy-Item -LiteralPath $programDataWinFspPath -Destination $tempWinFspPath -Force
+            if (-not (Test-FileSha256 -Path $tempWinFspPath -ExpectedSha256 $winFspSha256)) {
+                throw "SHA-256 verification failed after copying '$programDataWinFspPath'."
+            }
+
+            Move-Item -LiteralPath $tempWinFspPath -Destination $cachedWinFspPath -Force
+        }
+        finally {
+            if (Test-Path -LiteralPath $tempWinFspPath) {
+                Remove-Item -LiteralPath $tempWinFspPath -Force
+            }
+        }
+    }
+    else {
+        Invoke-VerifiedDownload -Url $winFspUrl -DestinationPath $cachedWinFspPath -ExpectedSha256 $winFspSha256
+    }
+
+    Copy-Item -LiteralPath $cachedWinFspPath -Destination (Join-Path -Path $DestinationPayloadDir -ChildPath $winFspFileName) -Force
+
+    # HevSocks5Tunnel v2.21.0 + signed Wintun v0.14.1 (win-x64 VPN-tunnel guest runtimes)
+    $tunnelZipFileName = 'hev-socks5-tunnel-win-x64-2.21.0.zip'
+    $tunnelZipUrl = 'https://github.com/heiher/hev-socks5-tunnel/releases/download/2.21.0/hev-socks5-tunnel-win-x64.zip'
+    $tunnelZipSha256 = 'cd29efd53b03948e234bf94cd111e11e3504156e6b1f8c5d575c15dfbbc5bf5e'
+
+    $tunnelExeFileName = 'hev-socks5-tunnel.exe'
+    $tunnelExeSha256 = 'e4f3bdbde1bb7449c31b0c84894bc2c494482b3284a99c021479dbfcf5806578'
+
+    $wintunFileName = 'wintun.dll'
+    $wintunSha256 = 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce'
+
+    $cachedTunnelExePath = Join-Path -Path $VendorCacheDir -ChildPath $tunnelExeFileName
+    $cachedWintunPath = Join-Path -Path $VendorCacheDir -ChildPath $wintunFileName
+    $cachedTunnelZipPath = Join-Path -Path $VendorCacheDir -ChildPath $tunnelZipFileName
+
+    $hasValidTunnelExe = Test-FileSha256 -Path $cachedTunnelExePath -ExpectedSha256 $tunnelExeSha256
+    $hasValidWintun = Test-FileSha256 -Path $cachedWintunPath -ExpectedSha256 $wintunSha256
+
+    if ($hasValidTunnelExe -and $hasValidWintun) {
+        Write-Host "    Using cached $tunnelExeFileName and $wintunFileName (SHA-256 verified)."
+    }
+    else {
+        if (-not (Test-FileSha256 -Path $cachedTunnelZipPath -ExpectedSha256 $tunnelZipSha256)) {
+            Invoke-VerifiedDownload -Url $tunnelZipUrl -DestinationPath $cachedTunnelZipPath -ExpectedSha256 $tunnelZipSha256
+        }
+        else {
+            Write-Host "    Using cached $tunnelZipFileName (SHA-256 verified)."
+        }
+
+        if (-not $hasValidTunnelExe) {
+            Expand-VerifiedZipEntry `
+                -ZipPath $cachedTunnelZipPath `
+                -EntryFileName $tunnelExeFileName `
+                -DestinationPath $cachedTunnelExePath `
+                -ExpectedSha256 $tunnelExeSha256
+        }
+
+        if (-not $hasValidWintun) {
+            Expand-VerifiedZipEntry `
+                -ZipPath $cachedTunnelZipPath `
+                -EntryFileName $wintunFileName `
+                -DestinationPath $cachedWintunPath `
+                -ExpectedSha256 $wintunSha256
+        }
+    }
+
+    Copy-Item -LiteralPath $cachedTunnelExePath -Destination (Join-Path -Path $DestinationPayloadDir -ChildPath $tunnelExeFileName) -Force
+    Copy-Item -LiteralPath $cachedWintunPath -Destination (Join-Path -Path $DestinationPayloadDir -ChildPath $wintunFileName) -Force
+}
+
+Stage-BundledVendorFiles `
+    -TargetRuntime $Runtime `
+    -VendorCacheDir $vendorCacheDir `
+    -DestinationPayloadDir $payloadDir
 
 function Invoke-DotNetPublish {
     param(
@@ -169,14 +402,17 @@ foreach ($proj in $payloadProjects) {
     }
 }
 
-# Verify all 5 core Sandvisor Native AOT binaries and required SQLite native engine are present in the staged payload
+# Verify all 5 core Sandvisor Native AOT binaries, SQLite native engine, and bundled vendor runtimes are present in the staged payload
 $requiredBinaries = @(
     'Sandvisor.App.exe',
     'Sandvisor.Service.exe',
     'Sandvisor.GuestAgent.exe',
     'sandvisor-cli.exe',
     'Sandvisor.ShellExt.dll',
-    'e_sqlite3.dll'
+    'e_sqlite3.dll',
+    'winfsp-2.2.26323.msi',
+    'hev-socks5-tunnel.exe',
+    'wintun.dll'
 )
 
 foreach ($binary in $requiredBinaries) {

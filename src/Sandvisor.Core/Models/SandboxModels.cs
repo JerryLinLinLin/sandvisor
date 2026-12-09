@@ -63,6 +63,7 @@ public enum NetworkIsolationMode
     InternetOnly = 1,
     StandardNat = 2,
     Transparent = 3,
+    VpnTunnel = 4,
 }
 
 [JsonConverter(typeof(ResilientJsonStringEnumConverter<ClipboardMode>))]
@@ -169,7 +170,19 @@ public sealed record NetworkProfileConfig(
     NetworkIsolationMode Mode,
     string? ExternalAdapterName = null,
     IReadOnlyList<NetworkWhitelistRule>? WhitelistRules = null,
-    IReadOnlyList<PortMappingRule>? PortMappings = null);
+    IReadOnlyList<PortMappingRule>? PortMappings = null,
+    string? VpnAdapterId = null,
+    string? VpnAdapterName = null);
+
+public sealed record HostVpnAdapterInfo(
+    string Id,
+    string Name,
+    string Description,
+    bool IsUp,
+    bool IsLikelyVpn,
+    bool HasDefaultRoute,
+    string? Ipv4Address = null,
+    string? Ipv6Address = null);
 
 public sealed record GpuSettings(
     GpuMode Mode,
@@ -340,12 +353,14 @@ public sealed record SandvisorStateDocument(
 [JsonSerializable(typeof(RunningSandboxInfo))]
 [JsonSerializable(typeof(WarmStandbyStatus))]
 [JsonSerializable(typeof(HostGpuDeviceInfo))]
+[JsonSerializable(typeof(HostVpnAdapterInfo))]
 [JsonSerializable(typeof(IsoEditionInfo))]
 [JsonSerializable(typeof(ActivityLogEntry))]
 [JsonSerializable(typeof(IReadOnlyList<ActivityLogEntry>))]
 [JsonSerializable(typeof(BuildStepProgress))]
 [JsonSerializable(typeof(IReadOnlyList<BuildStepProgress>))]
 [JsonSerializable(typeof(IReadOnlyList<HostGpuDeviceInfo>))]
+[JsonSerializable(typeof(IReadOnlyList<HostVpnAdapterInfo>))]
 [JsonSerializable(typeof(IReadOnlyList<IsoEditionInfo>))]
 [JsonSerializable(typeof(IReadOnlyList<RunningSandboxInfo>))]
 public sealed partial class SandvisorStateJsonContext : JsonSerializerContext;

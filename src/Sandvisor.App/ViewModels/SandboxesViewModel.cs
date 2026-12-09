@@ -90,6 +90,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     private bool _loadingSelection;
     private bool _suppressAutoSave;
     private bool _adaptersLoaded;
+    private bool _vpnAdaptersLoaded;
     private CancellationTokenSource? _debounceCts;
     private Task _debounceTask = Task.CompletedTask;
     private Task _saveLoopTask = Task.CompletedTask;
@@ -202,6 +203,12 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public ObservableCollection<HostGpuOptionItem> HostGpus { get; } = [];
 
     public ObservableCollection<AdapterOptionItem> HostAdapters { get; } = [];
+
+    public ObservableCollection<VpnAdapterOptionItem> HostVpnAdapters { get; } = [];
+
+    public bool HasHostVpnAdapters => HostVpnAdapters.Count > 0;
+
+    public bool HasNoHostVpnAdapters => HostVpnAdapters.Count == 0;
 
     public ObservableCollection<WhitelistRuleItemViewModel> EditWhitelistRules { get; } = [];
 
@@ -376,18 +383,43 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         ? Loc.Instance.SandboxesTempPersistentOnlyTooltip
         : null;
 
-    public bool CanEditTemporaryNetworkLive => !IsSelectedSandboxTemporary
-        || EditNetworkMode is NetworkIsolationMode.InternetOnly or NetworkIsolationMode.StandardNat;
+    private bool IsTemporaryNatLiveFamily => IsSelectedSandboxTemporary
+        && EditNetworkMode is NetworkIsolationMode.InternetOnly or NetworkIsolationMode.StandardNat;
 
-    public bool ShowTemporaryNetworkUnavailableBanner => IsSelectedSandboxTemporary && !CanEditTemporaryNetworkLive;
+    private bool IsTemporaryVpnOrAirGappedLiveFamily => IsSelectedSandboxTemporary
+        && EditNetworkMode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel;
+
+    public bool CanEditTemporaryNetworkLive => !IsSelectedSandboxTemporary
+        || IsTemporaryNatLiveFamily
+        || IsTemporaryVpnOrAirGappedLiveFamily;
 
     public double NetworkTabOpacity => CanEditTemporaryNetworkLive ? 1.0 : 0.42;
 
-    public bool CanEditNonNatNetworkModes => !IsSelectedSandboxTemporary;
+    public bool CanSelectNetAirGapped => !IsSelectedSandboxTemporary || IsTemporaryVpnOrAirGappedLiveFamily;
 
-    public string? TemporaryNetworkModeTooltip => IsSelectedSandboxTemporary
-        ? Loc.Instance.SandboxesTempNetworkModeTooltip
-        : null;
+    public bool CanSelectNetInternetOnly => !IsSelectedSandboxTemporary || IsTemporaryNatLiveFamily;
+
+    public bool CanSelectNetStandardNat => !IsSelectedSandboxTemporary || IsTemporaryNatLiveFamily;
+
+    public bool CanSelectNetTransparent => !IsSelectedSandboxTemporary;
+
+    public bool CanSelectNetVpnTunnel => !IsSelectedSandboxTemporary || IsTemporaryVpnOrAirGappedLiveFamily;
+
+    public string? TemporaryNetworkModeTooltip => IsTemporaryVpnOrAirGappedLiveFamily
+        ? Loc.Instance.SandboxesTempVpnNetworkModeTooltip
+        : IsSelectedSandboxTemporary
+            ? Loc.Instance.SandboxesTempNetworkModeTooltip
+            : null;
+
+    public string? NetAirGappedTooltip => CanSelectNetAirGapped ? null : TemporaryNetworkModeTooltip;
+
+    public string? NetInternetOnlyTooltip => CanSelectNetInternetOnly ? null : TemporaryNetworkModeTooltip;
+
+    public string? NetStandardNatTooltip => CanSelectNetStandardNat ? null : TemporaryNetworkModeTooltip;
+
+    public string? NetTransparentTooltip => CanSelectNetTransparent ? null : TemporaryNetworkModeTooltip;
+
+    public string? NetVpnTunnelTooltip => CanSelectNetVpnTunnel ? null : TemporaryNetworkModeTooltip;
 
     public bool CanEditPortForwarding => !IsSelectedSandboxTemporary;
 
@@ -399,8 +431,6 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public bool CanEditTemporarySharesLive => !IsSelectedSandboxTemporary
         || SelectedSandboxItem is { HasPlan9Device: true };
-
-    public bool ShowTemporarySharesUnavailableBanner => IsSelectedSandboxTemporary && !CanEditTemporarySharesLive;
 
     public double FoldersTabOpacity => CanEditTemporarySharesLive ? 1.0 : 0.42;
 
@@ -615,6 +645,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsEditNetInternetOnly))]
     [NotifyPropertyChangedFor(nameof(IsEditNetStandardNat))]
     [NotifyPropertyChangedFor(nameof(IsEditNetTransparent))]
+    [NotifyPropertyChangedFor(nameof(IsEditNetVpnTunnel))]
+    [NotifyPropertyChangedFor(nameof(ShowNatRulesSection))]
     public partial NetworkIsolationMode EditNetworkMode { get; set; }
 
     public bool IsEditNetAirGapped => EditNetworkMode == NetworkIsolationMode.AirGapped;
@@ -625,8 +657,27 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public bool IsEditNetTransparent => EditNetworkMode == NetworkIsolationMode.Transparent;
 
+    public bool IsEditNetVpnTunnel => EditNetworkMode == NetworkIsolationMode.VpnTunnel;
+
+    public bool ShowNatRulesSection => EditNetworkMode is NetworkIsolationMode.InternetOnly or NetworkIsolationMode.StandardNat;
+
     [ObservableProperty]
     public partial AdapterOptionItem? EditSelectedAdapter { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasSelectedVpnAdapter))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedVpnAdapterUp))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedVpnAdapterOffline))]
+    [NotifyPropertyChangedFor(nameof(SelectedVpnAdapterStatusText))]
+    public partial VpnAdapterOptionItem? EditSelectedVpnAdapter { get; set; }
+
+    public bool HasSelectedVpnAdapter => EditSelectedVpnAdapter is not null;
+
+    public bool IsSelectedVpnAdapterUp => EditSelectedVpnAdapter is { IsUp: true };
+
+    public bool IsSelectedVpnAdapterOffline => EditSelectedVpnAdapter is { IsDisconnected: true };
+
+    public string SelectedVpnAdapterStatusText => EditSelectedVpnAdapter?.StatusText ?? string.Empty;
 
     [ObservableProperty]
     public partial string NewRuleDescription { get; set; }
@@ -952,6 +1003,11 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             HostAdapters[i].RefreshLocalizedText();
         }
 
+        for (int i = 0; i < HostVpnAdapters.Count; i++)
+        {
+            HostVpnAdapters[i].RefreshLocalizedText();
+        }
+
         for (int i = 0; i < EditSharedFolders.Count; i++)
         {
             EditSharedFolders[i].RefreshLocalizedText();
@@ -990,6 +1046,12 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(SandboxListToggleTooltip));
         OnPropertyChanged(nameof(TemporaryPersistentOnlyTooltip));
         OnPropertyChanged(nameof(TemporaryNetworkModeTooltip));
+        OnPropertyChanged(nameof(NetAirGappedTooltip));
+        OnPropertyChanged(nameof(NetInternetOnlyTooltip));
+        OnPropertyChanged(nameof(NetStandardNatTooltip));
+        OnPropertyChanged(nameof(NetTransparentTooltip));
+        OnPropertyChanged(nameof(NetVpnTunnelTooltip));
+        OnPropertyChanged(nameof(SelectedVpnAdapterStatusText));
         OnPropertyChanged(nameof(TemporaryPortForwardingTooltip));
         OnPropertyChanged(nameof(TemporarySingleCopyTooltip));
         OnPropertyChanged(nameof(TemporaryDevicesTooltip));
@@ -1071,9 +1133,17 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedDetailTabChanged(SandboxDetailTab value)
     {
-        if (value == SandboxDetailTab.Network && !_adaptersLoaded)
+        if (value == SandboxDetailTab.Network)
         {
-            _ = RefreshHostAdaptersAsync();
+            if (!_adaptersLoaded)
+            {
+                _ = RefreshHostAdaptersAsync();
+            }
+
+            if (!_vpnAdaptersLoaded || IsEditNetVpnTunnel)
+            {
+                _ = RefreshHostVpnAdaptersAsync();
+            }
         }
         else if (value == SandboxDetailTab.Status && SelectedSandboxItem is not null)
         {
@@ -1168,9 +1238,41 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             _ = RefreshHostAdaptersAsync();
         }
 
+        if (value == NetworkIsolationMode.VpnTunnel)
+        {
+            if (EditSelectedVpnAdapter is null && HostVpnAdapters.Count > 0)
+            {
+                bool prevSuppress = _suppressAutoSave;
+                _suppressAutoSave = true;
+                try
+                {
+                    EditSelectedVpnAdapter = VpnAdapterOptionItem.PickDefaultOption(HostVpnAdapters);
+                }
+                finally
+                {
+                    _suppressAutoSave = prevSuppress;
+                }
+            }
+
+            if (!_vpnAdaptersLoaded)
+            {
+                _ = RefreshHostVpnAdaptersAsync();
+            }
+        }
+
         OnPropertyChanged(nameof(CanEditTemporaryNetworkLive));
-        OnPropertyChanged(nameof(ShowTemporaryNetworkUnavailableBanner));
         OnPropertyChanged(nameof(NetworkTabOpacity));
+        OnPropertyChanged(nameof(CanSelectNetAirGapped));
+        OnPropertyChanged(nameof(CanSelectNetInternetOnly));
+        OnPropertyChanged(nameof(CanSelectNetStandardNat));
+        OnPropertyChanged(nameof(CanSelectNetTransparent));
+        OnPropertyChanged(nameof(CanSelectNetVpnTunnel));
+        OnPropertyChanged(nameof(TemporaryNetworkModeTooltip));
+        OnPropertyChanged(nameof(NetAirGappedTooltip));
+        OnPropertyChanged(nameof(NetInternetOnlyTooltip));
+        OnPropertyChanged(nameof(NetStandardNatTooltip));
+        OnPropertyChanged(nameof(NetTransparentTooltip));
+        OnPropertyChanged(nameof(NetVpnTunnelTooltip));
         OnPropertyChanged(nameof(PortForwardingOpacity));
         TriggerAutoSave(debounce: false, Loc.Instance.SandboxesApplyingNetwork);
     }
@@ -1178,6 +1280,16 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     partial void OnEditSelectedAdapterChanged(AdapterOptionItem? value)
     {
         if (value is null || EditNetworkMode != NetworkIsolationMode.Transparent)
+        {
+            return;
+        }
+
+        TriggerAutoSave(debounce: false, Loc.Instance.SandboxesApplyingNetwork);
+    }
+
+    partial void OnEditSelectedVpnAdapterChanged(VpnAdapterOptionItem? value)
+    {
+        if (value is null || EditNetworkMode != NetworkIsolationMode.VpnTunnel)
         {
             return;
         }
@@ -1400,11 +1512,22 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (IsSelectedSandboxTemporary
-            && (!CanEditTemporaryNetworkLive
-                || mode is not (NetworkIsolationMode.InternetOnly or NetworkIsolationMode.StandardNat)))
+        if (IsSelectedSandboxTemporary)
         {
-            return;
+            bool allowed = mode switch
+            {
+                NetworkIsolationMode.AirGapped => CanSelectNetAirGapped,
+                NetworkIsolationMode.InternetOnly => CanSelectNetInternetOnly,
+                NetworkIsolationMode.StandardNat => CanSelectNetStandardNat,
+                NetworkIsolationMode.Transparent => CanSelectNetTransparent,
+                NetworkIsolationMode.VpnTunnel => CanSelectNetVpnTunnel,
+                _ => false,
+            };
+
+            if (!allowed)
+            {
+                return;
+            }
         }
 
         EditNetworkMode = mode;
@@ -1477,6 +1600,91 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         {
             _suppressAutoSave = prevSuppress;
         }
+    }
+
+    [RelayCommand]
+    private Task RefreshHostVpnAdaptersAsync()
+    {
+        return RefreshHostVpnAdaptersAsync(CancellationToken.None);
+    }
+
+    public async Task RefreshHostVpnAdaptersAsync(CancellationToken cancellationToken)
+    {
+        IReadOnlyList<HostVpnAdapterInfo> adapters;
+        try
+        {
+            adapters = await _backend.EnumerateHostVpnAdaptersAsync(cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Sandboxes", "EnumerateHostVpnAdapters failed.", ex);
+            return;
+        }
+
+        _vpnAdaptersLoaded = true;
+        RunOnUiThread(() => ApplyHostVpnAdaptersInPlace(adapters));
+    }
+
+    private void ApplyHostVpnAdaptersInPlace(IReadOnlyList<HostVpnAdapterInfo> adapters)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        NetworkProfileConfig? savedNet = SelectedSandboxItem?.Profile.Network;
+        bool hadSelected = EditSelectedVpnAdapter is not null;
+        string? preferredId = EditSelectedVpnAdapter?.Id ?? savedNet?.VpnAdapterId;
+        string? preferredName = EditSelectedVpnAdapter?.Name ?? savedNet?.VpnAdapterName;
+        bool shouldPreserve = EditNetworkMode == NetworkIsolationMode.VpnTunnel
+            || savedNet is { Mode: NetworkIsolationMode.VpnTunnel };
+
+        VpnAdapterOptionItem.ReconcileInPlace(
+            HostVpnAdapters,
+            adapters,
+            preserveAdapterId: shouldPreserve ? preferredId : null,
+            preserveAdapterName: shouldPreserve ? preferredName : null);
+
+        VpnAdapterOptionItem? match = VpnAdapterOptionItem.FindMatching(HostVpnAdapters, preferredId, preferredName)
+            ?? VpnAdapterOptionItem.PickDefaultOption(HostVpnAdapters);
+
+        bool autoSelectNewDefault = !hadSelected
+            && EditNetworkMode == NetworkIsolationMode.VpnTunnel
+            && string.IsNullOrWhiteSpace(savedNet?.VpnAdapterId)
+            && string.IsNullOrWhiteSpace(savedNet?.VpnAdapterName)
+            && match is not null;
+
+        if (!ReferenceEquals(EditSelectedVpnAdapter, match))
+        {
+            if (autoSelectNewDefault)
+            {
+                EditSelectedVpnAdapter = match;
+            }
+            else
+            {
+                bool prevSuppress = _suppressAutoSave;
+                _suppressAutoSave = true;
+                try
+                {
+                    EditSelectedVpnAdapter = match;
+                }
+                finally
+                {
+                    _suppressAutoSave = prevSuppress;
+                }
+            }
+        }
+
+        OnPropertyChanged(nameof(HasHostVpnAdapters));
+        OnPropertyChanged(nameof(HasNoHostVpnAdapters));
+        OnPropertyChanged(nameof(HasSelectedVpnAdapter));
+        OnPropertyChanged(nameof(IsSelectedVpnAdapterUp));
+        OnPropertyChanged(nameof(IsSelectedVpnAdapterOffline));
+        OnPropertyChanged(nameof(SelectedVpnAdapterStatusText));
     }
 
     [RelayCommand]
@@ -2277,6 +2485,20 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                     WhitelistRules = whitelist,
                 };
             }
+            else if (existingNet.Mode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel
+                && EditNetworkMode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel)
+            {
+                nextNet = existingNet with
+                {
+                    Mode = EditNetworkMode,
+                    VpnAdapterId = EditNetworkMode == NetworkIsolationMode.VpnTunnel
+                        ? EditSelectedVpnAdapter?.Id
+                        : existingNet.VpnAdapterId,
+                    VpnAdapterName = EditNetworkMode == NetworkIsolationMode.VpnTunnel
+                        ? EditSelectedVpnAdapter?.Name
+                        : existingNet.VpnAdapterName,
+                };
+            }
 
             IReadOnlyList<SharedFolderRule> nextShares = existing.SharedFolders;
             if (SelectedSandboxItem is { HasPlan9Device: true })
@@ -2581,6 +2803,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             {
                 "BorderAccent" => Loc.Instance.SandboxesLiveChangeBorderAccent,
                 "NetworkAcl" => Loc.Instance.SandboxesLiveChangeNetworkAcl,
+                "VpnTunnel" => Loc.Instance.SandboxesLiveChangeVpnTunnel,
                 "SharedFolders" => Loc.Instance.SandboxesLiveChangeSharedFolders,
                 "BehaviorMonitoring" => Loc.Instance.SandboxesLiveChangeBehaviorMonitoring,
                 string other => other,
@@ -2610,7 +2833,13 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 ? EditSelectedAdapter?.AdapterName
                 : null,
             WhitelistRules: whitelist,
-            PortMappings: ports);
+            PortMappings: ports,
+            VpnAdapterId: EditNetworkMode == NetworkIsolationMode.VpnTunnel
+                ? EditSelectedVpnAdapter?.Id
+                : null,
+            VpnAdapterName: EditNetworkMode == NetworkIsolationMode.VpnTunnel
+                ? EditSelectedVpnAdapter?.Name
+                : null);
     }
 
     private void LoadEditorFromProfile(SandboxProfile? profile)
@@ -2642,6 +2871,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 EditSelectedGpuDevice = HostGpus.Count > 0 ? HostGpus[0] : null;
                 EditNetworkMode = NetworkIsolationMode.InternetOnly;
                 EditSelectedAdapter = HostAdapters.Count > 0 ? HostAdapters[0] : null;
+                EditSelectedVpnAdapter = VpnAdapterOptionItem.PickDefaultOption(HostVpnAdapters);
                 EditSelectedClipboardMode = ClipboardOptions[1];
                 EditRedirectAudioOutput = true;
                 EditRedirectMicrophone = false;
@@ -2673,6 +2903,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 EditSelectedGpuDevice = FindGpuDeviceOption(gpu.DeviceInterfacePath);
                 EditNetworkMode = network.Mode;
                 EditSelectedAdapter = FindOrAddAdapterOption(network.ExternalAdapterName);
+                EditSelectedVpnAdapter = FindOrAddVpnAdapterOption(network.VpnAdapterId, network.VpnAdapterName);
                 EditSelectedClipboardMode = FindClipboardOption(redirection.Clipboard);
                 EditRedirectAudioOutput = redirection.RedirectAudioOutput;
                 EditRedirectMicrophone = redirection.RedirectMicrophone;
@@ -2723,10 +2954,21 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(ShowEmptySnapshotsHint));
             OnPropertyChanged(nameof(CanEditSelectedTemplate));
             OnPropertyChanged(nameof(TemplateSelectorTooltip));
+            OnPropertyChanged(nameof(HasHostVpnAdapters));
+            OnPropertyChanged(nameof(HasNoHostVpnAdapters));
+            OnPropertyChanged(nameof(HasSelectedVpnAdapter));
+            OnPropertyChanged(nameof(IsSelectedVpnAdapterUp));
+            OnPropertyChanged(nameof(IsSelectedVpnAdapterOffline));
+            OnPropertyChanged(nameof(SelectedVpnAdapterStatusText));
         }
         finally
         {
             _loadingSelection = false;
+        }
+
+        if (profile?.Network?.Mode == NetworkIsolationMode.VpnTunnel && !_vpnAdaptersLoaded)
+        {
+            _ = RefreshHostVpnAdaptersAsync();
         }
     }
 
@@ -2758,15 +3000,23 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(PersistentOnlyOpacity));
         OnPropertyChanged(nameof(TemporaryPersistentOnlyTooltip));
         OnPropertyChanged(nameof(CanEditTemporaryNetworkLive));
-        OnPropertyChanged(nameof(ShowTemporaryNetworkUnavailableBanner));
         OnPropertyChanged(nameof(NetworkTabOpacity));
-        OnPropertyChanged(nameof(CanEditNonNatNetworkModes));
+        OnPropertyChanged(nameof(CanSelectNetAirGapped));
+        OnPropertyChanged(nameof(CanSelectNetInternetOnly));
+        OnPropertyChanged(nameof(CanSelectNetStandardNat));
+        OnPropertyChanged(nameof(CanSelectNetTransparent));
+        OnPropertyChanged(nameof(CanSelectNetVpnTunnel));
         OnPropertyChanged(nameof(TemporaryNetworkModeTooltip));
+        OnPropertyChanged(nameof(NetAirGappedTooltip));
+        OnPropertyChanged(nameof(NetInternetOnlyTooltip));
+        OnPropertyChanged(nameof(NetStandardNatTooltip));
+        OnPropertyChanged(nameof(NetTransparentTooltip));
+        OnPropertyChanged(nameof(NetVpnTunnelTooltip));
+        OnPropertyChanged(nameof(ShowNatRulesSection));
         OnPropertyChanged(nameof(CanEditPortForwarding));
         OnPropertyChanged(nameof(PortForwardingOpacity));
         OnPropertyChanged(nameof(TemporaryPortForwardingTooltip));
         OnPropertyChanged(nameof(CanEditTemporarySharesLive));
-        OnPropertyChanged(nameof(ShowTemporarySharesUnavailableBanner));
         OnPropertyChanged(nameof(FoldersTabOpacity));
         OnPropertyChanged(nameof(CanUseSingleCopyShare));
         OnPropertyChanged(nameof(TemporarySingleCopyTooltip));
@@ -2902,6 +3152,34 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         return added;
     }
 
+    private VpnAdapterOptionItem? FindOrAddVpnAdapterOption(string? adapterId, string? adapterName)
+    {
+        VpnAdapterOptionItem? match = VpnAdapterOptionItem.FindMatching(HostVpnAdapters, adapterId, adapterName);
+        if (match is not null)
+        {
+            return match;
+        }
+
+        if (string.IsNullOrWhiteSpace(adapterId) && string.IsNullOrWhiteSpace(adapterName))
+        {
+            return VpnAdapterOptionItem.PickDefaultOption(HostVpnAdapters);
+        }
+
+        string fallbackId = !string.IsNullOrWhiteSpace(adapterId) ? adapterId.Trim() : adapterName!.Trim();
+        string fallbackName = !string.IsNullOrWhiteSpace(adapterName) ? adapterName.Trim() : adapterId!.Trim();
+        var placeholder = new VpnAdapterOptionItem(
+            new HostVpnAdapterInfo(
+                Id: fallbackId,
+                Name: fallbackName,
+                Description: string.Empty,
+                IsUp: false,
+                IsLikelyVpn: true,
+                HasDefaultRoute: false),
+            isMissing: true);
+        HostVpnAdapters.Add(placeholder);
+        return placeholder;
+    }
+
     private GpuModeOptionItem FindGpuModeOption(GpuMode mode)
     {
         for (int i = 0; i < GpuModeOptions.Count; i++)
@@ -3004,6 +3282,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
         return left.Mode == right.Mode
             && string.Equals(left.ExternalAdapterName, right.ExternalAdapterName, StringComparison.Ordinal)
+            && string.Equals(left.VpnAdapterId, right.VpnAdapterId, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(left.VpnAdapterName, right.VpnAdapterName, StringComparison.Ordinal)
             && SequenceEqualsSafe(left.WhitelistRules, right.WhitelistRules)
             && SequenceEqualsSafe(left.PortMappings, right.PortMappings);
     }

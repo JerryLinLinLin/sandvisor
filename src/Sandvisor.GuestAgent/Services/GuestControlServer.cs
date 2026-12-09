@@ -136,6 +136,8 @@ public sealed class GuestControlServer : IAsyncDisposable
     private readonly bool _ownsMountManager;
     private readonly KernelTelemetryCollector _telemetryCollector;
     private readonly bool _ownsTelemetryCollector;
+    private readonly GuestVpnTunnelService _vpnTunnelService;
+    private readonly bool _ownsVpnTunnelService;
     private readonly Func<CancellationToken, Task> _shutdownAction;
     private readonly Action<string> _scheduleServiceRestartAction;
     private readonly Func<CancellationToken, Task<Stream?>>? _customAcceptAsync;
@@ -182,12 +184,16 @@ public sealed class GuestControlServer : IAsyncDisposable
         bool ownsTelemetryCollector = true,
         Action<string>? scheduleServiceRestartAction = null,
         bool applyGuestSessionHardening = false,
-        GuestDiagnosticRingBuffer? diagnosticRingBuffer = null)
+        GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
+        GuestVpnTunnelService? vpnTunnelService = null,
+        bool ownsVpnTunnelService = true)
     {
         _mountManager = mountManager ?? new Plan9MountManager();
         _ownsMountManager = mountManager is null || ownsMountManager;
         _telemetryCollector = telemetryCollector ?? new KernelTelemetryCollector();
         _ownsTelemetryCollector = telemetryCollector is null || ownsTelemetryCollector;
+        _vpnTunnelService = vpnTunnelService ?? new GuestVpnTunnelService(_telemetryCollector);
+        _ownsVpnTunnelService = vpnTunnelService is null || ownsVpnTunnelService;
         _shutdownAction = shutdownAction ?? InitiateWindowsShutdownAsync;
         _scheduleServiceRestartAction = scheduleServiceRestartAction ?? ScheduleDetachedServiceRestart;
         _logger = logger;
@@ -209,7 +215,9 @@ public sealed class GuestControlServer : IAsyncDisposable
         KernelTelemetryCollector? telemetryCollector = null,
         bool ownsTelemetryCollector = true,
         Action<string>? scheduleServiceRestartAction = null,
-        GuestDiagnosticRingBuffer? diagnosticRingBuffer = null)
+        GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
+        GuestVpnTunnelService? vpnTunnelService = null,
+        bool ownsVpnTunnelService = true)
         : this(
             mountManager,
             ownsMountManager,
@@ -220,7 +228,9 @@ public sealed class GuestControlServer : IAsyncDisposable
             telemetryCollector is null || ownsTelemetryCollector,
             scheduleServiceRestartAction,
             applyGuestSessionHardening: false,
-            diagnosticRingBuffer: diagnosticRingBuffer)
+            diagnosticRingBuffer: diagnosticRingBuffer,
+            vpnTunnelService: vpnTunnelService,
+            ownsVpnTunnelService: ownsVpnTunnelService)
     {
         ArgumentNullException.ThrowIfNull(tcpListener);
         _tcpListener = tcpListener;
@@ -238,7 +248,9 @@ public sealed class GuestControlServer : IAsyncDisposable
         KernelTelemetryCollector? telemetryCollector = null,
         bool ownsTelemetryCollector = true,
         Action<string>? scheduleServiceRestartAction = null,
-        GuestDiagnosticRingBuffer? diagnosticRingBuffer = null)
+        GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
+        GuestVpnTunnelService? vpnTunnelService = null,
+        bool ownsVpnTunnelService = true)
         : this(
             mountManager,
             ownsMountManager,
@@ -249,7 +261,9 @@ public sealed class GuestControlServer : IAsyncDisposable
             telemetryCollector is null || ownsTelemetryCollector,
             scheduleServiceRestartAction,
             applyGuestSessionHardening: false,
-            diagnosticRingBuffer: diagnosticRingBuffer)
+            diagnosticRingBuffer: diagnosticRingBuffer,
+            vpnTunnelService: vpnTunnelService,
+            ownsVpnTunnelService: ownsVpnTunnelService)
     {
         ArgumentNullException.ThrowIfNull(acceptClientStreamAsync);
         _customAcceptAsync = acceptClientStreamAsync;
@@ -282,7 +296,9 @@ public sealed class GuestControlServer : IAsyncDisposable
         KernelTelemetryCollector? telemetryCollector = null,
         bool ownsTelemetryCollector = true,
         Action<string>? scheduleServiceRestartAction = null,
-        GuestDiagnosticRingBuffer? diagnosticRingBuffer = null)
+        GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
+        GuestVpnTunnelService? vpnTunnelService = null,
+        bool ownsVpnTunnelService = true)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(listenPort);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(listenPort, ushort.MaxValue);
@@ -299,7 +315,9 @@ public sealed class GuestControlServer : IAsyncDisposable
             telemetryCollector: telemetryCollector,
             ownsTelemetryCollector: ownsTelemetryCollector,
             scheduleServiceRestartAction: scheduleServiceRestartAction,
-            diagnosticRingBuffer: diagnosticRingBuffer);
+            diagnosticRingBuffer: diagnosticRingBuffer,
+            vpnTunnelService: vpnTunnelService,
+            ownsVpnTunnelService: ownsVpnTunnelService);
     }
 
     internal static void ApplyGuestSessionHardeningBestEffort(ILogger? logger = null)
@@ -645,6 +663,10 @@ public sealed class GuestControlServer : IAsyncDisposable
                     await HandleUpgradeAgentAsync(request, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.GetDiagnostics, StringComparison.OrdinalIgnoreCase) =>
                     HandleGetDiagnostics(requestId),
+                string c when c.Equals(GuestControlCommands.CheckFileSha256, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleCheckFileSha256Async(request, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.ConfigureVpnTunnel, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleConfigureVpnTunnelAsync(request, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.ShutdownGuest, StringComparison.OrdinalIgnoreCase) =>
                     await HandleShutdownGuestAsync(requestId, cancellationToken).ConfigureAwait(false),
                 _ => new GuestControlResponse(
@@ -751,6 +773,11 @@ public sealed class GuestControlServer : IAsyncDisposable
         {
             tracker.ProcessAdded -= OnJobTrackerProcessAdded;
             await tracker.DisposeAsync().ConfigureAwait(false);
+        }
+
+        if (_ownsVpnTunnelService)
+        {
+            await _vpnTunnelService.DisposeAsync().ConfigureAwait(false);
         }
 
         if (_ownsTelemetryCollector)
@@ -1552,6 +1579,74 @@ public sealed class GuestControlServer : IAsyncDisposable
         return new GuestControlResponse(requestId, Success: true);
     }
 
+    private static async Task<GuestControlResponse> HandleCheckFileSha256Async(
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(request.DestinationPath))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "DestinationPath is required for CheckFileSha256.");
+        }
+
+        string resolvedPath = Path.GetFullPath(request.DestinationPath.Trim().Trim('"'));
+        if (resolvedPath.IndexOf(':', 2) >= 0)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "Alternate data streams are not permitted.");
+        }
+
+        if (!File.Exists(resolvedPath))
+        {
+            return new GuestControlResponse(
+                RequestId: request.RequestId,
+                Success: true,
+                ResolvedGuestPath: resolvedPath,
+                FileSha256: null,
+                FileExists: false);
+        }
+
+        string sha256 = await ComputeFileSha256HexAsync(resolvedPath, cancellationToken).ConfigureAwait(false);
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            ResolvedGuestPath: resolvedPath,
+            FileSha256: sha256,
+            FileExists: true);
+    }
+
+    private async Task<GuestControlResponse> HandleConfigureVpnTunnelAsync(
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request.VpnTunnelEnabled is not bool enabled)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "VpnTunnelEnabled is required for ConfigureVpnTunnel.");
+        }
+
+        if (enabled)
+        {
+            int mtu = request.VpnMtu is > 0 ? request.VpnMtu.Value : SandvisorConstants.GuestVpnMtu;
+            await _vpnTunnelService.EnableAsync(mtu, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await _vpnTunnelService.DisableAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            VpnTunnelActive: _vpnTunnelService.IsActive);
+    }
+
     private async Task<GuestControlResponse> HandleUpgradeAgentAsync(
         GuestControlRequest request,
         CancellationToken cancellationToken)
@@ -1861,12 +1956,12 @@ public sealed class GuestControlServer : IAsyncDisposable
             filePath,
             FileMode.Open,
             FileAccess.Read,
-            FileShare.Read,
+            FileShare.ReadWrite | FileShare.Delete,
             bufferSize: 65536,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
 
         byte[] hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
-        return Convert.ToHexString(hash);
+        return Convert.ToHexStringLower(hash);
     }
 
     private static bool IsValidServiceName(string serviceName)

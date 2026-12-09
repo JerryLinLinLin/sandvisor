@@ -334,6 +334,13 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            if (_viewModel.IsLicensesDialogOpen)
+            {
+                _viewModel.CloseLicensesDialogCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
             if (_viewModel.IsCustomNetworkDialogOpen)
             {
                 _viewModel.CustomNetworkDialog.CancelCommand.Execute(null);
@@ -402,6 +409,7 @@ public sealed partial class MainWindow : Window
             || _viewModel.HasActiveDialog
             || _viewModel.IsWizardOpen
             || _viewModel.IsCustomNetworkDialogOpen
+            || _viewModel.IsLicensesDialogOpen
             || _viewModel.Library.IsCreateTemplateOpen
             || _viewModel.Library.IsImportIsoOpen)
         {
@@ -415,6 +423,15 @@ public sealed partial class MainWindow : Window
 
         e.Handled = true;
         await HomeViewControl.HandlePasteFromClipboardAsync();
+    }
+
+    private void OnLicensesBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, LicensesBackdrop))
+        {
+            _viewModel.CloseLicensesDialogCommand.Execute(null);
+            e.Handled = true;
+        }
     }
 
     private void OnTopBarPointerPressed(object? sender, PointerPressedEventArgs e)

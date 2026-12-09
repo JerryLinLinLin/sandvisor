@@ -85,6 +85,9 @@ internal static class Program
                         loggerFactory: sp.GetRequiredService<ILoggerFactory>()));
                     services.AddSingleton(sp => new KernelTelemetryCollector(
                         sp.GetRequiredService<ILogger<KernelTelemetryCollector>>()));
+                    services.AddSingleton(sp => new GuestVpnTunnelService(
+                        sp.GetRequiredService<KernelTelemetryCollector>(),
+                        sp.GetRequiredService<ILogger<GuestVpnTunnelService>>()));
                     services.AddSingleton(sp => CreateRdpBridge(
                         options,
                         sp.GetRequiredService<ILogger<GuestRdpBridge>>()));
@@ -92,6 +95,7 @@ internal static class Program
                         options,
                         sp.GetRequiredService<Plan9MountManager>(),
                         sp.GetRequiredService<KernelTelemetryCollector>(),
+                        sp.GetRequiredService<GuestVpnTunnelService>(),
                         sp.GetRequiredService<GuestDiagnosticRingBuffer>(),
                         sp.GetRequiredService<ILogger<GuestControlServer>>()));
                     services.AddHostedService<GuestAgentHostedService>();
@@ -129,6 +133,7 @@ internal static class Program
         GuestAgentOptions options,
         Plan9MountManager mountManager,
         KernelTelemetryCollector telemetryCollector,
+        GuestVpnTunnelService vpnTunnelService,
         GuestDiagnosticRingBuffer diagnosticRingBuffer,
         ILogger<GuestControlServer> logger)
     {
@@ -141,7 +146,9 @@ internal static class Program
                 railTrackerPipeName: options.RailTrackerPipeName,
                 telemetryCollector: telemetryCollector,
                 ownsTelemetryCollector: false,
-                diagnosticRingBuffer: diagnosticRingBuffer)
+                diagnosticRingBuffer: diagnosticRingBuffer,
+                vpnTunnelService: vpnTunnelService,
+                ownsVpnTunnelService: false)
             : new GuestControlServer(
                 mountManager,
                 ownsMountManager: false,
@@ -150,7 +157,9 @@ internal static class Program
                 telemetryCollector: telemetryCollector,
                 ownsTelemetryCollector: false,
                 applyGuestSessionHardening: !options.ConsoleMode,
-                diagnosticRingBuffer: diagnosticRingBuffer);
+                diagnosticRingBuffer: diagnosticRingBuffer,
+                vpnTunnelService: vpnTunnelService,
+                ownsVpnTunnelService: false);
     }
 
     private static void PrintUsage()
@@ -329,6 +338,7 @@ internal sealed class GuestAgentHostedService : IHostedService
 {
     private readonly GuestRdpBridge _rdpBridge;
     private readonly GuestControlServer _controlServer;
+    private readonly GuestVpnTunnelService _vpnTunnelService;
     private readonly Plan9MountManager _mountManager;
     private readonly KernelTelemetryCollector _telemetryCollector;
     private readonly GuestAgentOptions _options;
@@ -337,6 +347,7 @@ internal sealed class GuestAgentHostedService : IHostedService
     public GuestAgentHostedService(
         GuestRdpBridge rdpBridge,
         GuestControlServer controlServer,
+        GuestVpnTunnelService vpnTunnelService,
         Plan9MountManager mountManager,
         KernelTelemetryCollector telemetryCollector,
         GuestAgentOptions options,
@@ -344,6 +355,7 @@ internal sealed class GuestAgentHostedService : IHostedService
     {
         _rdpBridge = rdpBridge;
         _controlServer = controlServer;
+        _vpnTunnelService = vpnTunnelService;
         _mountManager = mountManager;
         _telemetryCollector = telemetryCollector;
         _options = options;
@@ -380,6 +392,7 @@ internal sealed class GuestAgentHostedService : IHostedService
         GuestAgentHostLog.Stopping(_logger);
 
         await _controlServer.DisposeAsync().ConfigureAwait(false);
+        await _vpnTunnelService.DisposeAsync().ConfigureAwait(false);
         await _rdpBridge.DisposeAsync().ConfigureAwait(false);
         await _mountManager.DisposeAsync().ConfigureAwait(false);
         _telemetryCollector.Dispose();

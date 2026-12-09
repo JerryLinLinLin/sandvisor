@@ -721,7 +721,7 @@ public sealed partial class KernelTelemetryCollector
                     CacheFilePath(_fileObjects, fileObject, rawFileName);
                 }
 
-                if (isNoisyPrefix || headerPid <= 0 || headerPid == _currentProcessId || !_trackedPidSet.ContainsKey(headerPid))
+                if (isNoisyPrefix || headerPid <= 0 || IsExcludedProcessId(headerPid) || !_trackedPidSet.ContainsKey(headerPid))
                 {
                     return;
                 }
@@ -773,7 +773,7 @@ public sealed partial class KernelTelemetryCollector
 
             case 16: // Write
             {
-                if (headerPid <= 0 || headerPid == _currentProcessId || !_trackedPidSet.ContainsKey(headerPid))
+                if (headerPid <= 0 || IsExcludedProcessId(headerPid) || !_trackedPidSet.ContainsKey(headerPid))
                 {
                     return;
                 }
@@ -844,7 +844,7 @@ public sealed partial class KernelTelemetryCollector
             case 26: // DeletePath
             case 27: // RenamePath
             {
-                if (headerPid <= 0 || headerPid == _currentProcessId || !_trackedPidSet.ContainsKey(headerPid))
+                if (headerPid <= 0 || IsExcludedProcessId(headerPid) || !_trackedPidSet.ContainsKey(headerPid))
                 {
                     return;
                 }
@@ -952,7 +952,7 @@ public sealed partial class KernelTelemetryCollector
                 if (eventId == 1
                     && disposition == RegCreatedNewKeyDisposition
                     && headerPid > 0
-                    && headerPid != _currentProcessId
+                    && !IsExcludedProcessId(headerPid)
                     && _trackedPidSet.ContainsKey(headerPid)
                     && !string.IsNullOrEmpty(fullKeyPath))
                 {
@@ -981,7 +981,7 @@ public sealed partial class KernelTelemetryCollector
                     return;
                 }
 
-                if (headerPid <= 0 || headerPid == _currentProcessId || !_trackedPidSet.ContainsKey(headerPid))
+                if (headerPid <= 0 || IsExcludedProcessId(headerPid) || !_trackedPidSet.ContainsKey(headerPid))
                 {
                     _registryKeyObjects.Remove(keyObject);
                     return;
@@ -1007,7 +1007,7 @@ public sealed partial class KernelTelemetryCollector
 
             case 5: // SetValueKey
             {
-                if (headerPid <= 0 || headerPid == _currentProcessId || !_trackedPidSet.ContainsKey(headerPid))
+                if (headerPid <= 0 || IsExcludedProcessId(headerPid) || !_trackedPidSet.ContainsKey(headerPid))
                 {
                     return;
                 }
@@ -1049,7 +1049,7 @@ public sealed partial class KernelTelemetryCollector
 
             case 6: // DeleteValueKey
             {
-                if (headerPid <= 0 || headerPid == _currentProcessId || !_trackedPidSet.ContainsKey(headerPid))
+                if (headerPid <= 0 || IsExcludedProcessId(headerPid) || !_trackedPidSet.ContainsKey(headerPid))
                 {
                     return;
                 }
@@ -1127,7 +1127,7 @@ public sealed partial class KernelTelemetryCollector
         }
 
         int effectivePid = payloadPid > 0 ? unchecked((int)payloadPid) : headerPid;
-        if (effectivePid <= 0 || effectivePid == _currentProcessId || !_trackedPidSet.ContainsKey(effectivePid))
+        if (effectivePid <= 0 || IsExcludedProcessId(effectivePid) || !_trackedPidSet.ContainsKey(effectivePid))
         {
             return;
         }

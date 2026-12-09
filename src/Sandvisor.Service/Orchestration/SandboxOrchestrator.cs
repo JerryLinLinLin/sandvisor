@@ -245,6 +245,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     await _storageCoordinator.HandleUpdateNetworkAclAsync(requestId, request.UpdateNetworkAcl, caller, cancellationToken).ConfigureAwait(false),
                 "ENUMERATEHOSTADAPTERS" =>
                     HandleEnumerateHostAdapters(requestId),
+                "ENUMERATEHOSTVPNADAPTERS" =>
+                    HandleEnumerateHostVpnAdapters(requestId),
                 "GETACTIVITYLOG" =>
                     new IpcResponse(
                         RequestId: requestId,
@@ -817,6 +819,15 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             RequestId: requestId,
             Success: true,
             HostNetworkAdapters: adapters);
+    }
+
+    private static IpcResponse HandleEnumerateHostVpnAdapters(string requestId)
+    {
+        IReadOnlyList<HostVpnAdapterInfo> adapters = HostVpnAdapterDiscovery.EnumerateHostVpnAdapters();
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            HostVpnAdapters: adapters);
     }
 
     [LoggerMessage(

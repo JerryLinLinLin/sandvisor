@@ -462,8 +462,13 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(candidate);
         ArgumentException.ThrowIfNullOrWhiteSpace(templateId);
 
+        bool networkCompatible = candidate.NetworkMode == networkMode
+            || ((candidate.NetworkMode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel)
+                && (networkMode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel)
+                && candidate.NetworkEndpoint is null);
+
         if (!string.Equals(candidate.TemplateId, templateId, StringComparison.OrdinalIgnoreCase)
-            || candidate.NetworkMode != networkMode
+            || !networkCompatible
             || candidate.GpuMode != gpuMode)
         {
             return false;
@@ -671,7 +676,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             TryGrantParentChainAccess(template.VhdxPath);
 
             var networkConfig = new NetworkProfileConfig(networkMode);
-            if (networkMode != NetworkIsolationMode.AirGapped)
+            if (networkMode is not (NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel))
             {
                 endpoint = await _hcnNetworkManager
                     .CreateEndpointAsync($"standby-{vmGuid.ToString("N")[..8]}", networkConfig, cancellationToken)

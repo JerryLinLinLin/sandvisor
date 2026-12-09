@@ -14,6 +14,7 @@
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="Localization\AppLocales\*.json" />
+    <EmbeddedResource Include="..\..\THIRD-PARTY-NOTICES.txt" LogicalName="Sandvisor.App.THIRD-PARTY-NOTICES.txt" />
     <AvaloniaResource Include="Assets\sandvisor.ico" />
   </ItemGroup>
   <ItemGroup>

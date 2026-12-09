@@ -687,12 +687,10 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string TipSandboxesBehaviorMonitoring => GetApp("Sandboxes.TipBehaviorMonitoring");
     public string SandboxesTempPersistentOnlyTooltip => GetApp("Sandboxes.TempPersistentOnlyTooltip");
     public string SandboxesTempNetworkModeTooltip => GetApp("Sandboxes.TempNetworkModeTooltip");
+    public string SandboxesTempVpnNetworkModeTooltip => GetApp("Sandboxes.TempVpnNetworkModeTooltip");
     public string SandboxesTempPortForwardingTooltip => GetApp("Sandboxes.TempPortForwardingTooltip");
-    public string SandboxesTempNetworkUnavailableBanner => GetApp("Sandboxes.TempNetworkUnavailableBanner");
-    public string SandboxesTempSharesUnavailableBanner => GetApp("Sandboxes.TempSharesUnavailableBanner");
     public string SandboxesTempSingleCopyTooltip => GetApp("Sandboxes.TempSingleCopyTooltip");
     public string SandboxesTempDevicesTooltip => GetApp("Sandboxes.TempDevicesTooltip");
-    public string SandboxesTempComputeUnavailableBanner => GetApp("Sandboxes.TempComputeUnavailableBanner");
     public string SandboxesTempSnapshotsUnavailableTitle => GetApp("Sandboxes.TempSnapshotsUnavailableTitle");
     public string SandboxesTempSnapshotsUnavailableDesc => GetApp("Sandboxes.TempSnapshotsUnavailableDesc");
 
@@ -744,6 +742,33 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string InspectorFilterNormalTag => GetApp("Inspector.FilterNormalTag");
     public string InspectorFilterUnavailableTag => GetApp("Inspector.FilterUnavailableTag");
     public string InspectorFilterPresetDelete => GetApp("Inspector.FilterPresetDelete");
+
+    public string CommonClose => GetApp("Common.Close");
+    public string SettingsViewLicensesButton => GetApp("Settings.ViewLicensesButton");
+    public string SettingsLicensesModalTitle => GetApp("Settings.LicensesModalTitle");
+    public string SettingsLicensesUnavailable => GetApp("Settings.LicensesUnavailable");
+
+    public string NetworkModeVpnTunnelShort => GetApp("Network.ModeVpnTunnelShort");
+    public string NetworkModeVpnTunnelTitle => GetApp("Network.ModeVpnTunnelTitle");
+    public string NetworkModeVpnTunnelSub => GetApp("Network.ModeVpnTunnelSub");
+    public string NetworkVpnAdapterLabel => GetApp("Network.VpnAdapterLabel");
+    public string NetworkVpnAdapterStatusLabel => GetApp("Network.VpnAdapterStatusLabel");
+    public string NetworkRefreshVpnAdaptersTooltip => GetApp("Network.RefreshVpnAdaptersTooltip");
+    public string NetworkVpnNoAdaptersFound => GetApp("Network.VpnNoAdaptersFound");
+    public string NetworkVpnAdapterDisconnectedShort => GetApp("Network.VpnAdapterDisconnectedShort");
+    public string NetworkVpnAdapterNotFoundShort => GetApp("Network.VpnAdapterNotFoundShort");
+    public string NetworkVpnStatusConnected => GetApp("Network.VpnStatusConnected");
+    public string NetworkVpnStatusConnectedSplitTunnel => GetApp("Network.VpnStatusConnectedSplitTunnel");
+    public string NetworkVpnStatusDisconnected => GetApp("Network.VpnStatusDisconnected");
+    public string NetworkVpnStatusMissing => GetApp("Network.VpnStatusMissing");
+    public string TipNetworkVpnTunnel => GetApp("Tip.NetworkVpnTunnel");
+
+    public string HomeCustomNetVpnOption => GetApp("Home.CustomNetVpnOption");
+    public string HomeCustomNetVpnDesc => GetApp("Home.CustomNetVpnDesc");
+    public string HomeCustomNetSummaryVpn => GetApp("Home.CustomNetSummaryVpn");
+    public string WizardNetVpnTitle => GetApp("Wizard.NetVpnTitle");
+    public string WizardNetVpnDesc => GetApp("Wizard.NetVpnDesc");
+    public string SandboxesLiveChangeVpnTunnel => GetApp("Sandboxes.LiveChangeVpnTunnel");
 
     public static bool HasAppKey(string? key)
     {
