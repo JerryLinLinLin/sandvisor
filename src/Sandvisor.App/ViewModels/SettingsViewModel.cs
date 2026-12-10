@@ -28,6 +28,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private readonly object _autoSaveSync = new();
 
     private SandvisorGlobalSettings _loadedSettings = new(SandvisorConstants.DefaultDataRoot);
+    private string _homeTargetMode = "new";
+    private string? _homeSelectedSandboxId;
     private Application? _subscribedApp;
     private CancellationTokenSource? _debounceCts;
     private Task _debounceTask = Task.CompletedTask;
@@ -166,6 +168,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     public event Action? RequestOpenLicensesDialog;
 
+    public event Action? SandboxDefaultsChanged;
+
+    public event Action<SandvisorGlobalSettings>? SettingsPersisted;
+
+    public event Action<SandvisorGlobalSettings>? SettingsReverted;
+
     public IReadOnlyList<LanguageOptionItem> LanguageOptions { get; }
 
     public IReadOnlyList<ToastPositionOptionItem> ToastPositionOptions { get; }
@@ -239,10 +247,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsDefaultNetInternet))]
     [NotifyPropertyChangedFor(nameof(IsDefaultNetNat))]
     [NotifyPropertyChangedFor(nameof(DefaultCustomNetworkButtonLabel))]
+    [NotifyPropertyChangedFor(nameof(DefaultCustomNetworkButtonTooltip))]
     public partial NetworkIsolationMode DefaultNetworkMode { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(DefaultCustomNetworkButtonLabel))]
+    [NotifyPropertyChangedFor(nameof(DefaultCustomNetworkButtonTooltip))]
     public partial NetworkProfileConfig? DefaultCustomNetworkProfile { get; set; }
 
     public bool IsDefaultNetOffline => DefaultNetworkMode == NetworkIsolationMode.AirGapped;
@@ -254,6 +264,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         or NetworkIsolationMode.VpnTunnel;
 
     public string DefaultCustomNetworkButtonLabel => FormatCustomNetworkButtonLabel(
+        IsDefaultNetNat,
+        DefaultNetworkMode,
+        DefaultCustomNetworkProfile);
+
+    public string? DefaultCustomNetworkButtonTooltip => FormatCustomNetworkButtonTooltip(
         IsDefaultNetNat,
         DefaultNetworkMode,
         DefaultCustomNetworkProfile);
@@ -314,10 +329,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsTemplateNetInternet))]
     [NotifyPropertyChangedFor(nameof(IsTemplateNetNat))]
     [NotifyPropertyChangedFor(nameof(TemplateCustomNetworkButtonLabel))]
+    [NotifyPropertyChangedFor(nameof(TemplateCustomNetworkButtonTooltip))]
     public partial NetworkIsolationMode TemplateNetworkMode { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(TemplateCustomNetworkButtonLabel))]
+    [NotifyPropertyChangedFor(nameof(TemplateCustomNetworkButtonTooltip))]
     public partial NetworkProfileConfig? TemplateCustomNetworkProfile { get; set; }
 
     public bool IsTemplateNetOffline => TemplateNetworkMode == NetworkIsolationMode.AirGapped;
@@ -329,6 +346,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         or NetworkIsolationMode.VpnTunnel;
 
     public string TemplateCustomNetworkButtonLabel => FormatCustomNetworkButtonLabel(
+        IsTemplateNetNat,
+        TemplateNetworkMode,
+        TemplateCustomNetworkProfile);
+
+    public string? TemplateCustomNetworkButtonTooltip => FormatCustomNetworkButtonTooltip(
         IsTemplateNetNat,
         TemplateNetworkMode,
         TemplateCustomNetworkProfile);
@@ -384,6 +406,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public string ClassicMenuSubtitle => IsClassicContextMenuInstalled
         ? Loc.Instance.SettingsClassicMenuInstalledSub
         : Loc.Instance.SettingsClassicMenuNotInstalledSub;
+
+    internal bool HasPendingSave => HasPendingAutoSave;
 
     private bool HasPendingAutoSave
     {
@@ -446,6 +470,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
 
         OnPropertyChanged(nameof(DefaultCustomNetworkButtonLabel));
+        OnPropertyChanged(nameof(DefaultCustomNetworkButtonTooltip));
+        if (!_suppressAutoSave)
+        {
+            SandboxDefaultsChanged?.Invoke();
+        }
+
         TriggerAutoSave(debounce: false);
     }
 
@@ -466,7 +496,50 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
 
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
+        OnPropertyChanged(nameof(TemplateCustomNetworkButtonTooltip));
         TriggerAutoSave(debounce: false);
+    }
+
+    internal void ApplyHomePreferences(
+        LifecycleMode lifecycleMode,
+        NetworkIsolationMode networkMode,
+        NetworkProfileConfig? customNetworkProfile,
+        string? templateId,
+        string homeTargetMode,
+        string? homeSelectedSandboxId,
+        bool persistToBackend)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        string normalizedTarget = NormalizeHomeTargetMode(homeTargetMode);
+        string? normalizedSandboxId = NormalizeOptionalId(homeSelectedSandboxId);
+
+        bool prevSuppress = _suppressAutoSave;
+        _suppressAutoSave = true;
+        try
+        {
+            DefaultLifecycleMode = lifecycleMode;
+            DefaultCustomNetworkProfile = customNetworkProfile;
+            DefaultNetworkMode = networkMode;
+            DefaultTemplateOption = FindTemplateOption(templateId);
+            _homeTargetMode = normalizedTarget;
+            _homeSelectedSandboxId = normalizedSandboxId;
+        }
+        finally
+        {
+            _suppressAutoSave = prevSuppress;
+        }
+
+        OnPropertyChanged(nameof(DefaultCustomNetworkButtonLabel));
+        OnPropertyChanged(nameof(DefaultCustomNetworkButtonTooltip));
+
+        if (persistToBackend && _hasSyncedSettings)
+        {
+            TriggerAutoSave(debounce: false);
+        }
     }
 
     public void UpdateServiceConnection(bool connected)
@@ -515,7 +588,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(GracePeriodDisplay));
         OnPropertyChanged(nameof(ServiceStatusText));
         OnPropertyChanged(nameof(DefaultCustomNetworkButtonLabel));
+        OnPropertyChanged(nameof(DefaultCustomNetworkButtonTooltip));
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
+        OnPropertyChanged(nameof(TemplateCustomNetworkButtonTooltip));
     }
 
     public void Dispose()
@@ -634,11 +709,21 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     partial void OnDefaultLifecycleModeChanged(LifecycleMode value)
     {
+        if (!_suppressAutoSave)
+        {
+            SandboxDefaultsChanged?.Invoke();
+        }
+
         TriggerAutoSave(debounce: false);
     }
 
     partial void OnDefaultNetworkModeChanged(NetworkIsolationMode value)
     {
+        if (!_suppressAutoSave)
+        {
+            SandboxDefaultsChanged?.Invoke();
+        }
+
         TriggerAutoSave(debounce: false);
     }
 
@@ -647,6 +732,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         if (value is null)
         {
             return;
+        }
+
+        if (!_suppressAutoSave)
+        {
+            SandboxDefaultsChanged?.Invoke();
         }
 
         TriggerAutoSave(debounce: false);
@@ -1268,6 +1358,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
         _loadedSettings = snapshot;
         _hasSyncedSettings = true;
+        SettingsPersisted?.Invoke(snapshot);
 
         // Refresh only when no newer user edit is already queued, keeping warm standby status fresh.
         bool morePending;
@@ -1298,6 +1389,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         {
             _suppressAutoSave = false;
         }
+
+        SettingsReverted?.Invoke(_loadedSettings);
     }
 
     private void ApplyLoadedSettingsToProperties(SandvisorGlobalSettings settings)
@@ -1311,6 +1404,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         DefaultLifecycleMode = settings.DefaultLifecycleMode;
         DefaultTemplateOption = FindTemplateOption(settings.DefaultTemplateId);
         DefaultDropLocation = NormalizeDropLocation(settings.DefaultDropLocation);
+        _homeTargetMode = NormalizeHomeTargetMode(settings.HomeTargetMode);
+        _homeSelectedSandboxId = NormalizeOptionalId(settings.HomeSelectedSandboxId);
 
         CpuOptionItem cpuOption = FindNearestCpuOption(settings.DefaultProcessorCount);
         SelectedCpuOption = cpuOption;
@@ -1337,7 +1432,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         App.ApplyThemeMode(parsedTheme);
         OnPropertyChanged(nameof(IsDarkThemeEffective));
         OnPropertyChanged(nameof(DefaultCustomNetworkButtonLabel));
+        OnPropertyChanged(nameof(DefaultCustomNetworkButtonTooltip));
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
+        OnPropertyChanged(nameof(TemplateCustomNetworkButtonTooltip));
         ThemeModeChanged?.Invoke();
 
         SelectedToastPositionOption = FindToastPositionOption(settings.ToastPosition);
@@ -1401,6 +1498,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             TemplateClipboardMode = SelectedTemplateClipboard?.Value ?? ClipboardMode.Bidirectional,
             EnableBehaviorMonitoring = EnableBehaviorMonitoring,
             MaxTelemetryStorageMb = SelectedMaxTelemetryStorage?.ValueMb ?? 1024,
+            HomeTargetMode = _homeTargetMode,
+            HomeSelectedSandboxId = _homeSelectedSandboxId,
         };
     }
 
@@ -1439,7 +1538,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             && SandboxesViewModel.AreNetworksEquivalent(left.TemplateCustomNetworkProfile, right.TemplateCustomNetworkProfile)
             && left.TemplateClipboardMode == right.TemplateClipboardMode
             && left.EnableBehaviorMonitoring == right.EnableBehaviorMonitoring
-            && left.MaxTelemetryStorageMb == right.MaxTelemetryStorageMb;
+            && left.MaxTelemetryStorageMb == right.MaxTelemetryStorageMb
+            && string.Equals(NormalizeHomeTargetMode(left.HomeTargetMode), NormalizeHomeTargetMode(right.HomeTargetMode), StringComparison.Ordinal)
+            && string.Equals(NormalizeOptionalId(left.HomeSelectedSandboxId), NormalizeOptionalId(right.HomeSelectedSandboxId), StringComparison.OrdinalIgnoreCase);
     }
 
     private static void RunOnUiThread(Action action)
@@ -1646,7 +1747,19 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         });
     }
 
-    private static string FormatCustomNetworkButtonLabel(
+    internal static string NormalizeHomeTargetMode(string? value)
+    {
+        return string.Equals(value, "existing", StringComparison.OrdinalIgnoreCase)
+            ? "existing"
+            : "new";
+    }
+
+    internal static string? NormalizeOptionalId(string? value)
+    {
+        return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    }
+
+    internal static string FormatCustomNetworkButtonLabel(
         bool isCustomActive,
         NetworkIsolationMode activeMode,
         NetworkProfileConfig? customProfile)
@@ -1657,13 +1770,46 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
 
         NetworkIsolationMode customMode = customProfile?.Mode ?? activeMode;
-        string modeTag = customMode switch
+        return customMode switch
         {
             NetworkIsolationMode.Transparent => Loc.Instance.HomeCustomNetSummaryBridge,
-            NetworkIsolationMode.VpnTunnel => Loc.Instance.HomeCustomNetSummaryVpn,
+            NetworkIsolationMode.VpnTunnel => Loc.Instance.HomeCustomNetShortVpn,
             _ => Loc.Instance.HomeCustomNetSummaryNat,
         };
-        return $"{Loc.Instance.HomePrefCustomNet} ({modeTag})";
+    }
+
+    internal static string? FormatCustomNetworkButtonTooltip(
+        bool isCustomActive,
+        NetworkIsolationMode activeMode,
+        NetworkProfileConfig? customProfile)
+    {
+        if (!isCustomActive)
+        {
+            return null;
+        }
+
+        NetworkIsolationMode customMode = customProfile?.Mode ?? activeMode;
+        switch (customMode)
+        {
+            case NetworkIsolationMode.VpnTunnel:
+            {
+                string title = Loc.Instance.NetworkModeVpnTunnelTitle;
+                string? adapterName = customProfile?.VpnAdapterName;
+                return !string.IsNullOrWhiteSpace(adapterName)
+                    ? $"{title}: {adapterName.Trim()}"
+                    : title;
+            }
+            case NetworkIsolationMode.Transparent:
+            {
+                string title = Loc.Instance.NetworkModeTransparentTitle;
+                string? adapterName = customProfile?.ExternalAdapterName;
+                return !string.IsNullOrWhiteSpace(adapterName)
+                    ? $"{title}: {adapterName.Trim()}"
+                    : title;
+            }
+            default:
+                return Loc.Instance.NetworkModeStandardNatTitle;
+        }
     }
 
     private static string ResolveAppVersionDisplay()

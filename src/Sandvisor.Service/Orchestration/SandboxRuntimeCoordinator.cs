@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net.Sockets;
@@ -35,8 +36,6 @@ internal sealed partial class SandboxRuntimeCoordinator
         string ResourceKey,
         IReadOnlyList<string>? ResourceArgs);
 
-    private const string PublicDesktopDropFolder = @"C:\Users\Public\Desktop";
-    private const string PublicDownloadsDropFolder = @"C:\Users\Public\Downloads";
     private const string MaintenanceBorderAccentHex = "#FF9F0A";
     private const string ExplorerExecutablePath = @"C:\Windows\explorer.exe";
     private const string DefaultExplorerWorkingDirectory = @"C:\Users";
@@ -54,6 +53,8 @@ internal sealed partial class SandboxRuntimeCoordinator
     private static readonly TimeSpan s_templateUnlockPollInterval = TimeSpan.FromMilliseconds(200);
     private static readonly TimeSpan s_guestDiagnosticsPullTimeout = TimeSpan.FromSeconds(3);
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly SearchValues<char> s_invalidGuestUsernameChars =
+        SearchValues.Create(Path.GetInvalidFileNameChars());
 
     private readonly SandvisorConfigStore _configStore;
     private readonly HcsComputeManager _hcsComputeManager;
@@ -73,6 +74,7 @@ internal sealed partial class SandboxRuntimeCoordinator
     private bool _defaultBehaviorMonitoringEnabled = true;
     private int _debugLoggingEnabled;
     private int _activeCopyCount;
+    private int _activeVpnSetupCount;
 
     private readonly ConcurrentDictionary<string, ActiveSandboxSession> _runningSessions =
         new(StringComparer.OrdinalIgnoreCase);
@@ -111,7 +113,12 @@ internal sealed partial class SandboxRuntimeCoordinator
         _vpnAdapterResolver = vpnAdapterResolver ?? HostVpnAdapterDiscovery.ResolveAdapterBinding;
     }
 
-    public string? CurrentLaunchPhase => Volatile.Read(ref _activeCopyCount) > 0 ? "Copying" : null;
+    public string? CurrentLaunchPhase =>
+        Volatile.Read(ref _activeCopyCount) > 0
+            ? "Copying"
+            : Volatile.Read(ref _activeVpnSetupCount) > 0
+                ? "ConfiguringVpn"
+                : null;
 
     internal void AttachTelemetryPoller(Func<ActiveSandboxSession, CancellationToken, Task> pollTelemetryAsync)
     {
@@ -580,7 +587,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                     IReadOnlyList<string> maintenanceTargets = string.IsNullOrWhiteSpace(installerPath)
                         ? []
                         : [installerPath];
-                    string guestDropFolder = ResolveGuestDropFolder(state.Settings.DefaultDropLocation);
+                    string guestDropFolder = ResolveGuestDropFolder(
+                        state.Settings.DefaultDropLocation,
+                        BaseImageBuilder.ResolveGuestUsername(template, baseImage));
 
                     (ActiveSandboxSession session, GuestLaunchDescriptor launchDescriptor) = await BootNewSessionAsync(
                         profile: maintenanceProfile,
@@ -926,7 +935,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                         templateLockHeld = false;
                     }
 
-                    string guestDropFolder = ResolveGuestDropFolder(state.Settings.DefaultDropLocation);
+                    string guestDropFolder = ResolveGuestDropFolder(
+                        state.Settings.DefaultDropLocation,
+                        BaseImageBuilder.ResolveGuestUsername(template, baseImage));
 
                     (ActiveSandboxSession restartedSession, GuestLaunchDescriptor launchDescriptor) = await BootNewSessionAsync(
                         profile: profile,
@@ -1636,7 +1647,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                         templateLockHeld = false;
                     }
 
-                    string guestDropFolder = ResolveGuestDropFolder(state.Settings.DefaultDropLocation);
+                    string guestDropFolder = ResolveGuestDropFolder(
+                        state.Settings.DefaultDropLocation,
+                        BaseImageBuilder.ResolveGuestUsername(template, baseImage));
 
                     return await BootNewSessionWithActivityAsync(
                         requestId: requestId,
@@ -1748,7 +1761,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                             ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFinalized", template.Name));
                     }
 
-                    guestDropFolder = ResolveGuestDropFolder(state.Settings.DefaultDropLocation);
+                    guestDropFolder = ResolveGuestDropFolder(
+                        state.Settings.DefaultDropLocation,
+                        BaseImageBuilder.ResolveGuestUsername(template, baseImage));
                     defaultBehaviorMonitoring = state.Settings.EnableBehaviorMonitoring;
 
                     if (launchRequest.LifecycleMode == LifecycleMode.Persistent)
@@ -2389,28 +2404,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
             }
 
-            // Deliver single-copy files over ONE persistent HvSocket stream per file.
-            if (plannedCopies.Count > 0)
-            {
-                Interlocked.Increment(ref _activeCopyCount);
-                try
-                {
-                    for (int i = 0; i < plannedCopies.Count; i++)
-                    {
-                        await _guestControlClient.SendFileAsync(
-                            vmGuid,
-                            plannedCopies[i].HostFilePath,
-                            plannedCopies[i].GuestDestinationPath,
-                            cancellationToken: cancellationToken).ConfigureAwait(false);
-                    }
-                }
-                finally
-                {
-                    Interlocked.Decrement(ref _activeCopyCount);
-                }
-            }
-
-            // Configure GuestAgent lineage-scoped ETW telemetry before returning rdpPort to the client.
+            // Configure GuestAgent lineage-scoped ETW telemetry and debug logging before file copy + VPN setup.
             bool fallbackMonitoring = defaultBehaviorMonitoring ?? Volatile.Read(ref _defaultBehaviorMonitoringEnabled);
             bool initialTelemetryEnabled = !isTemplateMaintenance && (profile.EnableBehaviorMonitoring ?? fallbackMonitoring);
             bool trackInteractiveShellChildren = !isTemplateMaintenance
@@ -2427,28 +2421,128 @@ internal sealed partial class SandboxRuntimeCoordinator
                 debugLoggingEnabled: IsDebugLoggingEnabled,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
-            if (profile.Network.Mode == NetworkIsolationMode.VpnTunnel)
+            async Task DeliverPlannedCopiesAsync(CancellationToken phaseToken)
             {
-                await _guestControlClient
-                    .EnsureVpnRuntimeDeployedAsync(vmGuid, template, baseImage, cancellationToken)
-                    .ConfigureAwait(false);
+                Interlocked.Increment(ref _activeCopyCount);
+                try
+                {
+                    for (int i = 0; i < plannedCopies.Count; i++)
+                    {
+                        await _guestControlClient.SendFileAsync(
+                            vmGuid,
+                            plannedCopies[i].HostFilePath,
+                            plannedCopies[i].GuestDestinationPath,
+                            cancellationToken: phaseToken).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeCopyCount);
+                }
+            }
 
-                _ = await _guestControlClient
-                    .ConfigureVpnTunnelAsync(
-                        vmGuid,
-                        enabled: true,
-                        SandvisorConstants.GuestVpnMtu,
-                        template,
-                        baseImage,
-                        cancellationToken)
-                    .ConfigureAwait(false);
+            async Task<HostVpnTunnelBridge> ConfigureAndStartVpnAsync(CancellationToken phaseToken)
+            {
+                bool vpnPrewarmed = fromStandby && standbyVm!.VpnTunnelPrewarmed;
+                Interlocked.Increment(ref _activeVpnSetupCount);
+                try
+                {
+                    if (!vpnPrewarmed)
+                    {
+                        await _guestControlClient
+                            .EnsureVpnRuntimeDeployedAsync(vmGuid, template, baseImage, phaseToken)
+                            .ConfigureAwait(false);
+                    }
 
-                vpnTunnelBridge = new HostVpnTunnelBridge(
-                    runtimeVmId: vmGuid,
-                    vpnAdapterId: profile.Network.VpnAdapterId,
-                    vpnAdapterName: profile.Network.VpnAdapterName,
-                    logger: _logger);
-                vpnTunnelBridge.Start();
+                    _ = await _guestControlClient
+                        .ConfigureVpnTunnelAsync(
+                            vmGuid,
+                            enabled: true,
+                            SandvisorConstants.GuestVpnMtu,
+                            template,
+                            baseImage,
+                            phaseToken)
+                        .ConfigureAwait(false);
+
+                    phaseToken.ThrowIfCancellationRequested();
+
+                    var bridge = new HostVpnTunnelBridge(
+                        runtimeVmId: vmGuid,
+                        vpnAdapterId: profile.Network.VpnAdapterId,
+                        vpnAdapterName: profile.Network.VpnAdapterName,
+                        logger: _logger);
+                    try
+                    {
+                        bridge.Start();
+                        return bridge;
+                    }
+                    catch
+                    {
+                        await bridge.DisposeAsync().ConfigureAwait(false);
+                        throw;
+                    }
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeVpnSetupCount);
+                }
+            }
+
+            bool hasCopies = plannedCopies.Count > 0;
+            bool useVpnTunnel = profile.Network.Mode == NetworkIsolationMode.VpnTunnel;
+            if (hasCopies && useVpnTunnel)
+            {
+                // Run single-copy file transfers and VPN tunnel configuration in parallel over independent HvSocket connections.
+                using var parallelPhaseCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+                async Task RunCopiesAsync()
+                {
+                    try
+                    {
+                        await DeliverPlannedCopiesAsync(parallelPhaseCts.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        await parallelPhaseCts.CancelAsync().ConfigureAwait(false);
+                        throw;
+                    }
+                }
+
+                async Task<HostVpnTunnelBridge> RunVpnAsync()
+                {
+                    try
+                    {
+                        return await ConfigureAndStartVpnAsync(parallelPhaseCts.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        await parallelPhaseCts.CancelAsync().ConfigureAwait(false);
+                        throw;
+                    }
+                }
+
+                Task copyTask = RunCopiesAsync();
+                Task<HostVpnTunnelBridge> vpnTask = RunVpnAsync();
+                try
+                {
+                    await Task.WhenAll(copyTask, vpnTask).ConfigureAwait(false);
+                    vpnTunnelBridge = await vpnTask.ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (vpnTunnelBridge is null && vpnTask.IsCompletedSuccessfully)
+                    {
+                        vpnTunnelBridge = await vpnTask.ConfigureAwait(false);
+                    }
+                }
+            }
+            else if (hasCopies)
+            {
+                await DeliverPlannedCopiesAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else if (useVpnTunnel)
+            {
+                vpnTunnelBridge = await ConfigureAndStartVpnAsync(cancellationToken).ConfigureAwait(false);
             }
 
             // P0-1: Interactive GUI apps are NOT spawned in Session 0!
@@ -2627,7 +2721,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 SandvisorGlobalSettings settings = await _configStore
                     .GetSettingsAsync(cancellationToken)
                     .ConfigureAwait(false);
-                string guestDropFolder = ResolveGuestDropFolder(settings.DefaultDropLocation);
+                string guestDropFolder = ResolveGuestDropFolder(settings.DefaultDropLocation, session.GuestUsername);
                 HashSet<string> usedEntryNames = CreateSeededDropEntryNames(
                     session.GetOccupiedGuestMountPointsSnapshot(),
                     session.GetDeliveredDropPathsSnapshot(),
@@ -2714,7 +2808,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 SandvisorGlobalSettings settings = await _configStore
                     .GetSettingsAsync(cancellationToken)
                     .ConfigureAwait(false);
-                string guestDropFolder = ResolveGuestDropFolder(settings.DefaultDropLocation);
+                string guestDropFolder = ResolveGuestDropFolder(settings.DefaultDropLocation, session.GuestUsername);
 
                 if (!session.HasPlan9Device)
                 {
@@ -3329,6 +3423,10 @@ internal sealed partial class SandboxRuntimeCoordinator
         List<PlannedShareMount> plannedMounts,
         List<PlannedSingleCopyFile> plannedCopies)
     {
+        string effectiveDropFolder = string.IsNullOrWhiteSpace(guestDropFolder)
+            ? ResolveGuestDropFolder(defaultDropLocation: null)
+            : guestDropFolder.Trim();
+
         if (profile.SharedFolders is { Count: > 0 })
         {
             for (int i = 0; i < profile.SharedFolders.Count; i++)
@@ -3341,7 +3439,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 if (rule.UseSingleCopy)
                 {
-                    CollectSingleCopyFiles(rule, plannedCopies);
+                    CollectSingleCopyFiles(rule, effectiveDropFolder, plannedCopies);
                 }
                 else if (Directory.Exists(rule.HostPath))
                 {
@@ -3365,9 +3463,6 @@ internal sealed partial class SandboxRuntimeCoordinator
             return CreateDefaultExplorerLaunchDescriptor();
         }
 
-        string effectiveDropFolder = string.IsNullOrWhiteSpace(guestDropFolder)
-            ? PublicDesktopDropFolder
-            : guestDropFolder.Trim();
         HashSet<string> usedEntryNames = CreateSeededDropEntryNames(
             plannedMounts,
             plannedCopies,
@@ -3842,11 +3937,18 @@ internal sealed partial class SandboxRuntimeCoordinator
             Arguments: $"\"{guestFolderPath}\"");
     }
 
-    internal static string ResolveGuestDropFolder(string? defaultDropLocation)
+    internal static string ResolveGuestDropFolder(string? defaultDropLocation, string? guestUsername = null)
     {
+        string trimmedUser = guestUsername?.Trim() ?? string.Empty;
+        string effectiveUser = trimmedUser.Length > 0
+            && !trimmedUser.AsSpan().ContainsAny(s_invalidGuestUsernameChars)
+            && trimmedUser is not ("." or "..")
+            ? trimmedUser
+            : SandvisorConstants.DefaultGuestUsername;
+
         return string.Equals(defaultDropLocation?.Trim(), "downloads", StringComparison.OrdinalIgnoreCase)
-            ? PublicDownloadsDropFolder
-            : PublicDesktopDropFolder;
+            ? $@"C:\Users\{effectiveUser}\Downloads"
+            : $@"C:\Users\{effectiveUser}\Desktop";
     }
 
     internal static string AllocateUniqueDropEntryName(
@@ -4062,10 +4164,11 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     private static void CollectSingleCopyFiles(
         SharedFolderRule rule,
+        string defaultDropFolder,
         List<PlannedSingleCopyFile> plannedCopies)
     {
         string destinationBase = string.IsNullOrWhiteSpace(rule.GuestMountPath)
-            ? PublicDesktopDropFolder
+            ? defaultDropFolder
             : rule.GuestMountPath;
 
         if (File.Exists(rule.HostPath))

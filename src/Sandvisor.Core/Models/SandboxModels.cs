@@ -353,7 +353,9 @@ public sealed record SandvisorGlobalSettings(
     ClipboardMode TemplateClipboardMode = ClipboardMode.Bidirectional,
     bool EnableBehaviorMonitoring = true,
     int MaxTelemetryStorageMb = 1024,
-    NetworkProfileConfig? TemplateCustomNetworkProfile = null);
+    NetworkProfileConfig? TemplateCustomNetworkProfile = null,
+    string HomeTargetMode = "new",
+    string? HomeSelectedSandboxId = null);
 
 public sealed record SandvisorStateDocument(
     int SchemaVersion,

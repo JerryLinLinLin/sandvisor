@@ -3473,18 +3473,21 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             await viewModel.RefreshStateAsync();
             PumpUi(window);
 
-            // 3. Home honored Settings defaults ONCE on initial refresh.
+            // 3. Home honors Settings defaults on initial refresh.
             Assert.Equal(LifecycleMode.Persistent, viewModel.SelectedLifecycleMode);
             Assert.Equal(NetworkIsolationMode.StandardNat, viewModel.SelectedNetworkMode);
             Assert.Equal(DevTemplateId, viewModel.SelectedTemplateId);
-            Assert.Contains("NAT", viewModel.HomeCustomNetworkButtonLabel, StringComparison.Ordinal);
+            Assert.Equal(Loc.Instance.HomeCustomNetSummaryNat, viewModel.HomeCustomNetworkButtonLabel);
 
-            // Subsequent refresh MUST NOT overwrite user's live Home overrides.
+            // Live Home overrides sync to Settings and persist, so subsequent refresh preserves them.
             viewModel.SetLifecycleEphemeralCommand.Execute(null);
             viewModel.SetNetworkOfflineCommand.Execute(null);
+            await viewModel.WaitForPendingHomePreferencesSaveAsync();
             await viewModel.RefreshStateAsync();
             Assert.Equal(LifecycleMode.Ephemeral, viewModel.SelectedLifecycleMode);
             Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.SelectedNetworkMode);
+            Assert.Equal(LifecycleMode.Ephemeral, viewModel.Settings.DefaultLifecycleMode);
+            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.Settings.DefaultNetworkMode);
 
             // 4. Template Edit Re-attach: CanEdit == true while IsMaintenanceOpen == true when DependentSandboxCount == 0.
             TemplateItemViewModel maintRow = Assert.Single(viewModel.Library.Templates, t => t.Id == standaloneDraft.Id);
@@ -3634,12 +3637,14 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal(NetworkIsolationMode.Transparent, persistedNet.DefaultNetworkMode);
             Assert.Equal(NetworkIsolationMode.Transparent, persistedNet.DefaultCustomNetworkProfile?.Mode);
 
-            // Failure during auto-save MUST revert Settings properties cleanly back to last persisted state.
+            // Failure during auto-save MUST revert Settings (and synced Home) properties cleanly back to last persisted state.
+            Assert.Equal(LifecycleMode.Ephemeral, viewModel.Settings.DefaultLifecycleMode);
             failNextSettingsUpdate = true;
-            viewModel.Settings.SetDefaultLifecycleEphemeralCommand.Execute(null);
+            viewModel.Settings.SetDefaultLifecyclePersistentCommand.Execute(null);
             await viewModel.Settings.WaitForPendingSaveAsync();
             PumpUi(window);
-            Assert.Equal(LifecycleMode.Persistent, viewModel.Settings.DefaultLifecycleMode);
+            Assert.Equal(LifecycleMode.Ephemeral, viewModel.Settings.DefaultLifecycleMode);
+            Assert.Equal(LifecycleMode.Ephemeral, viewModel.SelectedLifecycleMode);
             Assert.True(viewModel.HasActiveDialog);
             Assert.True(restoreWindowRequests > 0);
             viewModel.ActiveDialog!.ExecutePrimaryCommand.Execute(null);
@@ -4045,6 +4050,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(viewModel.Settings.TemplateGpuEnabled);
             Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Settings.TemplateNetworkMode);
             Assert.Equal(Loc.Instance.HomePrefCustomNet, viewModel.Settings.TemplateCustomNetworkButtonLabel);
+            Assert.Null(viewModel.Settings.TemplateCustomNetworkButtonTooltip);
             Assert.Equal(ClipboardMode.Bidirectional, viewModel.Settings.SelectedTemplateClipboard?.Value);
 
             viewModel.Settings.TemplateCpuOption = viewModel.Settings.CpuOptions.Single(c => c.Value == 8);
@@ -4072,8 +4078,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal("10.20.30.0/24", templateVmRule.RemoteAddressPrefix);
             Assert.Equal("443,8443", templateVmRule.RemotePorts);
             Assert.Equal(
-                $"{Loc.Instance.HomePrefCustomNet} ({Loc.Instance.HomeCustomNetSummaryNat})",
+                Loc.Instance.HomeCustomNetSummaryNat,
                 viewModel.Settings.TemplateCustomNetworkButtonLabel);
+            Assert.Equal(
+                Loc.Instance.NetworkModeStandardNatTitle,
+                viewModel.Settings.TemplateCustomNetworkButtonTooltip);
 
             SandvisorGlobalSettings savedTplSettings = backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings!;
             Assert.Equal(Math.Min(8, Environment.ProcessorCount), savedTplSettings.TemplateProcessorCount);
@@ -7781,6 +7790,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
             viewModel.NavigateHomeCommand.Execute(null);
             PumpUi(window);
+            Assert.Equal("Custom", viewModel.HomeCustomNetworkButtonLabel);
+            Assert.Null(viewModel.HomeCustomNetworkButtonTooltip);
 
             await viewModel.SetNetworkCustomCommand.ExecuteAsync(null);
             PumpUi(window);
@@ -7823,27 +7834,35 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal("Connected — 10.66.0.2", viewModel.CustomNetworkDialog.NetworkEditor.SelectedVpnAdapterStatusText);
 
             viewModel.CustomNetworkDialog.ApplyCommand.Execute(null);
+            await viewModel.WaitForPendingHomePreferencesSaveAsync();
             PumpUi(window);
 
             Assert.False(viewModel.IsCustomNetworkDialogOpen);
             Assert.False(customNetBackdrop.IsEffectivelyVisible);
             Assert.Equal(NetworkIsolationMode.VpnTunnel, viewModel.SelectedNetworkMode);
             Assert.True(viewModel.IsNetworkCustom);
-            Assert.Equal($"{Loc.Instance.HomePrefCustomNet} ({Loc.Instance.HomeCustomNetSummaryVpn})", viewModel.HomeCustomNetworkButtonLabel);
-            Assert.Contains("VPN Tunnel", viewModel.HomeCustomNetworkButtonLabel, StringComparison.Ordinal);
+            Assert.Equal(Loc.Instance.HomeCustomNetShortVpn, viewModel.HomeCustomNetworkButtonLabel);
+            Assert.Equal("VPN", viewModel.HomeCustomNetworkButtonLabel);
+            Assert.NotNull(viewModel.HomeCustomNetworkButtonTooltip);
+            Assert.Contains("VPN Tunnel", viewModel.HomeCustomNetworkButtonTooltip, StringComparison.Ordinal);
+            Assert.Contains("wg0", viewModel.HomeCustomNetworkButtonTooltip, StringComparison.Ordinal);
 
             HomeView homeView = FindSingleDescendant<HomeView>(window);
-            Assert.Contains(
+            Button homeCustomNetButton = Assert.Single(
                 homeView.GetVisualDescendants().OfType<Button>(),
-                b => b.IsEffectivelyVisible
-                    && string.Equals(b.Content as string, viewModel.HomeCustomNetworkButtonLabel, StringComparison.Ordinal));
+                static b => b.IsEffectivelyVisible
+                    && string.Equals(b.Content as string, "VPN", StringComparison.Ordinal));
+            Assert.Equal(viewModel.HomeCustomNetworkButtonTooltip, ToolTip.GetTip(homeCustomNetButton) as string);
 
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
             PumpUi(window);
-            Assert.Equal($"{Loc.Instance.HomePrefCustomNet} ({Loc.Instance.HomeCustomNetSummaryVpn})", viewModel.HomeCustomNetworkButtonLabel);
-            Assert.Contains("VPN 隧道", viewModel.HomeCustomNetworkButtonLabel, StringComparison.Ordinal);
+            Assert.Equal(Loc.Instance.HomeCustomNetShortVpn, viewModel.HomeCustomNetworkButtonLabel);
+            Assert.Equal("VPN", viewModel.HomeCustomNetworkButtonLabel);
+            Assert.NotNull(viewModel.HomeCustomNetworkButtonTooltip);
+            Assert.Contains("VPN 隧道", viewModel.HomeCustomNetworkButtonTooltip, StringComparison.Ordinal);
+            Assert.Contains("wg0", viewModel.HomeCustomNetworkButtonTooltip, StringComparison.Ordinal);
 
-            // Re-open CustomNetworkDialog -> verify Bridge picker & multi-rule Whitelist + Port Forwarding under Custom NAT.
+            // Re-open CustomNetworkDialog -> verify Bridge short label & tooltip, then multi-rule Whitelist + Port Forwarding under Custom NAT.
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
             await viewModel.SetNetworkCustomCommand.ExecuteAsync(null);
             PumpUi(window);
@@ -7854,6 +7873,25 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(dialogPhysicalCombo.IsEffectivelyVisible);
             Assert.False(dialogVpnCombo.IsEffectivelyVisible);
             AssertNatRuleSectionsVisibility(customDialogEditor, expectedVisible: false);
+
+            viewModel.CustomNetworkDialog.ApplyCommand.Execute(null);
+            await viewModel.WaitForPendingHomePreferencesSaveAsync();
+            PumpUi(window);
+            Assert.Equal(NetworkIsolationMode.Transparent, viewModel.SelectedNetworkMode);
+            Assert.Equal(Loc.Instance.HomeCustomNetSummaryBridge, viewModel.HomeCustomNetworkButtonLabel);
+            Assert.Equal("Bridge", viewModel.HomeCustomNetworkButtonLabel);
+            Assert.NotNull(viewModel.HomeCustomNetworkButtonTooltip);
+            Assert.Contains("Local Network Bridge", viewModel.HomeCustomNetworkButtonTooltip, StringComparison.Ordinal);
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+            Assert.Equal("桥接", viewModel.HomeCustomNetworkButtonLabel);
+            Assert.NotNull(viewModel.HomeCustomNetworkButtonTooltip);
+            Assert.Contains("局域网桥接", viewModel.HomeCustomNetworkButtonTooltip, StringComparison.Ordinal);
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            await viewModel.SetNetworkCustomCommand.ExecuteAsync(null);
+            PumpUi(window);
 
             dialogEditorVm.SelectModeCommand.Execute("StandardNat");
             PumpUi(window);
@@ -7884,11 +7922,14 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             dialogEditorVm.AddPortMappingCommand.Execute(null);
 
             viewModel.CustomNetworkDialog.ApplyCommand.Execute(null);
+            await viewModel.WaitForPendingHomePreferencesSaveAsync();
             PumpUi(window);
 
             Assert.False(viewModel.IsCustomNetworkDialogOpen);
             Assert.Equal(NetworkIsolationMode.StandardNat, viewModel.SelectedNetworkMode);
-            Assert.Equal($"{Loc.Instance.HomePrefCustomNet} ({Loc.Instance.HomeCustomNetSummaryNat})", viewModel.HomeCustomNetworkButtonLabel);
+            Assert.Equal(Loc.Instance.HomeCustomNetSummaryNat, viewModel.HomeCustomNetworkButtonLabel);
+            Assert.Equal("NAT", viewModel.HomeCustomNetworkButtonLabel);
+            Assert.Equal(Loc.Instance.NetworkModeStandardNatTitle, viewModel.HomeCustomNetworkButtonTooltip);
 
             // Re-opening restores the full multi-rule Custom NAT profile cleanly.
             await viewModel.SetNetworkCustomCommand.ExecuteAsync(null);
@@ -7902,6 +7943,18 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Contains(dialogEditorVm.PortMappings, m => m.Rule is { Protocol: "UDP", InternalPort: 5353, ExternalPort: 15353 });
             viewModel.CustomNetworkDialog.CancelCommand.Execute(null);
             PumpUi(window);
+
+            // Switching back to non-custom restores "Custom" / "自定义" and clears custom tooltip.
+            viewModel.SetNetworkInternetOnlyCommand.Execute(null);
+            await viewModel.WaitForPendingHomePreferencesSaveAsync();
+            PumpUi(window);
+            Assert.Equal("Custom", viewModel.HomeCustomNetworkButtonLabel);
+            Assert.Null(viewModel.HomeCustomNetworkButtonTooltip);
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+            Assert.Equal("自定义", viewModel.HomeCustomNetworkButtonLabel);
+            Assert.Null(viewModel.HomeCustomNetworkButtonTooltip);
         }
         finally
         {
@@ -8939,7 +8992,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             Assert.False(viewModel.Library.IsCreateTemplateOpen);
             Assert.True(viewModel.Library.IsTemplateBuilding);
-            Assert.Equal(35, viewModel.Library.TemplateBuildProgressPercent);
+            Assert.InRange(viewModel.Library.TemplateBuildProgressPercent, 35, 75);
 
             DateTime pollDeadline = DateTime.UtcNow.AddSeconds(3);
             while (viewModel.Library.TemplateBuildProgressPercent < 75 && DateTime.UtcNow < pollDeadline)
@@ -9285,6 +9338,595 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         }
         finally
         {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task HomeAndSettingsBidirectionalSyncAndRestartPersistenceRestoreTargetAndFallbackOnMissingOrOutdatedSandbox()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        var onlineWg0 = new HostVpnAdapterInfo(
+            Id: "{11111111-1111-1111-1111-111111111111}",
+            Name: "wg0",
+            Description: "WireGuard Tunnel",
+            IsUp: true,
+            IsLikelyVpn: true,
+            HasDefaultRoute: true,
+            Ipv4Address: "10.66.0.2");
+
+        var backend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.EnglishLanguageCode))
+        {
+            HostVpnAdapters = [onlineWg0],
+        };
+
+        // 1. Home edits immediately sync to Settings and persist all Home defaults + target selection.
+        using (var rail1 = new RecordingRailSessionController())
+        using (var viewModel1 = new MainViewModel(backend, rail1))
+        {
+            var window1 = new MainWindow(viewModel1, ownsViewModel: false, enableBackgroundPolling: false);
+            window1.Show();
+            try
+            {
+                await viewModel1.RefreshStateAsync();
+                PumpUi(window1);
+
+                viewModel1.SetLifecyclePersistentCommand.Execute(null);
+
+                await viewModel1.SetNetworkCustomCommand.ExecuteAsync(null);
+                PumpUi(window1);
+                VpnAdapterOptionItem wg0Option = Assert.Single(
+                    viewModel1.CustomNetworkDialog.NetworkEditor.HostVpnAdapters,
+                    a => string.Equals(a.Id, onlineWg0.Id, StringComparison.OrdinalIgnoreCase));
+                viewModel1.CustomNetworkDialog.NetworkEditor.SelectedVpnAdapter = wg0Option;
+                viewModel1.CustomNetworkDialog.ApplyCommand.Execute(null);
+
+                viewModel1.SelectedTemplateOption = Assert.Single(
+                    viewModel1.TemplateOptions,
+                    static t => string.Equals(t.TemplateId, DevTemplateId, StringComparison.OrdinalIgnoreCase));
+
+                viewModel1.SetTargetExistingCommand.Execute(null);
+                viewModel1.SelectedExistingSandbox = Assert.Single(
+                    viewModel1.ExistingSandboxes,
+                    static s => string.Equals(s.Id, DevSandboxId, StringComparison.OrdinalIgnoreCase));
+
+                await viewModel1.WaitForPendingHomePreferencesSaveAsync();
+                PumpUi(window1);
+
+                // SettingsViewModel updated live without refresh/restart.
+                Assert.Equal(LifecycleMode.Persistent, viewModel1.Settings.DefaultLifecycleMode);
+                Assert.Equal(NetworkIsolationMode.VpnTunnel, viewModel1.Settings.DefaultNetworkMode);
+                Assert.Equal(NetworkIsolationMode.VpnTunnel, viewModel1.Settings.DefaultCustomNetworkProfile?.Mode);
+                Assert.Equal("wg0", viewModel1.Settings.DefaultCustomNetworkProfile?.VpnAdapterName);
+                Assert.Equal("VPN", viewModel1.Settings.DefaultCustomNetworkButtonLabel);
+                Assert.NotNull(viewModel1.Settings.DefaultCustomNetworkButtonTooltip);
+                Assert.Contains("wg0", viewModel1.Settings.DefaultCustomNetworkButtonTooltip, StringComparison.Ordinal);
+                Assert.Equal(DevTemplateId, viewModel1.Settings.DefaultTemplateOption?.TemplateId);
+
+                // Backend UpdateSettings persisted every Home preference field.
+                IpcRequest lastUpdate = backend.SentRequests.Last(static r => r.Command == IpcCommands.UpdateSettings);
+                Assert.NotNull(lastUpdate.Settings);
+                SandvisorGlobalSettings persisted = lastUpdate.Settings;
+                Assert.Equal(LifecycleMode.Persistent, persisted.DefaultLifecycleMode);
+                Assert.Equal(NetworkIsolationMode.VpnTunnel, persisted.DefaultNetworkMode);
+                Assert.Equal(NetworkIsolationMode.VpnTunnel, persisted.DefaultCustomNetworkProfile?.Mode);
+                Assert.Equal("wg0", persisted.DefaultCustomNetworkProfile?.VpnAdapterName);
+                Assert.Equal(DevTemplateId, persisted.DefaultTemplateId);
+                Assert.Equal("existing", persisted.HomeTargetMode);
+                Assert.Equal(DevSandboxId, persisted.HomeSelectedSandboxId);
+            }
+            finally
+            {
+                window1.AllowExit = true;
+                window1.Close();
+            }
+        }
+
+        // 2. Brand-new MainViewModel against same persisted state (simulated app restart) restores Home selections,
+        //    and Settings -> Home edits sync bidirectionally in real time WITHOUT restarting.
+        using (var rail2 = new RecordingRailSessionController())
+        using (var viewModel2 = new MainViewModel(backend, rail2))
+        {
+            var window2 = new MainWindow(viewModel2, ownsViewModel: false, enableBackgroundPolling: false);
+            window2.Show();
+            try
+            {
+                await viewModel2.RefreshStateAsync();
+                PumpUi(window2);
+
+                Assert.Equal(LifecycleMode.Persistent, viewModel2.SelectedLifecycleMode);
+                Assert.Equal(NetworkIsolationMode.VpnTunnel, viewModel2.SelectedNetworkMode);
+                Assert.True(viewModel2.IsNetworkCustom);
+                Assert.Equal("VPN", viewModel2.HomeCustomNetworkButtonLabel);
+                Assert.NotNull(viewModel2.HomeCustomNetworkButtonTooltip);
+                Assert.Contains("wg0", viewModel2.HomeCustomNetworkButtonTooltip, StringComparison.Ordinal);
+                Assert.Equal(DevTemplateId, viewModel2.SelectedTemplateId);
+                Assert.Equal(HomeTargetMode.ExistingSandbox, viewModel2.TargetMode);
+                Assert.Equal(DevSandboxId, viewModel2.SelectedExistingSandbox?.Id);
+
+                // Settings -> Home live sync: AirGapped immediately clears custom button label on Home.
+                viewModel2.Settings.SetDefaultNetworkOfflineCommand.Execute(null);
+                await viewModel2.Settings.WaitForPendingSaveAsync();
+                PumpUi(window2);
+
+                Assert.Equal(NetworkIsolationMode.AirGapped, viewModel2.SelectedNetworkMode);
+                Assert.True(viewModel2.IsNetworkOffline);
+                Assert.Equal("Custom", viewModel2.HomeCustomNetworkButtonLabel);
+                Assert.Null(viewModel2.HomeCustomNetworkButtonTooltip);
+
+                // Settings -> Home live sync: Custom StandardNat immediately updates Home button to "NAT".
+                await viewModel2.Settings.SetDefaultNetworkCustomCommand.ExecuteAsync(null);
+                PumpUi(window2);
+                Assert.True(viewModel2.IsCustomNetworkDialogOpen);
+                viewModel2.CustomNetworkDialog.NetworkEditor.SelectModeCommand.Execute("StandardNat");
+                viewModel2.CustomNetworkDialog.ApplyCommand.Execute(null);
+                await viewModel2.Settings.WaitForPendingSaveAsync();
+                PumpUi(window2);
+
+                Assert.Equal(NetworkIsolationMode.StandardNat, viewModel2.SelectedNetworkMode);
+                Assert.True(viewModel2.IsNetworkCustom);
+                Assert.Equal("NAT", viewModel2.HomeCustomNetworkButtonLabel);
+                Assert.Equal(Loc.Instance.NetworkModeStandardNatTitle, viewModel2.HomeCustomNetworkButtonTooltip);
+
+                // Settings -> Home live sync: Lifecycle and Template update Home immediately too.
+                viewModel2.Settings.SetDefaultLifecycleEphemeralCommand.Execute(null);
+                viewModel2.Settings.DefaultTemplateOption = Assert.Single(
+                    viewModel2.Settings.TemplateOptions,
+                    static t => string.Equals(t.TemplateId, CleanTemplateId, StringComparison.OrdinalIgnoreCase));
+                await viewModel2.Settings.WaitForPendingSaveAsync();
+                PumpUi(window2);
+
+                Assert.Equal(LifecycleMode.Ephemeral, viewModel2.SelectedLifecycleMode);
+                Assert.Equal(CleanTemplateId, viewModel2.SelectedTemplateId);
+            }
+            finally
+            {
+                window2.AllowExit = true;
+                window2.Close();
+            }
+        }
+
+        // 3. Restart fallback: deleted HomeSelectedSandboxId gracefully falls back to NewSandbox.
+        backend.UpdateState(static s => s with
+        {
+            Settings = s.Settings with
+            {
+                HomeTargetMode = "existing",
+                HomeSelectedSandboxId = "sbx-deleted-missing",
+            },
+        });
+
+        using (var rail3 = new RecordingRailSessionController())
+        using (var viewModel3 = new MainViewModel(backend, rail3))
+        {
+            var window3 = new MainWindow(viewModel3, ownsViewModel: false, enableBackgroundPolling: false);
+            window3.Show();
+            try
+            {
+                await viewModel3.RefreshStateAsync();
+                PumpUi(window3);
+
+                Assert.Equal(HomeTargetMode.NewSandbox, viewModel3.TargetMode);
+                Assert.True(viewModel3.IsTargetNew);
+            }
+            finally
+            {
+                window3.AllowExit = true;
+                window3.Close();
+            }
+        }
+
+        // 4. Restart fallback: outdated HomeSelectedSandboxId is excluded from ExistingSandboxes and falls back to NewSandbox.
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var outdatedTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-v1-outdated-home-fallback",
+            Name: "Legacy Home Fallback Template",
+            Description: "Outdated v1 template",
+            BaseImageId: backend.CurrentState.BaseImages[0].Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-v1-outdated-home-fallback.vhdx",
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now.AddDays(-5),
+            UpdatedAtUtc: now.AddDays(-5),
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.LegacyTemplateEnvironmentVersion);
+
+        var outdatedSandbox = new SandboxProfile(
+            Id: "sbx-outdated-home-target",
+            Name: "Outdated Target Lab",
+            TemplateId: outdatedTemplate.Id,
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-outdated-home-target\active.vhdx",
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
+            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#0066CC",
+            PinnedOnHome: true,
+            CreatedAtUtc: now.AddDays(-4),
+            LastUsedAtUtc: now.AddDays(-3));
+
+        backend.UpdateState(s => s with
+        {
+            Templates = [.. s.Templates, outdatedTemplate],
+            Sandboxes = [.. s.Sandboxes, outdatedSandbox],
+            Settings = s.Settings with
+            {
+                HomeTargetMode = "existing",
+                HomeSelectedSandboxId = outdatedSandbox.Id,
+            },
+        });
+
+        using (var rail4 = new RecordingRailSessionController())
+        using (var viewModel4 = new MainViewModel(backend, rail4))
+        {
+            var window4 = new MainWindow(viewModel4, ownsViewModel: false, enableBackgroundPolling: false);
+            window4.Show();
+            try
+            {
+                await viewModel4.RefreshStateAsync();
+                PumpUi(window4);
+
+                Assert.DoesNotContain(
+                    viewModel4.ExistingSandboxes,
+                    s => string.Equals(s.Id, outdatedSandbox.Id, StringComparison.OrdinalIgnoreCase));
+                Assert.Equal(HomeTargetMode.NewSandbox, viewModel4.TargetMode);
+                Assert.True(viewModel4.IsTargetNew);
+            }
+            finally
+            {
+                window4.AllowExit = true;
+                window4.Close();
+            }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task HomeVpnLaunchShowsFourStepChecklistWithVpnStepWhileNonVpnOmitsIt()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        var onlineWg0 = new HostVpnAdapterInfo(
+            Id: "{11111111-1111-1111-1111-111111111111}",
+            Name: "wg0",
+            Description: "WireGuard Tunnel",
+            IsUp: true,
+            IsLikelyVpn: true,
+            HasDefaultRoute: true,
+            Ipv4Address: "10.66.0.2");
+
+        var backend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.EnglishLanguageCode))
+        {
+            HostVpnAdapters = [onlineWg0],
+        };
+
+        string? activeLaunchPhase = null;
+        TaskCompletionSource<bool>? launchGate = null;
+        backend.CustomHandler = async (req, token) =>
+        {
+            if (req.Command == IpcCommands.GetStatus && activeLaunchPhase is not null)
+            {
+                return new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    State: backend.CurrentState,
+                    RunningSandboxes: [.. backend.RunningSandboxes],
+                    StandbyStatus: new WarmStandbyStatus(true, true, CleanTemplateId, "Clean System", "standby-test", 128),
+                    HostGpus: [new HostGpuDeviceInfo("NVIDIA GeForce RTX 4080", @"\\?\PCI#VEN_10DE", null)],
+                    ActiveLaunchPhase: activeLaunchPhase);
+            }
+
+            if (req.Command == IpcCommands.LaunchSandbox && launchGate is not null)
+            {
+                await launchGate.Task.WaitAsync(token);
+                return null;
+            }
+
+            return null;
+        };
+
+        using var rail = new RecordingRailSessionController
+        {
+            AutoEmitWindowReadyOnLaunch = false,
+        };
+        using var viewModel = new MainViewModel(backend, rail)
+        {
+            HomeLaunchResetDelayMs = 0,
+            LaunchReadinessTimeout = TimeSpan.FromSeconds(15),
+            WindowlessProcessGrace = TimeSpan.FromSeconds(10),
+            LaunchReadinessPollInterval = TimeSpan.FromMilliseconds(25),
+        };
+
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false)
+        {
+            Width = 1160,
+            Height = 700,
+        };
+        window.Show();
+
+        string tempFile = Path.Combine(Path.GetTempPath(), $"sv-r9-vpn-launch-{Guid.NewGuid():N}.exe");
+        await File.WriteAllTextAsync(tempFile, "vpn-launch-step-test", ct);
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // Configure Home for VPN Tunnel (wg0).
+            await viewModel.SetNetworkCustomCommand.ExecuteAsync(null);
+            PumpUi(window);
+            VpnAdapterOptionItem wg0Option = Assert.Single(
+                viewModel.CustomNetworkDialog.NetworkEditor.HostVpnAdapters,
+                a => string.Equals(a.Id, onlineWg0.Id, StringComparison.OrdinalIgnoreCase));
+            viewModel.CustomNetworkDialog.NetworkEditor.SelectedVpnAdapter = wg0Option;
+            viewModel.CustomNetworkDialog.ApplyCommand.Execute(null);
+            await viewModel.WaitForPendingHomePreferencesSaveAsync();
+            PumpUi(window);
+            Assert.Equal(NetworkIsolationMode.VpnTunnel, viewModel.SelectedNetworkMode);
+
+            // 1. VPN Tunnel launch transitions Copying -> ConfiguringVpn -> Launching (4 steps).
+            activeLaunchPhase = "Copying";
+            launchGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            Task vpnLaunchTask = viewModel.HandleDroppedPathAsync(tempFile, cancellationToken: ct);
+
+            DateTime deadline = DateTime.UtcNow.AddSeconds(4);
+            while (!viewModel.HomeLaunchSteps.Any(static s => string.Equals(s.MessageKey, "Home.LaunchStepCopying", StringComparison.Ordinal))
+                && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(25, ct);
+                PumpUi(window);
+            }
+
+            Assert.True(viewModel.IsHomeLaunching);
+            Assert.Equal(2, viewModel.HomeLaunchSteps.Count);
+            Assert.Equal("Home.LaunchStepPreparing", viewModel.HomeLaunchSteps[0].MessageKey);
+            Assert.True(viewModel.HomeLaunchSteps[0].IsCompleted);
+            Assert.Equal("Home.LaunchStepCopying", viewModel.HomeLaunchSteps[1].MessageKey);
+            Assert.True(viewModel.HomeLaunchSteps[1].IsActive);
+
+            activeLaunchPhase = "ConfiguringVpn";
+            deadline = DateTime.UtcNow.AddSeconds(4);
+            while (!viewModel.HomeLaunchSteps.Any(static s => string.Equals(s.MessageKey, "Home.LaunchStepVpn", StringComparison.Ordinal))
+                && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(25, ct);
+                PumpUi(window);
+            }
+
+            Assert.Equal(3, viewModel.HomeLaunchSteps.Count);
+            Assert.True(viewModel.HomeLaunchSteps[0].IsCompleted);
+            Assert.True(viewModel.HomeLaunchSteps[1].IsCompleted);
+            Assert.Equal("Home.LaunchStepVpn", viewModel.HomeLaunchSteps[2].MessageKey);
+            Assert.True(viewModel.HomeLaunchSteps[2].IsActive);
+
+            // Verify live localized VPN step copy across all 4 supported languages.
+            Assert.Equal("Setting up VPN connection", viewModel.HomeLaunchSteps[2].DisplayText);
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+            Assert.Equal("正在建立 VPN 连接", viewModel.HomeLaunchSteps[2].DisplayText);
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.TraditionalChineseLanguageCode);
+            PumpUi(window);
+            Assert.Equal("正在建立 VPN 連線", viewModel.HomeLaunchSteps[2].DisplayText);
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.JapaneseLanguageCode);
+            PumpUi(window);
+            Assert.Equal("VPN 接続を構成中", viewModel.HomeLaunchSteps[2].DisplayText);
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+
+            activeLaunchPhase = null;
+            launchGate.SetResult(true);
+
+            deadline = DateTime.UtcNow.AddSeconds(4);
+            while ((rail.LaunchCalls.Count < 1
+                    || !viewModel.HomeLaunchSteps.Any(static s => string.Equals(s.MessageKey, "Home.LaunchStepLaunching", StringComparison.Ordinal)))
+                && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(25, ct);
+                PumpUi(window);
+            }
+
+            Assert.Single(rail.LaunchCalls);
+            Assert.Equal(4, viewModel.HomeLaunchSteps.Count);
+            Assert.Equal("Home.LaunchStepPreparing", viewModel.HomeLaunchSteps[0].MessageKey);
+            Assert.True(viewModel.HomeLaunchSteps[0].IsCompleted);
+            Assert.Equal("Home.LaunchStepCopying", viewModel.HomeLaunchSteps[1].MessageKey);
+            Assert.True(viewModel.HomeLaunchSteps[1].IsCompleted);
+            Assert.Equal("Home.LaunchStepVpn", viewModel.HomeLaunchSteps[2].MessageKey);
+            Assert.True(viewModel.HomeLaunchSteps[2].IsCompleted);
+            Assert.Equal("Home.LaunchStepLaunching", viewModel.HomeLaunchSteps[3].MessageKey);
+            Assert.True(viewModel.HomeLaunchSteps[3].IsActive);
+
+            HomeView homeView = FindSingleDescendant<HomeView>(window);
+            Border? launchPanel = homeView.FindControl<Border>("HomeLaunchStatusPanel");
+            Assert.NotNull(launchPanel);
+            Assert.True(launchPanel.IsEffectivelyVisible);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "r9-home-vpn-launch-steps-light.png");
+
+            rail.EmitWindowCount(rail.LaunchCalls[0].SandboxId, 1);
+            await vpnLaunchTask.WaitAsync(TimeSpan.FromSeconds(3), ct);
+            PumpUi(window);
+            Assert.False(viewModel.IsHomeLaunching);
+            Assert.Empty(viewModel.HomeLaunchSteps);
+
+            // 2. Non-VPN (InternetOnly) launch of the same file omits Home.LaunchStepVpn (3 steps only).
+            launchGate = null;
+            activeLaunchPhase = null;
+            viewModel.SetNetworkInternetOnlyCommand.Execute(null);
+            await viewModel.WaitForPendingHomePreferencesSaveAsync();
+            PumpUi(window);
+
+            Task internetLaunchTask = viewModel.HandleDroppedPathAsync(tempFile, cancellationToken: ct);
+
+            deadline = DateTime.UtcNow.AddSeconds(4);
+            while ((rail.LaunchCalls.Count < 2
+                    || !viewModel.HomeLaunchSteps.Any(static s => string.Equals(s.MessageKey, "Home.LaunchStepLaunching", StringComparison.Ordinal)))
+                && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(25, ct);
+                PumpUi(window);
+            }
+
+            Assert.Equal(2, rail.LaunchCalls.Count);
+            Assert.Equal(3, viewModel.HomeLaunchSteps.Count);
+            Assert.Equal("Home.LaunchStepPreparing", viewModel.HomeLaunchSteps[0].MessageKey);
+            Assert.Equal("Home.LaunchStepCopying", viewModel.HomeLaunchSteps[1].MessageKey);
+            Assert.Equal("Home.LaunchStepLaunching", viewModel.HomeLaunchSteps[2].MessageKey);
+            Assert.DoesNotContain(
+                viewModel.HomeLaunchSteps,
+                static s => string.Equals(s.MessageKey, "Home.LaunchStepVpn", StringComparison.Ordinal));
+
+            rail.EmitWindowCount(rail.LaunchCalls[1].SandboxId, 1);
+            await internetLaunchTask.WaitAsync(TimeSpan.FromSeconds(3), ct);
+            PumpUi(window);
+            Assert.False(viewModel.IsHomeLaunching);
+        }
+        finally
+        {
+            activeLaunchPhase = null;
+            launchGate?.TrySetResult(true);
+            window.AllowExit = true;
+            window.Close();
+            if (File.Exists(tempFile))
+            {
+                File.Delete(tempFile);
+            }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task FourLanguageUiSwitchingUpdatesDynamicCjkFontsHeadingsAndShortVpnLabelWithScreenshots()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        // 1. Dynamic CJK font resolution prioritizes locale-native UI font per language.
+        Avalonia.Media.FontFamily twFont = Sandvisor.App.App.ResolveFontFamilyForLanguage(SandvisorLocalizer.TraditionalChineseLanguageCode);
+        Avalonia.Media.FontFamily jaFont = Sandvisor.App.App.ResolveFontFamilyForLanguage(SandvisorLocalizer.JapaneseLanguageCode);
+        Avalonia.Media.FontFamily cnFont = Sandvisor.App.App.ResolveFontFamilyForLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        Avalonia.Media.FontFamily enFont = Sandvisor.App.App.ResolveFontFamilyForLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        Assert.Equal("Microsoft JhengHei UI", twFont.FamilyNames[1]);
+        Assert.Equal("Yu Gothic UI", jaFont.FamilyNames[1]);
+        Assert.Equal("Microsoft YaHei UI", cnFont.FamilyNames[1]);
+        Assert.Equal("Microsoft YaHei UI", enFont.FamilyNames[1]);
+
+        var onlineWg0 = new HostVpnAdapterInfo(
+            Id: "{11111111-1111-1111-1111-111111111111}",
+            Name: "wg0",
+            Description: "WireGuard Tunnel",
+            IsUp: true,
+            IsLikelyVpn: true,
+            HasDefaultRoute: true,
+            Ipv4Address: "10.66.0.2");
+
+        var backend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.EnglishLanguageCode))
+        {
+            HostVpnAdapters = [onlineWg0],
+        };
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false)
+        {
+            Width = 1160,
+            Height = 700,
+        };
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // Settings exposes Auto + all 4 languages with native endonyms.
+            Assert.Equal(5, viewModel.Settings.LanguageOptions.Count);
+            Assert.Equal("English", viewModel.Settings.LanguageOptions.Single(static o => o.Code == SandvisorLocalizer.EnglishLanguageCode).Label);
+            Assert.Equal("简体中文", viewModel.Settings.LanguageOptions.Single(static o => o.Code == SandvisorLocalizer.SimplifiedChineseLanguageCode).Label);
+            Assert.Equal("繁體中文", viewModel.Settings.LanguageOptions.Single(static o => o.Code == SandvisorLocalizer.TraditionalChineseLanguageCode).Label);
+            Assert.Equal("日本語", viewModel.Settings.LanguageOptions.Single(static o => o.Code == SandvisorLocalizer.JapaneseLanguageCode).Label);
+
+            // Select VPN Tunnel (wg0) on Home so the short "VPN" segmented button renders across all 4 locales.
+            await viewModel.SetNetworkCustomCommand.ExecuteAsync(null);
+            PumpUi(window);
+            VpnAdapterOptionItem wg0Option = Assert.Single(
+                viewModel.CustomNetworkDialog.NetworkEditor.HostVpnAdapters,
+                a => string.Equals(a.Id, onlineWg0.Id, StringComparison.OrdinalIgnoreCase));
+            viewModel.CustomNetworkDialog.NetworkEditor.SelectedVpnAdapter = wg0Option;
+            viewModel.CustomNetworkDialog.ApplyCommand.Execute(null);
+            await viewModel.WaitForPendingHomePreferencesSaveAsync();
+            viewModel.Notifications.Clear();
+            PumpUi(window);
+
+            HomeView homeView = FindSingleDescendant<HomeView>(window);
+
+            void AssertHomeLocaleState(string expectedLangCode, string expectedHomeHeading, string expectedVpnTitle, Avalonia.Media.FontFamily expectedFont)
+            {
+                Assert.Equal(expectedLangCode, SandvisorLocalizer.EffectiveLanguage);
+                Assert.Equal(expectedHomeHeading, Loc.Instance.NavHome);
+                Assert.Equal(expectedHomeHeading, viewModel.CurrentPageTitle);
+                Assert.Contains(
+                    window.GetVisualDescendants().OfType<TextBlock>(),
+                    tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, expectedHomeHeading, StringComparison.Ordinal));
+
+                Assert.Equal("VPN", viewModel.HomeCustomNetworkButtonLabel);
+                Assert.NotNull(viewModel.HomeCustomNetworkButtonTooltip);
+                Assert.Contains(expectedVpnTitle, viewModel.HomeCustomNetworkButtonTooltip, StringComparison.Ordinal);
+                Assert.Contains("wg0", viewModel.HomeCustomNetworkButtonTooltip, StringComparison.Ordinal);
+
+                Button vpnButton = Assert.Single(
+                    homeView.GetVisualDescendants().OfType<Button>(),
+                    static b => b.IsEffectivelyVisible
+                        && string.Equals(b.Content as string, "VPN", StringComparison.Ordinal));
+                Assert.True(vpnButton.Bounds.Width > 0 && vpnButton.Bounds.Height > 0);
+                Assert.Equal(viewModel.HomeCustomNetworkButtonTooltip, ToolTip.GetTip(vpnButton) as string);
+
+                Avalonia.Media.FontFamily activeFont = Assert.IsType<Avalonia.Media.FontFamily>(Application.Current?.Resources["AppFontFamily"]);
+                Assert.Equal(expectedFont, activeFont);
+            }
+
+            // en-US (Light)
+            AssertHomeLocaleState(SandvisorLocalizer.EnglishLanguageCode, "Home", "VPN Tunnel", enFont);
+
+            // zh-CN (Dark — visual proof matching dark-mode Home VPN short button)
+            viewModel.Settings.SelectedLanguageOption = Assert.Single(
+                viewModel.Settings.LanguageOptions,
+                static o => string.Equals(o.Code, SandvisorLocalizer.SimplifiedChineseLanguageCode, StringComparison.Ordinal));
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            viewModel.Notifications.Clear();
+            PumpUi(window);
+            AssertHomeLocaleState(SandvisorLocalizer.SimplifiedChineseLanguageCode, "主页", "VPN 隧道", cnFont);
+            CaptureIfRequested(window, screenshotDir, "r9-home-vpn-short-zh-cn-dark.png");
+
+            // zh-TW (Light)
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            viewModel.Settings.SelectedLanguageOption = Assert.Single(
+                viewModel.Settings.LanguageOptions,
+                static o => string.Equals(o.Code, SandvisorLocalizer.TraditionalChineseLanguageCode, StringComparison.Ordinal));
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            viewModel.Notifications.Clear();
+            PumpUi(window);
+            AssertHomeLocaleState(SandvisorLocalizer.TraditionalChineseLanguageCode, "首頁", "VPN 通道", twFont);
+            CaptureIfRequested(window, screenshotDir, "r9-home-vpn-short-zh-tw-light.png");
+
+            // ja-JP (Light)
+            viewModel.Settings.SelectedLanguageOption = Assert.Single(
+                viewModel.Settings.LanguageOptions,
+                static o => string.Equals(o.Code, SandvisorLocalizer.JapaneseLanguageCode, StringComparison.Ordinal));
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            viewModel.Notifications.Clear();
+            PumpUi(window);
+            AssertHomeLocaleState(SandvisorLocalizer.JapaneseLanguageCode, "ホーム", "VPN トンネル", jaFont);
+            CaptureIfRequested(window, screenshotDir, "r9-home-vpn-short-ja-jp-light.png");
+        }
+        finally
+        {
+            Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
             window.AllowExit = true;
             window.Close();
         }

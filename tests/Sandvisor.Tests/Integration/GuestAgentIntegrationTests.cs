@@ -3367,6 +3367,95 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         Assert.Equal(string.Empty, GuestDiagnosticRingBuffer.ReadRailExecLogTail());
     }
 
+    [Fact]
+    public void GuestProfileInitializerExtractsUserProfileNamesAndResolvesLocalUserSidsReadOnly()
+    {
+        // 1. Valid user profile paths (standard, quoted, extended \\?\, forward slashes, and normalized .. segments).
+        Assert.Equal("admin", GuestProfileInitializer.TryExtractUserProfileNameFromPath(@"C:\Users\admin\Desktop\tool.exe"));
+        Assert.Equal("alice", GuestProfileInitializer.TryExtractUserProfileNameFromPath("\"C:\\Users\\alice\\Downloads\\pkg.msix\""));
+        Assert.Equal("admin", GuestProfileInitializer.TryExtractUserProfileNameFromPath(@"\\?\C:\Users\admin\Desktop\a.txt"));
+        Assert.Equal("alice", GuestProfileInitializer.TryExtractUserProfileNameFromPath("C:/Users/alice/Downloads/report.pdf"));
+        Assert.Equal("admin", GuestProfileInitializer.TryExtractUserProfileNameFromPath(@"C:\Users\Public\..\admin\Desktop\tool.exe"));
+
+        // 2. Built-in non-user folders, traversal into built-in folders, non-Users paths, relative paths, and UNC paths return null.
+        Assert.Null(GuestProfileInitializer.TryExtractUserProfileNameFromPath(@"C:\Users\Public\Desktop\a.exe"));
+        Assert.Null(GuestProfileInitializer.TryExtractUserProfileNameFromPath(@"C:\Users\Default\NTUSER.DAT"));
+        Assert.Null(GuestProfileInitializer.TryExtractUserProfileNameFromPath(@"C:\Users\Default User\Desktop\a.txt"));
+        Assert.Null(GuestProfileInitializer.TryExtractUserProfileNameFromPath(@"C:\Users\All Users\Documents\a.txt"));
+        Assert.Null(GuestProfileInitializer.TryExtractUserProfileNameFromPath(@"C:\Users\admin\Desktop\..\..\Public\Desktop\a.exe"));
+        Assert.Null(GuestProfileInitializer.TryExtractUserProfileNameFromPath(@"C:\Shared\a.exe"));
+        Assert.Null(GuestProfileInitializer.TryExtractUserProfileNameFromPath(@"Users\admin\Desktop\a.exe"));
+        Assert.Null(GuestProfileInitializer.TryExtractUserProfileNameFromPath(@"\\server\share\Users\admin\Desktop\a.exe"));
+        Assert.Null(GuestProfileInitializer.TryExtractUserProfileNameFromPath(string.Empty));
+        Assert.Null(GuestProfileInitializer.TryExtractUserProfileNameFromPath(null));
+
+        // 3. Read-only LookupAccountNameW + ConvertSidToStringSidW verification against a real Windows account
+        //    (NEVER invoke CreateProfile or EnsureUserProfileInitializedBestEffort on the host machine).
+        using WindowsIdentity currentIdentity = WindowsIdentity.GetCurrent();
+        string? expectedCurrentSid = currentIdentity.User?.Value;
+
+        string[] candidateAccounts =
+        [
+            Environment.UserName,
+            currentIdentity.Name,
+            "Administrator",
+            "Guest",
+        ];
+
+        string? resolvedAccount = null;
+        string? resolvedSid = null;
+        int resolvedError = -1;
+        for (int i = 0; i < candidateAccounts.Length; i++)
+        {
+            string account = candidateAccounts[i];
+            if (string.IsNullOrWhiteSpace(account))
+            {
+                continue;
+            }
+
+            if (GuestProfileInitializer.TryLookupLocalUserSid(account, out string? sid, out int win32Error))
+            {
+                resolvedAccount = account;
+                resolvedSid = sid;
+                resolvedError = win32Error;
+                break;
+            }
+        }
+
+        Assert.NotNull(resolvedAccount);
+        Assert.Equal(0, resolvedError);
+        Assert.NotNull(resolvedSid);
+        Assert.StartsWith("S-1-5-", resolvedSid, StringComparison.Ordinal);
+
+        if (string.Equals(resolvedAccount, Environment.UserName, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(expectedCurrentSid)
+            && expectedCurrentSid.StartsWith("S-1-5-21-", StringComparison.Ordinal))
+        {
+            Assert.Equal(expectedCurrentSid, resolvedSid, StringComparer.OrdinalIgnoreCase);
+        }
+
+        // Well-known non-user group ("Everyone" / localized WorldSid) must be rejected by the SidTypeUser check.
+        string worldGroupName = new SecurityIdentifier(WellKnownSidType.WorldSid, domainSid: null)
+            .Translate(typeof(NTAccount))
+            .Value;
+        bool groupLookup = GuestProfileInitializer.TryLookupLocalUserSid(worldGroupName, out string? groupSid, out _);
+        Assert.False(groupLookup);
+        Assert.Null(groupSid);
+
+        // Non-existent user fails cleanly without throwing and returns a non-zero Win32 error.
+        string missingUser = $"sandvisor_missing_user_{Guid.NewGuid():N}";
+        bool missingLookup = GuestProfileInitializer.TryLookupLocalUserSid(missingUser, out string? missingSid, out int missingError);
+        Assert.False(missingLookup);
+        Assert.Null(missingSid);
+        Assert.NotEqual(0, missingError);
+
+        // Blank username fails cleanly without invoking native lookup.
+        bool blankLookup = GuestProfileInitializer.TryLookupLocalUserSid("   ", out string? blankSid, out int blankError);
+        Assert.False(blankLookup);
+        Assert.Null(blankSid);
+        Assert.Equal(0, blankError);
+    }
+
     public ValueTask DisposeAsync()
     {
         if (Directory.Exists(_tempRoot))

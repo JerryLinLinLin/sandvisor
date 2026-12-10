@@ -1,7 +1,6 @@
 {
-  "Language.ShortLabel": "中文",
-  "Language.SwitchToTooltip": "切换为简体中文",
   "Window.Title": "Sandvisor 安装程序",
+  "Tooltip.LanguageSwitch": "切换语言",
   "Tooltip.ThemeSwitch": "切换浅色/深色主题",
   "Tooltip.Close": "关闭",
   "Tooltip.BrowseFolder": "选择安装目录",

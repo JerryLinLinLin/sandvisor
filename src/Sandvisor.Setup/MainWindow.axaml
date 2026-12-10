@@ -128,10 +128,53 @@
                       Spacing="4"
                       Margin="0,0,10,0"
                       VerticalAlignment="Center">
-            <Button Classes="HeaderText"
-                    Content="{Binding Loc.LanguageSwitchLabel}"
-                    ToolTip.Tip="{Binding Loc.LanguageSwitchTooltip}"
-                    Command="{Binding ToggleLanguageCommand}" />
+            <Button x:Name="LanguageMenuButton"
+                    Classes="HeaderIcon"
+                    ToolTip.Tip="{Binding Loc.LanguageMenuTooltip}">
+              <Viewbox Width="15" Height="15">
+                <Canvas Width="24" Height="24">
+                  <Path Data="M5,8 L11,14 M4,14 L10,8 L12,5 M2,5 H14 M7,2 H8 M22,22 L17,12 L12,22 M14,18 H20"
+                        Stroke="{Binding Foreground, RelativeSource={RelativeSource FindAncestor, AncestorType=Button}}"
+                        StrokeThickness="1.8"
+                        StrokeLineCap="Round"
+                        StrokeJoin="Round" />
+                </Canvas>
+              </Viewbox>
+              <Button.Flyout>
+                <Flyout Placement="BottomEdgeAlignedRight"
+                        VerticalOffset="4">
+                  <ItemsControl ItemsSource="{Binding LanguageOptions}"
+                                MinWidth="136">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="vm:SetupLanguageItemViewModel">
+                        <Button Classes="LangMenuItem"
+                                Classes.Selected="{Binding IsSelected}"
+                                Click="OnLanguageMenuItemClick">
+                          <Grid ColumnDefinitions="*,14,14">
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding DisplayName}"
+                                       VerticalAlignment="Center" />
+                            <Viewbox Grid.Column="2"
+                                     Width="13"
+                                     Height="13"
+                                     VerticalAlignment="Center"
+                                     IsVisible="{Binding IsSelected}">
+                              <Canvas Width="24" Height="24">
+                                <Path Data="M5,13 L9.5,17.5 L19,7"
+                                      Stroke="{DynamicResource AccentText}"
+                                      StrokeThickness="2.2"
+                                      StrokeLineCap="Round"
+                                      StrokeJoin="Round" />
+                              </Canvas>
+                            </Viewbox>
+                          </Grid>
+                        </Button>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </Flyout>
+              </Button.Flyout>
+            </Button>
 
             <Button Classes="HeaderIcon"
                     ToolTip.Tip="{Binding Loc.ThemeSwitchTooltip}"
