@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
+using Avalonia.Media;
 using Avalonia.Platform;
 using Avalonia.Styling;
 using Avalonia.Threading;
@@ -9,6 +10,7 @@ using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
 using Sandvisor.App.ViewModels;
 using Sandvisor.App.Views;
+using Sandvisor.Core.Localization;
 
 namespace Sandvisor.App;
 
@@ -21,6 +23,13 @@ public enum AppThemeMode
 
 public sealed partial class App : Application, IDisposable
 {
+    private static readonly FontFamily s_defaultFontFamily = new(
+        "avares://Avalonia.Fonts.Inter/Assets#Inter, Microsoft YaHei UI, Microsoft JhengHei UI, Yu Gothic UI, Segoe UI");
+    private static readonly FontFamily s_traditionalChineseFontFamily = new(
+        "avares://Avalonia.Fonts.Inter/Assets#Inter, Microsoft JhengHei UI, Microsoft YaHei UI, Segoe UI");
+    private static readonly FontFamily s_japaneseFontFamily = new(
+        "avares://Avalonia.Fonts.Inter/Assets#Inter, Yu Gothic UI, Meiryo UI, Segoe UI");
+
     private static SingleInstanceActivationServer? s_activationServer;
 
     private readonly ISandvisorBackendClient? _injectedBackend;
@@ -32,6 +41,7 @@ public sealed partial class App : Application, IDisposable
     private Win32TrayIcon? _trayIcon;
     private TrayMenuWindow? _trayMenuWindow;
     private bool _activationHandlerAttached;
+    private bool _languageHandlerAttached;
 
     public static Func<ISandvisorBackendClient>? BackendClientFactory { get; set; }
 
@@ -91,9 +101,55 @@ public sealed partial class App : Application, IDisposable
         }
     }
 
+    public static void ApplyLocaleFontFamily()
+    {
+        if (Current is not App app)
+        {
+            return;
+        }
+
+        FontFamily target = ResolveFontFamilyForLanguage(SandvisorLocalizer.EffectiveLanguage);
+
+        void Apply()
+        {
+            app.Resources["AppFontFamily"] = target;
+        }
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            Apply();
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(Apply);
+        }
+    }
+
+    internal static FontFamily ResolveFontFamilyForLanguage(string? languageCode)
+    {
+        if (string.Equals(languageCode, SandvisorLocalizer.TraditionalChineseLanguageCode, StringComparison.OrdinalIgnoreCase))
+        {
+            return s_traditionalChineseFontFamily;
+        }
+
+        if (string.Equals(languageCode, SandvisorLocalizer.JapaneseLanguageCode, StringComparison.OrdinalIgnoreCase))
+        {
+            return s_japaneseFontFamily;
+        }
+
+        return s_defaultFontFamily;
+    }
+
     public override void Initialize()
     {
         AvaloniaXamlLoader.Load(this);
+        ApplyLocaleFontFamily();
+
+        if (!_languageHandlerAttached)
+        {
+            _languageHandlerAttached = true;
+            SandvisorLocalizer.LanguageChanged += OnLocalizerLanguageChanged;
+        }
     }
 
     public override void OnFrameworkInitializationCompleted()
@@ -147,6 +203,12 @@ public sealed partial class App : Application, IDisposable
             {
                 mainViewModel.RequestRestoreWindow -= OnRequestRestoreWindow;
 
+                if (_languageHandlerAttached)
+                {
+                    _languageHandlerAttached = false;
+                    SandvisorLocalizer.LanguageChanged -= OnLocalizerLanguageChanged;
+                }
+
                 if (s_activationServer is not null && _activationHandlerAttached)
                 {
                     _activationHandlerAttached = false;
@@ -172,7 +234,18 @@ public sealed partial class App : Application, IDisposable
 
     public void Dispose()
     {
+        if (_languageHandlerAttached)
+        {
+            _languageHandlerAttached = false;
+            SandvisorLocalizer.LanguageChanged -= OnLocalizerLanguageChanged;
+        }
+
         DisposeTrayIcon();
+    }
+
+    private static void OnLocalizerLanguageChanged()
+    {
+        ApplyLocaleFontFamily();
     }
 
     internal static bool ShouldStartSilentlyInTray(IReadOnlyList<string> args)

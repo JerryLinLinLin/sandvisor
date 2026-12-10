@@ -171,7 +171,8 @@
                 <Button Classes="SegBtn"
                         Classes.Active="{Binding IsDefaultNetNat}"
                         Command="{Binding SetDefaultNetworkCustomCommand}"
-                        Content="{Binding DefaultCustomNetworkButtonLabel}" />
+                        Content="{Binding DefaultCustomNetworkButtonLabel}"
+                        ToolTip.Tip="{Binding DefaultCustomNetworkButtonTooltip}" />
               </StackPanel>
             </Border>
           </Grid>
@@ -422,7 +423,8 @@
                 <Button Classes="SegBtn"
                         Classes.Active="{Binding IsTemplateNetNat}"
                         Command="{Binding SetTemplateNetworkCustomCommand}"
-                        Content="{Binding TemplateCustomNetworkButtonLabel}" />
+                        Content="{Binding TemplateCustomNetworkButtonLabel}"
+                        ToolTip.Tip="{Binding TemplateCustomNetworkButtonTooltip}" />
               </StackPanel>
             </Border>
           </Grid>

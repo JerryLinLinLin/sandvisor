@@ -34,6 +34,8 @@ public static partial class SandvisorLocalizer
     public const string AutoLanguageCode = "auto";
     public const string EnglishLanguageCode = "en-US";
     public const string SimplifiedChineseLanguageCode = "zh-CN";
+    public const string TraditionalChineseLanguageCode = "zh-TW";
+    public const string JapaneseLanguageCode = "ja-JP";
 
     private const int MaxFallbackChainDepth = 4;
 
@@ -41,6 +43,8 @@ public static partial class SandvisorLocalizer
     [
         new LanguageDescriptor(EnglishLanguageCode, "English", ["en"], EnglishLanguageCode),
         new LanguageDescriptor(SimplifiedChineseLanguageCode, "简体中文", ["zh-Hans", "zh-CN", "zh-SG"], EnglishLanguageCode),
+        new LanguageDescriptor(TraditionalChineseLanguageCode, "繁體中文", ["zh-Hant", "zh-TW", "zh-HK", "zh-MO"], EnglishLanguageCode),
+        new LanguageDescriptor(JapaneseLanguageCode, "日本語", ["ja"], EnglishLanguageCode),
     ];
 
     private static readonly FrozenDictionary<string, FrozenDictionary<string, string>> s_catalogs =

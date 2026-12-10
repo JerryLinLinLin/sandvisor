@@ -152,7 +152,8 @@
                             Classes="SegBtn"
                             Classes.Active="{Binding IsNetworkCustom}"
                             Command="{Binding SetNetworkCustomCommand}"
-                            Content="{Binding HomeCustomNetworkButtonLabel}" />
+                            Content="{Binding HomeCustomNetworkButtonLabel}"
+                            ToolTip.Tip="{Binding HomeCustomNetworkButtonTooltip}" />
                   </Grid>
                 </Border>
               </StackPanel>

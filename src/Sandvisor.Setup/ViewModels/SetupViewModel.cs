@@ -25,6 +25,18 @@ public sealed partial class SetupViewModel : ObservableObject
         Loc = new SetupLoc(options.InitialLanguage);
         Loc.PropertyChanged += OnLocalizationChanged;
 
+        LanguageOptions = new ObservableCollection<SetupLanguageItemViewModel>();
+        for (int i = 0; i < SetupLoc.SupportedLanguages.Count; i++)
+        {
+            SetupLanguageOption option = SetupLoc.SupportedLanguages[i];
+            LanguageOptions.Add(new SetupLanguageItemViewModel(
+                option.Code,
+                option.DisplayName,
+                string.Equals(option.Code, Loc.CurrentLanguageCode, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        App.ApplyLocaleFontFamily(Loc.CurrentLanguageCode);
+
         _existingInstall = InstallerEngine.DetectExistingInstallation();
         _launchedDirectlyInUninstallMode = options.Uninstall;
 
@@ -52,6 +64,8 @@ public sealed partial class SetupViewModel : ObservableObject
     public event Action? RequestCloseWindow;
 
     public SetupLoc Loc { get; }
+
+    public ObservableCollection<SetupLanguageItemViewModel> LanguageOptions { get; }
 
     public ObservableCollection<PrerequisiteItemViewModel> RequiredPrerequisiteItems { get; }
 
@@ -211,9 +225,14 @@ public sealed partial class SetupViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void ToggleLanguage()
+    private void SelectLanguage(string? languageCode)
     {
-        Loc.CycleLanguage();
+        if (string.IsNullOrWhiteSpace(languageCode))
+        {
+            return;
+        }
+
+        Loc.SetLanguage(languageCode);
     }
 
     [RelayCommand]
@@ -537,6 +556,16 @@ public sealed partial class SetupViewModel : ObservableObject
 
     private void OnLocalizationChanged(object? sender, PropertyChangedEventArgs e)
     {
+        for (int i = 0; i < LanguageOptions.Count; i++)
+        {
+            LanguageOptions[i].IsSelected = string.Equals(
+                LanguageOptions[i].Code,
+                Loc.CurrentLanguageCode,
+                StringComparison.OrdinalIgnoreCase);
+        }
+
+        App.ApplyLocaleFontFamily(Loc.CurrentLanguageCode);
+
         for (int i = 0; i < RequiredPrerequisiteItems.Count; i++)
         {
             RequiredPrerequisiteItems[i].RefreshLocalization();

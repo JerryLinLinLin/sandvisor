@@ -1445,16 +1445,35 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.Contains("does-not-exist.txt", missingAdditionalResp.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
 
         // 2. ResolveGuestDropFolder honors DefaultDropLocation ("downloads" vs "desktop", defaulting to desktop)
-        //    using Windows Public folders so GuestAgent never pre-creates C:\Users\<user> before first RDP logon.
+        //    under the guest user's profile folder (defaulting to "admin"), supports custom guest usernames,
+        //    and safely falls back to "admin" when the username is blank or contains invalid path characters.
         Assert.Equal(
-            @"C:\Users\Public\Downloads",
+            @"C:\Users\admin\Downloads",
             SandboxRuntimeCoordinator.ResolveGuestDropFolder("downloads"));
         Assert.Equal(
-            @"C:\Users\Public\Desktop",
+            @"C:\Users\admin\Desktop",
             SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop"));
         Assert.Equal(
-            @"C:\Users\Public\Desktop",
+            @"C:\Users\admin\Desktop",
             SandboxRuntimeCoordinator.ResolveGuestDropFolder(null));
+        Assert.Equal(
+            @"C:\Users\customuser\Desktop",
+            SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop", "customuser"));
+        Assert.Equal(
+            @"C:\Users\customuser\Downloads",
+            SandboxRuntimeCoordinator.ResolveGuestDropFolder("downloads", "  customuser  "));
+        Assert.Equal(
+            @"C:\Users\admin\Desktop",
+            SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop", ".."));
+        Assert.Equal(
+            @"C:\Users\admin\Desktop",
+            SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop", "."));
+        Assert.Equal(
+            @"C:\Users\admin\Downloads",
+            SandboxRuntimeCoordinator.ResolveGuestDropFolder("downloads", @"bad\user"));
+        Assert.Equal(
+            @"C:\Users\admin\Desktop",
+            SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop", "   "));
 
         // 3. PlanDeliveryAndLaunch stages colliding files and mounts colliding folders into the drop folder,
         //    then launches explorer.exe targeting the drop folder.
@@ -1539,7 +1558,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.Equal(desktopDrop, fileOnlyDescriptor.WorkingDirectory);
 
         // 5. Strict per-sandbox copy isolation: EVERY single dropped file (.txt, .exe, .msix, .iso, .zip)
-        //    is copied directly into guestDropFolder (e.g. C:\Users\Public\Desktop) and NEVER mounts its host parent
+        //    is copied directly into guestDropFolder (e.g. C:\Users\admin\Desktop) and NEVER mounts its host parent
         //    directory via Plan 9, while dropping an explicit directory mounts ONLY that exact directory read-only
         //    inside guestDropFolder, and extra shares default to C:\Shared\<AccessName>.
         string isolatedDir = Path.Combine(batchRoot, "secret-host-folder");
@@ -1620,7 +1639,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
 
         try
         {
-            const string DropFolder = @"C:\Users\Public\Desktop";
+            const string DropFolder = @"C:\Users\admin\Desktop";
             string firstGuestPath = Path.Combine(DropFolder, "setup.exe");
             session.RecordDeliveredDropPath(firstGuestPath);
             session.RecordDeliveredDropPath(Path.Combine(DropFolder, "Assets"));
@@ -2422,16 +2441,16 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         List<string> watchPaths = SandboxRuntimeCoordinator.BuildWatchLaunchPaths(
             new GuestLaunchDescriptor(
                 ExecutablePath: @"C:\Windows\explorer.exe",
-                FilePath: @"C:\Users\Public\Desktop\sample.pdf"),
+                FilePath: @"C:\Users\admin\Desktop\sample.pdf"),
             [
-                new SandboxRuntimeCoordinator.PlannedSingleCopyFile(@"C:\host\sample.pdf", @"C:\Users\Public\Desktop\sample.pdf"),
-                new SandboxRuntimeCoordinator.PlannedSingleCopyFile(@"C:\host\tool.exe", @"C:\Users\Public\Downloads\tool.exe"),
+                new SandboxRuntimeCoordinator.PlannedSingleCopyFile(@"C:\host\sample.pdf", @"C:\Users\admin\Desktop\sample.pdf"),
+                new SandboxRuntimeCoordinator.PlannedSingleCopyFile(@"C:\host\tool.exe", @"C:\Users\admin\Downloads\tool.exe"),
             ],
             [
                 new SandboxRuntimeCoordinator.PlannedShareMount(
                     RuleId: null,
                     Share: seedShare,
-                    GuestMountPoint: @"C:\Users\Public\Desktop\Incoming",
+                    GuestMountPoint: @"C:\Users\admin\Desktop\Incoming",
                     ReadOnly: true,
                     AddAtRuntime: false,
                     IsExtraShare: true),
@@ -2444,9 +2463,9 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
                     IsExtraShare: false),
             ]);
         Assert.DoesNotContain(watchPaths, p => p.Contains("explorer.exe", StringComparison.OrdinalIgnoreCase));
-        Assert.Contains(@"C:\Users\Public\Desktop\sample.pdf", watchPaths);
-        Assert.Contains(@"C:\Users\Public\Downloads\tool.exe", watchPaths);
-        Assert.Contains(@"C:\Users\Public\Desktop\Incoming", watchPaths);
+        Assert.Contains(@"C:\Users\admin\Desktop\sample.pdf", watchPaths);
+        Assert.Contains(@"C:\Users\admin\Downloads\tool.exe", watchPaths);
+        Assert.Contains(@"C:\Users\admin\Desktop\Incoming", watchPaths);
         Assert.DoesNotContain(@"C:\Shared\ProfileDocs", watchPaths);
         Assert.Equal(3, watchPaths.Count);
 
@@ -3147,30 +3166,30 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             new GuestLaunchDescriptor(ExecutablePath: @"C:\Windows\explorer.exe")));
         Assert.False(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
             targetPaths: [@"C:\drop\sample.exe"],
-            new GuestLaunchDescriptor(ExecutablePath: @"C:\Users\Public\Desktop\sample.exe")));
+            new GuestLaunchDescriptor(ExecutablePath: @"C:\Users\admin\Desktop\sample.exe")));
         Assert.False(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
             targetPaths: [@"C:\drop\setup.msi"],
-            new GuestLaunchDescriptor(FilePath: @"C:\Users\Public\Desktop\setup.msi")));
+            new GuestLaunchDescriptor(FilePath: @"C:\Users\admin\Desktop\setup.msi")));
         Assert.False(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
             targetPaths: [@"C:\drop\script.ps1"],
-            new GuestLaunchDescriptor(FilePath: @"C:\Users\Public\Desktop\script.ps1")));
+            new GuestLaunchDescriptor(FilePath: @"C:\Users\admin\Desktop\script.ps1")));
 
         Assert.True(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
             targetPaths: [_tempRoot],
             new GuestLaunchDescriptor(
                 ExecutablePath: @"C:\Windows\explorer.exe",
-                Arguments: "\"C:\\Users\\Public\\Desktop\\Incoming\"")));
+                Arguments: "\"C:\\Users\\admin\\Desktop\\Incoming\"")));
         Assert.True(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
             targetPaths: [@"C:\drop\installer.msix"],
-            new GuestLaunchDescriptor(FilePath: @"C:\Users\Public\Desktop\installer.msix")));
+            new GuestLaunchDescriptor(FilePath: @"C:\Users\admin\Desktop\installer.msix")));
         Assert.True(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
             targetPaths: [@"C:\drop\report.pdf"],
-            new GuestLaunchDescriptor(FilePath: @"C:\Users\Public\Desktop\report.pdf")));
+            new GuestLaunchDescriptor(FilePath: @"C:\Users\admin\Desktop\report.pdf")));
         Assert.True(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
             targetPaths: [@"C:\drop\a.exe", @"C:\drop\b.exe"],
             new GuestLaunchDescriptor(
                 ExecutablePath: @"C:\Windows\explorer.exe",
-                Arguments: "\"C:\\Users\\Public\\Downloads\"")));
+                Arguments: "\"C:\\Users\\admin\\Downloads\"")));
 
         // 2. BuildBaseImageRequest.CreateDefaultTemplate defaults to false and serializes accurately,
         //    and BaseImageProvisioningService.ResolveCleanTemplateName uses localized Default Template naming.
@@ -3653,6 +3672,8 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             Assert.Equal(4096, migrated.Settings.DefaultMemoryLimitMb);
             Assert.Equal(4, migrated.Settings.TemplateProcessorCount);
             Assert.Equal(4096, migrated.Settings.TemplateMemoryLimitMb);
+            Assert.Equal("new", migrated.Settings.HomeTargetMode);
+            Assert.Null(migrated.Settings.HomeSelectedSandboxId);
             Assert.NotNull(migrated.BaseImages);
             Assert.Empty(migrated.BaseImages);
 
@@ -3722,6 +3743,8 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             Assert.Equal(default(NetworkIsolationMode), loaded.Settings.DefaultNetworkMode);
             Assert.Equal(default(NetworkIsolationMode), loaded.Settings.TemplateNetworkMode);
             Assert.Equal(default(GpuMode), loaded.Settings.DefaultGpuMode);
+            Assert.Equal("new", loaded.Settings.HomeTargetMode);
+            Assert.Null(loaded.Settings.HomeSelectedSandboxId);
 
             SandboxProfile loadedSandbox = Assert.Single(loaded.Sandboxes);
             Assert.Equal(default(LifecycleMode), loadedSandbox.LifecycleMode);
@@ -3750,6 +3773,40 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             SandvisorStateDocument reloaded = await corruptStore.ReloadAsync(ct);
             Assert.Equal(SandvisorConfigStore.CurrentSchemaVersion, reloaded.SchemaVersion);
             Assert.Single(Directory.GetFiles(corruptDir, $"{SandvisorConfigStore.StateFileName}.bak-*"));
+        }
+
+        // (d) HomeTargetMode and HomeSelectedSandboxId persist and normalize cleanly across reloads.
+        string homeTargetDir = Path.Combine(_tempRoot, "state-home-target");
+        Directory.CreateDirectory(homeTargetDir);
+        using (var homeStore = new SandvisorConfigStore(homeTargetDir))
+        {
+            SandvisorGlobalSettings initial = await homeStore.GetSettingsAsync(ct);
+            Assert.Equal("new", initial.HomeTargetMode);
+            Assert.Null(initial.HomeSelectedSandboxId);
+
+            _ = await homeStore.UpdateSettingsAsync(
+                initial with
+                {
+                    HomeTargetMode = "EXISTING",
+                    HomeSelectedSandboxId = "  sbx-home-selected  ",
+                },
+                ct);
+
+            SandvisorStateDocument reloadedExisting = await homeStore.ReloadAsync(ct);
+            Assert.Equal("existing", reloadedExisting.Settings.HomeTargetMode);
+            Assert.Equal("sbx-home-selected", reloadedExisting.Settings.HomeSelectedSandboxId);
+
+            _ = await homeStore.UpdateSettingsAsync(
+                reloadedExisting.Settings with
+                {
+                    HomeTargetMode = "invalid-mode",
+                    HomeSelectedSandboxId = "   ",
+                },
+                ct);
+
+            SandvisorStateDocument reloadedNormalized = await homeStore.ReloadAsync(ct);
+            Assert.Equal("new", reloadedNormalized.Settings.HomeTargetMode);
+            Assert.Null(reloadedNormalized.Settings.HomeSelectedSandboxId);
         }
     }
 

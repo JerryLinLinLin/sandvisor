@@ -34,6 +34,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly object _activationBatchSync = new();
     private PendingActivationBatch? _pendingActivationBatch;
     private bool _homeDefaultsInitialized;
+    private bool _isApplyingHomeSettingsFromState;
+    private SandvisorGlobalSettings? _lastAppliedHomeSettings;
     private bool _onboardingDismissedThisSession;
     private int _busyDepth;
     private bool _disposed;
@@ -53,9 +55,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         CurrentSection = NavigationSection.Home;
         IsSidebarExpanded = true;
-        TargetMode = HomeTargetMode.NewSandbox;
-        SelectedLifecycleMode = LifecycleMode.Ephemeral;
-        SelectedNetworkMode = NetworkIsolationMode.InternetOnly;
+        _isApplyingHomeSettingsFromState = true;
+        try
+        {
+            TargetMode = HomeTargetMode.NewSandbox;
+            SelectedLifecycleMode = LifecycleMode.Ephemeral;
+            SelectedNetworkMode = NetworkIsolationMode.InternetOnly;
+            TemplateOptions.Add(new TemplateOptionItem(null, string.Empty, isCleanSystem: true));
+            SelectedTemplateOption = TemplateOptions[0];
+        }
+        finally
+        {
+            _isApplyingHomeSettingsFromState = false;
+        }
+
         IsServiceConnected = _backend.IsServiceConnected;
         WarmStandbyStatus = new WarmStandbyStatus(
             Enabled: true,
@@ -64,9 +77,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             TemplateName: null,
             ComputeSystemId: null,
             EstimatedMemoryMb: 0);
-
-        TemplateOptions.Add(new TemplateOptionItem(null, string.Empty, isCleanSystem: true));
-        SelectedTemplateOption = TemplateOptions[0];
 
         Sandboxes = new SandboxesViewModel(
             _backend,
@@ -140,6 +150,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.RequestOpenCustomNetworkDialog += OnSettingsRequestOpenCustomNetworkDialogAsync;
         Settings.RequestOpenTemplateCustomNetworkDialog += OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
         Settings.RequestOpenLicensesDialog += OpenLicensesDialog;
+        Settings.SandboxDefaultsChanged += OnSettingsSandboxDefaultsChanged;
+        Settings.SettingsPersisted += OnSettingsPersisted;
+        Settings.SettingsReverted += OnSettingsReverted;
         Library.ActivityStatusChanged += OnChildActivityStatusChanged;
         Sandboxes.ActivityStatusChanged += OnChildActivityStatusChanged;
     }
@@ -319,25 +332,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public string HomeCustomNetworkButtonLabel
-    {
-        get
-        {
-            if (!IsNetworkCustom)
-            {
-                return Loc.Instance.HomePrefCustomNet;
-            }
+    public string HomeCustomNetworkButtonLabel => SettingsViewModel.FormatCustomNetworkButtonLabel(
+        IsNetworkCustom,
+        SelectedNetworkMode,
+        _customHomeNetworkConfig);
 
-            NetworkIsolationMode customMode = _customHomeNetworkConfig?.Mode ?? SelectedNetworkMode;
-            string modeTag = customMode switch
-            {
-                NetworkIsolationMode.Transparent => Loc.Instance.HomeCustomNetSummaryBridge,
-                NetworkIsolationMode.VpnTunnel => Loc.Instance.HomeCustomNetSummaryVpn,
-                _ => Loc.Instance.HomeCustomNetSummaryNat,
-            };
-            return $"{Loc.Instance.HomePrefCustomNet} ({modeTag})";
-        }
-    }
+    public string? HomeCustomNetworkButtonTooltip => SettingsViewModel.FormatCustomNetworkButtonTooltip(
+        IsNetworkCustom,
+        SelectedNetworkMode,
+        _customHomeNetworkConfig);
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsEphemeralMode))]
@@ -353,6 +356,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsNetworkInternetOnly))]
     [NotifyPropertyChangedFor(nameof(IsNetworkCustom))]
     [NotifyPropertyChangedFor(nameof(HomeCustomNetworkButtonLabel))]
+    [NotifyPropertyChangedFor(nameof(HomeCustomNetworkButtonTooltip))]
     public partial NetworkIsolationMode SelectedNetworkMode { get; set; }
 
     public bool IsNetworkOffline => SelectedNetworkMode == NetworkIsolationMode.AirGapped;
@@ -723,27 +727,22 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (response.State is SandvisorStateDocument state)
         {
             _lastState = state;
-            UpdateTemplateDropdown(state);
-
-            if (!_homeDefaultsInitialized)
+            _isApplyingHomeSettingsFromState = true;
+            try
             {
-                _homeDefaultsInitialized = true;
-                SelectedLifecycleMode = state.Settings.DefaultLifecycleMode;
-                _customHomeNetworkConfig = state.Settings.DefaultCustomNetworkProfile;
-                SelectedNetworkMode = state.Settings.DefaultNetworkMode;
-                if (!string.IsNullOrWhiteSpace(state.Settings.DefaultTemplateId))
-                {
-                    SelectedTemplateId = state.Settings.DefaultTemplateId;
-                }
-
-                OnPropertyChanged(nameof(HomeCustomNetworkButtonLabel));
+                UpdateTemplateDropdown(state);
+                RebuildHomeSandboxes(state, _lastRunning);
+            }
+            finally
+            {
+                _isApplyingHomeSettingsFromState = false;
             }
 
-            RebuildHomeSandboxes(state, _lastRunning);
             Sandboxes.UpdateFromState(state, _lastRunning, response.HostGpus ?? []);
             Inspector.UpdateSandboxes(state, _lastRunning);
             Library.UpdateFromState(state, _lastRunning);
             Settings.UpdateFromState(state, IsServiceConnected);
+            SyncHomeSettingsFromState(state);
             bool debugEnabled = Settings.IsLogLevelDebug;
             AppDiagnostics.SetDebugEnabled(debugEnabled);
             _railController.SetDebugLoggingEnabled(debugEnabled);
@@ -1045,6 +1044,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.RequestOpenCustomNetworkDialog -= OnSettingsRequestOpenCustomNetworkDialogAsync;
         Settings.RequestOpenTemplateCustomNetworkDialog -= OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
         Settings.RequestOpenLicensesDialog -= OpenLicensesDialog;
+        Settings.SandboxDefaultsChanged -= OnSettingsSandboxDefaultsChanged;
+        Settings.SettingsPersisted -= OnSettingsPersisted;
+        Settings.SettingsReverted -= OnSettingsReverted;
         Library.ActivityStatusChanged -= OnChildActivityStatusChanged;
         Sandboxes.ActivityStatusChanged -= OnChildActivityStatusChanged;
 
@@ -1186,6 +1188,51 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     // ---------- Home Composer Commands ----------
 
+    internal Task WaitForPendingHomePreferencesSaveAsync()
+    {
+        return Settings.WaitForPendingSaveAsync();
+    }
+
+    partial void OnTargetModeChanged(HomeTargetMode value)
+    {
+        if (!_isApplyingHomeSettingsFromState)
+        {
+            PersistHomePreferencesFromUserEdit();
+        }
+    }
+
+    partial void OnSelectedExistingSandboxChanged(SandboxListItemViewModel? value)
+    {
+        if (!_isApplyingHomeSettingsFromState && IsTargetExisting)
+        {
+            PersistHomePreferencesFromUserEdit();
+        }
+    }
+
+    partial void OnSelectedLifecycleModeChanged(LifecycleMode value)
+    {
+        if (!_isApplyingHomeSettingsFromState)
+        {
+            PersistHomePreferencesFromUserEdit();
+        }
+    }
+
+    partial void OnSelectedNetworkModeChanged(NetworkIsolationMode value)
+    {
+        if (!_isApplyingHomeSettingsFromState)
+        {
+            PersistHomePreferencesFromUserEdit();
+        }
+    }
+
+    partial void OnSelectedTemplateOptionChanged(TemplateOptionItem? value)
+    {
+        if (!_isApplyingHomeSettingsFromState && value is not null)
+        {
+            PersistHomePreferencesFromUserEdit();
+        }
+    }
+
     [RelayCommand]
     private void SetTargetNew()
     {
@@ -1200,10 +1247,25 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        TargetMode = HomeTargetMode.ExistingSandbox;
-        if (SelectedExistingSandbox is null && ExistingSandboxes.Count > 0)
+        bool prevApplying = _isApplyingHomeSettingsFromState;
+        _isApplyingHomeSettingsFromState = true;
+        try
         {
-            SelectedExistingSandbox = ExistingSandboxes[0];
+            if (SelectedExistingSandbox is null && ExistingSandboxes.Count > 0)
+            {
+                SelectedExistingSandbox = ExistingSandboxes[0];
+            }
+
+            TargetMode = HomeTargetMode.ExistingSandbox;
+        }
+        finally
+        {
+            _isApplyingHomeSettingsFromState = prevApplying;
+        }
+
+        if (!_isApplyingHomeSettingsFromState)
+        {
+            PersistHomePreferencesFromUserEdit();
         }
     }
 
@@ -1313,9 +1375,24 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private void ApplyCustomHomeNetwork(NetworkProfileConfig config)
     {
-        _customHomeNetworkConfig = config;
-        SelectedNetworkMode = config.Mode;
+        bool prevApplying = _isApplyingHomeSettingsFromState;
+        _isApplyingHomeSettingsFromState = true;
+        try
+        {
+            _customHomeNetworkConfig = config;
+            SelectedNetworkMode = config.Mode;
+        }
+        finally
+        {
+            _isApplyingHomeSettingsFromState = prevApplying;
+        }
+
         OnPropertyChanged(nameof(HomeCustomNetworkButtonLabel));
+        OnPropertyChanged(nameof(HomeCustomNetworkButtonTooltip));
+        if (!_isApplyingHomeSettingsFromState)
+        {
+            PersistHomePreferencesFromUserEdit();
+        }
     }
 
     private void CloseCustomNetworkDialog()
@@ -1553,6 +1630,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         bool isTargetAlreadyRunning = hasTargetSandbox && IsSandboxCurrentlyRunning(targetSandboxId!);
+        bool isVpnNetwork = !isTargetAlreadyRunning
+            && (hasTargetSandbox
+                ? ResolveNetworkModeForSandbox(targetSandboxId!) == NetworkIsolationMode.VpnTunnel
+                : SelectedNetworkMode == NetworkIsolationMode.VpnTunnel);
 
         EnterBusy();
         if (hasTargetSandbox)
@@ -1593,10 +1674,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             DateTimeOffset launchStartedUtc = DateTimeOffset.UtcNow;
             IpcResponse response;
-            if (hasFilesToCopy && !isTargetAlreadyRunning)
+            if ((hasFilesToCopy || isVpnNetwork) && !isTargetAlreadyRunning)
             {
                 using var phaseCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                Task phaseMonitorTask = MonitorLaunchCopyPhaseAsync(phaseCts.Token);
+                Task phaseMonitorTask = MonitorLaunchPhaseAsync(phaseCts.Token);
                 try
                 {
                     response = await _backend.SendAsync(
@@ -1629,7 +1710,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            AdvanceHomeLaunchToAttaching(hasFilesToCopy, hasDirectoriesToShare);
+            bool effectiveVpnNetwork = isVpnNetwork
+                || (!isTargetAlreadyRunning && response.LaunchedSandbox.NetworkMode == NetworkIsolationMode.VpnTunnel);
+            AdvanceHomeLaunchToAttaching(hasFilesToCopy, hasDirectoriesToShare, effectiveVpnNetwork);
 
             bool attached = await AttachRailForLaunchedSandboxAsync(
                 response.LaunchedSandbox,
@@ -1741,11 +1824,41 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         });
     }
 
-    private void AdvanceHomeLaunchToAttaching(bool hasFilesToCopy = false, bool hasDirectoriesToShare = true)
+    private void AdvanceHomeLaunchToConfiguringVpn()
+    {
+        RunOnUiThread(() =>
+        {
+            if (!IsHomeLaunching)
+            {
+                return;
+            }
+
+            for (int i = 0; i < HomeLaunchSteps.Count; i++)
+            {
+                if (string.Equals(HomeLaunchSteps[i].MessageKey, "Home.LaunchStepVpn", StringComparison.Ordinal))
+                {
+                    return;
+                }
+            }
+
+            for (int i = 0; i < HomeLaunchSteps.Count; i++)
+            {
+                HomeLaunchSteps[i].IsCompleted = true;
+            }
+
+            HomeLaunchSteps.Add(new HomeLaunchStepItem("Home.LaunchStepVpn", isCompleted: false));
+        });
+    }
+
+    private void AdvanceHomeLaunchToAttaching(
+        bool hasFilesToCopy = false,
+        bool hasDirectoriesToShare = true,
+        bool isVpnNetwork = false)
     {
         RunOnUiThread(() =>
         {
             bool hasCopyStep = false;
+            bool hasVpnStep = false;
             for (int i = 0; i < HomeLaunchSteps.Count; i++)
             {
                 HomeLaunchSteps[i].IsCompleted = true;
@@ -1753,11 +1866,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 {
                     hasCopyStep = true;
                 }
+                else if (string.Equals(HomeLaunchSteps[i].MessageKey, "Home.LaunchStepVpn", StringComparison.Ordinal))
+                {
+                    hasVpnStep = true;
+                }
             }
 
             if (hasFilesToCopy && !hasCopyStep)
             {
                 HomeLaunchSteps.Add(new HomeLaunchStepItem("Home.LaunchStepCopying", isCompleted: true));
+            }
+
+            if (isVpnNetwork && !hasVpnStep)
+            {
+                HomeLaunchSteps.Add(new HomeLaunchStepItem("Home.LaunchStepVpn", isCompleted: true));
             }
 
             if (hasDirectoriesToShare || !hasFilesToCopy)
@@ -1782,7 +1904,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         return false;
     }
 
-    private async Task MonitorLaunchCopyPhaseAsync(CancellationToken cancellationToken)
+    private async Task MonitorLaunchPhaseAsync(CancellationToken cancellationToken)
     {
         try
         {
@@ -1793,11 +1915,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
                     cancellationToken);
 
-                if (status.Success
-                    && string.Equals(status.ActiveLaunchPhase, "Copying", StringComparison.OrdinalIgnoreCase))
+                if (!status.Success || string.IsNullOrWhiteSpace(status.ActiveLaunchPhase))
+                {
+                    continue;
+                }
+
+                if (string.Equals(status.ActiveLaunchPhase, "Copying", StringComparison.OrdinalIgnoreCase))
                 {
                     AdvanceHomeLaunchToCopying();
-                    return;
+                }
+                else if (string.Equals(status.ActiveLaunchPhase, "ConfiguringVpn", StringComparison.OrdinalIgnoreCase))
+                {
+                    AdvanceHomeLaunchToConfiguringVpn();
                 }
             }
         }
@@ -1806,7 +1935,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException)
         {
-            AppDiagnostics.Debug("Launch", $"Launch copy phase monitor stopped: {ex.Message}");
+            AppDiagnostics.Debug("Launch", $"Launch phase monitor stopped: {ex.Message}");
         }
     }
 
@@ -2225,8 +2354,23 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void SwitchToPersistentInstaller()
     {
         ClearPendingHostInstallWarning();
-        TargetMode = HomeTargetMode.NewSandbox;
-        SelectedLifecycleMode = LifecycleMode.Persistent;
+        bool prevApplying = _isApplyingHomeSettingsFromState;
+        _isApplyingHomeSettingsFromState = true;
+        try
+        {
+            TargetMode = HomeTargetMode.NewSandbox;
+            SelectedLifecycleMode = LifecycleMode.Persistent;
+        }
+        finally
+        {
+            _isApplyingHomeSettingsFromState = prevApplying;
+        }
+
+        if (!_isApplyingHomeSettingsFromState)
+        {
+            PersistHomePreferencesFromUserEdit();
+        }
+
         RequestBrowseInstallerFile?.Invoke();
     }
 
@@ -2432,7 +2576,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         IsOnboardingActive = false;
         CurrentSection = NavigationSection.Home;
-        TargetMode = HomeTargetMode.NewSandbox;
+        _isApplyingHomeSettingsFromState = true;
+        try
+        {
+            TargetMode = HomeTargetMode.NewSandbox;
+        }
+        finally
+        {
+            _isApplyingHomeSettingsFromState = false;
+        }
 
         await RefreshStateAsync();
 
@@ -2570,6 +2722,259 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         return SelectedLifecycleMode;
+    }
+
+    private NetworkIsolationMode ResolveNetworkModeForSandbox(string sandboxId)
+    {
+        if (SelectedExistingSandbox is not null
+            && string.Equals(SelectedExistingSandbox.Id, sandboxId, StringComparison.OrdinalIgnoreCase))
+        {
+            return SelectedExistingSandbox.Profile.Network?.Mode ?? NetworkIsolationMode.InternetOnly;
+        }
+
+        if (_lastState is not null)
+        {
+            for (int i = 0; i < _lastState.Sandboxes.Count; i++)
+            {
+                if (string.Equals(_lastState.Sandboxes[i].Id, sandboxId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return _lastState.Sandboxes[i].Network?.Mode ?? NetworkIsolationMode.InternetOnly;
+                }
+            }
+        }
+
+        return NetworkIsolationMode.InternetOnly;
+    }
+
+    private void PersistHomePreferencesFromUserEdit()
+    {
+        if (_disposed || _isApplyingHomeSettingsFromState)
+        {
+            return;
+        }
+
+        string homeTargetMode = TargetMode == HomeTargetMode.ExistingSandbox ? "existing" : "new";
+        string? homeSelectedSandboxId = SelectedExistingSandbox?.Id;
+
+        Settings.ApplyHomePreferences(
+            SelectedLifecycleMode,
+            SelectedNetworkMode,
+            _customHomeNetworkConfig,
+            SelectedTemplateId,
+            homeTargetMode,
+            homeSelectedSandboxId,
+            persistToBackend: _lastState is not null);
+    }
+
+    private void SyncHomeSettingsFromState(SandvisorStateDocument state)
+    {
+        if (Settings.HasPendingSave)
+        {
+            return;
+        }
+
+        SandvisorGlobalSettings incoming = state.Settings;
+        bool isInitialLoad = !_homeDefaultsInitialized;
+        SandvisorGlobalSettings? previous = _lastAppliedHomeSettings;
+
+        bool defaultsChanged = isInitialLoad
+            || previous is null
+            || !AreHomeDefaultSettingsEquivalent(previous, incoming);
+        bool targetChanged = isInitialLoad
+            || previous is null
+            || !AreHomeTargetSettingsEquivalent(previous, incoming);
+
+        if (!defaultsChanged && !targetChanged)
+        {
+            return;
+        }
+
+        _homeDefaultsInitialized = true;
+        _lastAppliedHomeSettings = incoming;
+
+        _isApplyingHomeSettingsFromState = true;
+        try
+        {
+            if (defaultsChanged)
+            {
+                SelectedLifecycleMode = incoming.DefaultLifecycleMode;
+                _customHomeNetworkConfig = incoming.DefaultCustomNetworkProfile;
+                SelectedNetworkMode = incoming.DefaultNetworkMode;
+                SelectedTemplateOption = FindHomeTemplateOption(incoming.DefaultTemplateId);
+            }
+
+            if (targetChanged)
+            {
+                RestoreHomeTargetSelection(incoming.HomeTargetMode, incoming.HomeSelectedSandboxId);
+            }
+        }
+        finally
+        {
+            _isApplyingHomeSettingsFromState = false;
+        }
+
+        if (defaultsChanged)
+        {
+            OnPropertyChanged(nameof(HomeCustomNetworkButtonLabel));
+            OnPropertyChanged(nameof(HomeCustomNetworkButtonTooltip));
+        }
+    }
+
+    private void RestoreHomeTargetSelection(string? homeTargetMode, string? homeSelectedSandboxId)
+    {
+        SandboxListItemViewModel? matchedSandbox = FindExistingSandboxById(homeSelectedSandboxId);
+        if (string.Equals(homeTargetMode, "existing", StringComparison.OrdinalIgnoreCase))
+        {
+            if (matchedSandbox is not null)
+            {
+                SelectedExistingSandbox = matchedSandbox;
+                TargetMode = HomeTargetMode.ExistingSandbox;
+            }
+            else
+            {
+                TargetMode = HomeTargetMode.NewSandbox;
+            }
+        }
+        else
+        {
+            TargetMode = HomeTargetMode.NewSandbox;
+            if (matchedSandbox is not null)
+            {
+                SelectedExistingSandbox = matchedSandbox;
+            }
+        }
+    }
+
+    private SandboxListItemViewModel? FindExistingSandboxById(string? sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return null;
+        }
+
+        string trimmed = sandboxId.Trim();
+        for (int i = 0; i < ExistingSandboxes.Count; i++)
+        {
+            if (string.Equals(ExistingSandboxes[i].Id, trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return ExistingSandboxes[i];
+            }
+        }
+
+        return null;
+    }
+
+    private TemplateOptionItem? FindHomeTemplateOption(string? templateId)
+    {
+        if (string.IsNullOrWhiteSpace(templateId))
+        {
+            return TemplateOptions.Count > 0 ? TemplateOptions[0] : null;
+        }
+
+        for (int i = 0; i < TemplateOptions.Count; i++)
+        {
+            if (string.Equals(TemplateOptions[i].TemplateId, templateId, StringComparison.OrdinalIgnoreCase))
+            {
+                return TemplateOptions[i];
+            }
+        }
+
+        return TemplateOptions.Count > 0 ? TemplateOptions[0] : null;
+    }
+
+    private static bool AreHomeDefaultSettingsEquivalent(
+        SandvisorGlobalSettings left,
+        SandvisorGlobalSettings right)
+    {
+        return left.DefaultLifecycleMode == right.DefaultLifecycleMode
+            && left.DefaultNetworkMode == right.DefaultNetworkMode
+            && string.Equals(left.DefaultTemplateId, right.DefaultTemplateId, StringComparison.OrdinalIgnoreCase)
+            && SandboxesViewModel.AreNetworksEquivalent(left.DefaultCustomNetworkProfile, right.DefaultCustomNetworkProfile);
+    }
+
+    private static bool AreHomeTargetSettingsEquivalent(
+        SandvisorGlobalSettings left,
+        SandvisorGlobalSettings right)
+    {
+        return string.Equals(
+                SettingsViewModel.NormalizeHomeTargetMode(left.HomeTargetMode),
+                SettingsViewModel.NormalizeHomeTargetMode(right.HomeTargetMode),
+                StringComparison.Ordinal)
+            && string.Equals(
+                SettingsViewModel.NormalizeOptionalId(left.HomeSelectedSandboxId),
+                SettingsViewModel.NormalizeOptionalId(right.HomeSelectedSandboxId),
+                StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void OnSettingsSandboxDefaultsChanged()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        RunOnUiThread(() =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _isApplyingHomeSettingsFromState = true;
+            try
+            {
+                SelectedLifecycleMode = Settings.DefaultLifecycleMode;
+                _customHomeNetworkConfig = Settings.DefaultCustomNetworkProfile;
+                SelectedNetworkMode = Settings.DefaultNetworkMode;
+                SelectedTemplateOption = FindHomeTemplateOption(Settings.DefaultTemplateOption?.TemplateId);
+            }
+            finally
+            {
+                _isApplyingHomeSettingsFromState = false;
+            }
+
+            OnPropertyChanged(nameof(HomeCustomNetworkButtonLabel));
+            OnPropertyChanged(nameof(HomeCustomNetworkButtonTooltip));
+        });
+    }
+
+    private void OnSettingsPersisted(SandvisorGlobalSettings persisted)
+    {
+        _lastAppliedHomeSettings = persisted;
+    }
+
+    private void OnSettingsReverted(SandvisorGlobalSettings reverted)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        RunOnUiThread(() =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _lastAppliedHomeSettings = reverted;
+            _isApplyingHomeSettingsFromState = true;
+            try
+            {
+                SelectedLifecycleMode = reverted.DefaultLifecycleMode;
+                _customHomeNetworkConfig = reverted.DefaultCustomNetworkProfile;
+                SelectedNetworkMode = reverted.DefaultNetworkMode;
+                SelectedTemplateOption = FindHomeTemplateOption(reverted.DefaultTemplateId);
+                RestoreHomeTargetSelection(reverted.HomeTargetMode, reverted.HomeSelectedSandboxId);
+            }
+            finally
+            {
+                _isApplyingHomeSettingsFromState = false;
+            }
+
+            OnPropertyChanged(nameof(HomeCustomNetworkButtonLabel));
+            OnPropertyChanged(nameof(HomeCustomNetworkButtonTooltip));
+        });
     }
 
     private void UpdateTemplateDropdown(SandvisorStateDocument state)
@@ -3094,6 +3499,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(CurrentPageTitle));
             OnPropertyChanged(nameof(HomeDropHeading));
             OnPropertyChanged(nameof(HomeCustomNetworkButtonLabel));
+            OnPropertyChanged(nameof(HomeCustomNetworkButtonTooltip));
             OnPropertyChanged(nameof(SelectedExistingSandboxSummary));
             OnPropertyChanged(nameof(ThirdPartyLicensesText));
             NotifySidebarStatusChanged();

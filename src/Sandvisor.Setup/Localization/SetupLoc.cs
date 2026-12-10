@@ -9,6 +9,8 @@ using Sandvisor.Setup.Engine;
 
 namespace Sandvisor.Setup.Localization;
 
+public sealed record SetupLanguageOption(string Code, string DisplayName);
+
 /// <summary>
 /// Native AOT-safe multi-locale string provider for Sandvisor Setup, loaded dynamically
 /// from embedded JSON locale files with BCP-47 culture resolution and per-key fallback.
@@ -17,6 +19,7 @@ public sealed partial class SetupLoc : ObservableObject
 {
     private sealed record LocaleRule(
         string Code,
+        string DisplayName,
         IReadOnlyList<string> CulturePrefixes,
         string FallbackCode = EnglishLanguageCode);
 
@@ -27,6 +30,8 @@ public sealed partial class SetupLoc : ObservableObject
     public const string AutoLanguageCode = "auto";
     public const string EnglishLanguageCode = "en-US";
     public const string SimplifiedChineseLanguageCode = "zh-CN";
+    public const string TraditionalChineseLanguageCode = "zh-TW";
+    public const string JapaneseLanguageCode = "ja-JP";
 
     private const string LocalesMarker = ".Locales.";
     private const string JsonExtension = ".json";
@@ -34,8 +39,10 @@ public sealed partial class SetupLoc : ObservableObject
 
     private static readonly LocaleRule[] s_knownRules =
     [
-        new LocaleRule(EnglishLanguageCode, ["en"], EnglishLanguageCode),
-        new LocaleRule(SimplifiedChineseLanguageCode, ["zh-Hans", "zh-CN", "zh-SG"], EnglishLanguageCode),
+        new LocaleRule(EnglishLanguageCode, "English", ["en"], EnglishLanguageCode),
+        new LocaleRule(SimplifiedChineseLanguageCode, "简体中文", ["zh-Hans", "zh-CN", "zh-SG"], EnglishLanguageCode),
+        new LocaleRule(TraditionalChineseLanguageCode, "繁體中文", ["zh-Hant", "zh-TW", "zh-HK", "zh-MO"], EnglishLanguageCode),
+        new LocaleRule(JapaneseLanguageCode, "日本語", ["ja"], EnglishLanguageCode),
     ];
 
     private static readonly FrozenDictionary<string, FrozenDictionary<string, string>> s_catalogs =
@@ -44,6 +51,8 @@ public sealed partial class SetupLoc : ObservableObject
         BuildSupportedRules(s_catalogs);
     private static readonly FrozenDictionary<string, LocaleRule> s_rulesByCode =
         BuildRuleIndex(s_supportedRules);
+    private static readonly ReadOnlyCollection<SetupLanguageOption> s_supportedLanguages =
+        BuildSupportedLanguages(s_supportedRules);
     private static readonly ReadOnlyCollection<string> s_supportedLanguageCodes =
         BuildSupportedLanguageCodes(s_supportedRules);
 
@@ -54,6 +63,8 @@ public sealed partial class SetupLoc : ObservableObject
         _currentLanguageCode = ResolveEffectiveLanguage(initialLanguage);
     }
 
+    public static IReadOnlyList<SetupLanguageOption> SupportedLanguages => s_supportedLanguages;
+
     public static IReadOnlyList<string> SupportedLanguageCodes => s_supportedLanguageCodes;
 
     public string CurrentLanguageCode => _currentLanguageCode;
@@ -62,9 +73,7 @@ public sealed partial class SetupLoc : ObservableObject
 
     public string ProductName => InstallerEngine.ProductName;
 
-    public string LanguageSwitchLabel => GetForLanguage(GetNextLanguageCode(), "Language.ShortLabel");
-
-    public string LanguageSwitchTooltip => GetForLanguage(GetNextLanguageCode(), "Language.SwitchToTooltip");
+    public string LanguageMenuTooltip => Get("Tooltip.LanguageSwitch");
 
     public string ThemeSwitchTooltip => Get("Tooltip.ThemeSwitch");
 
@@ -160,11 +169,6 @@ public sealed partial class SetupLoc : ObservableObject
 
         _currentLanguageCode = resolved;
         OnPropertyChanged(string.Empty);
-    }
-
-    public void CycleLanguage()
-    {
-        SetLanguage(GetNextLanguageCode());
     }
 
     public string Get(string key)
@@ -314,27 +318,6 @@ public sealed partial class SetupLoc : ObservableObject
         return string.Format(CultureInfo.CurrentCulture, Get(key), args);
     }
 
-    private string GetNextLanguageCode()
-    {
-        if (s_supportedLanguageCodes.Count <= 1)
-        {
-            return _currentLanguageCode;
-        }
-
-        int currentIndex = -1;
-        for (int i = 0; i < s_supportedLanguageCodes.Count; i++)
-        {
-            if (string.Equals(s_supportedLanguageCodes[i], _currentLanguageCode, StringComparison.OrdinalIgnoreCase))
-            {
-                currentIndex = i;
-                break;
-            }
-        }
-
-        int nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % s_supportedLanguageCodes.Count;
-        return s_supportedLanguageCodes[nextIndex];
-    }
-
     private static string GetForLanguage(string languageCode, string key)
     {
         if (string.IsNullOrEmpty(key))
@@ -373,7 +356,7 @@ public sealed partial class SetupLoc : ObservableObject
         return key;
     }
 
-    private static string ResolveEffectiveLanguage(string? requestedLanguage)
+    internal static string ResolveEffectiveLanguage(string? requestedLanguage)
     {
         if (string.IsNullOrWhiteSpace(requestedLanguage)
             || string.Equals(requestedLanguage.Trim(), AutoLanguageCode, StringComparison.OrdinalIgnoreCase))
@@ -578,7 +561,8 @@ public sealed partial class SetupLoc : ObservableObject
         extraCodes.Sort(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < extraCodes.Count; i++)
         {
-            rules.Add(new LocaleRule(extraCodes[i], [], EnglishLanguageCode));
+            string code = extraCodes[i];
+            rules.Add(new LocaleRule(code, ResolveNativeName(code), [], EnglishLanguageCode));
         }
 
         return rules.AsReadOnly();
@@ -595,6 +579,17 @@ public sealed partial class SetupLoc : ObservableObject
         return map.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
     }
 
+    private static ReadOnlyCollection<SetupLanguageOption> BuildSupportedLanguages(ReadOnlyCollection<LocaleRule> rules)
+    {
+        var options = new List<SetupLanguageOption>(rules.Count);
+        for (int i = 0; i < rules.Count; i++)
+        {
+            options.Add(new SetupLanguageOption(rules[i].Code, rules[i].DisplayName));
+        }
+
+        return options.AsReadOnly();
+    }
+
     private static ReadOnlyCollection<string> BuildSupportedLanguageCodes(ReadOnlyCollection<LocaleRule> rules)
     {
         var codes = new List<string>(rules.Count);
@@ -604,5 +599,18 @@ public sealed partial class SetupLoc : ObservableObject
         }
 
         return codes.AsReadOnly();
+    }
+
+    private static string ResolveNativeName(string languageCode)
+    {
+        try
+        {
+            string nativeName = CultureInfo.GetCultureInfo(languageCode).NativeName;
+            return string.IsNullOrWhiteSpace(nativeName) ? languageCode : nativeName;
+        }
+        catch (CultureNotFoundException)
+        {
+            return languageCode;
+        }
     }
 }

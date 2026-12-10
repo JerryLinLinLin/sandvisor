@@ -10,6 +10,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
@@ -1166,6 +1167,244 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
         Assert.Equal(layout.GuestVpnTunnelExecutablePath, BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(template, baseWithLegacyFields));
         Assert.Equal(layout.GuestVpnAdapterName, BaseImageBuilder.ResolveGuestVpnAdapterName(template, baseWithLegacyFields));
         Assert.DoesNotContain("Sandvisor", SandvisorConstants.GuestVpnAdapterName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void IpHelperNative_StructSizesAndReadOnlyWindowsInterfaceQueriesMatchWin32Abi()
+    {
+        // 1. Native IP Helper struct sizes and Wintun poll interval match Windows SDK netioapi.h ABI.
+        Assert.Equal(28, IpHelperNative.SockaddrInetSize);
+        Assert.Equal(32, IpHelperNative.IpAddressPrefixSize);
+        Assert.Equal(104, IpHelperNative.MibIpForwardRow2Size);
+        Assert.Equal(104, GuestVpnTunnelService.MibIpForwardRow2Size);
+        if (Environment.Is64BitProcess)
+        {
+            Assert.Equal(64, IpHelperNative.DnsInterfaceSettingsSize);
+            Assert.Equal(64, GuestVpnTunnelService.DnsInterfaceSettingsSize);
+        }
+
+        Assert.Equal(TimeSpan.FromMilliseconds(25), GuestVpnTunnelService.AdapterPollInterval);
+
+        // 2. Real iphlpapi!InitializeIpForwardEntry populates documented MIB_IPFORWARD_ROW2 defaults,
+        //    verifying native field offsets across SockaddrInet and IpAddressPrefix.
+        IpHelperNative.InitializeIpForwardEntry(out IpHelperNative.MibIpForwardRow2 row);
+        Assert.Equal(0UL, row.InterfaceLuid);
+        Assert.Equal(0u, row.InterfaceIndex);
+        Assert.Equal(byte.MaxValue, row.SitePrefixLength);
+        Assert.Equal(uint.MaxValue, row.ValidLifetime);
+        Assert.Equal(uint.MaxValue, row.PreferredLifetime);
+        Assert.Equal(uint.MaxValue, row.Metric);
+
+        // 3. Real read-only LUID/GUID and DNS settings queries against live local network interfaces (zero mutation).
+        List<(NetworkInterface Nic, uint Ipv4Index, bool IsUpNonLoopback)> liveInterfaces = [];
+        foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            try
+            {
+                IPv4InterfaceProperties? v4Props = nic.GetIPProperties().GetIPv4Properties();
+                if (v4Props is null || v4Props.Index <= 0)
+                {
+                    continue;
+                }
+
+                bool isUpNonLoopback = nic.OperationalStatus == OperationalStatus.Up
+                    && nic.NetworkInterfaceType != NetworkInterfaceType.Loopback;
+                liveInterfaces.Add((nic, checked((uint)v4Props.Index), isUpNonLoopback));
+            }
+            catch (NetworkInformationException)
+            {
+                // Skip interfaces without an IPv4 stack binding.
+            }
+        }
+
+        Assert.NotEmpty(liveInterfaces);
+        liveInterfaces.Sort(static (left, right) => right.IsUpNonLoopback.CompareTo(left.IsUpNonLoopback));
+
+        (NetworkInterface primaryNic, uint primaryIndex, _) = liveInterfaces[0];
+        bool primaryResolved = IpHelperNative.TryResolveInterfaceLuidAndGuid(
+            primaryIndex,
+            out ulong primaryLuid,
+            out Guid primaryGuid,
+            out uint primaryResolveError);
+        Assert.True(
+            primaryResolved,
+            $"TryResolveInterfaceLuidAndGuid failed for '{primaryNic.Name}' (index={primaryIndex}, error={primaryResolveError}).");
+        Assert.Equal(IpHelperNative.NoError, primaryResolveError);
+        Assert.NotEqual(0UL, primaryLuid);
+        Assert.NotEqual(Guid.Empty, primaryGuid);
+        if (Guid.TryParse(primaryNic.Id, out Guid expectedPrimaryGuid))
+        {
+            Assert.Equal(expectedPrimaryGuid, primaryGuid);
+        }
+
+        const uint ErrorInvalidParameter = 87u;
+        bool anyUpNonLoopback = false;
+        bool anyDnsQuerySucceeded = false;
+
+        for (int i = 0; i < liveInterfaces.Count; i++)
+        {
+            (_, uint ifIndex, bool isUpNonLoopback) = liveInterfaces[i];
+            if (isUpNonLoopback)
+            {
+                anyUpNonLoopback = true;
+            }
+
+            if (!IpHelperNative.TryResolveInterfaceLuidAndGuid(ifIndex, out _, out Guid ifGuid, out _))
+            {
+                continue;
+            }
+
+            bool dnsOk = IpHelperNative.TryGetInterfaceDnsNameServers(
+                ifGuid,
+                ipv6: false,
+                out _,
+                out uint dnsError);
+
+            Assert.NotEqual(ErrorInvalidParameter, dnsError);
+            if (dnsOk)
+            {
+                Assert.Equal(IpHelperNative.NoError, dnsError);
+                anyDnsQuerySucceeded = true;
+                break;
+            }
+        }
+
+        if (anyUpNonLoopback)
+        {
+            Assert.True(
+                anyDnsQuerySucceeded,
+                "Expected read-only GetInterfaceDnsSettings to succeed for at least one active non-loopback IPv4 interface.");
+        }
+
+        // Invalid interface index fails cleanly without throwing.
+        bool invalidResolved = IpHelperNative.TryResolveInterfaceLuidAndGuid(
+            uint.MaxValue,
+            out ulong invalidLuid,
+            out Guid invalidGuid,
+            out uint invalidError);
+        Assert.False(invalidResolved);
+        Assert.Equal(0UL, invalidLuid);
+        Assert.Equal(Guid.Empty, invalidGuid);
+        Assert.NotEqual(IpHelperNative.NoError, invalidError);
+    }
+
+    [Fact]
+    public void WarmStandbyPool_IsStandbyConfigurationMatch_IsolatesPrewarmedVpnTunnelFromAirGapped()
+    {
+        using var dummyHandle = new SafeHcsSystemHandle();
+        string vhdxPath = Path.Combine(_tempRoot, "standby-vpn.vhdx");
+        string vmgsPath = Path.ChangeExtension(vhdxPath, ".vmgs");
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        ActiveVmHandle CreateStandby(
+            NetworkIsolationMode networkMode,
+            bool vpnTunnelPrewarmed,
+            HcnEndpointAllocation? endpoint = null)
+        {
+            return new ActiveVmHandle(
+                computeSystemId: $"standby-{networkMode}-{vpnTunnelPrewarmed}",
+                runtimeVmId: Guid.NewGuid(),
+                systemHandle: dummyHandle,
+                templateId: "tpl-vpn-standby",
+                templateName: "VPN Standby Template",
+                baseImageId: "base-vpn-standby",
+                guestUsername: SandvisorConstants.DefaultGuestUsername,
+                protectedPasswordBase64: string.Empty,
+                ephemeralVhdxPath: vhdxPath,
+                vmgsPath: vmgsPath,
+                networkEndpoint: endpoint,
+                networkMode: networkMode,
+                seedPlan9Share: null,
+                bootedAtUtc: now,
+                guestAgentReady: true,
+                gpuMode: GpuMode.Default,
+                hasGpuPv: false,
+                processorCount: 4,
+                memoryLimitMb: 4096,
+                vpnTunnelPrewarmed: vpnTunnelPrewarmed);
+        }
+
+        // 1. Pre-warmed VPN standby matches VpnTunnel ONLY — never AirGapped (prevents Wintun driver leakage).
+        ActiveVmHandle prewarmedVpn = CreateStandby(NetworkIsolationMode.VpnTunnel, vpnTunnelPrewarmed: true);
+        Assert.True(prewarmedVpn.VpnTunnelPrewarmed);
+        Assert.True(WarmStandbyPool.IsStandbyConfigurationMatch(
+            prewarmedVpn,
+            "tpl-vpn-standby",
+            NetworkIsolationMode.VpnTunnel,
+            GpuMode.Default,
+            processorCount: 4,
+            memoryLimitMb: 4096));
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationMatch(
+            prewarmedVpn,
+            "tpl-vpn-standby",
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Default,
+            processorCount: 4,
+            memoryLimitMb: 4096));
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationMatch(
+            prewarmedVpn,
+            "tpl-vpn-standby",
+            NetworkIsolationMode.InternetOnly,
+            GpuMode.Default,
+            processorCount: 4,
+            memoryLimitMb: 4096));
+
+        // Pre-warmed VPN standby with an unexpected HCN vNIC endpoint must never match VpnTunnel.
+        var unexpectedEndpoint = new HcnEndpointAllocation(
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            "unexpected-ep",
+            NetworkIsolationMode.VpnTunnel);
+        ActiveVmHandle prewarmedWithEndpoint = CreateStandby(
+            NetworkIsolationMode.VpnTunnel,
+            vpnTunnelPrewarmed: true,
+            endpoint: unexpectedEndpoint);
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationMatch(
+            prewarmedWithEndpoint,
+            "tpl-vpn-standby",
+            NetworkIsolationMode.VpnTunnel,
+            GpuMode.Default,
+            processorCount: 4,
+            memoryLimitMb: 4096));
+
+        // 2. Non-prewarmed AirGapped standby (no vNIC) matches both AirGapped and VpnTunnel,
+        //    while rejecting host-routed modes like InternetOnly.
+        ActiveVmHandle airGappedStandby = CreateStandby(NetworkIsolationMode.AirGapped, vpnTunnelPrewarmed: false);
+        Assert.False(airGappedStandby.VpnTunnelPrewarmed);
+        Assert.True(WarmStandbyPool.IsStandbyConfigurationMatch(
+            airGappedStandby,
+            "tpl-vpn-standby",
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Default,
+            processorCount: 4,
+            memoryLimitMb: 4096));
+        Assert.True(WarmStandbyPool.IsStandbyConfigurationMatch(
+            airGappedStandby,
+            "tpl-vpn-standby",
+            NetworkIsolationMode.VpnTunnel,
+            GpuMode.Default,
+            processorCount: 4,
+            memoryLimitMb: 4096));
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationMatch(
+            airGappedStandby,
+            "tpl-vpn-standby",
+            NetworkIsolationMode.InternetOnly,
+            GpuMode.Default,
+            processorCount: 4,
+            memoryLimitMb: 4096));
+
+        // Non-prewarmed AirGapped standby with an attached endpoint cannot be reused for VpnTunnel.
+        ActiveVmHandle airGappedWithEndpoint = CreateStandby(
+            NetworkIsolationMode.AirGapped,
+            vpnTunnelPrewarmed: false,
+            endpoint: unexpectedEndpoint);
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationMatch(
+            airGappedWithEndpoint,
+            "tpl-vpn-standby",
+            NetworkIsolationMode.VpnTunnel,
+            GpuMode.Default,
+            processorCount: 4,
+            memoryLimitMb: 4096));
     }
 
     public ValueTask DisposeAsync()

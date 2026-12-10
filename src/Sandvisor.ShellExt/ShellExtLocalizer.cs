@@ -24,6 +24,8 @@ internal static partial class ShellExtLocalizer
 
     private const string EnglishLanguageCode = "en-US";
     private const string SimplifiedChineseLanguageCode = "zh-CN";
+    private const string TraditionalChineseLanguageCode = "zh-TW";
+    private const string JapaneseLanguageCode = "ja-JP";
     private const string LocalesMarker = ".Locales.";
     private const string JsonExtension = ".json";
     private const int MaxFallbackChainDepth = 4;
@@ -32,6 +34,8 @@ internal static partial class ShellExtLocalizer
     [
         new LocaleRule(EnglishLanguageCode, ["en"], EnglishLanguageCode),
         new LocaleRule(SimplifiedChineseLanguageCode, ["zh-Hans", "zh-CN", "zh-SG"], EnglishLanguageCode),
+        new LocaleRule(TraditionalChineseLanguageCode, ["zh-Hant", "zh-TW", "zh-HK", "zh-MO"], EnglishLanguageCode),
+        new LocaleRule(JapaneseLanguageCode, ["ja"], EnglishLanguageCode),
     ];
 
     private static readonly FrozenDictionary<string, FrozenDictionary<string, string>> s_catalogs =

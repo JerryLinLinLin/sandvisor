@@ -286,6 +286,11 @@ public sealed class GuestControlServer : IAsyncDisposable
 
     public int ActiveClientCount => _activeClients.Count;
 
+    private bool IsGuestServiceRuntime =>
+        _applyGuestSessionHardening
+        && OperatingSystem.IsWindows()
+        && WindowsServiceHelpers.IsWindowsService();
+
     public static GuestControlServer CreateForTcpLoopback(
         int listenPort = 0,
         Plan9MountManager? mountManager = null,
@@ -551,11 +556,12 @@ public sealed class GuestControlServer : IAsyncDisposable
                     CancellationToken.None);
             }
 
-            if (_applyGuestSessionHardening
-                && OperatingSystem.IsWindows()
-                && WindowsServiceHelpers.IsWindowsService())
+            if (IsGuestServiceRuntime)
             {
                 ApplyGuestSessionHardeningBestEffort(_logger);
+                _ = GuestProfileInitializer.EnsureUserProfileInitializedBestEffort(
+                    SandvisorConstants.DefaultGuestUsername,
+                    _logger);
             }
 
             _telemetryCollector.Start();
@@ -837,6 +843,11 @@ public sealed class GuestControlServer : IAsyncDisposable
                 ErrorMessage: "MountPoint is required for MountPlan9Share.");
         }
 
+        if (IsGuestServiceRuntime)
+        {
+            _ = GuestProfileInitializer.EnsureUserProfileForPathBestEffort(request.MountPoint, _logger);
+        }
+
         uint port = request.Plan9Port == 0 ? SandvisorConstants.Plan9Port : request.Plan9Port;
         Plan9MountEntry mount = await _mountManager.MountAsync(
             request.ShareAccessName,
@@ -905,7 +916,7 @@ public sealed class GuestControlServer : IAsyncDisposable
         return new GuestControlResponse(request.RequestId, Success: true);
     }
 
-    private static async Task<GuestControlResponse> HandleReceiveFileAsync(
+    private async Task<GuestControlResponse> HandleReceiveFileAsync(
         GuestControlRequest request,
         Dictionary<string, FileStream>? openReceiveStreams,
         CancellationToken cancellationToken)
@@ -927,6 +938,11 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
 
         string destinationPath = Path.GetFullPath(request.DestinationPath.Trim().Trim('"'));
+        if (IsGuestServiceRuntime)
+        {
+            _ = GuestProfileInitializer.EnsureUserProfileForPathBestEffort(destinationPath, _logger);
+        }
+
         byte[] payload = string.IsNullOrEmpty(request.ContentBase64)
             ? []
             : Convert.FromBase64String(request.ContentBase64);

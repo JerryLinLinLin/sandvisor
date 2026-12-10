@@ -173,6 +173,9 @@ internal static unsafe partial class GuestSystemNative
     internal const uint MoveFileReplaceExisting = 0x00000001u;
     internal const uint MoveFileCopyAllowed = 0x00000002u;
 
+    internal const uint SidTypeUser = 1u;
+    internal const int HResultAlreadyExists = unchecked((int)0x800700B7);
+
     internal static readonly nint s_hkeyLocalMachine = new(unchecked((int)0x80000002));
     internal static readonly nint s_hkeyUsers = new(unchecked((int)0x80000003));
 
@@ -364,6 +367,44 @@ internal static unsafe partial class GuestSystemNative
         string? deviceName,
         char* targetPath,
         uint maxChars);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "LocalFree", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial nint LocalFree(nint memoryHandle);
+
+    [LibraryImport(
+        "advapi32.dll",
+        EntryPoint = "LookupAccountNameW",
+        StringMarshalling = StringMarshalling.Utf16,
+        SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool LookupAccountNameW(
+        string? systemName,
+        string accountName,
+        void* sid,
+        ref uint sidByteLength,
+        char* referencedDomainName,
+        ref uint referencedDomainNameCharLength,
+        out uint sidNameUse);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "ConvertSidToStringSidW", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool ConvertSidToStringSidW(
+        void* sid,
+        out nint stringSid);
+
+    [LibraryImport(
+        "userenv.dll",
+        EntryPoint = "CreateProfile",
+        StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial int CreateProfile(
+        string userSid,
+        string userName,
+        char* profilePath,
+        uint profilePathCharLength);
 
     [LibraryImport("advapi32.dll", EntryPoint = "OpenProcessToken", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

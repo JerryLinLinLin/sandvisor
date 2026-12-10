@@ -21,9 +21,27 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
 
     private const int ExpectedSeparatorBeforeFlag = 0x20;
 
+    private static readonly string[] s_expectedLocaleCodes =
+    [
+        SandvisorLocalizer.EnglishLanguageCode,
+        SandvisorLocalizer.SimplifiedChineseLanguageCode,
+        SandvisorLocalizer.TraditionalChineseLanguageCode,
+        SandvisorLocalizer.JapaneseLanguageCode,
+    ];
+
+    private static readonly string[] s_expectedSupportedLanguageCodes =
+    [
+        SandvisorLocalizer.AutoLanguageCode,
+        SandvisorLocalizer.EnglishLanguageCode,
+        SandvisorLocalizer.SimplifiedChineseLanguageCode,
+        SandvisorLocalizer.TraditionalChineseLanguageCode,
+        SandvisorLocalizer.JapaneseLanguageCode,
+    ];
+
     private static readonly string[] s_disallowedTerms =
     [
         "宿主机",
+        "宿主機",
         "冷启动",
         "cold boot",
         "零侵入",
@@ -137,28 +155,30 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
     public void SandvisorLocalizerSwitchesLanguagesLiveAndExposesDynamicRegistry()
     {
         IReadOnlyList<LanguageDescriptor> supported = SandvisorLocalizer.SupportedLanguages;
-        Assert.True(supported.Count >= 2);
+        Assert.Equal(4, supported.Count);
 
-        LanguageDescriptor english = Assert.Single(
-            supported,
-            static d => string.Equals(d.Code, SandvisorLocalizer.EnglishLanguageCode, StringComparison.Ordinal));
-        Assert.Equal("English", english.NativeName);
-        Assert.Contains("en", english.CulturePrefixes);
+        Assert.Equal(SandvisorLocalizer.EnglishLanguageCode, supported[0].Code);
+        Assert.Equal("English", supported[0].NativeName);
+        Assert.Contains("en", supported[0].CulturePrefixes);
 
-        LanguageDescriptor zhCn = Assert.Single(
-            supported,
-            static d => string.Equals(d.Code, SandvisorLocalizer.SimplifiedChineseLanguageCode, StringComparison.Ordinal));
-        Assert.Equal("简体中文", zhCn.NativeName);
-        Assert.Contains("zh-Hans", zhCn.CulturePrefixes);
-        Assert.Contains("zh-CN", zhCn.CulturePrefixes);
-        Assert.Contains("zh-SG", zhCn.CulturePrefixes);
+        Assert.Equal(SandvisorLocalizer.SimplifiedChineseLanguageCode, supported[1].Code);
+        Assert.Equal("简体中文", supported[1].NativeName);
+        Assert.Contains("zh-Hans", supported[1].CulturePrefixes);
+        Assert.Contains("zh-CN", supported[1].CulturePrefixes);
+        Assert.Contains("zh-SG", supported[1].CulturePrefixes);
 
-        Assert.Equal(supported.Count + 1, SandvisorLocalizer.SupportedLanguageCodes.Count);
-        Assert.Equal(SandvisorLocalizer.AutoLanguageCode, SandvisorLocalizer.SupportedLanguageCodes[0]);
-        for (int i = 0; i < supported.Count; i++)
-        {
-            Assert.Equal(supported[i].Code, SandvisorLocalizer.SupportedLanguageCodes[i + 1]);
-        }
+        Assert.Equal(SandvisorLocalizer.TraditionalChineseLanguageCode, supported[2].Code);
+        Assert.Equal("繁體中文", supported[2].NativeName);
+        Assert.Contains("zh-Hant", supported[2].CulturePrefixes);
+        Assert.Contains("zh-TW", supported[2].CulturePrefixes);
+        Assert.Contains("zh-HK", supported[2].CulturePrefixes);
+        Assert.Contains("zh-MO", supported[2].CulturePrefixes);
+
+        Assert.Equal(SandvisorLocalizer.JapaneseLanguageCode, supported[3].Code);
+        Assert.Equal("日本語", supported[3].NativeName);
+        Assert.Contains("ja", supported[3].CulturePrefixes);
+
+        Assert.Equal(s_expectedSupportedLanguageCodes, SandvisorLocalizer.SupportedLanguageCodes);
 
         int changeEventCount = 0;
         void OnLanguageChanged()
@@ -193,23 +213,77 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
                 englishValues[key] = value;
             }
 
-            int eventsBeforeSwitch = changeEventCount;
-            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            string englishAppHome = Loc.GetApp("Nav.Home");
+            string englishAppVpn = Loc.GetApp("Home.LaunchStepVpn");
+            Assert.False(string.IsNullOrWhiteSpace(englishAppHome));
+            Assert.False(string.IsNullOrWhiteSpace(englishAppVpn));
 
+            int eventsBeforeSwitch = changeEventCount;
+
+            // Switch to Simplified Chinese (zh-CN).
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
             Assert.Equal(SandvisorLocalizer.SimplifiedChineseLanguageCode, SandvisorLocalizer.EffectiveLanguage);
             Assert.Equal(eventsBeforeSwitch + 1, changeEventCount);
 
+            var zhCnValues = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (string key in keysToVerify)
             {
-                string chineseValue = SandvisorLocalizer.Get(key);
-                Assert.False(string.IsNullOrWhiteSpace(chineseValue));
-                Assert.NotEqual(key, chineseValue);
-                Assert.NotEqual(englishValues[key], chineseValue);
+                string value = SandvisorLocalizer.Get(key);
+                Assert.False(string.IsNullOrWhiteSpace(value));
+                Assert.NotEqual(key, value);
+                Assert.NotEqual(englishValues[key], value);
+                zhCnValues[key] = value;
             }
 
+            string zhCnAppHome = Loc.GetApp("Nav.Home");
+            string zhCnAppVpn = Loc.GetApp("Home.LaunchStepVpn");
+            Assert.NotEqual(englishAppHome, zhCnAppHome);
+            Assert.NotEqual(englishAppVpn, zhCnAppVpn);
+
+            // Switch to Traditional Chinese (zh-TW).
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.TraditionalChineseLanguageCode);
+            Assert.Equal(SandvisorLocalizer.TraditionalChineseLanguageCode, SandvisorLocalizer.EffectiveLanguage);
+            Assert.Equal(eventsBeforeSwitch + 2, changeEventCount);
+
+            foreach (string key in keysToVerify)
+            {
+                string value = SandvisorLocalizer.Get(key);
+                Assert.False(string.IsNullOrWhiteSpace(value));
+                Assert.NotEqual(key, value);
+                Assert.NotEqual(englishValues[key], value);
+                Assert.NotEqual(zhCnValues[key], value);
+            }
+
+            string zhTwAppHome = Loc.GetApp("Nav.Home");
+            string zhTwAppVpn = Loc.GetApp("Home.LaunchStepVpn");
+            Assert.NotEqual(englishAppHome, zhTwAppHome);
+            Assert.NotEqual(zhCnAppHome, zhTwAppHome);
+            Assert.NotEqual(zhCnAppVpn, zhTwAppVpn);
+
+            // Switch to Japanese (ja-JP).
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.JapaneseLanguageCode);
+            Assert.Equal(SandvisorLocalizer.JapaneseLanguageCode, SandvisorLocalizer.EffectiveLanguage);
+            Assert.Equal(eventsBeforeSwitch + 3, changeEventCount);
+
+            foreach (string key in keysToVerify)
+            {
+                string value = SandvisorLocalizer.Get(key);
+                Assert.False(string.IsNullOrWhiteSpace(value));
+                Assert.NotEqual(key, value);
+                Assert.NotEqual(englishValues[key], value);
+            }
+
+            string jaAppHome = Loc.GetApp("Nav.Home");
+            string jaAppVpn = Loc.GetApp("Home.LaunchStepVpn");
+            Assert.NotEqual(englishAppHome, jaAppHome);
+            Assert.NotEqual(zhCnAppHome, jaAppHome);
+            Assert.NotEqual(zhTwAppHome, jaAppHome);
+            Assert.NotEqual(englishAppVpn, jaAppVpn);
+
+            // Switch back to English (en-US).
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
             Assert.Equal(SandvisorLocalizer.EnglishLanguageCode, SandvisorLocalizer.EffectiveLanguage);
-            Assert.Equal(eventsBeforeSwitch + 2, changeEventCount);
+            Assert.Equal(eventsBeforeSwitch + 4, changeEventCount);
         }
         finally
         {
@@ -222,7 +296,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
     {
         IReadOnlyList<LanguageDescriptor> builtIn = SandvisorLocalizer.SupportedLanguages;
 
-        // Exact & prefix matches.
+        // Exact & subtag-prefix matches across all 4 built-in locales (en-US, zh-CN, zh-TW, ja-JP).
         Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("en-US", builtIn));
         Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("en-GB", builtIn));
         Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("en", builtIn));
@@ -230,32 +304,46 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         Assert.Equal("zh-CN", SandvisorLocalizer.ResolveLanguageCode("zh-Hans", builtIn));
         Assert.Equal("zh-CN", SandvisorLocalizer.ResolveLanguageCode("zh-Hans-CN", builtIn));
         Assert.Equal("zh-CN", SandvisorLocalizer.ResolveLanguageCode("zh-SG", builtIn));
+        Assert.Equal("zh-TW", SandvisorLocalizer.ResolveLanguageCode("zh-TW", builtIn));
+        Assert.Equal("zh-TW", SandvisorLocalizer.ResolveLanguageCode("zh-Hant", builtIn));
+        Assert.Equal("zh-TW", SandvisorLocalizer.ResolveLanguageCode("zh-Hant-TW", builtIn));
+        Assert.Equal("zh-TW", SandvisorLocalizer.ResolveLanguageCode("zh-Hant-HK", builtIn));
+        Assert.Equal("zh-TW", SandvisorLocalizer.ResolveLanguageCode("zh-HK", builtIn));
+        Assert.Equal("zh-TW", SandvisorLocalizer.ResolveLanguageCode("zh-MO", builtIn));
+        Assert.Equal("ja-JP", SandvisorLocalizer.ResolveLanguageCode("ja", builtIn));
+        Assert.Equal("ja-JP", SandvisorLocalizer.ResolveLanguageCode("ja-JP", builtIn));
 
-        // Traditional Chinese tags must not be hijacked into zh-CN when zh-TW is not loaded.
-        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("zh-TW", builtIn));
-        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("zh-Hant", builtIn));
-        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("zh-HK", builtIn));
-
-        // Unknown / empty cultures fall back cleanly to en-US.
-        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("ja-JP", builtIn));
+        // Unknown / unsupported / empty cultures fall back cleanly to en-US.
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("fr-FR", builtIn));
         Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("de-DE", builtIn));
         Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode(string.Empty, builtIn));
         Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode(null, builtIn));
 
-        // Future locales (zh-TW with explicit Hant prefixes, ja-JP with unambiguous primary subtag,
-        // and ambiguous pt-BR/pt-PT) resolve deterministically.
+        // When zh-TW is absent from a reduced descriptor set, Traditional Chinese tags must never be hijacked into zh-CN.
+        LanguageDescriptor[] zhCnOnly =
+        [
+            new LanguageDescriptor("en-US", "English", ["en"], "en-US"),
+            new LanguageDescriptor("zh-CN", "简体中文", ["zh-Hans", "zh-CN", "zh-SG"], "en-US"),
+        ];
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("zh-TW", zhCnOnly));
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("zh-Hant", zhCnOnly));
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("zh-HK", zhCnOnly));
+        Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("zh-MO", zhCnOnly));
+
+        // Extended descriptors (including ambiguous pt-BR/pt-PT) resolve deterministically.
         LanguageDescriptor[] extended =
         [
             new LanguageDescriptor("en-US", "English", ["en"], "en-US"),
             new LanguageDescriptor("zh-CN", "简体中文", ["zh-Hans", "zh-CN", "zh-SG"], "en-US"),
-            new LanguageDescriptor("zh-TW", "繁體中文", ["zh-Hant", "zh-TW", "zh-HK"], "zh-CN"),
-            new LanguageDescriptor("ja-JP", "日本語", [], "en-US"),
+            new LanguageDescriptor("zh-TW", "繁體中文", ["zh-Hant", "zh-TW", "zh-HK", "zh-MO"], "zh-CN"),
+            new LanguageDescriptor("ja-JP", "日本語", ["ja"], "en-US"),
             new LanguageDescriptor("pt-BR", "Português (Brasil)", [], "en-US"),
             new LanguageDescriptor("pt-PT", "Português (Portugal)", [], "en-US"),
         ];
 
         Assert.Equal("zh-TW", SandvisorLocalizer.ResolveLanguageCode("zh-Hant-HK", extended));
         Assert.Equal("zh-TW", SandvisorLocalizer.ResolveLanguageCode("zh-HK", extended));
+        Assert.Equal("zh-TW", SandvisorLocalizer.ResolveLanguageCode("zh-MO", extended));
         Assert.Equal("ja-JP", SandvisorLocalizer.ResolveLanguageCode("ja", extended));
         Assert.Equal("pt-BR", SandvisorLocalizer.ResolveLanguageCode("pt-BR", extended));
         Assert.Equal("en-US", SandvisorLocalizer.ResolveLanguageCode("pt-AO", extended));
@@ -307,10 +395,18 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
 
         string repoRoot = FindRepositoryRoot();
 
-        // 3. Sandvisor.Setup JSON locale files on disk.
+        // 3. Sandvisor.Setup JSON locale files on disk (including Tooltip.LanguageSwitch for LanguageMenuTooltip).
         string setupLocalesDir = Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Localization", "Locales");
         Dictionary<string, FrozenDictionary<string, string>> setupCatalogs = LoadJsonLocalesFromDirectory(setupLocalesDir);
         AssertCatalogSetParity("Sandvisor.Setup", setupCatalogs, forbidMiddot: false);
+        for (int i = 0; i < s_expectedLocaleCodes.Length; i++)
+        {
+            string localeCode = s_expectedLocaleCodes[i];
+            Assert.True(
+                setupCatalogs[localeCode].TryGetValue("Tooltip.LanguageSwitch", out string? tooltip)
+                && !string.IsNullOrWhiteSpace(tooltip),
+                $"Sandvisor.Setup ({localeCode}): missing or empty Tooltip.LanguageSwitch for SetupLoc.LanguageMenuTooltip.");
+        }
 
         // 4. Sandvisor.ShellExt linked/local JSON locale files.
         Dictionary<string, FrozenDictionary<string, string>> shellExtCatalogs = LoadShellExtLocaleCatalogs(repoRoot);
@@ -405,7 +501,15 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         IReadOnlyDictionary<string, FrozenDictionary<string, string>> catalogs,
         bool forbidMiddot)
     {
-        Assert.True(catalogs.Count >= 2, $"{projectName}: expected at least en-US and zh-CN catalogs.");
+        Assert.Equal(s_expectedLocaleCodes.Length, catalogs.Count);
+        for (int i = 0; i < s_expectedLocaleCodes.Length; i++)
+        {
+            string expectedLocale = s_expectedLocaleCodes[i];
+            Assert.True(
+                catalogs.TryGetValue(expectedLocale, out _),
+                $"{projectName}: missing required locale catalog '{expectedLocale}'.");
+        }
+
         Assert.True(
             catalogs.TryGetValue(SandvisorLocalizer.EnglishLanguageCode, out FrozenDictionary<string, string>? neutral),
             $"{projectName}: missing neutral en-US catalog.");

@@ -25,8 +25,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
 {
     private const int RelayBufferSize = 65536;
     private static readonly TimeSpan s_adapterWaitTimeout = TimeSpan.FromSeconds(10);
-    private static readonly TimeSpan s_adapterPollInterval = TimeSpan.FromMilliseconds(100);
-    private static readonly TimeSpan s_netshCommandTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_adapterPollInterval = TimeSpan.FromMilliseconds(25);
     private static readonly TimeSpan s_muxReadyWaitTimeout = TimeSpan.FromSeconds(5);
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -165,6 +164,12 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
         }
     }
 
+    internal static int MibIpForwardRow2Size => IpHelperNative.MibIpForwardRow2Size;
+
+    internal static int DnsInterfaceSettingsSize => IpHelperNative.DnsInterfaceSettingsSize;
+
+    internal static TimeSpan AdapterPollInterval => s_adapterPollInterval;
+
     internal string? ActiveConfigPath => _configFilePath;
 
     internal string ActiveAdapterName => _activeAdapterName;
@@ -259,8 +264,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
                         s_adapterWaitTimeout,
                         cancellationToken).ConfigureAwait(false);
 
-                    await ConfigureGuestRoutesAndDnsAsync(effectiveAdapterName, v4IfIndex, v6IfIndex, cancellationToken)
-                        .ConfigureAwait(false);
+                    ConfigureGuestRoutesAndDns(effectiveAdapterName, v4IfIndex, v6IfIndex, cancellationToken);
                     TryFlushDnsCacheBestEffort();
                 }
 
@@ -660,186 +664,98 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
         return false;
     }
 
-    private async Task ConfigureGuestRoutesAndDnsAsync(
+    private void ConfigureGuestRoutesAndDns(
         string adapterName,
         int ipv4IfIndex,
         int? ipv6IfIndex,
         CancellationToken cancellationToken)
     {
-        string v4IndexText = ipv4IfIndex.ToString(CultureInfo.InvariantCulture);
+        cancellationToken.ThrowIfCancellationRequested();
 
-        (int addV4Exit, string addV4Out, string addV4Err) = await RunNetshAsync(
-            [
-                "interface",
-                "ipv4",
-                "add",
-                "route",
-                "0.0.0.0/0",
-                $"interface={v4IndexText}",
-                "nexthop=0.0.0.0",
-                "metric=1",
-                "store=active",
-            ],
-            cancellationToken).ConfigureAwait(false);
-
-        if (addV4Exit != 0)
-        {
-            (int setV4Exit, string setV4Out, string setV4Err) = await RunNetshAsync(
-                [
-                    "interface",
-                    "ipv4",
-                    "set",
-                    "route",
-                    "0.0.0.0/0",
-                    $"interface={v4IndexText}",
-                    "nexthop=0.0.0.0",
-                    "metric=1",
-                    "store=active",
-                ],
-                cancellationToken).ConfigureAwait(false);
-
-            if (setV4Exit != 0)
-            {
-                throw new InvalidOperationException(
-                    $"Failed to configure IPv4 default route for '{adapterName}' (add exit={addV4Exit}: '{addV4Out} {addV4Err}'; set exit={setV4Exit}: '{setV4Out} {setV4Err}').");
-            }
-        }
-
-        (int dnsV4Exit, string dnsV4Out, string dnsV4Err) = await RunNetshAsync(
-            [
-                "interface",
-                "ipv4",
-                "set",
-                "dnsservers",
-                $"name={adapterName}",
-                "static",
-                SandvisorConstants.GuestVpnGatewayIpv4,
-                "primary",
-                "validate=no",
-            ],
-            cancellationToken).ConfigureAwait(false);
-
-        if (dnsV4Exit != 0)
+        uint v4Index = checked((uint)ipv4IfIndex);
+        if (!IpHelperNative.TryResolveInterfaceLuidAndGuid(
+                v4Index,
+                out ulong v4Luid,
+                out Guid v4Guid,
+                out uint v4ResolveError))
         {
             throw new InvalidOperationException(
-                $"Failed to configure IPv4 DNS server for '{adapterName}' (exit={dnsV4Exit}: '{dnsV4Out} {dnsV4Err}').");
+                $"Failed to resolve IPv4 interface LUID/GUID for '{adapterName}' (index={ipv4IfIndex}, Win32 error {v4ResolveError}).");
+        }
+
+        uint v4RouteError = IpHelperNative.UpsertActiveDefaultRoute(
+            v4Luid,
+            v4Index,
+            IpHelperNative.AfInet,
+            metric: 1u,
+            out uint v4CreateError,
+            out uint v4SetError);
+        if (v4RouteError != IpHelperNative.NoError)
+        {
+            throw new InvalidOperationException(
+                $"Failed to configure IPv4 default route for '{adapterName}' (index={ipv4IfIndex}, create error={v4CreateError}, set error={v4SetError}).");
+        }
+
+        uint v4DnsError = IpHelperNative.SetInterfaceStaticNameServers(
+            v4Guid,
+            SandvisorConstants.GuestVpnGatewayIpv4,
+            ipv6: false);
+        if (v4DnsError != IpHelperNative.NoError)
+        {
+            throw new InvalidOperationException(
+                $"Failed to configure IPv4 DNS server for '{adapterName}' (index={ipv4IfIndex}, Win32 error {v4DnsError}).");
         }
 
         if (ipv6IfIndex is int v6If && v6If > 0)
         {
-            string v6IndexText = v6If.ToString(CultureInfo.InvariantCulture);
+            cancellationToken.ThrowIfCancellationRequested();
 
-            (int addV6Exit, string _, string _) = await RunNetshAsync(
-                [
-                    "interface",
-                    "ipv6",
-                    "add",
-                    "route",
-                    "::/0",
-                    $"interface={v6IndexText}",
-                    "nexthop=::",
-                    "metric=1",
-                    "store=active",
-                ],
-                cancellationToken).ConfigureAwait(false);
-
-            if (addV6Exit != 0)
+            uint v6Index = checked((uint)v6If);
+            ulong v6Luid;
+            Guid v6Guid;
+            if (v6Index == v4Index)
             {
-                (int setV6Exit, string setV6Out, string setV6Err) = await RunNetshAsync(
-                    [
-                        "interface",
-                        "ipv6",
-                        "set",
-                        "route",
-                        "::/0",
-                        $"interface={v6IndexText}",
-                        "nexthop=::",
-                        "metric=1",
-                        "store=active",
-                    ],
-                    cancellationToken).ConfigureAwait(false);
-
-                if (setV6Exit != 0 && _logger is not null && _logger.IsEnabled(LogLevel.Warning))
+                v6Luid = v4Luid;
+                v6Guid = v4Guid;
+            }
+            else if (!IpHelperNative.TryResolveInterfaceLuidAndGuid(
+                v6Index,
+                out v6Luid,
+                out v6Guid,
+                out uint v6ResolveError))
+            {
+                if (_logger is not null && _logger.IsEnabled(LogLevel.Warning))
                 {
-                    string setV6Output = $"{setV6Out} {setV6Err}".Trim();
-                    GuestVpnTunnelLog.Ipv6NetshWarning(_logger, "route", setV6Exit, setV6Output);
+                    GuestVpnTunnelLog.Ipv6ConfigWarning(_logger, "resolve-interface", v6ResolveError);
                 }
+
+                return;
             }
 
-            (int dnsV6Exit, string dnsV6Out, string dnsV6Err) = await RunNetshAsync(
-                [
-                    "interface",
-                    "ipv6",
-                    "set",
-                    "dnsservers",
-                    $"name={adapterName}",
-                    "static",
-                    SandvisorConstants.GuestVpnGatewayIpv6,
-                    "primary",
-                    "validate=no",
-                ],
-                cancellationToken).ConfigureAwait(false);
-
-            if (dnsV6Exit != 0 && _logger is not null && _logger.IsEnabled(LogLevel.Warning))
+            uint v6RouteError = IpHelperNative.UpsertActiveDefaultRoute(
+                v6Luid,
+                v6Index,
+                IpHelperNative.AfInet6,
+                metric: 1u,
+                out _,
+                out _);
+            if (v6RouteError != IpHelperNative.NoError
+                && _logger is not null
+                && _logger.IsEnabled(LogLevel.Warning))
             {
-                string dnsV6Output = $"{dnsV6Out} {dnsV6Err}".Trim();
-                GuestVpnTunnelLog.Ipv6NetshWarning(_logger, "dnsservers", dnsV6Exit, dnsV6Output);
+                GuestVpnTunnelLog.Ipv6ConfigWarning(_logger, "route", v6RouteError);
             }
-        }
-    }
 
-    private static async Task<(int ExitCode, string StdOut, string StdErr)> RunNetshAsync(
-        IReadOnlyList<string> arguments,
-        CancellationToken cancellationToken)
-    {
-        string netshPath = Path.Combine(Environment.SystemDirectory, "netsh.exe");
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = netshPath,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-
-        for (int i = 0; i < arguments.Count; i++)
-        {
-            startInfo.ArgumentList.Add(arguments[i]);
-        }
-
-        using var process = new Process { StartInfo = startInfo };
-        if (!process.Start())
-        {
-            throw new InvalidOperationException($"Failed to start '{netshPath}'.");
-        }
-
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(s_netshCommandTimeout);
-
-        Task<string> stdOutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
-        Task<string> stdErrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
-
-        try
-        {
-            await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
-            string[] outputs = await Task.WhenAll(stdOutTask, stdErrTask).ConfigureAwait(false);
-            return (process.ExitCode, outputs[0].Trim(), outputs[1].Trim());
-        }
-        catch
-        {
-            try
+            uint v6DnsError = IpHelperNative.SetInterfaceStaticNameServers(
+                v6Guid,
+                SandvisorConstants.GuestVpnGatewayIpv6,
+                ipv6: true);
+            if (v6DnsError != IpHelperNative.NoError
+                && _logger is not null
+                && _logger.IsEnabled(LogLevel.Warning))
             {
-                if (!process.HasExited)
-                {
-                    process.Kill(entireProcessTree: true);
-                }
+                GuestVpnTunnelLog.Ipv6ConfigWarning(_logger, "dnsservers", v6DnsError);
             }
-            catch (InvalidOperationException)
-            {
-                // Already exited.
-            }
-
-            throw;
         }
     }
 
@@ -1492,8 +1408,8 @@ internal static partial class GuestVpnTunnelLog
     [LoggerMessage(
         EventId = 6002,
         Level = LogLevel.Warning,
-        Message = "Guest VPN IPv6 configuration ({Operation}) returned netsh exit code {ExitCode}: {Output}")]
-    internal static partial void Ipv6NetshWarning(ILogger logger, string operation, int exitCode, string output);
+        Message = "Guest VPN IPv6 configuration ({Operation}) returned Win32 error {ErrorCode}.")]
+    internal static partial void Ipv6ConfigWarning(ILogger logger, string operation, uint errorCode);
 
     [LoggerMessage(
         EventId = 6003,

@@ -1,7 +1,6 @@
 {
-  "Language.ShortLabel": "EN",
-  "Language.SwitchToTooltip": "Switch to English",
   "Window.Title": "Sandvisor Setup",
+  "Tooltip.LanguageSwitch": "Language",
   "Tooltip.ThemeSwitch": "Toggle light or dark theme",
   "Tooltip.Close": "Close",
   "Tooltip.BrowseFolder": "Browse install folder",

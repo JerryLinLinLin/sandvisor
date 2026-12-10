@@ -763,6 +763,12 @@ public sealed class SandvisorConfigStore : IDisposable
         int resolvedMaxTelemetryMb = settings.MaxTelemetryStorageMb <= 0
             ? 1024
             : settings.MaxTelemetryStorageMb;
+        string resolvedHomeTargetMode = string.Equals(settings.HomeTargetMode, "existing", StringComparison.OrdinalIgnoreCase)
+            ? "existing"
+            : "new";
+        string? resolvedHomeSelectedSandboxId = string.IsNullOrWhiteSpace(settings.HomeSelectedSandboxId)
+            ? null
+            : settings.HomeSelectedSandboxId.Trim();
 
         if (ReferenceEquals(resolvedDataRoot, settings.DataRootPath)
             && ReferenceEquals(resolvedAccent, settings.DefaultBorderAccentHex)
@@ -776,7 +782,9 @@ public sealed class SandvisorConfigStore : IDisposable
             && resolvedDefaultMemoryMb == settings.DefaultMemoryLimitMb
             && resolvedTemplateCpu == settings.TemplateProcessorCount
             && resolvedTemplateMemoryMb == settings.TemplateMemoryLimitMb
-            && resolvedMaxTelemetryMb == settings.MaxTelemetryStorageMb)
+            && resolvedMaxTelemetryMb == settings.MaxTelemetryStorageMb
+            && string.Equals(resolvedHomeTargetMode, settings.HomeTargetMode, StringComparison.Ordinal)
+            && string.Equals(resolvedHomeSelectedSandboxId, settings.HomeSelectedSandboxId, StringComparison.Ordinal))
         {
             return settings;
         }
@@ -796,6 +804,8 @@ public sealed class SandvisorConfigStore : IDisposable
             TemplateProcessorCount = resolvedTemplateCpu,
             TemplateMemoryLimitMb = resolvedTemplateMemoryMb,
             MaxTelemetryStorageMb = resolvedMaxTelemetryMb,
+            HomeTargetMode = resolvedHomeTargetMode,
+            HomeSelectedSandboxId = resolvedHomeSelectedSandboxId,
         };
     }
 

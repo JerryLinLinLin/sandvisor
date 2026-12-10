@@ -55,6 +55,16 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnLanguageMenuItemClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Control { DataContext: SetupLanguageItemViewModel item })
+        {
+            _viewModel.SelectLanguageCommand.Execute(item.Code);
+        }
+
+        LanguageMenuButton?.Flyout?.Hide();
+    }
+
     private async void OnCopyRemediationClick(object? sender, RoutedEventArgs e)
     {
         if (sender is not Control { DataContext: PrerequisiteItemViewModel item }

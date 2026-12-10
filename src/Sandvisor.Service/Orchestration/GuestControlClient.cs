@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.Sockets;
 using System.Reflection;
@@ -14,6 +15,11 @@ namespace Sandvisor.Service.Orchestration;
 
 internal sealed partial class GuestControlClient
 {
+    private readonly record struct CachedHostFileHash(
+        long FileLength,
+        long LastWriteTimeUtcTicks,
+        string Sha256Hex);
+
     private const string FallbackGuestAgentVersion = "1.4.0";
     private const int FileTransferChunkBytes = 1024 * 1024;
 
@@ -28,12 +34,8 @@ internal sealed partial class GuestControlClient
     private static readonly TimeSpan s_upgradeReadyTimeout = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan s_upgradePollDelay = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan s_vpnConfigureTimeout = TimeSpan.FromSeconds(30);
-    private static readonly Lock s_hostAgentHashLock = new();
-
-    private static string? s_cachedHostAgentPath;
-    private static DateTime s_cachedHostAgentLastWriteUtc;
-    private static long s_cachedHostAgentLength;
-    private static string? s_cachedHostAgentSha256;
+    private static readonly ConcurrentDictionary<string, CachedHostFileHash> s_hostFileHashCache =
+        new(StringComparer.OrdinalIgnoreCase);
 
     private readonly ILogger _logger;
 
@@ -632,19 +634,21 @@ internal sealed partial class GuestControlClient
         string guestVpnDirectory = Path.GetDirectoryName(guestTunnelExecutablePath)
             ?? BaseImageBuilder.ResolveGuestVpnDirectory(template, baseImage);
 
-        await EnsureVpnRuntimeComponentAsync(
+        Task wintunTask = EnsureVpnRuntimeComponentAsync(
             runtimeVmId,
             hostFileName: SandvisorConstants.WintunDllFileName,
             guestDestinationPath: Path.Combine(guestVpnDirectory, SandvisorConstants.WintunDllFileName),
             expectedSha256: SandvisorConstants.WintunExpectedSha256,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+            cancellationToken: cancellationToken);
 
-        await EnsureVpnRuntimeComponentAsync(
+        Task tunnelTask = EnsureVpnRuntimeComponentAsync(
             runtimeVmId,
             hostFileName: SandvisorConstants.HevSocks5TunnelFileName,
             guestDestinationPath: guestTunnelExecutablePath,
             expectedSha256: SandvisorConstants.HevSocks5TunnelExpectedSha256,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+            cancellationToken: cancellationToken);
+
+        await Task.WhenAll(wintunTask, tunnelTask).ConfigureAwait(false);
     }
 
     private async Task EnsureVpnRuntimeComponentAsync(
@@ -662,7 +666,7 @@ internal sealed partial class GuestControlClient
                 hostPath);
         }
 
-        string hostSha256 = await ComputeFileSha256HexAsync(hostPath, cancellationToken).ConfigureAwait(false);
+        string hostSha256 = await GetCachedHostFileSha256HexAsync(hostPath, cancellationToken).ConfigureAwait(false);
         if (!string.Equals(hostSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidDataException(
@@ -1155,33 +1159,7 @@ internal sealed partial class GuestControlClient
 
         try
         {
-            string fullPath = Path.GetFullPath(hostAgentPath);
-            var fileInfo = new FileInfo(fullPath);
-            DateTime lastWriteUtc = fileInfo.LastWriteTimeUtc;
-            long length = fileInfo.Length;
-
-            lock (s_hostAgentHashLock)
-            {
-                if (string.Equals(s_cachedHostAgentPath, fullPath, StringComparison.OrdinalIgnoreCase)
-                    && s_cachedHostAgentLastWriteUtc == lastWriteUtc
-                    && s_cachedHostAgentLength == length
-                    && !string.IsNullOrEmpty(s_cachedHostAgentSha256))
-                {
-                    return s_cachedHostAgentSha256;
-                }
-            }
-
-            string computedHash = await ComputeFileSha256HexAsync(fullPath, cancellationToken).ConfigureAwait(false);
-
-            lock (s_hostAgentHashLock)
-            {
-                s_cachedHostAgentPath = fullPath;
-                s_cachedHostAgentLastWriteUtc = lastWriteUtc;
-                s_cachedHostAgentLength = length;
-                s_cachedHostAgentSha256 = computedHash;
-            }
-
-            return computedHash;
+            return await GetCachedHostFileSha256HexAsync(hostAgentPath, cancellationToken).ConfigureAwait(false);
         }
         catch (IOException)
         {
@@ -1191,6 +1169,36 @@ internal sealed partial class GuestControlClient
         {
             return null;
         }
+    }
+
+    private static async Task<string> GetCachedHostFileSha256HexAsync(
+        string hostFilePath,
+        CancellationToken cancellationToken)
+    {
+        string fullPath = Path.GetFullPath(hostFilePath);
+        var fileInfo = new FileInfo(fullPath);
+        long fileLength = fileInfo.Length;
+        long lastWriteTimeUtcTicks = fileInfo.LastWriteTimeUtc.Ticks;
+
+        if (s_hostFileHashCache.TryGetValue(fullPath, out CachedHostFileHash cached)
+            && cached.FileLength == fileLength
+            && cached.LastWriteTimeUtcTicks == lastWriteTimeUtcTicks
+            && !string.IsNullOrEmpty(cached.Sha256Hex))
+        {
+            return cached.Sha256Hex;
+        }
+
+        string computedHash = await ComputeFileSha256HexAsync(fullPath, cancellationToken).ConfigureAwait(false);
+
+        fileInfo.Refresh();
+        if (fileInfo.Exists
+            && fileInfo.Length == fileLength
+            && fileInfo.LastWriteTimeUtc.Ticks == lastWriteTimeUtcTicks)
+        {
+            s_hostFileHashCache[fullPath] = new CachedHostFileHash(fileLength, lastWriteTimeUtcTicks, computedHash);
+        }
+
+        return computedHash;
     }
 
     private static async Task<string> ComputeFileSha256HexAsync(string filePath, CancellationToken cancellationToken)

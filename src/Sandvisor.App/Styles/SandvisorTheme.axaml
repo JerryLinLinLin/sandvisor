@@ -4,7 +4,7 @@
 
   <Styles.Resources>
     <ResourceDictionary>
-      <FontFamily x:Key="AppFontFamily">avares://Avalonia.Fonts.Inter/Assets#Inter, Microsoft YaHei UI, Segoe UI</FontFamily>
+      <FontFamily x:Key="AppFontFamily">avares://Avalonia.Fonts.Inter/Assets#Inter, Microsoft YaHei UI, Microsoft JhengHei UI, Yu Gothic UI, Segoe UI</FontFamily>
       <FontFamily x:Key="MonoFontFamily">Cascadia Mono, Consolas, Courier New</FontFamily>
       <ResourceDictionary.ThemeDictionaries>
         <!-- 1. Apple Pro Blue + Quiet Neutral Slate (Light) -->
@@ -182,14 +182,14 @@
 
   <!-- Global Typography & Base Defaults -->
   <Style Selector="Window">
-    <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}" />
+    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
     <Setter Property="FontSize" Value="13.5" />
     <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
     <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
   </Style>
 
   <Style Selector="TextBlock">
-    <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}" />
+    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
     <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
   </Style>
 
@@ -213,7 +213,7 @@
     <Setter Property="BorderThickness" Value="1" />
     <Setter Property="CornerRadius" Value="7" />
     <Setter Property="Padding" Value="10,6" />
-    <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}" />
+    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
     <Setter Property="FontSize" Value="12" />
   </Style>
   <Style Selector="ToolTip TextBlock">
@@ -244,7 +244,7 @@
 
   <!-- Clean Flat Button Base Reset (Override SimpleTheme default chrome & kill dark pressed flash) -->
   <Style Selector="Button">
-    <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}" />
+    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
     <Setter Property="FocusAdorner" Value="{x:Null}" />
     <Setter Property="Cursor" Value="Hand" />
     <Setter Property="HorizontalContentAlignment" Value="Center" />
@@ -820,7 +820,7 @@
     <Setter Property="SelectionBrush" Value="{DynamicResource ActiveBgBrush}" />
     <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
     <Setter Property="BorderThickness" Value="1" />
-    <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}" />
+    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
     <Setter Property="FontSize" Value="13" />
     <Setter Property="VerticalContentAlignment" Value="Center" />
   </Style>
@@ -842,7 +842,7 @@
     <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
     <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
     <Setter Property="BorderThickness" Value="1" />
-    <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}" />
+    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
     <Setter Property="FontSize" Value="13" />
     <Setter Property="VerticalContentAlignment" Value="Center" />
     <Setter Property="HorizontalContentAlignment" Value="Left" />
@@ -901,7 +901,7 @@
   <Style Selector="ComboBoxItem">
     <Setter Property="Padding" Value="9,6" />
     <Setter Property="CornerRadius" Value="5" />
-    <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}" />
+    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
     <Setter Property="FontSize" Value="13" />
     <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
     <Setter Property="Background" Value="Transparent" />
@@ -960,7 +960,7 @@
 
   <!-- Clean Rounded CheckBox (Applies Globally Including CheckBox.FlatCheck) -->
   <Style Selector="CheckBox">
-    <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}" />
+    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
     <Setter Property="FontSize" Value="13" />
     <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
     <Setter Property="VerticalAlignment" Value="Center" />

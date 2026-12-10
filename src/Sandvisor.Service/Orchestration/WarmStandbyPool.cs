@@ -35,7 +35,8 @@ public sealed class ActiveVmHandle
         GpuMode gpuMode = GpuMode.Disabled,
         bool hasGpuPv = false,
         int processorCount = 4,
-        int memoryLimitMb = 4096)
+        int memoryLimitMb = 4096,
+        bool vpnTunnelPrewarmed = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(computeSystemId);
         ArgumentNullException.ThrowIfNull(systemHandle);
@@ -66,6 +67,7 @@ public sealed class ActiveVmHandle
         HasGpuPv = hasGpuPv;
         ProcessorCount = processorCount;
         MemoryLimitMb = memoryLimitMb;
+        VpnTunnelPrewarmed = vpnTunnelPrewarmed;
     }
 
     public string ComputeSystemId { get; }
@@ -107,6 +109,8 @@ public sealed class ActiveVmHandle
     public int ProcessorCount { get; }
 
     public int MemoryLimitMb { get; }
+
+    public bool VpnTunnelPrewarmed { get; }
 }
 
 public sealed partial class WarmStandbyPool : IAsyncDisposable
@@ -446,7 +450,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             detailKey: "Activity.StandbyClaimedDetail",
             diagnosticTrace: string.Create(
                 CultureInfo.InvariantCulture,
-                $"vmId={claimedEntry.Handle.ComputeSystemId}\nruntimeVmId={claimedEntry.Handle.RuntimeVmId:D}\ntemplateId={claimedEntry.Handle.TemplateId}\nnetwork={claimedEntry.Handle.NetworkMode}\ngpu={claimedEntry.Handle.GpuMode}\nhasGpuPv={claimedEntry.Handle.HasGpuPv}\ncpu={claimedEntry.Handle.ProcessorCount}\nmemoryLimitMb={claimedEntry.Handle.MemoryLimitMb}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(claimedEntry.Handle.EphemeralVhdxPath)}"));
+                $"vmId={claimedEntry.Handle.ComputeSystemId}\nruntimeVmId={claimedEntry.Handle.RuntimeVmId:D}\ntemplateId={claimedEntry.Handle.TemplateId}\nnetwork={claimedEntry.Handle.NetworkMode}\nvpnPrewarmed={claimedEntry.Handle.VpnTunnelPrewarmed}\ngpu={claimedEntry.Handle.GpuMode}\nhasGpuPv={claimedEntry.Handle.HasGpuPv}\ncpu={claimedEntry.Handle.ProcessorCount}\nmemoryLimitMb={claimedEntry.Handle.MemoryLimitMb}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(claimedEntry.Handle.EphemeralVhdxPath)}"));
 
         if (triggerReplenish)
         {
@@ -467,10 +471,14 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(candidate);
         ArgumentException.ThrowIfNullOrWhiteSpace(templateId);
 
-        bool networkCompatible = candidate.NetworkMode == networkMode
-            || ((candidate.NetworkMode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel)
-                && (networkMode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel)
-                && candidate.NetworkEndpoint is null);
+        bool networkCompatible = candidate.VpnTunnelPrewarmed
+            ? candidate.NetworkMode == NetworkIsolationMode.VpnTunnel
+                && networkMode == NetworkIsolationMode.VpnTunnel
+                && candidate.NetworkEndpoint is null
+            : candidate.NetworkMode == networkMode
+                || (candidate.NetworkMode == NetworkIsolationMode.AirGapped
+                    && networkMode == NetworkIsolationMode.VpnTunnel
+                    && candidate.NetworkEndpoint is null);
 
         if (!string.Equals(candidate.TemplateId, templateId, StringComparison.OrdinalIgnoreCase)
             || !networkCompatible
@@ -860,6 +868,44 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 debugLoggingEnabled: DiagnosticLogPaths.IsDebugLogLevel(currentSettings.LogLevel),
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
+            // Pre-warm guest Wintun adapter, routes, and DNS for VpnTunnel standby VMs before pausing.
+            // No HostVpnTunnelBridge is started during standby, keeping the guest 100% kill-switched
+            // while eliminating Wintun driver/netsh startup latency on claim.
+            bool vpnTunnelPrewarmed = false;
+            if (networkMode == NetworkIsolationMode.VpnTunnel)
+            {
+                try
+                {
+                    await _guestControlClient
+                        .EnsureVpnRuntimeDeployedAsync(runtimeVmId, template, baseImage, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    vpnTunnelPrewarmed = await _guestControlClient
+                        .ConfigureVpnTunnelAsync(
+                            runtimeVmId,
+                            enabled: true,
+                            SandvisorConstants.GuestVpnMtu,
+                            template,
+                            baseImage,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (vpnTunnelPrewarmed)
+                    {
+                        LogStandbyVpnPrewarmed(_logger, computeSystemId, template.Id);
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    LogStandbyVpnPrewarmFailed(_logger, computeSystemId, template.Id, ex);
+                    vpnTunnelPrewarmed = false;
+                }
+            }
+
             // Pause immediately once GuestAgent is ready so the idle standby VM consumes 0% CPU,
             // 0 network, and 0 background disk growth while waiting to be claimed.
             await _hcsComputeManager
@@ -888,7 +934,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 gpuMode: gpuMode,
                 hasGpuPv: hasGpuPv,
                 processorCount: standbyProfile.Resources.ProcessorCount,
-                memoryLimitMb: standbyProfile.Resources.MemoryLimitMb);
+                memoryLimitMb: standbyProfile.Resources.MemoryLimitMb,
+                vpnTunnelPrewarmed: vpnTunnelPrewarmed);
 
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
@@ -925,7 +972,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 detailArgs: [networkKey],
                 diagnosticTrace: string.Create(
                     CultureInfo.InvariantCulture,
-                    $"vmId={computeSystemId}\nruntimeVmId={runtimeVmId:D}\ntemplateId={template.Id}\nmode=WarmStandby\nnetwork={networkMode}\ngpu={gpuMode}\nhasGpuPv={hasGpuPv}\nmemoryMb={initialMemoryMb}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(ephemeralVhdxPath)}"));
+                    $"vmId={computeSystemId}\nruntimeVmId={runtimeVmId:D}\ntemplateId={template.Id}\nmode=WarmStandby\nnetwork={networkMode}\nvpnPrewarmed={vpnTunnelPrewarmed}\ngpu={gpuMode}\nhasGpuPv={hasGpuPv}\nmemoryMb={initialMemoryMb}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(ephemeralVhdxPath)}"));
         }
         catch (OperationCanceledException)
         {
@@ -1606,4 +1653,23 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private static partial void LogOutdatedStandbyDiskRemoved(
         ILogger logger,
         string standbyVhdxPath);
+
+    [LoggerMessage(
+        EventId = 1015,
+        Level = LogLevel.Debug,
+        Message = "Pre-warmed guest VPN tunnel inside warm standby VM {ComputeSystemId} for template {TemplateId}.")]
+    private static partial void LogStandbyVpnPrewarmed(
+        ILogger logger,
+        string computeSystemId,
+        string templateId);
+
+    [LoggerMessage(
+        EventId = 1016,
+        Level = LogLevel.Warning,
+        Message = "Failed to pre-warm guest VPN tunnel inside warm standby VM {ComputeSystemId} for template {TemplateId}; VPN setup will run on sandbox claim.")]
+    private static partial void LogStandbyVpnPrewarmFailed(
+        ILogger logger,
+        string computeSystemId,
+        string templateId,
+        Exception exception);
 }

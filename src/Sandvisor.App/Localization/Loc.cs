@@ -164,6 +164,7 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string HomeDropTitle => GetApp("Home.DropTitle");
     public string HomeLaunchStepPreparing => GetApp("Home.LaunchStepPreparing");
     public string HomeLaunchStepCopying => GetApp("Home.LaunchStepCopying");
+    public string HomeLaunchStepVpn => GetApp("Home.LaunchStepVpn");
     public string HomeLaunchStepSharing => GetApp("Home.LaunchStepSharing");
     public string HomeLaunchStepLaunching => GetApp("Home.LaunchStepLaunching");
     public string HomeBrowseFileTooltip => GetApp("Home.BrowseFileTooltip");
@@ -746,6 +747,7 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string TipNetworkVpnTunnel => GetApp("Tip.NetworkVpnTunnel");
 
     public string HomeCustomNetSummaryVpn => GetApp("Home.CustomNetSummaryVpn");
+    public string HomeCustomNetShortVpn => GetApp("Home.CustomNetShortVpn");
     public string SandboxesLiveChangeVpnTunnel => GetApp("Sandboxes.LiveChangeVpnTunnel");
 
     public string StandbyBaseImageOutdated => GetApp("Standby.BaseImageOutdated");
