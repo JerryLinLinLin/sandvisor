@@ -747,6 +747,26 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string HomeCustomNetSummaryVpn => GetApp("Home.CustomNetSummaryVpn");
     public string SandboxesLiveChangeVpnTunnel => GetApp("Sandboxes.LiveChangeVpnTunnel");
 
+    public string StandbyBaseImageOutdated => GetApp("Standby.BaseImageOutdated");
+    public string StandbyBaseImageOutdatedTooltip => GetApp("Standby.BaseImageOutdatedTooltip");
+    public string HomeOutdatedOverlayTitle => GetApp("Home.OutdatedOverlayTitle");
+    public string HomeOutdatedOverlayDesc => GetApp("Home.OutdatedOverlayDesc");
+    public string HomeOutdatedOverlayAction => GetApp("Home.OutdatedOverlayAction");
+    public string HomeOutdatedRowTooltip => GetApp("Home.OutdatedRowTooltip");
+    public string LibraryBaseImageOutdatedSubtitle => GetApp("Library.BaseImageOutdatedSubtitle");
+    public string LibraryDeleteOutdatedBaseImageTooltip => GetApp("Library.DeleteOutdatedBaseImageTooltip");
+    public string LibraryDeleteOutdatedBaseImageRunningTooltip => GetApp("Library.DeleteOutdatedBaseImageRunningTooltip");
+    public string LibraryTemplateOutdatedSubtitle => GetApp("Library.TemplateOutdatedSubtitle");
+    public string LibraryTemplateOutdatedActionBlockedTooltip => GetApp("Library.TemplateOutdatedActionBlockedTooltip");
+    public string LibraryDeleteOutdatedTemplateTooltip => GetApp("Library.DeleteOutdatedTemplateTooltip");
+    public string LibraryDeleteOutdatedTemplateRunningTooltip => GetApp("Library.DeleteOutdatedTemplateRunningTooltip");
+    public string LibraryNewTemplateNoCompatibleImageTooltip => GetApp("Library.NewTemplateNoCompatibleImageTooltip");
+    public string SandboxesStatusOutdated => GetApp("Sandboxes.StatusOutdated");
+    public string SandboxesOutdatedIconTooltip => GetApp("Sandboxes.OutdatedIconTooltip");
+    public string SandboxesOutdatedDetailBanner => GetApp("Sandboxes.OutdatedDetailBanner");
+    public string SandboxesOutdatedActionBlockedTooltip => GetApp("Sandboxes.OutdatedActionBlockedTooltip");
+    public string SandboxesNewSandboxNoCompatibleTemplateTooltip => GetApp("Sandboxes.NewSandboxNoCompatibleTemplateTooltip");
+
     public static bool HasAppKey(string? key)
     {
         if (string.IsNullOrWhiteSpace(key))

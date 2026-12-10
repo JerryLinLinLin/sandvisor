@@ -19,6 +19,8 @@ internal static partial class GuestInteractiveWindowMonitor
     private const int MinVisibleWindowWidth = 60;
     private const int MinVisibleWindowHeight = 40;
 
+    private static readonly string? s_currentProcessFileName = ResolveCurrentProcessFileName();
+
     private static readonly HashSet<string> s_ignoredShellProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
         "SearchHost.exe",
@@ -37,8 +39,25 @@ internal static partial class GuestInteractiveWindowMonitor
         "dwm.exe",
         "sihost.exe",
         "ctfmon.exe",
-        "Sandvisor.GuestAgent.exe",
     };
+
+    private static string? ResolveCurrentProcessFileName()
+    {
+        string? processPath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(processPath))
+        {
+            return null;
+        }
+
+        string fileName = Path.GetFileName(processPath);
+        return string.IsNullOrWhiteSpace(fileName) ? null : fileName;
+    }
+
+    internal static bool IsIgnoredShellProcessName(string? processFileName) =>
+        !string.IsNullOrWhiteSpace(processFileName)
+        && (s_ignoredShellProcesses.Contains(processFileName)
+            || (!string.IsNullOrWhiteSpace(s_currentProcessFileName)
+                && string.Equals(processFileName, s_currentProcessFileName, StringComparison.OrdinalIgnoreCase)));
 
     private static readonly HashSet<string> s_ignoredShellWindowClasses = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -132,7 +151,7 @@ internal static partial class GuestInteractiveWindowMonitor
         string trimmedTitle = title?.Trim() ?? string.Empty;
         string trimmedProc = processFileName?.Trim() ?? string.Empty;
 
-        if (!string.IsNullOrEmpty(trimmedProc) && s_ignoredShellProcesses.Contains(trimmedProc))
+        if (!string.IsNullOrEmpty(trimmedProc) && IsIgnoredShellProcessName(trimmedProc))
         {
             return false;
         }
@@ -258,7 +277,7 @@ internal static partial class GuestInteractiveWindowMonitor
         string? processFileName = TryGetCachedProcessFileName(rawPid);
         if (!string.IsNullOrEmpty(processFileName))
         {
-            if (s_ignoredShellProcesses.Contains(processFileName))
+            if (IsIgnoredShellProcessName(processFileName))
             {
                 return false;
             }

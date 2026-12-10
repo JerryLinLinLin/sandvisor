@@ -36,12 +36,27 @@ Sandvisor upgrades MUST be non-destructive for user sandboxes, templates, base i
 - **Why**: Any write to a parent VHDX updates its VHDX header/linkage metadata and permanently corrupts every descendant persistent sandbox and snapshot chain.
 - **Safe replacement**: OS/base-image refreshes MUST write a brand-new immutable parent VHDX alongside existing parents. Existing parents stay read-only and may only be garbage-collected after confirming zero templates or sandboxes reference them.
 
-## 4. GuestAgent Upgrade Lifecycle
+## 4. Two-Tier Guest Environment Upgrade Lifecycle
 
+Sandvisor explicitly separates **Minor compatible updates** from **Major breaking guest-environment upgrades** via `GuestEnvironmentCompatibility` (`CurrentGuestEnvironmentVersion` and `MinimumSupportedGuestEnvironmentVersion`):
+
+### Tier A — Minor / Compatible Updates (Hot-Update)
+- **When to use**: Bug fixes, protocol additions, or GuestAgent improvements that keep existing immutable base-image VHDX layouts valid. Keep `MinimumSupportedGuestEnvironmentVersion` unchanged.
 - **Version + SHA-256 verification**: Detect whether a guest VM's `Sandvisor.GuestAgent.exe` is stale by comparing BOTH reported `Version` AND `SHA-256` binary digest against the host's installed `Sandvisor.GuestAgent.exe` (never rely on file timestamps or version strings alone).
 - **Warm Standby background refresh**: When `Sandvisor.Service` starts with a newer `Sandvisor.GuestAgent.exe` after an upgrade, recycle and refresh Warm Standby VMs in the background so newly launched sandboxes immediately run the updated agent.
 - **Persistent sandbox first-boot hot-update**: When an existing persistent sandbox boots against a newer host release, hot-update `Sandvisor.GuestAgent.exe` inside the guest on first boot (stage binary, verify SHA-256, swap atomically, restart the guest agent service).
 - **Post-timeout liveness check**: If an agent restart or handshake wait reaches its timeout, perform an explicit post-timeout liveness/heartbeat check before declaring failure or terminating the VM so transient first-boot I/O spikes do not cause false-positive teardowns.
+
+### Tier B — Major / Breaking Guest Environment Upgrades (Outdated Lockout)
+- **When to use**: Structural changes baked into immutable parent base images that cannot safely be retrofitted at runtime (for example, randomized in-guest installation layouts, service/pipe/WinFsp directory layout changes, or incompatible guest runtime prerequisites).
+- **Version bump**: Increment both `CurrentGuestEnvironmentVersion` and `MinimumSupportedGuestEnvironmentVersion` in `GuestEnvironmentCompatibility` (`Sandvisor.Core/Models/GuestEnvironmentLayout.cs`). Legacy `BaseImageRecord` entries without `GuestEnvironmentVersion` deserialize as `1` and are automatically marked outdated without destroying `state.json`.
+- **Transitive outdated marking**: Any `BaseImageRecord` with `GuestEnvironmentVersion < MinimumSupportedGuestEnvironmentVersion` is outdated, and every `SoftwareTemplateRecord` and `SandboxProfile` derived from it inherits the outdated state transitively.
+- **Service-side & UI lockout**:
+  - `WarmStandbyPool` skips outdated templates and discards stale standby disks derived from outdated parents.
+  - All mutating and runtime Service IPC commands (`CreateTemplate`, `CloneTemplate`, `StartTemplateMaintenance`, `SealTemplate`, `UpsertSandbox`, `LaunchSandbox`, `SaveSandboxState`, `CreateSnapshot`, `RollbackSnapshot`, `DeleteSnapshot`, `CompactSandboxDisk`, `UpdateNetworkAcl`) reject outdated resources cleanly.
+  - All UI surfaces mark outdated images, templates, and sandboxes as outdated (greyed out with amber warning indicators) and disable every action except **Delete**.
+  - Outdated base images and templates support **one-click cascade deletion** (explicitly listing dependent outdated templates and sandboxes in the confirmation dialog) while never deleting compatible resources.
+  - Inspector retains normal read-only access to already-recorded SQLite telemetry for outdated sandboxes until the user deletes them.
 
 ## 5. Hibernated `.vmrs` Compatibility
 

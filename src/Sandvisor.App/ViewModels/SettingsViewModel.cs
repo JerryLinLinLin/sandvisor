@@ -116,7 +116,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             EnableWarmStandby = true;
             DefaultNetworkMode = NetworkIsolationMode.InternetOnly;
             DefaultLifecycleMode = LifecycleMode.Ephemeral;
-            DefaultDropLocation = "downloads";
+            DefaultDropLocation = "desktop";
             SelectedCpuOption = CpuOptions[1];
             DefaultProcessorCount = SelectedCpuOption.Value;
             SelectedMemoryGbOption = MemoryGbOptions[1];
@@ -275,9 +275,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsDropLocationDesktop))]
     public partial string DefaultDropLocation { get; set; }
 
-    public bool IsDropLocationDownloads => !IsDropLocationDesktop;
+    public bool IsDropLocationDownloads => string.Equals(DefaultDropLocation, "downloads", StringComparison.OrdinalIgnoreCase);
 
-    public bool IsDropLocationDesktop => string.Equals(DefaultDropLocation, "desktop", StringComparison.OrdinalIgnoreCase);
+    public bool IsDropLocationDesktop => !IsDropLocationDownloads;
 
     [ObservableProperty]
     public partial CpuOptionItem? SelectedCpuOption { get; set; }
@@ -404,7 +404,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         try
         {
             RefreshClassicMenuStatus();
-            SyncTemplateOptions(state.Templates, state.Settings.DefaultTemplateId);
+            SyncTemplateOptions(state);
 
             // Stale-poll protection: never overwrite active user edits while a debounce timer
             // or UpdateSettings IPC is in flight.
@@ -1063,9 +1063,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     internal static string NormalizeDropLocation(string? value)
     {
-        return string.Equals(value, "desktop", StringComparison.OrdinalIgnoreCase)
-            ? "desktop"
-            : "downloads";
+        return string.Equals(value, "downloads", StringComparison.OrdinalIgnoreCase)
+            ? "downloads"
+            : "desktop";
     }
 
     internal static string NormalizeToastPosition(string? value)
@@ -1531,17 +1531,38 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         return ClipboardOptions[0];
     }
 
-    private void SyncTemplateOptions(IReadOnlyList<SoftwareTemplateRecord> templates, string? persistedDefaultId)
+    private void SyncTemplateOptions(SandvisorStateDocument state)
     {
-        List<TemplateOptionItem> desired = TemplateOptionItem.BuildDeduplicatedList(templates);
-        string? keepId = _hasSyncedSettings ? DefaultTemplateOption?.TemplateId : persistedDefaultId;
+        IReadOnlyList<SoftwareTemplateRecord> compatibleTemplates =
+            GuestEnvironmentCompatibility.GetCompatibleSealedTemplates(state);
+        List<TemplateOptionItem> desired = TemplateOptionItem.BuildDeduplicatedList(compatibleTemplates);
+        string? keepId = _hasSyncedSettings ? DefaultTemplateOption?.TemplateId : state.Settings.DefaultTemplateId;
 
-        if (!TemplateOptionItem.ReconcileInPlace(TemplateOptions, desired) && DefaultTemplateOption is not null)
+        bool listChanged = TemplateOptionItem.ReconcileInPlace(TemplateOptions, desired);
+        bool selectionValid = DefaultTemplateOption is not null
+            && ContainsTemplateOption(TemplateOptions, DefaultTemplateOption);
+
+        if (!listChanged && selectionValid)
         {
             return;
         }
 
         DefaultTemplateOption = FindTemplateOption(keepId);
+    }
+
+    private static bool ContainsTemplateOption(
+        ObservableCollection<TemplateOptionItem> options,
+        TemplateOptionItem candidate)
+    {
+        for (int i = 0; i < options.Count; i++)
+        {
+            if (ReferenceEquals(options[i], candidate))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private TemplateOptionItem? FindTemplateOption(string? templateId)

@@ -192,7 +192,7 @@ public sealed partial class KernelTelemetryCollector
             var consumerThread = new Thread(() => RunProcessTraceLoop(capturedHandle, selfHandle))
             {
                 IsBackground = true,
-                Name = "WinTaskMonConsumer",
+                Name = "SysTraceConsumer",
             };
             _consumerThread = consumerThread;
             consumerThread.Start();

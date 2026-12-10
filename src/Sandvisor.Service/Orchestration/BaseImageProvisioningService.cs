@@ -462,7 +462,24 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
 
                 SandvisorGlobalSettings updatedSettings = currentState.Settings;
                 bool settingsChanged = false;
-                if (string.IsNullOrWhiteSpace(updatedSettings.DefaultTemplateId))
+                SoftwareTemplateRecord? existingDefaultTemplate = null;
+                if (!string.IsNullOrWhiteSpace(updatedSettings.DefaultTemplateId))
+                {
+                    for (int i = 0; i < currentState.Templates.Count; i++)
+                    {
+                        if (string.Equals(
+                            currentState.Templates[i].Id,
+                            updatedSettings.DefaultTemplateId,
+                            StringComparison.OrdinalIgnoreCase))
+                        {
+                            existingDefaultTemplate = currentState.Templates[i];
+                            break;
+                        }
+                    }
+                }
+
+                if (existingDefaultTemplate is null
+                    || GuestEnvironmentCompatibility.IsTemplateOutdated(currentState, existingDefaultTemplate))
                 {
                     updatedSettings = updatedSettings with { DefaultTemplateId = defaultTemplate.Id };
                     settingsChanged = true;

@@ -31,8 +31,6 @@ internal sealed class VhdxOfflineDiffer
 
     private static readonly string[] s_noisyPathPrefixes =
     [
-        @"ProgramData\Microsoft\Windows\SvcHost\wintasksvc-",
-        @"Program Files\Sandvisor\",
         @"ProgramData\Microsoft\Windows Defender\",
         @"ProgramData\Microsoft\Search\",
         @"ProgramData\Microsoft\Diagnosis\",
@@ -68,6 +66,7 @@ internal sealed class VhdxOfflineDiffer
         string activeVhdxPath,
         string? templateVhdxPath,
         DateTimeOffset createdAfterUtc,
+        IReadOnlyList<string>? additionalExcludedPrefixes = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(activeVhdxPath);
@@ -94,7 +93,10 @@ internal sealed class VhdxOfflineDiffer
                         .ConfigureAwait(false);
 
                     baselineFiles = await Task.Run(
-                        () => CaptureBaselineFiles(templateMount.VolumeRootPath, cancellationToken),
+                        () => CaptureBaselineFiles(
+                            templateMount.VolumeRootPath,
+                            additionalExcludedPrefixes,
+                            cancellationToken),
                         cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -118,20 +120,9 @@ internal sealed class VhdxOfflineDiffer
                 activeMount.VolumeRootPath,
                 baselineFiles,
                 createdAfterUtc,
+                additionalExcludedPrefixes,
                 cancellationToken)),
             cancellationToken).ConfigureAwait(false);
-    }
-
-    public static OfflineDiffResult DiffDirectories(
-        string? templateRootDir,
-        string activeRootDir,
-        DateTimeOffset createdAfterUtc)
-    {
-        return DiffDirectories(
-            templateRootDir,
-            activeRootDir,
-            createdAfterUtc,
-            CancellationToken.None);
     }
 
     public static OfflineDiffResult DiffDirectories(
@@ -140,23 +131,44 @@ internal sealed class VhdxOfflineDiffer
         DateTimeOffset createdAfterUtc,
         CancellationToken cancellationToken = default)
     {
+        return DiffDirectories(
+            templateRootDir,
+            activeRootDir,
+            createdAfterUtc,
+            additionalExcludedPrefixes: null,
+            cancellationToken);
+    }
+
+    public static OfflineDiffResult DiffDirectories(
+        string? templateRootDir,
+        string activeRootDir,
+        DateTimeOffset createdAfterUtc,
+        IReadOnlyList<string>? additionalExcludedPrefixes,
+        CancellationToken cancellationToken = default)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(activeRootDir);
 
         Dictionary<string, BaselineFileEntry>? baselineFiles =
             !string.IsNullOrWhiteSpace(templateRootDir) && Directory.Exists(templateRootDir)
-                ? CaptureBaselineFiles(templateRootDir, cancellationToken)
+                ? CaptureBaselineFiles(templateRootDir, additionalExcludedPrefixes, cancellationToken)
                 : null;
 
         List<TelemetryFileEvent> files = DiffFiles(
             activeRootDir,
             baselineFiles,
             createdAfterUtc,
+            additionalExcludedPrefixes,
             cancellationToken);
 
         return new OfflineDiffResult(files);
     }
 
-    internal static bool IsNoisyRelativePath(string relativePath)
+    internal static bool IsNoisyRelativePath(string relativePath) =>
+        ShouldSkipRelativePath(relativePath, additionalExcludedPrefixes: null);
+
+    internal static bool ShouldSkipRelativePath(
+        string relativePath,
+        IReadOnlyList<string>? additionalExcludedPrefixes = null)
     {
         if (string.IsNullOrWhiteSpace(relativePath))
         {
@@ -164,6 +176,24 @@ internal sealed class VhdxOfflineDiffer
         }
 
         string normalized = relativePath.Replace('/', '\\').TrimStart('\\');
+
+        if (additionalExcludedPrefixes is { Count: > 0 })
+        {
+            for (int i = 0; i < additionalExcludedPrefixes.Count; i++)
+            {
+                string prefix = additionalExcludedPrefixes[i];
+                if (string.IsNullOrWhiteSpace(prefix))
+                {
+                    continue;
+                }
+
+                string normalizedPrefix = prefix.Replace('/', '\\').TrimStart('\\');
+                if (normalized.StartsWith(normalizedPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
 
         for (int i = 0; i < s_noisyPathPrefixes.Length; i++)
         {
@@ -264,6 +294,7 @@ internal sealed class VhdxOfflineDiffer
 
     private static Dictionary<string, BaselineFileEntry> CaptureBaselineFiles(
         string rootDir,
+        IReadOnlyList<string>? additionalExcludedPrefixes,
         CancellationToken cancellationToken)
     {
         var baselineFiles = new Dictionary<string, BaselineFileEntry>(StringComparer.OrdinalIgnoreCase);
@@ -274,6 +305,7 @@ internal sealed class VhdxOfflineDiffer
                 string guestPath = ToGuestPath(relativePath);
                 baselineFiles[guestPath] = new BaselineFileEntry(fileInfo.Length, fileInfo.LastWriteTimeUtc);
             },
+            additionalExcludedPrefixes,
             cancellationToken);
 
         return baselineFiles;
@@ -283,6 +315,7 @@ internal sealed class VhdxOfflineDiffer
         string activeRootDir,
         Dictionary<string, BaselineFileEntry>? templateFiles,
         DateTimeOffset createdAfterUtc,
+        IReadOnlyList<string>? additionalExcludedPrefixes,
         CancellationToken cancellationToken)
     {
         List<TelemetryFileEvent> results = [];
@@ -347,6 +380,7 @@ internal sealed class VhdxOfflineDiffer
                     CanExtract: true,
                     Source: TelemetrySource.DiskDiff));
             },
+            additionalExcludedPrefixes,
             cancellationToken);
 
         return results;
@@ -355,6 +389,7 @@ internal sealed class VhdxOfflineDiffer
     private static void EnumerateTargetFiles(
         string volumeRoot,
         Action<string, FileInfo> onFile,
+        IReadOnlyList<string>? additionalExcludedPrefixes,
         CancellationToken cancellationToken)
     {
         string normalizedRoot = Path.TrimEndingDirectorySeparator(volumeRoot);
@@ -406,7 +441,7 @@ internal sealed class VhdxOfflineDiffer
                         cancellationToken.ThrowIfCancellationRequested();
 
                         string relativePath = Path.GetRelativePath(normalizedRoot, filePath);
-                        if (IsNoisyRelativePath(relativePath))
+                        if (ShouldSkipRelativePath(relativePath, additionalExcludedPrefixes))
                         {
                             continue;
                         }
@@ -434,7 +469,7 @@ internal sealed class VhdxOfflineDiffer
                     foreach (string subDir in Directory.EnumerateDirectories(currentDir))
                     {
                         string relativeSubDir = Path.GetRelativePath(normalizedRoot, subDir);
-                        if (IsNoisyRelativePath(relativeSubDir + @"\"))
+                        if (ShouldSkipRelativePath(relativeSubDir + @"\", additionalExcludedPrefixes))
                         {
                             continue;
                         }

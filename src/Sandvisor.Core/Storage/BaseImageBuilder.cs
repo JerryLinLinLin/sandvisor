@@ -317,19 +317,19 @@ public sealed partial class BaseImageBuilder
                 selectedImage.Language,
                 cancellationToken).ConfigureAwait(false);
 
-            // Step 5: Generate strong guest password, benign randomized guest helper identity, and Unattend.xml.
+            // Step 5: Generate strong guest password, randomized guest component layout, and Unattend.xml.
             ReportProgress("BuildStep.ConfigureBoot", 74);
-            string agentSuffix = Guid.NewGuid().ToString("N")[..4];
-            string guestAgentServiceName = $"WinTaskMon{agentSuffix}";
-            string guestAgentFileName = $"wintasksvc-{agentSuffix}.exe";
-            string guestAgentExecutablePath = $@"C:\ProgramData\Microsoft\Windows\SvcHost\{guestAgentFileName}";
+            GuestEnvironmentLayout guestLayout = GuestEnvironmentLayoutGenerator.Generate();
+            string provisionToken = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(5));
+            string provisionScriptGuestPath = $@"C:\Windows\Temp\prov_{provisionToken}.cmd";
             string guestPassword = GenerateStrongGuestPassword();
             string unattendXml = BuildUnattendXml(
                 selectedImage.Architecture,
                 selectedImage.Language,
                 SandvisorConstants.DefaultGuestUsername,
                 guestPassword,
-                agentSuffix);
+                guestLayout.GuestComputerName,
+                provisionScriptGuestPath);
 
             string pantherDirectory = Path.Combine(windowsDirectory, "Panther");
             Directory.CreateDirectory(pantherDirectory);
@@ -339,17 +339,16 @@ public sealed partial class BaseImageBuilder
                 s_utf8NoBom,
                 cancellationToken).ConfigureAwait(false);
 
-            // Step 6: Stage randomized guest helper binary, optional WinFsp MSI, and unattended guest provisioning script.
-            // Provision-System.cmd is invoked directly from Unattend.xml specialize pass (runs natively as SYSTEM
+            // Step 6: Stage randomized guest helper, VPN tunnel, optional WinFsp MSI, and provisioning scripts.
+            // Provision script is invoked directly from Unattend.xml specialize pass (runs natively as SYSTEM
             // inside the guest OS, avoiding cross-version host/guest offline registry hive incompatibilities).
             ReportProgress("BuildStep.ConfigureBoot", 82);
             await StageGuestBinariesAndSetupScriptAsync(
                 windowsMountDir,
                 request.GuestAgentBinaryPath,
                 request.WinFspMsiPath,
-                guestAgentFileName,
-                guestAgentExecutablePath,
-                guestAgentServiceName,
+                guestLayout,
+                provisionScriptGuestPath,
                 cancellationToken).ConfigureAwait(false);
 
             // Step 7: Remove NTFS mount points, convert EFI partition to official ESP GUID, and detach virtual disks.
@@ -386,8 +385,16 @@ public sealed partial class BaseImageBuilder
                 GuestUsername: SandvisorConstants.DefaultGuestUsername,
                 ProtectedPasswordBase64: protectedPasswordBase64,
                 CreatedAtUtc: DateTimeOffset.UtcNow,
-                GuestAgentExecutablePath: guestAgentExecutablePath,
-                GuestAgentServiceName: guestAgentServiceName);
+                GuestAgentExecutablePath: guestLayout.GuestAgentExecutablePath,
+                GuestAgentServiceName: guestLayout.GuestAgentServiceName,
+                GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentGuestEnvironmentVersion,
+                GuestRailTrackerPipeName: guestLayout.GuestRailTrackerPipeName,
+                GuestEtwSessionName: guestLayout.GuestEtwSessionName,
+                GuestVpnDirectory: guestLayout.GuestVpnDirectory,
+                GuestVpnTunnelExecutablePath: guestLayout.GuestVpnTunnelExecutablePath,
+                GuestVpnAdapterName: guestLayout.GuestVpnAdapterName,
+                GuestWinFspInstallDirectory: guestLayout.GuestWinFspInstallDirectory,
+                GuestComputerName: guestLayout.GuestComputerName);
 
             buildSucceeded = true;
             completedSteps.Add(new BuildStepProgress(
@@ -505,6 +512,50 @@ public sealed partial class BaseImageBuilder
         return string.IsNullOrWhiteSpace(baseImage?.GuestAgentServiceName)
             ? SandvisorConstants.GuestAgentServiceName
             : baseImage.GuestAgentServiceName.Trim();
+    }
+
+    public static string ResolveGuestRailTrackerPipeName(BaseImageRecord? baseImage)
+    {
+        return string.IsNullOrWhiteSpace(baseImage?.GuestRailTrackerPipeName)
+            ? SandvisorConstants.GuestRailTrackerPipeName
+            : baseImage.GuestRailTrackerPipeName.Trim();
+    }
+
+    public static string ResolveGuestVpnDirectory(BaseImageRecord? baseImage)
+    {
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestVpnDirectory))
+        {
+            return baseImage.GuestVpnDirectory.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestVpnTunnelExecutablePath))
+        {
+            string? parent = Path.GetDirectoryName(baseImage.GuestVpnTunnelExecutablePath.Trim());
+            if (!string.IsNullOrWhiteSpace(parent))
+            {
+                return parent;
+            }
+        }
+
+        string agentPath = ResolveGuestAgentExecutablePath(baseImage);
+        return Path.GetDirectoryName(agentPath) ?? @"C:\ProgramData\NetRuntime";
+    }
+
+    public static string ResolveGuestVpnTunnelExecutablePath(BaseImageRecord? baseImage)
+    {
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestVpnTunnelExecutablePath))
+        {
+            return baseImage.GuestVpnTunnelExecutablePath.Trim();
+        }
+
+        return Path.Combine(ResolveGuestVpnDirectory(baseImage), SandvisorConstants.HevSocks5TunnelFileName);
+    }
+
+    public static string ResolveGuestVpnAdapterName(BaseImageRecord? baseImage)
+    {
+        return string.IsNullOrWhiteSpace(baseImage?.GuestVpnAdapterName)
+            ? SandvisorConstants.GuestVpnAdapterName
+            : baseImage.GuestVpnAdapterName.Trim();
     }
 
     [GeneratedRegex(@"^Index\s*:\s*(\d+)\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -1455,12 +1506,13 @@ public sealed partial class BaseImageBuilder
         return new string(password);
     }
 
-    private static string BuildUnattendXml(
+    internal static string BuildUnattendXml(
         string processorArchitecture,
         string imageLanguage,
         string guestUsername,
         string guestPassword,
-        string agentSuffix)
+        string computerName,
+        string provisionScriptGuestPath)
     {
         string effectiveLanguage = string.IsNullOrWhiteSpace(imageLanguage)
             ? DefaultGuestLanguage
@@ -1468,7 +1520,6 @@ public sealed partial class BaseImageBuilder
         string inputLocale = string.Equals(effectiveLanguage, DefaultGuestLanguage, StringComparison.OrdinalIgnoreCase)
             ? "0409:00000409"
             : effectiveLanguage;
-        string computerName = $"DESKTOP-{agentSuffix.ToUpperInvariant()}W11";
 
         XNamespace ns = "urn:schemas-microsoft-com:unattend";
         XNamespace wcm = "http://schemas.microsoft.com/WMIConfig/2002/State";
@@ -1513,8 +1564,8 @@ public sealed partial class BaseImageBuilder
                                 ns + "RunSynchronousCommand",
                                 new XAttribute(wcm + "action", "add"),
                                 new XElement(ns + "Order", "1"),
-                                new XElement(ns + "Description", "Provision system services and display policies"),
-                                new XElement(ns + "Path", @"cmd.exe /c ""C:\ProgramData\Microsoft\Windows\SvcHost\Provision-System.cmd"""))))),
+                                new XElement(ns + "Description", "Configure display session services"),
+                                new XElement(ns + "Path", $@"cmd.exe /c ""{provisionScriptGuestPath}"""))))),
                 new XElement(
                     ns + "settings",
                     new XAttribute("pass", "oobeSystem"),
@@ -1567,26 +1618,29 @@ public sealed partial class BaseImageBuilder
         return $"<?xml version=\"1.0\" encoding=\"utf-8\"?>{Environment.NewLine}{document}";
     }
 
-    private static async Task StageGuestBinariesAndSetupScriptAsync(
+    internal static async Task StageGuestBinariesAndSetupScriptAsync(
         string windowsRoot,
         string guestAgentBinaryPath,
         string? winFspMsiPath,
-        string guestAgentFileName,
-        string guestAgentExecutablePath,
-        string guestAgentServiceName,
+        GuestEnvironmentLayout guestLayout,
+        string provisionScriptGuestPath,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(guestLayout);
+
         if (string.IsNullOrWhiteSpace(guestAgentBinaryPath) || !File.Exists(guestAgentBinaryPath))
         {
             throw new FileNotFoundException(
-                $"Required Sandvisor GuestAgent binary '{guestAgentBinaryPath ?? "<null>"}' does not exist.",
+                $"Required GuestAgent binary '{guestAgentBinaryPath ?? "<null>"}' does not exist.",
                 guestAgentBinaryPath);
         }
 
-        string svcHostDir = Path.Combine(windowsRoot, "ProgramData", "Microsoft", "Windows", "SvcHost");
-        Directory.CreateDirectory(svcHostDir);
+        string guestAgentDir = Path.Combine(
+            windowsRoot,
+            GuestEnvironmentLayoutGenerator.ToRelativeVolumePath(guestLayout.GuestAgentDirectory));
+        Directory.CreateDirectory(guestAgentDir);
 
-        string destinationExe = Path.Combine(svcHostDir, guestAgentFileName);
+        string destinationExe = Path.Combine(guestAgentDir, guestLayout.GuestAgentFileName);
         File.Copy(guestAgentBinaryPath, destinationExe, overwrite: true);
 
         string? hostAgentDir = Path.GetDirectoryName(Path.GetFullPath(guestAgentBinaryPath));
@@ -1596,14 +1650,16 @@ public sealed partial class BaseImageBuilder
             string hostHevPath = Path.Combine(hostAgentDir, SandvisorConstants.HevSocks5TunnelFileName);
             if (File.Exists(hostWintunPath) || File.Exists(hostHevPath))
             {
-                string guestSandvisorDir = Path.Combine(windowsRoot, "Program Files", "Sandvisor");
-                Directory.CreateDirectory(guestSandvisorDir);
+                string guestVpnDir = Path.Combine(
+                    windowsRoot,
+                    GuestEnvironmentLayoutGenerator.ToRelativeVolumePath(guestLayout.GuestVpnDirectory));
+                Directory.CreateDirectory(guestVpnDir);
 
                 if (File.Exists(hostWintunPath))
                 {
                     File.Copy(
                         hostWintunPath,
-                        Path.Combine(guestSandvisorDir, SandvisorConstants.WintunDllFileName),
+                        Path.Combine(guestVpnDir, SandvisorConstants.WintunDllFileName),
                         overwrite: true);
                 }
 
@@ -1611,26 +1667,47 @@ public sealed partial class BaseImageBuilder
                 {
                     File.Copy(
                         hostHevPath,
-                        Path.Combine(guestSandvisorDir, SandvisorConstants.HevSocks5TunnelFileName),
+                        Path.Combine(guestVpnDir, guestLayout.GuestVpnTunnelFileName),
                         overwrite: true);
                 }
             }
         }
 
+        string windowsTempDir = Path.Combine(windowsRoot, "Windows", "Temp");
+        Directory.CreateDirectory(windowsTempDir);
+
+        string msiTempFileName = $"pkg_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(5))}.msi";
+        string msiGuestPath = $@"C:\Windows\Temp\{msiTempFileName}";
         if (!string.IsNullOrWhiteSpace(winFspMsiPath))
         {
-            string destinationMsi = Path.Combine(svcHostDir, SandvisorConstants.WinFspInstallerFileName);
+            string destinationMsi = Path.Combine(windowsTempDir, msiTempFileName);
             File.Copy(winFspMsiPath, destinationMsi, overwrite: true);
         }
 
-        string provisionScriptPath = Path.Combine(svcHostDir, "Provision-System.cmd");
+        string provisionScriptPath = Path.Combine(
+            windowsRoot,
+            GuestEnvironmentLayoutGenerator.ToRelativeVolumePath(provisionScriptGuestPath));
+        string? provisionParent = Path.GetDirectoryName(provisionScriptPath);
+        if (!string.IsNullOrWhiteSpace(provisionParent))
+        {
+            Directory.CreateDirectory(provisionParent);
+        }
+
         string scriptsDir = Path.Combine(windowsRoot, "Windows", "Setup", "Scripts");
         Directory.CreateDirectory(scriptsDir);
 
         string setupCompletePath = Path.Combine(scriptsDir, "SetupComplete.cmd");
-        string provisionGuestPath = @"C:\ProgramData\Microsoft\Windows\SvcHost\Provision-System.cmd";
-        string msiGuestPath = $@"C:\ProgramData\Microsoft\Windows\SvcHost\{SandvisorConstants.WinFspInstallerFileName}";
         string guestUser = SandvisorConstants.DefaultGuestUsername;
+        string winFspDir = guestLayout.GuestWinFspInstallDirectory.TrimEnd('\\');
+        string serviceBinPath = string.Join(
+            " ",
+            $"\\\"{guestLayout.GuestAgentExecutablePath}\\\"",
+            "--service",
+            $"--service-name {guestLayout.GuestAgentServiceName}",
+            $"--pipe {guestLayout.GuestRailTrackerPipeName}",
+            $"--etw-session {guestLayout.GuestEtwSessionName}",
+            $"--vpn-exe \\\"{guestLayout.GuestVpnTunnelExecutablePath}\\\"",
+            $"--vpn-adapter {guestLayout.GuestVpnAdapterName}");
 
         string provisionContent = string.Join(
             "\r\n",
@@ -1673,15 +1750,15 @@ public sealed partial class BaseImageBuilder
             "for /f \"tokens=1\" %%V in ('reg.exe query \"HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run\" 2^>nul ^| findstr /i \"OneDrive Edge tzsync\"') do reg.exe delete \"HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"%%V\" /f >nul 2>&1",
             "for /f \"tokens=1\" %%V in ('reg.exe query \"HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce\" 2^>nul ^| findstr /i \"OneDrive Edge tzsync\"') do reg.exe delete \"HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce\" /v \"%%V\" /f >nul 2>&1",
             "if exist \"C:\\Users\\Default\\NTUSER.DAT\" call :CleanDefaultUserHive",
-            $"sc.exe query {guestAgentServiceName} >nul 2>&1 || sc.exe create {guestAgentServiceName} binPath= \"\\\"{guestAgentExecutablePath}\\\" --service\" start= demand DisplayName= \"Windows Task Monitor Service\" >nul 2>&1",
-            $"sc.exe description {guestAgentServiceName} \"Monitors background system tasks and display session synchronization.\" >nul 2>&1",
-            $"sc.exe config {guestAgentServiceName} start= demand >nul 2>&1",
-            $"sc.exe failure {guestAgentServiceName} reset= 60 actions= restart/1000/restart/2000/restart/5000 >nul 2>&1",
+            $"sc.exe query {guestLayout.GuestAgentServiceName} >nul 2>&1 || sc.exe create {guestLayout.GuestAgentServiceName} binPath= \"{serviceBinPath}\" start= demand DisplayName= \"{guestLayout.GuestAgentDisplayName}\" >nul 2>&1",
+            $"sc.exe description {guestLayout.GuestAgentServiceName} \"{guestLayout.GuestAgentDescription}\" >nul 2>&1",
+            $"sc.exe config {guestLayout.GuestAgentServiceName} start= demand >nul 2>&1",
+            $"sc.exe failure {guestLayout.GuestAgentServiceName} reset= 60 actions= restart/1000/restart/2000/restart/5000 >nul 2>&1",
             "sc.exe config TermService start= auto >nul 2>&1",
             "netsh.exe advfirewall firewall delete rule name=\"Remote Desktop Service\" >nul 2>&1",
             "netsh.exe advfirewall firewall add rule name=\"Remote Desktop Service\" dir=in action=allow protocol=TCP localport=3389 >nul 2>&1",
-            $"if not exist \"C:\\Program Files (x86)\\WinFsp\\bin\\winfsp-x64.dll\" if exist \"{msiGuestPath}\" (",
-            $"    msiexec.exe /i \"{msiGuestPath}\" /qn /norestart INSTALLLEVEL=1000 >nul 2>&1",
+            $"if not exist \"{winFspDir}\\bin\\winfsp-x64.dll\" if exist \"{msiGuestPath}\" (",
+            $"    msiexec.exe /i \"{msiGuestPath}\" /qn /norestart INSTALLLEVEL=1000 INSTALLDIR=\"{winFspDir}\\\\\" >nul 2>&1",
             ")",
             "endlocal",
             "exit /b 0",
@@ -1702,16 +1779,17 @@ public sealed partial class BaseImageBuilder
             "\r\n",
             "@echo off",
             "setlocal",
-            $"call \"{provisionGuestPath}\"",
+            $"call \"{provisionScriptGuestPath}\"",
             $"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Set-LocalUser -Name '{guestUser}' -PasswordNeverExpires $true\" >nul 2>&1",
             "del /f /q \"C:\\Windows\\Panther\\Unattend.xml\" >nul 2>&1",
             "del /f /q \"C:\\Windows\\Panther\\Unattend\\Unattend.xml\" >nul 2>&1",
-            $"sc.exe query {guestAgentServiceName} >nul 2>&1 || sc.exe create {guestAgentServiceName} binPath= \"\\\"{guestAgentExecutablePath}\\\" --service\" start= auto DisplayName= \"Windows Task Monitor Service\" >nul 2>&1",
-            $"sc.exe config {guestAgentServiceName} binPath= \"\\\"{guestAgentExecutablePath}\\\" --service\" start= auto >nul 2>&1",
+            $"sc.exe query {guestLayout.GuestAgentServiceName} >nul 2>&1 || sc.exe create {guestLayout.GuestAgentServiceName} binPath= \"{serviceBinPath}\" start= auto DisplayName= \"{guestLayout.GuestAgentDisplayName}\" >nul 2>&1",
+            $"sc.exe config {guestLayout.GuestAgentServiceName} binPath= \"{serviceBinPath}\" start= auto >nul 2>&1",
             "sc.exe start TermService >nul 2>&1",
-            $"sc.exe start {guestAgentServiceName} >nul 2>&1",
+            $"sc.exe start {guestLayout.GuestAgentServiceName} >nul 2>&1",
             $"del /f /q \"{msiGuestPath}\" >nul 2>&1",
-            $"del /f /q \"{provisionGuestPath}\" >nul 2>&1",
+            $"del /f /q \"{provisionScriptGuestPath}\" >nul 2>&1",
+            "start \"\" /b cmd.exe /c \"ping -n 2 127.0.0.1 >nul & del /f /q C:\\Windows\\Setup\\Scripts\\SetupComplete.cmd >nul 2>&1\"",
             "endlocal",
             "exit /b 0",
             string.Empty);

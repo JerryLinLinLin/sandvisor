@@ -1044,6 +1044,106 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
         }
     }
 
+    [Fact]
+    public async Task GuestVpnTunnelService_SupportsRandomizedBinaryAndAdapterWithNeutralTempConfigAndTelemetryExclusion()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        GuestEnvironmentLayout layout = GuestEnvironmentLayoutGenerator.Generate();
+
+        string vpnDir = Path.Combine(_tempRoot, "randomized-vpn-runtime");
+        Directory.CreateDirectory(vpnDir);
+        string stagedWintunPath = Path.Combine(vpnDir, SandvisorConstants.WintunDllFileName);
+        string stagedTunnelExePath = Path.Combine(vpnDir, layout.GuestVpnTunnelFileName);
+
+        var muxListener = new TcpListener(IPAddress.Loopback, 0);
+        await using var guestTunnel = new GuestVpnTunnelService(
+            muxListener,
+            ownsListener: true,
+            enforceTunnelProcessPid: false,
+            launchTunnelBinary: false);
+
+        // 1. Missing wintun.dll or renamed tunnel executable must fail fast with FileNotFoundException.
+        await Assert.ThrowsAsync<FileNotFoundException>(
+            () => guestTunnel.EnableAsync(1400, stagedTunnelExePath, layout.GuestVpnAdapterName, ct));
+
+        await File.WriteAllBytesAsync(stagedWintunPath, "stub-wintun"u8.ToArray(), ct);
+        await Assert.ThrowsAsync<FileNotFoundException>(
+            () => guestTunnel.EnableAsync(1400, stagedTunnelExePath, layout.GuestVpnAdapterName, ct));
+
+        await File.WriteAllBytesAsync(stagedTunnelExePath, "stub-tunnel-exe"u8.ToArray(), ct);
+
+        // 2. Enabling with randomized executable path and neutral adapter writes a neutral .tmp YAML config.
+        await guestTunnel.EnableAsync(1400, stagedTunnelExePath, layout.GuestVpnAdapterName, ct);
+
+        Assert.True(guestTunnel.IsActive);
+        Assert.Equal(layout.GuestVpnAdapterName, guestTunnel.ActiveAdapterName);
+        Assert.Equal(Path.GetFullPath(stagedTunnelExePath), guestTunnel.ActiveTunnelExecutablePath, StringComparer.OrdinalIgnoreCase);
+
+        string? configPath = guestTunnel.ActiveConfigPath;
+        Assert.NotNull(configPath);
+        Assert.False(string.IsNullOrWhiteSpace(configPath));
+        Assert.True(File.Exists(configPath));
+
+        string configFileName = Path.GetFileName(configPath);
+        Assert.EndsWith(".tmp", configFileName, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("sandvisor-vpn-", configFileName, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("sandvisor", configFileName, StringComparison.OrdinalIgnoreCase);
+
+        string yamlContent = await File.ReadAllTextAsync(configPath, ct);
+        Assert.Contains($"name: {layout.GuestVpnAdapterName}", yamlContent, StringComparison.Ordinal);
+        Assert.Contains("mtu: 1400", yamlContent, StringComparison.Ordinal);
+        Assert.DoesNotContain("SandvisorVPN", yamlContent, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Sandvisor", yamlContent, StringComparison.OrdinalIgnoreCase);
+
+        await guestTunnel.DisableAsync(ct);
+        Assert.False(guestTunnel.IsActive);
+        Assert.False(File.Exists(configPath));
+
+        // 3. Service constructor registers the randomized tunnel executable filename as excluded in KernelTelemetryCollector.
+        using var telemetry = new KernelTelemetryCollector(enableEtwSession: false);
+        telemetry.SetTelemetryEnabled(true);
+        telemetry.SetTrackInteractiveShellChildren(true);
+        telemetry.RegisterExplorerProcess(704_001);
+
+        await using var serviceModeTunnel = new GuestVpnTunnelService(
+            telemetryCollector: telemetry,
+            tunnelExecutablePath: stagedTunnelExePath,
+            adapterName: layout.GuestVpnAdapterName);
+
+        Assert.True(telemetry.IsExcludedInfraProcessName(layout.GuestVpnTunnelFileName));
+        telemetry.RecordProcessStart(704_005, 704_001, stagedTunnelExePath, $"\"{configPath}\"");
+        Assert.False(telemetry.IsPidTracked(704_005));
+        GuestTelemetryBatch batch = telemetry.DrainOrGetSince(0);
+        Assert.DoesNotContain(batch.Processes, p => p.ProcessId == 704_005);
+
+        // 4. BaseImageBuilder VPN path/adapter resolvers honor randomized BaseImageRecord fields and never use legacy Sandvisor names.
+        var baseImage = new BaseImageRecord(
+            Id: "base-vpn-rand",
+            Name: "Win11 VPN Stealth Base",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: Path.Combine(_tempRoot, "base-vpn-rand.vhdx"),
+            VirtualSizeBytes: 1024,
+            FileSizeBytes: 1024,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            GuestAgentExecutablePath: layout.GuestAgentExecutablePath,
+            GuestAgentServiceName: layout.GuestAgentServiceName,
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentGuestEnvironmentVersion,
+            GuestRailTrackerPipeName: layout.GuestRailTrackerPipeName,
+            GuestEtwSessionName: layout.GuestEtwSessionName,
+            GuestVpnDirectory: layout.GuestVpnDirectory,
+            GuestVpnTunnelExecutablePath: layout.GuestVpnTunnelExecutablePath,
+            GuestVpnAdapterName: layout.GuestVpnAdapterName,
+            GuestWinFspInstallDirectory: layout.GuestWinFspInstallDirectory,
+            GuestComputerName: layout.GuestComputerName);
+
+        Assert.Equal(layout.GuestVpnDirectory, BaseImageBuilder.ResolveGuestVpnDirectory(baseImage));
+        Assert.Equal(layout.GuestVpnTunnelExecutablePath, BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(baseImage));
+        Assert.Equal(layout.GuestVpnAdapterName, BaseImageBuilder.ResolveGuestVpnAdapterName(baseImage));
+        Assert.DoesNotContain("Sandvisor", SandvisorConstants.GuestVpnAdapterName, StringComparison.OrdinalIgnoreCase);
+    }
+
     public ValueTask DisposeAsync()
     {
         for (int attempt = 0; attempt < 5; attempt++)

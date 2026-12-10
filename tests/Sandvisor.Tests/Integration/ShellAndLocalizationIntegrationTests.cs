@@ -32,6 +32,8 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         "zero-injection",
         "DLL-less",
         "without DLL injection",
+        "SandvisorShares",
+        "SandvisorIncoming",
     ];
 
     private readonly string _testRegistryBasePath;

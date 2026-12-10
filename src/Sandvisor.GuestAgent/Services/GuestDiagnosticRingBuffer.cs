@@ -45,8 +45,6 @@ public sealed class GuestDiagnosticRingBuffer : ILoggerProvider
     public const int DefaultCapacity = 300;
     public const int DefaultRailExecTailBytes = 65536;
 
-    private const string RailExecLogFileName = "sandvisor-rail-exec.log";
-
     private readonly Lock _bufferLock = new();
     private readonly string[] _entries;
     private readonly ConcurrentDictionary<string, RingBufferLogger> _loggers = new(StringComparer.Ordinal);
@@ -245,37 +243,6 @@ public sealed class GuestDiagnosticRingBuffer : ILoggerProvider
             for (int i = 0; i < extraCandidatePaths.Count; i++)
             {
                 TryAddCandidate(extraCandidatePaths[i]);
-            }
-        }
-
-        TryAddCandidate(Path.Combine(Path.GetTempPath(), RailExecLogFileName));
-
-        string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-        if (string.IsNullOrWhiteSpace(windowsDir))
-        {
-            windowsDir = @"C:\Windows";
-        }
-
-        TryAddCandidate(Path.Combine(windowsDir, "Temp", RailExecLogFileName));
-
-        // GuestAgent service runs in Session 0 (LocalSystem) while --rail-exec runs in the interactive user session.
-        // Inspect interactive user temp directories best-effort so Session 1+ rail-exec breadcrumbs are captured too.
-        string? systemDriveRoot = Path.GetPathRoot(windowsDir);
-        if (!string.IsNullOrWhiteSpace(systemDriveRoot))
-        {
-            string usersRoot = Path.Combine(systemDriveRoot, "Users");
-            if (Directory.Exists(usersRoot))
-            {
-                try
-                {
-                    foreach (string userDir in Directory.EnumerateDirectories(usersRoot))
-                    {
-                        TryAddCandidate(Path.Combine(userDir, "AppData", "Local", "Temp", RailExecLogFileName));
-                    }
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                }
             }
         }
 

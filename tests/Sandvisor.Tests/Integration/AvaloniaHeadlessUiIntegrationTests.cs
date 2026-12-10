@@ -116,22 +116,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             IpcResponse response = request.Command switch
             {
-                IpcCommands.GetStatus => new IpcResponse(
-                    request.RequestId,
-                    Success: true,
-                    State: _state,
-                    RunningSandboxes: [.. _running],
-                    StandbyStatus: new WarmStandbyStatus(
-                        Enabled: _state.Settings.EnableWarmStandby,
-                        Ready: _state.BaseImages.Count > 0,
-                        TemplateId: _state.Settings.DefaultTemplateId,
-                        TemplateName: "Clean System",
-                        ComputeSystemId: _state.BaseImages.Count > 0 ? "standby-test" : null,
-                        EstimatedMemoryMb: _state.BaseImages.Count > 0 ? 128 : 0),
-                    HostGpus:
-                    [
-                        new HostGpuDeviceInfo("NVIDIA GeForce RTX 4080", @"\\?\PCI#VEN_10DE", null),
-                    ]),
+                IpcCommands.GetStatus => HandleGetStatus(request),
 
                 IpcCommands.EnumerateHostAdapters => new IpcResponse(
                     request.RequestId,
@@ -249,6 +234,27 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             };
 
             return response;
+        }
+
+        private IpcResponse HandleGetStatus(IpcRequest request)
+        {
+            bool hasCompatibleBaseImage = GuestEnvironmentCompatibility.HasAnyCompatibleBaseImage(_state);
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                State: _state,
+                RunningSandboxes: [.. _running],
+                StandbyStatus: new WarmStandbyStatus(
+                    Enabled: _state.Settings.EnableWarmStandby,
+                    Ready: hasCompatibleBaseImage,
+                    TemplateId: _state.Settings.DefaultTemplateId,
+                    TemplateName: "Clean System",
+                    ComputeSystemId: hasCompatibleBaseImage ? "standby-test" : null,
+                    EstimatedMemoryMb: hasCompatibleBaseImage ? 128 : 0),
+                HostGpus:
+                [
+                    new HostGpuDeviceInfo("NVIDIA GeForce RTX 4080", @"\\?\PCI#VEN_10DE", null),
+                ]);
         }
 
         private IpcResponse HandleSaveSandbox(IpcRequest request)
@@ -1770,7 +1776,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 FileSizeBytes: 15L * 1024 * 1024 * 1024,
                 GuestUsername: SandvisorConstants.DefaultGuestUsername,
                 ProtectedPasswordBase64: string.Empty,
-                CreatedAtUtc: now);
+                CreatedAtUtc: now,
+                GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentGuestEnvironmentVersion);
 
             List<SoftwareTemplateRecord> nextTemplates = [.. _state.Templates];
             string? nextDefaultTemplateId = _state.Settings.DefaultTemplateId;
@@ -2284,7 +2291,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             sb.NetworkEditor.AddWhitelistRuleCommand.Execute(null);
 
             sb.NewShareHostPath = @"D:\Projects\Samples";
-            Assert.Equal(@"C:\SandvisorShares\Samples", sb.NewShareGuestMountPath);
+            Assert.Equal(@"C:\Shared\Samples", sb.NewShareGuestMountPath);
             sb.AddSharedFolderCommand.Execute(null);
 
             await sb.WaitForPendingSaveAsync();
@@ -2293,7 +2300,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal("Edited Lab Live", sb.EditName);
             Assert.Equal(NetworkIsolationMode.StandardNat, sb.NetworkEditor.SelectedMode);
             Assert.Contains(sb.NetworkEditor.WhitelistRules, r => r.Description == "Local Proxy");
-            Assert.Contains(sb.EditSharedFolders, f => f.GuestMountPath == @"C:\SandvisorShares\Samples");
+            Assert.Contains(sb.EditSharedFolders, f => f.GuestMountPath == @"C:\Shared\Samples");
             Assert.Equal(8, sb.EditProcessorCount);
             Assert.Equal(8192, sb.EditMemoryLimitMb);
 
@@ -2649,7 +2656,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         var launchCmd = new RailWorkerCommand(
             CommandId: "cmd-launch",
             Kind: RailWorkerCommandKinds.Launch,
-            Launch: new GuestLaunchDescriptor(FilePath: @"C:\SandvisorShares\readme.txt"));
+            Launch: new GuestLaunchDescriptor(FilePath: @"C:\Shared\readme.txt"));
 
         var borderCmd = new RailWorkerCommand(
             CommandId: "cmd-border",
@@ -2696,7 +2703,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         RailWorkerCommand? receivedBorder = await IpcFraming.ReceiveAsync(clientPipe, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
         RailWorkerCommand? receivedDisconnect = await IpcFraming.ReceiveAsync(clientPipe, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
 
-        Assert.Equal(@"C:\SandvisorShares\readme.txt", receivedLaunch?.Launch?.FilePath);
+        Assert.Equal(@"C:\Shared\readme.txt", receivedLaunch?.Launch?.FilePath);
         Assert.Equal("#0F766E", receivedBorder?.BorderAccentHex);
         Assert.Equal("Updated Lab", receivedBorder?.SandboxLabel);
         Assert.Equal(RailWorkerCommandKinds.Disconnect, receivedDisconnect?.Kind);
@@ -3123,19 +3130,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             window.Height = 700;
             PumpUi(window);
 
-            // 6. Settings DefaultDropLocation (downloads <-> desktop) real-time auto-save + screenshot.
+            // 6. Settings DefaultDropLocation (desktop <-> downloads) real-time auto-save + screenshot.
             viewModel.NavigateSettingsCommand.Execute(null);
             PumpUi(window);
-            Assert.True(viewModel.Settings.IsDropLocationDownloads);
-            Assert.False(viewModel.Settings.IsDropLocationDesktop);
-
-            viewModel.Settings.SetDropLocationDesktopCommand.Execute(null);
-            await viewModel.Settings.WaitForPendingSaveAsync();
-            PumpUi(window);
             Assert.True(viewModel.Settings.IsDropLocationDesktop);
-            Assert.Equal(
-                "desktop",
-                backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings?.DefaultDropLocation);
+            Assert.False(viewModel.Settings.IsDropLocationDownloads);
 
             viewModel.Settings.SetDropLocationDownloadsCommand.Execute(null);
             await viewModel.Settings.WaitForPendingSaveAsync();
@@ -3143,6 +3142,14 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(viewModel.Settings.IsDropLocationDownloads);
             Assert.Equal(
                 "downloads",
+                backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings?.DefaultDropLocation);
+
+            viewModel.Settings.SetDropLocationDesktopCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Settings.IsDropLocationDesktop);
+            Assert.Equal(
+                "desktop",
                 backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings?.DefaultDropLocation);
             CaptureIfRequested(window, screenshotDir, "v132-settings-light.png");
 
@@ -7960,6 +7967,493 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         }
     }
 
+    [AvaloniaFact]
+    public async Task OutdatedResourcesLockOutAllActionsExceptDeleteAcrossViewsWhileInspectorStaysReadOnly()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        var compatBaseImage = new BaseImageRecord(
+            Id: "base-win11-v2",
+            Name: "Windows 11 Pro (v2)",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: @"C:\ProgramData\Sandvisor\base-images\base-win11-v2.vhdx",
+            VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+            FileSizeBytes: 15L * 1024 * 1024 * 1024,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: now,
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentGuestEnvironmentVersion);
+
+        var outdatedBaseImage = new BaseImageRecord(
+            Id: "base-win11-v1",
+            Name: "Windows 11 Pro (Legacy v1)",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: @"C:\ProgramData\Sandvisor\base-images\base-win11-v1.vhdx",
+            VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+            FileSizeBytes: 14L * 1024 * 1024 * 1024,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: now.AddDays(-14),
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.LegacyGuestEnvironmentVersion);
+
+        var compatTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-v2-dev",
+            Name: "Modern Dev Toolchain",
+            Description: "Compatible v2 sealed template",
+            BaseImageId: compatBaseImage.Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-v2-dev.vhdx",
+            InstalledSoftware: ["Git", "VS Code"],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now);
+
+        var outdatedTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-v1-legacy",
+            Name: "Legacy Office Template",
+            Description: "Outdated v1 sealed template",
+            BaseImageId: outdatedBaseImage.Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-v1-legacy.vhdx",
+            InstalledSoftware: ["LibreOffice"],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now.AddDays(-13),
+            UpdatedAtUtc: now.AddDays(-13));
+
+        var compatSandbox = new SandboxProfile(
+            Id: "sbx-v2-lab",
+            Name: "Modern Persistent Lab",
+            TemplateId: compatTemplate.Id,
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-v2-lab\active.vhdx",
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
+            Gpu: new GpuSettings(GpuMode.Default, EnableHostDriverStore: true),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#0066CC",
+            PinnedOnHome: true,
+            CreatedAtUtc: now,
+            LastUsedAtUtc: now);
+
+        var outdatedSandbox = new SandboxProfile(
+            Id: "sbx-v1-legacy",
+            Name: "Legacy Analysis Lab",
+            TemplateId: outdatedTemplate.Id,
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-v1-legacy\active.vhdx",
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
+            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots:
+            [
+                new SnapshotRecord(
+                    "snap-legacy-1",
+                    "Before sample detonation",
+                    @"C:\ProgramData\Sandvisor\sandboxes\sbx-v1-legacy\snap-1.vhdx",
+                    now.AddDays(-10)),
+            ],
+            BorderAccentHex: "#0F766E",
+            PinnedOnHome: true,
+            CreatedAtUtc: now.AddDays(-12),
+            LastUsedAtUtc: now.AddDays(-9));
+
+        var mixedState = new SandvisorStateDocument(
+            SchemaVersion: 1,
+            Settings: new SandvisorGlobalSettings(
+                DataRootPath: SandvisorConstants.DefaultDataRoot,
+                EnableWarmStandby: true,
+                DefaultTemplateId: compatTemplate.Id,
+                UiLanguage: SandvisorLocalizer.EnglishLanguageCode,
+                UiTheme: "light",
+                OnboardingCompleted: true),
+            BaseImages: [compatBaseImage, outdatedBaseImage],
+            Templates: [compatTemplate, outdatedTemplate],
+            Sandboxes: [compatSandbox, outdatedSandbox]);
+
+        var backend = new RecordingBackendClient(mixedState);
+        backend.SetTelemetry(
+            outdatedSandbox.Id,
+            new SandboxTelemetrySnapshot(
+                SandboxId: outdatedSandbox.Id,
+                SandboxName: outdatedSandbox.Name,
+                IsRunning: false,
+                CanOfflineScan: true,
+                HasOfflineScan: false,
+                LastOfflineScanUtc: null,
+                Processes:
+                [
+                    new TelemetryProcessRecord(
+                        ProcessId: 4204,
+                        ParentProcessId: 1024,
+                        ImageName: "legacy-sample.exe",
+                        ImagePath: @"C:\Users\admin\Desktop\legacy-sample.exe",
+                        CommandLine: "\"C:\\Users\\admin\\Desktop\\legacy-sample.exe\" --inspect",
+                        StartedAtUtc: now.AddDays(-9),
+                        ExitedAtUtc: now.AddDays(-9).AddMinutes(2),
+                        ExitCode: 0,
+                        IsAlive: false,
+                        IsTrackedRoot: true),
+                ],
+                Files:
+                [
+                    new TelemetryFileEvent(
+                        Sequence: 10,
+                        TimestampUtc: now.AddDays(-9).AddSeconds(30),
+                        Action: "Created",
+                        Path: @"C:\Users\admin\AppData\Local\Temp\legacy-artifact.bin",
+                        ProcessName: "legacy-sample.exe",
+                        ProcessId: 4204,
+                        SizeBytes: 2048,
+                        CanExtract: true),
+                ],
+                Registry: [],
+                Network: [],
+                LastSequence: 10));
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. Base Images: outdated v1 image is warning-marked and cascade-deletable even with dependents;
+            //    compatible v2 image stays ready and delete-protected by its dependent template.
+            viewModel.NavigateBaseImagesCommand.Execute(null);
+            PumpUi(window);
+
+            BaseImageItemViewModel outdatedImgItem = Assert.Single(viewModel.Library.BaseImages, b => b.Id == outdatedBaseImage.Id);
+            Assert.True(outdatedImgItem.IsOutdated);
+            Assert.True(outdatedImgItem.IsDotWarn);
+            Assert.False(outdatedImgItem.IsDotOn);
+            Assert.Equal(1, outdatedImgItem.DependentTemplateCount);
+            Assert.True(outdatedImgItem.CanDelete);
+
+            viewModel.Library.RequestDeleteBaseImageCommand.Execute(outdatedImgItem);
+            PumpUi(window);
+            Assert.True(viewModel.HasActiveDialog);
+            Assert.NotNull(viewModel.ActiveDialog);
+            Assert.Equal(ModalDialogKind.Confirm, viewModel.ActiveDialog.Kind);
+            Assert.Contains(outdatedTemplate.Name, viewModel.ActiveDialog.Message, StringComparison.Ordinal);
+            Assert.Contains(outdatedSandbox.Name, viewModel.ActiveDialog.Message, StringComparison.Ordinal);
+            viewModel.ActiveDialog.ExecuteCancelCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.HasActiveDialog);
+
+            BaseImageItemViewModel compatImgItem = Assert.Single(viewModel.Library.BaseImages, b => b.Id == compatBaseImage.Id);
+            Assert.False(compatImgItem.IsOutdated);
+            Assert.True(compatImgItem.IsDotOn);
+            Assert.False(compatImgItem.IsDotWarn);
+            Assert.False(compatImgItem.CanDelete);
+
+            // 2. Templates: outdated template disables Edit/Clone/Seal while allowing cascade delete;
+            //    CompatibleBaseImages contains ONLY the compatible v2 base image.
+            viewModel.NavigateTemplatesCommand.Execute(null);
+            PumpUi(window);
+
+            TemplateItemViewModel outdatedTplItem = Assert.Single(viewModel.Library.Templates, t => t.Id == outdatedTemplate.Id);
+            Assert.True(outdatedTplItem.IsOutdated);
+            Assert.True(outdatedTplItem.IsDotWarn);
+            Assert.False(outdatedTplItem.IsDotOn);
+            Assert.False(outdatedTplItem.CanEdit);
+            Assert.False(outdatedTplItem.CanClone);
+            Assert.False(outdatedTplItem.CanSeal);
+            Assert.True(outdatedTplItem.CanDelete);
+
+            BaseImageItemViewModel onlyCompatibleBase = Assert.Single(viewModel.Library.CompatibleBaseImages);
+            Assert.Equal(compatBaseImage.Id, onlyCompatibleBase.Id);
+
+            viewModel.Library.RequestDeleteTemplateCommand.Execute(outdatedTplItem);
+            PumpUi(window);
+            Assert.True(viewModel.HasActiveDialog);
+            Assert.NotNull(viewModel.ActiveDialog);
+            Assert.Equal(ModalDialogKind.Confirm, viewModel.ActiveDialog.Kind);
+            Assert.Contains(outdatedSandbox.Name, viewModel.ActiveDialog.Message, StringComparison.Ordinal);
+            viewModel.ActiveDialog.ExecuteCancelCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.HasActiveDialog);
+
+            // 3. Sandboxes: left rail shows icon-only warning (no text badge); detail view locks out all actions
+            //    and edits/auto-save while keeping Delete enabled.
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            PumpUi(window);
+
+            SandboxListItemViewModel outdatedSbItem = Assert.Single(viewModel.Sandboxes.Sandboxes, s => s.Id == outdatedSandbox.Id);
+            Assert.True(outdatedSbItem.IsOutdated);
+            Assert.True(outdatedSbItem.IsDotWarn);
+            Assert.False(outdatedSbItem.IsDotOn);
+            Assert.False(outdatedSbItem.IsDotOff);
+
+            SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
+            Button outdatedRailButton = Assert.Single(
+                sandboxesView.GetVisualDescendants().OfType<Button>(),
+                b => b.Classes.Contains("SbListItem")
+                    && !b.Classes.Contains("Collapsed")
+                    && ReferenceEquals(b.DataContext, outdatedSbItem));
+            Assert.Contains(
+                outdatedRailButton.GetVisualDescendants().OfType<SvgIcon>(),
+                static icon => icon.IsEffectivelyVisible && icon.Kind == IconKind.AlertTriangle);
+            List<string> visibleRailTexts = outdatedRailButton.GetVisualDescendants()
+                .OfType<TextBlock>()
+                .Where(static tb => tb.IsEffectivelyVisible && !string.IsNullOrWhiteSpace(tb.Text))
+                .Select(static tb => tb.Text!.Trim())
+                .ToList();
+            string singleRailText = Assert.Single(visibleRailTexts);
+            Assert.Equal(outdatedSandbox.Name, singleRailText);
+            Assert.DoesNotContain(Loc.Instance.SandboxesStatusOutdated, visibleRailTexts, StringComparer.Ordinal);
+
+            viewModel.Sandboxes.SelectSandboxById(outdatedSandbox.Id);
+            PumpUi(window);
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            CaptureIfRequested(window, captureDir, "outdated-sandboxes-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            CaptureIfRequested(window, captureDir, "outdated-sandboxes-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.Sandboxes.IsSelectedSandboxOutdated);
+            Assert.False(viewModel.Sandboxes.IsSelectedSandboxNotOutdated);
+            Assert.True(viewModel.Sandboxes.ShowSelectedOutdatedBanner);
+            Assert.False(viewModel.Sandboxes.CanLaunchSelected);
+            Assert.False(viewModel.Sandboxes.CanStopSelected);
+            Assert.False(viewModel.Sandboxes.CanHibernateSelected);
+            Assert.False(viewModel.Sandboxes.CanSnapshotSelected);
+            Assert.False(viewModel.Sandboxes.CanCompactSelected);
+            Assert.True(viewModel.Sandboxes.CanDeleteSelected);
+
+            int saveCountBefore = backend.SentRequests.Count(r => r.Command == IpcCommands.SaveSandbox);
+            int launchCountBefore = backend.SentRequests.Count(r => r.Command == IpcCommands.LaunchSandbox);
+            viewModel.Sandboxes.EditName = "Blocked Outdated Rename";
+            viewModel.Sandboxes.NewShareHostPath = @"D:\BlockedOutdatedShare";
+            viewModel.Sandboxes.AddSharedFolderCommand.Execute(null);
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            await viewModel.Sandboxes.LaunchSelectedCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.Equal(saveCountBefore, backend.SentRequests.Count(r => r.Command == IpcCommands.SaveSandbox));
+            Assert.Equal(launchCountBefore, backend.SentRequests.Count(r => r.Command == IpcCommands.LaunchSandbox));
+            Assert.Empty(viewModel.Sandboxes.EditSharedFolders);
+
+            // Compatible persistent sandbox stays fully actionable as a positive control.
+            viewModel.Sandboxes.SelectSandboxById(compatSandbox.Id);
+            PumpUi(window);
+            Assert.False(viewModel.Sandboxes.IsSelectedSandboxOutdated);
+            Assert.True(viewModel.Sandboxes.IsSelectedSandboxNotOutdated);
+            Assert.True(viewModel.Sandboxes.CanLaunchSelected);
+            Assert.True(viewModel.Sandboxes.CanSnapshotSelected);
+            Assert.True(viewModel.Sandboxes.CanCompactSelected);
+
+            viewModel.NavigateTemplatesCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "outdated-templates-light.png");
+            viewModel.NavigateBaseImagesCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "outdated-images-light.png");
+
+            // 4. Home: composer dropdowns exclude outdated template/sandbox; HomeSandboxes row locks open/launch;
+            //    overlay stays hidden because a compatible v2 base image exists.
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "outdated-home-mixed-light.png");
+
+            Assert.DoesNotContain(
+                viewModel.TemplateOptions,
+                t => string.Equals(t.TemplateId, outdatedTemplate.Id, StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(
+                viewModel.TemplateOptions,
+                t => string.Equals(t.TemplateId, compatTemplate.Id, StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(
+                viewModel.ExistingSandboxes,
+                s => string.Equals(s.Id, outdatedSandbox.Id, StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(
+                viewModel.ExistingSandboxes,
+                s => string.Equals(s.Id, compatSandbox.Id, StringComparison.OrdinalIgnoreCase));
+
+            HomeSandboxRowViewModel outdatedHomeRow = Assert.Single(viewModel.HomeSandboxes, r => r.SandboxId == outdatedSandbox.Id);
+            Assert.True(outdatedHomeRow.IsOutdated);
+            Assert.True(outdatedHomeRow.IsDotWarn);
+            Assert.False(outdatedHomeRow.CanOpenFile);
+            Assert.False(outdatedHomeRow.CanLaunch);
+            Assert.False(viewModel.ShowHomeOutdatedComposerOverlay);
+            Assert.True(viewModel.IsHomeComposerEnabled);
+
+            // 5. NewSandboxWizard & Settings: template dropdowns exclude outdated templates.
+            viewModel.OpenNewSandboxWizardCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.IsWizardOpen);
+            Assert.DoesNotContain(
+                viewModel.NewSandboxWizard.TemplateOptions,
+                t => string.Equals(t.TemplateId, outdatedTemplate.Id, StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(
+                viewModel.NewSandboxWizard.TemplateOptions,
+                t => string.Equals(t.TemplateId, compatTemplate.Id, StringComparison.OrdinalIgnoreCase));
+            viewModel.NewSandboxWizard.CancelCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.DoesNotContain(
+                viewModel.Settings.TemplateOptions,
+                t => string.Equals(t.TemplateId, outdatedTemplate.Id, StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(
+                viewModel.Settings.TemplateOptions,
+                t => string.Equals(t.TemplateId, compatTemplate.Id, StringComparison.OrdinalIgnoreCase));
+
+            // 6. Inspector: outdated sandbox remains selectable and browsable read-only with zero lockout.
+            viewModel.NavigateInspectorCommand.Execute(null);
+            PumpUi(window);
+
+            InspectorSandboxOption outdatedInspectorOption = Assert.Single(
+                viewModel.Inspector.Sandboxes,
+                s => string.Equals(s.SandboxId, outdatedSandbox.Id, StringComparison.OrdinalIgnoreCase));
+            viewModel.Inspector.SelectedSandbox = outdatedInspectorOption;
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            Assert.Equal(outdatedSandbox.Id, viewModel.Inspector.SelectedSandbox?.SandboxId);
+            Assert.Contains(
+                viewModel.Inspector.PagedProcesses,
+                static p => string.Equals(p.Record.ImageName, "legacy-sample.exe", StringComparison.Ordinal));
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task AllBaseImagesOutdatedShowsLockedHomeComposerAndClickableSidebarWarningWithoutForcingOnboarding()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        var outdatedBaseImage = new BaseImageRecord(
+            Id: "base-win11-v1-only",
+            Name: "Windows 11 Pro (Legacy v1)",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: @"C:\ProgramData\Sandvisor\base-images\base-win11-v1-only.vhdx",
+            VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+            FileSizeBytes: 14L * 1024 * 1024 * 1024,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: now.AddDays(-20),
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.LegacyGuestEnvironmentVersion);
+
+        var outdatedTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-v1-only",
+            Name: "Legacy Clean System",
+            Description: "Outdated v1 sealed template",
+            BaseImageId: outdatedBaseImage.Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-v1-only.vhdx",
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now.AddDays(-20),
+            UpdatedAtUtc: now.AddDays(-20));
+
+        var outdatedSandbox = new SandboxProfile(
+            Id: "sbx-v1-only",
+            Name: "Legacy Work Sandbox",
+            TemplateId: outdatedTemplate.Id,
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-v1-only\active.vhdx",
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
+            Gpu: new GpuSettings(GpuMode.Default, EnableHostDriverStore: true),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#0066CC",
+            PinnedOnHome: true,
+            CreatedAtUtc: now.AddDays(-18),
+            LastUsedAtUtc: now.AddDays(-10));
+
+        var allOutdatedState = new SandvisorStateDocument(
+            SchemaVersion: 1,
+            Settings: new SandvisorGlobalSettings(
+                DataRootPath: SandvisorConstants.DefaultDataRoot,
+                EnableWarmStandby: true,
+                DefaultTemplateId: outdatedTemplate.Id,
+                UiLanguage: SandvisorLocalizer.EnglishLanguageCode,
+                UiTheme: "light",
+                OnboardingCompleted: false),
+            BaseImages: [outdatedBaseImage],
+            Templates: [outdatedTemplate],
+            Sandboxes: [outdatedSandbox]);
+
+        var backend = new RecordingBackendClient(allOutdatedState);
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // Stays inside workspace (does NOT force onboarding) so the user can clean up outdated resources.
+            Assert.False(viewModel.IsOnboardingActive);
+            Assert.True(viewModel.IsWorkspaceVisible);
+
+            // Home composer shows the centered outdated overlay and disables composer controls.
+            Assert.True(viewModel.ShowHomeOutdatedComposerOverlay);
+            Assert.False(viewModel.IsHomeComposerEnabled);
+            HomeView homeView = FindSingleDescendant<HomeView>(window);
+            Border? outdatedOverlay = homeView.FindControl<Border>("HomeOutdatedComposerOverlay");
+            Assert.NotNull(outdatedOverlay);
+            Assert.True(outdatedOverlay.IsEffectivelyVisible);
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            CaptureIfRequested(window, captureDir, "outdated-home-all-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            CaptureIfRequested(window, captureDir, "outdated-home-all-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            PumpUi(window);
+
+            // Sidebar bottom status displays warning dot + clickable jump target to Base Images.
+            Assert.True(viewModel.IsStandbyDotWarn);
+            Assert.True(viewModel.HasSidebarJumpTarget);
+            Assert.False(viewModel.HasNoSidebarJumpTarget);
+            Assert.Equal(Loc.Instance.StandbyBaseImageOutdated, viewModel.StandbyStatusText);
+
+            Button? sidebarStatusButton = window.FindControl<Button>("SidebarStatusButton");
+            Assert.NotNull(sidebarStatusButton);
+            Assert.True(sidebarStatusButton.IsEffectivelyVisible);
+
+            viewModel.JumpToActiveSidebarOperationCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.BaseImages, viewModel.CurrentSection);
+
+            // Creation gates are blocked across Templates and Sandboxes until a compatible v2 base image is imported.
+            Assert.True(viewModel.Library.HasNoCompatibleBaseImages);
+            Assert.False(viewModel.Library.HasCompatibleBaseImages);
+            Assert.False(viewModel.Library.CanCreateTemplate);
+            Assert.False(viewModel.Sandboxes.CanCreateNewSandbox);
+
+            viewModel.Library.ToggleCreateTemplatePanelCommand.Execute(null);
+            viewModel.OpenNewSandboxWizardCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.Library.IsCreateTemplateOpen);
+            Assert.False(viewModel.IsWizardOpen);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
     private static string[] GetVisibleNetworkModeOrder(NetworkConfigEditor editor)
     {
         return editor.GetVisualDescendants()
@@ -8101,7 +8595,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             FileSizeBytes: 15L * 1024 * 1024 * 1024,
             GuestUsername: SandvisorConstants.DefaultGuestUsername,
             ProtectedPasswordBase64: string.Empty,
-            CreatedAtUtc: now);
+            CreatedAtUtc: now,
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentGuestEnvironmentVersion);
 
         var cleanTemplate = new SoftwareTemplateRecord(
             Id: CleanTemplateId,
@@ -8143,7 +8638,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Redirection: new DeviceRedirectionSettings(),
             SharedFolders:
             [
-                new SharedFolderRule("sf-1", @"C:\Samples\Incoming", @"C:\SandvisorShares\Samples", ReadOnly: true),
+                new SharedFolderRule("sf-1", @"C:\Samples\Incoming", @"C:\Shared\Samples", ReadOnly: true),
             ],
             Snapshots:
             [

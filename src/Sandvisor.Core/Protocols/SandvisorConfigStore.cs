@@ -6,7 +6,7 @@ namespace Sandvisor.Core.Protocols;
 
 public sealed class SandvisorConfigStore : IDisposable
 {
-    public const int CurrentSchemaVersion = 1;
+    public const int CurrentSchemaVersion = 2;
     public const string StateFileName = "state.json";
     public const string BaseImagesDirectoryName = "base-images";
     public const string TemplatesDirectoryName = "templates";
@@ -737,7 +737,7 @@ public sealed class SandvisorConfigStore : IDisposable
             ? "system"
             : settings.UiTheme;
         string resolvedDropLocation = string.IsNullOrWhiteSpace(settings.DefaultDropLocation)
-            ? "downloads"
+            ? "desktop"
             : settings.DefaultDropLocation;
         string resolvedToastPosition = string.IsNullOrWhiteSpace(settings.ToastPosition)
             ? "bottom-right"
@@ -809,7 +809,8 @@ public sealed class SandvisorConfigStore : IDisposable
         bool changed = false;
         for (int i = 0; i < baseImages.Count; i++)
         {
-            if (baseImages[i] is null)
+            BaseImageRecord? image = baseImages[i];
+            if (image is null || image.GuestEnvironmentVersion <= 0)
             {
                 changed = true;
                 break;
@@ -824,10 +825,15 @@ public sealed class SandvisorConfigStore : IDisposable
         List<BaseImageRecord> cleaned = new(baseImages.Count);
         for (int i = 0; i < baseImages.Count; i++)
         {
-            if (baseImages[i] is not null)
+            BaseImageRecord? image = baseImages[i];
+            if (image is null)
             {
-                cleaned.Add(baseImages[i]);
+                continue;
             }
+
+            cleaned.Add(image.GuestEnvironmentVersion <= 0
+                ? image with { GuestEnvironmentVersion = GuestEnvironmentCompatibility.LegacyGuestEnvironmentVersion }
+                : image);
         }
 
         return cleaned;

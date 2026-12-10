@@ -130,7 +130,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
     }
 
-    public const string TraceSessionName = "WinTaskMonTrace";
+    public const string TraceSessionName = "SysDiagTrace";
     public const int MaxEventsPerCategory = 20_000;
 
     private const ulong SyntheticInstanceKeyBase = 1UL << 63;
@@ -163,6 +163,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly string _sessionName;
     private readonly bool _enableEtwSession;
     private readonly int _currentProcessId;
+    private readonly string? _currentProcessFileName;
     private readonly ILogger<KernelTelemetryCollector>? _logger;
     private readonly Lock _stateLock = new();
     private readonly Lock _etwLifecycleLock = new();
@@ -195,6 +196,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly List<PendingPackageActivation> _pendingPackageActivations = [];
     private readonly ConcurrentDictionary<int, byte> _trackedPidSet = new();
     private readonly ConcurrentDictionary<int, byte> _excludedInfraPids = new();
+    private readonly ConcurrentDictionary<string, byte> _excludedInfraProcessNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<int, string?> _processNameCache = new();
     private readonly ConcurrentDictionary<string, string> _dnsCache = new(StringComparer.OrdinalIgnoreCase);
 
@@ -245,6 +247,14 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         _sessionName = sessionName;
         _enableEtwSession = enableEtwSession;
         _currentProcessId = Environment.ProcessId;
+        string? processPath = Environment.ProcessPath;
+        _currentProcessFileName = string.IsNullOrWhiteSpace(processPath)
+            ? null
+            : Path.GetFileName(processPath);
+        if (!string.IsNullOrWhiteSpace(_currentProcessFileName))
+        {
+            _excludedInfraProcessNames[_currentProcessFileName] = 0;
+        }
     }
 
     public bool IsEtwSessionActive => Volatile.Read(ref _etwActive) != 0;
@@ -568,6 +578,47 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
 
         _ = _excludedInfraPids.TryRemove(processId, out _);
+    }
+
+    public void AddExcludedInfraProcessName(string? processNameOrPath)
+    {
+        if (string.IsNullOrWhiteSpace(processNameOrPath) || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        string fileName = Path.GetFileName(processNameOrPath.Trim().Trim('"'));
+        if (!string.IsNullOrWhiteSpace(fileName))
+        {
+            _excludedInfraProcessNames[fileName] = 0;
+        }
+    }
+
+    public void RemoveExcludedInfraProcessName(string? processNameOrPath)
+    {
+        if (string.IsNullOrWhiteSpace(processNameOrPath))
+        {
+            return;
+        }
+
+        string fileName = Path.GetFileName(processNameOrPath.Trim().Trim('"'));
+        if (!string.IsNullOrWhiteSpace(fileName))
+        {
+            _ = _excludedInfraProcessNames.TryRemove(fileName, out _);
+        }
+    }
+
+    internal bool IsExcludedInfraProcessName(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return false;
+        }
+
+        string trimmed = fileName.Trim();
+        return (!string.IsNullOrWhiteSpace(_currentProcessFileName)
+                && string.Equals(trimmed, _currentProcessFileName, StringComparison.OrdinalIgnoreCase))
+            || _excludedInfraProcessNames.ContainsKey(trimmed);
     }
 
     private bool IsExcludedProcessId(int processId) =>

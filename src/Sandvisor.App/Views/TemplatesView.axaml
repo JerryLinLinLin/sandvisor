@@ -19,7 +19,10 @@
 
       <Button Grid.Column="1"
               Classes="BtnSecondary"
+              IsEnabled="{Binding CanCreateTemplate}"
               Command="{Binding ToggleCreateTemplatePanelCommand}"
+              ToolTip.Tip="{Binding NewTemplateButtonTooltip}"
+              ToolTip.ShowOnDisabled="True"
               Content="{Binding LibraryNewTemplate, Source={x:Static loc:Loc.Instance}}" />
     </Grid>
 
@@ -78,6 +81,7 @@
 
                   <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                     <TextBlock Classes="RowName"
+                               Opacity="{Binding OutdatedDimOpacity}"
                                Text="{Binding Name}"
                                TextTrimming="CharacterEllipsis" />
                     <TextBlock Classes="PropSub"
@@ -129,6 +133,7 @@
 
                   <Grid ColumnDefinitions="56,56,*"
                         VerticalAlignment="Center"
+                        Opacity="{Binding OutdatedDimOpacity}"
                         IsVisible="{Binding IsNotBusy}">
                     <!-- Slot 0: Dependent Sandboxes -->
                     <Border Grid.Column="0"
@@ -241,7 +246,7 @@
                             IsEnabled="{Binding CanClone}"
                             Command="{Binding $parent[UserControl].((vm:LibraryViewModel)DataContext).CloneTemplateCommand}"
                             CommandParameter="{Binding}"
-                            ToolTip.Tip="{Binding LibraryCloneTooltip, Source={x:Static loc:Loc.Instance}}"
+                            ToolTip.Tip="{Binding CloneTooltip}"
                             ToolTip.ShowOnDisabled="True">
                       <controls:SvgIcon Kind="Copy" IconSize="15" />
                     </Button>

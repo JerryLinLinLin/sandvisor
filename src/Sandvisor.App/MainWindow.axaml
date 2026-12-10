@@ -540,7 +540,7 @@
                          Foreground="{DynamicResource InkSecondaryBrush}" />
               <ComboBox Classes="SelectField"
                         HorizontalAlignment="Stretch"
-                        ItemsSource="{Binding BaseImages}"
+                        ItemsSource="{Binding CompatibleBaseImages}"
                         SelectedItem="{Binding SelectedBaseImageForTemplate}">
                 <ComboBox.ItemTemplate>
                   <DataTemplate x:DataType="vm:BaseImageItemViewModel">
@@ -569,6 +569,7 @@
                     Command="{Binding CloseCreateTemplatePanelCommand}"
                     Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
             <Button Classes="BtnPrimary"
+                    IsEnabled="{Binding CanCreateTemplate}"
                     Command="{Binding CreateTemplateCommand}"
                     Content="{Binding LibraryCreateTemplateAction, Source={x:Static loc:Loc.Instance}}" />
           </StackPanel>

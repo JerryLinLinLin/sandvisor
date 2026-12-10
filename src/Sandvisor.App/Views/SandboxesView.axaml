@@ -41,8 +41,10 @@
                          VerticalAlignment="Center" />
               <Button Grid.Column="1"
                       Classes="IconBtn"
+                      IsEnabled="{Binding CanCreateNewSandbox}"
                       Command="{Binding OpenNewSandboxWizardCommand}"
-                      ToolTip.Tip="{Binding TopbarNewSandbox, Source={x:Static loc:Loc.Instance}}">
+                      ToolTip.Tip="{Binding NewSandboxButtonTooltip}"
+                      ToolTip.ShowOnDisabled="True">
                 <controls:SvgIcon Kind="Plus" IconSize="16" />
               </Button>
             </Grid>
@@ -50,8 +52,10 @@
             <Button Classes="IconBtn"
                     HorizontalAlignment="Center"
                     IsVisible="{Binding IsSandboxListCollapsed}"
+                    IsEnabled="{Binding CanCreateNewSandbox}"
                     Command="{Binding OpenNewSandboxWizardCommand}"
-                    ToolTip.Tip="{Binding TopbarNewSandbox, Source={x:Static loc:Loc.Instance}}">
+                    ToolTip.Tip="{Binding NewSandboxButtonTooltip}"
+                    ToolTip.ShowOnDisabled="True">
               <controls:SvgIcon Kind="Plus" IconSize="16" />
             </Button>
           </Panel>
@@ -84,12 +88,14 @@
                                      IsVisible="{Binding IsPulsing}" />
                             <Ellipse Classes="StatusDot"
                                      Classes.On="{Binding IsDotOn}"
+                                     Classes.Warn="{Binding IsDotWarn}"
                                      Classes.Blue="{Binding IsDotBlue}"
                                      Classes.Off="{Binding IsDotOff}" />
                           </Panel>
 
                           <TextBlock Grid.Column="1"
                                      Classes="SbItemName"
+                                     Opacity="{Binding NameOpacity}"
                                      Text="{Binding Name}"
                                      FontSize="13.5"
                                      FontWeight="Medium"
@@ -104,7 +110,15 @@
                                       IsVisible="{Binding IsNotBusy}">
                             <Border Background="Transparent"
                                     Padding="1"
-                                    IsVisible="{Binding IsTemporaryEphemeral}"
+                                    IsVisible="{Binding IsOutdated}"
+                                    ToolTip.Tip="{Binding OutdatedIconTooltip}">
+                              <controls:SvgIcon Kind="AlertTriangle"
+                                                IconSize="13"
+                                                Foreground="{DynamicResource DotWarnBrush}" />
+                            </Border>
+                            <Border Background="Transparent"
+                                    Padding="1"
+                                    IsVisible="{Binding ShowTemporaryBadge}"
                                     ToolTip.Tip="{Binding TemporaryBadgeTooltip}">
                               <controls:SvgIcon Kind="Hourglass"
                                                 IconSize="13"
@@ -120,6 +134,7 @@
                             </Border>
                             <Border Background="Transparent"
                                     Padding="1"
+                                    IsVisible="{Binding IsNotOutdated}"
                                     ToolTip.Tip="{Binding NetworkTooltip}">
                               <controls:SvgIcon Kind="{Binding NetworkIcon}"
                                                 IconSize="13"
@@ -159,6 +174,7 @@
                                  IsVisible="{Binding IsPulsing}" />
                         <Ellipse Classes="StatusDot"
                                  Classes.On="{Binding IsDotOn}"
+                                 Classes.Warn="{Binding IsDotWarn}"
                                  Classes.Blue="{Binding IsDotBlue}"
                                  Classes.Off="{Binding IsDotOff}" />
                       </Panel>
@@ -226,7 +242,10 @@
                    Foreground="{DynamicResource InkMutedBrush}"
                    HorizontalAlignment="Center" />
         <Button Classes="BtnPrimary"
+                IsEnabled="{Binding CanCreateNewSandbox}"
                 Command="{Binding OpenNewSandboxWizardCommand}"
+                ToolTip.Tip="{Binding NewSandboxButtonDisabledTooltip}"
+                ToolTip.ShowOnDisabled="True"
                 Content="{Binding TopbarNewSandbox, Source={x:Static loc:Loc.Instance}}"
                 HorizontalAlignment="Center" />
       </StackPanel>
@@ -244,10 +263,12 @@
                        IsVisible="{Binding IsSelectedSandboxBusy}" />
               <Ellipse Classes="StatusDot"
                        Classes.On="{Binding IsSelectedDotOn}"
+                       Classes.Warn="{Binding IsSelectedDotWarn}"
                        Classes.Blue="{Binding IsSelectedDotBlue}"
                        Classes.Off="{Binding IsSelectedDotOff}" />
             </Panel>
             <TextBlock Text="{Binding SelectedSandboxItem.Name}"
+                       Opacity="{Binding SelectedNameOpacity}"
                        FontSize="20"
                        FontWeight="SemiBold"
                        VerticalAlignment="Center"
@@ -257,7 +278,14 @@
                        Foreground="{DynamicResource InkMutedBrush}"
                        VerticalAlignment="Center"
                        Margin="2,2,0,0"
-                       IsVisible="{Binding IsSelectedSandboxNotBusy}" />
+                       IsVisible="{Binding ShowSelectedStatusNormal}" />
+            <TextBlock Text="{Binding SelectedStatusText}"
+                       FontSize="12.5"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource DotWarnBrush}"
+                       VerticalAlignment="Center"
+                       Margin="2,2,0,0"
+                       IsVisible="{Binding ShowSelectedStatusOutdated}" />
           </StackPanel>
 
           <StackPanel Grid.Column="1"
@@ -267,14 +295,16 @@
             <Button Classes="IconBtn Bordered"
                     IsEnabled="{Binding CanLaunchSelected}"
                     Command="{Binding LaunchSelectedCommand}"
-                    ToolTip.Tip="{Binding SandboxesLaunchFocusTooltip, Source={x:Static loc:Loc.Instance}}">
+                    ToolTip.Tip="{Binding LaunchTooltip}"
+                    ToolTip.ShowOnDisabled="True">
               <controls:SvgIcon Kind="Play" IconSize="15" />
             </Button>
 
             <Button Classes="IconBtn Bordered"
                     IsEnabled="{Binding CanStopSelected}"
                     Command="{Binding StopSelectedCommand}"
-                    ToolTip.Tip="{Binding SandboxesStop, Source={x:Static loc:Loc.Instance}}">
+                    ToolTip.Tip="{Binding StopTooltip}"
+                    ToolTip.ShowOnDisabled="True">
               <controls:SvgIcon Kind="Stop" IconSize="15" />
             </Button>
 
@@ -306,7 +336,8 @@
             </Button>
 
             <Button Classes="IconBtn Danger"
-                    IsVisible="{Binding IsSelectedSandboxPersistent}"
+                    Classes.Emphasized="{Binding IsSelectedSandboxOutdated}"
+                    IsVisible="{Binding ShowDeleteButtonForSelected}"
                     IsEnabled="{Binding CanDeleteSelected}"
                     Command="{Binding RequestDeleteSelectedCommand}"
                     ToolTip.Tip="{Binding SandboxesDeleteTooltip, Source={x:Static loc:Loc.Instance}}">
@@ -377,6 +408,28 @@
           </Grid>
         </Border>
 
+        <!-- Outdated Sandbox Lockout Notice Banner (Say It Once) -->
+        <Border x:Name="OutdatedSandboxBanner"
+                Classes="WarnBanner"
+                IsVisible="{Binding ShowSelectedOutdatedBanner}">
+          <Grid ColumnDefinitions="Auto,*">
+            <Ellipse Grid.Column="0"
+                     Classes="StatusDot Warn"
+                     VerticalAlignment="Center"
+                     Margin="0,0,9,0" />
+            <TextBlock Grid.Column="1"
+                       Text="{Binding SandboxesOutdatedDetailBanner, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12.5"
+                       Foreground="{DynamicResource InkBrush}"
+                       TextWrapping="Wrap"
+                       VerticalAlignment="Center" />
+          </Grid>
+        </Border>
+
+        <!-- 6 UNDERLINE TABS + WORKSPACE CONTENT (Locked & Dimmed When Outdated) -->
+        <StackPanel Spacing="0"
+                    IsEnabled="{Binding IsSelectedSandboxNotOutdated}"
+                    Opacity="{Binding OutdatedWorkspaceOpacity}">
         <!-- 6 UNDERLINE TABS (Status, General, Network, Folders & Devices, Compute, Snapshots) -->
         <Border BorderBrush="{DynamicResource LineBrush}"
                 BorderThickness="0,0,0,1"
@@ -1156,6 +1209,7 @@
             </StackPanel>
           </Border>
         </Panel>
+        </StackPanel>
         </StackPanel>
         </Panel>
       </Border>

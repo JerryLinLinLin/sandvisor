@@ -16,6 +16,8 @@ using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Storage;
+using Sandvisor.GuestAgent;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.GuestAgent.WinFsp;
 using Sandvisor.Service.Orchestration;
@@ -897,14 +899,24 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             session0Watch.ElapsedMilliseconds >= 1000,
             $"--rail-exec should remain alive while Session 0 Job Object has active processes (elapsed {session0Watch.ElapsedMilliseconds}ms).");
 
-        // 4. RAIL --grace-seconds argument propagation, RailWorkerCommand serialization, and localized RailErr.* keys.
+        // 4. RAIL --grace-seconds and --pipe argument propagation, RailWorkerCommand serialization, and localized RailErr.* keys.
         string railArgs = RailSessionManager.BuildRailExecArguments(
             @"C:\Sandbox\app.exe",
             filePath: null,
             workingDirectory: @"C:\Sandbox",
             arguments: "--flag",
-            gracePeriodSeconds: 9);
+            gracePeriodSeconds: 9,
+            railTrackerPipeName: "msipc.sess.a1b2c3d4e5");
         Assert.Contains("--grace-seconds 9", railArgs, StringComparison.Ordinal);
+        Assert.Contains("--pipe \"msipc.sess.a1b2c3d4e5\"", railArgs, StringComparison.Ordinal);
+
+        string railArgsWithoutPipe = RailSessionManager.BuildRailExecArguments(
+            @"C:\Sandbox\app.exe",
+            filePath: null,
+            workingDirectory: @"C:\Sandbox",
+            arguments: "--flag",
+            gracePeriodSeconds: 9);
+        Assert.DoesNotContain("--pipe", railArgsWithoutPipe, StringComparison.Ordinal);
 
         var workerCommand = new RailWorkerCommand(
             CommandId: "cmd-1",
@@ -1497,29 +1509,30 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         NetworkStream stream = client.GetStream();
 
         // 1. Unrelated OS background processes and all their File/Registry/Network events are 100% filtered out.
-        telemetry.RecordProcessStart(1000, 4, @"C:\Windows\System32\svchost.exe", "-k netsvcs");
-        telemetry.RecordProcessStart(1001, 1000, @"C:\Windows\System32\tzsync.exe");
-        telemetry.RecordProcessStart(1002, 1000, @"C:\Windows\System32\OOBEFodSetup.exe");
+        // Use high non-multiple-of-4 synthetic PIDs so they can never collide with Environment.ProcessId on Windows.
+        telemetry.RecordProcessStart(701_001, 4, @"C:\Windows\System32\svchost.exe", "-k netsvcs");
+        telemetry.RecordProcessStart(701_002, 701_001, @"C:\Windows\System32\tzsync.exe");
+        telemetry.RecordProcessStart(701_003, 701_001, @"C:\Windows\System32\OOBEFodSetup.exe");
 
-        telemetry.RecordFileEvent("Created", @"C:\Users\admin\svchost-noise.tmp", 1000, sizeBytes: 64);
-        telemetry.RecordRegistryEvent("SetValue", @"\REGISTRY\MACHINE\SOFTWARE\Noise", "V", "1", 1001);
-        telemetry.RecordNetworkEvent("TCP", "192.0.2.99", 443, 1002, bytesSent: 128);
+        telemetry.RecordFileEvent("Created", @"C:\Users\admin\svchost-noise.tmp", 701_001, sizeBytes: 64);
+        telemetry.RecordRegistryEvent("SetValue", @"\REGISTRY\MACHINE\SOFTWARE\Noise", "V", "1", 701_002);
+        telemetry.RecordNetworkEvent("TCP", "192.0.2.99", 443, 701_003, bytesSent: 128);
 
         // 2. Tracked root + child + grandchild processes and their events ARE captured (with global DNS enrichment).
         telemetry.RecordDnsResolution("api.example.invalid", "type: 1;::ffff:203.0.113.10;");
-        telemetry.RegisterTrackedRootProcess(2000, @"C:\Users\admin\target-root.exe", "--run");
-        telemetry.RecordProcessStart(2000, 1000, @"C:\Users\admin\target-root.exe", "--run");
-        telemetry.RecordProcessStart(2001, 2000, @"C:\Windows\System32\cmd.exe", "/c child");
-        telemetry.RecordProcessStart(2002, 2001, @"C:\Windows\System32\curl.exe", "https://api.example.invalid");
+        telemetry.RegisterTrackedRootProcess(702_001, @"C:\Users\admin\target-root.exe", "--run");
+        telemetry.RecordProcessStart(702_001, 701_001, @"C:\Users\admin\target-root.exe", "--run");
+        telemetry.RecordProcessStart(702_002, 702_001, @"C:\Windows\System32\cmd.exe", "/c child");
+        telemetry.RecordProcessStart(702_003, 702_002, @"C:\Windows\System32\curl.exe", "https://api.example.invalid");
 
-        telemetry.RecordFileEvent("Created", @"C:\Users\admin\root-artifact.txt", 2000, sizeBytes: 120);
+        telemetry.RecordFileEvent("Created", @"C:\Users\admin\root-artifact.txt", 702_001, sizeBytes: 120);
         telemetry.RecordRegistryEvent(
             "SetValue",
             @"\REGISTRY\USER\S-1-5-21-1000-2000-1001\Software\Microsoft\Windows\CurrentVersion\Run",
             "ChildEntry",
             @"C:\Users\admin\target-root.exe",
-            2001);
-        telemetry.RecordNetworkEvent("TCP", "203.0.113.10", 443, 2002, bytesSent: 512);
+            702_002);
+        telemetry.RecordNetworkEvent("TCP", "203.0.113.10", 443, 702_003, bytesSent: 512);
 
         GuestControlResponse resp1 = await SendControlRequestAsync(
             stream,
@@ -1528,21 +1541,21 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         Assert.True(resp1.Success);
         GuestTelemetryBatch batch1 = resp1.Telemetry!;
 
-        Assert.DoesNotContain(batch1.Processes, p => p.ProcessId is 1000 or 1001 or 1002);
-        Assert.Contains(batch1.Processes, p => p.ProcessId == 2000 && p.IsTrackedRoot);
-        Assert.Contains(batch1.Processes, p => p.ProcessId == 2001 && !p.IsTrackedRoot && p.ParentProcessId == 2000);
-        Assert.Contains(batch1.Processes, p => p.ProcessId == 2002 && !p.IsTrackedRoot && p.ParentProcessId == 2001);
+        Assert.DoesNotContain(batch1.Processes, p => p.ProcessId is 701_001 or 701_002 or 701_003);
+        Assert.Contains(batch1.Processes, p => p.ProcessId == 702_001 && p.IsTrackedRoot);
+        Assert.Contains(batch1.Processes, p => p.ProcessId == 702_002 && !p.IsTrackedRoot && p.ParentProcessId == 702_001);
+        Assert.Contains(batch1.Processes, p => p.ProcessId == 702_003 && !p.IsTrackedRoot && p.ParentProcessId == 702_002);
 
         TelemetryFileEvent rootFile = Assert.Single(batch1.Files);
-        Assert.Equal(2000, rootFile.ProcessId);
+        Assert.Equal(702_001, rootFile.ProcessId);
         Assert.Equal(@"C:\Users\admin\root-artifact.txt", rootFile.Path);
 
         TelemetryRegistryEvent childReg = Assert.Single(batch1.Registry);
-        Assert.Equal(2001, childReg.ProcessId);
+        Assert.Equal(702_002, childReg.ProcessId);
         Assert.True(childReg.IsPersistence);
 
         TelemetryNetworkEvent grandchildNet = Assert.Single(batch1.Network);
-        Assert.Equal(2002, grandchildNet.ProcessId);
+        Assert.Equal(702_003, grandchildNet.ProcessId);
         Assert.Equal("api.example.invalid", grandchildNet.DomainName);
 
         // 3. Mode A/B: ConfigureTelemetry(WatchLaunchPaths) catches UAC/AppInfo-reparented executables (ppid=svchost),
@@ -1556,33 +1569,33 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 [
                     @"C:\Users\Public\Downloads\rufus-4.15.exe",
                     @"C:\Users\Public\Downloads\pkg.msi",
-                    @"C:\SandvisorShares\Incoming",
+                    @"C:\Shared\Incoming",
                 ]),
             ct);
         Assert.True(cfgModeAb.Success);
 
-        // UAC/AppInfo reparents rufus-4.15.exe under svchost.exe (PID 1000).
-        telemetry.RecordProcessStart(3000, 1000, @"C:\Users\Public\Downloads\rufus-4.15.exe");
-        telemetry.RecordProcessStart(3001, 3000, @"C:\Windows\System32\diskpart.exe", "/s script.txt");
-        telemetry.RecordFileEvent("Created", @"C:\Users\admin\AppData\Local\Temp\is-abc.tmp\sublime_text_setup.tmp", 3000, sizeBytes: 2048);
+        // UAC/AppInfo reparents rufus-4.15.exe under svchost.exe (PID 701_001).
+        telemetry.RecordProcessStart(703_001, 701_001, @"C:\Users\Public\Downloads\rufus-4.15.exe");
+        telemetry.RecordProcessStart(703_002, 703_001, @"C:\Windows\System32\diskpart.exe", "/s script.txt");
+        telemetry.RecordFileEvent("Created", @"C:\Users\admin\AppData\Local\Temp\is-abc.tmp\sublime_text_setup.tmp", 703_001, sizeBytes: 2048);
 
         // Dropped installer .tmp re-launched via UAC under svchost.exe is auto-watched and tracked.
-        telemetry.RecordProcessStart(3002, 1000, @"C:\Users\admin\AppData\Local\Temp\is-abc.tmp\sublime_text_setup.tmp");
+        telemetry.RecordProcessStart(703_003, 701_001, @"C:\Users\admin\AppData\Local\Temp\is-abc.tmp\sublime_text_setup.tmp");
 
         // .msi launched under msiexec.exe matches via command line.
         telemetry.RecordProcessStart(
-            3003,
-            1000,
+            703_005,
+            701_001,
             @"C:\Windows\System32\msiexec.exe",
             "/i \"C:\\Users\\Public\\Downloads\\pkg.msi\"");
 
         // Watched drop directory matches user payload while rejecting noisy system helper.
-        telemetry.RecordProcessStart(3004, 1000, @"C:\SandvisorShares\Incoming\drop-tool.exe");
-        telemetry.RecordProcessStart(3005, 1000, @"C:\SandvisorShares\Incoming\tzsync.exe");
+        telemetry.RecordProcessStart(703_006, 701_001, @"C:\Shared\Incoming\drop-tool.exe");
+        telemetry.RecordProcessStart(703_007, 701_001, @"C:\Shared\Incoming\tzsync.exe");
 
         // Second dropped executable in Downloads is NOT tracked until its own watched path is registered.
-        telemetry.RecordProcessStart(3100, 1000, @"C:\Users\Public\Downloads\second-app.exe");
-        telemetry.RecordFileEvent("Created", @"C:\Users\admin\second-before-watch.txt", 3100, sizeBytes: 10);
+        telemetry.RecordProcessStart(703_101, 701_001, @"C:\Users\Public\Downloads\second-app.exe");
+        telemetry.RecordFileEvent("Created", @"C:\Users\admin\second-before-watch.txt", 703_101, sizeBytes: 10);
 
         GuestControlResponse cfgSecondDrop = await SendControlRequestAsync(
             stream,
@@ -1593,13 +1606,13 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             ct);
         Assert.True(cfgSecondDrop.Success);
 
-        telemetry.RecordProcessStart(3101, 1000, @"C:\Users\Public\Downloads\second-app.exe");
-        telemetry.RecordFileEvent("Created", @"C:\Users\admin\second-after-watch.txt", 3101, sizeBytes: 20);
+        telemetry.RecordProcessStart(703_102, 701_001, @"C:\Users\Public\Downloads\second-app.exe");
+        telemetry.RecordFileEvent("Created", @"C:\Users\admin\second-after-watch.txt", 703_102, sizeBytes: 20);
 
         // Extensible PromotePidToTracked promotes an untracked PID and retroactively adopts its children.
-        telemetry.RecordProcessStart(3200, 1000, @"C:\Users\admin\injected-host.exe");
-        telemetry.RecordProcessStart(3201, 3200, @"C:\Windows\System32\whoami.exe");
-        telemetry.PromotePidToTracked(3200, isTrackedRoot: false);
+        telemetry.RecordProcessStart(703_201, 701_001, @"C:\Users\admin\injected-host.exe");
+        telemetry.RecordProcessStart(703_202, 703_201, @"C:\Windows\System32\whoami.exe");
+        telemetry.PromotePidToTracked(703_201, isTrackedRoot: false);
 
         GuestControlResponse resp2 = await SendControlRequestAsync(
             stream,
@@ -1608,21 +1621,22 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         Assert.True(resp2.Success);
         GuestTelemetryBatch batch2 = resp2.Telemetry!;
 
-        Assert.Contains(batch2.Processes, p => p.ProcessId == 3000 && p.IsTrackedRoot && p.ImageName == "rufus-4.15.exe");
-        Assert.Contains(batch2.Processes, p => p.ProcessId == 3001 && !p.IsTrackedRoot && p.ParentProcessId == 3000);
-        Assert.Contains(batch2.Processes, p => p.ProcessId == 3002 && p.IsTrackedRoot && p.ImageName == "sublime_text_setup.tmp");
-        Assert.Contains(batch2.Processes, p => p.ProcessId == 3003 && p.IsTrackedRoot && p.ImageName == "msiexec.exe");
-        Assert.Contains(batch2.Processes, p => p.ProcessId == 3004 && p.IsTrackedRoot && p.ImageName == "drop-tool.exe");
-        Assert.DoesNotContain(batch2.Processes, p => p.ProcessId is 3005 or 3100);
-        Assert.Contains(batch2.Processes, p => p.ProcessId == 3101 && p.IsTrackedRoot && p.ImageName == "second-app.exe");
-        Assert.Contains(batch2.Processes, p => p.ProcessId == 3200 && p.ImageName == "injected-host.exe");
-        Assert.Contains(batch2.Processes, p => p.ProcessId == 3201 && p.ParentProcessId == 3200 && p.ImageName == "whoami.exe");
-        Assert.DoesNotContain(batch2.Files, f => f.ProcessId == 3100);
-        Assert.Contains(batch2.Files, f => f.ProcessId == 3101 && f.Path == @"C:\Users\admin\second-after-watch.txt");
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 703_001 && p.IsTrackedRoot && p.ImageName == "rufus-4.15.exe");
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 703_002 && !p.IsTrackedRoot && p.ParentProcessId == 703_001);
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 703_003 && p.IsTrackedRoot && p.ImageName == "sublime_text_setup.tmp");
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 703_005 && p.IsTrackedRoot && p.ImageName == "msiexec.exe");
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 703_006 && p.IsTrackedRoot && p.ImageName == "drop-tool.exe");
+        Assert.DoesNotContain(batch2.Processes, p => p.ProcessId is 703_007 or 703_101);
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 703_102 && p.IsTrackedRoot && p.ImageName == "second-app.exe");
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 703_201 && p.ImageName == "injected-host.exe");
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 703_202 && p.ParentProcessId == 703_201 && p.ImageName == "whoami.exe");
+        Assert.DoesNotContain(batch2.Files, f => f.ProcessId == 703_101);
+        Assert.Contains(batch2.Files, f => f.ProcessId == 703_102 && f.Path == @"C:\Users\admin\second-after-watch.txt");
 
         // 4. Mode C: TrackInteractiveShellChildren promotes direct user children of explorer.exe ONLY,
         //    while rejecting StartMenuExperienceHost.exe, SearchHost.exe -> msedgewebview2.exe,
-        //    unrelated Edge identity_helper.exe, unrelated BackgroundTransferHost.exe, and noisy OS helpers.
+        //    unrelated Edge identity_helper.exe, unrelated BackgroundTransferHost.exe, dynamically excluded
+        //    infrastructure binaries, and noisy OS helpers.
         GuestControlResponse cfgModeC = await SendControlRequestAsync(
             stream,
             new GuestControlRequest(
@@ -1642,40 +1656,42 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             spoofExplorerParent: false);
         try
         {
-            telemetry.RecordProcessStart(4000, 1000, @"C:\Windows\explorer.exe");
-            telemetry.RecordProcessStart(4001, 4000, @"C:\Windows\System32\tzsync.exe");
-            telemetry.RecordProcessStart(4002, 4000, @"C:\Windows\System32\backgroundTaskHost.exe");
-            telemetry.RecordProcessStart(4003, 4000, @"C:\Program Files\Sandvisor\wintasksvc-abcd.exe");
-            telemetry.RecordProcessStart(4004, 1000, @"C:\Windows\SystemApps\StartMenuExperienceHost.exe");
+            telemetry.AddExcludedInfraProcessName("sysdisp9a1b2c.exe");
 
-            telemetry.RecordProcessStart(modeCAppPid, 4000, @"C:\Windows\System32\notepad.exe");
-            telemetry.RecordProcessStart(4011, modeCAppPid, @"C:\Windows\System32\cmd.exe", "/c echo hi");
-            telemetry.RecordProcessStart(4012, 4004, @"C:\Windows\System32\calc.exe");
+            telemetry.RecordProcessStart(704_001, 701_001, @"C:\Windows\explorer.exe");
+            telemetry.RecordProcessStart(704_002, 704_001, @"C:\Windows\System32\tzsync.exe");
+            telemetry.RecordProcessStart(704_003, 704_001, @"C:\Windows\System32\backgroundTaskHost.exe");
+            telemetry.RecordProcessStart(704_005, 704_001, @"C:\ProgramData\Microsoft\Windows\SysCache_9a1b2c\sysdisp9a1b2c.exe");
+            telemetry.RecordProcessStart(704_006, 701_001, @"C:\Windows\SystemApps\StartMenuExperienceHost.exe");
+
+            telemetry.RecordProcessStart(modeCAppPid, 704_001, @"C:\Windows\System32\notepad.exe");
+            telemetry.RecordProcessStart(704_011, modeCAppPid, @"C:\Windows\System32\cmd.exe", "/c echo hi");
+            telemetry.RecordProcessStart(704_013, 704_006, @"C:\Windows\System32\calc.exe");
             telemetry.RecordProcessStart(
-                4013,
-                1000,
+                704_014,
+                701_001,
                 @"C:\Program Files (x86)\Microsoft\Edge\Application\152.0.4191.66\identity_helper.exe",
                 packageFullName: "Microsoft.MicrosoftEdge.Stable_152.0.4191.66_x64__8wekyb3d8bbwe",
                 sessionId: 1);
             telemetry.RecordProcessStart(
-                4014,
-                1000,
+                704_015,
+                701_001,
                 @"C:\Windows\System32\BackgroundTransferHost.exe",
                 packageFullName: "Microsoft.WindowsStore_22409.1401.2.0_x64__8wekyb3d8bbwe",
                 sessionId: 1);
             telemetry.RecordProcessStart(
-                4015,
-                1000,
+                704_017,
+                701_001,
                 @"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe",
                 packageFullName: "MicrosoftWindows.Client.CBS_1000.26100.0.0_x64__cw5n1h2txyewy",
                 sessionId: 1);
             telemetry.RecordProcessStart(
-                4016,
-                4015,
+                704_018,
+                704_017,
                 @"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\152.0.4191.66\msedgewebview2.exe",
                 sessionId: 1);
             telemetry.RecordFileEvent("Created", @"C:\Users\admin\notes.txt", modeCAppPid, sizeBytes: 42);
-            telemetry.RecordFileEvent("Created", @"C:\Users\admin\bg-noise.txt", 4002, sizeBytes: 42);
+            telemetry.RecordFileEvent("Created", @"C:\Users\admin\bg-noise.txt", 704_003, sizeBytes: 42);
 
             GuestControlResponse resp3 = await SendControlRequestAsync(
                 stream,
@@ -1686,9 +1702,9 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
 
             Assert.DoesNotContain(
                 batch3.Processes,
-                p => p.ProcessId is 4000 or 4001 or 4002 or 4003 or 4004 or 4012 or 4013 or 4014 or 4015 or 4016);
+                p => p.ProcessId is 704_001 or 704_002 or 704_003 or 704_005 or 704_006 or 704_013 or 704_014 or 704_015 or 704_017 or 704_018);
             Assert.Contains(batch3.Processes, p => p.ProcessId == modeCAppPid && p.IsTrackedRoot && p.ImageName == "notepad.exe");
-            Assert.Contains(batch3.Processes, p => p.ProcessId == 4011 && !p.IsTrackedRoot && p.ParentProcessId == modeCAppPid);
+            Assert.Contains(batch3.Processes, p => p.ProcessId == 704_011 && !p.IsTrackedRoot && p.ParentProcessId == modeCAppPid);
             TelemetryFileEvent modeCFile = Assert.Single(batch3.Files);
             Assert.Equal(modeCAppPid, modeCFile.ProcessId);
             Assert.Equal(@"C:\Users\admin\notes.txt", modeCFile.Path);
@@ -1704,7 +1720,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             Assert.True(disableResp.Success);
             Assert.False(telemetry.IsTelemetryEnabled);
 
-            telemetry.RecordProcessStart(4020, modeCAppPid, @"C:\Windows\System32\ping.exe");
+            telemetry.RecordProcessStart(704_021, modeCAppPid, @"C:\Windows\System32\ping.exe");
             telemetry.RecordFileEvent("Created", @"C:\Users\admin\dropped-while-disabled.txt", modeCAppPid, sizeBytes: 16);
             telemetry.RecordRegistryEvent("SetValue", @"\REGISTRY\MACHINE\SOFTWARE\DisabledTest", "V", "1", modeCAppPid);
             telemetry.RecordNetworkEvent("TCP", "203.0.113.10", 80, modeCAppPid, bytesSent: 32);
@@ -1715,7 +1731,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 ct);
             Assert.True(whileDisabledResp.Success);
             GuestTelemetryBatch disabledBatch = whileDisabledResp.Telemetry!;
-            Assert.DoesNotContain(disabledBatch.Processes, p => p.ProcessId == 4020);
+            Assert.DoesNotContain(disabledBatch.Processes, p => p.ProcessId == 704_021);
             Assert.Empty(disabledBatch.Files);
             Assert.Empty(disabledBatch.Registry);
             Assert.Empty(disabledBatch.Network);
@@ -1730,7 +1746,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             Assert.True(reenableResp.Success);
             Assert.True(telemetry.IsTelemetryEnabled);
 
-            telemetry.RecordProcessStart(4021, modeCAppPid, @"C:\Windows\System32\findstr.exe");
+            telemetry.RecordProcessStart(704_022, modeCAppPid, @"C:\Windows\System32\findstr.exe");
             telemetry.RecordFileEvent("Created", @"C:\Users\admin\after-reenable.txt", modeCAppPid, sizeBytes: 32);
 
             GuestControlResponse afterEnableResp = await SendControlRequestAsync(
@@ -1739,7 +1755,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 ct);
             Assert.True(afterEnableResp.Success);
             GuestTelemetryBatch reenableBatch = afterEnableResp.Telemetry!;
-            Assert.Contains(reenableBatch.Processes, p => p.ProcessId == 4021 && p.ImageName == "findstr.exe");
+            Assert.Contains(reenableBatch.Processes, p => p.ProcessId == 704_022 && p.ImageName == "findstr.exe");
             TelemetryFileEvent reenableFile = Assert.Single(reenableBatch.Files);
             Assert.Equal(@"C:\Users\admin\after-reenable.txt", reenableFile.Path);
         }
@@ -1774,8 +1790,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             Assert.True(preLaunchAck.Success);
         }
 
-        telemetry.RecordProcessStart(5000, 1000, @"C:\Users\Public\Downloads\rail-uac.exe");
-        Assert.True(telemetry.IsPidTracked(5000));
+        telemetry.RecordProcessStart(705_001, 701_001, @"C:\Users\Public\Downloads\rail-uac.exe");
+        Assert.True(telemetry.IsPidTracked(705_001));
 
         using (var suspendedTracker = new ProcessTreeJobTracker(killOnClose: true))
         {
@@ -1863,25 +1879,25 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
 
         using var telemetry = new KernelTelemetryCollector(enableEtwSession: false);
         const string VolumeDevicePrefix = @"\Device\Volume{11111111-2222-3333-4444-555555555555}";
-        const string ShareMountPoint = @"C:\SandvisorShares\Incoming";
+        const string ShareMountPoint = @"C:\Shared\Incoming";
 
         telemetry.RegisterMountPointMapping(VolumeDevicePrefix, ShareMountPoint);
 
         Assert.Equal(
-            @"C:\SandvisorShares\Incoming\rufus-4.15.exe",
+            @"C:\Shared\Incoming\rufus-4.15.exe",
             KernelTelemetryCollector.NormalizeDevicePath($@"{VolumeDevicePrefix}\rufus-4.15.exe"));
 
-        telemetry.AddWatchedLaunchPaths([@"C:\SandvisorShares\Incoming\rufus-4.15.exe"]);
+        telemetry.AddWatchedLaunchPaths([@"C:\Shared\Incoming\rufus-4.15.exe"]);
         telemetry.RecordProcessStart(
-            processId: 6100,
-            parentProcessId: 1000,
+            processId: 706_101,
+            parentProcessId: 701_001,
             rawImagePath: $@"{VolumeDevicePrefix}\rufus-4.15.exe");
 
-        Assert.True(telemetry.IsPidTracked(6100));
+        Assert.True(telemetry.IsPidTracked(706_101));
         GuestTelemetryBatch batch = telemetry.DrainOrGetSince(0);
-        TelemetryProcessRecord matchedProcess = Assert.Single(batch.Processes, p => p.ProcessId == 6100);
+        TelemetryProcessRecord matchedProcess = Assert.Single(batch.Processes, p => p.ProcessId == 706_101);
         Assert.Equal("rufus-4.15.exe", matchedProcess.ImageName);
-        Assert.Equal(@"C:\SandvisorShares\Incoming\rufus-4.15.exe", matchedProcess.ImagePath);
+        Assert.Equal(@"C:\Shared\Incoming\rufus-4.15.exe", matchedProcess.ImagePath);
 
         string liveDir = Path.Combine(_tempRoot, "live-mount-probe");
         Directory.CreateDirectory(liveDir);
@@ -2537,61 +2553,61 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         using var collector = new KernelTelemetryCollector(enableEtwSession: false);
         collector.SetTelemetryEnabled(true);
         collector.SetTrackInteractiveShellChildren(true);
-        collector.RegisterExplorerProcess(4000);
-        collector.AddWatchedLaunchPaths([@"C:\SandvisorIncoming\sample.msix"]);
+        collector.RegisterExplorerProcess(704_001);
+        collector.AddWatchedLaunchPaths([@"C:\Users\Public\Desktop\sample.msix"]);
 
-        // 1. Interactive MSIX installer (AppInstaller.exe) activated via DCOM svchost (PID 800) referencing watched .msix.
+        // 1. Interactive MSIX installer (AppInstaller.exe) activated via DCOM svchost (PID 700_801) referencing watched .msix.
         collector.RecordProcessStart(
-            processId: 5101,
-            parentProcessId: 800,
+            processId: 705_101,
+            parentProcessId: 700_801,
             rawImagePath: @"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.24.0.0_x64__8wekyb3d8bbwe\AppInstaller.exe",
-            commandLine: "\"AppInstaller.exe\" \"C:\\SandvisorIncoming\\sample.msix\"",
+            commandLine: "\"AppInstaller.exe\" \"C:\\Users\\Public\\Desktop\\sample.msix\"",
             packageFullName: "Microsoft.DesktopAppInstaller_1.24.0.0_x64__8wekyb3d8bbwe",
             sessionId: 1);
 
         // 2. Third-party installed MSIX app correlated via Explorer ShellCore activation + its Win32 child helper.
-        InvokeHandleShellCoreCommand(collector, headerPid: 4000, targetPid: 0, command: "Contoso.SampleApp_abcdef1234567!App");
+        InvokeHandleShellCoreCommand(collector, headerPid: 704_001, targetPid: 0, command: "Contoso.SampleApp_abcdef1234567!App");
         collector.RecordProcessStart(
-            processId: 5102,
-            parentProcessId: 800,
+            processId: 705_102,
+            parentProcessId: 700_801,
             rawImagePath: @"C:\Program Files\WindowsApps\Contoso.SampleApp_2.0.0.0_x64__abcdef1234567\SampleApp.exe",
             packageFullName: "Contoso.SampleApp_2.0.0.0_x64__abcdef1234567",
             sessionId: 1);
         collector.RecordProcessStart(
-            processId: 5103,
-            parentProcessId: 5102,
+            processId: 705_103,
+            parentProcessId: 705_102,
             rawImagePath: @"C:\Users\admin\AppData\Local\Temp\helper.exe",
             sessionId: 1);
 
         // 3. Executable launched from a mounted ISO drive or extracted ZIP via Explorer.
         collector.RecordProcessStart(
-            processId: 5104,
-            parentProcessId: 4000,
+            processId: 705_105,
+            parentProcessId: 704_001,
             rawImagePath: @"E:\setup.exe",
             sessionId: 1);
 
         // 4. Uncorrelated packaged apps (Session 0 or Session 1) and noisy Windows shell UWP packages stay filtered out.
         collector.RecordProcessStart(
-            processId: 5201,
-            parentProcessId: 800,
+            processId: 705_201,
+            parentProcessId: 700_801,
             rawImagePath: @"C:\Program Files\WindowsApps\Contoso.BgService_1.0.0.0_x64__abcdef1234567\BgService.exe",
             packageFullName: "Contoso.BgService_1.0.0.0_x64__abcdef1234567",
             sessionId: 0);
         collector.RecordProcessStart(
-            processId: 5202,
-            parentProcessId: 800,
+            processId: 705_202,
+            parentProcessId: 700_801,
             rawImagePath: @"C:\Windows\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe",
             packageFullName: "Microsoft.Windows.Search_1.14.0.0_neutral_neutral_cw5n1h2txyewy",
             sessionId: 1);
         collector.RecordProcessStart(
-            processId: 5203,
-            parentProcessId: 800,
+            processId: 705_203,
+            parentProcessId: 700_801,
             rawImagePath: @"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe",
             packageFullName: "MicrosoftWindows.Client.CBS_1000.26100.0.0_x64__cw5n1h2txyewy",
             sessionId: 1);
         collector.RecordProcessStart(
-            processId: 5204,
-            parentProcessId: 800,
+            processId: 705_205,
+            parentProcessId: 700_801,
             rawImagePath: @"C:\Program Files (x86)\Microsoft\Edge\Application\152.0.4191.66\identity_helper.exe",
             packageFullName: "Microsoft.MicrosoftEdge.Stable_152.0.4191.66_x64__8wekyb3d8bbwe",
             sessionId: 1);
@@ -2599,14 +2615,14 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         GuestTelemetryBatch batch = collector.DrainOrGetSince(0);
         HashSet<int> trackedPids = [.. batch.Processes.Select(p => p.ProcessId)];
 
-        Assert.Contains(5101, trackedPids);
-        Assert.Contains(5102, trackedPids);
-        Assert.Contains(5103, trackedPids);
-        Assert.Contains(5104, trackedPids);
-        Assert.DoesNotContain(5201, trackedPids);
-        Assert.DoesNotContain(5202, trackedPids);
-        Assert.DoesNotContain(5203, trackedPids);
-        Assert.DoesNotContain(5204, trackedPids);
+        Assert.Contains(705_101, trackedPids);
+        Assert.Contains(705_102, trackedPids);
+        Assert.Contains(705_103, trackedPids);
+        Assert.Contains(705_105, trackedPids);
+        Assert.DoesNotContain(705_201, trackedPids);
+        Assert.DoesNotContain(705_202, trackedPids);
+        Assert.DoesNotContain(705_203, trackedPids);
+        Assert.DoesNotContain(705_205, trackedPids);
     }
 
     [Fact]
@@ -3086,6 +3102,271 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         Assert.True(GuestControlClient.IsGuestAgentUpToDate("1.0.0", null, "1.0.0", null));
     }
 
+    [Fact]
+    public async Task GuestEnvironmentLayoutAndStagingRandomizesAllComponentsWithoutProductFingerprints()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        GuestEnvironmentLayout layoutA = GuestEnvironmentLayoutGenerator.Generate();
+        GuestEnvironmentLayout layoutB = GuestEnvironmentLayoutGenerator.Generate();
+
+        // 1. Two generated layouts must produce distinct randomized identities and 3 independent component dirs.
+        Assert.NotEqual(layoutA.GuestAgentDirectory, layoutB.GuestAgentDirectory, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(layoutA.GuestAgentFileName, layoutB.GuestAgentFileName, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(layoutA.GuestAgentExecutablePath, layoutB.GuestAgentExecutablePath, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(layoutA.GuestAgentServiceName, layoutB.GuestAgentServiceName, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(layoutA.GuestRailTrackerPipeName, layoutB.GuestRailTrackerPipeName, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(layoutA.GuestEtwSessionName, layoutB.GuestEtwSessionName, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(layoutA.GuestVpnDirectory, layoutB.GuestVpnDirectory, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(layoutA.GuestVpnTunnelFileName, layoutB.GuestVpnTunnelFileName, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(layoutA.GuestVpnTunnelExecutablePath, layoutB.GuestVpnTunnelExecutablePath, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(layoutA.GuestWinFspInstallDirectory, layoutB.GuestWinFspInstallDirectory, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(layoutA.GuestComputerName, layoutB.GuestComputerName, StringComparer.OrdinalIgnoreCase);
+
+        string[] forbiddenSubstrings = ["Sandvisor", "wintasksvc", "WinTaskMon", "hev-socks5", "SandvisorVPN"];
+        GuestEnvironmentLayout[] layouts = [layoutA, layoutB];
+        foreach (GuestEnvironmentLayout layout in layouts)
+        {
+            Assert.NotEqual(layout.GuestAgentDirectory, layout.GuestVpnDirectory, StringComparer.OrdinalIgnoreCase);
+            Assert.NotEqual(layout.GuestAgentDirectory, layout.GuestWinFspInstallDirectory, StringComparer.OrdinalIgnoreCase);
+            Assert.NotEqual(layout.GuestVpnDirectory, layout.GuestWinFspInstallDirectory, StringComparer.OrdinalIgnoreCase);
+
+            Assert.StartsWith("DESKTOP-", layout.GuestComputerName, StringComparison.Ordinal);
+            Assert.Equal(15, layout.GuestComputerName.Length);
+            Assert.All(
+                layout.GuestComputerName[8..],
+                ch => Assert.True(char.IsAsciiLetterUpper(ch) || char.IsAsciiDigit(ch)));
+
+            string[] nonComputerFields =
+            [
+                layout.GuestAgentDirectory,
+                layout.GuestAgentFileName,
+                layout.GuestAgentExecutablePath,
+                layout.GuestAgentServiceName,
+                layout.GuestAgentDisplayName,
+                layout.GuestAgentDescription,
+                layout.GuestRailTrackerPipeName,
+                layout.GuestEtwSessionName,
+                layout.GuestVpnDirectory,
+                layout.GuestVpnTunnelFileName,
+                layout.GuestVpnTunnelExecutablePath,
+                layout.GuestVpnAdapterName,
+                layout.GuestWinFspInstallDirectory,
+            ];
+
+            foreach (string value in nonComputerFields)
+            {
+                Assert.False(string.IsNullOrWhiteSpace(value));
+                Assert.DoesNotContain("W11", value, StringComparison.OrdinalIgnoreCase);
+                foreach (string forbidden in forbiddenSubstrings)
+                {
+                    Assert.DoesNotContain(forbidden, value, StringComparison.OrdinalIgnoreCase);
+                }
+            }
+
+            foreach (string forbidden in forbiddenSubstrings)
+            {
+                Assert.DoesNotContain(forbidden, layout.GuestComputerName, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        // Old DESKTOP-xxxxW11 fingerprint must not be baked in.
+        Assert.False(
+            layoutA.GuestComputerName.EndsWith("W11", StringComparison.OrdinalIgnoreCase)
+            && layoutB.GuestComputerName.EndsWith("W11", StringComparison.OrdinalIgnoreCase));
+
+        // 2. Stage stub binaries & generate Unattend.xml + prov_*.cmd + SetupComplete.cmd into a temp windowsRoot.
+        string hostStagingDir = Path.Combine(_tempRoot, "host-staging");
+        string windowsRoot = Path.Combine(_tempRoot, "guest-windows-root");
+        Directory.CreateDirectory(hostStagingDir);
+        Directory.CreateDirectory(windowsRoot);
+
+        byte[] agentStubBytes = "stub-guest-agent-pe"u8.ToArray();
+        byte[] wintunStubBytes = "stub-wintun-dll"u8.ToArray();
+        byte[] hevStubBytes = "stub-hev-tunnel-exe"u8.ToArray();
+        byte[] winFspMsiStubBytes = "stub-winfsp-msi"u8.ToArray();
+
+        string hostAgentPath = Path.Combine(hostStagingDir, "Sandvisor.GuestAgent.exe");
+        string hostWintunPath = Path.Combine(hostStagingDir, SandvisorConstants.WintunDllFileName);
+        string hostHevPath = Path.Combine(hostStagingDir, SandvisorConstants.HevSocks5TunnelFileName);
+        string hostWinFspMsiPath = Path.Combine(hostStagingDir, SandvisorConstants.WinFspInstallerFileName);
+
+        await File.WriteAllBytesAsync(hostAgentPath, agentStubBytes, ct);
+        await File.WriteAllBytesAsync(hostWintunPath, wintunStubBytes, ct);
+        await File.WriteAllBytesAsync(hostHevPath, hevStubBytes, ct);
+        await File.WriteAllBytesAsync(hostWinFspMsiPath, winFspMsiStubBytes, ct);
+
+        const string ProvisionScriptGuestPath = @"C:\Windows\Temp\prov_a1b2c3d4e5.cmd";
+        string unattendXml = InvokeBuildUnattendXml(
+            target: null,
+            processorArchitecture: "amd64",
+            imageLanguage: "en-US",
+            guestUsername: SandvisorConstants.DefaultGuestUsername,
+            guestPassword: "TempPassword!2026",
+            computerName: layoutA.GuestComputerName,
+            provisionScriptGuestPath: ProvisionScriptGuestPath);
+
+        Assert.Contains($"<ComputerName>{layoutA.GuestComputerName}</ComputerName>", unattendXml, StringComparison.Ordinal);
+        Assert.Contains(ProvisionScriptGuestPath, unattendXml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Provision-System.cmd", unattendXml, StringComparison.OrdinalIgnoreCase);
+        foreach (string forbidden in forbiddenSubstrings)
+        {
+            Assert.DoesNotContain(forbidden, unattendXml, StringComparison.OrdinalIgnoreCase);
+        }
+
+        await InvokeStageGuestBinariesAndSetupScriptAsync(
+            target: null,
+            windowsRoot: windowsRoot,
+            guestAgentBinaryPath: hostAgentPath,
+            winFspMsiPath: hostWinFspMsiPath,
+            guestLayout: layoutA,
+            provisionScriptGuestPath: ProvisionScriptGuestPath,
+            cancellationToken: ct);
+
+        // Verify GuestAgent staged in its randomized directory/filename.
+        string stagedAgentPath = Path.Combine(
+            windowsRoot,
+            GuestEnvironmentLayoutGenerator.ToRelativeVolumePath(layoutA.GuestAgentExecutablePath));
+        Assert.True(File.Exists(stagedAgentPath));
+        Assert.Equal(agentStubBytes, await File.ReadAllBytesAsync(stagedAgentPath, ct));
+
+        // Verify VPN tunnel binary (renamed) + wintun.dll staged in the independent randomized VPN directory,
+        // and legacy C:\Program Files\Sandvisor is never created.
+        string stagedVpnDir = Path.Combine(
+            windowsRoot,
+            GuestEnvironmentLayoutGenerator.ToRelativeVolumePath(layoutA.GuestVpnDirectory));
+        string stagedVpnExePath = Path.Combine(stagedVpnDir, layoutA.GuestVpnTunnelFileName);
+        string stagedWintunPath = Path.Combine(stagedVpnDir, SandvisorConstants.WintunDllFileName);
+        Assert.True(File.Exists(stagedVpnExePath));
+        Assert.Equal(hevStubBytes, await File.ReadAllBytesAsync(stagedVpnExePath, ct));
+        Assert.True(File.Exists(stagedWintunPath));
+        Assert.Equal(wintunStubBytes, await File.ReadAllBytesAsync(stagedWintunPath, ct));
+        Assert.False(File.Exists(Path.Combine(stagedVpnDir, SandvisorConstants.HevSocks5TunnelFileName)));
+        Assert.False(Directory.Exists(Path.Combine(windowsRoot, "Program Files", "Sandvisor")));
+
+        // Verify WinFsp MSI staged with randomized temp filename under C:\Windows\Temp\pkg_*.msi.
+        string windowsTempDir = Path.Combine(windowsRoot, "Windows", "Temp");
+        string stagedMsiPath = Assert.Single(Directory.GetFiles(windowsTempDir, "pkg_*.msi"));
+        string stagedMsiGuestPath = $@"C:\Windows\Temp\{Path.GetFileName(stagedMsiPath)}";
+        Assert.Equal(winFspMsiStubBytes, await File.ReadAllBytesAsync(stagedMsiPath, ct));
+
+        // Verify randomized Provision script installs WinFsp into randomized INSTALLDIR and registers randomized service args.
+        string stagedProvisionPath = Path.Combine(
+            windowsRoot,
+            GuestEnvironmentLayoutGenerator.ToRelativeVolumePath(ProvisionScriptGuestPath));
+        Assert.True(File.Exists(stagedProvisionPath));
+        string provisionText = await File.ReadAllTextAsync(stagedProvisionPath, ct);
+
+        string trimmedWinFspDir = layoutA.GuestWinFspInstallDirectory.TrimEnd('\\');
+        Assert.Contains($"INSTALLDIR=\"{trimmedWinFspDir}\\\\\"", provisionText, StringComparison.Ordinal);
+        Assert.Contains($"sc.exe create {layoutA.GuestAgentServiceName}", provisionText, StringComparison.Ordinal);
+        Assert.Contains($"--service-name {layoutA.GuestAgentServiceName}", provisionText, StringComparison.Ordinal);
+        Assert.Contains($"--pipe {layoutA.GuestRailTrackerPipeName}", provisionText, StringComparison.Ordinal);
+        Assert.Contains($"--etw-session {layoutA.GuestEtwSessionName}", provisionText, StringComparison.Ordinal);
+        Assert.Contains($"--vpn-exe \\\"{layoutA.GuestVpnTunnelExecutablePath}\\\"", provisionText, StringComparison.Ordinal);
+        Assert.Contains($"--vpn-adapter {layoutA.GuestVpnAdapterName}", provisionText, StringComparison.Ordinal);
+        Assert.Contains($"DisplayName= \"{layoutA.GuestAgentDisplayName}\"", provisionText, StringComparison.Ordinal);
+        foreach (string forbidden in forbiddenSubstrings)
+        {
+            Assert.DoesNotContain(forbidden, provisionText, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Verify SetupComplete.cmd removes Unattend.xml, temp .msi, temp .cmd, and self-deletes SetupComplete.cmd.
+        string setupCompletePath = Path.Combine(windowsRoot, "Windows", "Setup", "Scripts", "SetupComplete.cmd");
+        Assert.True(File.Exists(setupCompletePath));
+        string setupCompleteText = await File.ReadAllTextAsync(setupCompletePath, ct);
+
+        Assert.Contains($"call \"{ProvisionScriptGuestPath}\"", setupCompleteText, StringComparison.Ordinal);
+        Assert.Contains("del /f /q \"C:\\Windows\\Panther\\Unattend.xml\"", setupCompleteText, StringComparison.Ordinal);
+        Assert.Contains("del /f /q \"C:\\Windows\\Panther\\Unattend\\Unattend.xml\"", setupCompleteText, StringComparison.Ordinal);
+        Assert.Contains($"del /f /q \"{stagedMsiGuestPath}\"", setupCompleteText, StringComparison.Ordinal);
+        Assert.Contains($"del /f /q \"{ProvisionScriptGuestPath}\"", setupCompleteText, StringComparison.Ordinal);
+        Assert.Contains("del /f /q C:\\Windows\\Setup\\Scripts\\SetupComplete.cmd", setupCompleteText, StringComparison.Ordinal);
+        foreach (string forbidden in forbiddenSubstrings)
+        {
+            Assert.DoesNotContain(forbidden, setupCompleteText, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task GuestAgentOptionsWinFspDiscoveryAndZeroDefaultRailDiskLog()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. GuestAgentOptions.Parse parses all randomized runtime identity flags.
+        GuestAgentOptions parsed = GuestAgentOptions.Parse(
+        [
+            "--service",
+            "--service-name", "SysDispBroker9a1b2c",
+            "--pipe", "msipc.sess.0123456789",
+            "--etw-session", "SysDiagTrace_abcd1234",
+            "--vpn-exe", @"C:\ProgramData\NetRuntime\LinkCore_a1b2c3\netmux123456.exe",
+            "--vpn-adapter", "Ethernet5",
+        ]);
+        Assert.False(parsed.ConsoleMode);
+        Assert.Null(parsed.RailExec);
+        Assert.Equal("SysDispBroker9a1b2c", parsed.ServiceName);
+        Assert.Equal("msipc.sess.0123456789", parsed.RailTrackerPipeName);
+        Assert.Equal("SysDiagTrace_abcd1234", parsed.EtwSessionName);
+        Assert.Equal(@"C:\ProgramData\NetRuntime\LinkCore_a1b2c3\netmux123456.exe", parsed.VpnTunnelExecutablePath);
+        Assert.Equal("Ethernet5", parsed.VpnAdapterName);
+
+        // 2. WinFspNative.ResolveCandidateDllPaths prioritizes 32-bit and 64-bit Registry InstallDir before defaults.
+        IReadOnlyList<string> candidates = WinFspNative.ResolveCandidateDllPaths(
+            "winfsp-x64.dll",
+            registryInstallDir32: @"C:\Program Files (x86)\FsRuntime_112233\",
+            registryInstallDir64: @"C:\Program Files\VfsBridge_445566");
+        Assert.Equal(
+            [
+                @"C:\Program Files (x86)\FsRuntime_112233\bin\winfsp-x64.dll",
+                @"C:\Program Files\VfsBridge_445566\bin\winfsp-x64.dll",
+                @"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll",
+                @"C:\Program Files\WinFsp\bin\winfsp-x64.dll",
+            ],
+            candidates);
+
+        // Deduplicates when Registry points at the default path.
+        IReadOnlyList<string> dedupedCandidates = WinFspNative.ResolveCandidateDllPaths(
+            "winfsp-x64.dll",
+            registryInstallDir32: "\"C:\\Program Files (x86)\\WinFsp\\\"",
+            registryInstallDir64: null);
+        Assert.Equal(
+            [
+                @"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll",
+                @"C:\Program Files\WinFsp\bin\winfsp-x64.dll",
+            ],
+            dedupedCandidates);
+
+        // 3. RailProcessLauncher with DiagnosticLogPath: null writes ZERO default sandvisor-rail-exec.log in %TEMP%.
+        string legacyRailLogPath = Path.Combine(Path.GetTempPath(), "sandvisor-rail-exec.log");
+        bool existedBefore = File.Exists(legacyRailLogPath);
+        DateTime? lastWriteBefore = existedBefore ? File.GetLastWriteTimeUtc(legacyRailLogPath) : null;
+
+        int exitCode = await RailProcessLauncher.RunAsync(
+            new RailExecOptions(
+                ExecutablePath: Path.Combine(_tempRoot, "missing-no-disk-log.exe"),
+                FilePath: null,
+                WorkingDirectory: _tempRoot,
+                Arguments: null,
+                PipeName: $"msipc.sess.nodisk.{Guid.NewGuid():N}",
+                GracePeriodSeconds: 0,
+                DiagnosticLogPath: null,
+                MonitorInteractiveDesktopWindows: false),
+            ct);
+
+        Assert.Equal(1, exitCode);
+        if (!existedBefore)
+        {
+            Assert.False(File.Exists(legacyRailLogPath));
+        }
+        else
+        {
+            Assert.Equal(lastWriteBefore, File.GetLastWriteTimeUtc(legacyRailLogPath));
+        }
+
+        Assert.Equal(string.Empty, GuestDiagnosticRingBuffer.ReadRailExecLogTail());
+    }
+
     public ValueTask DisposeAsync()
     {
         if (Directory.Exists(_tempRoot))
@@ -3208,4 +3489,24 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         int headerPid,
         int targetPid,
         string command);
+
+    [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "BuildUnattendXml")]
+    private static extern string InvokeBuildUnattendXml(
+        BaseImageBuilder? target,
+        string processorArchitecture,
+        string imageLanguage,
+        string guestUsername,
+        string guestPassword,
+        string computerName,
+        string provisionScriptGuestPath);
+
+    [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "StageGuestBinariesAndSetupScriptAsync")]
+    private static extern Task InvokeStageGuestBinariesAndSetupScriptAsync(
+        BaseImageBuilder? target,
+        string windowsRoot,
+        string guestAgentBinaryPath,
+        string? winFspMsiPath,
+        GuestEnvironmentLayout guestLayout,
+        string provisionScriptGuestPath,
+        CancellationToken cancellationToken);
 }

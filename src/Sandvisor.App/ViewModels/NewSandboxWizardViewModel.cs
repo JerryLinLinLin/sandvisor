@@ -189,7 +189,8 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         ClipboardMode defaultClipboardMode = ClipboardMode.Disabled,
         bool defaultBehaviorMonitoring = true,
         IReadOnlyList<string>? hostPhysicalAdapters = null,
-        IReadOnlyList<HostVpnAdapterInfo>? hostVpnAdapters = null)
+        IReadOnlyList<HostVpnAdapterInfo>? hostVpnAdapters = null,
+        IReadOnlyList<BaseImageRecord>? baseImages = null)
     {
         CurrentStep = 1;
         _defaultSandboxSequenceNumber = Math.Max(1, existingSandboxCount + 1);
@@ -204,8 +205,23 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         SelectedBorderHex = string.IsNullOrWhiteSpace(defaultBorderHex) ? "#0066CC" : defaultBorderHex;
         ColorSwatchItem.UpdateSelection(ColorSwatches, SelectedBorderHex);
 
+        IReadOnlyList<SoftwareTemplateRecord> compatibleTemplates = templates;
+        if (baseImages is not null)
+        {
+            List<SoftwareTemplateRecord> filtered = [];
+            for (int i = 0; i < templates.Count; i++)
+            {
+                if (!GuestEnvironmentCompatibility.IsTemplateOutdated(templates[i], baseImages))
+                {
+                    filtered.Add(templates[i]);
+                }
+            }
+
+            compatibleTemplates = filtered;
+        }
+
         TemplateOptions.Clear();
-        List<TemplateOptionItem> deduped = TemplateOptionItem.BuildDeduplicatedList(templates);
+        List<TemplateOptionItem> deduped = TemplateOptionItem.BuildDeduplicatedList(compatibleTemplates);
         TemplateOptionItem? match = null;
         for (int i = 0; i < deduped.Count; i++)
         {

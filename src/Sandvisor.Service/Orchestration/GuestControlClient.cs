@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Security.Cryptography;
-using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.Core.Interop;
@@ -17,7 +16,6 @@ internal sealed partial class GuestControlClient
 {
     private const string FallbackGuestAgentVersion = "1.4.0";
     private const int FileTransferChunkBytes = 1024 * 1024;
-    private const string LegacyUpgradeScriptGuestPath = @"C:\Windows\Temp\svcupd.cmd";
 
     private static readonly TimeSpan s_connectTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_defaultRequestTimeout = TimeSpan.FromSeconds(30);
@@ -586,15 +584,25 @@ internal sealed partial class GuestControlClient
         Guid runtimeVmId,
         bool enabled,
         int mtu = SandvisorConstants.GuestVpnMtu,
+        BaseImageRecord? baseImage = null,
         CancellationToken cancellationToken = default)
     {
+        string? tunnelExecutablePath = enabled
+            ? BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(baseImage)
+            : null;
+        string? adapterName = enabled
+            ? BaseImageBuilder.ResolveGuestVpnAdapterName(baseImage)
+            : null;
+
         GuestControlResponse response = await SendRequestAsync(
             runtimeVmId,
             new GuestControlRequest(
                 RequestId: Guid.NewGuid().ToString("N"),
                 Command: GuestControlCommands.ConfigureVpnTunnel,
                 VpnTunnelEnabled: enabled,
-                VpnMtu: enabled ? mtu : null),
+                VpnMtu: enabled ? mtu : null,
+                VpnTunnelExecutablePath: tunnelExecutablePath,
+                VpnAdapterName: adapterName),
             s_vpnConfigureTimeout,
             cancellationToken).ConfigureAwait(false);
 
@@ -610,6 +618,7 @@ internal sealed partial class GuestControlClient
 
     public async Task EnsureVpnRuntimeDeployedAsync(
         Guid runtimeVmId,
+        BaseImageRecord? baseImage = null,
         CancellationToken cancellationToken = default)
     {
         if (runtimeVmId == Guid.Empty)
@@ -617,36 +626,37 @@ internal sealed partial class GuestControlClient
             throw new ArgumentException("Runtime VM ID must be non-empty.", nameof(runtimeVmId));
         }
 
-        string guestInstallDir = Path.GetDirectoryName(SandvisorConstants.GuestAgentInstalledPath)
-            ?? @"C:\Program Files\Sandvisor";
+        string guestTunnelExecutablePath = BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(baseImage);
+        string guestVpnDirectory = Path.GetDirectoryName(guestTunnelExecutablePath)
+            ?? BaseImageBuilder.ResolveGuestVpnDirectory(baseImage);
 
         await EnsureVpnRuntimeComponentAsync(
             runtimeVmId,
-            guestInstallDir,
-            SandvisorConstants.WintunDllFileName,
-            SandvisorConstants.WintunExpectedSha256,
-            cancellationToken).ConfigureAwait(false);
+            hostFileName: SandvisorConstants.WintunDllFileName,
+            guestDestinationPath: Path.Combine(guestVpnDirectory, SandvisorConstants.WintunDllFileName),
+            expectedSha256: SandvisorConstants.WintunExpectedSha256,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
 
         await EnsureVpnRuntimeComponentAsync(
             runtimeVmId,
-            guestInstallDir,
-            SandvisorConstants.HevSocks5TunnelFileName,
-            SandvisorConstants.HevSocks5TunnelExpectedSha256,
-            cancellationToken).ConfigureAwait(false);
+            hostFileName: SandvisorConstants.HevSocks5TunnelFileName,
+            guestDestinationPath: guestTunnelExecutablePath,
+            expectedSha256: SandvisorConstants.HevSocks5TunnelExpectedSha256,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
     private async Task EnsureVpnRuntimeComponentAsync(
         Guid runtimeVmId,
-        string guestInstallDir,
-        string fileName,
+        string hostFileName,
+        string guestDestinationPath,
         string expectedSha256,
         CancellationToken cancellationToken)
     {
-        string hostPath = Path.Combine(AppContext.BaseDirectory, fileName);
+        string hostPath = Path.Combine(AppContext.BaseDirectory, hostFileName);
         if (!File.Exists(hostPath))
         {
             throw new FileNotFoundException(
-                SandvisorLocalizer.Format("ServiceErr.VpnRuntimeMissingOnHost", fileName),
+                SandvisorLocalizer.Format("ServiceErr.VpnRuntimeMissingOnHost", hostFileName),
                 hostPath);
         }
 
@@ -654,13 +664,12 @@ internal sealed partial class GuestControlClient
         if (!string.Equals(hostSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidDataException(
-                SandvisorLocalizer.Format("ServiceErr.VpnRuntimeCorruptedOnHost", fileName));
+                SandvisorLocalizer.Format("ServiceErr.VpnRuntimeCorruptedOnHost", hostFileName));
         }
 
-        string guestPath = Path.Combine(guestInstallDir, fileName);
         (bool guestExists, string? guestSha256) = await CheckFileSha256Async(
             runtimeVmId,
-            guestPath,
+            guestDestinationPath,
             cancellationToken).ConfigureAwait(false);
 
         if (guestExists && string.Equals(guestSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
@@ -668,24 +677,24 @@ internal sealed partial class GuestControlClient
             return;
         }
 
-        LogDeployingVpnRuntimeComponent(_logger, runtimeVmId, fileName, guestPath);
+        LogDeployingVpnRuntimeComponent(_logger, runtimeVmId, hostFileName, guestDestinationPath);
         await SendFileAsync(
             runtimeVmId,
             hostPath,
-            guestPath,
+            guestDestinationPath,
             grantUserAccess: false,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         (bool verifiedExists, string? verifiedSha256) = await CheckFileSha256Async(
             runtimeVmId,
-            guestPath,
+            guestDestinationPath,
             cancellationToken).ConfigureAwait(false);
 
         if (!verifiedExists
             || !string.Equals(verifiedSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
         {
             throw new IOException(
-                $"GuestAgent deployed '{guestPath}', but SHA-256 verification inside VM failed (expected '{expectedSha256}', actual '{verifiedSha256 ?? "missing"}').");
+                $"GuestAgent deployed '{guestDestinationPath}', but SHA-256 verification inside VM failed (expected '{expectedSha256}', actual '{verifiedSha256 ?? "missing"}').");
         }
     }
 
@@ -807,16 +816,6 @@ internal sealed partial class GuestControlClient
                 if (upgradeResponse.Success)
                 {
                     upgradeTriggered = true;
-                }
-                else if (upgradeResponse.ErrorMessage?.Contains("Unsupported", StringComparison.OrdinalIgnoreCase) == true)
-                {
-                    LogGuestUpgradeLegacyFallback(effectiveLogger, vmGuid, oldVersion);
-                    upgradeTriggered = await TriggerLegacyGuestUpgradeAsync(
-                        vmGuid,
-                        guestExePath,
-                        stagedPath,
-                        guestSvcName,
-                        cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
@@ -1129,83 +1128,6 @@ internal sealed partial class GuestControlClient
         }
     }
 
-    private async Task<bool> TriggerLegacyGuestUpgradeAsync(
-        Guid vmGuid,
-        string guestExePath,
-        string stagedPath,
-        string guestSvcName,
-        CancellationToken cancellationToken)
-    {
-        // Legacy 1.2.0 GuestAgent runs LaunchProcess inside a KILL_ON_JOB_CLOSE Job Object.
-        // Stage a self-deleting script and invoke it exclusively through Task Scheduler so
-        // sc stop -> bounded retry swap (with rollback) -> sc start executes outside the dying Job Object.
-        string scriptContent = string.Join(
-            "\r\n",
-            "@echo off",
-            $"del /f /q \"{guestExePath}.prev\" >nul 2>&1",
-            $"sc.exe stop {guestSvcName} >nul 2>&1",
-            $"for /L %%i in (1,1,15) do @(ping -n 2 127.0.0.1 >nul & move /y \"{guestExePath}\" \"{guestExePath}.prev\" >nul 2>&1 & if exist \"{guestExePath}.prev\" goto :promote)",
-            "goto :startsvc",
-            ":promote",
-            $"move /y \"{stagedPath}\" \"{guestExePath}\" >nul 2>&1 || move /y \"{guestExePath}.prev\" \"{guestExePath}\" >nul 2>&1",
-            ":startsvc",
-            $"for /L %%i in (1,1,10) do @(sc.exe start {guestSvcName} >nul 2>&1 && goto :cleanup & ping -n 2 127.0.0.1 >nul)",
-            ":cleanup",
-            "schtasks.exe /Delete /F /TN \"WinSvcUpd\" >nul 2>&1",
-            "del /f /q \"%~f0\" >nul 2>&1",
-            string.Empty);
-
-        await SendBytesAsync(
-            vmGuid,
-            Encoding.ASCII.GetBytes(scriptContent),
-            LegacyUpgradeScriptGuestPath,
-            grantUserAccess: false,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
-
-        string cmdArgs =
-            $"/c schtasks.exe /Create /F /TN \"WinSvcUpd\" /SC ONCE /ST 00:00 /RU SYSTEM /TR \"{LegacyUpgradeScriptGuestPath}\" >nul 2>&1 && schtasks.exe /Run /TN \"WinSvcUpd\" >nul 2>&1";
-
-        GuestControlResponse launchResp = await SendRequestAsync(
-            vmGuid,
-            new GuestControlRequest(
-                RequestId: Guid.NewGuid().ToString("N"),
-                Command: GuestControlCommands.LaunchProcess,
-                ExecutablePath: @"C:\Windows\System32\cmd.exe",
-                Arguments: cmdArgs,
-                GracePeriodSeconds: 30),
-            s_defaultRequestTimeout,
-            cancellationToken).ConfigureAwait(false);
-
-        return launchResp.Success;
-    }
-
-    private async Task SendBytesAsync(
-        Guid runtimeVmId,
-        byte[] content,
-        string guestDestinationPath,
-        bool grantUserAccess = true,
-        CancellationToken cancellationToken = default)
-    {
-        GuestControlResponse response = await SendRequestAsync(
-            runtimeVmId,
-            new GuestControlRequest(
-                RequestId: Guid.NewGuid().ToString("N"),
-                Command: GuestControlCommands.ReceiveFile,
-                DestinationPath: guestDestinationPath,
-                ContentBase64: Convert.ToBase64String(content),
-                IsFinalChunk: true,
-                FileOffset: 0,
-                GrantUserAccess: grantUserAccess),
-            s_defaultRequestTimeout,
-            cancellationToken).ConfigureAwait(false);
-
-        if (!response.Success)
-        {
-            throw new IOException(
-                $"GuestAgent failed to write '{guestDestinationPath}': {response.ErrorMessage ?? "Unknown error."}");
-        }
-    }
-
     private static string ResolveExpectedGuestAgentVersion()
     {
         string? raw = typeof(GuestControlClient).Assembly
@@ -1445,12 +1367,6 @@ internal sealed partial class GuestControlClient
         string oldVersion,
         string expectedVersion,
         string stagedPath);
-
-    [LoggerMessage(
-        EventId = 2118,
-        Level = LogLevel.Debug,
-        Message = "GuestAgent v{OldVersion} inside VM {VmGuid} does not support UpgradeAgent; falling back to legacy Task Scheduler upgrade.")]
-    private static partial void LogGuestUpgradeLegacyFallback(ILogger logger, Guid vmGuid, string oldVersion);
 
     [LoggerMessage(
         EventId = 2119,

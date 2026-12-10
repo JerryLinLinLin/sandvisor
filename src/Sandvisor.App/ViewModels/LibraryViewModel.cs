@@ -21,6 +21,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     private CancellationTokenSource? _buildPollCts;
     private BuildProgressInfo? _lastBuildProgress;
+    private SandvisorStateDocument? _lastState;
 
     public LibraryViewModel(
         ISandvisorBackendClient backend,
@@ -54,6 +55,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     public ObservableCollection<BaseImageItemViewModel> BaseImages { get; } = [];
 
+    public ObservableCollection<BaseImageItemViewModel> CompatibleBaseImages { get; } = [];
+
     public ObservableCollection<IsoEditionItemViewModel> IsoEditions { get; } = [];
 
     public ObservableCollection<OnboardingBuildStepItem> BuildSteps { get; } = [];
@@ -67,6 +70,16 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     public bool HasBaseImages => BaseImages.Count > 0;
 
     public bool HasNoBaseImages => BaseImages.Count == 0;
+
+    public bool HasCompatibleBaseImages => CompatibleBaseImages.Count > 0;
+
+    public bool HasNoCompatibleBaseImages => CompatibleBaseImages.Count == 0;
+
+    public bool CanCreateTemplate => HasCompatibleBaseImages;
+
+    public string? NewTemplateButtonTooltip => HasCompatibleBaseImages
+        ? null
+        : Loc.Instance.LibraryNewTemplateNoCompatibleImageTooltip;
 
     public bool HasEditions => IsoEditions.Count > 0;
 
@@ -191,6 +204,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         SandvisorStateDocument state,
         IReadOnlyList<RunningSandboxInfo> runningSandboxes)
     {
+        _lastState = state;
+
         Dictionary<string, int> dependentTemplateCounts = new(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < state.Templates.Count; i++)
         {
@@ -249,6 +264,26 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             }
         }
 
+        Dictionary<string, int> runningCountByBaseImage = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            SoftwareTemplateRecord tpl = state.Templates[i];
+            if (string.IsNullOrWhiteSpace(tpl.BaseImageId))
+            {
+                continue;
+            }
+
+            runningCountByTemplate.TryGetValue(tpl.Id, out int tplRunning);
+            int maintRunning = maintenanceTemplateIds.Contains(tpl.Id) ? 1 : 0;
+            int totalRunning = tplRunning + maintRunning;
+            if (totalRunning > 0)
+            {
+                runningCountByBaseImage[tpl.BaseImageId] = runningCountByBaseImage.TryGetValue(tpl.BaseImageId, out int existing)
+                    ? existing + totalRunning
+                    : totalRunning;
+            }
+        }
+
         string? previousBaseImageId = SelectedBaseImageForTemplate?.Id;
         Dictionary<string, string> baseImageNames = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> incomingBaseImageIds = new(StringComparer.OrdinalIgnoreCase);
@@ -269,18 +304,16 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             }
         }
 
-        BaseImageItemViewModel? restoredBase = null;
         for (int i = 0; i < state.BaseImages.Count; i++)
         {
             BaseImageRecord record = state.BaseImages[i];
             dependentTemplateCounts.TryGetValue(record.Id, out int depCount);
+            runningCountByBaseImage.TryGetValue(record.Id, out int runningDepCount);
 
             int existingIdx = FindBaseImageIndex(record.Id);
-            BaseImageItemViewModel item;
             if (existingIdx >= 0)
             {
-                item = BaseImages[existingIdx];
-                item.Update(record, depCount);
+                BaseImages[existingIdx].Update(record, depCount, runningDepCount);
                 if (existingIdx != i)
                 {
                     BaseImages.Move(existingIdx, i);
@@ -288,18 +321,60 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             }
             else
             {
-                item = new BaseImageItemViewModel(record, depCount);
-                BaseImages.Insert(i, item);
-            }
-
-            if (previousBaseImageId is not null
-                && string.Equals(record.Id, previousBaseImageId, StringComparison.OrdinalIgnoreCase))
-            {
-                restoredBase = item;
+                BaseImages.Insert(i, new BaseImageItemViewModel(record, depCount, runningDepCount));
             }
         }
 
-        BaseImageItemViewModel? nextBaseSelection = restoredBase ?? (BaseImages.Count > 0 ? BaseImages[0] : null);
+        // Reconcile CompatibleBaseImages IN PLACE for the Create Template dropdown.
+        List<BaseImageItemViewModel> desiredCompatible = [];
+        HashSet<string> desiredCompatibleIds = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < BaseImages.Count; i++)
+        {
+            if (!BaseImages[i].IsOutdated)
+            {
+                desiredCompatible.Add(BaseImages[i]);
+                desiredCompatibleIds.Add(BaseImages[i].Id);
+            }
+        }
+
+        for (int i = CompatibleBaseImages.Count - 1; i >= 0; i--)
+        {
+            if (!desiredCompatibleIds.Contains(CompatibleBaseImages[i].Id))
+            {
+                CompatibleBaseImages.RemoveAt(i);
+            }
+        }
+
+        BaseImageItemViewModel? restoredBase = null;
+        for (int i = 0; i < desiredCompatible.Count; i++)
+        {
+            BaseImageItemViewModel wanted = desiredCompatible[i];
+            int existingCompatIdx = FindBaseImageIndex(CompatibleBaseImages, wanted.Id);
+            if (existingCompatIdx >= 0)
+            {
+                if (!ReferenceEquals(CompatibleBaseImages[existingCompatIdx], wanted))
+                {
+                    CompatibleBaseImages[existingCompatIdx] = wanted;
+                }
+
+                if (existingCompatIdx != i)
+                {
+                    CompatibleBaseImages.Move(existingCompatIdx, i);
+                }
+            }
+            else
+            {
+                CompatibleBaseImages.Insert(i, wanted);
+            }
+
+            if (previousBaseImageId is not null
+                && string.Equals(wanted.Id, previousBaseImageId, StringComparison.OrdinalIgnoreCase))
+            {
+                restoredBase = wanted;
+            }
+        }
+
+        BaseImageItemViewModel? nextBaseSelection = restoredBase ?? (CompatibleBaseImages.Count > 0 ? CompatibleBaseImages[0] : null);
         if (!ReferenceEquals(SelectedBaseImageForTemplate, nextBaseSelection))
         {
             SelectedBaseImageForTemplate = nextBaseSelection;
@@ -327,11 +402,12 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             runningCountByTemplate.TryGetValue(tpl.Id, out int runningCount);
             dependentSandboxesByTemplate.TryGetValue(tpl.Id, out int dependentCount);
             bool isMaintOpen = maintenanceTemplateIds.Contains(tpl.Id);
+            bool isOutdated = GuestEnvironmentCompatibility.IsTemplateOutdated(tpl, state.BaseImages);
 
             int existingIdx = FindTemplateIndex(tpl.Id);
             if (existingIdx >= 0)
             {
-                Templates[existingIdx].Update(tpl, baseName, runningCount, dependentCount, isMaintOpen);
+                Templates[existingIdx].Update(tpl, baseName, runningCount, dependentCount, isMaintOpen, isOutdated);
                 if (existingIdx != i)
                 {
                     Templates.Move(existingIdx, i);
@@ -339,7 +415,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             }
             else
             {
-                Templates.Insert(i, new TemplateItemViewModel(tpl, baseName, runningCount, dependentCount, isMaintOpen));
+                Templates.Insert(i, new TemplateItemViewModel(tpl, baseName, runningCount, dependentCount, isMaintOpen, isOutdated));
             }
         }
 
@@ -347,6 +423,10 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasNoTemplates));
         OnPropertyChanged(nameof(HasBaseImages));
         OnPropertyChanged(nameof(HasNoBaseImages));
+        OnPropertyChanged(nameof(HasCompatibleBaseImages));
+        OnPropertyChanged(nameof(HasNoCompatibleBaseImages));
+        OnPropertyChanged(nameof(CanCreateTemplate));
+        OnPropertyChanged(nameof(NewTemplateButtonTooltip));
         OnPropertyChanged(nameof(NewTemplateNamePlaceholder));
         OnPropertyChanged(nameof(NewImageNamePlaceholder));
         ActivityStatusChanged?.Invoke();
@@ -476,6 +556,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
                 _lastBuildProgress.Stage);
         }
 
+        OnPropertyChanged(nameof(NewTemplateButtonTooltip));
         OnPropertyChanged(nameof(NewTemplateNamePlaceholder));
         OnPropertyChanged(nameof(NewImageNamePlaceholder));
     }
@@ -494,6 +575,11 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void ToggleCreateTemplatePanel()
     {
+        if (!IsCreateTemplateOpen && !CanCreateTemplate)
+        {
+            return;
+        }
+
         IsCreateTemplateOpen = !IsCreateTemplateOpen;
         if (IsCreateTemplateOpen)
         {
@@ -510,7 +596,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task CreateTemplateAsync()
     {
-        if (SelectedBaseImageForTemplate is null)
+        if (SelectedBaseImageForTemplate is null || SelectedBaseImageForTemplate.IsOutdated)
         {
             _showErrorDialog(Loc.Instance.LibraryBaseImageRequired);
             return;
@@ -662,7 +748,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task SealTemplateAsync(TemplateItemViewModel? template)
     {
-        if (template is null || template.IsBusy)
+        if (template is null || !template.CanSeal)
         {
             return;
         }
@@ -702,10 +788,28 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             return;
         }
 
+        string message;
+        if (template.IsOutdated && _lastState is not null)
+        {
+            IReadOnlyList<SandboxProfile> dependentSandboxes =
+                GuestEnvironmentCompatibility.GetDependentSandboxesForTemplate(_lastState, template.Id);
+            message = dependentSandboxes.Count > 0
+                ? Loc.FormatApp(
+                    "Dialog.DeleteOutdatedTemplateCascadeMessage",
+                    template.Name,
+                    dependentSandboxes.Count,
+                    FormatSandboxNameList(dependentSandboxes))
+                : Loc.FormatApp("Dialog.DeleteTemplateMessage", template.Name);
+        }
+        else
+        {
+            message = Loc.FormatApp("Dialog.DeleteTemplateMessage", template.Name);
+        }
+
         _showDialog(new ModalDialogViewModel(
             kind: ModalDialogKind.Confirm,
             title: Loc.Instance.DialogDeleteTemplateTitle,
-            message: Loc.FormatApp("Dialog.DeleteTemplateMessage", template.Name),
+            message: message,
             primaryLabel: Loc.Instance.SandboxesDelete,
             close: _closeDialog,
             isPrimaryDanger: true,
@@ -874,10 +978,48 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             return;
         }
 
+        string message;
+        if (image.IsOutdated)
+        {
+            IReadOnlyList<SoftwareTemplateRecord> dependentTemplates = _lastState is not null
+                ? GuestEnvironmentCompatibility.GetDependentTemplatesForBaseImage(_lastState, image.Id)
+                : [];
+            IReadOnlyList<SandboxProfile> dependentSandboxes = _lastState is not null
+                ? GuestEnvironmentCompatibility.GetDependentSandboxesForBaseImage(_lastState, image.Id)
+                : [];
+
+            if (dependentTemplates.Count > 0 && dependentSandboxes.Count > 0)
+            {
+                message = Loc.FormatApp(
+                    "Dialog.DeleteOutdatedBaseImageCascadeBothMessage",
+                    image.Name,
+                    dependentTemplates.Count,
+                    FormatTemplateNameList(dependentTemplates),
+                    dependentSandboxes.Count,
+                    FormatSandboxNameList(dependentSandboxes));
+            }
+            else if (dependentTemplates.Count > 0)
+            {
+                message = Loc.FormatApp(
+                    "Dialog.DeleteOutdatedBaseImageCascadeTemplatesMessage",
+                    image.Name,
+                    dependentTemplates.Count,
+                    FormatTemplateNameList(dependentTemplates));
+            }
+            else
+            {
+                message = Loc.FormatApp("Dialog.DeleteOutdatedBaseImageMessage", image.Name);
+            }
+        }
+        else
+        {
+            message = Loc.FormatApp("Dialog.DeleteBaseImageMessage", image.Name);
+        }
+
         _showDialog(new ModalDialogViewModel(
             kind: ModalDialogKind.Confirm,
             title: Loc.Instance.DialogDeleteBaseImageTitle,
-            message: Loc.FormatApp("Dialog.DeleteBaseImageMessage", image.Name),
+            message: message,
             primaryLabel: Loc.Instance.SandboxesDelete,
             close: _closeDialog,
             isPrimaryDanger: true,
@@ -1061,15 +1203,55 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     private int FindBaseImageIndex(string id)
     {
-        for (int i = 0; i < BaseImages.Count; i++)
+        return FindBaseImageIndex(BaseImages, id);
+    }
+
+    private static int FindBaseImageIndex(ObservableCollection<BaseImageItemViewModel> list, string id)
+    {
+        for (int i = 0; i < list.Count; i++)
         {
-            if (string.Equals(BaseImages[i].Id, id, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(list[i].Id, id, StringComparison.OrdinalIgnoreCase))
             {
                 return i;
             }
         }
 
         return -1;
+    }
+
+    private static string FormatTemplateNameList(IReadOnlyList<SoftwareTemplateRecord> templates)
+    {
+        const int MaxListed = 5;
+        int take = Math.Min(templates.Count, MaxListed);
+        string[] names = new string[take];
+        for (int i = 0; i < take; i++)
+        {
+            SoftwareTemplateRecord tpl = templates[i];
+            names[i] = TemplateOptionItem.IsCleanSystemTemplate(tpl)
+                ? Loc.Instance.HomeEnvCleanSystem
+                : tpl.Name;
+        }
+
+        string joined = string.Join(", ", names);
+        return templates.Count > MaxListed
+            ? $"{joined} (+{templates.Count - MaxListed})"
+            : joined;
+    }
+
+    private static string FormatSandboxNameList(IReadOnlyList<SandboxProfile> sandboxes)
+    {
+        const int MaxListed = 5;
+        int take = Math.Min(sandboxes.Count, MaxListed);
+        string[] names = new string[take];
+        for (int i = 0; i < take; i++)
+        {
+            names[i] = sandboxes[i].Name;
+        }
+
+        string joined = string.Join(", ", names);
+        return sandboxes.Count > MaxListed
+            ? $"{joined} (+{sandboxes.Count - MaxListed})"
+            : joined;
     }
 
     private int FindTemplateIndex(string id)

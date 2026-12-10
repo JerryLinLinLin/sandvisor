@@ -213,7 +213,15 @@ public sealed record BaseImageRecord(
     string ProtectedPasswordBase64,
     DateTimeOffset CreatedAtUtc,
     string? GuestAgentExecutablePath = null,
-    string? GuestAgentServiceName = null);
+    string? GuestAgentServiceName = null,
+    int GuestEnvironmentVersion = GuestEnvironmentCompatibility.LegacyGuestEnvironmentVersion,
+    string? GuestRailTrackerPipeName = null,
+    string? GuestEtwSessionName = null,
+    string? GuestVpnDirectory = null,
+    string? GuestVpnTunnelExecutablePath = null,
+    string? GuestVpnAdapterName = null,
+    string? GuestWinFspInstallDirectory = null,
+    string? GuestComputerName = null);
 
 public sealed record SoftwareTemplateRecord(
     string Id,
@@ -280,7 +288,8 @@ public sealed record RunningSandboxInfo(
     bool HasPlan9Device = false,
     bool IsTelemetryEnabled = true,
     NetworkProfileConfig? EffectiveNetwork = null,
-    IReadOnlyList<SharedFolderRule>? ActiveSharedFolders = null);
+    IReadOnlyList<SharedFolderRule>? ActiveSharedFolders = null,
+    string? GuestRailTrackerPipeName = null);
 
 public sealed record WarmStandbyStatus(
     bool Enabled,
@@ -318,7 +327,7 @@ public sealed record SandvisorGlobalSettings(
     GpuMode DefaultGpuMode = GpuMode.Default,
     ClipboardMode DefaultClipboardMode = ClipboardMode.Disabled,
     bool OnboardingCompleted = false,
-    string DefaultDropLocation = "downloads",
+    string DefaultDropLocation = "desktop",
     NetworkProfileConfig? DefaultCustomNetworkProfile = null,
     string ToastPosition = "bottom-right",
     string LogLevel = "standard",

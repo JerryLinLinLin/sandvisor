@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Globalization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -128,8 +129,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private const int StandbyMemoryLimitMb = 4096;
     private const int StandbyMaxProcessors = 4;
     private const string SeedDirectoryName = "standby-seed";
-    private const string SeedShareName = "sandvisor-standby-seed";
-    private const string SeedShareAccessName = "SandvisorSeed";
+    private const string SeedShareName = "standby-seed";
+    private const string SeedShareAccessName = "LocalSeed";
 
     private static readonly TimeSpan s_guestReadyTimeout = TimeSpan.FromSeconds(90);
     private static readonly TimeSpan s_memoryRefreshInterval = TimeSpan.FromSeconds(10);
@@ -212,6 +213,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             {
                 await CancelReplenishUnlockedAsync().ConfigureAwait(false);
                 await TeardownCurrentStandbyUnlockedAsync().ConfigureAwait(false);
+                CleanupOutdatedStandbyDisksUnlocked(state);
                 return;
             }
 
@@ -256,12 +258,15 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
                 if (matchesTarget)
                 {
+                    CleanupOutdatedStandbyDisksUnlocked(state);
                     return;
                 }
 
                 await CancelReplenishUnlockedAsync().ConfigureAwait(false);
                 await TeardownCurrentStandbyUnlockedAsync().ConfigureAwait(false);
             }
+
+            CleanupOutdatedStandbyDisksUnlocked(state);
 
             if (_replenishTask is null || _replenishTask.IsCompleted)
             {
@@ -1273,18 +1278,146 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             LastUsedAtUtc: now);
     }
 
-    private static (SoftwareTemplateRecord? Template, BaseImageRecord? BaseImage) ResolveDefaultStandbyTarget(
+    private void CleanupOutdatedStandbyDisksUnlocked(SandvisorStateDocument state)
+    {
+        if (!Directory.Exists(_configStore.EphemeralDirectory))
+        {
+            return;
+        }
+
+        var outdatedParentPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var compatibleTemplatePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            SoftwareTemplateRecord template = state.Templates[i];
+            if (string.IsNullOrWhiteSpace(template.VhdxPath))
+            {
+                continue;
+            }
+
+            string fullPath = Path.GetFullPath(template.VhdxPath);
+            if (GuestEnvironmentCompatibility.IsTemplateOutdated(state, template))
+            {
+                outdatedParentPaths.Add(fullPath);
+            }
+            else
+            {
+                compatibleTemplatePaths.Add(fullPath);
+            }
+        }
+
+        for (int i = 0; i < state.BaseImages.Count; i++)
+        {
+            BaseImageRecord baseImage = state.BaseImages[i];
+            if (GuestEnvironmentCompatibility.IsBaseImageOutdated(baseImage)
+                && !string.IsNullOrWhiteSpace(baseImage.VhdxPath))
+            {
+                outdatedParentPaths.Add(Path.GetFullPath(baseImage.VhdxPath));
+            }
+        }
+
+        string? activeStandbyVhdx = _standby is not null && !string.IsNullOrWhiteSpace(_standby.Handle.EphemeralVhdxPath)
+            ? Path.GetFullPath(_standby.Handle.EphemeralVhdxPath)
+            : null;
+
+        try
+        {
+            foreach (string vhdxFile in Directory.EnumerateFiles(_configStore.EphemeralDirectory, "standby*.vhdx"))
+            {
+                string fullVhdxPath = Path.GetFullPath(vhdxFile);
+                if (activeStandbyVhdx is not null
+                    && string.Equals(activeStandbyVhdx, fullVhdxPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (!IsStandbyDiskOutdatedOrOrphaned(fullVhdxPath, outdatedParentPaths, compatibleTemplatePaths))
+                {
+                    continue;
+                }
+
+                LogOutdatedStandbyDiskRemoved(_logger, fullVhdxPath);
+                HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, fullVhdxPath, _logger);
+                HostEnvironmentService.TryDeleteFileBestEffort(Path.ChangeExtension(fullVhdxPath, ".vmgs"), _logger);
+            }
+        }
+        catch (IOException)
+        {
+            // Best-effort cleanup of stale standby disks.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort cleanup of stale standby disks.
+        }
+    }
+
+    private bool IsStandbyDiskOutdatedOrOrphaned(
+        string fullVhdxPath,
+        HashSet<string> outdatedParentPaths,
+        HashSet<string> compatibleTemplatePaths)
+    {
+        const int MaxHops = 8;
+        string current = fullVhdxPath;
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { current };
+
+        for (int hop = 0; hop < MaxHops; hop++)
+        {
+            string? parentPath;
+            try
+            {
+                parentPath = _vhdxManager.GetParentPath(current);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or Win32Exception)
+            {
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(parentPath))
+            {
+                return false;
+            }
+
+            string fullParentPath = Path.GetFullPath(parentPath);
+            if (outdatedParentPaths.Contains(fullParentPath))
+            {
+                return true;
+            }
+
+            if (!File.Exists(fullParentPath))
+            {
+                return !compatibleTemplatePaths.Contains(fullParentPath);
+            }
+
+            if (!visited.Add(fullParentPath))
+            {
+                return false;
+            }
+
+            current = fullParentPath;
+        }
+
+        return false;
+    }
+
+    internal static (SoftwareTemplateRecord? Template, BaseImageRecord? BaseImage) ResolveDefaultStandbyTarget(
         SandvisorStateDocument state)
     {
+        IReadOnlyList<SoftwareTemplateRecord> compatibleTemplates =
+            GuestEnvironmentCompatibility.GetCompatibleSealedTemplates(state);
+        if (compatibleTemplates.Count == 0)
+        {
+            return (null, null);
+        }
+
         SoftwareTemplateRecord? selected = null;
 
         if (!string.IsNullOrWhiteSpace(state.Settings.DefaultTemplateId))
         {
-            for (int i = 0; i < state.Templates.Count; i++)
+            for (int i = 0; i < compatibleTemplates.Count; i++)
             {
-                SoftwareTemplateRecord candidate = state.Templates[i];
+                SoftwareTemplateRecord candidate = compatibleTemplates[i];
                 if (string.Equals(candidate.Id, state.Settings.DefaultTemplateId, StringComparison.OrdinalIgnoreCase)
-                    && candidate.IsSealedReadOnly
                     && File.Exists(candidate.VhdxPath))
                 {
                     selected = candidate;
@@ -1295,10 +1428,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
         if (selected is null)
         {
-            for (int i = 0; i < state.Templates.Count; i++)
+            for (int i = 0; i < compatibleTemplates.Count; i++)
             {
-                SoftwareTemplateRecord candidate = state.Templates[i];
-                if (candidate.IsSealedReadOnly && File.Exists(candidate.VhdxPath))
+                SoftwareTemplateRecord candidate = compatibleTemplates[i];
+                if (File.Exists(candidate.VhdxPath))
                 {
                     selected = candidate;
                     break;
@@ -1313,9 +1446,11 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
         for (int i = 0; i < state.BaseImages.Count; i++)
         {
-            if (string.Equals(state.BaseImages[i].Id, selected.BaseImageId, StringComparison.OrdinalIgnoreCase))
+            BaseImageRecord baseImage = state.BaseImages[i];
+            if (string.Equals(baseImage.Id, selected.BaseImageId, StringComparison.OrdinalIgnoreCase)
+                && !GuestEnvironmentCompatibility.IsBaseImageOutdated(baseImage))
             {
-                return (selected, state.BaseImages[i]);
+                return (selected, baseImage);
             }
         }
 
@@ -1462,4 +1597,12 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         ILogger logger,
         string parentVhdxPath,
         Exception exception);
+
+    [LoggerMessage(
+        EventId = 1014,
+        Level = LogLevel.Information,
+        Message = "Removed stale warm standby disk '{StandbyVhdxPath}' whose parent template is outdated or removed.")]
+    private static partial void LogOutdatedStandbyDiskRemoved(
+        ILogger logger,
+        string standbyVhdxPath);
 }

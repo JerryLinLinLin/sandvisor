@@ -78,7 +78,7 @@ public sealed class ProcessTreeJobTracker : IAsyncDisposable, IDisposable
             _completionPort = completionPort;
             _iocpPumpThread = new Thread(RunCompletionPortPump)
             {
-                Name = "SandvisorJobIocpPump",
+                Name = "JobIocpPump",
                 IsBackground = true,
             };
             _iocpPumpThread.Start();
