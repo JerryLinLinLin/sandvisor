@@ -17,20 +17,6 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2E7D32" alt="License: Apache-2.0"></a>
 </p>
 
-<p>
-  <a href="#features">Features</a> |
-  <a href="#comparison">Comparison</a> |
-  <a href="#quick-start">Quick Start</a> |
-  <a href="#documentation">Documentation</a>
-</p>
-
-<br>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png">
-  <img src="docs/images/hero-light.png" alt="Sandvisor main interface showing drag-and-drop sandbox launch, standby status, and active isolated sandboxes">
-</picture>
-
 </div>
 
 ## Features
