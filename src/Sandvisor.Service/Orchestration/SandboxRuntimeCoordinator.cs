@@ -584,6 +584,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                     (ActiveSandboxSession session, GuestLaunchDescriptor launchDescriptor) = await BootNewSessionAsync(
                         profile: maintenanceProfile,
+                        template: template,
                         baseImage: baseImage,
                         targetPaths: maintenanceTargets,
                         arguments: null,
@@ -929,6 +930,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                     (ActiveSandboxSession restartedSession, GuestLaunchDescriptor launchDescriptor) = await BootNewSessionAsync(
                         profile: profile,
+                        template: template,
                         baseImage: baseImage,
                         targetPaths: [],
                         arguments: null,
@@ -1639,6 +1641,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     return await BootNewSessionWithActivityAsync(
                         requestId: requestId,
                         effectiveProfile: effectiveProfile,
+                        template: template,
                         baseImage: baseImage,
                         normalizedTargetPaths: normalizedTargetPaths,
                         arguments: launchRequest.Arguments,
@@ -1676,6 +1679,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         CancellationToken cancellationToken)
     {
         SandboxProfile? effectiveProfile = null;
+        SoftwareTemplateRecord? resolvedTemplate = null;
         BaseImageRecord? baseImage = null;
         string? guestDropFolder = null;
         ActiveVmHandle? claimedStandby = null;
@@ -1710,6 +1714,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         continue;
                     }
 
+                    resolvedTemplate = template;
                     baseImage = FindBaseImage(state, template.BaseImageId);
                     if (baseImage is null)
                     {
@@ -1848,7 +1853,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
             }
 
-            if (effectiveProfile is null || baseImage is null || guestDropFolder is null)
+            if (effectiveProfile is null || resolvedTemplate is null || baseImage is null || guestDropFolder is null)
             {
                 string errorMessage = !string.IsNullOrWhiteSpace(launchRequest.TemplateId)
                     ? SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", launchRequest.TemplateId)
@@ -1862,6 +1867,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             return await BootNewSessionWithActivityAsync(
                 requestId: requestId,
                 effectiveProfile: effectiveProfile,
+                template: resolvedTemplate,
                 baseImage: baseImage,
                 normalizedTargetPaths: normalizedTargetPaths,
                 arguments: launchRequest.Arguments,
@@ -1880,6 +1886,7 @@ internal sealed partial class SandboxRuntimeCoordinator
     private async Task<IpcResponse> BootNewSessionWithActivityAsync(
         string requestId,
         SandboxProfile effectiveProfile,
+        SoftwareTemplateRecord template,
         BaseImageRecord baseImage,
         IReadOnlyList<string> normalizedTargetPaths,
         string? arguments,
@@ -1922,6 +1929,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         {
             (ActiveSandboxSession launchedSession, GuestLaunchDescriptor launchDescriptor) = await BootNewSessionAsync(
                 profile: effectiveProfile,
+                template: template,
                 baseImage: baseImage,
                 targetPaths: normalizedTargetPaths,
                 arguments: arguments,
@@ -1975,6 +1983,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     private async Task<(ActiveSandboxSession Session, GuestLaunchDescriptor LaunchDescriptor)> BootNewSessionAsync(
         SandboxProfile profile,
+        SoftwareTemplateRecord template,
         BaseImageRecord baseImage,
         IReadOnlyList<string> targetPaths,
         string? arguments,
@@ -2297,10 +2306,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                 guestAgentReached = true;
             }
 
-            // Auto-upgrade legacy GuestAgent binaries over HvSocket before mounting Plan 9 shares.
+            // Auto-upgrade older GuestAgent binaries over HvSocket before mounting Plan 9 shares.
             bool guestAgentUpToDate = await _guestControlClient
                 .TryEnsureGuestAgentUpToDateAsync(
                     vmGuid,
+                    template,
                     baseImage,
                     _activityLog,
                     profile.Id,
@@ -2329,7 +2339,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     profile.Id,
                     diagnosticTrace: string.Create(
                         CultureInfo.InvariantCulture,
-                        $"sandboxId={profile.Id}\nruntimeVmId={vmGuid:D}\nbaseImageId={baseImage.Id}\nexpectedVersion={GuestControlClient.ExpectedGuestAgentVersion}"));
+                        $"sandboxId={profile.Id}\nruntimeVmId={vmGuid:D}\ntemplateId={template.Id}\nbaseImageId={baseImage.Id}\nexpectedVersion={GuestControlClient.ExpectedGuestAgentVersion}"));
             }
 
             // P0-3: Mount GPU-PV HostDriverStore Plan 9 shares inside guest before user apps start (Cold Boot only;
@@ -2420,7 +2430,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             if (profile.Network.Mode == NetworkIsolationMode.VpnTunnel)
             {
                 await _guestControlClient
-                    .EnsureVpnRuntimeDeployedAsync(vmGuid, baseImage, cancellationToken)
+                    .EnsureVpnRuntimeDeployedAsync(vmGuid, template, baseImage, cancellationToken)
                     .ConfigureAwait(false);
 
                 _ = await _guestControlClient
@@ -2428,6 +2438,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         vmGuid,
                         enabled: true,
                         SandvisorConstants.GuestVpnMtu,
+                        template,
                         baseImage,
                         cancellationToken)
                     .ConfigureAwait(false);
@@ -2467,8 +2478,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 networkEndpoint: endpoint,
                 effectiveNetwork: profile.Network,
                 borderAccentHex: profile.BorderAccentHex,
-                guestUsername: baseImage.GuestUsername,
-                protectedPasswordBase64: baseImage.ProtectedPasswordBase64,
+                guestUsername: BaseImageBuilder.ResolveGuestUsername(template, baseImage),
+                protectedPasswordBase64: BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage),
                 ownerSid: caller.Sid,
                 isTemplateMaintenance: isTemplateMaintenance,
                 maintenanceTemplateId: maintenanceTemplateId,
@@ -2481,12 +2492,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                     : SandboxInstanceState.Running,
                 startedAtUtc: DateTimeOffset.UtcNow,
                 initialLaunchCommand: launchDescriptor,
-                guestAgentExecutablePath: BaseImageBuilder.ResolveGuestAgentExecutablePath(baseImage),
+                guestAgentExecutablePath: BaseImageBuilder.ResolveGuestAgentExecutablePath(template, baseImage),
                 hasGpuPv: hasGpuPv,
                 initialTelemetryEnabled: initialTelemetryEnabled,
                 vpnTunnelBridge: vpnTunnelBridge,
-                guestRailTrackerPipeName: BaseImageBuilder.ResolveGuestRailTrackerPipeName(baseImage),
-                baseImage: baseImage);
+                guestRailTrackerPipeName: BaseImageBuilder.ResolveGuestRailTrackerPipeName(template, baseImage),
+                baseImage: baseImage,
+                template: template);
 
             if (!_runningSessions.TryAdd(profile.Id, session))
             {

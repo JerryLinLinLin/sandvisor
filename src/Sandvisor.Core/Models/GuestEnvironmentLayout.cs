@@ -4,25 +4,36 @@ using System.Security.Cryptography;
 namespace Sandvisor.Core.Models;
 
 /// <summary>
-/// Two-tier guest environment compatibility policy:
-/// minor updates keep <see cref="MinimumSupportedGuestEnvironmentVersion"/> unchanged and hot-update
-/// GuestAgent inside existing VMs; breaking guest-layout changes bump both versions so older base images
-/// and their derived templates and sandboxes are marked outdated and locked to delete-only cleanup.
+/// Dual-layer guest environment compatibility policy:
+/// <list type="bullet">
+/// <item><b>Base Image layer</b> (<see cref="CurrentBaseImageFormatVersion"/>): pure read-only Windows OS disk
+/// (DISM + UEFI boot, zero Sandvisor injection). Once built at v2, base images stay valid across component upgrades.</item>
+/// <item><b>Template layer</b> (<see cref="CurrentTemplateEnvironmentVersion"/>): randomized GuestAgent, VPN, WinFsp,
+/// pipes, ETW, and OS specialization live here. Minor releases hot-update GuestAgent; breaking guest-layout
+/// releases bump <see cref="MinimumSupportedTemplateEnvironmentVersion"/> so only templates and derived sandboxes
+/// are marked outdated while base images remain reusable without re-importing the Windows ISO.</item>
+/// </list>
 /// </summary>
 public static class GuestEnvironmentCompatibility
 {
-    public const int LegacyGuestEnvironmentVersion = 1;
-    public const int CurrentGuestEnvironmentVersion = 2;
-    public const int MinimumSupportedGuestEnvironmentVersion = 2;
+    public const int LegacyBaseImageFormatVersion = 1;
+    public const int CurrentBaseImageFormatVersion = 2;
+    public const int MinimumSupportedBaseImageFormatVersion = 2;
+
+    public const int LegacyTemplateEnvironmentVersion = 1;
+    public const int CurrentTemplateEnvironmentVersion = 2;
+    public const int MinimumSupportedTemplateEnvironmentVersion = 2;
 
     public static bool IsBaseImageOutdated(BaseImageRecord? baseImage) =>
-        baseImage is null || baseImage.GuestEnvironmentVersion < MinimumSupportedGuestEnvironmentVersion;
+        baseImage is null || baseImage.GuestEnvironmentVersion < MinimumSupportedBaseImageFormatVersion;
 
     public static bool IsTemplateOutdated(
         SoftwareTemplateRecord? template,
         IReadOnlyList<BaseImageRecord> baseImages)
     {
-        if (template is null || string.IsNullOrWhiteSpace(template.BaseImageId))
+        if (template is null
+            || template.TemplateEnvironmentVersion < MinimumSupportedTemplateEnvironmentVersion
+            || string.IsNullOrWhiteSpace(template.BaseImageId))
         {
             return true;
         }
@@ -73,6 +84,24 @@ public static class GuestEnvironmentCompatibility
         return false;
     }
 
+    public static bool HasAnyCompatibleTemplate(SandvisorStateDocument? state)
+    {
+        if (state is null)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            if (!IsTemplateOutdated(state.Templates[i], state.BaseImages))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public static bool HasAnyCompatibleSealedTemplate(SandvisorStateDocument? state)
     {
         if (state is null)
@@ -91,6 +120,12 @@ public static class GuestEnvironmentCompatibility
 
         return false;
     }
+
+    public static bool HasOutdatedTemplatesWithoutCompatible(SandvisorStateDocument? state) =>
+        state is not null
+        && HasAnyCompatibleBaseImage(state)
+        && state.Templates.Count > 0
+        && !HasAnyCompatibleTemplate(state);
 
     public static IReadOnlyList<BaseImageRecord> GetCompatibleBaseImages(SandvisorStateDocument state)
     {
@@ -400,7 +435,9 @@ public static class GuestEnvironmentLayoutGenerator
             GuestComputerName: computerName);
     }
 
-    public static IReadOnlyList<string> GetGuestInfrastructureExclusionPrefixes(BaseImageRecord? baseImage)
+    public static IReadOnlyList<string> GetGuestInfrastructureExclusionPrefixes(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
     {
         List<string> prefixes = [];
 
@@ -443,6 +480,14 @@ public static class GuestEnvironmentLayoutGenerator
             }
 
             prefixes.Add(relative);
+        }
+
+        if (template is not null)
+        {
+            TryAddDirectoryPrefix(template.GuestAgentExecutablePath, isFilePath: true);
+            TryAddDirectoryPrefix(template.GuestVpnDirectory, isFilePath: false);
+            TryAddDirectoryPrefix(template.GuestVpnTunnelExecutablePath, isFilePath: true);
+            TryAddDirectoryPrefix(template.GuestWinFspInstallDirectory, isFilePath: false);
         }
 
         if (baseImage is not null)

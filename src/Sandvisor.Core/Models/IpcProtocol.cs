@@ -56,6 +56,8 @@ public static class IpcCommandNames
     public const string GetBuildProgress = "GetBuildProgress";
     public const string DeleteBaseImage = "DeleteBaseImage";
     public const string CreateTemplate = "CreateTemplate";
+    public const string GetTemplateBuildProgress = "GetTemplateBuildProgress";
+    public const string CancelTemplateBuild = "CancelTemplateBuild";
     public const string CloneTemplate = "CloneTemplate";
     public const string StartTemplateMaintenance = "StartTemplateMaintenance";
     public const string SealTemplate = "SealTemplate";
@@ -172,6 +174,7 @@ public sealed record IpcResponse(
     SandboxProfile? Sandbox = null,
     SnapshotRecord? Snapshot = null,
     BuildProgressInfo? BuildProgress = null,
+    BuildProgressInfo? TemplateBuildProgress = null,
     long? CompactedSavedBytes = null,
     bool RequiresRestart = false,
     string? WarningMessage = null,
@@ -195,7 +198,9 @@ public sealed record BuildProgressInfo(
     string? ErrorMessage = null,
     string? StageKey = null,
     IReadOnlyList<string>? StageArgs = null,
-    IReadOnlyList<BuildStepProgress>? CompletedSteps = null);
+    IReadOnlyList<BuildStepProgress>? CompletedSteps = null,
+    string? TargetName = null,
+    string? TargetId = null);
 
 public sealed record AppActivationMessage(IReadOnlyList<string> Arguments);
 

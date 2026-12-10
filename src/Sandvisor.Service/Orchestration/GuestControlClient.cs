@@ -584,14 +584,15 @@ internal sealed partial class GuestControlClient
         Guid runtimeVmId,
         bool enabled,
         int mtu = SandvisorConstants.GuestVpnMtu,
+        SoftwareTemplateRecord? template = null,
         BaseImageRecord? baseImage = null,
         CancellationToken cancellationToken = default)
     {
         string? tunnelExecutablePath = enabled
-            ? BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(baseImage)
+            ? BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(template, baseImage)
             : null;
         string? adapterName = enabled
-            ? BaseImageBuilder.ResolveGuestVpnAdapterName(baseImage)
+            ? BaseImageBuilder.ResolveGuestVpnAdapterName(template, baseImage)
             : null;
 
         GuestControlResponse response = await SendRequestAsync(
@@ -618,6 +619,7 @@ internal sealed partial class GuestControlClient
 
     public async Task EnsureVpnRuntimeDeployedAsync(
         Guid runtimeVmId,
+        SoftwareTemplateRecord? template = null,
         BaseImageRecord? baseImage = null,
         CancellationToken cancellationToken = default)
     {
@@ -626,9 +628,9 @@ internal sealed partial class GuestControlClient
             throw new ArgumentException("Runtime VM ID must be non-empty.", nameof(runtimeVmId));
         }
 
-        string guestTunnelExecutablePath = BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(baseImage);
+        string guestTunnelExecutablePath = BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(template, baseImage);
         string guestVpnDirectory = Path.GetDirectoryName(guestTunnelExecutablePath)
-            ?? BaseImageBuilder.ResolveGuestVpnDirectory(baseImage);
+            ?? BaseImageBuilder.ResolveGuestVpnDirectory(template, baseImage);
 
         await EnsureVpnRuntimeComponentAsync(
             runtimeVmId,
@@ -747,14 +749,13 @@ internal sealed partial class GuestControlClient
 
     public async Task<bool> TryEnsureGuestAgentUpToDateAsync(
         Guid vmGuid,
-        BaseImageRecord baseImage,
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null,
         ActivityLogStore? activityLog = null,
         string? targetId = null,
         ILogger? logger = null,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(baseImage);
-
         ILogger effectiveLogger = logger ?? _logger;
 
         if (vmGuid == Guid.Empty)
@@ -787,8 +788,8 @@ internal sealed partial class GuestControlClient
         }
 
         string oldVersion = string.IsNullOrWhiteSpace(currentVersion) ? "unknown" : currentVersion.Trim();
-        string guestExePath = BaseImageBuilder.ResolveGuestAgentExecutablePath(baseImage);
-        string guestSvcName = BaseImageBuilder.ResolveGuestAgentServiceName(baseImage);
+        string guestExePath = BaseImageBuilder.ResolveGuestAgentExecutablePath(template, baseImage);
+        string guestSvcName = BaseImageBuilder.ResolveGuestAgentServiceName(template, baseImage);
         string stagedPath = guestExePath + ".next";
 
         try

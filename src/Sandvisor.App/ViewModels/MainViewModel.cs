@@ -469,18 +469,37 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private bool IsAllBaseImagesOutdated => _lastState is not null
+    public bool HasAllBaseImagesOutdated => _lastState is not null
         && HasOutdatedBaseImages
         && !HasAnyCompatibleBaseImage;
 
-    public bool ShowHomeOutdatedComposerOverlay => IsHomeIdle && IsAllBaseImagesOutdated;
+    public bool HasAllTemplatesOutdated =>
+        GuestEnvironmentCompatibility.HasOutdatedTemplatesWithoutCompatible(_lastState);
+
+    public bool IsHomeComposerLockedOutdated => HasAllBaseImagesOutdated || HasAllTemplatesOutdated;
+
+    public bool ShowHomeOutdatedComposerOverlay => IsHomeIdle && IsHomeComposerLockedOutdated;
 
     public bool IsHomeComposerEnabled => !ShowHomeOutdatedComposerOverlay;
 
     public double HomeComposerOpacity => ShowHomeOutdatedComposerOverlay ? 0.42 : 1.0;
 
+    public string HomeOutdatedOverlayTitle => HasAllBaseImagesOutdated
+        ? Loc.Instance.HomeOutdatedOverlayTitle
+        : Loc.Instance.HomeOutdatedTemplatesOverlayTitle;
+
+    public string HomeOutdatedOverlaySubtitle => HasAllBaseImagesOutdated
+        ? Loc.Instance.HomeOutdatedOverlayDesc
+        : Loc.Instance.HomeOutdatedTemplatesOverlayDesc;
+
+    public string HomeOutdatedOverlayActionText => HasAllBaseImagesOutdated
+        ? Loc.Instance.HomeOutdatedOverlayAction
+        : Loc.Instance.HomeOutdatedTemplatesOverlayAction;
+
     public bool HasSidebarJumpTarget => TryResolveActiveOperation(out _, out _, out _)
-        || (IsServiceConnected && _lastState is not null && (!HasBaseImageInstalled || IsAllBaseImagesOutdated));
+        || (IsServiceConnected
+            && _lastState is not null
+            && (!HasBaseImageInstalled || HasAllBaseImagesOutdated || HasAllTemplatesOutdated));
 
     public bool HasNoSidebarJumpTarget => !HasSidebarJumpTarget;
 
@@ -539,6 +558,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             return IsServiceConnected
                 && HasAnyCompatibleBaseImage
+                && !HasAllTemplatesOutdated
                 && WarmStandbyStatus is { Enabled: true, Ready: false };
         }
     }
@@ -548,7 +568,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool IsStandbyDotWarn => !IsSidebarStatusBusy
         && IsServiceConnected
         && _lastState is not null
-        && (!HasBaseImageInstalled || IsAllBaseImagesOutdated);
+        && (!HasBaseImageInstalled || HasAllBaseImagesOutdated || HasAllTemplatesOutdated);
 
     public bool IsStandbyDotOn => !IsSidebarStatusBusy && !IsStandbyDotWarn && IsServiceConnected && WarmStandbyStatus is { Enabled: true, Ready: true };
 
@@ -573,9 +593,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return Loc.Instance.StandbyNoBaseImage;
             }
 
-            if (IsAllBaseImagesOutdated)
+            if (HasAllBaseImagesOutdated)
             {
                 return Loc.Instance.StandbyBaseImageOutdated;
+            }
+
+            if (HasAllTemplatesOutdated)
+            {
+                return Loc.Instance.StandbyTemplatesOutdated;
             }
 
             if (!WarmStandbyStatus.Enabled)
@@ -606,9 +631,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return Loc.Instance.StandbyNoBaseImage;
             }
 
-            if (IsAllBaseImagesOutdated)
+            if (HasAllBaseImagesOutdated)
             {
                 return Loc.Instance.StandbyBaseImageOutdatedTooltip;
+            }
+
+            if (HasAllTemplatesOutdated)
+            {
+                return Loc.Instance.StandbyTemplatesOutdatedTooltip;
             }
 
             int runningCount = CountRunningUserSandboxes();
@@ -625,6 +655,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
+    private void NavigateFromHomeOutdatedOverlay()
+    {
+        CurrentSection = HasAllBaseImagesOutdated
+            ? NavigationSection.BaseImages
+            : NavigationSection.Templates;
+    }
+
+    [RelayCommand]
     private void JumpToActiveSidebarOperation()
     {
         if (TryResolveActiveOperation(out _, out _, out NavigationSection target))
@@ -633,9 +671,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (IsServiceConnected && _lastState is not null && (!HasBaseImageInstalled || IsAllBaseImagesOutdated))
+        if (IsServiceConnected && _lastState is not null)
         {
-            CurrentSection = NavigationSection.BaseImages;
+            if (!HasBaseImageInstalled || HasAllBaseImagesOutdated)
+            {
+                CurrentSection = NavigationSection.BaseImages;
+            }
+            else if (HasAllTemplatesOutdated)
+            {
+                CurrentSection = NavigationSection.Templates;
+            }
         }
     }
 
@@ -698,7 +743,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             Sandboxes.UpdateFromState(state, _lastRunning, response.HostGpus ?? []);
             Inspector.UpdateSandboxes(state, _lastRunning);
             Library.UpdateFromState(state, _lastRunning);
-            Library.SyncLiveBuildProgress(response.BuildProgress);
             Settings.UpdateFromState(state, IsServiceConnected);
             bool debugEnabled = Settings.IsLogLevelDebug;
             AppDiagnostics.SetDebugEnabled(debugEnabled);
@@ -716,7 +760,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             if (IsOnboardingActive)
             {
-                Onboarding.SyncFromState(state, WarmStandbyStatus, response.BuildProgress);
+                Onboarding.SyncFromState(state, WarmStandbyStatus, response.BuildProgress, response.TemplateBuildProgress);
+            }
+            else
+            {
+                Library.SyncLiveBuildProgress(response.BuildProgress);
+                Library.SyncExternalTemplateBuildProgress(response.TemplateBuildProgress, state);
             }
         }
 
@@ -3068,9 +3117,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         OnPropertyChanged(nameof(HasAnyCompatibleBaseImage));
         OnPropertyChanged(nameof(HasOutdatedBaseImages));
+        OnPropertyChanged(nameof(HasAllBaseImagesOutdated));
+        OnPropertyChanged(nameof(HasAllTemplatesOutdated));
+        OnPropertyChanged(nameof(IsHomeComposerLockedOutdated));
         OnPropertyChanged(nameof(ShowHomeOutdatedComposerOverlay));
         OnPropertyChanged(nameof(IsHomeComposerEnabled));
         OnPropertyChanged(nameof(HomeComposerOpacity));
+        OnPropertyChanged(nameof(HomeOutdatedOverlayTitle));
+        OnPropertyChanged(nameof(HomeOutdatedOverlaySubtitle));
+        OnPropertyChanged(nameof(HomeOutdatedOverlayActionText));
         OnPropertyChanged(nameof(IsSidebarStatusBusy));
         OnPropertyChanged(nameof(HasSidebarJumpTarget));
         OnPropertyChanged(nameof(HasNoSidebarJumpTarget));

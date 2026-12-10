@@ -570,7 +570,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 ? FindBaseImage(stateDoc, template.BaseImageId)
                 : null;
             IReadOnlyList<string> exclusionPrefixes =
-                GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(baseImage);
+                GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(template, baseImage);
 
             OfflineDiffResult diff = await _offlineDiffer.ScanVhdxDiffAsync(
                 profile.ActiveVhdxPath,

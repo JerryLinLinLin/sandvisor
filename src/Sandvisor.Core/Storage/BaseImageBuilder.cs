@@ -12,6 +12,11 @@ using Sandvisor.Core.Models;
 
 namespace Sandvisor.Core.Storage;
 
+public sealed record StagedTemplateGuestEnvironment(
+    GuestEnvironmentLayout Layout,
+    string GuestUsername,
+    string ProtectedPasswordBase64);
+
 public sealed partial class BaseImageBuilder
 {
     private sealed class MountedIso : IDisposable
@@ -173,23 +178,6 @@ public sealed partial class BaseImageBuilder
             throw new IOException($"Output VHDX path '{fullOutputVhdxPath}' already exists.");
         }
 
-        if (string.IsNullOrWhiteSpace(request.GuestAgentBinaryPath)
-            || !File.Exists(request.GuestAgentBinaryPath))
-        {
-            throw new FileNotFoundException(
-                $"Required Sandvisor GuestAgent binary '{request.GuestAgentBinaryPath ?? "<null>"}' does not exist. "
-                + "Build or publish Sandvisor.GuestAgent.exe before building a base image.",
-                request.GuestAgentBinaryPath);
-        }
-
-        if (!string.IsNullOrWhiteSpace(request.WinFspMsiPath)
-            && !File.Exists(request.WinFspMsiPath))
-        {
-            throw new FileNotFoundException(
-                $"WinFsp installer '{request.WinFspMsiPath}' does not exist.",
-                request.WinFspMsiPath);
-        }
-
         Directory.CreateDirectory(fullWorkDir);
         string? outputDir = Path.GetDirectoryName(fullOutputVhdxPath);
         if (!string.IsNullOrEmpty(outputDir))
@@ -292,11 +280,11 @@ public sealed partial class BaseImageBuilder
                 windowsMountDir,
                 percent =>
                 {
-                    int mapped = 20 + (int)Math.Round(percent * 0.45, MidpointRounding.AwayFromZero);
+                    int mapped = 20 + (int)Math.Round(percent * 0.62, MidpointRounding.AwayFromZero);
                     string formattedPercent = percent.ToString("F0", CultureInfo.InvariantCulture);
                     ReportProgress(
                         "BuildStep.ApplyImage",
-                        Math.Clamp(mapped, 20, 65),
+                        Math.Clamp(mapped, 20, 82),
                         [selectedImage.Edition.ImageName, formattedPercent]);
                 },
                 cancellationToken).ConfigureAwait(false);
@@ -308,7 +296,9 @@ public sealed partial class BaseImageBuilder
 
             // Step 4: Install UEFI Class 3 boot files and build offline BCD system store directly via bcdedit.exe
             // (avoids the Windows 11 25H2/26H1 bcdboot.exe 0xC0000035 BCD00000000 hive-name collision bug).
-            ReportProgress("BuildStep.ConfigureBoot", 68);
+            // Base images remain pure Windows OS disks (zero Unattend.xml, zero GuestAgent, zero VPN, zero WinFsp);
+            // all guest-side provisioning and cryptographic randomization happens at the Software Template layer.
+            ReportProgress("BuildStep.ConfigureBoot", 86);
             string windowsDirectory = Path.Combine(windowsMountDir, "Windows");
             await InstallUefiBootFilesAsync(
                 windowsDirectory,
@@ -317,41 +307,7 @@ public sealed partial class BaseImageBuilder
                 selectedImage.Language,
                 cancellationToken).ConfigureAwait(false);
 
-            // Step 5: Generate strong guest password, randomized guest component layout, and Unattend.xml.
-            ReportProgress("BuildStep.ConfigureBoot", 74);
-            GuestEnvironmentLayout guestLayout = GuestEnvironmentLayoutGenerator.Generate();
-            string provisionToken = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(5));
-            string provisionScriptGuestPath = $@"C:\Windows\Temp\prov_{provisionToken}.cmd";
-            string guestPassword = GenerateStrongGuestPassword();
-            string unattendXml = BuildUnattendXml(
-                selectedImage.Architecture,
-                selectedImage.Language,
-                SandvisorConstants.DefaultGuestUsername,
-                guestPassword,
-                guestLayout.GuestComputerName,
-                provisionScriptGuestPath);
-
-            string pantherDirectory = Path.Combine(windowsDirectory, "Panther");
-            Directory.CreateDirectory(pantherDirectory);
-            await File.WriteAllTextAsync(
-                Path.Combine(pantherDirectory, "Unattend.xml"),
-                unattendXml,
-                s_utf8NoBom,
-                cancellationToken).ConfigureAwait(false);
-
-            // Step 6: Stage randomized guest helper, VPN tunnel, optional WinFsp MSI, and provisioning scripts.
-            // Provision script is invoked directly from Unattend.xml specialize pass (runs natively as SYSTEM
-            // inside the guest OS, avoiding cross-version host/guest offline registry hive incompatibilities).
-            ReportProgress("BuildStep.ConfigureBoot", 82);
-            await StageGuestBinariesAndSetupScriptAsync(
-                windowsMountDir,
-                request.GuestAgentBinaryPath,
-                request.WinFspMsiPath,
-                guestLayout,
-                provisionScriptGuestPath,
-                cancellationToken).ConfigureAwait(false);
-
-            // Step 7: Remove NTFS mount points, convert EFI partition to official ESP GUID, and detach virtual disks.
+            // Step 5: Remove NTFS mount points, convert EFI partition to official ESP GUID, and detach virtual disks.
             ReportProgress("BuildStep.ConfigureBoot", 94);
             RemoveVolumeMountPoint(efiMountDir);
             RemoveVolumeMountPoint(windowsMountDir);
@@ -373,7 +329,6 @@ public sealed partial class BaseImageBuilder
 
             (ulong virtualSize, _) = _vhdxManager.GetDiskSizeInfo(fullOutputVhdxPath);
             long fileSizeBytes = new FileInfo(fullOutputVhdxPath).Length;
-            string protectedPasswordBase64 = ProtectPassword(guestPassword);
 
             var record = new BaseImageRecord(
                 Id: $"base-{operationId[..12]}",
@@ -382,19 +337,12 @@ public sealed partial class BaseImageBuilder
                 VhdxPath: fullOutputVhdxPath,
                 VirtualSizeBytes: unchecked((long)virtualSize),
                 FileSizeBytes: fileSizeBytes,
-                GuestUsername: SandvisorConstants.DefaultGuestUsername,
-                ProtectedPasswordBase64: protectedPasswordBase64,
+                GuestUsername: string.Empty,
+                ProtectedPasswordBase64: string.Empty,
                 CreatedAtUtc: DateTimeOffset.UtcNow,
-                GuestAgentExecutablePath: guestLayout.GuestAgentExecutablePath,
-                GuestAgentServiceName: guestLayout.GuestAgentServiceName,
-                GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentGuestEnvironmentVersion,
-                GuestRailTrackerPipeName: guestLayout.GuestRailTrackerPipeName,
-                GuestEtwSessionName: guestLayout.GuestEtwSessionName,
-                GuestVpnDirectory: guestLayout.GuestVpnDirectory,
-                GuestVpnTunnelExecutablePath: guestLayout.GuestVpnTunnelExecutablePath,
-                GuestVpnAdapterName: guestLayout.GuestVpnAdapterName,
-                GuestWinFspInstallDirectory: guestLayout.GuestWinFspInstallDirectory,
-                GuestComputerName: guestLayout.GuestComputerName);
+                GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion,
+                Architecture: selectedImage.Architecture,
+                ImageLanguage: selectedImage.Language);
 
             buildSucceeded = true;
             completedSteps.Add(new BuildStepProgress(
@@ -439,6 +387,103 @@ public sealed partial class BaseImageBuilder
                 TryDeleteIncompleteVhdxBestEffort(fullOutputVhdxPath);
             }
         }
+    }
+
+    public async Task<StagedTemplateGuestEnvironment> StageTemplateGuestEnvironmentAsync(
+        string templateVhdxPath,
+        string guestAgentBinaryPath,
+        string? winFspMsiPath,
+        string? processorArchitecture = null,
+        string? imageLanguage = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(templateVhdxPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(guestAgentBinaryPath);
+
+        string fullTemplateVhdxPath = Path.GetFullPath(templateVhdxPath);
+        if (!File.Exists(fullTemplateVhdxPath))
+        {
+            throw new FileNotFoundException(
+                $"Template VHDX '{fullTemplateVhdxPath}' does not exist.",
+                fullTemplateVhdxPath);
+        }
+
+        if (!File.Exists(guestAgentBinaryPath))
+        {
+            throw new FileNotFoundException(
+                $"Required GuestAgent binary '{guestAgentBinaryPath}' does not exist.",
+                guestAgentBinaryPath);
+        }
+
+        if (!string.IsNullOrWhiteSpace(winFspMsiPath) && !File.Exists(winFspMsiPath))
+        {
+            throw new FileNotFoundException(
+                $"WinFsp installer '{winFspMsiPath}' does not exist.",
+                winFspMsiPath);
+        }
+
+        using ReadOnlyVhdxVolumeMount volumeMount = await ReadOnlyVhdxVolumeMount
+            .AttachReadWriteAsync(fullTemplateVhdxPath, cancellationToken)
+            .ConfigureAwait(false);
+
+        return await StageTemplateGuestEnvironmentToRootAsync(
+            volumeMount.VolumeRootPath,
+            guestAgentBinaryPath,
+            winFspMsiPath,
+            processorArchitecture,
+            imageLanguage,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<StagedTemplateGuestEnvironment> StageTemplateGuestEnvironmentToRootAsync(
+        string windowsRoot,
+        string guestAgentBinaryPath,
+        string? winFspMsiPath,
+        string? processorArchitecture = null,
+        string? imageLanguage = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(windowsRoot);
+
+        string effectiveArchitecture = string.IsNullOrWhiteSpace(processorArchitecture)
+            ? "amd64"
+            : processorArchitecture.Trim();
+        string effectiveLanguage = string.IsNullOrWhiteSpace(imageLanguage)
+            ? DefaultGuestLanguage
+            : imageLanguage.Trim();
+
+        GuestEnvironmentLayout guestLayout = GuestEnvironmentLayoutGenerator.Generate();
+        string provisionToken = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(5));
+        string provisionScriptGuestPath = $@"C:\Windows\Temp\prov_{provisionToken}.cmd";
+        string guestUsername = SandvisorConstants.DefaultGuestUsername;
+        string guestPassword = GenerateStrongGuestPassword();
+
+        string unattendXml = BuildUnattendXml(
+            effectiveArchitecture,
+            effectiveLanguage,
+            guestUsername,
+            guestPassword,
+            guestLayout.GuestComputerName,
+            provisionScriptGuestPath);
+
+        string pantherDirectory = Path.Combine(windowsRoot, "Windows", "Panther");
+        Directory.CreateDirectory(pantherDirectory);
+        await File.WriteAllTextAsync(
+            Path.Combine(pantherDirectory, "Unattend.xml"),
+            unattendXml,
+            s_utf8NoBom,
+            cancellationToken).ConfigureAwait(false);
+
+        await StageGuestBinariesAndSetupScriptAsync(
+            windowsRoot,
+            guestAgentBinaryPath,
+            winFspMsiPath,
+            guestLayout,
+            provisionScriptGuestPath,
+            cancellationToken).ConfigureAwait(false);
+
+        string protectedPasswordBase64 = ProtectPassword(guestPassword);
+        return new StagedTemplateGuestEnvironment(guestLayout, guestUsername, protectedPasswordBase64);
     }
 
     public static bool IsEditionSupportedForRail(string? editionId, string editionName)
@@ -500,29 +545,109 @@ public sealed partial class BaseImageBuilder
         return DpapiProtector.UnprotectString(protectedPasswordBase64);
     }
 
-    public static string ResolveGuestAgentExecutablePath(BaseImageRecord? baseImage)
+    public static string ResolveGuestUsername(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
     {
-        return string.IsNullOrWhiteSpace(baseImage?.GuestAgentExecutablePath)
-            ? SandvisorConstants.GuestAgentInstalledPath
-            : baseImage.GuestAgentExecutablePath.Trim();
+        if (!string.IsNullOrWhiteSpace(template?.GuestUsername))
+        {
+            return template.GuestUsername.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestUsername))
+        {
+            return baseImage.GuestUsername.Trim();
+        }
+
+        return SandvisorConstants.DefaultGuestUsername;
     }
 
-    public static string ResolveGuestAgentServiceName(BaseImageRecord? baseImage)
+    public static string ResolveProtectedPasswordBase64(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
     {
-        return string.IsNullOrWhiteSpace(baseImage?.GuestAgentServiceName)
-            ? SandvisorConstants.GuestAgentServiceName
-            : baseImage.GuestAgentServiceName.Trim();
+        if (!string.IsNullOrWhiteSpace(template?.ProtectedPasswordBase64))
+        {
+            return template.ProtectedPasswordBase64.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.ProtectedPasswordBase64))
+        {
+            return baseImage.ProtectedPasswordBase64.Trim();
+        }
+
+        return string.Empty;
     }
 
-    public static string ResolveGuestRailTrackerPipeName(BaseImageRecord? baseImage)
+    public static string ResolveGuestAgentExecutablePath(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
     {
-        return string.IsNullOrWhiteSpace(baseImage?.GuestRailTrackerPipeName)
-            ? SandvisorConstants.GuestRailTrackerPipeName
-            : baseImage.GuestRailTrackerPipeName.Trim();
+        if (!string.IsNullOrWhiteSpace(template?.GuestAgentExecutablePath))
+        {
+            return template.GuestAgentExecutablePath.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestAgentExecutablePath))
+        {
+            return baseImage.GuestAgentExecutablePath.Trim();
+        }
+
+        return SandvisorConstants.GuestAgentInstalledPath;
     }
 
-    public static string ResolveGuestVpnDirectory(BaseImageRecord? baseImage)
+    public static string ResolveGuestAgentServiceName(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
     {
+        if (!string.IsNullOrWhiteSpace(template?.GuestAgentServiceName))
+        {
+            return template.GuestAgentServiceName.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestAgentServiceName))
+        {
+            return baseImage.GuestAgentServiceName.Trim();
+        }
+
+        return SandvisorConstants.GuestAgentServiceName;
+    }
+
+    public static string ResolveGuestRailTrackerPipeName(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
+    {
+        if (!string.IsNullOrWhiteSpace(template?.GuestRailTrackerPipeName))
+        {
+            return template.GuestRailTrackerPipeName.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestRailTrackerPipeName))
+        {
+            return baseImage.GuestRailTrackerPipeName.Trim();
+        }
+
+        return SandvisorConstants.GuestRailTrackerPipeName;
+    }
+
+    public static string ResolveGuestVpnDirectory(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
+    {
+        if (!string.IsNullOrWhiteSpace(template?.GuestVpnDirectory))
+        {
+            return template.GuestVpnDirectory.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(template?.GuestVpnTunnelExecutablePath))
+        {
+            string? parent = Path.GetDirectoryName(template.GuestVpnTunnelExecutablePath.Trim());
+            if (!string.IsNullOrWhiteSpace(parent))
+            {
+                return parent;
+            }
+        }
+
         if (!string.IsNullOrWhiteSpace(baseImage?.GuestVpnDirectory))
         {
             return baseImage.GuestVpnDirectory.Trim();
@@ -537,25 +662,42 @@ public sealed partial class BaseImageBuilder
             }
         }
 
-        string agentPath = ResolveGuestAgentExecutablePath(baseImage);
+        string agentPath = ResolveGuestAgentExecutablePath(template, baseImage);
         return Path.GetDirectoryName(agentPath) ?? @"C:\ProgramData\NetRuntime";
     }
 
-    public static string ResolveGuestVpnTunnelExecutablePath(BaseImageRecord? baseImage)
+    public static string ResolveGuestVpnTunnelExecutablePath(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
     {
+        if (!string.IsNullOrWhiteSpace(template?.GuestVpnTunnelExecutablePath))
+        {
+            return template.GuestVpnTunnelExecutablePath.Trim();
+        }
+
         if (!string.IsNullOrWhiteSpace(baseImage?.GuestVpnTunnelExecutablePath))
         {
             return baseImage.GuestVpnTunnelExecutablePath.Trim();
         }
 
-        return Path.Combine(ResolveGuestVpnDirectory(baseImage), SandvisorConstants.HevSocks5TunnelFileName);
+        return Path.Combine(ResolveGuestVpnDirectory(template, baseImage), SandvisorConstants.HevSocks5TunnelFileName);
     }
 
-    public static string ResolveGuestVpnAdapterName(BaseImageRecord? baseImage)
+    public static string ResolveGuestVpnAdapterName(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
     {
-        return string.IsNullOrWhiteSpace(baseImage?.GuestVpnAdapterName)
-            ? SandvisorConstants.GuestVpnAdapterName
-            : baseImage.GuestVpnAdapterName.Trim();
+        if (!string.IsNullOrWhiteSpace(template?.GuestVpnAdapterName))
+        {
+            return template.GuestVpnAdapterName.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestVpnAdapterName))
+        {
+            return baseImage.GuestVpnAdapterName.Trim();
+        }
+
+        return SandvisorConstants.GuestVpnAdapterName;
     }
 
     [GeneratedRegex(@"^Index\s*:\s*(\d+)\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -1783,12 +1925,12 @@ public sealed partial class BaseImageBuilder
             $"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Set-LocalUser -Name '{guestUser}' -PasswordNeverExpires $true\" >nul 2>&1",
             "del /f /q \"C:\\Windows\\Panther\\Unattend.xml\" >nul 2>&1",
             "del /f /q \"C:\\Windows\\Panther\\Unattend\\Unattend.xml\" >nul 2>&1",
+            $"del /f /q \"{msiGuestPath}\" >nul 2>&1",
+            $"del /f /q \"{provisionScriptGuestPath}\" >nul 2>&1",
             $"sc.exe query {guestLayout.GuestAgentServiceName} >nul 2>&1 || sc.exe create {guestLayout.GuestAgentServiceName} binPath= \"{serviceBinPath}\" start= auto DisplayName= \"{guestLayout.GuestAgentDisplayName}\" >nul 2>&1",
             $"sc.exe config {guestLayout.GuestAgentServiceName} binPath= \"{serviceBinPath}\" start= auto >nul 2>&1",
             "sc.exe start TermService >nul 2>&1",
             $"sc.exe start {guestLayout.GuestAgentServiceName} >nul 2>&1",
-            $"del /f /q \"{msiGuestPath}\" >nul 2>&1",
-            $"del /f /q \"{provisionScriptGuestPath}\" >nul 2>&1",
             "start \"\" /b cmd.exe /c \"ping -n 2 127.0.0.1 >nul & del /f /q C:\\Windows\\Setup\\Scripts\\SetupComplete.cmd >nul 2>&1\"",
             "endlocal",
             "exit /b 0",

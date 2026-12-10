@@ -64,7 +64,8 @@ internal sealed class ActiveSandboxSession
         bool initialTelemetryEnabled = true,
         HostVpnTunnelBridge? vpnTunnelBridge = null,
         string? guestRailTrackerPipeName = null,
-        BaseImageRecord? baseImage = null)
+        BaseImageRecord? baseImage = null,
+        SoftwareTemplateRecord? template = null)
     {
         SandboxId = sandboxId;
         ComputeSystemId = computeSystemId;
@@ -95,6 +96,7 @@ internal sealed class ActiveSandboxSession
         GuestAgentExecutablePath = guestAgentExecutablePath;
         GuestRailTrackerPipeName = guestRailTrackerPipeName;
         BaseImage = baseImage;
+        Template = template;
         WatcherCts = new CancellationTokenSource();
         SessionLock = new SemaphoreSlim(1, 1);
 
@@ -148,6 +150,8 @@ internal sealed class ActiveSandboxSession
     public string? GuestRailTrackerPipeName { get; }
 
     public BaseImageRecord? BaseImage { get; }
+
+    public SoftwareTemplateRecord? Template { get; }
 
     public string OwnerSid { get; }
 

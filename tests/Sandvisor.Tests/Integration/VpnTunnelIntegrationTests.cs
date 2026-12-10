@@ -7,7 +7,6 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -903,7 +902,7 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task BaseImageProvisioningService_PrefersVerifiedSiblingWinFspAndRejectsCorruptCache()
+    public async Task TemplateProvisioningService_PrefersVerifiedSiblingWinFspAndRejectsCorruptCache()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
@@ -916,20 +915,13 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
         var vhdxManager = new VhdxManager();
         var baseImageBuilder = new BaseImageBuilder(vhdxManager);
         var hcsComputeManager = new HcsComputeManager();
-        using var hcnNetworkManager = new HcnNetworkManager();
-        await using var warmStandbyPool = new WarmStandbyPool(
-            configStore,
-            hcsComputeManager,
-            hcnNetworkManager,
-            vhdxManager);
         var guestControlClient = new GuestControlClient(NullLogger.Instance);
 
-        await using var provisioningService = new BaseImageProvisioningService(
+        await using var provisioningService = new TemplateProvisioningService(
             configStore,
             vhdxManager,
             baseImageBuilder,
             hcsComputeManager,
-            warmStandbyPool,
             guestControlClient,
             NullLogger.Instance,
             ct);
@@ -943,18 +935,22 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
         await File.WriteAllBytesAsync(corruptTempFile, corruptPayload, ct);
         string expectedCorruptSha = Convert.ToHexStringLower(SHA256.HashData(corruptPayload));
 
-        Assert.False(InvokeVerifyWinFspSha256(null, corruptTempFile, out string? syncCorruptSha));
+        Assert.False(TemplateProvisioningService.VerifyWinFspSha256(corruptTempFile, out string? syncCorruptSha));
         Assert.Equal(expectedCorruptSha, syncCorruptSha, StringComparer.Ordinal);
 
-        (bool asyncCorruptValid, string? asyncCorruptSha) = await InvokeVerifyWinFspSha256Async(null, corruptTempFile, ct);
+        (bool asyncCorruptValid, string? asyncCorruptSha) = await TemplateProvisioningService.VerifyWinFspSha256Async(
+            corruptTempFile,
+            ct);
         Assert.False(asyncCorruptValid);
         Assert.Equal(expectedCorruptSha, asyncCorruptSha, StringComparer.Ordinal);
 
         string missingTempFile = Path.Combine(_tempRoot, "nonexistent-winfsp.msi");
-        Assert.False(InvokeVerifyWinFspSha256(null, missingTempFile, out string? missingSyncSha));
+        Assert.False(TemplateProvisioningService.VerifyWinFspSha256(missingTempFile, out string? missingSyncSha));
         Assert.Null(missingSyncSha);
 
-        (bool missingAsyncValid, string? missingAsyncSha) = await InvokeVerifyWinFspSha256Async(null, missingTempFile, ct);
+        (bool missingAsyncValid, string? missingAsyncSha) = await TemplateProvisioningService.VerifyWinFspSha256Async(
+            missingTempFile,
+            ct);
         Assert.False(missingAsyncValid);
         Assert.Null(missingAsyncSha);
 
@@ -971,18 +967,17 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
                 await File.WriteAllBytesAsync(cachedMsi, corruptPayload, ct);
                 Assert.True(File.Exists(cachedMsi));
 
-                string? resolvedCorruptOnly = InvokeResolveExistingWinFspPath(provisioningService, null);
+                string? resolvedCorruptOnly = provisioningService.ResolveExistingWinFspPath(null);
                 Assert.Null(resolvedCorruptOnly);
                 Assert.False(File.Exists(cachedMsi));
 
                 if (localVerifiedSource is not null)
                 {
                     // 2. Real verified WinFsp MSI passes both sync and async SHA-256 verification.
-                    Assert.True(InvokeVerifyWinFspSha256(null, localVerifiedSource, out string? verifiedSyncSha));
+                    Assert.True(TemplateProvisioningService.VerifyWinFspSha256(localVerifiedSource, out string? verifiedSyncSha));
                     Assert.Equal(SandvisorConstants.WinFspExpectedSha256, verifiedSyncSha, StringComparer.Ordinal);
 
-                    (bool verifiedAsyncValid, string? verifiedAsyncSha) = await InvokeVerifyWinFspSha256Async(
-                        null,
+                    (bool verifiedAsyncValid, string? verifiedAsyncSha) = await TemplateProvisioningService.VerifyWinFspSha256Async(
                         localVerifiedSource,
                         ct);
                     Assert.True(verifiedAsyncValid);
@@ -992,14 +987,14 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
                     await File.WriteAllBytesAsync(siblingMsi, corruptPayload, ct);
                     File.Copy(localVerifiedSource, cachedMsi, overwrite: true);
 
-                    string? resolvedFromCache = InvokeResolveExistingWinFspPath(provisioningService, null);
+                    string? resolvedFromCache = provisioningService.ResolveExistingWinFspPath(null);
                     Assert.Equal(cachedMsi, resolvedFromCache, StringComparer.OrdinalIgnoreCase);
                     Assert.True(File.Exists(siblingMsi));
 
                     // 4. Verified sibling WinFsp MSI is preferred over cached MSI.
                     File.Copy(localVerifiedSource, siblingMsi, overwrite: true);
 
-                    string? resolvedFromSibling = InvokeResolveExistingWinFspPath(provisioningService, null);
+                    string? resolvedFromSibling = provisioningService.ResolveExistingWinFspPath(null);
                     Assert.Equal(siblingMsi, resolvedFromSibling, StringComparer.OrdinalIgnoreCase);
                 }
                 else
@@ -1008,7 +1003,7 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
                     await File.WriteAllBytesAsync(siblingMsi, corruptPayload, ct);
                     await File.WriteAllBytesAsync(cachedMsi, corruptPayload, ct);
 
-                    string? resolvedBothCorrupt = InvokeResolveExistingWinFspPath(provisioningService, null);
+                    string? resolvedBothCorrupt = provisioningService.ResolveExistingWinFspPath(null);
                     Assert.Null(resolvedBothCorrupt);
                     Assert.False(File.Exists(cachedMsi));
                 }
@@ -1016,11 +1011,11 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
             else
             {
                 // Pre-existing sibling MSI in output directory is verified and preferred over corrupt cache.
-                Assert.True(InvokeVerifyWinFspSha256(null, siblingMsi, out string? preExistingSha));
+                Assert.True(TemplateProvisioningService.VerifyWinFspSha256(siblingMsi, out string? preExistingSha));
                 Assert.Equal(SandvisorConstants.WinFspExpectedSha256, preExistingSha, StringComparer.Ordinal);
 
                 await File.WriteAllBytesAsync(cachedMsi, corruptPayload, ct);
-                string? resolvedSibling = InvokeResolveExistingWinFspPath(provisioningService, null);
+                string? resolvedSibling = provisioningService.ResolveExistingWinFspPath(null);
                 Assert.Equal(siblingMsi, resolvedSibling, StringComparer.OrdinalIgnoreCase);
             }
         }
@@ -1116,20 +1111,38 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
         GuestTelemetryBatch batch = telemetry.DrainOrGetSince(0);
         Assert.DoesNotContain(batch.Processes, p => p.ProcessId == 704_005);
 
-        // 4. BaseImageBuilder VPN path/adapter resolvers honor randomized BaseImageRecord fields and never use legacy Sandvisor names.
-        var baseImage = new BaseImageRecord(
-            Id: "base-vpn-rand",
-            Name: "Win11 VPN Stealth Base",
+        // 4. BaseImageBuilder VPN path/adapter resolvers resolve template-first even when BaseImageRecord is a pure v2 OS disk
+        //    with all null Guest* fields, and prefer template values over legacy base-image fields.
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var pureBaseImage = new BaseImageRecord(
+            Id: "base-vpn-pure-v2",
+            Name: "Win11 Pure v2 Base",
             EditionName: "Windows 11 Pro",
-            VhdxPath: Path.Combine(_tempRoot, "base-vpn-rand.vhdx"),
+            VhdxPath: Path.Combine(_tempRoot, "base-vpn-pure-v2.vhdx"),
             VirtualSizeBytes: 1024,
             FileSizeBytes: 1024,
+            GuestUsername: string.Empty,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: now,
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion,
+            Architecture: "amd64",
+            ImageLanguage: "en-US");
+
+        var template = new SoftwareTemplateRecord(
+            Id: "tpl-vpn-rand",
+            Name: "Win11 VPN Stealth Template",
+            Description: "Template owning randomized VPN layout",
+            BaseImageId: pureBaseImage.Id,
+            VhdxPath: Path.Combine(_tempRoot, "tpl-vpn-rand.vhdx"),
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion,
             GuestUsername: SandvisorConstants.DefaultGuestUsername,
             ProtectedPasswordBase64: string.Empty,
-            CreatedAtUtc: DateTimeOffset.UtcNow,
             GuestAgentExecutablePath: layout.GuestAgentExecutablePath,
             GuestAgentServiceName: layout.GuestAgentServiceName,
-            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentGuestEnvironmentVersion,
             GuestRailTrackerPipeName: layout.GuestRailTrackerPipeName,
             GuestEtwSessionName: layout.GuestEtwSessionName,
             GuestVpnDirectory: layout.GuestVpnDirectory,
@@ -1138,9 +1151,20 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
             GuestWinFspInstallDirectory: layout.GuestWinFspInstallDirectory,
             GuestComputerName: layout.GuestComputerName);
 
-        Assert.Equal(layout.GuestVpnDirectory, BaseImageBuilder.ResolveGuestVpnDirectory(baseImage));
-        Assert.Equal(layout.GuestVpnTunnelExecutablePath, BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(baseImage));
-        Assert.Equal(layout.GuestVpnAdapterName, BaseImageBuilder.ResolveGuestVpnAdapterName(baseImage));
+        Assert.Equal(layout.GuestVpnDirectory, BaseImageBuilder.ResolveGuestVpnDirectory(template, pureBaseImage));
+        Assert.Equal(layout.GuestVpnTunnelExecutablePath, BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(template, pureBaseImage));
+        Assert.Equal(layout.GuestVpnAdapterName, BaseImageBuilder.ResolveGuestVpnAdapterName(template, pureBaseImage));
+
+        GuestEnvironmentLayout fallbackLayout = GuestEnvironmentLayoutGenerator.Generate();
+        BaseImageRecord baseWithLegacyFields = pureBaseImage with
+        {
+            GuestVpnDirectory = fallbackLayout.GuestVpnDirectory,
+            GuestVpnTunnelExecutablePath = fallbackLayout.GuestVpnTunnelExecutablePath,
+            GuestVpnAdapterName = fallbackLayout.GuestVpnAdapterName,
+        };
+        Assert.Equal(layout.GuestVpnDirectory, BaseImageBuilder.ResolveGuestVpnDirectory(template, baseWithLegacyFields));
+        Assert.Equal(layout.GuestVpnTunnelExecutablePath, BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(template, baseWithLegacyFields));
+        Assert.Equal(layout.GuestVpnAdapterName, BaseImageBuilder.ResolveGuestVpnAdapterName(template, baseWithLegacyFields));
         Assert.DoesNotContain("Sandvisor", SandvisorConstants.GuestVpnAdapterName, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -1483,7 +1507,7 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
     private static string? TryFindLocalVerifiedWinFspMsiPath()
     {
         string sibling = Path.Combine(AppContext.BaseDirectory, SandvisorConstants.WinFspInstallerFileName);
-        if (File.Exists(sibling) && InvokeVerifyWinFspSha256(null, sibling, out _))
+        if (File.Exists(sibling) && TemplateProvisioningService.VerifyWinFspSha256(sibling, out _))
         {
             return sibling;
         }
@@ -1496,7 +1520,7 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
                 "artifacts",
                 "vendor-cache",
                 SandvisorConstants.WinFspInstallerFileName);
-            if (File.Exists(vendorCandidate) && InvokeVerifyWinFspSha256(null, vendorCandidate, out _))
+            if (File.Exists(vendorCandidate) && TemplateProvisioningService.VerifyWinFspSha256(vendorCandidate, out _))
             {
                 return vendorCandidate;
             }
@@ -1508,28 +1532,11 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
             SandvisorConstants.DefaultDataRoot,
             "cache",
             SandvisorConstants.WinFspInstallerFileName);
-        if (File.Exists(programDataCandidate) && InvokeVerifyWinFspSha256(null, programDataCandidate, out _))
+        if (File.Exists(programDataCandidate) && TemplateProvisioningService.VerifyWinFspSha256(programDataCandidate, out _))
         {
             return programDataCandidate;
         }
 
         return null;
     }
-
-    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "ResolveExistingWinFspPath")]
-    private static extern string? InvokeResolveExistingWinFspPath(
-        BaseImageProvisioningService service,
-        string? requestedPath);
-
-    [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "VerifyWinFspSha256")]
-    private static extern bool InvokeVerifyWinFspSha256(
-        BaseImageProvisioningService? target,
-        string filePath,
-        out string? actualSha256);
-
-    [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "VerifyWinFspSha256Async")]
-    private static extern Task<(bool IsValid, string? ActualSha256)> InvokeVerifyWinFspSha256Async(
-        BaseImageProvisioningService? target,
-        string filePath,
-        CancellationToken cancellationToken);
 }

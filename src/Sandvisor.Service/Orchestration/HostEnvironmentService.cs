@@ -157,30 +157,76 @@ internal static partial class HostEnvironmentService
             LogOrphanCleanupWarning(logger, "CleanupAllSandvisorNetworks", ex);
         }
 
-        if (!Directory.Exists(configStore.EphemeralDirectory))
+        if (Directory.Exists(configStore.EphemeralDirectory))
         {
-            return;
+            try
+            {
+                foreach (string vhdxFile in Directory.EnumerateFiles(configStore.EphemeralDirectory, "*.vhdx"))
+                {
+                    TryDeleteDiskBestEffort(vhdxManager, vhdxFile, logger);
+                }
+
+                foreach (string vmgsFile in Directory.EnumerateFiles(configStore.EphemeralDirectory, "*.vmgs"))
+                {
+                    TryDeleteFileBestEffort(vmgsFile, logger);
+                }
+            }
+            catch (IOException ex)
+            {
+                LogOrphanCleanupWarning(logger, configStore.EphemeralDirectory, ex);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                LogOrphanCleanupWarning(logger, configStore.EphemeralDirectory, ex);
+            }
         }
 
-        try
+        if (Directory.Exists(configStore.CacheDirectory))
         {
-            foreach (string vhdxFile in Directory.EnumerateFiles(configStore.EphemeralDirectory, "*.vhdx"))
+            try
             {
-                TryDeleteDiskBestEffort(vhdxManager, vhdxFile, logger);
-            }
+                string[] provisioningDirectoryPatterns =
+                [
+                    $"{TemplateProvisioningService.ProvisioningWorkDirPrefix}*",
+                    "sandvisor-provision-*",
+                    "build-*",
+                ];
 
-            foreach (string vmgsFile in Directory.EnumerateFiles(configStore.EphemeralDirectory, "*.vmgs"))
-            {
-                TryDeleteFileBestEffort(vmgsFile, logger);
+                for (int i = 0; i < provisioningDirectoryPatterns.Length; i++)
+                {
+                    foreach (string dir in Directory.EnumerateDirectories(
+                        configStore.CacheDirectory,
+                        provisioningDirectoryPatterns[i]))
+                    {
+                        TryDeleteDirectoryBestEffort(dir, logger);
+                    }
+                }
+
+                string[] provisioningVmgsPatterns =
+                [
+                    $"{TemplateProvisioningService.ProvisioningWorkDirPrefix}*.vmgs",
+                    "sandvisor-provision-*.vmgs",
+                    "provision-*.vmgs",
+                ];
+
+                for (int i = 0; i < provisioningVmgsPatterns.Length; i++)
+                {
+                    foreach (string vmgsFile in Directory.EnumerateFiles(
+                        configStore.CacheDirectory,
+                        provisioningVmgsPatterns[i]))
+                    {
+                        TryDeleteFileBestEffort(vmgsFile, logger);
+                    }
+                }
             }
-        }
-        catch (IOException ex)
-        {
-            LogOrphanCleanupWarning(logger, configStore.EphemeralDirectory, ex);
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            LogOrphanCleanupWarning(logger, configStore.EphemeralDirectory, ex);
+            catch (IOException ex)
+            {
+                LogOrphanCleanupWarning(logger, configStore.CacheDirectory, ex);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                LogOrphanCleanupWarning(logger, configStore.CacheDirectory, ex);
+            }
         }
     }
 

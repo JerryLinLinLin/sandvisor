@@ -21,6 +21,12 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     private CancellationTokenSource? _buildPollCts;
     private BuildProgressInfo? _lastBuildProgress;
+    private CancellationTokenSource? _templateBuildPollCts;
+    private BuildProgressInfo? _lastTemplateBuildProgress;
+    private string? _activeTemplateBuildOperationId;
+    private string? _activeTemplateBuildName;
+    private string? _completedTemplateBuildOperationId;
+    private bool _templateBuildPollInitiatedByCreate;
     private SandvisorStateDocument? _lastState;
 
     public LibraryViewModel(
@@ -44,6 +50,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
         NewTemplateName = string.Empty;
         NewTemplateDescription = string.Empty;
+        TemplateBuildTargetName = string.Empty;
+        TemplateBuildProgressStage = string.Empty;
         IsoPath = string.Empty;
         NewImageName = string.Empty;
         BuildProgressStage = string.Empty;
@@ -61,11 +69,33 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     public ObservableCollection<OnboardingBuildStepItem> BuildSteps { get; } = [];
 
+    public ObservableCollection<OnboardingBuildStepItem> TemplateBuildSteps { get; } = [];
+
+    public TimeSpan TemplateBuildPollInterval { get; set; } = TimeSpan.FromMilliseconds(1000);
+
     public bool HasBuildSteps => BuildSteps.Count > 0;
+
+    public bool HasTemplateBuildSteps => TemplateBuildSteps.Count > 0;
 
     public bool HasTemplates => Templates.Count > 0;
 
     public bool HasNoTemplates => Templates.Count == 0;
+
+    public bool HasCompatibleTemplates
+    {
+        get
+        {
+            for (int i = 0; i < Templates.Count; i++)
+            {
+                if (!Templates[i].IsOutdated)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
 
     public bool HasBaseImages => BaseImages.Count > 0;
 
@@ -75,11 +105,17 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     public bool HasNoCompatibleBaseImages => CompatibleBaseImages.Count == 0;
 
-    public bool CanCreateTemplate => HasCompatibleBaseImages;
+    public bool CanCreateTemplate => HasCompatibleBaseImages && !IsTemplateBuilding;
 
-    public string? NewTemplateButtonTooltip => HasCompatibleBaseImages
-        ? null
-        : Loc.Instance.LibraryNewTemplateNoCompatibleImageTooltip;
+    public bool IsNewTemplatePrimaryCta => HasCompatibleBaseImages && !HasCompatibleTemplates && !IsTemplateBuilding;
+
+    public bool IsNewTemplateSecondaryCta => !IsNewTemplatePrimaryCta;
+
+    public string? NewTemplateButtonTooltip => !HasCompatibleBaseImages
+        ? Loc.Instance.LibraryNewTemplateNoCompatibleImageTooltip
+        : IsTemplateBuilding
+            ? Loc.Instance.LibraryNewTemplateBuildInProgressTooltip
+            : null;
 
     public bool HasEditions => IsoEditions.Count > 0;
 
@@ -168,6 +204,44 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     public partial BaseImageItemViewModel? SelectedBaseImageForTemplate { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasTemplateBuildProgress))]
+    [NotifyPropertyChangedFor(nameof(CanCreateTemplate))]
+    [NotifyPropertyChangedFor(nameof(IsNewTemplatePrimaryCta))]
+    [NotifyPropertyChangedFor(nameof(IsNewTemplateSecondaryCta))]
+    [NotifyPropertyChangedFor(nameof(NewTemplateButtonTooltip))]
+    [NotifyPropertyChangedFor(nameof(CanCancelTemplateBuild))]
+    [NotifyPropertyChangedFor(nameof(TemplateBuildProgressTitle))]
+    public partial bool IsTemplateBuilding { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanCancelTemplateBuild))]
+    [NotifyPropertyChangedFor(nameof(TemplateBuildCancelButtonText))]
+    public partial bool IsCancelingTemplateBuild { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(TemplateBuildProgressTitle))]
+    public partial string TemplateBuildTargetName { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasTemplateBuildProgress))]
+    public partial string TemplateBuildProgressStage { get; set; }
+
+    [ObservableProperty]
+    public partial int TemplateBuildProgressPercent { get; set; }
+
+    public bool HasTemplateBuildProgress => IsTemplateBuilding || !string.IsNullOrWhiteSpace(TemplateBuildProgressStage);
+
+    public bool CanCancelTemplateBuild => IsTemplateBuilding && !IsCancelingTemplateBuild;
+
+    public string TemplateBuildCancelButtonText => IsCancelingTemplateBuild
+        ? Loc.Instance.LibraryTemplateBuildCanceling
+        : Loc.Instance.CommonCancel;
+
+    public string TemplateBuildProgressTitle => !string.IsNullOrWhiteSpace(TemplateBuildTargetName)
+        ? Loc.FormatApp("Library.TemplateBuildProgressTitleFormat", TemplateBuildTargetName)
+        : Loc.Instance.LibraryTemplateBuildProgressTitleFallback;
 
     // ---------- Base OS Image Inspection & Build ----------
 
@@ -421,14 +495,179 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
         OnPropertyChanged(nameof(HasTemplates));
         OnPropertyChanged(nameof(HasNoTemplates));
+        OnPropertyChanged(nameof(HasCompatibleTemplates));
         OnPropertyChanged(nameof(HasBaseImages));
         OnPropertyChanged(nameof(HasNoBaseImages));
         OnPropertyChanged(nameof(HasCompatibleBaseImages));
         OnPropertyChanged(nameof(HasNoCompatibleBaseImages));
         OnPropertyChanged(nameof(CanCreateTemplate));
+        OnPropertyChanged(nameof(IsNewTemplatePrimaryCta));
+        OnPropertyChanged(nameof(IsNewTemplateSecondaryCta));
         OnPropertyChanged(nameof(NewTemplateButtonTooltip));
         OnPropertyChanged(nameof(NewTemplateNamePlaceholder));
         OnPropertyChanged(nameof(NewImageNamePlaceholder));
+        ActivityStatusChanged?.Invoke();
+    }
+
+    public void SyncExternalTemplateBuildProgress(
+        BuildProgressInfo? progress,
+        SandvisorStateDocument? latestState = null)
+    {
+        if (latestState is not null)
+        {
+            _lastState = latestState;
+        }
+
+        if (progress is not null && !progress.IsCompleted)
+        {
+            if (string.Equals(_completedTemplateBuildOperationId, progress.OperationId, StringComparison.Ordinal))
+            {
+                _completedTemplateBuildOperationId = null;
+            }
+
+            bool isSameOperationPolling = _templateBuildPollCts is not null
+                && string.Equals(_activeTemplateBuildOperationId, progress.OperationId, StringComparison.Ordinal);
+
+            string targetName = !string.IsNullOrWhiteSpace(progress.TargetName)
+                ? progress.TargetName
+                : (!string.IsNullOrWhiteSpace(_activeTemplateBuildName)
+                    ? _activeTemplateBuildName
+                    : TemplateBuildTargetName);
+
+            _activeTemplateBuildOperationId = progress.OperationId;
+            _activeTemplateBuildName = targetName;
+            TemplateBuildTargetName = targetName;
+
+            if (!IsTemplateBuilding)
+            {
+                IsCancelingTemplateBuild = false;
+                IsTemplateBuilding = true;
+            }
+
+            ApplyTemplateBuildProgress(progress, latestState);
+
+            if (!isSameOperationPolling)
+            {
+                _ = PollTemplateBuildProgressAsync(progress.OperationId, targetName, initiatedByCreate: false);
+            }
+
+            return;
+        }
+
+        if (progress is { IsCompleted: true })
+        {
+            CancelTemplateBuildPolling();
+
+            if (IsTemplateBuilding)
+            {
+                string fallbackName = !string.IsNullOrWhiteSpace(progress.TargetName)
+                    ? progress.TargetName
+                    : (!string.IsNullOrWhiteSpace(_activeTemplateBuildName)
+                        ? _activeTemplateBuildName
+                        : TemplateBuildTargetName);
+
+                _ = HandleTemplateBuildCompletedAsync(
+                    progress,
+                    fallbackName,
+                    latestState,
+                    createdTemplate: null,
+                    wasUserCanceled: false,
+                    shouldRefreshState: latestState is null);
+            }
+            else if (HasTemplateBuildProgress || TemplateBuildSteps.Count > 0)
+            {
+                ClearTemplateBuildProgress();
+            }
+
+            return;
+        }
+
+        // progress is null: clear when we are not actively polling a build started by CreateTemplateAsync.
+        if (_templateBuildPollCts is null || !_templateBuildPollInitiatedByCreate)
+        {
+            CancelTemplateBuildPolling();
+            if (IsTemplateBuilding || !string.IsNullOrWhiteSpace(TemplateBuildProgressStage) || TemplateBuildSteps.Count > 0)
+            {
+                ClearTemplateBuildProgress();
+            }
+        }
+    }
+
+    public void ApplyTemplateBuildProgress(BuildProgressInfo? progress, SandvisorStateDocument? latestState = null)
+    {
+        if (latestState is not null)
+        {
+            _lastState = latestState;
+        }
+
+        if (progress is null)
+        {
+            ClearTemplateBuildProgress();
+            return;
+        }
+
+        _lastTemplateBuildProgress = progress;
+        _activeTemplateBuildOperationId = progress.OperationId;
+        if (!string.IsNullOrWhiteSpace(progress.TargetName))
+        {
+            _activeTemplateBuildName = progress.TargetName;
+            TemplateBuildTargetName = progress.TargetName;
+        }
+
+        TemplateBuildProgressStage = SandvisorLocalizer.FormatOrFallback(
+            progress.StageKey,
+            progress.StageArgs,
+            progress.Stage);
+        TemplateBuildProgressPercent = Math.Clamp(progress.PercentComplete, 0, 100);
+
+        List<(string? Key, IReadOnlyList<string>? Args, string Fallback, bool Completed)> desired = [];
+        HashSet<string> completedKeys = new(StringComparer.OrdinalIgnoreCase);
+
+        if (progress.CompletedSteps is { Count: > 0 } completedSteps)
+        {
+            for (int i = 0; i < completedSteps.Count; i++)
+            {
+                BuildStepProgress step = completedSteps[i];
+                if (!string.IsNullOrWhiteSpace(step.StepKey))
+                {
+                    completedKeys.Add(step.StepKey);
+                }
+
+                desired.Add((step.StepKey, step.Args, step.Label, true));
+            }
+        }
+
+        if (!progress.IsCompleted
+            && (!string.IsNullOrWhiteSpace(progress.StageKey) || !string.IsNullOrWhiteSpace(progress.Stage)))
+        {
+            bool alreadyCompleted = !string.IsNullOrWhiteSpace(progress.StageKey)
+                && completedKeys.Contains(progress.StageKey);
+            if (!alreadyCompleted)
+            {
+                desired.Add((progress.StageKey, progress.StageArgs, progress.Stage, false));
+            }
+        }
+
+        while (TemplateBuildSteps.Count > desired.Count)
+        {
+            TemplateBuildSteps.RemoveAt(TemplateBuildSteps.Count - 1);
+        }
+
+        for (int i = 0; i < desired.Count; i++)
+        {
+            (string? key, IReadOnlyList<string>? args, string fallback, bool completed) = desired[i];
+            if (i < TemplateBuildSteps.Count)
+            {
+                TemplateBuildSteps[i].Update(key, args, fallback, completed);
+            }
+            else
+            {
+                TemplateBuildSteps.Add(new OnboardingBuildStepItem(key, args, fallback, completed));
+            }
+        }
+
+        OnPropertyChanged(nameof(HasTemplateBuildSteps));
+        OnPropertyChanged(nameof(TemplateBuildProgressTitle));
         ActivityStatusChanged?.Invoke();
     }
 
@@ -462,6 +701,16 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             title = Loc.Instance.SidebarBusyBuildingImage;
             subtitle = $"{BuildProgressPercent}%";
             targetSection = NavigationSection.BaseImages;
+            return true;
+        }
+
+        if (IsTemplateBuilding)
+        {
+            title = Loc.Instance.SidebarBusyCreatingTemplate;
+            subtitle = !string.IsNullOrWhiteSpace(TemplateBuildTargetName)
+                ? $"{TemplateBuildTargetName}, {TemplateBuildProgressPercent}%"
+                : $"{TemplateBuildProgressPercent}%";
+            targetSection = NavigationSection.Templates;
             return true;
         }
 
@@ -548,6 +797,11 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             BuildSteps[i].RefreshLocalizedText();
         }
 
+        for (int i = 0; i < TemplateBuildSteps.Count; i++)
+        {
+            TemplateBuildSteps[i].RefreshLocalizedText();
+        }
+
         if (_lastBuildProgress is not null && IsBuilding)
         {
             BuildProgressStage = SandvisorLocalizer.FormatOrFallback(
@@ -556,6 +810,16 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
                 _lastBuildProgress.Stage);
         }
 
+        if (_lastTemplateBuildProgress is not null && IsTemplateBuilding)
+        {
+            TemplateBuildProgressStage = SandvisorLocalizer.FormatOrFallback(
+                _lastTemplateBuildProgress.StageKey,
+                _lastTemplateBuildProgress.StageArgs,
+                _lastTemplateBuildProgress.Stage);
+        }
+
+        OnPropertyChanged(nameof(TemplateBuildProgressTitle));
+        OnPropertyChanged(nameof(TemplateBuildCancelButtonText));
         OnPropertyChanged(nameof(NewTemplateButtonTooltip));
         OnPropertyChanged(nameof(NewTemplateNamePlaceholder));
         OnPropertyChanged(nameof(NewImageNamePlaceholder));
@@ -566,6 +830,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         _buildPollCts?.Cancel();
         _buildPollCts?.Dispose();
         _buildPollCts = null;
+        CancelTemplateBuildPolling();
     }
 
     // ---------- Tab Commands ----------
@@ -596,6 +861,11 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task CreateTemplateAsync()
     {
+        if (IsTemplateBuilding)
+        {
+            return;
+        }
+
         if (SelectedBaseImageForTemplate is null || SelectedBaseImageForTemplate.IsOutdated)
         {
             _showErrorDialog(Loc.Instance.LibraryBaseImageRequired);
@@ -624,8 +894,100 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         NewTemplateName = string.Empty;
         NewTemplateDescription = string.Empty;
         IsCreateTemplateOpen = false;
-        ShowToast(Loc.Instance.LibraryNewTemplate, Loc.FormatApp("Library.CreatedTemplateStatus", name));
+
+        if (response.TemplateBuildProgress is BuildProgressInfo progress)
+        {
+            string targetName = !string.IsNullOrWhiteSpace(progress.TargetName) ? progress.TargetName : name;
+            if (string.Equals(_completedTemplateBuildOperationId, progress.OperationId, StringComparison.Ordinal))
+            {
+                _completedTemplateBuildOperationId = null;
+            }
+
+            _activeTemplateBuildOperationId = progress.OperationId;
+            _activeTemplateBuildName = targetName;
+            TemplateBuildTargetName = targetName;
+            IsCancelingTemplateBuild = false;
+
+            if (!progress.IsCompleted)
+            {
+                IsTemplateBuilding = true;
+                ApplyTemplateBuildProgress(progress, response.State);
+                _ = PollTemplateBuildProgressAsync(progress.OperationId, targetName, initiatedByCreate: true);
+                return;
+            }
+
+            await HandleTemplateBuildCompletedAsync(
+                progress,
+                targetName,
+                response.State,
+                response.Template,
+                wasUserCanceled: false,
+                shouldRefreshState: true);
+            return;
+        }
+
+        string createdName = response.Template?.Name ?? name;
+        ShowToast(Loc.Instance.LibraryTabTemplates, Loc.FormatApp("Library.TemplateBuildReadyDraftToastFormat", createdName));
         await _refreshStateAsync();
+    }
+
+    [RelayCommand]
+    private async Task CancelTemplateBuildAsync()
+    {
+        if (!CanCancelTemplateBuild)
+        {
+            return;
+        }
+
+        IsCancelingTemplateBuild = true;
+        try
+        {
+            string? operationId = _activeTemplateBuildOperationId ?? _lastTemplateBuildProgress?.OperationId;
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.CancelTemplateBuild,
+                    Name: operationId));
+
+            if (!response.Success)
+            {
+                AppDiagnostics.Warning("Library", $"CancelTemplateBuild failed for op='{operationId}': {response.ErrorMessage}");
+                IsCancelingTemplateBuild = false;
+                ShowToast(
+                    Loc.Instance.LibraryTabTemplates,
+                    response.ErrorMessage ?? Loc.Instance.CommonError,
+                    ToastSeverity.Error);
+                return;
+            }
+
+            if (response.TemplateBuildProgress is BuildProgressInfo progress)
+            {
+                if (progress.IsCompleted)
+                {
+                    CancelTemplateBuildPolling();
+                    string fallbackName = !string.IsNullOrWhiteSpace(progress.TargetName)
+                        ? progress.TargetName
+                        : (_activeTemplateBuildName ?? TemplateBuildTargetName);
+                    await HandleTemplateBuildCompletedAsync(
+                        progress,
+                        fallbackName,
+                        response.State,
+                        response.Template,
+                        wasUserCanceled: true,
+                        shouldRefreshState: true);
+                }
+                else
+                {
+                    ApplyTemplateBuildProgress(progress, response.State);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Library", $"CancelTemplateBuild error: {ex.Message}", ex);
+            IsCancelingTemplateBuild = false;
+            ShowToast(Loc.Instance.LibraryTabTemplates, ex.Message, ToastSeverity.Error);
+        }
     }
 
     [RelayCommand]
@@ -1194,6 +1556,206 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
         OnPropertyChanged(nameof(HasBuildSteps));
         ActivityStatusChanged?.Invoke();
+    }
+
+    private async Task PollTemplateBuildProgressAsync(
+        string operationId,
+        string fallbackTargetName,
+        bool initiatedByCreate)
+    {
+        var cts = new CancellationTokenSource();
+        CancelTemplateBuildPolling();
+        _templateBuildPollCts = cts;
+        _templateBuildPollInitiatedByCreate = initiatedByCreate;
+        CancellationToken ct = cts.Token;
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(TemplateBuildPollInterval, ct);
+                IpcResponse pollResponse = await _backend.SendAsync(
+                    new IpcRequest(
+                        Guid.NewGuid().ToString("N"),
+                        IpcCommands.GetTemplateBuildProgress,
+                        Name: operationId),
+                    ct);
+
+                if (!pollResponse.Success)
+                {
+                    AppDiagnostics.Warning("Library", $"GetTemplateBuildProgress failed for op='{operationId}': {pollResponse.ErrorMessage}");
+                    ClearTemplateBuildProgress();
+                    ShowToast(
+                        Loc.Instance.LibraryTabTemplates,
+                        pollResponse.ErrorMessage ?? Loc.Instance.CommonError,
+                        ToastSeverity.Error);
+                    break;
+                }
+
+                if (pollResponse.TemplateBuildProgress is BuildProgressInfo progress)
+                {
+                    if (progress.IsCompleted)
+                    {
+                        await HandleTemplateBuildCompletedAsync(
+                            progress,
+                            fallbackTargetName,
+                            pollResponse.State,
+                            pollResponse.Template,
+                            wasUserCanceled: false,
+                            shouldRefreshState: true);
+                        break;
+                    }
+
+                    ApplyTemplateBuildProgress(progress, pollResponse.State);
+                }
+                else
+                {
+                    ClearTemplateBuildProgress();
+                    await _refreshStateAsync();
+                    break;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Library", $"PollTemplateBuildProgressAsync failed for op='{operationId}': {ex.Message}", ex);
+            if (!ct.IsCancellationRequested)
+            {
+                ClearTemplateBuildProgress();
+                ShowToast(Loc.Instance.LibraryTabTemplates, ex.Message, ToastSeverity.Error);
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_templateBuildPollCts, cts))
+            {
+                _templateBuildPollCts = null;
+                _templateBuildPollInitiatedByCreate = false;
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    private async Task HandleTemplateBuildCompletedAsync(
+        BuildProgressInfo progress,
+        string fallbackTargetName,
+        SandvisorStateDocument? latestState,
+        SoftwareTemplateRecord? createdTemplate,
+        bool wasUserCanceled = false,
+        bool shouldRefreshState = true)
+    {
+        bool alreadyHandled = !string.IsNullOrWhiteSpace(progress.OperationId)
+            && string.Equals(_completedTemplateBuildOperationId, progress.OperationId, StringComparison.Ordinal);
+        if (!string.IsNullOrWhiteSpace(progress.OperationId))
+        {
+            _completedTemplateBuildOperationId = progress.OperationId;
+        }
+
+        bool isCanceled = wasUserCanceled
+            || IsCancelingTemplateBuild
+            || string.Equals(progress.StageKey, "BuildStep.TemplateCanceled", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(progress.StageKey, "BuildStep.Canceled", StringComparison.OrdinalIgnoreCase);
+
+        string displayName = createdTemplate?.Name
+            ?? (!string.IsNullOrWhiteSpace(progress.TargetName) ? progress.TargetName : fallbackTargetName);
+
+        ClearTemplateBuildProgress();
+
+        if (alreadyHandled)
+        {
+            return;
+        }
+
+        if (isCanceled)
+        {
+            AppDiagnostics.Info("Library", $"Template build op='{progress.OperationId}' canceled.");
+            ShowToast(Loc.Instance.LibraryTabTemplates, Loc.Instance.LibraryTemplateBuildCanceledToast);
+            if (shouldRefreshState)
+            {
+                await _refreshStateAsync();
+            }
+
+            return;
+        }
+
+        bool isFailedStage = string.Equals(progress.StageKey, "BuildStep.TemplateFailed", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(progress.StageKey, "BuildStep.Failed", StringComparison.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(progress.ErrorMessage) || isFailedStage)
+        {
+            string errorText = !string.IsNullOrWhiteSpace(progress.ErrorMessage)
+                ? progress.ErrorMessage
+                : SandvisorLocalizer.FormatOrFallback(progress.StageKey, progress.StageArgs, progress.Stage);
+            if (string.IsNullOrWhiteSpace(errorText))
+            {
+                errorText = Loc.Instance.CommonError;
+            }
+
+            AppDiagnostics.Error("Library", $"Template build op='{progress.OperationId}' failed: {errorText}");
+            string toastTitle = !string.IsNullOrWhiteSpace(displayName)
+                ? displayName
+                : Loc.Instance.LibraryTabTemplates;
+            ShowToast(toastTitle, errorText, ToastSeverity.Error);
+            if (shouldRefreshState)
+            {
+                await _refreshStateAsync();
+            }
+
+            return;
+        }
+
+        AppDiagnostics.Debug("Library", $"Template build op='{progress.OperationId}' completed for '{displayName}'.");
+        string toastBody = !string.IsNullOrWhiteSpace(displayName)
+            ? Loc.FormatApp("Library.TemplateBuildReadyDraftToastFormat", displayName)
+            : Loc.Instance.LibraryTemplateBuildReadyFallback;
+        ShowToast(Loc.Instance.LibraryTabTemplates, toastBody);
+
+        if (latestState is not null)
+        {
+            _lastState = latestState;
+        }
+
+        if (shouldRefreshState)
+        {
+            await _refreshStateAsync();
+        }
+    }
+
+    private void ClearTemplateBuildProgress()
+    {
+        _lastTemplateBuildProgress = null;
+        _activeTemplateBuildOperationId = null;
+        _activeTemplateBuildName = null;
+        IsCancelingTemplateBuild = false;
+        IsTemplateBuilding = false;
+        TemplateBuildTargetName = string.Empty;
+        TemplateBuildProgressStage = string.Empty;
+        TemplateBuildProgressPercent = 0;
+        TemplateBuildSteps.Clear();
+        OnPropertyChanged(nameof(HasTemplateBuildSteps));
+        OnPropertyChanged(nameof(TemplateBuildProgressTitle));
+        ActivityStatusChanged?.Invoke();
+    }
+
+    private void CancelTemplateBuildPolling()
+    {
+        CancellationTokenSource? cts = _templateBuildPollCts;
+        _templateBuildPollCts = null;
+        _templateBuildPollInitiatedByCreate = false;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
     }
 
     private void ShowToast(string title, string body, ToastSeverity severity = ToastSeverity.Info)

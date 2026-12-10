@@ -43,6 +43,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         private SandvisorStateDocument _state;
         private readonly List<RunningSandboxInfo> _running = [];
         private readonly Dictionary<string, SandboxTelemetrySnapshot> _telemetryBySandboxId = new(StringComparer.OrdinalIgnoreCase);
+        private CreateTemplateRequest? _pendingAsyncTemplateRequest;
 
         public event Action<bool>? ConnectionStateChanged;
 
@@ -82,13 +83,22 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
         public Queue<BuildProgressInfo> BuildProgressSequence { get; } = new();
 
+        public Queue<BuildProgressInfo> TemplateBuildProgressSequence { get; } = new();
+
         public List<IpcRequest> SentRequests { get; } = [];
+
+        public SandvisorStateDocument CurrentState => _state;
 
         public IReadOnlyList<SandboxProfile> PersistedSandboxes => _state.Sandboxes;
 
         public IReadOnlyList<RunningSandboxInfo> RunningSandboxes => _running;
 
         public Func<IpcRequest, CancellationToken, Task<IpcResponse?>>? CustomHandler { get; set; }
+
+        public void UpdateState(Func<SandvisorStateDocument, SandvisorStateDocument> updater)
+        {
+            _state = updater(_state);
+        }
 
         public async Task<IReadOnlyList<HostVpnAdapterInfo>> EnumerateHostVpnAdaptersAsync(
             CancellationToken cancellationToken = default)
@@ -201,6 +211,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
                 IpcCommands.CreateTemplate when request.CreateTemplate is not null => HandleCreateTemplate(request),
 
+                IpcCommands.GetTemplateBuildProgress => HandleGetTemplateBuildProgress(request),
+
+                IpcCommands.CancelTemplateBuild => HandleCancelTemplateBuild(request),
+
                 IpcCommands.CloneTemplate when !string.IsNullOrWhiteSpace(request.TemplateId) => HandleCloneTemplate(request),
 
                 IpcCommands.StartTemplateMaintenance when !string.IsNullOrWhiteSpace(request.TemplateId) => HandleStartTemplateMaintenance(request),
@@ -239,6 +253,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         private IpcResponse HandleGetStatus(IpcRequest request)
         {
             bool hasCompatibleBaseImage = GuestEnvironmentCompatibility.HasAnyCompatibleBaseImage(_state);
+            bool standbyEligible = hasCompatibleBaseImage
+                && !GuestEnvironmentCompatibility.HasOutdatedTemplatesWithoutCompatible(_state);
             return new IpcResponse(
                 request.RequestId,
                 Success: true,
@@ -246,11 +262,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 RunningSandboxes: [.. _running],
                 StandbyStatus: new WarmStandbyStatus(
                     Enabled: _state.Settings.EnableWarmStandby,
-                    Ready: hasCompatibleBaseImage,
+                    Ready: standbyEligible,
                     TemplateId: _state.Settings.DefaultTemplateId,
                     TemplateName: "Clean System",
-                    ComputeSystemId: hasCompatibleBaseImage ? "standby-test" : null,
-                    EstimatedMemoryMb: hasCompatibleBaseImage ? 128 : 0),
+                    ComputeSystemId: standbyEligible ? "standby-test" : null,
+                    EstimatedMemoryMb: standbyEligible ? 128 : 0),
                 HostGpus:
                 [
                     new HostGpuDeviceInfo("NVIDIA GeForce RTX 4080", @"\\?\PCI#VEN_10DE", null),
@@ -1686,6 +1702,84 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         private IpcResponse HandleCreateTemplate(IpcRequest request)
         {
             CreateTemplateRequest req = request.CreateTemplate!;
+            if (TemplateBuildProgressSequence.Count > 0)
+            {
+                BuildProgressInfo progress = TemplateBuildProgressSequence.Dequeue();
+                if (progress.IsCompleted && string.IsNullOrWhiteSpace(progress.ErrorMessage))
+                {
+                    SoftwareTemplateRecord completedTemplate = AppendCreatedTemplate(req);
+                    _pendingAsyncTemplateRequest = null;
+                    return new IpcResponse(
+                        request.RequestId,
+                        Success: true,
+                        State: _state,
+                        Template: completedTemplate,
+                        TemplateBuildProgress: progress);
+                }
+
+                _pendingAsyncTemplateRequest = req;
+                return new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    State: _state,
+                    TemplateBuildProgress: progress);
+            }
+
+            SoftwareTemplateRecord created = AppendCreatedTemplate(req);
+            return new IpcResponse(request.RequestId, Success: true, State: _state, Template: created);
+        }
+
+        private IpcResponse HandleGetTemplateBuildProgress(IpcRequest request)
+        {
+            BuildProgressInfo progress = TemplateBuildProgressSequence.Count > 0
+                ? TemplateBuildProgressSequence.Dequeue()
+                : new BuildProgressInfo(
+                    OperationId: request.Name ?? "op-tpl-1",
+                    Stage: "Template is ready",
+                    PercentComplete: 100,
+                    IsCompleted: true,
+                    StageKey: "TemplateStep.Ready",
+                    TargetName: _pendingAsyncTemplateRequest?.Name);
+
+            SoftwareTemplateRecord? created = null;
+            if (progress.IsCompleted
+                && string.IsNullOrWhiteSpace(progress.ErrorMessage)
+                && !string.Equals(progress.StageKey, "BuildStep.Canceled", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(progress.StageKey, "BuildStep.TemplateCanceled", StringComparison.OrdinalIgnoreCase)
+                && _pendingAsyncTemplateRequest is not null)
+            {
+                created = AppendCreatedTemplate(_pendingAsyncTemplateRequest);
+                _pendingAsyncTemplateRequest = null;
+            }
+
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                State: _state,
+                Template: created,
+                TemplateBuildProgress: progress);
+        }
+
+        private IpcResponse HandleCancelTemplateBuild(IpcRequest request)
+        {
+            string? targetName = _pendingAsyncTemplateRequest?.Name;
+            _pendingAsyncTemplateRequest = null;
+            TemplateBuildProgressSequence.Clear();
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                State: _state,
+                TemplateBuildProgress: new BuildProgressInfo(
+                    OperationId: request.Name ?? "op-tpl-cancel",
+                    Stage: "Base image build was canceled",
+                    PercentComplete: 0,
+                    IsCompleted: true,
+                    StageKey: "BuildStep.Canceled",
+                    TargetName: targetName));
+        }
+
+        private SoftwareTemplateRecord AppendCreatedTemplate(CreateTemplateRequest req)
+        {
             DateTimeOffset now = DateTimeOffset.UtcNow;
             var created = new SoftwareTemplateRecord(
                 Id: $"tpl-{Guid.NewGuid().ToString("N")[..8]}",
@@ -1696,11 +1790,12 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 InstalledSoftware: [],
                 IsSealedReadOnly: false,
                 CreatedAtUtc: now,
-                UpdatedAtUtc: now);
+                UpdatedAtUtc: now,
+                TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
 
             List<SoftwareTemplateRecord> updated = [.. _state.Templates, created];
             _state = _state with { Templates = updated };
-            return new IpcResponse(request.RequestId, Success: true, State: _state, Template: created);
+            return created;
         }
 
         private IpcResponse HandleCloneTemplate(IpcRequest request)
@@ -1722,7 +1817,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 InstalledSoftware: [.. source.InstalledSoftware],
                 IsSealedReadOnly: false,
                 CreatedAtUtc: now,
-                UpdatedAtUtc: now);
+                UpdatedAtUtc: now,
+                TemplateEnvironmentVersion: source.TemplateEnvironmentVersion);
 
             _state = _state with { Templates = [.. _state.Templates, cloned] };
             return new IpcResponse(request.RequestId, Success: true, State: _state, Template: cloned);
@@ -1777,7 +1873,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 GuestUsername: SandvisorConstants.DefaultGuestUsername,
                 ProtectedPasswordBase64: string.Empty,
                 CreatedAtUtc: now,
-                GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentGuestEnvironmentVersion);
+                GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
 
             List<SoftwareTemplateRecord> nextTemplates = [.. _state.Templates];
             string? nextDefaultTemplateId = _state.Settings.DefaultTemplateId;
@@ -1793,7 +1889,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                     InstalledSoftware: [],
                     IsSealedReadOnly: true,
                     CreatedAtUtc: now,
-                    UpdatedAtUtc: now);
+                    UpdatedAtUtc: now,
+                    TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
 
                 if (!nextTemplates.Any(t => string.Equals(t.Id, CleanTemplateId, StringComparison.OrdinalIgnoreCase)))
                 {
@@ -2822,7 +2919,32 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(viewModel.Onboarding.IsSeg3Active);
             CaptureIfRequested(window, Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS"), "onboarding-step3.png");
 
-            // Step 3: Create custom template inline and advance to Step 4 (Ready).
+            // Step 3: Create custom template inline (async progress polling) and advance to Step 4 (Ready).
+            backend.TemplateBuildProgressSequence.Enqueue(new BuildProgressInfo(
+                OperationId: "op-ob-tpl-1",
+                Stage: "Staging sandbox guest components",
+                PercentComplete: 55,
+                IsCompleted: false,
+                StageKey: "TemplateStep.StagingGuest",
+                CompletedSteps:
+                [
+                    new BuildStepProgress("TemplateStep.CreatingDiskDone", "Created template disk"),
+                ],
+                TargetName: "Office Review"));
+            backend.TemplateBuildProgressSequence.Enqueue(new BuildProgressInfo(
+                OperationId: "op-ob-tpl-1",
+                Stage: "Template is ready",
+                PercentComplete: 100,
+                IsCompleted: true,
+                StageKey: "TemplateStep.Ready",
+                CompletedSteps:
+                [
+                    new BuildStepProgress("TemplateStep.CreatingDiskDone", "Created template disk"),
+                    new BuildStepProgress("TemplateStep.StagingGuestDone", "Staged sandbox guest components"),
+                    new BuildStepProgress("TemplateStep.SpecializingWindowsDone", "Completed first-boot Windows setup"),
+                ],
+                TargetName: "Office Review"));
+
             viewModel.Onboarding.SelectCustomTemplateChoiceCommand.Execute(null);
             viewModel.Onboarding.CustomTemplateName = "Office Review";
             viewModel.Onboarding.CustomTemplateDescription = "PDF & Office tools";
@@ -2832,6 +2954,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal(OnboardingStep.Ready, viewModel.Onboarding.CurrentStep);
             Assert.Equal("Office Review", viewModel.Onboarding.SummaryDefaultTemplateName);
             Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.CreateTemplate && r.CreateTemplate?.Name == "Office Review");
+            Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.GetTemplateBuildProgress && r.Name == "op-ob-tpl-1");
 
             // Step 4 -> Finish seamlessly switches to Home (Target: New) and persists OnboardingCompleted = true.
             await viewModel.Onboarding.FinishOnboardingCommand.ExecuteAsync(null);
@@ -2926,7 +3049,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             InstalledSoftware: [],
             IsSealedReadOnly: false,
             CreatedAtUtc: now,
-            UpdatedAtUtc: now);
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
 
         SoftwareTemplateRecord devTemplate = baseSeed.Templates[1];
         SandvisorStateDocument state = baseSeed with
@@ -3269,7 +3393,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             InstalledSoftware: [],
             IsSealedReadOnly: false,
             CreatedAtUtc: now,
-            UpdatedAtUtc: now);
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
 
         SandvisorStateDocument state = baseSeed with
         {
@@ -7984,7 +8109,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             GuestUsername: SandvisorConstants.DefaultGuestUsername,
             ProtectedPasswordBase64: string.Empty,
             CreatedAtUtc: now,
-            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentGuestEnvironmentVersion);
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
 
         var outdatedBaseImage = new BaseImageRecord(
             Id: "base-win11-v1",
@@ -7996,7 +8121,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             GuestUsername: SandvisorConstants.DefaultGuestUsername,
             ProtectedPasswordBase64: string.Empty,
             CreatedAtUtc: now.AddDays(-14),
-            GuestEnvironmentVersion: GuestEnvironmentCompatibility.LegacyGuestEnvironmentVersion);
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.LegacyBaseImageFormatVersion);
 
         var compatTemplate = new SoftwareTemplateRecord(
             Id: "tpl-v2-dev",
@@ -8007,7 +8132,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             InstalledSoftware: ["Git", "VS Code"],
             IsSealedReadOnly: true,
             CreatedAtUtc: now,
-            UpdatedAtUtc: now);
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
 
         var outdatedTemplate = new SoftwareTemplateRecord(
             Id: "tpl-v1-legacy",
@@ -8018,7 +8144,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             InstalledSoftware: ["LibreOffice"],
             IsSealedReadOnly: true,
             CreatedAtUtc: now.AddDays(-13),
-            UpdatedAtUtc: now.AddDays(-13));
+            UpdatedAtUtc: now.AddDays(-13),
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.LegacyTemplateEnvironmentVersion);
 
         var compatSandbox = new SandboxProfile(
             Id: "sbx-v2-lab",
@@ -8348,7 +8475,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             GuestUsername: SandvisorConstants.DefaultGuestUsername,
             ProtectedPasswordBase64: string.Empty,
             CreatedAtUtc: now.AddDays(-20),
-            GuestEnvironmentVersion: GuestEnvironmentCompatibility.LegacyGuestEnvironmentVersion);
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.LegacyBaseImageFormatVersion);
 
         var outdatedTemplate = new SoftwareTemplateRecord(
             Id: "tpl-v1-only",
@@ -8359,7 +8486,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             InstalledSoftware: [],
             IsSealedReadOnly: true,
             CreatedAtUtc: now.AddDays(-20),
-            UpdatedAtUtc: now.AddDays(-20));
+            UpdatedAtUtc: now.AddDays(-20),
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.LegacyTemplateEnvironmentVersion);
 
         var outdatedSandbox = new SandboxProfile(
             Id: "sbx-v1-only",
@@ -8407,8 +8535,12 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(viewModel.IsWorkspaceVisible);
 
             // Home composer shows the centered outdated overlay and disables composer controls.
+            Assert.True(viewModel.HasAllBaseImagesOutdated);
+            Assert.False(viewModel.HasAllTemplatesOutdated);
+            Assert.True(viewModel.IsHomeComposerLockedOutdated);
             Assert.True(viewModel.ShowHomeOutdatedComposerOverlay);
             Assert.False(viewModel.IsHomeComposerEnabled);
+            Assert.Equal("Import a Windows 11 ISO and remove outdated images.", viewModel.HomeOutdatedOverlaySubtitle);
             HomeView homeView = FindSingleDescendant<HomeView>(window);
             Border? outdatedOverlay = homeView.FindControl<Border>("HomeOutdatedComposerOverlay");
             Assert.NotNull(outdatedOverlay);
@@ -8417,8 +8549,26 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
             CaptureIfRequested(window, captureDir, "outdated-home-all-light.png");
             viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            viewModel.Notifications.Clear();
             CaptureIfRequested(window, captureDir, "outdated-home-all-dark.png");
             viewModel.Settings.SetThemeLightCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            viewModel.Notifications.Clear();
+            PumpUi(window);
+
+            // Live language switch updates Home outdated overlay copy cleanly.
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+            Assert.Equal("请重新导入 Windows ISO 并清理旧镜像。", viewModel.HomeOutdatedOverlaySubtitle);
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+            Assert.Equal("Import a Windows 11 ISO and remove outdated images.", viewModel.HomeOutdatedOverlaySubtitle);
+
+            viewModel.NavigateFromHomeOutdatedOverlayCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.BaseImages, viewModel.CurrentSection);
+            viewModel.NavigateHomeCommand.Execute(null);
             PumpUi(window);
 
             // Sidebar bottom status displays warning dot + clickable jump target to Base Images.
@@ -8446,6 +8596,692 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
             Assert.False(viewModel.Library.IsCreateTemplateOpen);
             Assert.False(viewModel.IsWizardOpen);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task AsyncTemplateCreationShowsProgressCardSidebarJumpCancelAndCompletionFlow()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        var baseImage = new BaseImageRecord(
+            Id: "base-win11-v2-async",
+            Name: "Windows 11 Pro (26300)",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: @"C:\ProgramData\Sandvisor\base-images\base-win11-v2-async.vhdx",
+            VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+            FileSizeBytes: 15L * 1024 * 1024 * 1024,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: now,
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
+
+        var sealedTemplate = new SoftwareTemplateRecord(
+            Id: CleanTemplateId,
+            Name: "Default Template",
+            Description: "Clean Windows 11 Pro base layer",
+            BaseImageId: baseImage.Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-clean-system.vhdx",
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+
+        var existingDraft = new SoftwareTemplateRecord(
+            Id: "tpl-draft-office",
+            Name: "Office Review",
+            Description: "Draft software template",
+            BaseImageId: baseImage.Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-draft-office.vhdx",
+            InstalledSoftware: ["LibreOffice"],
+            IsSealedReadOnly: false,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+
+        var initialState = new SandvisorStateDocument(
+            SchemaVersion: 1,
+            Settings: new SandvisorGlobalSettings(
+                DataRootPath: SandvisorConstants.DefaultDataRoot,
+                EnableWarmStandby: true,
+                DefaultTemplateId: sealedTemplate.Id,
+                UiLanguage: SandvisorLocalizer.EnglishLanguageCode,
+                UiTheme: "light",
+                OnboardingCompleted: true),
+            BaseImages: [baseImage],
+            Templates: [sealedTemplate, existingDraft],
+            Sandboxes: []);
+
+        var cancelPollGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completePollGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int createCallCount = 0;
+        int completePollCount = 0;
+
+        var backend = new RecordingBackendClient(initialState);
+        backend.CustomHandler = async (request, ct) =>
+        {
+            if (request.Command == IpcCommands.CreateTemplate && request.CreateTemplate is not null)
+            {
+                createCallCount++;
+                string targetName = request.CreateTemplate.Name;
+                if (createCallCount == 1)
+                {
+                    return new IpcResponse(
+                        request.RequestId,
+                        Success: true,
+                        State: backend.CurrentState,
+                        TemplateBuildProgress: new BuildProgressInfo(
+                            OperationId: "op-tpl-cancel-1",
+                            Stage: "Completing first-boot Windows setup (this may take a few minutes)",
+                            PercentComplete: 45,
+                            IsCompleted: false,
+                            StageKey: "TemplateStep.SpecializingWindows",
+                            CompletedSteps:
+                            [
+                                new BuildStepProgress("TemplateStep.CreatingDiskDone", "Created template disk"),
+                                new BuildStepProgress("TemplateStep.StagingGuestDone", "Staged sandbox guest components"),
+                            ],
+                            TargetName: targetName));
+                }
+
+                return new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    State: backend.CurrentState,
+                    TemplateBuildProgress: new BuildProgressInfo(
+                        OperationId: "op-tpl-complete-2",
+                        Stage: "Staging sandbox guest components",
+                        PercentComplete: 35,
+                        IsCompleted: false,
+                        StageKey: "TemplateStep.StagingGuest",
+                        CompletedSteps:
+                        [
+                            new BuildStepProgress("TemplateStep.CreatingDiskDone", "Created template disk"),
+                        ],
+                        TargetName: targetName));
+            }
+
+            if (request.Command == IpcCommands.GetTemplateBuildProgress)
+            {
+                if (string.Equals(request.Name, "op-tpl-cancel-1", StringComparison.Ordinal))
+                {
+                    await cancelPollGate.Task.WaitAsync(ct);
+                    return new IpcResponse(
+                        request.RequestId,
+                        Success: true,
+                        State: backend.CurrentState,
+                        TemplateBuildProgress: new BuildProgressInfo(
+                            OperationId: "op-tpl-cancel-1",
+                            Stage: "Completing first-boot Windows setup (this may take a few minutes)",
+                            PercentComplete: 45,
+                            IsCompleted: false,
+                            StageKey: "TemplateStep.SpecializingWindows",
+                            CompletedSteps:
+                            [
+                                new BuildStepProgress("TemplateStep.CreatingDiskDone", "Created template disk"),
+                                new BuildStepProgress("TemplateStep.StagingGuestDone", "Staged sandbox guest components"),
+                            ],
+                            TargetName: "Dev Toolchain"));
+                }
+
+                if (string.Equals(request.Name, "op-tpl-complete-2", StringComparison.Ordinal))
+                {
+                    completePollCount++;
+                    if (completePollCount == 1)
+                    {
+                        return new IpcResponse(
+                            request.RequestId,
+                            Success: true,
+                            State: backend.CurrentState,
+                            TemplateBuildProgress: new BuildProgressInfo(
+                                OperationId: "op-tpl-complete-2",
+                                Stage: "Completing first-boot Windows setup (this may take a few minutes)",
+                                PercentComplete: 75,
+                                IsCompleted: false,
+                                StageKey: "TemplateStep.SpecializingWindows",
+                                CompletedSteps:
+                                [
+                                    new BuildStepProgress("TemplateStep.CreatingDiskDone", "Created template disk"),
+                                    new BuildStepProgress("TemplateStep.StagingGuestDone", "Staged sandbox guest components"),
+                                ],
+                                TargetName: "Dev Toolchain"));
+                    }
+
+                    await completePollGate.Task.WaitAsync(ct);
+
+                    DateTimeOffset createdAt = DateTimeOffset.UtcNow;
+                    var createdDraft = new SoftwareTemplateRecord(
+                        Id: "tpl-dev-created",
+                        Name: "Dev Toolchain",
+                        Description: "Git and VS Code",
+                        BaseImageId: baseImage.Id,
+                        VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-dev-created.vhdx",
+                        InstalledSoftware: [],
+                        IsSealedReadOnly: false,
+                        CreatedAtUtc: createdAt,
+                        UpdatedAtUtc: createdAt,
+                        TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+
+                    backend.UpdateState(s => s.Templates.Any(t => string.Equals(t.Id, createdDraft.Id, StringComparison.OrdinalIgnoreCase))
+                        ? s
+                        : s with { Templates = [.. s.Templates, createdDraft] });
+
+                    return new IpcResponse(
+                        request.RequestId,
+                        Success: true,
+                        State: backend.CurrentState,
+                        Template: createdDraft,
+                        TemplateBuildProgress: new BuildProgressInfo(
+                            OperationId: "op-tpl-complete-2",
+                            Stage: "Template is ready",
+                            PercentComplete: 100,
+                            IsCompleted: true,
+                            StageKey: "TemplateStep.Ready",
+                            CompletedSteps:
+                            [
+                                new BuildStepProgress("TemplateStep.CreatingDiskDone", "Created template disk"),
+                                new BuildStepProgress("TemplateStep.StagingGuestDone", "Staged sandbox guest components"),
+                                new BuildStepProgress("TemplateStep.SpecializingWindowsDone", "Completed first-boot Windows setup"),
+                            ],
+                            TargetName: createdDraft.Name,
+                            TargetId: createdDraft.Id));
+                }
+            }
+
+            if (request.Command == IpcCommands.CancelTemplateBuild)
+            {
+                return new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    State: backend.CurrentState,
+                    TemplateBuildProgress: new BuildProgressInfo(
+                        OperationId: request.Name ?? "op-tpl-cancel-1",
+                        Stage: "Base image build was canceled",
+                        PercentComplete: 0,
+                        IsCompleted: true,
+                        StageKey: "BuildStep.Canceled",
+                        TargetName: "Dev Toolchain"));
+            }
+
+            return null;
+        };
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Library.TemplateBuildPollInterval = TimeSpan.FromMilliseconds(20);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateTemplatesCommand.Execute(null);
+            PumpUi(window);
+
+            // 1. Open Create Template modal and submit async build -> modal closes immediately, progress card appears.
+            viewModel.Library.ToggleCreateTemplatePanelCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Library.IsCreateTemplateOpen);
+
+            viewModel.Library.NewTemplateName = "Dev Toolchain";
+            viewModel.Library.NewTemplateDescription = "Git and VS Code";
+            await viewModel.Library.CreateTemplateCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.False(viewModel.Library.IsCreateTemplateOpen);
+            Assert.True(viewModel.Library.HasTemplateBuildProgress);
+            Assert.True(viewModel.Library.IsTemplateBuilding);
+            Assert.False(viewModel.Library.CanCreateTemplate);
+            Assert.True(viewModel.Library.CanCancelTemplateBuild);
+            Assert.Equal(45, viewModel.Library.TemplateBuildProgressPercent);
+            Assert.True(viewModel.Library.HasTemplateBuildSteps);
+            Assert.Equal(3, viewModel.Library.TemplateBuildSteps.Count);
+            Assert.True(viewModel.Library.TemplateBuildSteps[0].IsCompleted);
+            Assert.True(viewModel.Library.TemplateBuildSteps[1].IsCompleted);
+            Assert.True(viewModel.Library.TemplateBuildSteps[2].IsActive);
+            Assert.Equal("Creating template \"Dev Toolchain\"", viewModel.Library.TemplateBuildProgressTitle);
+
+            TemplatesView templatesView = FindSingleDescendant<TemplatesView>(window);
+            Border? progressCard = templatesView.FindControl<Border>("TemplateBuildProgressCard");
+            Button? newTemplateButton = templatesView.FindControl<Button>("NewTemplateButton");
+            Button? cancelButton = templatesView.FindControl<Button>("CancelTemplateBuildButton");
+            Assert.NotNull(progressCard);
+            Assert.NotNull(newTemplateButton);
+            Assert.NotNull(cancelButton);
+            Assert.True(progressCard.IsEffectivelyVisible);
+            Assert.False(newTemplateButton.IsEnabled);
+            Assert.True(cancelButton.IsEffectivelyVisible);
+            Assert.True(cancelButton.IsEnabled);
+
+            // Capture visual proof screenshots (Light + Dark) of Templates with active progress card + Draft/Sealed rows.
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, captureDir, "template-build-progress-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, captureDir, "template-build-progress-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            viewModel.Notifications.Clear();
+            PumpUi(window);
+
+            // 2. Sidebar bottom status displays pulsing blue "Creating template…" and jumps directly to Templates.
+            Assert.True(viewModel.IsSidebarStatusBusy);
+            Assert.True(viewModel.IsStandbyDotBlue);
+            Assert.False(viewModel.IsStandbyDotWarn);
+            Assert.True(viewModel.HasSidebarJumpTarget);
+            Assert.Equal("Creating template…", viewModel.StandbyStatusText);
+
+            Button? sidebarStatusButton = window.FindControl<Button>("SidebarStatusButton");
+            Assert.NotNull(sidebarStatusButton);
+            Assert.True(sidebarStatusButton.IsEffectivelyVisible);
+            Assert.Contains(
+                sidebarStatusButton.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>(),
+                static e => e.IsEffectivelyVisible && e.Classes.Contains("StatusPulseRing"));
+            Assert.Contains(
+                sidebarStatusButton.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>(),
+                static e => e.IsEffectivelyVisible && e.Classes.Contains("StatusDot") && e.Classes.Contains("Blue"));
+
+            // Live language switch updates TemplateBuildProgressTitle, step checklist, and sidebar status cleanly.
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+            Assert.Equal("正在创建模板“Dev Toolchain”", viewModel.Library.TemplateBuildProgressTitle);
+            Assert.Equal("正在创建模板…", viewModel.StandbyStatusText);
+            Assert.Equal("已创建模板磁盘", viewModel.Library.TemplateBuildSteps[0].DisplayText);
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+            Assert.Equal("Creating template \"Dev Toolchain\"", viewModel.Library.TemplateBuildProgressTitle);
+            Assert.Equal("Creating template…", viewModel.StandbyStatusText);
+
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.Home, viewModel.CurrentSection);
+            viewModel.JumpToActiveSidebarOperationCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.Templates, viewModel.CurrentSection);
+
+            // 3. Cancel active build -> sends CancelTemplateBuild IPC, dismisses card, restores creation gate.
+            viewModel.Notifications.Clear();
+            await viewModel.Library.CancelTemplateBuildCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.Contains(
+                backend.SentRequests,
+                r => r.Command == IpcCommands.CancelTemplateBuild && r.Name == "op-tpl-cancel-1");
+            Assert.False(viewModel.Library.IsTemplateBuilding);
+            Assert.False(viewModel.Library.HasTemplateBuildProgress);
+            Assert.False(progressCard.IsEffectivelyVisible);
+            Assert.True(viewModel.Library.CanCreateTemplate);
+            Assert.True(newTemplateButton.IsEnabled);
+            Assert.DoesNotContain(
+                viewModel.Library.Templates,
+                t => string.Equals(t.Name, "Dev Toolchain", StringComparison.Ordinal));
+            Assert.Contains(
+                viewModel.Notifications,
+                n => !n.IsError && string.Equals(n.Body, Loc.Instance.LibraryTemplateBuildCanceledToast, StringComparison.Ordinal));
+
+            // 4. Start second async build -> polls progress (35% -> 75% -> 100% completed), dismisses card, adds Draft row.
+            viewModel.Notifications.Clear();
+            viewModel.Library.ToggleCreateTemplatePanelCommand.Execute(null);
+            viewModel.Library.NewTemplateName = "Dev Toolchain";
+            viewModel.Library.NewTemplateDescription = "Git and VS Code";
+            await viewModel.Library.CreateTemplateCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.False(viewModel.Library.IsCreateTemplateOpen);
+            Assert.True(viewModel.Library.IsTemplateBuilding);
+            Assert.Equal(35, viewModel.Library.TemplateBuildProgressPercent);
+
+            DateTime pollDeadline = DateTime.UtcNow.AddSeconds(3);
+            while (viewModel.Library.TemplateBuildProgressPercent < 75 && DateTime.UtcNow < pollDeadline)
+            {
+                await Task.Delay(15);
+                PumpUi(window);
+            }
+
+            Assert.Equal(75, viewModel.Library.TemplateBuildProgressPercent);
+            Assert.Contains(
+                backend.SentRequests,
+                r => r.Command == IpcCommands.GetTemplateBuildProgress && r.Name == "op-tpl-complete-2");
+
+            completePollGate.TrySetResult(true);
+            DateTime completeDeadline = DateTime.UtcNow.AddSeconds(3);
+            while ((viewModel.Library.IsTemplateBuilding
+                    || viewModel.Library.Templates.All(t => !string.Equals(t.Id, "tpl-dev-created", StringComparison.OrdinalIgnoreCase)))
+                && DateTime.UtcNow < completeDeadline)
+            {
+                await Task.Delay(15);
+                PumpUi(window);
+            }
+
+            PumpUi(window);
+
+            Assert.False(viewModel.Library.IsTemplateBuilding);
+            Assert.False(viewModel.Library.HasTemplateBuildProgress);
+            Assert.False(progressCard.IsEffectivelyVisible);
+            Assert.True(viewModel.Library.CanCreateTemplate);
+            Assert.True(newTemplateButton.IsEnabled);
+
+            TemplateItemViewModel createdRow = Assert.Single(
+                viewModel.Library.Templates,
+                t => string.Equals(t.Id, "tpl-dev-created", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal("Dev Toolchain", createdRow.Name);
+            Assert.False(createdRow.IsSealedReadOnly);
+            Assert.True(createdRow.IsDraft);
+            Assert.False(createdRow.IsOutdated);
+            Assert.True(createdRow.CanEdit);
+            Assert.True(createdRow.CanSeal);
+            Assert.True(createdRow.CanDelete);
+            Assert.Contains(
+                viewModel.Notifications,
+                n => !n.IsError
+                    && string.Equals(
+                        n.Body,
+                        Loc.FormatApp("Library.TemplateBuildReadyDraftToastFormat", "Dev Toolchain"),
+                        StringComparison.Ordinal));
+        }
+        finally
+        {
+            cancelPollGate.TrySetCanceled();
+            completePollGate.TrySetCanceled();
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task TemplateOnlyOutdatedLocksHomeWithCrispCopyPromotesNewTemplateCtaAndKeepsBaseImageAndInspectorNormal()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        var compatBaseImage = new BaseImageRecord(
+            Id: "base-win11-v2-compat",
+            Name: "Windows 11 Pro (26300)",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: @"C:\ProgramData\Sandvisor\base-images\base-win11-v2-compat.vhdx",
+            VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+            FileSizeBytes: 15L * 1024 * 1024 * 1024,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: now.AddDays(-10),
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
+
+        var outdatedTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-v1-on-v2-base",
+            Name: "Legacy Office Template",
+            Description: "Outdated v1 template on compatible v2 base image",
+            BaseImageId: compatBaseImage.Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-v1-on-v2-base.vhdx",
+            InstalledSoftware: ["LibreOffice"],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now.AddDays(-9),
+            UpdatedAtUtc: now.AddDays(-9),
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.LegacyTemplateEnvironmentVersion);
+
+        var outdatedSandbox = new SandboxProfile(
+            Id: "sbx-v1-tpl-outdated",
+            Name: "Legacy Review Lab",
+            TemplateId: outdatedTemplate.Id,
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-v1-tpl-outdated\active.vhdx",
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
+            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#0066CC",
+            PinnedOnHome: true,
+            CreatedAtUtc: now.AddDays(-8),
+            LastUsedAtUtc: now.AddDays(-7));
+
+        var templateOnlyOutdatedState = new SandvisorStateDocument(
+            SchemaVersion: 1,
+            Settings: new SandvisorGlobalSettings(
+                DataRootPath: SandvisorConstants.DefaultDataRoot,
+                EnableWarmStandby: true,
+                DefaultTemplateId: outdatedTemplate.Id,
+                UiLanguage: SandvisorLocalizer.EnglishLanguageCode,
+                UiTheme: "light",
+                OnboardingCompleted: true),
+            BaseImages: [compatBaseImage],
+            Templates: [outdatedTemplate],
+            Sandboxes: [outdatedSandbox]);
+
+        var backend = new RecordingBackendClient(templateOnlyOutdatedState);
+        backend.SetTelemetry(
+            outdatedSandbox.Id,
+            new SandboxTelemetrySnapshot(
+                SandboxId: outdatedSandbox.Id,
+                SandboxName: outdatedSandbox.Name,
+                IsRunning: false,
+                CanOfflineScan: true,
+                HasOfflineScan: false,
+                LastOfflineScanUtc: null,
+                Processes:
+                [
+                    new TelemetryProcessRecord(
+                        ProcessId: 5120,
+                        ParentProcessId: 1024,
+                        ImageName: "legacy-review.exe",
+                        ImagePath: @"C:\Users\admin\Desktop\legacy-review.exe",
+                        CommandLine: "\"C:\\Users\\admin\\Desktop\\legacy-review.exe\" --audit",
+                        StartedAtUtc: now.AddDays(-7),
+                        ExitedAtUtc: now.AddDays(-7).AddMinutes(1),
+                        ExitCode: 0,
+                        IsAlive: false,
+                        IsTrackedRoot: true),
+                ],
+                Files:
+                [
+                    new TelemetryFileEvent(
+                        Sequence: 12,
+                        TimestampUtc: now.AddDays(-7).AddSeconds(20),
+                        Action: "Created",
+                        Path: @"C:\Users\admin\AppData\Local\Temp\review-drop.bin",
+                        ProcessName: "legacy-review.exe",
+                        ProcessId: 5120,
+                        SizeBytes: 1024,
+                        CanExtract: true),
+                ],
+                Registry: [],
+                Network: [],
+                LastSequence: 12));
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+            // 1. Base Images: compatible v2 base image stays healthy (green dot, normal delete protection).
+            viewModel.NavigateBaseImagesCommand.Execute(null);
+            PumpUi(window);
+
+            BaseImageItemViewModel baseImgItem = Assert.Single(
+                viewModel.Library.BaseImages,
+                b => string.Equals(b.Id, compatBaseImage.Id, StringComparison.OrdinalIgnoreCase));
+            Assert.False(baseImgItem.IsOutdated);
+            Assert.True(baseImgItem.IsDotOn);
+            Assert.False(baseImgItem.IsDotWarn);
+            Assert.True(baseImgItem.IsSubtitleNormal);
+            Assert.False(baseImgItem.IsSubtitleWarn);
+            Assert.Equal(1, baseImgItem.DependentTemplateCount);
+            Assert.False(baseImgItem.CanDelete);
+            Assert.Equal(Loc.Instance.LibraryDeleteBaseImageBlockedTooltip, baseImgItem.DeleteTooltip);
+            Assert.True(viewModel.Library.HasCompatibleBaseImages);
+            Assert.False(viewModel.Library.HasNoCompatibleBaseImages);
+
+            // 2. Templates: outdated v1 template is delete-only; NewTemplateButton promotes to BtnPrimary CTA.
+            viewModel.NavigateTemplatesCommand.Execute(null);
+            PumpUi(window);
+
+            TemplateItemViewModel outdatedTplItem = Assert.Single(
+                viewModel.Library.Templates,
+                t => string.Equals(t.Id, outdatedTemplate.Id, StringComparison.OrdinalIgnoreCase));
+            Assert.True(outdatedTplItem.IsOutdated);
+            Assert.True(outdatedTplItem.IsDotWarn);
+            Assert.False(outdatedTplItem.IsDotOn);
+            Assert.True(outdatedTplItem.IsSubtitleWarn);
+            Assert.False(outdatedTplItem.CanEdit);
+            Assert.False(outdatedTplItem.CanClone);
+            Assert.False(outdatedTplItem.CanSeal);
+            Assert.True(outdatedTplItem.CanDelete);
+
+            Assert.True(viewModel.Library.CanCreateTemplate);
+            Assert.False(viewModel.Library.HasCompatibleTemplates);
+            Assert.True(viewModel.Library.IsNewTemplatePrimaryCta);
+            Assert.False(viewModel.Library.IsNewTemplateSecondaryCta);
+
+            TemplatesView templatesView = FindSingleDescendant<TemplatesView>(window);
+            Button? newTemplateButton = templatesView.FindControl<Button>("NewTemplateButton");
+            Assert.NotNull(newTemplateButton);
+            Assert.True(newTemplateButton.IsEffectivelyVisible);
+            Assert.True(newTemplateButton.IsEnabled);
+            Assert.Contains("BtnPrimary", newTemplateButton.Classes);
+            Assert.DoesNotContain("BtnSecondary", newTemplateButton.Classes);
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, captureDir, "outdated-templates-only-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, captureDir, "outdated-templates-only-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            viewModel.Notifications.Clear();
+            PumpUi(window);
+
+            // 3. Home: locked overlay with template-only crisp copy (EN + ZH) and CTA jumping to Templates (NOT BaseImages).
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.False(viewModel.IsOnboardingActive);
+            Assert.True(viewModel.IsWorkspaceVisible);
+            Assert.False(viewModel.HasAllBaseImagesOutdated);
+            Assert.True(viewModel.HasAllTemplatesOutdated);
+            Assert.True(viewModel.IsHomeComposerLockedOutdated);
+            Assert.True(viewModel.ShowHomeOutdatedComposerOverlay);
+            Assert.False(viewModel.IsHomeComposerEnabled);
+            Assert.Equal(Loc.Instance.HomeOutdatedTemplatesOverlayTitle, viewModel.HomeOutdatedOverlayTitle);
+            Assert.Equal("Create a new template and remove outdated ones.", viewModel.HomeOutdatedOverlaySubtitle);
+            Assert.Equal(Loc.Instance.HomeOutdatedTemplatesOverlayAction, viewModel.HomeOutdatedOverlayActionText);
+
+            HomeView homeView = FindSingleDescendant<HomeView>(window);
+            Border? outdatedOverlay = homeView.FindControl<Border>("HomeOutdatedComposerOverlay");
+            Assert.NotNull(outdatedOverlay);
+            Assert.True(outdatedOverlay.IsEffectivelyVisible);
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, captureDir, "outdated-home-templates-only-en-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, captureDir, "outdated-home-templates-only-en-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            viewModel.Notifications.Clear();
+            PumpUi(window);
+
+            // Live language switch EN -> ZH -> EN updates overlay subtitle and sidebar warning text cleanly.
+            viewModel.Settings.SelectedLanguageOption = Assert.Single(
+                viewModel.Settings.LanguageOptions,
+                static l => string.Equals(l.Code, SandvisorLocalizer.SimplifiedChineseLanguageCode, StringComparison.Ordinal));
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            viewModel.Notifications.Clear();
+            PumpUi(window);
+            Assert.Equal("请新建软件模板并清理过旧模板。", viewModel.HomeOutdatedOverlaySubtitle);
+            Assert.Equal("软件模板需更新", viewModel.StandbyStatusText);
+
+            CaptureIfRequested(window, captureDir, "outdated-home-templates-only-zh-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, captureDir, "outdated-home-templates-only-zh-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            viewModel.Settings.SelectedLanguageOption = Assert.Single(
+                viewModel.Settings.LanguageOptions,
+                static l => string.Equals(l.Code, SandvisorLocalizer.EnglishLanguageCode, StringComparison.Ordinal));
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            viewModel.Notifications.Clear();
+            PumpUi(window);
+            Assert.Equal("Create a new template and remove outdated ones.", viewModel.HomeOutdatedOverlaySubtitle);
+            Assert.Equal("Templates outdated", viewModel.StandbyStatusText);
+
+            viewModel.NavigateFromHomeOutdatedOverlayCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.Templates, viewModel.CurrentSection);
+
+            // 4. Sidebar status shows amber "Templates outdated" and clicking jumps to Templates.
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.False(viewModel.IsSidebarStatusBusy);
+            Assert.True(viewModel.IsStandbyDotWarn);
+            Assert.False(viewModel.IsStandbyDotOn);
+            Assert.False(viewModel.IsStandbyDotBlue);
+            Assert.True(viewModel.HasSidebarJumpTarget);
+            Assert.False(viewModel.HasNoSidebarJumpTarget);
+            Assert.Equal(Loc.Instance.StandbyTemplatesOutdated, viewModel.StandbyStatusText);
+            Assert.Equal("Templates outdated", viewModel.StandbyStatusText);
+
+            Button? sidebarStatusButton = window.FindControl<Button>("SidebarStatusButton");
+            Assert.NotNull(sidebarStatusButton);
+            Assert.True(sidebarStatusButton.IsEffectivelyVisible);
+            Assert.Contains(
+                sidebarStatusButton.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>(),
+                static e => e.IsEffectivelyVisible && e.Classes.Contains("StatusDot") && e.Classes.Contains("Warn"));
+
+            viewModel.JumpToActiveSidebarOperationCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.Templates, viewModel.CurrentSection);
+
+            // 5. Inspector: outdated sandbox remains browsable read-only with normal telemetry and zero extra outdated text.
+            viewModel.NavigateInspectorCommand.Execute(null);
+            PumpUi(window);
+
+            InspectorSandboxOption outdatedInspectorOption = Assert.Single(
+                viewModel.Inspector.Sandboxes,
+                s => string.Equals(s.SandboxId, outdatedSandbox.Id, StringComparison.OrdinalIgnoreCase));
+            viewModel.Inspector.SelectedSandbox = outdatedInspectorOption;
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            Assert.Equal(outdatedSandbox.Id, viewModel.Inspector.SelectedSandbox?.SandboxId);
+            Assert.Contains(
+                viewModel.Inspector.PagedProcesses,
+                static p => string.Equals(p.Record.ImageName, "legacy-review.exe", StringComparison.Ordinal));
+
+            InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            List<string> visibleInspectorTexts = inspectorView.GetVisualDescendants()
+                .OfType<TextBlock>()
+                .Where(static tb => tb.IsEffectivelyVisible && !string.IsNullOrWhiteSpace(tb.Text))
+                .Select(static tb => tb.Text!.Trim())
+                .ToList();
+            Assert.DoesNotContain(
+                visibleInspectorTexts,
+                static t => t.Contains("outdated", StringComparison.OrdinalIgnoreCase)
+                    || t.Contains("版本过旧", StringComparison.Ordinal));
         }
         finally
         {
@@ -8596,7 +9432,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             GuestUsername: SandvisorConstants.DefaultGuestUsername,
             ProtectedPasswordBase64: string.Empty,
             CreatedAtUtc: now,
-            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentGuestEnvironmentVersion);
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
 
         var cleanTemplate = new SoftwareTemplateRecord(
             Id: CleanTemplateId,
@@ -8607,7 +9443,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             InstalledSoftware: [],
             IsSealedReadOnly: true,
             CreatedAtUtc: now,
-            UpdatedAtUtc: now);
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
 
         var devTemplate = new SoftwareTemplateRecord(
             Id: DevTemplateId,
@@ -8618,7 +9455,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             InstalledSoftware: ["Visual Studio Code", "Git"],
             IsSealedReadOnly: true,
             CreatedAtUtc: now,
-            UpdatedAtUtc: now);
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
 
         var reviewSandbox = new SandboxProfile(
             Id: ReviewSandboxId,

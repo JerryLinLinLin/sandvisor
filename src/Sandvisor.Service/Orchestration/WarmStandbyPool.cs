@@ -793,10 +793,11 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     $"Warm standby VM '{computeSystemId}' failed to reach SandvisorGuestAgent readiness before exit or timeout.");
             }
 
-            // Silently bring legacy base-image GuestAgents up to the expected version in the background before pausing standby.
+            // Silently bring older template GuestAgents up to the expected version in the background before pausing standby.
             bool agentUpToDate = await _guestControlClient
                 .TryEnsureGuestAgentUpToDateAsync(
                     runtimeVmId,
+                    template,
                     baseImage,
                     _activityLog,
                     template.Id,
@@ -874,8 +875,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 templateId: template.Id,
                 templateName: template.Name,
                 baseImageId: baseImage.Id,
-                guestUsername: baseImage.GuestUsername,
-                protectedPasswordBase64: baseImage.ProtectedPasswordBase64,
+                guestUsername: BaseImageBuilder.ResolveGuestUsername(template, baseImage),
+                protectedPasswordBase64: BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage),
                 ephemeralVhdxPath: ephemeralVhdxPath,
                 vmgsPath: vmgsPath,
                 networkEndpoint: endpoint,

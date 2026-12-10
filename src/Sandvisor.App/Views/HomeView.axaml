@@ -216,7 +216,7 @@
         </Border>
       </Grid>
 
-        <!-- ALL-OUTDATED SYSTEM IMAGES OVERLAY (Centered Card Over Disabled Composer) -->
+        <!-- OUTDATED BASE IMAGES / TEMPLATES OVERLAY (Centered Card Over Disabled Composer) -->
         <Border x:Name="HomeOutdatedComposerOverlay"
                 CornerRadius="11"
                 Background="Transparent"
@@ -236,26 +236,26 @@
                                 IconSize="26"
                                 Foreground="{DynamicResource DotWarnBrush}"
                                 HorizontalAlignment="Center" />
-              <TextBlock Text="{Binding HomeOutdatedOverlayTitle, Source={x:Static loc:Loc.Instance}}"
+              <TextBlock Text="{Binding HomeOutdatedOverlayTitle}"
                          FontSize="15"
                          FontWeight="SemiBold"
                          Foreground="{DynamicResource InkBrush}"
                          HorizontalAlignment="Center"
                          TextAlignment="Center"
                          TextWrapping="Wrap" />
-              <TextBlock Text="{Binding HomeOutdatedOverlayDesc, Source={x:Static loc:Loc.Instance}}"
+              <TextBlock Text="{Binding HomeOutdatedOverlaySubtitle}"
                          FontSize="12.5"
                          LineHeight="18"
                          Foreground="{DynamicResource InkSecondaryBrush}"
                          HorizontalAlignment="Center"
                          TextAlignment="Center"
                          TextWrapping="Wrap" />
-              <Button x:Name="HomeOutdatedGoToBaseImagesButton"
+              <Button x:Name="HomeOutdatedOverlayActionButton"
                       Classes="BtnPrimary"
                       Margin="0,4,0,0"
                       HorizontalAlignment="Center"
-                      Command="{Binding NavigateBaseImagesCommand}"
-                      Content="{Binding HomeOutdatedOverlayAction, Source={x:Static loc:Loc.Instance}}" />
+                      Command="{Binding NavigateFromHomeOutdatedOverlayCommand}"
+                      Content="{Binding HomeOutdatedOverlayActionText}" />
             </StackPanel>
           </Border>
         </Border>

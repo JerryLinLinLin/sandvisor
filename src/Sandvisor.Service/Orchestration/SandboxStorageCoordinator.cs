@@ -24,6 +24,7 @@ internal sealed partial class SandboxStorageCoordinator
     private readonly WarmStandbyPool _warmStandbyPool;
     private readonly GuestControlClient _guestControlClient;
     private readonly SandboxRuntimeCoordinator _runtime;
+    private readonly TemplateProvisioningService _templateProvisioningService;
     private readonly ActivityLogStore? _activityLog;
     private readonly ILogger _logger;
     private Action<string>? _deleteSandboxTelemetry;
@@ -36,6 +37,7 @@ internal sealed partial class SandboxStorageCoordinator
         WarmStandbyPool warmStandbyPool,
         GuestControlClient guestControlClient,
         SandboxRuntimeCoordinator runtime,
+        TemplateProvisioningService templateProvisioningService,
         ActivityLogStore? activityLog = null,
         ILogger? logger = null)
     {
@@ -46,6 +48,7 @@ internal sealed partial class SandboxStorageCoordinator
         _warmStandbyPool = warmStandbyPool;
         _guestControlClient = guestControlClient;
         _runtime = runtime;
+        _templateProvisioningService = templateProvisioningService;
         _activityLog = activityLog;
         _logger = logger ?? NullLogger.Instance;
     }
@@ -70,6 +73,21 @@ internal sealed partial class SandboxStorageCoordinator
         }
 
         string trimmedBaseImageId = baseImageId.Trim();
+        using IDisposable? deletionGuard = _templateProvisioningService.TryAcquireBaseImageDeletionGuard(trimmedBaseImageId);
+        if (deletionGuard is null)
+        {
+            BaseImageRecord? busyImage = await _configStore
+                .GetBaseImageAsync(trimmedBaseImageId, cancellationToken)
+                .ConfigureAwait(false);
+            string displayName = busyImage?.Name ?? trimmedBaseImageId;
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format(
+                    "ServiceErr.BaseImageInUseByTemplateBuild",
+                    displayName));
+        }
+
         SandvisorStateDocument initialState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
         BaseImageRecord? initialBaseImage = FindBaseImage(initialState, trimmedBaseImageId);
         if (initialBaseImage is null)
@@ -249,93 +267,6 @@ internal sealed partial class SandboxStorageCoordinator
         }
     }
 
-    public async Task<IpcResponse> HandleCreateTemplateAsync(
-        string requestId,
-        CreateTemplateRequest? createRequest,
-        CancellationToken cancellationToken)
-    {
-        if (createRequest is null
-            || string.IsNullOrWhiteSpace(createRequest.Name)
-            || string.IsNullOrWhiteSpace(createRequest.BaseImageId))
-        {
-            return new IpcResponse(
-                requestId,
-                Success: false,
-                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
-        }
-
-        BaseImageRecord? baseImage = await _configStore
-            .GetBaseImageAsync(createRequest.BaseImageId, cancellationToken)
-            .ConfigureAwait(false);
-
-        if (baseImage is null)
-        {
-            return new IpcResponse(
-                requestId,
-                Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", createRequest.BaseImageId));
-        }
-
-        if (GuestEnvironmentCompatibility.IsBaseImageOutdated(baseImage))
-        {
-            return new IpcResponse(
-                requestId,
-                Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageOutdated", baseImage.Name));
-        }
-
-        if (!File.Exists(baseImage.VhdxPath))
-        {
-            return new IpcResponse(
-                requestId,
-                Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateDiskMissing", baseImage.VhdxPath));
-        }
-
-        _configStore.EnsureDirectoryStructure();
-
-        string templateId = $"tpl-{Guid.NewGuid().ToString("N")[..12]}";
-        string templateVhdxPath = Path.Combine(_configStore.TemplatesDirectory, $"{templateId}.vhdx");
-
-        _vhdxManager.CreateDifferencingVhdx(templateVhdxPath, baseImage.VhdxPath);
-        HostEnvironmentService.TryGrantVmGroupAccess(baseImage.VhdxPath, _logger);
-        LogTemplateDiskCreated(_logger, templateId, baseImage.Id, templateVhdxPath);
-
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        var template = new SoftwareTemplateRecord(
-            Id: templateId,
-            Name: createRequest.Name.Trim(),
-            Description: createRequest.Description?.Trim() ?? string.Empty,
-            BaseImageId: baseImage.Id,
-            VhdxPath: templateVhdxPath,
-            InstalledSoftware: [],
-            IsSealedReadOnly: false,
-            CreatedAtUtc: now,
-            UpdatedAtUtc: now);
-
-        await _configStore.UpsertTemplateAsync(template, cancellationToken).ConfigureAwait(false);
-        SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-        _activityLog?.Record(
-            ActivityCategory.Template,
-            ActivitySeverity.Success,
-            SandvisorLocalizer.Format("Activity.TemplateCreated", template.Name),
-            SandvisorLocalizer.Format("Activity.TemplateCreatedDetail", baseImage.Name),
-            template.Id,
-            titleKey: "Activity.TemplateCreated",
-            titleArgs: [template.Name],
-            detailKey: "Activity.TemplateCreatedDetail",
-            detailArgs: [baseImage.Name],
-            diagnosticTrace: string.Create(
-                CultureInfo.InvariantCulture,
-                $"templateId={template.Id}\nbaseImageId={baseImage.Id}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(template.VhdxPath)}\nvhdx={template.VhdxPath}"));
-
-        return new IpcResponse(
-            RequestId: requestId,
-            Success: true,
-            State: state,
-            Template: template);
-    }
-
     public async Task<IpcResponse> HandleCloneTemplateAsync(
         string requestId,
         string? sourceTemplateId,
@@ -424,7 +355,19 @@ internal sealed partial class SandboxStorageCoordinator
                     InstalledSoftware: [.. sourceTemplate.InstalledSoftware],
                     IsSealedReadOnly: false,
                     CreatedAtUtc: now,
-                    UpdatedAtUtc: now);
+                    UpdatedAtUtc: now,
+                    TemplateEnvironmentVersion: sourceTemplate.TemplateEnvironmentVersion,
+                    GuestUsername: sourceTemplate.GuestUsername,
+                    ProtectedPasswordBase64: sourceTemplate.ProtectedPasswordBase64,
+                    GuestAgentExecutablePath: sourceTemplate.GuestAgentExecutablePath,
+                    GuestAgentServiceName: sourceTemplate.GuestAgentServiceName,
+                    GuestRailTrackerPipeName: sourceTemplate.GuestRailTrackerPipeName,
+                    GuestEtwSessionName: sourceTemplate.GuestEtwSessionName,
+                    GuestVpnDirectory: sourceTemplate.GuestVpnDirectory,
+                    GuestVpnTunnelExecutablePath: sourceTemplate.GuestVpnTunnelExecutablePath,
+                    GuestVpnAdapterName: sourceTemplate.GuestVpnAdapterName,
+                    GuestWinFspInstallDirectory: sourceTemplate.GuestWinFspInstallDirectory,
+                    GuestComputerName: sourceTemplate.GuestComputerName);
 
                 await _configStore.UpsertTemplateAsync(clonedTemplate, cancellationToken).ConfigureAwait(false);
                 LogTemplateCloned(_logger, clonedTemplateId, sourceTemplate.Id, clonedVhdxPath);
@@ -2251,12 +2194,13 @@ internal sealed partial class SandboxStorageCoordinator
             await previousBridge.DisposeAsync().ConfigureAwait(false);
         }
 
+        SoftwareTemplateRecord? template = session.Template;
         BaseImageRecord? baseImage = session.BaseImage;
-        if (baseImage is null && !string.IsNullOrWhiteSpace(session.TemplateId))
+        if ((template is null || baseImage is null) && !string.IsNullOrWhiteSpace(session.TemplateId))
         {
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            SoftwareTemplateRecord? template = FindTemplate(state, session.TemplateId);
-            if (template is not null)
+            template ??= FindTemplate(state, session.TemplateId);
+            if (baseImage is null && template is not null)
             {
                 baseImage = FindBaseImage(state, template.BaseImageId);
             }
@@ -2267,7 +2211,7 @@ internal sealed partial class SandboxStorageCoordinator
         try
         {
             await _guestControlClient
-                .EnsureVpnRuntimeDeployedAsync(session.RuntimeVmId, baseImage, cancellationToken)
+                .EnsureVpnRuntimeDeployedAsync(session.RuntimeVmId, template, baseImage, cancellationToken)
                 .ConfigureAwait(false);
 
             _ = await _guestControlClient
@@ -2275,6 +2219,7 @@ internal sealed partial class SandboxStorageCoordinator
                     session.RuntimeVmId,
                     enabled: true,
                     SandvisorConstants.GuestVpnMtu,
+                    template,
                     baseImage,
                     cancellationToken)
                 .ConfigureAwait(false);
@@ -2711,16 +2656,6 @@ internal sealed partial class SandboxStorageCoordinator
 
         return null;
     }
-
-    [LoggerMessage(
-        EventId = 2201,
-        Level = LogLevel.Debug,
-        Message = "Created differencing VHDX for template {TemplateId} from base image {BaseImageId} at '{VhdxPath}'.")]
-    private static partial void LogTemplateDiskCreated(
-        ILogger logger,
-        string templateId,
-        string baseImageId,
-        string vhdxPath);
 
     [LoggerMessage(
         EventId = 2202,

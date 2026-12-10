@@ -214,14 +214,16 @@ public sealed record BaseImageRecord(
     DateTimeOffset CreatedAtUtc,
     string? GuestAgentExecutablePath = null,
     string? GuestAgentServiceName = null,
-    int GuestEnvironmentVersion = GuestEnvironmentCompatibility.LegacyGuestEnvironmentVersion,
+    int GuestEnvironmentVersion = GuestEnvironmentCompatibility.LegacyBaseImageFormatVersion,
     string? GuestRailTrackerPipeName = null,
     string? GuestEtwSessionName = null,
     string? GuestVpnDirectory = null,
     string? GuestVpnTunnelExecutablePath = null,
     string? GuestVpnAdapterName = null,
     string? GuestWinFspInstallDirectory = null,
-    string? GuestComputerName = null);
+    string? GuestComputerName = null,
+    string? Architecture = null,
+    string? ImageLanguage = null);
 
 public sealed record SoftwareTemplateRecord(
     string Id,
@@ -232,7 +234,19 @@ public sealed record SoftwareTemplateRecord(
     IReadOnlyList<string> InstalledSoftware,
     bool IsSealedReadOnly,
     DateTimeOffset CreatedAtUtc,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    int TemplateEnvironmentVersion = GuestEnvironmentCompatibility.LegacyTemplateEnvironmentVersion,
+    string? GuestUsername = null,
+    string? ProtectedPasswordBase64 = null,
+    string? GuestAgentExecutablePath = null,
+    string? GuestAgentServiceName = null,
+    string? GuestRailTrackerPipeName = null,
+    string? GuestEtwSessionName = null,
+    string? GuestVpnDirectory = null,
+    string? GuestVpnTunnelExecutablePath = null,
+    string? GuestVpnAdapterName = null,
+    string? GuestWinFspInstallDirectory = null,
+    string? GuestComputerName = null);
 
 public sealed record SnapshotRecord(
     string Id,
