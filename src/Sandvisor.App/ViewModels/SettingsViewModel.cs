@@ -137,9 +137,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             IsServiceConnected = backend.IsServiceConnected;
             SelectedLanguageOption = FindLanguageOption(SandvisorLocalizer.ConfiguredLanguage);
 
-            TemplateOptions.Add(new TemplateOptionItem(null, string.Empty, isCleanSystem: true));
-            DefaultTemplateOption = TemplateOptions[0];
-
             RefreshClassicMenuStatus();
         }
         finally
@@ -1640,8 +1637,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         string? keepId = _hasSyncedSettings ? DefaultTemplateOption?.TemplateId : state.Settings.DefaultTemplateId;
 
         bool listChanged = TemplateOptionItem.ReconcileInPlace(TemplateOptions, desired);
-        bool selectionValid = DefaultTemplateOption is not null
-            && ContainsTemplateOption(TemplateOptions, DefaultTemplateOption);
+        bool selectionValid = TemplateOptions.Count == 0
+            ? DefaultTemplateOption is null
+            : DefaultTemplateOption is not null
+                && ContainsTemplateOption(TemplateOptions, DefaultTemplateOption);
 
         if (!listChanged && selectionValid)
         {

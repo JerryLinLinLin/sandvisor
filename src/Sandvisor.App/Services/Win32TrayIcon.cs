@@ -25,6 +25,17 @@ public sealed partial class Win32TrayIcon : IDisposable
     private const uint NifMessage = 0x00000001;
     private const uint NifIcon = 0x00000002;
     private const uint NifTip = 0x00000004;
+    private const uint NifInfo = 0x00000010;
+
+    private const uint NiifInfo = 0x00000001;
+    private const uint NiifWarning = 0x00000002;
+    private const uint NiifError = 0x00000003;
+    private const uint NiifUser = 0x00000004;
+    private const uint NiifNoSound = 0x00000010;
+    private const uint NiifLargeIcon = 0x00000020;
+    private const uint NiifRespectQuietTime = 0x00000080;
+
+    private const uint NinBalloonUserClick = 0x0405;
 
     private const uint ImageIcon = 1;
     private const uint LrDefaultColor = 0x00000000;
@@ -49,6 +60,8 @@ public sealed partial class Win32TrayIcon : IDisposable
     public event Action? LeftClicked;
 
     public event Action<int, int>? RightClicked;
+
+    public event Action? NotificationClicked;
 
     public Win32TrayIcon(string tooltipText, Func<Stream>? iconStreamFactory = null)
     {
@@ -98,6 +111,56 @@ public sealed partial class Win32TrayIcon : IDisposable
         }
 
         NotifyIconDataW data = BuildNotifyIconData(NifTip);
+        _ = ShellNotifyIconW(NimModify, ref data);
+    }
+
+    public unsafe void ShowNotification(
+        string title,
+        string message,
+        NativeNotificationSeverity severity = NativeNotificationSeverity.Info)
+    {
+        if (_disposed || _hwnd == nint.Zero || !_iconAdded)
+        {
+            return;
+        }
+
+        string safeTitle = title ?? string.Empty;
+        string safeMessage = string.IsNullOrEmpty(message) ? safeTitle : message;
+        if (string.IsNullOrEmpty(safeMessage))
+        {
+            return;
+        }
+
+        NotifyIconDataW data = BuildNotifyIconData(NifInfo);
+
+        int titleLen = Math.Min(safeTitle.Length, 63);
+        for (int i = 0; i < titleLen; i++)
+        {
+            data.InfoTitle[i] = safeTitle[i];
+        }
+
+        data.InfoTitle[titleLen] = '\0';
+
+        int messageLen = Math.Min(safeMessage.Length, 255);
+        for (int i = 0; i < messageLen; i++)
+        {
+            data.Info[i] = safeMessage[i];
+        }
+
+        data.Info[messageLen] = '\0';
+
+        uint iconFlag = severity switch
+        {
+            NativeNotificationSeverity.Warning => NiifWarning,
+            NativeNotificationSeverity.Error => NiifError,
+            _ => _iconHandle != nint.Zero ? (NiifUser | NiifLargeIcon) : NiifInfo,
+        };
+        data.InfoFlags = iconFlag | NiifNoSound | NiifRespectQuietTime;
+        if ((iconFlag & NiifUser) != 0)
+        {
+            data.BalloonIcon = _iconHandle;
+        }
+
         _ = ShellNotifyIconW(NimModify, ref data);
     }
 
@@ -291,6 +354,12 @@ public sealed partial class Win32TrayIcon : IDisposable
                         instance.RightClicked?.Invoke(cursor.X, cursor.Y);
                     }
 
+                    return nint.Zero;
+                }
+
+                if (mouseMsg == NinBalloonUserClick)
+                {
+                    instance.NotificationClicked?.Invoke();
                     return nint.Zero;
                 }
             }

@@ -85,7 +85,7 @@ public sealed partial class SetupViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(PrimaryActionLabel))]
     [NotifyPropertyChangedFor(nameof(ProgressHeadline))]
     [NotifyPropertyChangedFor(nameof(CompleteHeadline))]
-    [NotifyPropertyChangedFor(nameof(CompleteSubtitle))]
+    [NotifyPropertyChangedFor(nameof(IsUninstallComplete))]
     [NotifyPropertyChangedFor(nameof(ErrorHeadline))]
     [NotifyPropertyChangedFor(nameof(ShowLaunchButton))]
     public partial SetupOperationMode OperationMode { get; set; }
@@ -181,18 +181,7 @@ public sealed partial class SetupViewModel : ObservableObject
         ? Loc.CompleteRemovedTitle
         : Loc.CompleteInstalledTitle;
 
-    public string CompleteSubtitle
-    {
-        get
-        {
-            if (OperationMode == SetupOperationMode.Uninstall)
-            {
-                return PurgeUserData ? Loc.CompleteRemovedDataPurged : Loc.CompleteRemovedDataKept;
-            }
-
-            return InstallDirectory;
-        }
-    }
+    public bool IsUninstallComplete => OperationMode == SetupOperationMode.Uninstall;
 
     public bool ShowLaunchButton => OperationMode != SetupOperationMode.Uninstall && !_options.NoLaunch;
 
@@ -303,7 +292,6 @@ public sealed partial class SetupViewModel : ObservableObject
             ProgressPercent = 100;
             CurrentStep = SetupStep.Completed;
             CurrentScreen = SetupScreen.Complete;
-            OnPropertyChanged(nameof(CompleteSubtitle));
         }
         catch (InstallerRollbackException ex)
         {
@@ -479,7 +467,6 @@ public sealed partial class SetupViewModel : ObservableObject
             ProgressPercent = 100;
             CurrentStep = SetupStep.Completed;
             CurrentScreen = SetupScreen.Complete;
-            OnPropertyChanged(nameof(CompleteSubtitle));
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -583,7 +570,6 @@ public sealed partial class SetupViewModel : ObservableObject
         OnPropertyChanged(nameof(ProgressHeadline));
         OnPropertyChanged(nameof(ProgressStepText));
         OnPropertyChanged(nameof(CompleteHeadline));
-        OnPropertyChanged(nameof(CompleteSubtitle));
         OnPropertyChanged(nameof(ErrorHeadline));
     }
 }

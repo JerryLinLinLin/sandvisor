@@ -40,6 +40,8 @@ public sealed partial class App : Application, IDisposable
     private MainWindow? _mainWindow;
     private Win32TrayIcon? _trayIcon;
     private TrayMenuWindow? _trayMenuWindow;
+    private string? _lastNotificationSandboxId;
+    private volatile bool _isMainWindowVisible;
     private bool _activationHandlerAttached;
     private bool _languageHandlerAttached;
 
@@ -168,7 +170,8 @@ public sealed partial class App : Application, IDisposable
                 rail = ownedRailController;
             }
 
-            var mainViewModel = new MainViewModel(backend, rail);
+            var nativeNotificationService = new TrayNativeNotificationService(this);
+            var mainViewModel = new MainViewModel(backend, rail, nativeNotificationService);
             CurrentMainViewModel = mainViewModel;
             mainViewModel.RequestRestoreWindow += OnRequestRestoreWindow;
 
@@ -181,6 +184,8 @@ public sealed partial class App : Application, IDisposable
             {
                 HideToTrayOnClose = true,
             };
+            _mainWindow.PropertyChanged += OnMainWindowPropertyChanged;
+            UpdateCachedMainWindowVisibility();
 
             InitializeTrayIcon();
 
@@ -216,7 +221,12 @@ public sealed partial class App : Application, IDisposable
                 }
 
                 DisposeTrayIcon();
-                _mainWindow?.CleanupOnShutdown();
+                if (_mainWindow is not null)
+                {
+                    _mainWindow.PropertyChanged -= OnMainWindowPropertyChanged;
+                    _mainWindow.CleanupOnShutdown();
+                }
+
                 ownedRailController?.Dispose();
 
                 if (ReferenceEquals(CurrentMainViewModel, mainViewModel))
@@ -250,6 +260,11 @@ public sealed partial class App : Application, IDisposable
 
     internal static bool ShouldStartSilentlyInTray(IReadOnlyList<string> args)
     {
+        if (IsBackgroundContextMenuActivation(args))
+        {
+            return true;
+        }
+
         bool hasTrayFlag = false;
         for (int i = 0; i < args.Count; i++)
         {
@@ -259,6 +274,7 @@ public sealed partial class App : Application, IDisposable
                 hasTrayFlag = true;
             }
             else if (string.Equals(arg, "--choose", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--attach", StringComparison.OrdinalIgnoreCase)
                 || arg.StartsWith("--run-", StringComparison.OrdinalIgnoreCase))
             {
                 return false;
@@ -279,7 +295,8 @@ public sealed partial class App : Application, IDisposable
         for (int i = 0; i < args.Count; i++)
         {
             string arg = args[i];
-            if (string.Equals(arg, "--choose", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(arg, "--choose", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--attach", StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }
@@ -288,7 +305,10 @@ public sealed partial class App : Application, IDisposable
                 || string.Equals(arg, "--run-persistent", StringComparison.OrdinalIgnoreCase))
             {
                 hasBackgroundRun = true;
-                i++;
+                while (i + 1 < args.Count && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                {
+                    i++;
+                }
             }
         }
 
@@ -302,6 +322,7 @@ public sealed partial class App : Application, IDisposable
             () => AssetLoader.Open(new Uri("avares://Sandvisor.App/Assets/sandvisor.ico")));
         _trayIcon.LeftClicked += OnTrayIconLeftClicked;
         _trayIcon.RightClicked += OnTrayIconRightClicked;
+        _trayIcon.NotificationClicked += OnTrayNotificationClicked;
     }
 
     private void DisposeTrayIcon()
@@ -310,6 +331,7 @@ public sealed partial class App : Application, IDisposable
         {
             _trayIcon.LeftClicked -= OnTrayIconLeftClicked;
             _trayIcon.RightClicked -= OnTrayIconRightClicked;
+            _trayIcon.NotificationClicked -= OnTrayNotificationClicked;
             _trayIcon.Dispose();
             _trayIcon = null;
         }
@@ -371,6 +393,41 @@ public sealed partial class App : Application, IDisposable
         {
             Dispatcher.UIThread.Post(RestoreMainWindow);
         }
+    }
+
+    private void OnTrayNotificationClicked()
+    {
+        void HandleClick()
+        {
+            RestoreMainWindow();
+            string? sandboxId = Interlocked.Exchange(ref _lastNotificationSandboxId, null);
+            if (!string.IsNullOrWhiteSpace(sandboxId) && _mainWindow is not null)
+            {
+                _mainWindow.ViewModel.OpenSandboxById(sandboxId);
+            }
+        }
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            HandleClick();
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(HandleClick);
+        }
+    }
+
+    private void OnMainWindowPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property == Visual.IsVisibleProperty || e.Property == Window.WindowStateProperty)
+        {
+            UpdateCachedMainWindowVisibility();
+        }
+    }
+
+    private void UpdateCachedMainWindowVisibility()
+    {
+        _isMainWindowVisible = _mainWindow is { IsVisible: true, WindowState: not WindowState.Minimized };
     }
 
     private void OnTrayIconRightClicked(int screenX, int screenY)
@@ -443,6 +500,25 @@ public sealed partial class App : Application, IDisposable
         {
             await _mainWindow.WaitForStateReadyAsync();
             await _mainWindow.ViewModel.HandleStartupArgumentsAsync(args);
+        }
+    }
+
+    private sealed class TrayNativeNotificationService(App app) : INativeNotificationService
+    {
+        public bool IsMainWindowVisibleToUser => Dispatcher.UIThread.CheckAccess()
+            ? app._mainWindow is { IsVisible: true, WindowState: not WindowState.Minimized }
+            : app._isMainWindowVisible;
+
+        public void Show(
+            string title,
+            string message,
+            NativeNotificationSeverity severity = NativeNotificationSeverity.Info,
+            string? sandboxIdToOpen = null)
+        {
+            Volatile.Write(
+                ref app._lastNotificationSandboxId,
+                string.IsNullOrWhiteSpace(sandboxIdToOpen) ? null : sandboxIdToOpen);
+            app._trayIcon?.ShowNotification(title, message, severity);
         }
     }
 }

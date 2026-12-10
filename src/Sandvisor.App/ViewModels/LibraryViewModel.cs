@@ -1788,10 +1788,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         string[] names = new string[take];
         for (int i = 0; i < take; i++)
         {
-            SoftwareTemplateRecord tpl = templates[i];
-            names[i] = TemplateOptionItem.IsCleanSystemTemplate(tpl)
-                ? Loc.Instance.HomeEnvCleanSystem
-                : tpl.Name;
+            names[i] = templates[i].Name;
         }
 
         string joined = string.Join(", ", names);

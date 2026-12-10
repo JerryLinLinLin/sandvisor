@@ -147,10 +147,6 @@ public sealed partial class SetupLoc : ObservableObject
 
     public string CompleteRemovedTitle => Get("Complete.RemovedTitle");
 
-    public string CompleteRemovedDataKept => Get("Complete.RemovedDataKept");
-
-    public string CompleteRemovedDataPurged => Get("Complete.RemovedDataPurged");
-
     public string ErrorInstallTitle => Get("Error.InstallTitle");
 
     public string ErrorUninstallTitle => Get("Error.UninstallTitle");

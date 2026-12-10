@@ -55,6 +55,7 @@ public enum IconKind
     ChevronsUpDown,
     Sliders,
     AlertTriangle,
+    Unplug,
 }
 
 /// <summary>
@@ -449,6 +450,18 @@ public sealed class SvgIcon : Control
                     "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z",
                     "M12 9v4",
                     "M12 17h.01",
+                ],
+                [],
+                []),
+
+            IconKind.Unplug => new(
+                [
+                    "M19 5l3-3",
+                    "M2 22l3-3",
+                    "M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z",
+                    "M7.5 13.5L10 11",
+                    "M10.5 16.5L13 14",
+                    "M12 6l6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z",
                 ],
                 [],
                 []),

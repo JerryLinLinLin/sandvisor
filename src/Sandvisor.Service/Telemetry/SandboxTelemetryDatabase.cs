@@ -43,6 +43,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private const string MetaKeySchemaVersion = "schema_version";
     private const string MetaKeySandboxName = "sandbox_name";
     private const string MetaKeyLastRuntimeVmId = "last_runtime_vm_id";
+    private const string MetaKeyLastAgentInstanceId = "last_agent_instance_id";
     private const string MetaKeyLastGuestSequence = "last_guest_sequence";
     private const string MetaKeyGlobalSequence = "global_sequence";
     private const string MetaKeyHasOfflineScan = "has_offline_scan";
@@ -58,6 +59,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
     private string _sandboxName;
     private Guid _lastRuntimeVmId;
+    private string _lastAgentInstanceId = string.Empty;
     private long _lastGuestSequence;
     private long _globalSequence;
     private bool _hasOfflineScan;
@@ -286,13 +288,66 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         return true;
     }
 
-    public long PreparePollCursor(string? sandboxName, Guid runtimeVmId)
+    public int MarkRunningProcessesExited(DateTimeOffset? exitedAtUtc = null)
     {
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
+            using SqliteTransaction tx = _connection.BeginTransaction();
+            int updated = MarkRunningProcessesExitedLocked(tx, exitedAtUtc ?? DateTimeOffset.UtcNow);
+            if (updated > 0)
+            {
+                UpsertMetaLocked(tx, MetaKeyGlobalSequence, _globalSequence.ToString(CultureInfo.InvariantCulture));
+            }
+
+            tx.Commit();
+            return updated;
+        }
+    }
+
+    public void ResetGuestCursorForAgentRestart(string? newAgentInstanceId)
+    {
+        lock (_syncLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            string normalizedAgentId = string.IsNullOrWhiteSpace(newAgentInstanceId)
+                ? string.Empty
+                : newAgentInstanceId.Trim();
+
+            if (!string.IsNullOrEmpty(normalizedAgentId)
+                && string.Equals(_lastAgentInstanceId, normalizedAgentId, StringComparison.Ordinal))
+            {
+                // Already transitioned to this agent instance (for example via an earlier telemetry poll).
+                return;
+            }
+
+            _lastGuestSequence = 0;
+            _lastAgentInstanceId = normalizedAgentId;
+
+            using SqliteTransaction tx = _connection.BeginTransaction();
+            _ = MarkRunningProcessesExitedLocked(tx, DateTimeOffset.UtcNow);
+            UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, _lastAgentInstanceId);
+            UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
+            UpsertMetaLocked(tx, MetaKeyGlobalSequence, _globalSequence.ToString(CultureInfo.InvariantCulture));
+            tx.Commit();
+        }
+    }
+
+    public long PreparePollCursor(string? sandboxName, Guid runtimeVmId, string? agentInstanceId = null)
+    {
+        lock (_syncLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            string normalizedAgentId = string.IsNullOrWhiteSpace(agentInstanceId)
+                ? string.Empty
+                : agentInstanceId.Trim();
+
             bool metaChanged = false;
+            bool shouldMarkProcessesExited = false;
+
             if (!string.IsNullOrWhiteSpace(sandboxName)
                 && !string.Equals(_sandboxName, sandboxName.Trim(), StringComparison.Ordinal))
             {
@@ -305,15 +360,38 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 // Fresh VM boot restarts GuestAgent's in-memory sequence counter at 0.
                 _lastRuntimeVmId = runtimeVmId;
                 _lastGuestSequence = 0;
+                _lastAgentInstanceId = normalizedAgentId;
+                shouldMarkProcessesExited = true;
+                metaChanged = true;
+            }
+            else if (!string.IsNullOrEmpty(normalizedAgentId)
+                && !string.Equals(_lastAgentInstanceId, normalizedAgentId, StringComparison.Ordinal))
+            {
+                bool hadPreviousAgent = !string.IsNullOrEmpty(_lastAgentInstanceId);
+                _lastAgentInstanceId = normalizedAgentId;
+                if (hadPreviousAgent)
+                {
+                    // GuestAgent restarted inside the same VM and lost prior in-memory ETW state.
+                    _lastGuestSequence = 0;
+                    shouldMarkProcessesExited = true;
+                }
+
                 metaChanged = true;
             }
 
             if (metaChanged)
             {
                 using SqliteTransaction tx = _connection.BeginTransaction();
+                if (shouldMarkProcessesExited)
+                {
+                    _ = MarkRunningProcessesExitedLocked(tx, DateTimeOffset.UtcNow);
+                }
+
                 UpsertMetaLocked(tx, MetaKeySandboxName, _sandboxName);
                 UpsertMetaLocked(tx, MetaKeyLastRuntimeVmId, _lastRuntimeVmId.ToString("D"));
+                UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, _lastAgentInstanceId);
                 UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
+                UpsertMetaLocked(tx, MetaKeyGlobalSequence, _globalSequence.ToString(CultureInfo.InvariantCulture));
                 tx.Commit();
             }
 
@@ -338,19 +416,43 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 _sandboxName = sandboxName.Trim();
             }
 
+            string normalizedBatchAgentId = string.IsNullOrWhiteSpace(batch.AgentInstanceId)
+                ? string.Empty
+                : batch.AgentInstanceId.Trim();
+
+            bool shouldMarkProcessesExited = false;
             if (runtimeVmId.HasValue && runtimeVmId.Value != Guid.Empty && _lastRuntimeVmId != runtimeVmId.Value)
             {
                 _lastRuntimeVmId = runtimeVmId.Value;
                 _lastGuestSequence = 0;
+                _lastAgentInstanceId = normalizedBatchAgentId;
+                shouldMarkProcessesExited = true;
+            }
+            else if (!string.IsNullOrEmpty(normalizedBatchAgentId)
+                && !string.Equals(_lastAgentInstanceId, normalizedBatchAgentId, StringComparison.Ordinal))
+            {
+                bool hadPreviousAgent = !string.IsNullOrEmpty(_lastAgentInstanceId);
+                _lastAgentInstanceId = normalizedBatchAgentId;
+                if (hadPreviousAgent)
+                {
+                    _lastGuestSequence = 0;
+                    shouldMarkProcessesExited = true;
+                }
             }
 
             int insertedEvents = 0;
+            int processesChanged = 0;
 
             using (SqliteTransaction tx = _connection.BeginTransaction())
             {
+                if (shouldMarkProcessesExited)
+                {
+                    _ = MarkRunningProcessesExitedLocked(tx, DateTimeOffset.UtcNow);
+                }
+
                 if (batch.Processes is { Count: > 0 })
                 {
-                    MergeProcessesLocked(tx, batch.Processes);
+                    processesChanged = MergeProcessesLocked(tx, batch.Processes);
                 }
 
                 if (batch.ProcessIconsBase64 is { Count: > 0 })
@@ -388,10 +490,16 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         ref maxMergedSequence);
                 }
 
+                if (processesChanged > 0 && insertedEvents == 0)
+                {
+                    _globalSequence++;
+                }
+
                 _lastGuestSequence = Math.Max(maxMergedSequence, batch.LastSequence);
 
                 UpsertMetaLocked(tx, MetaKeySandboxName, _sandboxName);
                 UpsertMetaLocked(tx, MetaKeyLastRuntimeVmId, _lastRuntimeVmId.ToString("D"));
+                UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, _lastAgentInstanceId);
                 UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
                 UpsertMetaLocked(tx, MetaKeyGlobalSequence, _globalSequence.ToString(CultureInfo.InvariantCulture));
 
@@ -982,6 +1090,12 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             _lastRuntimeVmId = parsedVmId;
         }
 
+        if (meta.TryGetValue(MetaKeyLastAgentInstanceId, out string? storedAgentInstanceId)
+            && !string.IsNullOrWhiteSpace(storedAgentInstanceId))
+        {
+            _lastAgentInstanceId = storedAgentInstanceId.Trim();
+        }
+
         if (meta.TryGetValue(MetaKeyLastGuestSequence, out string? storedGuestSeq)
             && long.TryParse(storedGuestSeq, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedGuestSeq))
         {
@@ -1025,6 +1139,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
             UpsertMetaLocked(tx, MetaKeySandboxName, _sandboxName);
             UpsertMetaLocked(tx, MetaKeyLastRuntimeVmId, _lastRuntimeVmId.ToString("D"));
+            UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, _lastAgentInstanceId);
             UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
             UpsertMetaLocked(tx, MetaKeyGlobalSequence, _globalSequence.ToString(CultureInfo.InvariantCulture));
             UpsertMetaLocked(tx, MetaKeyHasOfflineScan, _hasOfflineScan ? "1" : "0");
@@ -1046,7 +1161,27 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         cmd.ExecuteNonQuery();
     }
 
-    private void MergeProcessesLocked(SqliteTransaction tx, IReadOnlyList<TelemetryProcessRecord> processes)
+    private int MarkRunningProcessesExitedLocked(SqliteTransaction tx, DateTimeOffset exitedAtUtc)
+    {
+        using SqliteCommand cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE processes
+            SET is_alive = 0,
+                exited_at_ticks = COALESCE(exited_at_ticks, @exitedTicks)
+            WHERE is_alive = 1;
+            """;
+        cmd.Parameters.AddWithValue("@exitedTicks", exitedAtUtc.UtcTicks);
+        int rowsChanged = cmd.ExecuteNonQuery();
+        if (rowsChanged > 0)
+        {
+            _globalSequence++;
+        }
+
+        return rowsChanged;
+    }
+
+    private int MergeProcessesLocked(SqliteTransaction tx, IReadOnlyList<TelemetryProcessRecord> processes)
     {
         using SqliteCommand cmd = _connection.CreateCommand();
         cmd.Transaction = tx;
@@ -1076,7 +1211,23 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 exit_code = COALESCE(excluded.exit_code, processes.exit_code),
                 is_alive = excluded.is_alive,
                 is_tracked_root = (processes.is_tracked_root OR excluded.is_tracked_root),
-                source = excluded.source;
+                source = excluded.source
+            WHERE
+                processes.process_id IS NOT excluded.process_id
+                OR (excluded.parent_process_id > 0 AND processes.parent_process_id IS NOT excluded.parent_process_id)
+                OR (excluded.process_start_key <> 0 AND processes.process_start_key IS NOT excluded.process_start_key)
+                OR (excluded.parent_process_start_key <> 0 AND processes.parent_process_start_key IS NOT excluded.parent_process_start_key)
+                OR (excluded.creator_process_id > 0 AND processes.creator_process_id IS NOT excluded.creator_process_id)
+                OR (excluded.creation_method IS NOT NULL AND length(trim(excluded.creation_method)) > 0 AND processes.creation_method IS NOT excluded.creation_method)
+                OR (length(trim(excluded.image_name)) > 0 AND processes.image_name IS NOT excluded.image_name)
+                OR (excluded.image_path IS NOT NULL AND length(trim(excluded.image_path)) > 0 AND processes.image_path IS NOT excluded.image_path)
+                OR (excluded.command_line IS NOT NULL AND length(trim(excluded.command_line)) > 0 AND processes.command_line IS NOT excluded.command_line)
+                OR (processes.started_at_ticks <= 0 AND excluded.started_at_ticks > 0)
+                OR (excluded.exited_at_ticks IS NOT NULL AND processes.exited_at_ticks IS NOT excluded.exited_at_ticks)
+                OR (excluded.exit_code IS NOT NULL AND processes.exit_code IS NOT excluded.exit_code)
+                OR processes.is_alive IS NOT excluded.is_alive
+                OR (processes.is_tracked_root = 0 AND excluded.is_tracked_root <> 0)
+                OR processes.source IS NOT excluded.source;
             """;
 
         SqliteParameter pInstanceKey = cmd.Parameters.Add("@instanceKey", SqliteType.Text);
@@ -1096,6 +1247,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteParameter pIsRoot = cmd.Parameters.Add("@isRoot", SqliteType.Integer);
         SqliteParameter pSource = cmd.Parameters.Add("@source", SqliteType.Integer);
 
+        int changedCount = 0;
         for (int i = 0; i < processes.Count; i++)
         {
             TelemetryProcessRecord incoming = processes[i];
@@ -1120,8 +1272,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             pIsAlive.Value = incoming.IsAlive ? 1 : 0;
             pIsRoot.Value = incoming.IsTrackedRoot ? 1 : 0;
             pSource.Value = (int)incoming.Source;
-            cmd.ExecuteNonQuery();
+            changedCount += cmd.ExecuteNonQuery();
         }
+
+        return changedCount;
     }
 
     private string ResolveProcessInstanceKeyLocked(
@@ -1129,28 +1283,46 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         TelemetryProcessRecord incoming,
         long startedAtTicks)
     {
+        bool hasBootScope = _lastRuntimeVmId != Guid.Empty;
         if (incoming.ProcessStartKey > 0)
         {
-            return string.Create(CultureInfo.InvariantCulture, $"k:{incoming.ProcessStartKey}");
+            return hasBootScope
+                ? string.Create(CultureInfo.InvariantCulture, $"b:{_lastRuntimeVmId:N}:k:{incoming.ProcessStartKey}")
+                : string.Create(CultureInfo.InvariantCulture, $"k:{incoming.ProcessStartKey}");
         }
 
         if (startedAtTicks > 0)
         {
-            return string.Create(CultureInfo.InvariantCulture, $"p:{incoming.ProcessId}:{startedAtTicks}");
+            return hasBootScope
+                ? string.Create(CultureInfo.InvariantCulture, $"b:{_lastRuntimeVmId:N}:p:{incoming.ProcessId}:{startedAtTicks}")
+                : string.Create(CultureInfo.InvariantCulture, $"p:{incoming.ProcessId}:{startedAtTicks}");
         }
 
         if (incoming.ProcessId > 0)
         {
             using SqliteCommand findCmd = _connection.CreateCommand();
             findCmd.Transaction = tx;
-            findCmd.CommandText = """
-                SELECT instance_key
-                FROM processes
-                WHERE process_id = @pid AND process_start_key = 0
-                ORDER BY is_alive DESC, started_at_ticks DESC
-                LIMIT 1;
-                """;
+            findCmd.CommandText = hasBootScope
+                ? """
+                  SELECT instance_key
+                  FROM processes
+                  WHERE process_id = @pid AND process_start_key = 0 AND instance_key LIKE @bootPrefix
+                  ORDER BY is_alive DESC, started_at_ticks DESC
+                  LIMIT 1;
+                  """
+                : """
+                  SELECT instance_key
+                  FROM processes
+                  WHERE process_id = @pid AND process_start_key = 0
+                  ORDER BY is_alive DESC, started_at_ticks DESC
+                  LIMIT 1;
+                  """;
             findCmd.Parameters.AddWithValue("@pid", incoming.ProcessId);
+            if (hasBootScope)
+            {
+                findCmd.Parameters.AddWithValue("@bootPrefix", $"b:{_lastRuntimeVmId:N}:%");
+            }
+
             object? existingKey = findCmd.ExecuteScalar();
             if (existingKey is string existingStr && !string.IsNullOrEmpty(existingStr))
             {
@@ -1158,7 +1330,9 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             }
         }
 
-        return string.Create(CultureInfo.InvariantCulture, $"p:{incoming.ProcessId}:0");
+        return hasBootScope
+            ? string.Create(CultureInfo.InvariantCulture, $"b:{_lastRuntimeVmId:N}:p:{incoming.ProcessId}:0")
+            : string.Create(CultureInfo.InvariantCulture, $"p:{incoming.ProcessId}:0");
     }
 
     private void MergeProcessIconsLocked(SqliteTransaction tx, IReadOnlyDictionary<string, string> iconsBase64)

@@ -44,8 +44,6 @@
   "Progress.UninstallingTitle": "Sandvisor を削除しています...",
   "Complete.InstalledTitle": "Sandvisor の準備が整いました",
   "Complete.RemovedTitle": "Sandvisor を削除しました",
-  "Complete.RemovedDataKept": "プログラムファイルとサービスを削除しました。C:\\ProgramData\\Sandvisor のデータは保持されています。",
-  "Complete.RemovedDataPurged": "プログラムファイル、サービス、およびサンドボックスデータを削除しました。",
   "Error.InstallTitle": "インストールに失敗しました",
   "Error.UninstallTitle": "アンインストールに失敗しました",
   "Error.RollbackSucceededNote": "以前の Sandvisor インストール状態を自動的に復元しました。",

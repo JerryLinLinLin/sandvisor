@@ -17,12 +17,20 @@ internal sealed class ActiveSandboxSession
 {
     private readonly Lock _stateLock = new();
     private readonly List<HcsPlan9Share> _extraPlan9Shares = [];
+    private readonly List<ActivePlan9Mount> _extraPlan9Mounts = [];
+    private readonly List<ActivePlan9Mount> _gpuDriverStoreMounts = [];
     private readonly List<ActivePlan9Mount> _profilePlan9Mounts = [];
     private readonly HashSet<string> _occupiedGuestMountPoints = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _deliveredDropPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _watchLaunchPaths = [];
+    private readonly HashSet<string> _watchLaunchPathSet = new(StringComparer.OrdinalIgnoreCase);
     private readonly bool _canSaveVmState;
 
     private SandboxInstanceState _state;
+    private GuestAgentHealth _agentHealth = GuestAgentHealth.Healthy;
+    private string? _lastKnownAgentInstanceId;
+    private int _consecutiveProbeFailures;
+    private bool _trackInteractiveShellChildren;
     private int _isTelemetryEnabled;
     private int _activeWindowCount;
     private int _activeProcessCount;
@@ -224,6 +232,87 @@ internal sealed class ActiveSandboxSession
         }
     }
 
+    public GuestAgentHealth AgentHealth
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _agentHealth;
+            }
+        }
+        set
+        {
+            lock (_stateLock)
+            {
+                _agentHealth = value;
+            }
+        }
+    }
+
+    public string? LastKnownAgentInstanceId
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _lastKnownAgentInstanceId;
+            }
+        }
+        set
+        {
+            lock (_stateLock)
+            {
+                _lastKnownAgentInstanceId = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+            }
+        }
+    }
+
+    public int ConsecutiveProbeFailures
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _consecutiveProbeFailures;
+            }
+        }
+        set
+        {
+            lock (_stateLock)
+            {
+                _consecutiveProbeFailures = Math.Max(0, value);
+            }
+        }
+    }
+
+    public bool TrackInteractiveShellChildren
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _trackInteractiveShellChildren;
+            }
+        }
+        set
+        {
+            lock (_stateLock)
+            {
+                _trackInteractiveShellChildren = value;
+            }
+        }
+    }
+
+    public int IncrementConsecutiveProbeFailures()
+    {
+        lock (_stateLock)
+        {
+            _consecutiveProbeFailures++;
+            return _consecutiveProbeFailures;
+        }
+    }
+
     public int ActiveWindowCount
     {
         get
@@ -340,11 +429,67 @@ internal sealed class ActiveSandboxSession
         }
     }
 
-    public void RecordExtraPlan9Share(HcsPlan9Share share)
+    public void RecordExtraPlan9Share(
+        HcsPlan9Share share,
+        string? guestMountPoint = null,
+        bool readOnly = true)
     {
+        ArgumentNullException.ThrowIfNull(share);
+
         lock (_stateLock)
         {
             _extraPlan9Shares.Add(share);
+            if (!string.IsNullOrWhiteSpace(guestMountPoint))
+            {
+                string trimmedMountPoint = Path.TrimEndingDirectorySeparator(guestMountPoint.Trim());
+                _extraPlan9Mounts.Add(new ActivePlan9Mount(
+                    RuleId: share.Name,
+                    HostPath: share.Path,
+                    GuestMountPoint: trimmedMountPoint,
+                    ReadOnly: readOnly,
+                    Share: share));
+                _occupiedGuestMountPoints.Add(trimmedMountPoint);
+            }
+        }
+    }
+
+    public void RecordExtraPlan9Mount(ActivePlan9Mount mount)
+    {
+        ArgumentNullException.ThrowIfNull(mount);
+
+        lock (_stateLock)
+        {
+            _extraPlan9Mounts.Add(mount);
+            if (!string.IsNullOrWhiteSpace(mount.GuestMountPoint))
+            {
+                _occupiedGuestMountPoints.Add(Path.TrimEndingDirectorySeparator(mount.GuestMountPoint.Trim()));
+            }
+        }
+    }
+
+    public IReadOnlyList<ActivePlan9Mount> GetExtraPlan9MountsSnapshot()
+    {
+        lock (_stateLock)
+        {
+            return [.. _extraPlan9Mounts];
+        }
+    }
+
+    public void RecordGpuDriverStoreMount(ActivePlan9Mount mount)
+    {
+        ArgumentNullException.ThrowIfNull(mount);
+
+        lock (_stateLock)
+        {
+            _gpuDriverStoreMounts.Add(mount);
+        }
+    }
+
+    public IReadOnlyList<ActivePlan9Mount> GetGpuDriverStoreMountsSnapshot()
+    {
+        lock (_stateLock)
+        {
+            return [.. _gpuDriverStoreMounts];
         }
     }
 
@@ -431,6 +576,39 @@ internal sealed class ActiveSandboxSession
         }
     }
 
+    public void RecordWatchLaunchPaths(IEnumerable<string>? paths)
+    {
+        if (paths is null)
+        {
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            foreach (string rawPath in paths)
+            {
+                if (string.IsNullOrWhiteSpace(rawPath))
+                {
+                    continue;
+                }
+
+                string cleaned = rawPath.Trim().Trim('"');
+                if (cleaned.Length > 0 && _watchLaunchPathSet.Add(cleaned))
+                {
+                    _watchLaunchPaths.Add(cleaned);
+                }
+            }
+        }
+    }
+
+    public IReadOnlyList<string> GetWatchLaunchPathsSnapshot()
+    {
+        lock (_stateLock)
+        {
+            return [.. _watchLaunchPaths];
+        }
+    }
+
     public RunningSandboxInfo ToRunningInfo(GuestLaunchDescriptor? launchCommandOverride = null)
     {
         lock (_stateLock)
@@ -471,7 +649,8 @@ internal sealed class ActiveSandboxSession
                 IsTelemetryEnabled: IsTelemetryEnabled,
                 EffectiveNetwork: _effectiveNetwork,
                 ActiveSharedFolders: activeSharedFolders,
-                GuestRailTrackerPipeName: GuestRailTrackerPipeName);
+                GuestRailTrackerPipeName: GuestRailTrackerPipeName,
+                AgentHealth: _agentHealth);
         }
     }
 }

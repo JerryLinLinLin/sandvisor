@@ -13,6 +13,16 @@ using Sandvisor.Core.Storage;
 
 namespace Sandvisor.Service.Orchestration;
 
+internal readonly record struct GuestAgentIdentity(
+    bool Ready,
+    string? AgentVersion,
+    string? AgentSha256,
+    string? AgentInstanceId);
+
+internal readonly record struct GuestAgentUpgradeResult(
+    bool UpToDate,
+    string? AgentInstanceId);
+
 internal sealed partial class GuestControlClient
 {
     private readonly record struct CachedHostFileHash(
@@ -170,12 +180,12 @@ internal sealed partial class GuestControlClient
         Guid runtimeVmId,
         CancellationToken cancellationToken = default)
     {
-        (bool ready, string? agentVersion, _) = await PingIdentityAsync(runtimeVmId, cancellationToken)
+        GuestAgentIdentity identity = await PingIdentityAsync(runtimeVmId, cancellationToken)
             .ConfigureAwait(false);
-        return (ready, agentVersion);
+        return (identity.Ready, identity.AgentVersion);
     }
 
-    public async Task<(bool Ready, string? AgentVersion, string? AgentSha256)> PingIdentityAsync(
+    public async Task<GuestAgentIdentity> PingIdentityAsync(
         Guid runtimeVmId,
         CancellationToken cancellationToken = default)
     {
@@ -187,7 +197,11 @@ internal sealed partial class GuestControlClient
                 s_pingTimeout,
                 cancellationToken).ConfigureAwait(false);
 
-            return (response.Success, response.GuestAgentVersion, response.AgentSha256);
+            return new GuestAgentIdentity(
+                response.Success,
+                response.GuestAgentVersion,
+                response.AgentSha256,
+                response.AgentInstanceId);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -195,19 +209,19 @@ internal sealed partial class GuestControlClient
         }
         catch (OperationCanceledException)
         {
-            return (false, null, null);
+            return default;
         }
         catch (TimeoutException)
         {
-            return (false, null, null);
+            return default;
         }
         catch (SocketException)
         {
-            return (false, null, null);
+            return default;
         }
         catch (IOException)
         {
-            return (false, null, null);
+            return default;
         }
     }
 
@@ -751,7 +765,7 @@ internal sealed partial class GuestControlClient
         return true;
     }
 
-    public async Task<bool> TryEnsureGuestAgentUpToDateAsync(
+    public async Task<GuestAgentUpgradeResult> TryEnsureGuestAgentUpToDateAsync(
         Guid vmGuid,
         SoftwareTemplateRecord? template,
         BaseImageRecord? baseImage = null,
@@ -764,17 +778,19 @@ internal sealed partial class GuestControlClient
 
         if (vmGuid == Guid.Empty)
         {
-            return false;
+            return default;
         }
 
-        (bool ready, string? currentVersion, string? currentSha256) = await PingIdentityAsync(vmGuid, cancellationToken)
+        GuestAgentIdentity identity = await PingIdentityAsync(vmGuid, cancellationToken)
             .ConfigureAwait(false);
-        if (!ready)
+        if (!identity.Ready)
         {
             LogGuestUpgradePingFailed(effectiveLogger, vmGuid);
-            return false;
+            return default;
         }
 
+        string? currentVersion = identity.AgentVersion;
+        string? currentSha256 = identity.AgentSha256;
         string hostAgentPath = Path.Combine(AppContext.BaseDirectory, "Sandvisor.GuestAgent.exe");
         string? hostSha256 = await TryGetCachedHostAgentSha256Async(hostAgentPath, cancellationToken)
             .ConfigureAwait(false);
@@ -782,13 +798,13 @@ internal sealed partial class GuestControlClient
         if (IsGuestAgentUpToDate(currentVersion, currentSha256, ExpectedGuestAgentVersion, hostSha256))
         {
             LogGuestAgentUpToDate(effectiveLogger, vmGuid, currentVersion ?? ExpectedGuestAgentVersion);
-            return true;
+            return new GuestAgentUpgradeResult(UpToDate: true, AgentInstanceId: identity.AgentInstanceId);
         }
 
         if (string.IsNullOrWhiteSpace(hostSha256) || !File.Exists(hostAgentPath))
         {
             LogHostAgentBinaryMissing(effectiveLogger, vmGuid, hostAgentPath);
-            return false;
+            return new GuestAgentUpgradeResult(UpToDate: false, AgentInstanceId: identity.AgentInstanceId);
         }
 
         string oldVersion = string.IsNullOrWhiteSpace(currentVersion) ? "unknown" : currentVersion.Trim();
@@ -825,7 +841,7 @@ internal sealed partial class GuestControlClient
                 else
                 {
                     LogGuestUpgradeRejected(effectiveLogger, vmGuid, oldVersion, upgradeResponse.ErrorMessage ?? "Unknown error");
-                    return false;
+                    return new GuestAgentUpgradeResult(UpToDate: false, AgentInstanceId: identity.AgentInstanceId);
                 }
             }
             catch (IOException)
@@ -840,7 +856,7 @@ internal sealed partial class GuestControlClient
 
             if (!upgradeTriggered)
             {
-                return false;
+                return new GuestAgentUpgradeResult(UpToDate: false, AgentInstanceId: identity.AgentInstanceId);
             }
 
             using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -848,13 +864,11 @@ internal sealed partial class GuestControlClient
 
             while (!deadlineCts.IsCancellationRequested)
             {
-                bool upgradedReady;
-                string? upgradedVersion;
-                string? upgradedSha256;
+                GuestAgentIdentity upgradedIdentity;
                 try
                 {
                     await Task.Delay(s_upgradePollDelay, deadlineCts.Token).ConfigureAwait(false);
-                    (upgradedReady, upgradedVersion, upgradedSha256) = await PingIdentityAsync(
+                    upgradedIdentity = await PingIdentityAsync(
                         vmGuid,
                         deadlineCts.Token).ConfigureAwait(false);
                 }
@@ -862,8 +876,13 @@ internal sealed partial class GuestControlClient
                 {
                     break;
                 }
-                if (upgradedReady
-                    && IsGuestAgentUpToDate(upgradedVersion, upgradedSha256, ExpectedGuestAgentVersion, expectedSha256))
+
+                if (upgradedIdentity.Ready
+                    && IsGuestAgentUpToDate(
+                        upgradedIdentity.AgentVersion,
+                        upgradedIdentity.AgentSha256,
+                        ExpectedGuestAgentVersion,
+                        expectedSha256))
                 {
                     LogGuestUpgradeSucceeded(effectiveLogger, vmGuid, oldVersion, ExpectedGuestAgentVersion);
 
@@ -877,12 +896,12 @@ internal sealed partial class GuestControlClient
                         detailKey: "Activity.GuestAgentUpgradedDetail",
                         detailArgs: [oldVersion, ExpectedGuestAgentVersion],
                         diagnosticTrace: $"vmId={vmGuid:D}\noldVersion={oldVersion}\nnewVersion={ExpectedGuestAgentVersion}\nsha256={expectedSha256}\nservice={guestSvcName}\npath={guestExePath}");
-                    return true;
+                    return new GuestAgentUpgradeResult(UpToDate: true, AgentInstanceId: upgradedIdentity.AgentInstanceId);
                 }
             }
 
             LogGuestUpgradeTimeout(effectiveLogger, vmGuid, oldVersion, ExpectedGuestAgentVersion);
-            return false;
+            return new GuestAgentUpgradeResult(UpToDate: false, AgentInstanceId: identity.AgentInstanceId);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -895,7 +914,7 @@ internal sealed partial class GuestControlClient
             or UnauthorizedAccessException)
         {
             LogGuestUpgradeFailed(effectiveLogger, vmGuid, oldVersion, ex);
-            return false;
+            return new GuestAgentUpgradeResult(UpToDate: false, AgentInstanceId: identity.AgentInstanceId);
         }
     }
 

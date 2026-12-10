@@ -44,8 +44,6 @@
   "Progress.UninstallingTitle": "Removing Sandvisor...",
   "Complete.InstalledTitle": "Sandvisor is ready",
   "Complete.RemovedTitle": "Sandvisor has been removed",
-  "Complete.RemovedDataKept": "Program files and services removed. Data in C:\\ProgramData\\Sandvisor was preserved.",
-  "Complete.RemovedDataPurged": "Program files, services, and sandbox data have been removed.",
   "Error.InstallTitle": "Installation failed",
   "Error.UninstallTitle": "Uninstall failed",
   "Error.RollbackSucceededNote": "Previous Sandvisor installation was automatically restored.",

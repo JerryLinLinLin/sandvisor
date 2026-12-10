@@ -356,7 +356,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
     }
 
-    public GuestTelemetryBatch DrainOrGetSince(long afterSequence)
+    public GuestTelemetryBatch DrainOrGetSince(long afterSequence, string? agentInstanceId = null)
     {
         List<string>? pathsToExtract = null;
         lock (_stateLock)
@@ -510,7 +510,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 Files: files,
                 Registry: registry,
                 Network: network,
-                ProcessIconsBase64: iconsToSend is { Count: > 0 } ? iconsToSend : null);
+                ProcessIconsBase64: iconsToSend is { Count: > 0 } ? iconsToSend : null,
+                AgentInstanceId: string.IsNullOrWhiteSpace(agentInstanceId) ? null : agentInstanceId.Trim());
         }
     }
 

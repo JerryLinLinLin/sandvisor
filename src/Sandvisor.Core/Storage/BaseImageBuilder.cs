@@ -1896,6 +1896,7 @@ public sealed partial class BaseImageBuilder
             $"sc.exe description {guestLayout.GuestAgentServiceName} \"{guestLayout.GuestAgentDescription}\" >nul 2>&1",
             $"sc.exe config {guestLayout.GuestAgentServiceName} start= demand >nul 2>&1",
             $"sc.exe failure {guestLayout.GuestAgentServiceName} reset= 60 actions= restart/1000/restart/2000/restart/5000 >nul 2>&1",
+            $"sc.exe failureflag {guestLayout.GuestAgentServiceName} 1 >nul 2>&1",
             "sc.exe config TermService start= auto >nul 2>&1",
             "netsh.exe advfirewall firewall delete rule name=\"Remote Desktop Service\" >nul 2>&1",
             "netsh.exe advfirewall firewall add rule name=\"Remote Desktop Service\" dir=in action=allow protocol=TCP localport=3389 >nul 2>&1",

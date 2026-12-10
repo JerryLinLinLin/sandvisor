@@ -15,6 +15,7 @@ using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
 using Sandvisor.GuestAgent.Services;
+using Sandvisor.GuestAgent.WinFsp;
 using Sandvisor.Service.Orchestration;
 using Sandvisor.Tests.Helpers;
 using Xunit;
@@ -1241,6 +1242,375 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 }
             }
         }
+    }
+
+    [Fact]
+    public async Task PersistentRestartTelemetryIsolatesBootsMarksPriorExitedAndResetsCursorOnAgentRestart()
+    {
+        const string SandboxId = "sbx-round10-persistent-boots";
+        const string SandboxName = "Persistent Boot Isolation Box";
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorRound10Boots_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        string dbPath = SandboxTelemetryDatabase.GetDatabasePath(workspace, SandboxId);
+
+        try
+        {
+            // 1. Real GuestControlServer over TCP loopback reports a consistent non-empty AgentInstanceId
+            //    across Ping, GetActiveProcesses, and GetTelemetry (including GuestTelemetryBatch.AgentInstanceId),
+            //    and a second server instance generates a distinct AgentInstanceId.
+            string agent1;
+            string agent2;
+
+            await using (var mountManager1 = new Plan9MountManager(startWinFspDispatcher: false))
+            await using (GuestControlServer server1 = GuestControlServer.CreateForTcpLoopback(
+                listenPort: 0,
+                mountManager: mountManager1,
+                ownsMountManager: false))
+            {
+                server1.Start();
+                Assert.True(server1.IsRunning);
+                Assert.NotNull(server1.LocalListenPort);
+
+                using var client1 = new TcpClient { NoDelay = true };
+                await client1.ConnectAsync(IPAddress.Loopback, server1.LocalListenPort.Value, ct);
+                NetworkStream stream1 = client1.GetStream();
+
+                GuestControlResponse ping1 = await SendGuestControlAsync(
+                    stream1,
+                    new GuestControlRequest(Guid.NewGuid().ToString("N"), GuestControlCommands.Ping),
+                    ct);
+                Assert.True(ping1.Success, ping1.ErrorMessage);
+                Assert.False(string.IsNullOrWhiteSpace(ping1.AgentInstanceId));
+                Assert.Equal(server1.AgentInstanceId, ping1.AgentInstanceId);
+                agent1 = ping1.AgentInstanceId;
+
+                GuestControlResponse active1 = await SendGuestControlAsync(
+                    stream1,
+                    new GuestControlRequest(Guid.NewGuid().ToString("N"), GuestControlCommands.GetActiveProcesses),
+                    ct);
+                Assert.True(active1.Success, active1.ErrorMessage);
+                Assert.Equal(agent1, active1.AgentInstanceId);
+
+                GuestControlResponse telemetry1 = await SendGuestControlAsync(
+                    stream1,
+                    new GuestControlRequest(Guid.NewGuid().ToString("N"), GuestControlCommands.GetTelemetry, AfterSequence: 0),
+                    ct);
+                Assert.True(telemetry1.Success, telemetry1.ErrorMessage);
+                Assert.NotNull(telemetry1.Telemetry);
+                Assert.Equal(agent1, telemetry1.AgentInstanceId);
+                Assert.Equal(agent1, telemetry1.Telemetry.AgentInstanceId);
+            }
+
+            await using (var mountManager2 = new Plan9MountManager(startWinFspDispatcher: false))
+            await using (GuestControlServer server2 = GuestControlServer.CreateForTcpLoopback(
+                listenPort: 0,
+                mountManager: mountManager2,
+                ownsMountManager: false))
+            {
+                server2.Start();
+                Assert.True(server2.IsRunning);
+                Assert.NotNull(server2.LocalListenPort);
+
+                using var client2 = new TcpClient { NoDelay = true };
+                await client2.ConnectAsync(IPAddress.Loopback, server2.LocalListenPort.Value, ct);
+                NetworkStream stream2 = client2.GetStream();
+
+                GuestControlResponse ping2 = await SendGuestControlAsync(
+                    stream2,
+                    new GuestControlRequest(Guid.NewGuid().ToString("N"), GuestControlCommands.Ping),
+                    ct);
+                Assert.True(ping2.Success, ping2.ErrorMessage);
+                Assert.False(string.IsNullOrWhiteSpace(ping2.AgentInstanceId));
+                Assert.Equal(server2.AgentInstanceId, ping2.AgentInstanceId);
+                Assert.NotEqual(agent1, ping2.AgentInstanceId);
+                agent2 = ping2.AgentInstanceId;
+            }
+
+            Guid vmId1 = Guid.NewGuid();
+            Guid vmId2 = Guid.NewGuid();
+            string agent3 = $"agent-restarted-{Guid.NewGuid():N}";
+            DateTimeOffset t0 = new(2026, 12, 10, 9, 0, 0, TimeSpan.Zero);
+
+            using (var db = new SandboxTelemetryDatabase(SandboxId, SandboxName, dbPath))
+            {
+                // 2. Boot #1 (vmId1, agent1): merge alive process (ProcessStartKey = 9999, Pid = 1234) + file events 1..5.
+                Assert.Equal(0L, db.PreparePollCursor(SandboxName, vmId1, agent1));
+
+                var boot1Batch = new GuestTelemetryBatch(
+                    LastSequence: 5,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(
+                            ProcessId: 1234,
+                            ParentProcessId: 400,
+                            ImageName: "boot1-worker.exe",
+                            ImagePath: @"C:\Apps\boot1-worker.exe",
+                            CommandLine: "\"C:\\Apps\\boot1-worker.exe\" --boot1",
+                            StartedAtUtc: t0,
+                            ExitedAtUtc: null,
+                            ExitCode: null,
+                            IsAlive: true,
+                            IsTrackedRoot: true,
+                            Source: TelemetrySource.LiveKernel,
+                            ProcessStartKey: 9999UL,
+                            ParentProcessStartKey: 0UL),
+                    ],
+                    Files:
+                    [
+                        new TelemetryFileEvent(1, t0.AddSeconds(1), "Created", @"C:\Users\admin\Desktop\boot1-1.txt", "boot1-worker.exe", 1234, 16, null, true),
+                        new TelemetryFileEvent(2, t0.AddSeconds(2), "Created", @"C:\Users\admin\Desktop\boot1-2.txt", "boot1-worker.exe", 1234, 16, null, true),
+                        new TelemetryFileEvent(3, t0.AddSeconds(3), "Created", @"C:\Users\admin\Desktop\boot1-3.txt", "boot1-worker.exe", 1234, 16, null, true),
+                        new TelemetryFileEvent(4, t0.AddSeconds(4), "Created", @"C:\Users\admin\Desktop\boot1-4.txt", "boot1-worker.exe", 1234, 16, null, true),
+                        new TelemetryFileEvent(5, t0.AddSeconds(5), "Created", @"C:\Users\admin\Desktop\boot1-5.txt", "boot1-worker.exe", 1234, 16, null, true),
+                    ],
+                    Registry: [],
+                    Network: [],
+                    AgentInstanceId: agent1);
+
+                db.MergeGuestBatch(SandboxName, boot1Batch, vmId1);
+                Assert.Equal(5L, db.PreparePollCursor(SandboxName, vmId1, agent1));
+
+                TelemetrySummaryResponse summaryBoot1 = db.GetSummary(
+                    SandboxName,
+                    isRunning: true,
+                    isMonitoringEnabled: true,
+                    canOfflineScan: false);
+                Assert.Equal(1, summaryBoot1.ProcessCount);
+                Assert.Equal(5, summaryBoot1.FileCount);
+                Assert.True(summaryBoot1.LastSequence >= 5L);
+
+                TelemetryPageResponse procPageBoot1 = db.QueryPage(new TelemetryPageQueryRequest(
+                    SandboxId: SandboxId,
+                    Tab: TelemetryPageTab.ProcessTree,
+                    Page: 1,
+                    PageSize: 20));
+                TelemetryProcessRecord boot1AliveProcess = Assert.Single(procPageBoot1.Processes!);
+                Assert.True(boot1AliveProcess.IsAlive);
+                Assert.Equal(9999UL, boot1AliveProcess.ProcessStartKey);
+                Assert.Equal(1234, boot1AliveProcess.ProcessId);
+
+                // 3. Persistent sandbox stop: MarkRunningProcessesExited marks Boot #1 exited and bumps LastSequence.
+                int markedExited = db.MarkRunningProcessesExited(t0.AddSeconds(30));
+                Assert.Equal(1, markedExited);
+
+                TelemetrySummaryResponse summaryAfterStop = db.GetSummary(
+                    SandboxName,
+                    isRunning: false,
+                    isMonitoringEnabled: true,
+                    canOfflineScan: true);
+                Assert.True(summaryAfterStop.LastSequence > summaryBoot1.LastSequence);
+
+                TelemetryPageResponse procPageAfterStop = db.QueryPage(new TelemetryPageQueryRequest(
+                    SandboxId: SandboxId,
+                    Tab: TelemetryPageTab.ProcessTree,
+                    Page: 1,
+                    PageSize: 20));
+                TelemetryProcessRecord boot1ExitedProcess = Assert.Single(procPageAfterStop.Processes!);
+                Assert.False(boot1ExitedProcess.IsAlive);
+                Assert.NotNull(boot1ExitedProcess.ExitedAtUtc);
+
+                // 4. Boot #2 (vmId2, agent2): PreparePollCursor resets to 0; merging the EXACT SAME
+                //    ProcessStartKey = 9999 and Pid = 1234 with ZERO file/reg/net events preserves both boots
+                //    and increments LastSequence for the process-only update.
+                Assert.Equal(0L, db.PreparePollCursor(SandboxName, vmId2, agent2));
+
+                var boot2ProcessOnlyBatch = new GuestTelemetryBatch(
+                    LastSequence: 0,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(
+                            ProcessId: 1234,
+                            ParentProcessId: 400,
+                            ImageName: "boot2-worker.exe",
+                            ImagePath: @"C:\Apps\boot2-worker.exe",
+                            CommandLine: "\"C:\\Apps\\boot2-worker.exe\" --boot2",
+                            StartedAtUtc: t0.AddMinutes(5),
+                            ExitedAtUtc: null,
+                            ExitCode: null,
+                            IsAlive: true,
+                            IsTrackedRoot: true,
+                            Source: TelemetrySource.LiveKernel,
+                            ProcessStartKey: 9999UL,
+                            ParentProcessStartKey: 0UL),
+                    ],
+                    Files: [],
+                    Registry: [],
+                    Network: [],
+                    AgentInstanceId: agent2);
+
+                db.MergeGuestBatch(SandboxName, boot2ProcessOnlyBatch, vmId2);
+
+                TelemetrySummaryResponse summaryBoot2 = db.GetSummary(
+                    SandboxName,
+                    isRunning: true,
+                    isMonitoringEnabled: true,
+                    canOfflineScan: false);
+                Assert.Equal(2, summaryBoot2.ProcessCount);
+                Assert.Equal(5, summaryBoot2.FileCount);
+                Assert.True(summaryBoot2.LastSequence > summaryAfterStop.LastSequence);
+
+                TelemetryPageResponse procPageBoot2 = db.QueryPage(new TelemetryPageQueryRequest(
+                    SandboxId: SandboxId,
+                    Tab: TelemetryPageTab.ProcessTree,
+                    Page: 1,
+                    PageSize: 20));
+                Assert.Equal(2, procPageBoot2.TotalCount);
+
+                TelemetryProcessRecord storedBoot1 = Assert.Single(
+                    procPageBoot2.Processes!,
+                    p => string.Equals(p.ImageName, "boot1-worker.exe", StringComparison.Ordinal));
+                TelemetryProcessRecord storedBoot2 = Assert.Single(
+                    procPageBoot2.Processes!,
+                    p => string.Equals(p.ImageName, "boot2-worker.exe", StringComparison.Ordinal));
+                Assert.False(storedBoot1.IsAlive);
+                Assert.True(storedBoot2.IsAlive);
+                Assert.Equal(9999UL, storedBoot1.ProcessStartKey);
+                Assert.Equal(9999UL, storedBoot2.ProcessStartKey);
+
+                // Verify BuildIndentedProcessRows disambiguates children across two boots sharing ProcessStartKey = 9999.
+                var boot1Child = new TelemetryProcessRecord(
+                    ProcessId: 2001,
+                    ParentProcessId: 1234,
+                    ImageName: "boot1-child.exe",
+                    ImagePath: @"C:\Apps\boot1-child.exe",
+                    CommandLine: null,
+                    StartedAtUtc: t0.AddSeconds(8),
+                    ExitedAtUtc: t0.AddSeconds(20),
+                    ExitCode: 0,
+                    IsAlive: false,
+                    IsTrackedRoot: false,
+                    Source: TelemetrySource.LiveKernel,
+                    ProcessStartKey: 10001UL,
+                    ParentProcessStartKey: 9999UL);
+                var boot2Child = new TelemetryProcessRecord(
+                    ProcessId: 2002,
+                    ParentProcessId: 1234,
+                    ImageName: "boot2-child.exe",
+                    ImagePath: @"C:\Apps\boot2-child.exe",
+                    CommandLine: null,
+                    StartedAtUtc: t0.AddMinutes(5).AddSeconds(8),
+                    ExitedAtUtc: null,
+                    ExitCode: null,
+                    IsAlive: true,
+                    IsTrackedRoot: false,
+                    Source: TelemetrySource.LiveKernel,
+                    ProcessStartKey: 10002UL,
+                    ParentProcessStartKey: 9999UL);
+
+                List<(TelemetryProcessRecord Process, int Depth)> indented = SandboxTelemetryDatabase.BuildIndentedProcessRows(
+                    [boot2Child, boot1Child, storedBoot2, storedBoot1]);
+                Assert.Equal(4, indented.Count);
+                Assert.Equal("boot1-worker.exe", indented[0].Process.ImageName);
+                Assert.Equal(0, indented[0].Depth);
+                Assert.Equal("boot1-child.exe", indented[1].Process.ImageName);
+                Assert.Equal(1, indented[1].Depth);
+                Assert.Equal("boot2-worker.exe", indented[2].Process.ImageName);
+                Assert.Equal(0, indented[2].Depth);
+                Assert.Equal("boot2-child.exe", indented[3].Process.ImageName);
+                Assert.Equal(1, indented[3].Depth);
+
+                // 5. Same-VM GuestAgent restart (vmId2, agent3): advance Boot #2 guest sequence to 5, then
+                //    switch to agent3 on the SAME vmId2 -> cursor resets to 0 and Sequence = 1 (< 5) is ACCEPTED!
+                var boot2AdvanceSeqBatch = new GuestTelemetryBatch(
+                    LastSequence: 5,
+                    Processes: [],
+                    Files:
+                    [
+                        new TelemetryFileEvent(5, t0.AddMinutes(5).AddSeconds(12), "Created", @"C:\Users\admin\Desktop\boot2-before-restart.txt", "boot2-worker.exe", 1234, 32, null, true),
+                    ],
+                    Registry: [],
+                    Network: [],
+                    AgentInstanceId: agent2);
+                db.MergeGuestBatch(SandboxName, boot2AdvanceSeqBatch, vmId2);
+                Assert.Equal(5L, db.PreparePollCursor(SandboxName, vmId2, agent2));
+
+                long cursorAfterAgentRestart = db.PreparePollCursor(SandboxName, vmId2, agent3);
+                Assert.Equal(0L, cursorAfterAgentRestart);
+
+                var agent3LowSeqBatch = new GuestTelemetryBatch(
+                    LastSequence: 1,
+                    Processes: [],
+                    Files:
+                    [
+                        new TelemetryFileEvent(1, t0.AddMinutes(6), "Created", @"C:\Users\admin\Desktop\agent3-after-restart-seq1.txt", "boot2-worker.exe", 1234, 64, null, true),
+                    ],
+                    Registry: [],
+                    Network: [],
+                    AgentInstanceId: agent3);
+                db.MergeGuestBatch(SandboxName, agent3LowSeqBatch, vmId2);
+
+                Assert.Equal(1L, db.PreparePollCursor(SandboxName, vmId2, agent3));
+
+                TelemetrySummaryResponse summaryAfterAgentRestart = db.GetSummary(
+                    SandboxName,
+                    isRunning: true,
+                    isMonitoringEnabled: true,
+                    canOfflineScan: false);
+                Assert.Equal(2, summaryAfterAgentRestart.ProcessCount);
+                Assert.Equal(7, summaryAfterAgentRestart.FileCount);
+
+                TelemetryPageResponse filesAfterAgentRestart = db.QueryPage(new TelemetryPageQueryRequest(
+                    SandboxId: SandboxId,
+                    Tab: TelemetryPageTab.Files,
+                    Page: 1,
+                    PageSize: 20));
+                Assert.Contains(
+                    filesAfterAgentRestart.Files!,
+                    f => string.Equals(f.Path, @"C:\Users\admin\Desktop\agent3-after-restart-seq1.txt", StringComparison.OrdinalIgnoreCase));
+            }
+
+            // Reopen WAL DB from disk to confirm cross-boot and post-restart durability.
+            using var reopened = new SandboxTelemetryDatabase(SandboxId, SandboxName, dbPath);
+            TelemetrySummaryResponse reopenedSummary = reopened.GetSummary(
+                SandboxName,
+                isRunning: false,
+                isMonitoringEnabled: true,
+                canOfflineScan: true);
+            Assert.Equal(2, reopenedSummary.ProcessCount);
+            Assert.Equal(7, reopenedSummary.FileCount);
+            Assert.Equal(1L, reopened.PreparePollCursor(SandboxName, vmId2, agent3));
+        }
+        finally
+        {
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                    // Best-effort temp cleanup.
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Best-effort temp cleanup.
+                }
+            }
+        }
+    }
+
+    private static async Task<GuestControlResponse> SendGuestControlAsync(
+        Stream stream,
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        await IpcFraming.SendAsync(
+            stream,
+            request,
+            SandvisorIpcJsonContext.Default.GuestControlRequest,
+            cancellationToken).ConfigureAwait(false);
+
+        GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+            stream,
+            SandvisorIpcJsonContext.Default.GuestControlResponse,
+            cancellationToken).ConfigureAwait(false);
+
+        Assert.NotNull(response);
+        return response;
     }
 
     private static int QueryParentProcessId(int processId)

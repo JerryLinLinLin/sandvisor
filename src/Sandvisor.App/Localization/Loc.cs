@@ -780,6 +780,36 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SandboxesOutdatedActionBlockedTooltip => GetApp("Sandboxes.OutdatedActionBlockedTooltip");
     public string SandboxesNewSandboxNoCompatibleTemplateTooltip => GetApp("Sandboxes.NewSandboxNoCompatibleTemplateTooltip");
 
+    public string NotifyStartingTitle => GetApp("Notify.StartingTitle");
+    public string NotifyStartedTitle => GetApp("Notify.StartedTitle");
+    public string NotifyFailedTitle => GetApp("Notify.FailedTitle");
+    public string NotifyAgentUnresponsiveBody => GetApp("Notify.AgentUnresponsiveBody");
+
+    public string HomeNoTemplateOverlayTitle => GetApp("Home.NoTemplateOverlayTitle");
+    public string HomeNoTemplateOverlayDesc => GetApp("Home.NoTemplateOverlayDesc");
+    public string HomeNoTemplateOverlayAction => GetApp("Home.NoTemplateOverlayAction");
+    public string HomeBuildingTemplateOverlayTitle => GetApp("Home.BuildingTemplateOverlayTitle");
+    public string HomeBuildingTemplateOverlayDesc => GetApp("Home.BuildingTemplateOverlayDesc");
+    public string HomeBuildingTemplateOverlayAction => GetApp("Home.BuildingTemplateOverlayAction");
+    public string HomeNoBaseImageOverlayTitle => GetApp("Home.NoBaseImageOverlayTitle");
+    public string HomeNoBaseImageOverlayDesc => GetApp("Home.NoBaseImageOverlayDesc");
+    public string HomeNoBaseImageOverlayAction => GetApp("Home.NoBaseImageOverlayAction");
+    public string HomeNoTemplatesPlaceholder => GetApp("Home.NoTemplatesPlaceholder");
+    public string StandbyNoTemplates => GetApp("Standby.NoTemplates");
+
+    public string AgentUnresponsiveShort => GetApp("Agent.UnresponsiveShort");
+    public string AgentUnresponsiveStatusLabel => GetApp("Agent.UnresponsiveStatusLabel");
+    public string AgentUnresponsiveRowTooltip => GetApp("Agent.UnresponsiveRowTooltip");
+    public string AgentForceStop => GetApp("Agent.ForceStop");
+    public string AgentForceStopTooltip => GetApp("Agent.ForceStopTooltip");
+    public string AgentRestartSandbox => GetApp("Agent.RestartSandbox");
+    public string AgentBannerTitle => GetApp("Agent.BannerTitle");
+    public string AgentBannerPersistentDesc => GetApp("Agent.BannerPersistentDesc");
+    public string AgentBannerTemporaryDesc => GetApp("Agent.BannerTemporaryDesc");
+    public string AgentUnavailableControlTooltip => GetApp("Agent.UnavailableControlTooltip");
+    public string AgentInspectorBanner => GetApp("Agent.InspectorBanner");
+    public string AgentInspectorOpenSandbox => GetApp("Agent.InspectorOpenSandbox");
+
     public static bool HasAppKey(string? key)
     {
         if (string.IsNullOrWhiteSpace(key))

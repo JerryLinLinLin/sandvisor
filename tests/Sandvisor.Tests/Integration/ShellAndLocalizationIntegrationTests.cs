@@ -413,6 +413,51 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         AssertCatalogSetParity("Sandvisor.ShellExt", shellExtCatalogs, forbidMiddot: false);
     }
 
+    [Fact]
+    public void SetupCompleteScreenIsMinimalAndInstallerExcludesUnsignedShellExt()
+    {
+        string repoRoot = FindRepositoryRoot();
+
+        // 1. Setup Complete screen omits CompleteSubtitle and uses the minimal Lucide CircleCheck outline paths.
+        string setupMainWindowPath = Path.Combine(repoRoot, "src", "Sandvisor.Setup", "MainWindow.axaml");
+        Assert.True(File.Exists(setupMainWindowPath), $"Setup MainWindow.axaml not found: '{setupMainWindowPath}'.");
+
+        string setupXaml = File.ReadAllText(setupMainWindowPath);
+        Assert.DoesNotContain("CompleteSubtitle", setupXaml, StringComparison.Ordinal);
+
+        XDocument setupDoc = XDocument.Load(setupMainWindowPath);
+        XElement completeScreen = Assert.Single(
+            setupDoc.Descendants(),
+            static e => string.Equals(e.Name.LocalName, "StackPanel", StringComparison.Ordinal)
+                && string.Equals(e.Attribute("IsVisible")?.Value, "{Binding IsCompleteScreen}", StringComparison.Ordinal));
+
+        Assert.Contains(
+            completeScreen.Descendants(),
+            static e => string.Equals(e.Name.LocalName, "TextBlock", StringComparison.Ordinal)
+                && string.Equals(e.Attribute("Text")?.Value, "{Binding CompleteHeadline}", StringComparison.Ordinal));
+
+        List<string> completePathData = completeScreen.Descendants()
+            .Where(static e => string.Equals(e.Name.LocalName, "Path", StringComparison.Ordinal))
+            .Select(static e => e.Attribute("Data")?.Value ?? string.Empty)
+            .ToList();
+
+        Assert.Contains("M12,2 A10,10 0 1,1 12,22 A10,10 0 1,1 12,2 Z", completePathData);
+        Assert.Contains("M9,12 L11,14 L15,10", completePathData);
+
+        // 2. Installer build script excludes unsigned Sandvisor.ShellExt.dll / .csproj while keeping core binaries.
+        string buildInstallerPath = Path.Combine(repoRoot, "scripts", "Build-Installer.ps1");
+        Assert.True(File.Exists(buildInstallerPath), $"Build-Installer.ps1 not found: '{buildInstallerPath}'.");
+
+        string installerScript = File.ReadAllText(buildInstallerPath);
+        Assert.DoesNotContain("Sandvisor.ShellExt.dll", installerScript, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Sandvisor.ShellExt.csproj", installerScript, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Contains("Sandvisor.App.exe", installerScript, StringComparison.Ordinal);
+        Assert.Contains("Sandvisor.Service.exe", installerScript, StringComparison.Ordinal);
+        Assert.Contains("Sandvisor.GuestAgent.exe", installerScript, StringComparison.Ordinal);
+        Assert.Contains("sandvisor-cli.exe", installerScript, StringComparison.Ordinal);
+    }
+
     public void Dispose()
     {
         SandvisorLocalizer.SetLanguage(_originalLanguage);

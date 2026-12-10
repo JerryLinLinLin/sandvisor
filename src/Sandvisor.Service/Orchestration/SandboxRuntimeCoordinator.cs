@@ -36,6 +36,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         string ResourceKey,
         IReadOnlyList<string>? ResourceArgs);
 
+    internal const int DefaultAgentUnresponsiveFailureThreshold = 7;
+
     private const string MaintenanceBorderAccentHex = "#FF9F0A";
     private const string ExplorerExecutablePath = @"C:\Windows\explorer.exe";
     private const string DefaultExplorerWorkingDirectory = @"C:\Users";
@@ -66,11 +68,14 @@ internal sealed partial class SandboxRuntimeCoordinator
     private readonly ActivityLogStore? _activityLog;
     private readonly TimeSpan _processPollInterval;
     private readonly TimeSpan _templateUnlockWaitTimeout;
+    private readonly int _agentUnresponsiveFailureThreshold;
     private readonly Func<Guid, CancellationToken, Task<GuestControlResponse?>> _probeActiveProcessesAsync;
     private readonly Func<ActiveSandboxSession, CancellationToken, Task<string?>>? _waitForVmExitAsync;
     private readonly Func<string?, string?, ResolvedHostVpnAdapter?> _vpnAdapterResolver;
     private Func<ActiveSandboxSession, CancellationToken, Task>? _pollTelemetryAsync;
     private Action<string>? _onSandboxTelemetryCleanup;
+    private Action<string>? _onSandboxStopped;
+    private Action<string, string?>? _onAgentRestarted;
     private bool _defaultBehaviorMonitoringEnabled = true;
     private int _debugLoggingEnabled;
     private int _activeCopyCount;
@@ -96,7 +101,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         Func<Guid, CancellationToken, Task<GuestControlResponse?>>? probeActiveProcessesAsync = null,
         ActivityLogStore? activityLog = null,
         Func<ActiveSandboxSession, CancellationToken, Task<string?>>? waitForVmExitAsync = null,
-        Func<string?, string?, ResolvedHostVpnAdapter?>? vpnAdapterResolver = null)
+        Func<string?, string?, ResolvedHostVpnAdapter?>? vpnAdapterResolver = null,
+        int agentUnresponsiveFailureThreshold = DefaultAgentUnresponsiveFailureThreshold)
     {
         _configStore = configStore;
         _hcsComputeManager = hcsComputeManager;
@@ -108,6 +114,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         _activityLog = activityLog;
         _processPollInterval = processPollInterval ?? s_processPollInterval;
         _templateUnlockWaitTimeout = templateUnlockWaitTimeout ?? s_templateUnlockWaitTimeout;
+        _agentUnresponsiveFailureThreshold = Math.Max(1, agentUnresponsiveFailureThreshold);
         _probeActiveProcessesAsync = probeActiveProcessesAsync ?? _guestControlClient.TryGetActiveProcessesAsync;
         _waitForVmExitAsync = waitForVmExitAsync;
         _vpnAdapterResolver = vpnAdapterResolver ?? HostVpnAdapterDiscovery.ResolveAdapterBinding;
@@ -132,6 +139,16 @@ internal sealed partial class SandboxRuntimeCoordinator
         _onSandboxTelemetryCleanup = cleanupSandboxTelemetry;
     }
 
+    internal void AttachTelemetrySessionLifecycleHooks(
+        Action<string> onSandboxStopped,
+        Action<string, string?> onAgentRestarted)
+    {
+        ArgumentNullException.ThrowIfNull(onSandboxStopped);
+        ArgumentNullException.ThrowIfNull(onAgentRestarted);
+        _onSandboxStopped = onSandboxStopped;
+        _onAgentRestarted = onAgentRestarted;
+    }
+
     internal bool DefaultBehaviorMonitoringEnabled => Volatile.Read(ref _defaultBehaviorMonitoringEnabled);
 
     internal bool IsDebugLoggingEnabled => Volatile.Read(ref _debugLoggingEnabled) != 0;
@@ -152,7 +169,9 @@ internal sealed partial class SandboxRuntimeCoordinator
     {
         foreach (ActiveSandboxSession session in _runningSessions.Values)
         {
-            if (session.IsTemplateMaintenance || session.RuntimeVmId == Guid.Empty)
+            if (session.IsTemplateMaintenance
+                || session.RuntimeVmId == Guid.Empty
+                || session.AgentHealth == GuestAgentHealth.Unresponsive)
             {
                 continue;
             }
@@ -172,7 +191,7 @@ internal sealed partial class SandboxRuntimeCoordinator
     {
         foreach (ActiveSandboxSession session in _runningSessions.Values)
         {
-            if (session.RuntimeVmId == Guid.Empty)
+            if (session.RuntimeVmId == Guid.Empty || session.AgentHealth == GuestAgentHealth.Unresponsive)
             {
                 continue;
             }
@@ -264,6 +283,13 @@ internal sealed partial class SandboxRuntimeCoordinator
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(session);
+
+        if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+        {
+            throw new InvalidOperationException(
+                SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
+        }
+
         session.IsTelemetryEnabled = enabled;
 
         if (session.IsTemplateMaintenance || session.RuntimeVmId == Guid.Empty)
@@ -1016,6 +1042,14 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, session);
 
+            if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
+            }
+
             if (session.LifecycleMode != LifecycleMode.Persistent || session.IsTemplateMaintenance)
             {
                 return new IpcResponse(
@@ -1077,6 +1111,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                         requestId,
                         Success: false,
                         ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", trimmedId));
+                }
+
+                if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
                 }
 
                 teardownStarted = true;
@@ -1156,6 +1198,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                         await DeleteEndpointBestEffortAsync(session.NetworkEndpoint.EndpointId).ConfigureAwait(false);
                     }
 
+                    if (session.LifecycleMode == LifecycleMode.Persistent && !session.IsTemplateMaintenance)
+                    {
+                        InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
+                    }
+
                     session.State = SandboxInstanceState.Faulted;
                 }
 
@@ -1211,7 +1258,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             await DisposeVpnTunnelBridgeBestEffortAsync(session).ConfigureAwait(false);
             await session.RdpTunnel.DisposeAsync().ConfigureAwait(false);
 
-            if (session.RuntimeVmId != Guid.Empty)
+            if (session.RuntimeVmId != Guid.Empty && session.AgentHealth != GuestAgentHealth.Unresponsive)
             {
                 await TryCollectAndPersistGuestDiagnosticsAsync(
                     session.SandboxId,
@@ -1221,11 +1268,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                     CancellationToken.None).ConfigureAwait(false);
             }
 
+            bool gracefulGuestShutdown = session.LifecycleMode != LifecycleMode.Ephemeral
+                && session.AgentHealth != GuestAgentHealth.Unresponsive;
             await ShutdownOrTerminateVmAsync(
                 session.SystemHandle,
                 session.ComputeSystemId,
                 session.RuntimeVmId,
-                gracefulGuestShutdown: session.LifecycleMode != LifecycleMode.Ephemeral).ConfigureAwait(false);
+                gracefulGuestShutdown: gracefulGuestShutdown).ConfigureAwait(false);
             session.SystemHandle.Dispose();
 
             if (session.NetworkEndpoint is not null)
@@ -1250,6 +1299,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
             else
             {
+                InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
                 await TryTouchSandboxLastUsedAsync(session.SandboxId).ConfigureAwait(false);
             }
 
@@ -2322,7 +2372,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
 
             // Auto-upgrade older GuestAgent binaries over HvSocket before mounting Plan 9 shares.
-            bool guestAgentUpToDate = await _guestControlClient
+            GuestAgentUpgradeResult upgradeResult = await _guestControlClient
                 .TryEnsureGuestAgentUpToDateAsync(
                     vmGuid,
                     template,
@@ -2333,18 +2383,20 @@ internal sealed partial class SandboxRuntimeCoordinator
                     cancellationToken)
                 .ConfigureAwait(false);
 
-            if (!guestAgentUpToDate)
+            string? initialAgentInstanceId = upgradeResult.AgentInstanceId;
+            if (!upgradeResult.UpToDate)
             {
-                (bool stillAlive, _) = await _guestControlClient
-                    .PingWithVersionAsync(vmGuid, cancellationToken)
+                GuestAgentIdentity fallbackIdentity = await _guestControlClient
+                    .PingIdentityAsync(vmGuid, cancellationToken)
                     .ConfigureAwait(false);
 
-                if (!stillAlive)
+                if (!fallbackIdentity.Ready)
                 {
                     throw new InvalidOperationException(
                         $"Sandbox '{profile.Name}' (VM '{computeSystemId}') lost SandvisorGuestAgent responsiveness after an incomplete guest helper upgrade attempt.");
                 }
 
+                initialAgentInstanceId = fallbackIdentity.AgentInstanceId ?? initialAgentInstanceId;
                 LogGuestAgentUpgradeIncomplete(_logger, profile.Id, vmGuid, GuestControlClient.ExpectedGuestAgentVersion);
                 _activityLog?.Record(
                     ActivityCategory.System,
@@ -2358,20 +2410,46 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
 
             // P0-3: Mount GPU-PV HostDriverStore Plan 9 shares inside guest before user apps start (Cold Boot only;
-            // Warm Standby already mounted HostDriverStore shares before pausing).
+            // Warm Standby already mounted HostDriverStore shares before pausing, so record them for agent-restart recovery).
+            List<ActivePlan9Mount> gpuDriverStoreMounts = [];
             if (hasGpuPv)
             {
-                for (int i = 0; i < gpuDriverStoreShares.Count; i++)
+                if (fromStandby)
                 {
-                    HcsPlan9Share driverShare = gpuDriverStoreShares[i];
-                    string driverMountPoint = ResolveHostDriverStoreMountPoint(driverShare);
-                    await _guestControlClient.MountPlan9ShareAsync(
-                        vmGuid,
-                        driverShare.AccessName,
-                        driverMountPoint,
-                        readOnly: true,
-                        driverShare.Port,
-                        cancellationToken).ConfigureAwait(false);
+                    IReadOnlyList<HcsPlan9Share> standbyDriverShares = standbyVm!.GpuDriverStoreShares;
+                    for (int i = 0; i < standbyDriverShares.Count; i++)
+                    {
+                        HcsPlan9Share driverShare = standbyDriverShares[i];
+                        string driverMountPoint = ResolveHostDriverStoreMountPoint(driverShare);
+                        gpuDriverStoreMounts.Add(new ActivePlan9Mount(
+                            RuleId: driverShare.Name,
+                            HostPath: driverShare.Path,
+                            GuestMountPoint: driverMountPoint,
+                            ReadOnly: true,
+                            Share: driverShare));
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < gpuDriverStoreShares.Count; i++)
+                    {
+                        HcsPlan9Share driverShare = gpuDriverStoreShares[i];
+                        string driverMountPoint = ResolveHostDriverStoreMountPoint(driverShare);
+                        await _guestControlClient.MountPlan9ShareAsync(
+                            vmGuid,
+                            driverShare.AccessName,
+                            driverMountPoint,
+                            readOnly: true,
+                            driverShare.Port,
+                            cancellationToken).ConfigureAwait(false);
+
+                        gpuDriverStoreMounts.Add(new ActivePlan9Mount(
+                            RuleId: driverShare.Name,
+                            HostPath: driverShare.Path,
+                            GuestMountPoint: driverMountPoint,
+                            ReadOnly: true,
+                            Share: driverShare));
+                    }
                 }
             }
 
@@ -2411,7 +2489,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 && ShouldTrackInteractiveShellChildren(targetPaths, launchDescriptor);
             List<string>? watchPaths = isTemplateMaintenance
                 ? null
-                : BuildWatchLaunchPaths(launchDescriptor, plannedCopies, plannedMounts);
+                : BuildWatchLaunchPaths(launchDescriptor, plannedCopies, plannedMounts, guestDropFolder);
 
             _ = await _guestControlClient.ConfigureTelemetryAsync(
                 vmGuid,
@@ -2594,6 +2672,18 @@ internal sealed partial class SandboxRuntimeCoordinator
                 baseImage: baseImage,
                 template: template);
 
+            session.LastKnownAgentInstanceId = initialAgentInstanceId;
+            session.TrackInteractiveShellChildren = trackInteractiveShellChildren;
+            if (watchPaths is { Count: > 0 })
+            {
+                session.RecordWatchLaunchPaths(watchPaths);
+            }
+
+            for (int i = 0; i < gpuDriverStoreMounts.Count; i++)
+            {
+                session.RecordGpuDriverStoreMount(gpuDriverStoreMounts[i]);
+            }
+
             if (!_runningSessions.TryAdd(profile.Id, session))
             {
                 throw new InvalidOperationException($"Sandbox '{profile.Id}' is already running.");
@@ -2603,7 +2693,13 @@ internal sealed partial class SandboxRuntimeCoordinator
             {
                 if (plannedMounts[i].IsExtraShare)
                 {
-                    session.RecordOccupiedGuestMountPoint(plannedMounts[i].GuestMountPoint);
+                    PlannedShareMount extraMount = plannedMounts[i];
+                    session.RecordExtraPlan9Mount(new ActivePlan9Mount(
+                        RuleId: extraMount.RuleId ?? extraMount.Share.Name,
+                        HostPath: extraMount.Share.Path,
+                        GuestMountPoint: extraMount.GuestMountPoint,
+                        ReadOnly: extraMount.ReadOnly,
+                        Share: extraMount.Share));
                 }
             }
 
@@ -2707,6 +2803,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                     $"Sandbox '{session.SandboxId}' is in state '{session.State}' and cannot accept new launches.");
             }
 
+            if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+            {
+                throw new InvalidOperationException(
+                    SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
+            }
+
             if (caller.ProcessId > 0)
             {
                 session.RdpTunnel.AllowProcessId(caller.ProcessId);
@@ -2792,7 +2894,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                         readOnly: true,
                         SandvisorConstants.Plan9Port,
                         cancellationToken).ConfigureAwait(false);
-                    session.RecordOccupiedGuestMountPoint(mountPoint);
+                    session.RecordExtraPlan9Mount(new ActivePlan9Mount(
+                        RuleId: share.Name,
+                        HostPath: share.Path,
+                        GuestMountPoint: mountPoint,
+                        ReadOnly: true,
+                        Share: share));
                     TryAddWatchPath(newWatchPaths, seenWatchPaths, mountPoint);
 
                     launchDescriptor = BuildGuestLaunchDescriptor(targetPath, isDirectory: true, mountPoint, arguments);
@@ -2863,7 +2970,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                             readOnly: true,
                             SandvisorConstants.Plan9Port,
                             cancellationToken).ConfigureAwait(false);
-                        session.RecordOccupiedGuestMountPoint(mountPoint);
+                        session.RecordExtraPlan9Mount(new ActivePlan9Mount(
+                            RuleId: share.Name,
+                            HostPath: share.Path,
+                            GuestMountPoint: mountPoint,
+                            ReadOnly: true,
+                            Share: share));
                         TryAddWatchPath(newWatchPaths, seenWatchPaths, mountPoint);
                     }
                     else
@@ -2905,7 +3017,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                 TryAddWatchPath(newWatchPaths, seenWatchPaths, launchDescriptor.ExecutablePath, excludeExplorer: true);
                 TryAddWatchPath(newWatchPaths, seenWatchPaths, launchDescriptor.FilePath);
 
-                bool trackInteractiveShellChildren = ShouldTrackInteractiveShellChildren(targetPaths, launchDescriptor);
+                bool trackInteractiveShellChildren = session.TrackInteractiveShellChildren
+                    || ShouldTrackInteractiveShellChildren(targetPaths, launchDescriptor);
+                session.TrackInteractiveShellChildren = trackInteractiveShellChildren;
+                if (newWatchPaths.Count > 0)
+                {
+                    session.RecordWatchLaunchPaths(newWatchPaths);
+                }
 
                 _ = await _guestControlClient.ConfigureTelemetryAsync(
                     session.RuntimeVmId,
@@ -3010,6 +3128,69 @@ internal sealed partial class SandboxRuntimeCoordinator
                 GuestControlResponse? status = await _probeActiveProcessesAsync(session.RuntimeVmId, watcherToken)
                     .ConfigureAwait(false);
 
+                if (status is not { Success: true })
+                {
+                    int failures = session.IncrementConsecutiveProbeFailures();
+                    if (failures >= _agentUnresponsiveFailureThreshold
+                        && session.AgentHealth == GuestAgentHealth.Healthy)
+                    {
+                        session.AgentHealth = GuestAgentHealth.Unresponsive;
+                        LogGuestAgentUnresponsive(_logger, session.SandboxId, session.ComputeSystemId, failures);
+                        _activityLog?.Record(
+                            ActivityCategory.Sandbox,
+                            ActivitySeverity.Warning,
+                            SandvisorLocalizer.Format("Activity.GuestAgentUnresponsive", session.Name),
+                            SandvisorLocalizer.Get("Activity.GuestAgentUnresponsiveDetail"),
+                            session.SandboxId,
+                            titleKey: "Activity.GuestAgentUnresponsive",
+                            titleArgs: [session.Name],
+                            detailKey: "Activity.GuestAgentUnresponsiveDetail",
+                            diagnosticTrace: string.Create(
+                                CultureInfo.InvariantCulture,
+                                $"vmId={session.ComputeSystemId}\nruntimeVmId={session.RuntimeVmId:D}\nsandboxId={session.SandboxId}\nconsecutiveProbeFailures={failures}\nthreshold={_agentUnresponsiveFailureThreshold}"));
+                    }
+
+                    continue;
+                }
+
+                session.ConsecutiveProbeFailures = 0;
+
+                string? incomingInstanceId = string.IsNullOrWhiteSpace(status.AgentInstanceId)
+                    ? null
+                    : status.AgentInstanceId.Trim();
+                bool agentRestarted = false;
+                if (incomingInstanceId is not null)
+                {
+                    string? previousInstanceId = session.LastKnownAgentInstanceId;
+                    if (string.IsNullOrWhiteSpace(previousInstanceId))
+                    {
+                        session.LastKnownAgentInstanceId = incomingInstanceId;
+                    }
+                    else if (!string.Equals(previousInstanceId, incomingInstanceId, StringComparison.Ordinal))
+                    {
+                        agentRestarted = true;
+                        session.LastKnownAgentInstanceId = incomingInstanceId;
+                    }
+                }
+
+                if (agentRestarted)
+                {
+                    session.AgentHealth = GuestAgentHealth.Healthy;
+                    await ResyncRecoveredGuestAgentAsync(session, incomingInstanceId!, watcherToken)
+                        .ConfigureAwait(false);
+                }
+                else if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+                {
+                    session.AgentHealth = GuestAgentHealth.Healthy;
+                    LogGuestAgentRecovered(
+                        _logger,
+                        session.SandboxId,
+                        session.ComputeSystemId,
+                        restarted: false,
+                        incomingInstanceId ?? string.Empty);
+                    RecordGuestAgentRecoveredActivity(session, restarted: false, incomingInstanceId);
+                }
+
                 if (_pollTelemetryAsync is not null
                     && session.IsTelemetryEnabled
                     && session.RuntimeVmId != Guid.Empty
@@ -3034,11 +3215,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                             LogTelemetryPollWarning(_logger, session.SandboxId, ex);
                         }
                     }
-                }
-
-                if (status is not { Success: true })
-                {
-                    continue;
                 }
 
                 if (status.ActiveProcessCount.HasValue)
@@ -3218,6 +3394,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
                 else
                 {
+                    InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
                     await TryTouchSandboxLastUsedAsync(session.SandboxId).ConfigureAwait(false);
                 }
 
@@ -3802,10 +3979,11 @@ internal sealed partial class SandboxRuntimeCoordinator
     {
         ArgumentNullException.ThrowIfNull(launchDescriptor);
 
-        // Empty desktop launches never track generic Explorer shell children.
+        // Empty-target interactive user sandboxes open Explorer so users can launch apps from Desktop/Start Menu.
         if (targetPaths.Count == 0)
         {
-            return false;
+            return string.IsNullOrWhiteSpace(launchDescriptor.ExecutablePath)
+                || IsExplorerExecutablePath(launchDescriptor.ExecutablePath);
         }
 
         // Multiple targets open the guest drop folder in Explorer so the user can launch items inside.
@@ -3856,7 +4034,8 @@ internal sealed partial class SandboxRuntimeCoordinator
     internal static List<string> BuildWatchLaunchPaths(
         GuestLaunchDescriptor launchDescriptor,
         IReadOnlyList<PlannedSingleCopyFile> plannedCopies,
-        IReadOnlyList<PlannedShareMount> plannedMounts)
+        IReadOnlyList<PlannedShareMount> plannedMounts,
+        string? guestDropFolder = null)
     {
         List<string> watchPaths = [];
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -3871,11 +4050,10 @@ internal sealed partial class SandboxRuntimeCoordinator
 
         for (int i = 0; i < plannedMounts.Count; i++)
         {
-            if (plannedMounts[i].IsExtraShare)
-            {
-                TryAddWatchPath(watchPaths, seen, plannedMounts[i].GuestMountPoint);
-            }
+            TryAddWatchPath(watchPaths, seen, plannedMounts[i].GuestMountPoint);
         }
+
+        TryAddWatchPath(watchPaths, seen, guestDropFolder);
 
         return watchPaths;
     }
@@ -4036,6 +4214,203 @@ internal sealed partial class SandboxRuntimeCoordinator
         return results;
     }
 
+    private async Task ResyncRecoveredGuestAgentAsync(
+        ActiveSandboxSession session,
+        string newAgentInstanceId,
+        CancellationToken cancellationToken)
+    {
+        // 1. Reset telemetry cursor and mark prior-instance alive processes exited.
+        InvokeTelemetryAgentRestartedBestEffort(session.SandboxId, newAgentInstanceId);
+
+        if (session.RuntimeVmId != Guid.Empty)
+        {
+            // 2. Re-apply telemetry configuration and watched launch paths.
+            if (!session.IsTemplateMaintenance)
+            {
+                IReadOnlyList<string> watchPaths = session.GetWatchLaunchPathsSnapshot();
+                _ = await _guestControlClient.ConfigureTelemetryAsync(
+                    session.RuntimeVmId,
+                    telemetryEnabled: session.IsTelemetryEnabled,
+                    trackInteractiveShellChildren: session.TrackInteractiveShellChildren,
+                    watchLaunchPaths: watchPaths.Count > 0 ? watchPaths : null,
+                    debugLoggingEnabled: IsDebugLoggingEnabled,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+
+            // 3. Re-mount Plan 9 shares inside the guest (host HCS shares remain attached).
+            await RemountPlan9SharesBestEffortAsync(session, cancellationToken).ConfigureAwait(false);
+
+            // 4. Re-configure guest VPN tunnel and restart HostVpnTunnelBridge if active.
+            if (session.EffectiveNetwork.Mode == NetworkIsolationMode.VpnTunnel)
+            {
+                await ResyncVpnTunnelBestEffortAsync(session, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        // 5. Log recovery and record activity entry.
+        LogGuestAgentRecovered(_logger, session.SandboxId, session.ComputeSystemId, restarted: true, newAgentInstanceId);
+        RecordGuestAgentRecoveredActivity(session, restarted: true, newAgentInstanceId);
+    }
+
+    private async Task RemountPlan9SharesBestEffortAsync(
+        ActiveSandboxSession session,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<ActivePlan9Mount> gpuMounts = session.GetGpuDriverStoreMountsSnapshot();
+        for (int i = 0; i < gpuMounts.Count; i++)
+        {
+            await TryMountPlan9ShareDuringResyncAsync(session, gpuMounts[i], cancellationToken).ConfigureAwait(false);
+        }
+
+        IReadOnlyList<ActivePlan9Mount> profileMounts = session.GetProfilePlan9MountsSnapshot();
+        for (int i = 0; i < profileMounts.Count; i++)
+        {
+            await TryMountPlan9ShareDuringResyncAsync(session, profileMounts[i], cancellationToken).ConfigureAwait(false);
+        }
+
+        IReadOnlyList<ActivePlan9Mount> extraMounts = session.GetExtraPlan9MountsSnapshot();
+        var mountedAccessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < extraMounts.Count; i++)
+        {
+            mountedAccessNames.Add(extraMounts[i].Share.AccessName);
+            await TryMountPlan9ShareDuringResyncAsync(session, extraMounts[i], cancellationToken).ConfigureAwait(false);
+        }
+
+        IReadOnlyList<HcsPlan9Share> extraShares = session.GetExtraPlan9SharesSnapshot();
+        for (int i = 0; i < extraShares.Count; i++)
+        {
+            HcsPlan9Share share = extraShares[i];
+            if (!mountedAccessNames.Add(share.AccessName))
+            {
+                continue;
+            }
+
+            bool isReadOnly = (share.Flags & (int)HcsPlan9ShareFlags.ReadOnly) != 0;
+            string fallbackMountPoint = $@"{SandvisorConstants.DefaultGuestSharesRoot}\{share.AccessName}";
+            var fallbackMount = new ActivePlan9Mount(
+                RuleId: share.Name,
+                HostPath: share.Path,
+                GuestMountPoint: fallbackMountPoint,
+                ReadOnly: isReadOnly,
+                Share: share);
+            await TryMountPlan9ShareDuringResyncAsync(session, fallbackMount, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task TryMountPlan9ShareDuringResyncAsync(
+        ActiveSandboxSession session,
+        ActivePlan9Mount mount,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _guestControlClient.MountPlan9ShareAsync(
+                session.RuntimeVmId,
+                mount.Share.AccessName,
+                mount.GuestMountPoint,
+                mount.ReadOnly,
+                mount.Share.Port,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogGuestAgentResyncMountWarning(
+                _logger,
+                session.SandboxId,
+                mount.Share.AccessName,
+                mount.GuestMountPoint,
+                ex);
+        }
+    }
+
+    private async Task ResyncVpnTunnelBestEffortAsync(
+        ActiveSandboxSession session,
+        CancellationToken cancellationToken)
+    {
+        await session.SessionLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (session.State is not (SandboxInstanceState.Running or SandboxInstanceState.Maintenance))
+            {
+                return;
+            }
+
+            NetworkProfileConfig effectiveNetwork = session.EffectiveNetwork;
+            if (effectiveNetwork.Mode != NetworkIsolationMode.VpnTunnel)
+            {
+                return;
+            }
+
+            await DisposeVpnTunnelBridgeBestEffortAsync(session).ConfigureAwait(false);
+
+            HostVpnTunnelBridge? newBridge = null;
+            try
+            {
+                _ = await _guestControlClient.ConfigureVpnTunnelAsync(
+                    session.RuntimeVmId,
+                    enabled: true,
+                    SandvisorConstants.GuestVpnMtu,
+                    session.Template,
+                    session.BaseImage,
+                    cancellationToken).ConfigureAwait(false);
+
+                newBridge = new HostVpnTunnelBridge(
+                    runtimeVmId: session.RuntimeVmId,
+                    vpnAdapterId: effectiveNetwork.VpnAdapterId,
+                    vpnAdapterName: effectiveNetwork.VpnAdapterName,
+                    logger: _logger);
+                newBridge.Start();
+                session.VpnTunnelBridge = newBridge;
+                newBridge = null;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                if (newBridge is not null)
+                {
+                    await newBridge.DisposeAsync().ConfigureAwait(false);
+                }
+
+                throw;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                if (newBridge is not null)
+                {
+                    await newBridge.DisposeAsync().ConfigureAwait(false);
+                }
+
+                LogGuestAgentResyncVpnWarning(_logger, session.SandboxId, session.ComputeSystemId, ex);
+            }
+        }
+        finally
+        {
+            session.SessionLock.Release();
+        }
+    }
+
+    private void RecordGuestAgentRecoveredActivity(
+        ActiveSandboxSession session,
+        bool restarted,
+        string? agentInstanceId)
+    {
+        _activityLog?.Record(
+            ActivityCategory.Sandbox,
+            ActivitySeverity.Info,
+            SandvisorLocalizer.Format("Activity.GuestAgentRecovered", session.Name),
+            SandvisorLocalizer.Get("Activity.GuestAgentRecoveredDetail"),
+            session.SandboxId,
+            titleKey: "Activity.GuestAgentRecovered",
+            titleArgs: [session.Name],
+            detailKey: "Activity.GuestAgentRecoveredDetail",
+            diagnosticTrace: string.Create(
+                CultureInfo.InvariantCulture,
+                $"vmId={session.ComputeSystemId}\nruntimeVmId={session.RuntimeVmId:D}\nsandboxId={session.SandboxId}\nrestarted={restarted}\nagentInstanceId={agentInstanceId ?? "(none)"}"));
+    }
+
     private void InvokeTelemetryCleanupBestEffort(string sandboxId)
     {
         try
@@ -4046,6 +4421,30 @@ internal sealed partial class SandboxRuntimeCoordinator
         {
             // Best-effort cleanup of ephemeral telemetry database on teardown.
             LogTelemetryCleanupWarning(_logger, sandboxId, ex);
+        }
+    }
+
+    private void InvokeTelemetrySandboxStoppedBestEffort(string sandboxId)
+    {
+        try
+        {
+            _onSandboxStopped?.Invoke(sandboxId);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogTelemetryLifecycleHookWarning(_logger, sandboxId, "stopped", ex);
+        }
+    }
+
+    private void InvokeTelemetryAgentRestartedBestEffort(string sandboxId, string? newAgentInstanceId)
+    {
+        try
+        {
+            _onAgentRestarted?.Invoke(sandboxId, newAgentInstanceId);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogTelemetryLifecycleHookWarning(_logger, sandboxId, "agent-restarted", ex);
         }
     }
 
@@ -4580,4 +4979,56 @@ internal sealed partial class SandboxRuntimeCoordinator
         string sandboxId,
         string sandboxName,
         string warningMessage);
+
+    [LoggerMessage(
+        EventId = 2041,
+        Level = LogLevel.Warning,
+        Message = "GuestAgent inside sandbox {SandboxId} (vm={ComputeSystemId}) became unresponsive after {ConsecutiveFailures} consecutive probe failure(s).")]
+    private static partial void LogGuestAgentUnresponsive(
+        ILogger logger,
+        string sandboxId,
+        string computeSystemId,
+        int consecutiveFailures);
+
+    [LoggerMessage(
+        EventId = 2042,
+        Level = LogLevel.Information,
+        Message = "GuestAgent inside sandbox {SandboxId} (vm={ComputeSystemId}) recovered (restarted={Restarted}, instanceId={AgentInstanceId}).")]
+    private static partial void LogGuestAgentRecovered(
+        ILogger logger,
+        string sandboxId,
+        string computeSystemId,
+        bool restarted,
+        string agentInstanceId);
+
+    [LoggerMessage(
+        EventId = 2043,
+        Level = LogLevel.Warning,
+        Message = "Failed to re-mount Plan 9 share '{AccessName}' at '{MountPoint}' during GuestAgent recovery for sandbox {SandboxId}.")]
+    private static partial void LogGuestAgentResyncMountWarning(
+        ILogger logger,
+        string sandboxId,
+        string accessName,
+        string mountPoint,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2044,
+        Level = LogLevel.Warning,
+        Message = "Failed to restore VPN tunnel during GuestAgent recovery for sandbox {SandboxId} (vm={ComputeSystemId}).")]
+    private static partial void LogGuestAgentResyncVpnWarning(
+        ILogger logger,
+        string sandboxId,
+        string computeSystemId,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2045,
+        Level = LogLevel.Warning,
+        Message = "Telemetry lifecycle hook '{HookName}' failed for sandbox {SandboxId}.")]
+    private static partial void LogTelemetryLifecycleHookWarning(
+        ILogger logger,
+        string sandboxId,
+        string hookName,
+        Exception exception);
 }

@@ -71,12 +71,14 @@ public sealed partial class InspectorSandboxOption : ObservableObject
         string sandboxId,
         string name,
         bool isRunning,
-        bool canOfflineScan)
+        bool canOfflineScan,
+        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy)
     {
         SandboxId = sandboxId;
         Name = name;
         IsRunning = isRunning;
         CanOfflineScan = canOfflineScan;
+        AgentHealth = agentHealth;
     }
 
     public string SandboxId { get; }
@@ -89,6 +91,9 @@ public sealed partial class InspectorSandboxOption : ObservableObject
 
     [ObservableProperty]
     public partial bool CanOfflineScan { get; set; }
+
+    [ObservableProperty]
+    public partial GuestAgentHealth AgentHealth { get; set; }
 
     public override string ToString()
     {

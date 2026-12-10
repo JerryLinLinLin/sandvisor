@@ -22,7 +22,8 @@ internal sealed partial class SandboxTelemetryDatabase
         string? sandboxNameOverride,
         bool isRunning,
         bool isMonitoringEnabled,
-        bool canOfflineScan)
+        bool canOfflineScan,
+        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy)
     {
         lock (_syncLock)
         {
@@ -140,7 +141,8 @@ internal sealed partial class SandboxTelemetryDatabase
                 GraphRegistry: graphRegistry,
                 GraphNetwork: graphNetwork,
                 GraphProcessImagePathsByPid: pathsByPid,
-                ProcessIconsBase64: iconsByPath);
+                ProcessIconsBase64: iconsByPath,
+                AgentHealth: agentHealth);
         }
     }
 
@@ -231,7 +233,8 @@ internal sealed partial class SandboxTelemetryDatabase
         bool isRunning,
         bool isMonitoringEnabled,
         bool canOfflineScan,
-        long? afterSequence)
+        long? afterSequence,
+        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy)
     {
         lock (_syncLock)
         {
@@ -317,7 +320,8 @@ internal sealed partial class SandboxTelemetryDatabase
                 OfflineArtifacts: offlineArtifacts,
                 ProcessIconsBase64: icons,
                 DatabaseSizeBytes: dbSizeBytes,
-                IsMonitoringEnabled: isMonitoringEnabled);
+                IsMonitoringEnabled: isMonitoringEnabled,
+                AgentHealth: agentHealth);
         }
     }
 
@@ -359,7 +363,7 @@ internal sealed partial class SandboxTelemetryDatabase
         }
 
         int count = processes.Count;
-        var byStartKey = new Dictionary<ulong, int>(count);
+        var byStartKey = new Dictionary<ulong, List<int>>(count);
         var byPid = new Dictionary<int, List<int>>(count);
 
         for (int i = 0; i < count; i++)
@@ -367,7 +371,13 @@ internal sealed partial class SandboxTelemetryDatabase
             TelemetryProcessRecord p = processes[i];
             if (p.ProcessStartKey > 0)
             {
-                byStartKey[p.ProcessStartKey] = i;
+                if (!byStartKey.TryGetValue(p.ProcessStartKey, out List<int>? startKeyList))
+                {
+                    startKeyList = [];
+                    byStartKey[p.ProcessStartKey] = startKeyList;
+                }
+
+                startKeyList.Add(i);
             }
 
             if (p.ProcessId > 0)
@@ -379,6 +389,18 @@ internal sealed partial class SandboxTelemetryDatabase
                 }
 
                 pidList.Add(i);
+            }
+        }
+
+        foreach (List<int> startKeyList in byStartKey.Values)
+        {
+            if (startKeyList.Count > 1)
+            {
+                startKeyList.Sort((leftIdx, rightIdx) =>
+                {
+                    int cmp = processes[leftIdx].StartedAtUtc.CompareTo(processes[rightIdx].StartedAtUtc);
+                    return cmp != 0 ? cmp : leftIdx.CompareTo(rightIdx);
+                });
             }
         }
 
@@ -1652,18 +1674,25 @@ internal sealed partial class SandboxTelemetryDatabase
 
     private static int ResolveParentIndex(
         List<TelemetryProcessRecord> processes,
-        Dictionary<ulong, int> byStartKey,
+        Dictionary<ulong, List<int>> byStartKey,
         Dictionary<int, List<int>> byPid,
         int childIndex,
         TelemetryProcessRecord child)
     {
-        // 1. Exact OS kernel identity match via ParentProcessStartKey.
+        // 1. Exact OS kernel identity match via ParentProcessStartKey (disambiguated across boots by timeline).
         if (child.ParentProcessStartKey > 0
-            && child.ParentProcessStartKey != child.ProcessStartKey
-            && byStartKey.TryGetValue(child.ParentProcessStartKey, out int startKeyParent)
-            && startKeyParent != childIndex)
+            && child.ParentProcessStartKey != child.ProcessStartKey)
         {
-            return startKeyParent;
+            int startKeyParent = FindNearestInstanceByStartKey(
+                byStartKey,
+                processes,
+                child.ParentProcessStartKey,
+                childIndex,
+                child.StartedAtUtc);
+            if (startKeyParent >= 0)
+            {
+                return startKeyParent;
+            }
         }
 
         // 2. Indirect/spoofed creation lineage or missing OS parent -> resolve via CreatorProcessId.
@@ -1708,6 +1737,52 @@ internal sealed partial class SandboxTelemetryDatabase
         }
 
         return -1;
+    }
+
+    private static int FindNearestInstanceByStartKey(
+        Dictionary<ulong, List<int>> byStartKey,
+        List<TelemetryProcessRecord> processes,
+        ulong targetStartKey,
+        int childIndex,
+        DateTimeOffset childStartedAtUtc)
+    {
+        if (targetStartKey == 0 || !byStartKey.TryGetValue(targetStartKey, out List<int>? candidates))
+        {
+            return -1;
+        }
+
+        if (candidates.Count == 1)
+        {
+            return candidates[0] != childIndex ? candidates[0] : -1;
+        }
+
+        int bestLiveAtSpawn = -1;
+        int bestEarlierAny = -1;
+
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            int candidateIndex = candidates[i];
+            if (candidateIndex == childIndex)
+            {
+                continue;
+            }
+
+            TelemetryProcessRecord candidate = processes[candidateIndex];
+            if (candidate.StartedAtUtc <= childStartedAtUtc)
+            {
+                bestEarlierAny = candidateIndex;
+
+                bool aliveAtSpawn = candidate.IsAlive
+                    || !candidate.ExitedAtUtc.HasValue
+                    || candidate.ExitedAtUtc.Value >= childStartedAtUtc;
+                if (aliveAtSpawn)
+                {
+                    bestLiveAtSpawn = candidateIndex;
+                }
+            }
+        }
+
+        return bestLiveAtSpawn >= 0 ? bestLiveAtSpawn : bestEarlierAny;
     }
 
     private static int FindNearestInstanceByPid(

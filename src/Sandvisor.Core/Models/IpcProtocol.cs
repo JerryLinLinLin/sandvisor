@@ -255,7 +255,8 @@ public sealed record GuestControlResponse(
     string? DiagnosticsLog = null,
     string? FileSha256 = null,
     bool? FileExists = null,
-    bool? VpnTunnelActive = null);
+    bool? VpnTunnelActive = null,
+    string? AgentInstanceId = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

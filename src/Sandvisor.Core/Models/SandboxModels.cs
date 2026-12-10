@@ -83,6 +83,13 @@ public enum GpuMode
     MirrorAll = 3,
 }
 
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<GuestAgentHealth>))]
+public enum GuestAgentHealth
+{
+    Healthy = 0,
+    Unresponsive = 1,
+}
+
 [JsonConverter(typeof(ResilientJsonStringEnumConverter<SandboxInstanceState>))]
 public enum SandboxInstanceState
 {
@@ -303,7 +310,8 @@ public sealed record RunningSandboxInfo(
     bool IsTelemetryEnabled = true,
     NetworkProfileConfig? EffectiveNetwork = null,
     IReadOnlyList<SharedFolderRule>? ActiveSharedFolders = null,
-    string? GuestRailTrackerPipeName = null);
+    string? GuestRailTrackerPipeName = null,
+    GuestAgentHealth AgentHealth = GuestAgentHealth.Healthy);
 
 public sealed record WarmStandbyStatus(
     bool Enabled,

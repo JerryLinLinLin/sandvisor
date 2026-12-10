@@ -100,6 +100,12 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             _state = updater(_state);
         }
 
+        public void SetRunningSandboxes(IEnumerable<RunningSandboxInfo> running)
+        {
+            _running.Clear();
+            _running.AddRange(running);
+        }
+
         public async Task<IReadOnlyList<HostVpnAdapterInfo>> EnumerateHostVpnAdaptersAsync(
             CancellationToken cancellationToken = default)
         {
@@ -562,7 +568,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 GraphRegistry: graphReg,
                 GraphNetwork: graphNet,
                 GraphProcessImagePathsByPid: imagePathsByPid.Count > 0 ? imagePathsByPid : null,
-                ProcessIconsBase64: snap.ProcessIconsBase64);
+                ProcessIconsBase64: snap.ProcessIconsBase64,
+                AgentHealth: running?.AgentHealth ?? snap.AgentHealth);
         }
 
         private enum FilterBoolDomain
@@ -2003,6 +2010,28 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         }
     }
 
+    private sealed record RecordedNativeNotification(
+        string Title,
+        string Message,
+        NativeNotificationSeverity Severity,
+        string? SandboxIdToOpen);
+
+    private sealed class RecordingNativeNotificationService : INativeNotificationService
+    {
+        public bool IsMainWindowVisibleToUser { get; set; }
+
+        public List<RecordedNativeNotification> Notifications { get; } = [];
+
+        public void Show(
+            string title,
+            string message,
+            NativeNotificationSeverity severity = NativeNotificationSeverity.Info,
+            string? sandboxIdToOpen = null)
+        {
+            Notifications.Add(new RecordedNativeNotification(title, message, severity, sandboxIdToOpen));
+        }
+    }
+
     private const string ReviewSandboxId = "sbx-review-lab";
     private const string TriageSandboxId = "sbx-malware-triage";
     private const string DevSandboxId = "sbx-dev-workspace";
@@ -2032,12 +2061,18 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             await viewModel.RefreshStateAsync();
             PumpUi(window);
 
-            // Default landing view is Home with side-by-side drop composer and zero duplicate Clean System entries.
+            // Default landing view is Home with side-by-side drop composer and real-only template options
+            // (zero phantom null-ID or rewritten "Default Template" entries).
             Assert.Equal(NavigationSection.Home, viewModel.CurrentSection);
             Assert.True(viewModel.IsHomeSelected);
+            Assert.Equal(2, viewModel.TemplateOptions.Count);
+            Assert.All(viewModel.TemplateOptions, static t => Assert.False(string.IsNullOrWhiteSpace(t.TemplateId)));
+            Assert.DoesNotContain(
+                viewModel.TemplateOptions,
+                t => string.Equals(t.DisplayName, Loc.Instance.HomeEnvCleanSystem, StringComparison.OrdinalIgnoreCase));
             Assert.Equal(
-                1,
-                viewModel.TemplateOptions.Count(t => string.Equals(t.DisplayName, Loc.Instance.HomeEnvCleanSystem, StringComparison.OrdinalIgnoreCase)));
+                ["Clean System", "Dev Toolchain"],
+                viewModel.TemplateOptions.Select(static t => t.DisplayName).ToArray());
 
             HomeView homeView = FindSingleDescendant<HomeView>(window);
             SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
@@ -5844,7 +5879,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             WindowlessProcessGrace = TimeSpan.FromMilliseconds(50),
             LaunchReadinessPollInterval = TimeSpan.FromMilliseconds(25),
         };
-        var window = new MainWindow { DataContext = viewModel, Width = 1160, Height = 700 };
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false)
+        {
+            Width = 1160,
+            Height = 700,
+        };
 
         try
         {
@@ -9927,6 +9966,630 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         finally
         {
             Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task Round10RealOnlyTemplateDropdownAndHomeNoTemplateDisabledOverlayWorkEndToEnd()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var baseImage = new BaseImageRecord(
+            Id: "base-win11-r10",
+            Name: "Windows 11 Pro (26300)",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: @"C:\ProgramData\Sandvisor\base-images\base-win11-r10.vhdx",
+            VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+            FileSizeBytes: 15L * 1024 * 1024 * 1024,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: now,
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
+
+        var devWorkstationTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-dev-workstation",
+            Name: "Dev Workstation",
+            Description: "Sealed developer environment",
+            BaseImageId: baseImage.Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-dev-workstation.vhdx",
+            InstalledSoftware: ["Visual Studio Code"],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+
+        var reverseLabTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-reverse-lab",
+            Name: "Reverse Lab",
+            Description: "Sealed analysis environment",
+            BaseImageId: baseImage.Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-reverse-lab.vhdx",
+            InstalledSoftware: ["Rizin"],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+
+        var unsealedDraftTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-draft-unsealed",
+            Name: "Draft Workspace",
+            Description: "Not sealed yet",
+            BaseImageId: baseImage.Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-draft-unsealed.vhdx",
+            InstalledSoftware: [],
+            IsSealedReadOnly: false,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+
+        var settings = new SandvisorGlobalSettings(
+            DataRootPath: SandvisorConstants.DefaultDataRoot,
+            EnableWarmStandby: true,
+            DefaultTemplateId: devWorkstationTemplate.Id,
+            UiLanguage: SandvisorLocalizer.EnglishLanguageCode,
+            UiTheme: "light",
+            OnboardingCompleted: true);
+
+        SandvisorStateDocument customTemplatesState = new(
+            SchemaVersion: 1,
+            Settings: settings,
+            BaseImages: [baseImage],
+            Templates: [devWorkstationTemplate, reverseLabTemplate],
+            Sandboxes: []);
+
+        BuildProgressInfo? activeTemplateBuildProgress = null;
+        var backend = new RecordingBackendClient(customTemplatesState);
+        backend.CustomHandler = (request, _) =>
+        {
+            if (activeTemplateBuildProgress is not null)
+            {
+                if (request.Command == IpcCommands.GetStatus)
+                {
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        request.RequestId,
+                        Success: true,
+                        State: backend.CurrentState,
+                        RunningSandboxes: [.. backend.RunningSandboxes],
+                        StandbyStatus: new WarmStandbyStatus(
+                            Enabled: backend.CurrentState.Settings.EnableWarmStandby,
+                            Ready: false,
+                            TemplateId: null,
+                            TemplateName: null,
+                            ComputeSystemId: null,
+                            EstimatedMemoryMb: 0),
+                        TemplateBuildProgress: activeTemplateBuildProgress));
+                }
+
+                if (request.Command == IpcCommands.GetTemplateBuildProgress)
+                {
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        request.RequestId,
+                        Success: true,
+                        State: backend.CurrentState,
+                        TemplateBuildProgress: activeTemplateBuildProgress));
+                }
+            }
+
+            return Task.FromResult<IpcResponse?>(null);
+        };
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            static void AssertRealTwoTemplatesOnly(IReadOnlyList<TemplateOptionItem> options)
+            {
+                Assert.Equal(2, options.Count);
+                Assert.All(options, static o => Assert.False(string.IsNullOrWhiteSpace(o.TemplateId)));
+                Assert.DoesNotContain(
+                    options,
+                    o => string.Equals(o.DisplayName, Loc.Instance.HomeEnvCleanSystem, StringComparison.OrdinalIgnoreCase));
+                Assert.Equal(
+                    ["Dev Workstation", "Reverse Lab"],
+                    options.Select(static o => o.DisplayName).ToArray());
+                Assert.Equal(
+                    ["tpl-dev-workstation", "tpl-reverse-lab"],
+                    options.Select(static o => o.TemplateId!).ToArray());
+            }
+
+            // 1. All four template pickers expose ONLY the 2 real custom-named sealed templates (zero phantom null-ID entries).
+            Assert.False(viewModel.IsHomeComposerLocked);
+            Assert.False(viewModel.ShowHomeOutdatedComposerOverlay);
+            Assert.True(viewModel.IsHomeComposerEnabled);
+            Assert.Equal(1.0, viewModel.HomeComposerOpacity);
+
+            AssertRealTwoTemplatesOnly(viewModel.TemplateOptions);
+            AssertRealTwoTemplatesOnly(viewModel.Settings.TemplateOptions);
+            AssertRealTwoTemplatesOnly(viewModel.Sandboxes.TemplateOptions);
+
+            viewModel.OpenNewSandboxWizardCommand.Execute(null);
+            PumpUi(window);
+            AssertRealTwoTemplatesOnly(viewModel.NewSandboxWizard.TemplateOptions);
+            viewModel.NewSandboxWizard.CancelCommand.Execute(null);
+            PumpUi(window);
+
+            // 2. Compatible base image + 0 sealed templates (only an unsealed draft) locks Home with NoTemplate overlay.
+            backend.UpdateState(state => state with
+            {
+                Settings = state.Settings with { DefaultTemplateId = null },
+                Templates = [unsealedDraftTemplate],
+            });
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.Empty(viewModel.TemplateOptions);
+            Assert.Empty(viewModel.Settings.TemplateOptions);
+            Assert.Empty(viewModel.Sandboxes.TemplateOptions);
+            Assert.Null(viewModel.SelectedTemplateOption);
+            Assert.True(viewModel.HasNoTemplateOptions);
+            Assert.False(viewModel.HasTemplateOptions);
+            Assert.True(viewModel.IsHomeComposerLocked);
+            Assert.True(viewModel.ShowHomeOutdatedComposerOverlay);
+            Assert.False(viewModel.IsHomeComposerEnabled);
+            Assert.True(viewModel.HomeComposerOpacity < 0.5);
+            Assert.Equal(Loc.Instance.HomeNoTemplateOverlayTitle, viewModel.HomeOutdatedOverlayTitle);
+            Assert.True(viewModel.ShowHomeOverlayNoTemplateIcon);
+            Assert.False(viewModel.ShowHomeOverlayBuildingIcon);
+            Assert.False(viewModel.ShowHomeOverlayNoBaseImageIcon);
+            Assert.False(viewModel.ShowHomeOverlayOutdatedIcon);
+
+            HomeView homeView = FindSingleDescendant<HomeView>(window);
+            Border? overlayBorder = homeView.FindControl<Border>("HomeOutdatedComposerOverlay");
+            Assert.NotNull(overlayBorder);
+            Assert.True(overlayBorder.IsVisible);
+
+            viewModel.NavigateFromHomeOutdatedOverlayCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.Templates, viewModel.CurrentSection);
+
+            // 3. Active TemplateBuildProgress with 0 sealed templates flips Home overlay to Building state.
+            viewModel.NavigateHomeCommand.Execute(null);
+            activeTemplateBuildProgress = new BuildProgressInfo(
+                OperationId: "op-r10-tpl-build",
+                Stage: "Provisioning software template",
+                PercentComplete: 45,
+                IsCompleted: false,
+                StageKey: "TemplateStep.Provisioning",
+                TargetName: "Reverse Lab");
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.True(viewModel.Library.IsTemplateBuilding);
+            Assert.True(viewModel.IsHomeComposerLocked);
+            Assert.True(viewModel.ShowHomeOutdatedComposerOverlay);
+            Assert.False(viewModel.IsHomeComposerEnabled);
+            Assert.True(viewModel.ShowHomeOverlayBuildingIcon);
+            Assert.False(viewModel.ShowHomeOverlayNoTemplateIcon);
+            Assert.False(viewModel.ShowHomeOverlayNoBaseImageIcon);
+            Assert.Equal(Loc.Instance.HomeBuildingTemplateOverlayTitle, viewModel.HomeOutdatedOverlayTitle);
+
+            // 4. 0 base images (with build cleared) shows NoBaseImage overlay and navigates to BaseImages.
+            activeTemplateBuildProgress = null;
+            backend.UpdateState(state => state with
+            {
+                BaseImages = [],
+                Templates = [],
+            });
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.Library.IsTemplateBuilding);
+            Assert.True(viewModel.IsHomeComposerLocked);
+            Assert.True(viewModel.ShowHomeOutdatedComposerOverlay);
+            Assert.False(viewModel.IsHomeComposerEnabled);
+            Assert.True(viewModel.ShowHomeOverlayNoBaseImageIcon);
+            Assert.False(viewModel.ShowHomeOverlayBuildingIcon);
+            Assert.False(viewModel.ShowHomeOverlayNoTemplateIcon);
+            Assert.Equal(Loc.Instance.HomeNoBaseImageOverlayTitle, viewModel.HomeOutdatedOverlayTitle);
+
+            viewModel.NavigateFromHomeOutdatedOverlayCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.BaseImages, viewModel.CurrentSection);
+        }
+        finally
+        {
+            activeTemplateBuildProgress = null;
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task Round10BackgroundContextMenuSilentTrayAndNativeNotificationsWorkEndToEnd()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        // 1. Silent-in-tray startup classification for background Explorer context-menu flags vs --choose.
+        Assert.True(Sandvisor.App.App.ShouldStartSilentlyInTray(["--run-ephemeral", @"C:\temp\rufus.exe"]));
+        Assert.True(Sandvisor.App.App.ShouldStartSilentlyInTray(["--run-ephemeral", @"C:\temp\rufus.exe", @"C:\temp\notes.pdf"]));
+        Assert.True(Sandvisor.App.App.ShouldStartSilentlyInTray(["--run-persistent", @"C:\temp\rufus.exe"]));
+        Assert.False(Sandvisor.App.App.ShouldStartSilentlyInTray(["--choose", @"C:\temp\rufus.exe"]));
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"SandvisorR10Notify_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string file1 = Path.Combine(tempDir, "rufus.exe");
+        string file2 = Path.Combine(tempDir, "notes.pdf");
+        await File.WriteAllTextAsync(file1, "exe-stub");
+        await File.WriteAllTextAsync(file2, "pdf-stub");
+
+        try
+        {
+            var backend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.EnglishLanguageCode));
+            using var rail = new RecordingRailSessionController();
+            var nativeNotifications = new RecordingNativeNotificationService
+            {
+                IsMainWindowVisibleToUser = false,
+            };
+
+            using var viewModel = new MainViewModel(backend, rail, nativeNotifications)
+            {
+                HomeLaunchResetDelayMs = 0,
+                ActivationBatchDelayMs = 15,
+                LaunchReadinessTimeout = TimeSpan.FromMilliseconds(250),
+                WindowlessProcessGrace = TimeSpan.FromMilliseconds(50),
+                LaunchReadinessPollInterval = TimeSpan.FromMilliseconds(25),
+            };
+
+            await viewModel.RefreshStateAsync();
+
+            // 2. Multi-file --run-ephemeral sends ONE batched LaunchSandboxRequest and concise leaf-name Info notifications.
+            await viewModel.HandleStartupArgumentsAsync(["--run-ephemeral", file1, file2]);
+
+            IpcRequest batchedLaunchReq = Assert.Single(
+                backend.SentRequests,
+                static r => r.Command == IpcCommands.LaunchSandbox);
+            Assert.NotNull(batchedLaunchReq.Launch);
+            Assert.Equal(LifecycleMode.Ephemeral, batchedLaunchReq.Launch.LifecycleMode);
+            Assert.Equal(file1, batchedLaunchReq.Launch.TargetPath, StringComparer.OrdinalIgnoreCase);
+            Assert.NotNull(batchedLaunchReq.Launch.AdditionalTargetPaths);
+            string additionalPath = Assert.Single(batchedLaunchReq.Launch.AdditionalTargetPaths);
+            Assert.Equal(file2, additionalPath, StringComparer.OrdinalIgnoreCase);
+
+            string expectedMultiLabel = Loc.FormatApp("Notify.MultiTargetFormat", "rufus.exe", 2);
+            Assert.Equal(2, nativeNotifications.Notifications.Count);
+
+            RecordedNativeNotification startingNotif = nativeNotifications.Notifications[0];
+            Assert.Equal(NativeNotificationSeverity.Info, startingNotif.Severity);
+            Assert.Equal(Loc.Instance.NotifyStartingTitle, startingNotif.Title);
+            Assert.Equal(expectedMultiLabel, startingNotif.Message);
+            Assert.Contains("rufus.exe", startingNotif.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(tempDir, startingNotif.Message, StringComparison.OrdinalIgnoreCase);
+
+            RecordedNativeNotification startedNotif = nativeNotifications.Notifications[1];
+            Assert.Equal(NativeNotificationSeverity.Info, startedNotif.Severity);
+            Assert.Equal(Loc.Instance.NotifyStartedTitle, startedNotif.Title);
+            Assert.Equal(expectedMultiLabel, startedNotif.Message);
+            Assert.False(string.IsNullOrWhiteSpace(startedNotif.SandboxIdToOpen));
+
+            // 3. Background launch returning a WarningMessage emits a merged Warning completion notification.
+            nativeNotifications.Notifications.Clear();
+            backend.LaunchWarningMessage = "VPN adapter offline; isolated in Air-Gapped mode.";
+            await viewModel.HandleStartupArgumentsAsync(["--run-persistent", file1]);
+            backend.LaunchWarningMessage = null;
+
+            Assert.Equal(2, nativeNotifications.Notifications.Count);
+            Assert.Equal(NativeNotificationSeverity.Info, nativeNotifications.Notifications[0].Severity);
+            Assert.Equal("rufus.exe", nativeNotifications.Notifications[0].Message);
+
+            RecordedNativeNotification warningCompletion = nativeNotifications.Notifications[1];
+            Assert.Equal(NativeNotificationSeverity.Warning, warningCompletion.Severity);
+            Assert.Equal(Loc.Instance.NotifyStartedTitle, warningCompletion.Title);
+            Assert.Contains("rufus.exe", warningCompletion.Message, StringComparison.Ordinal);
+            Assert.Contains("VPN adapter offline; isolated in Air-Gapped mode.", warningCompletion.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(tempDir, warningCompletion.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.False(string.IsNullOrWhiteSpace(warningCompletion.SandboxIdToOpen));
+
+            // 4. Failing background launch emits an Error native notification with NotifyFailedTitle.
+            nativeNotifications.Notifications.Clear();
+            backend.CustomHandler = (req, _) =>
+            {
+                if (req.Command == IpcCommands.LaunchSandbox)
+                {
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        req.RequestId,
+                        Success: false,
+                        ErrorMessage: "Guest compute system failed to start."));
+                }
+
+                return Task.FromResult<IpcResponse?>(null);
+            };
+
+            await viewModel.HandleStartupArgumentsAsync(["--run-ephemeral", file1]);
+
+            Assert.Equal(2, nativeNotifications.Notifications.Count);
+            Assert.Equal(NativeNotificationSeverity.Info, nativeNotifications.Notifications[0].Severity);
+            RecordedNativeNotification failureNotif = nativeNotifications.Notifications[1];
+            Assert.Equal(NativeNotificationSeverity.Error, failureNotif.Severity);
+            Assert.Equal(Loc.Instance.NotifyFailedTitle, failureNotif.Title);
+            Assert.Equal("Guest compute system failed to start.", failureNotif.Message);
+
+            // 5. When main window is visible to the user, ZERO native notifications are emitted.
+            backend.CustomHandler = null;
+            nativeNotifications.Notifications.Clear();
+            nativeNotifications.IsMainWindowVisibleToUser = true;
+
+            await viewModel.HandleStartupArgumentsAsync(["--run-ephemeral", file1]);
+
+            Assert.Empty(nativeNotifications.Notifications);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                try
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+                catch (IOException)
+                {
+                    // Best-effort cleanup of temp launch files.
+                }
+            }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task Round10GuestAgentUnresponsiveUiUpdatesHomeSandboxesInspectorAndNotifiesOnce()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        const string tempEphemeralId = "eph-temp-unresponsive";
+
+        SandvisorStateDocument seedState = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+        // Disable monitoring on ReviewSandboxId so we also verify ShowAgentUnresponsiveBanner suppresses ShowMonitoringDisabledBanner.
+        List<SandboxProfile> updatedProfiles = [.. seedState.Sandboxes];
+        int reviewIdx = updatedProfiles.FindIndex(static s => string.Equals(s.Id, ReviewSandboxId, StringComparison.OrdinalIgnoreCase));
+        Assert.True(reviewIdx >= 0);
+        updatedProfiles[reviewIdx] = updatedProfiles[reviewIdx] with { EnableBehaviorMonitoring = false };
+        seedState = seedState with { Sandboxes = updatedProfiles };
+
+        var unresponsivePersistent = new RunningSandboxInfo(
+            SandboxId: ReviewSandboxId,
+            ComputeSystemId: "vm-review-unresponsive",
+            Name: "7-Zip Review Lab",
+            LifecycleMode: LifecycleMode.Persistent,
+            State: SandboxInstanceState.Running,
+            ActiveWindowCount: 1,
+            ActiveProcessCount: 1,
+            LocalRdpTunnelPort: 54011,
+            BorderAccentHex: "#0066CC",
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: null,
+            StartedAtUtc: now,
+            NetworkMode: NetworkIsolationMode.InternetOnly,
+            TemplateId: CleanTemplateId,
+            CanSaveState: true,
+            HasPlan9Device: true,
+            IsTelemetryEnabled: false,
+            AgentHealth: GuestAgentHealth.Unresponsive);
+
+        var unresponsiveTemporary = new RunningSandboxInfo(
+            SandboxId: tempEphemeralId,
+            ComputeSystemId: "vm-temp-unresponsive",
+            Name: "rufus-4.15.exe",
+            LifecycleMode: LifecycleMode.Ephemeral,
+            State: SandboxInstanceState.Running,
+            ActiveWindowCount: 1,
+            ActiveProcessCount: 1,
+            LocalRdpTunnelPort: 54012,
+            BorderAccentHex: "#0F766E",
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: null,
+            StartedAtUtc: now,
+            NetworkMode: NetworkIsolationMode.InternetOnly,
+            TemplateId: CleanTemplateId,
+            CanSaveState: false,
+            HasPlan9Device: true,
+            IsTelemetryEnabled: true,
+            AgentHealth: GuestAgentHealth.Unresponsive);
+
+        var initialProcess = new TelemetryProcessRecord(
+            ProcessId: 1001,
+            ParentProcessId: 400,
+            ImageName: "7zFM.exe",
+            ImagePath: @"C:\Program Files\7-Zip\7zFM.exe",
+            CommandLine: "\"C:\\Program Files\\7-Zip\\7zFM.exe\"",
+            StartedAtUtc: now.AddMinutes(-2),
+            ExitedAtUtc: null,
+            ExitCode: null,
+            IsAlive: true,
+            IsTrackedRoot: true,
+            Source: TelemetrySource.LiveKernel,
+            ProcessStartKey: 1001001);
+
+        var initialExtractableFile = new TelemetryFileEvent(
+            Sequence: 1,
+            TimestampUtc: now.AddMinutes(-1),
+            ProcessId: 1001,
+            ProcessName: "7zFM.exe",
+            Action: "Created",
+            Path: @"C:\Users\admin\Desktop\extracted-sample.bin",
+            SizeBytes: 8192,
+            Sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            CanExtract: true,
+            Source: TelemetrySource.LiveKernel);
+
+        var initialTelemetry = new SandboxTelemetrySnapshot(
+            SandboxId: ReviewSandboxId,
+            SandboxName: "7-Zip Review Lab",
+            IsRunning: true,
+            CanOfflineScan: true,
+            HasOfflineScan: false,
+            LastOfflineScanUtc: null,
+            Processes: [initialProcess],
+            Files: [initialExtractableFile],
+            Registry: [],
+            Network: [],
+            LastSequence: 10,
+            IsMonitoringEnabled: false,
+            AgentHealth: GuestAgentHealth.Unresponsive);
+
+        var backend = new RecordingBackendClient(seedState, [unresponsivePersistent, unresponsiveTemporary]);
+        backend.SetTelemetry(ReviewSandboxId, initialTelemetry);
+
+        using var rail = new RecordingRailSessionController();
+        var nativeNotifications = new RecordingNativeNotificationService
+        {
+            IsMainWindowVisibleToUser = false,
+        };
+        using var viewModel = new MainViewModel(backend, rail, nativeNotifications);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. One-shot native warning notifications emitted when main window is hidden, never duplicated on next poll.
+            Assert.Equal(2, nativeNotifications.Notifications.Count);
+            RecordedNativeNotification persistentNotif = Assert.Single(
+                nativeNotifications.Notifications,
+                static n => string.Equals(n.SandboxIdToOpen, ReviewSandboxId, StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(NativeNotificationSeverity.Warning, persistentNotif.Severity);
+            Assert.Equal(Loc.FormatApp("Notify.AgentUnresponsiveTitle", "7-Zip Review Lab"), persistentNotif.Title);
+            Assert.Equal(Loc.Instance.NotifyAgentUnresponsiveBody, persistentNotif.Message);
+
+            RecordedNativeNotification tempNotif = Assert.Single(
+                nativeNotifications.Notifications,
+                static n => string.Equals(n.SandboxIdToOpen, tempEphemeralId, StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(NativeNotificationSeverity.Warning, tempNotif.Severity);
+            Assert.Equal(Loc.FormatApp("Notify.AgentUnresponsiveTitle", "rufus-4.15.exe"), tempNotif.Title);
+
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.Equal(2, nativeNotifications.Notifications.Count);
+
+            // 2. Home rows reflect unresponsive state cleanly for both persistent and temporary ephemeral sandboxes.
+            foreach (string id in new[] { ReviewSandboxId, tempEphemeralId })
+            {
+                HomeSandboxRowViewModel row = Assert.Single(
+                    viewModel.HomeSandboxes,
+                    r => string.Equals(r.SandboxId, id, StringComparison.OrdinalIgnoreCase));
+                Assert.True(row.IsAgentUnresponsive);
+                Assert.True(row.IsDotWarn);
+                Assert.False(row.IsDotOn);
+                Assert.True(row.ShowAgentOfflineIcon);
+                Assert.False(row.CanOpenFile);
+                Assert.Equal(Loc.Instance.AgentForceStopTooltip, row.StopTooltip);
+            }
+
+            // 3. Sandboxes view: persistent shows Restart + Force Stop; temporary hides Restart; live agent actions disabled.
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            PumpUi(window);
+
+            viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.IsSelectedSandboxAgentUnresponsive);
+            Assert.True(viewModel.Sandboxes.ShowSelectedAgentUnresponsiveBanner);
+            Assert.True(viewModel.Sandboxes.ShowAgentRestartButton);
+            Assert.False(viewModel.Sandboxes.CanHibernateSelected);
+            Assert.False(viewModel.Sandboxes.CanToggleBehaviorMonitoring);
+            Assert.False(viewModel.Sandboxes.CanEditLiveShares);
+            Assert.False(viewModel.Sandboxes.CanLaunchSelected);
+            Assert.True(viewModel.Sandboxes.CanStopSelected);
+            Assert.Equal(Loc.Instance.AgentForceStopTooltip, viewModel.Sandboxes.StopTooltip);
+
+            SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
+            Border? sandboxBanner = sandboxesView.FindControl<Border>("AgentUnresponsiveBanner");
+            Assert.NotNull(sandboxBanner);
+            Assert.True(sandboxBanner.IsVisible);
+
+            viewModel.Sandboxes.SelectSandboxById(tempEphemeralId);
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.IsSelectedSandboxTemporary);
+            Assert.True(viewModel.Sandboxes.ShowSelectedAgentUnresponsiveBanner);
+            Assert.False(viewModel.Sandboxes.ShowAgentRestartButton);
+            Assert.Equal(Loc.Instance.AgentBannerTemporaryDesc, viewModel.Sandboxes.SelectedAgentUnresponsiveBannerDesc);
+            Assert.False(viewModel.Sandboxes.CanHibernateSelected);
+            Assert.False(viewModel.Sandboxes.CanToggleBehaviorMonitoring);
+            Assert.False(viewModel.Sandboxes.CanEditLiveShares);
+            Assert.Equal(Loc.Instance.AgentForceStopTooltip, viewModel.Sandboxes.StopTooltip);
+
+            // 4. Inspector view: shows AgentUnresponsiveBanner (suppressing MonitoringDisabledBanner), disables live extract/dump,
+            //    keeps historical rows visible, and reloads the active table page when restarted/healthy with a new process.
+            viewModel.NavigateInspectorCommand.Execute(null);
+            viewModel.Inspector.SelectedSandbox = Assert.Single(
+                viewModel.Inspector.Sandboxes,
+                static s => string.Equals(s.SandboxId, ReviewSandboxId, StringComparison.OrdinalIgnoreCase));
+            viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+
+            Assert.True(viewModel.Inspector.IsSelectedAgentUnresponsive);
+            Assert.True(viewModel.Inspector.ShowAgentUnresponsiveBanner);
+            Assert.False(viewModel.Inspector.ShowMonitoringDisabledBanner);
+            Assert.True(viewModel.Inspector.HasExtractableFiles);
+            Assert.False(viewModel.Inspector.CanExtractAllArtifacts);
+            Assert.Single(viewModel.Inspector.PagedProcesses);
+
+            viewModel.Inspector.SelectProcessRowCommand.Execute(viewModel.Inspector.PagedProcesses[0]);
+            PumpUi(window);
+            Assert.NotNull(viewModel.Inspector.SelectedDetail);
+            Assert.True(viewModel.Inspector.SelectedDetail.CanDumpMemory);
+            Assert.False(viewModel.Inspector.CanDumpSelectedProcess);
+
+            // Flip persistent sandbox to restarted & healthy with a second process (keeping LastSequence identical to verify summary-diff reload!).
+            RunningSandboxInfo restartedHealthy = unresponsivePersistent with
+            {
+                ComputeSystemId = "vm-review-restarted",
+                AgentHealth = GuestAgentHealth.Healthy,
+                IsTelemetryEnabled = true,
+            };
+            backend.SetRunningSandboxes([restartedHealthy, unresponsiveTemporary]);
+
+            var restartedChildProcess = new TelemetryProcessRecord(
+                ProcessId: 2048,
+                ParentProcessId: 1001,
+                ImageName: "7zG.exe",
+                ImagePath: @"C:\Program Files\7-Zip\7zG.exe",
+                CommandLine: "\"C:\\Program Files\\7-Zip\\7zG.exe\" x archive.7z",
+                StartedAtUtc: now.AddSeconds(-5),
+                ExitedAtUtc: null,
+                ExitCode: null,
+                IsAlive: true,
+                IsTrackedRoot: false,
+                Source: TelemetrySource.LiveKernel,
+                ProcessStartKey: 2048002);
+
+            backend.SetTelemetry(
+                ReviewSandboxId,
+                initialTelemetry with
+                {
+                    Processes = [initialProcess, restartedChildProcess],
+                    IsMonitoringEnabled = true,
+                    AgentHealth = GuestAgentHealth.Healthy,
+                });
+
+            int pageQueriesBeforeReload = backend.SentRequests.Count(
+                static r => r.Command == IpcCommands.QuerySandboxTelemetryPage);
+
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            int pageQueriesAfterReload = backend.SentRequests.Count(
+                static r => r.Command == IpcCommands.QuerySandboxTelemetryPage);
+
+            Assert.True(pageQueriesAfterReload > pageQueriesBeforeReload);
+            Assert.False(viewModel.Inspector.IsSelectedAgentUnresponsive);
+            Assert.False(viewModel.Inspector.ShowAgentUnresponsiveBanner);
+            Assert.True(viewModel.Inspector.CanExtractAllArtifacts);
+            Assert.True(viewModel.Inspector.CanDumpSelectedProcess);
+            Assert.Equal(2, viewModel.Inspector.PagedProcesses.Count);
+            Assert.Contains(viewModel.Inspector.PagedProcesses, static p => p.ProcessId == 2048);
+        }
+        finally
+        {
             window.AllowExit = true;
             window.Close();
         }

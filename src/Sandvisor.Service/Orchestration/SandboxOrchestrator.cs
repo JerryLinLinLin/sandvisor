@@ -139,7 +139,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _logger,
             _orchestratorCts.Token,
             _activityLog,
-            templateProvisioningHook);
+            templateProvisioningHook,
+            onTemplateSealed: OnManualTemplateSealed);
         _provisioningService = new BaseImageProvisioningService(
             _configStore,
             _vhdxManager,
@@ -178,6 +179,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             logger: _logger);
         _runtimeCoordinator.AttachTelemetryPoller(_telemetryCoordinator.PollRunningSessionAsync);
         _runtimeCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
+        _runtimeCoordinator.AttachTelemetrySessionLifecycleHooks(
+            _telemetryCoordinator.MarkSandboxStopped,
+            _telemetryCoordinator.NotifyAgentRestarted);
         _storageCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
     }
 
@@ -389,6 +393,33 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     internal void RegisterRunningSessionForTesting(ActiveSandboxSession session)
     {
         _runtimeCoordinator.RegisterRunningSessionInternal(session);
+    }
+
+    private void OnManualTemplateSealed(SoftwareTemplateRecord template)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !HostEnvironmentService.IsRunningElevated())
+        {
+            return;
+        }
+
+        CancellationToken token = _orchestratorCts.Token;
+        _ = Task.Run(
+            async () =>
+            {
+                try
+                {
+                    await _warmStandbyPool.ReconcileAsync(token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    // Expected during service shutdown.
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    LogTemplateSealedReconcileWarning(_logger, template.Id, ex);
+                }
+            },
+            CancellationToken.None);
     }
 
     private IpcResponse HandleClearActivityLog(string requestId)
@@ -659,7 +690,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 RunningSandboxInfo info = runningSandboxes[i];
                 sb.AppendLine(string.Create(
                     CultureInfo.InvariantCulture,
-                    $"- {info.SandboxId} | vmId={info.ComputeSystemId} | state={info.State} | mode={info.LifecycleMode} | network={info.NetworkMode} | templateId={info.TemplateId ?? "none"} | rdpPort={info.LocalRdpTunnelPort} | canSaveState={info.CanSaveState}"));
+                    $"- {info.SandboxId} | vmId={info.ComputeSystemId} | state={info.State} | agentHealth={info.AgentHealth} | mode={info.LifecycleMode} | network={info.NetworkMode} | templateId={info.TemplateId ?? "none"} | rdpPort={info.LocalRdpTunnelPort} | canSaveState={info.CanSaveState}"));
             }
         }
 
@@ -971,5 +1002,14 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private static partial void LogDiagnosticsLogFileSkipped(
         ILogger logger,
         string logFilePath,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2044,
+        Level = LogLevel.Warning,
+        Message = "Warm standby reconciliation after sealing template '{TemplateId}' failed.")]
+    private static partial void LogTemplateSealedReconcileWarning(
+        ILogger logger,
+        string templateId,
         Exception exception);
 }
