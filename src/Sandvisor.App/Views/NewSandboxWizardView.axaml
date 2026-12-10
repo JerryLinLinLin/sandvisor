@@ -1,5 +1,6 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.App.Controls"
              xmlns:conv="clr-namespace:Sandvisor.App.Converters"
              xmlns:loc="clr-namespace:Sandvisor.App.Localization"
              xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
@@ -10,8 +11,8 @@
     <conv:HexColorToBrushConverter x:Key="HexToBrush" />
   </UserControl.Resources>
 
-  <Border Width="520"
-          MaxWidth="560"
+  <Border HorizontalAlignment="Stretch"
+          MaxWidth="600"
           CornerRadius="12"
           Background="{DynamicResource MainBgBrush}"
           BorderBrush="{DynamicResource PopBorderBrush}"
@@ -68,8 +69,12 @@
         </Grid>
       </Border>
 
-      <!-- Wizard Body -->
-      <Border Grid.Row="1" Padding="22,20" MinHeight="255">
+      <!-- Wizard Body (Scrollable so Custom NAT Rules Never Clip on Compact Viewports) -->
+      <ScrollViewer Grid.Row="1"
+                    MaxHeight="440"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollBarVisibility="Auto">
+        <Border Padding="22,20" MinHeight="255">
         <Panel>
           <!-- STEP 1: BASICS -->
           <StackPanel IsVisible="{Binding IsStep1}" Spacing="0">
@@ -131,71 +136,9 @@
           <StackPanel IsVisible="{Binding IsStep2}" Spacing="0">
             <TextBlock Classes="WizLabel"
                        Text="{Binding WizardNetworkAccessLabel, Source={x:Static loc:Loc.Instance}}" />
-            <Grid RowDefinitions="Auto,10,Auto" ColumnDefinitions="*,10,*" Margin="0,0,0,16">
-              <Button Grid.Row="0" Grid.Column="0"
-                      Classes="ChoiceCard"
-                      Classes.Selected="{Binding IsNetOffline}"
-                      Command="{Binding SelectNetworkModeCommand}"
-                      CommandParameter="AirGapped">
-                <StackPanel Spacing="3">
-                  <TextBlock Text="{Binding WizardNetOfflineTitle, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="13.5"
-                             FontWeight="SemiBold" />
-                  <TextBlock Text="{Binding WizardNetOfflineDesc, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="12"
-                             Foreground="{DynamicResource InkSecondaryBrush}"
-                             TextWrapping="Wrap" />
-                </StackPanel>
-              </Button>
-
-              <Button Grid.Row="0" Grid.Column="2"
-                      Classes="ChoiceCard"
-                      Classes.Selected="{Binding IsNetInternet}"
-                      Command="{Binding SelectNetworkModeCommand}"
-                      CommandParameter="InternetOnly">
-                <StackPanel Spacing="3">
-                  <TextBlock Text="{Binding WizardNetInternetTitle, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="13.5"
-                             FontWeight="SemiBold" />
-                  <TextBlock Text="{Binding WizardNetInternetDesc, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="12"
-                             Foreground="{DynamicResource InkSecondaryBrush}"
-                             TextWrapping="Wrap" />
-                </StackPanel>
-              </Button>
-
-              <Button Grid.Row="2" Grid.Column="0"
-                      Classes="ChoiceCard"
-                      Classes.Selected="{Binding IsNetNat}"
-                      Command="{Binding SelectNetworkModeCommand}"
-                      CommandParameter="StandardNat">
-                <StackPanel Spacing="3">
-                  <TextBlock Text="{Binding WizardNetNatTitle, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="13.5"
-                             FontWeight="SemiBold" />
-                  <TextBlock Text="{Binding WizardNetNatDesc, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="12"
-                             Foreground="{DynamicResource InkSecondaryBrush}"
-                             TextWrapping="Wrap" />
-                </StackPanel>
-              </Button>
-
-              <Button Grid.Row="2" Grid.Column="2"
-                      Classes="ChoiceCard"
-                      Classes.Selected="{Binding IsNetBridge}"
-                      Command="{Binding SelectNetworkModeCommand}"
-                      CommandParameter="Transparent">
-                <StackPanel Spacing="3">
-                  <TextBlock Text="{Binding WizardNetBridgeTitle, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="13.5"
-                             FontWeight="SemiBold" />
-                  <TextBlock Text="{Binding WizardNetBridgeDesc, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="12"
-                             Foreground="{DynamicResource InkSecondaryBrush}"
-                             TextWrapping="Wrap" />
-                </StackPanel>
-              </Button>
-            </Grid>
+            <controls:NetworkConfigEditor x:Name="WizardNetworkEditor"
+                                          DataContext="{Binding NetworkEditor}"
+                                          Margin="0,0,0,14" />
 
             <TextBlock Classes="WizLabel"
                        Text="{Binding WizardClipboardLabel, Source={x:Static loc:Loc.Instance}}" />
@@ -378,7 +321,8 @@
             </Border>
           </StackPanel>
         </Panel>
-      </Border>
+        </Border>
+      </ScrollViewer>
 
       <!-- Wizard Footer -->
       <Border Grid.Row="2"

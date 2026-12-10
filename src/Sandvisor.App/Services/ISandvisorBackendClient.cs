@@ -9,4 +9,15 @@ public interface ISandvisorBackendClient
     bool IsServiceConnected { get; }
 
     Task<IpcResponse> SendAsync(IpcRequest request, CancellationToken cancellationToken = default);
+
+    async Task<IReadOnlyList<HostVpnAdapterInfo>> EnumerateHostVpnAdaptersAsync(
+        CancellationToken cancellationToken = default)
+    {
+        IpcResponse response = await SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.EnumerateHostVpnAdapters),
+            cancellationToken);
+        return response.Success && response.HostVpnAdapters is not null
+            ? response.HostVpnAdapters
+            : [];
+    }
 }

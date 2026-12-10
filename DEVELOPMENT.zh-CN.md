@@ -51,6 +51,8 @@ dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj -c Release --filter "Ca
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version 1.0.0
 ```
 
+`Build-Installer.ps1` 会自动获取、进行 SHA-256 校验并缓存（`artifacts/vendor-cache/`）内置的 WinFsp MSI 与 VPN 隧道运行时组件（`wintun.dll`、`hev-socks5-tunnel.exe`）。
+
 产物输出至 `artifacts/installer/`：
 
 - `Sandvisor-Setup-<version>-win-x64.exe`

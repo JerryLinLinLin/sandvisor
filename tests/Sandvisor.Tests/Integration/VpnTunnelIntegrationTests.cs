@@ -1,0 +1,1435 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
+using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Storage;
+using Sandvisor.Core.Virtualization;
+using Sandvisor.GuestAgent.Services;
+using Sandvisor.GuestAgent.WinFsp;
+using Sandvisor.Service.Networking;
+using Sandvisor.Service.Orchestration;
+using Xunit;
+
+namespace Sandvisor.Tests.Integration;
+
+[SuppressMessage(
+    "Naming",
+    "CA1707:Identifiers should not contain underscores",
+    Justification = "xUnit integration test naming convention.")]
+public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
+{
+    private sealed class LoopbackTcpEchoServer : IAsyncDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly ConcurrentDictionary<long, Task> _clientTasks = new();
+        private readonly Task _acceptLoop;
+        private long _nextClientId;
+
+        public LoopbackTcpEchoServer()
+        {
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token), CancellationToken.None);
+        }
+
+        public int Port { get; }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _cts.CancelAsync().ConfigureAwait(false);
+            _listener.Stop();
+
+            try
+            {
+                await _acceptLoop.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // Best-effort wait on loopback echo accept loop exit.
+            }
+
+            Task[] pendingClients = [.. _clientTasks.Values];
+            if (pendingClients.Length > 0)
+            {
+                try
+                {
+                    await Task.WhenAll(pendingClients).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    // Best-effort wait on loopback echo client handlers.
+                }
+            }
+
+            _listener.Dispose();
+            _cts.Dispose();
+        }
+
+        private async Task AcceptLoopAsync(CancellationToken cancellationToken)
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (SocketException)
+                {
+                    break;
+                }
+
+                long clientId = Interlocked.Increment(ref _nextClientId);
+                Task clientTask = Task.Run(
+                    () => EchoClientAsync(clientId, client, cancellationToken),
+                    CancellationToken.None);
+
+                if (!clientTask.IsCompleted)
+                {
+                    _clientTasks[clientId] = clientTask;
+                    if (clientTask.IsCompleted)
+                    {
+                        _clientTasks.TryRemove(clientId, out _);
+                    }
+                }
+            }
+        }
+
+        private async Task EchoClientAsync(long clientId, TcpClient client, CancellationToken cancellationToken)
+        {
+            try
+            {
+                using (client)
+                {
+                    client.NoDelay = true;
+                    NetworkStream stream = client.GetStream();
+                    byte[] buffer = new byte[16_384];
+                    while (true)
+                    {
+                        int bytesRead = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                        if (bytesRead == 0)
+                        {
+                            break;
+                        }
+
+                        await stream.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken).ConfigureAwait(false);
+                    }
+
+                    client.Client.Shutdown(SocketShutdown.Send);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected during teardown.
+            }
+            catch (IOException)
+            {
+                // Client disconnected or reset.
+            }
+            catch (SocketException)
+            {
+                // Client disconnected or reset.
+            }
+            catch (ObjectDisposedException)
+            {
+                // Disposed during shutdown.
+            }
+            finally
+            {
+                _clientTasks.TryRemove(clientId, out _);
+            }
+        }
+    }
+
+    private sealed class LoopbackUdpEchoServer : IAsyncDisposable
+    {
+        private readonly UdpClient _udpClient;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Task _receiveLoop;
+
+        public LoopbackUdpEchoServer()
+        {
+            _udpClient = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            Port = ((IPEndPoint)_udpClient.Client.LocalEndPoint!).Port;
+            _receiveLoop = Task.Run(() => ReceiveLoopAsync(_cts.Token), CancellationToken.None);
+        }
+
+        public int Port { get; }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _cts.CancelAsync().ConfigureAwait(false);
+            _udpClient.Dispose();
+
+            try
+            {
+                await _receiveLoop.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // Best-effort wait on UDP echo loop exit.
+            }
+
+            _cts.Dispose();
+        }
+
+        private async Task ReceiveLoopAsync(CancellationToken cancellationToken)
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    UdpReceiveResult received = await _udpClient
+                        .ReceiveAsync(cancellationToken)
+                        .ConfigureAwait(false);
+
+                    _ = await _udpClient
+                        .SendAsync(received.Buffer, received.RemoteEndPoint, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (SocketException)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    private sealed class LoopbackDnsStubServer : IAsyncDisposable
+    {
+        private readonly UdpClient _udpClient;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly TaskCompletionSource<byte[]> _firstQueryTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly Task _receiveLoop;
+
+        public LoopbackDnsStubServer()
+        {
+            _udpClient = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            Port = ((IPEndPoint)_udpClient.Client.LocalEndPoint!).Port;
+            _receiveLoop = Task.Run(() => ReceiveLoopAsync(_cts.Token), CancellationToken.None);
+        }
+
+        public int Port { get; }
+
+        public Task<byte[]> FirstQueryReceived => _firstQueryTcs.Task;
+
+        public static byte[] BuildExpectedResponse(ReadOnlySpan<byte> query)
+        {
+            // Minimal valid DNS A-record response preserving the query transaction ID and question section.
+            byte[] response = new byte[query.Length + 16];
+            query.CopyTo(response);
+            BinaryPrimitives.WriteUInt16BigEndian(response.AsSpan(2, 2), 0x8180); // Standard response, recursion available, NOERROR.
+            BinaryPrimitives.WriteUInt16BigEndian(response.AsSpan(6, 2), 1); // ANCOUNT = 1
+
+            int answerOffset = query.Length;
+            BinaryPrimitives.WriteUInt16BigEndian(response.AsSpan(answerOffset, 2), 0xC00C); // Pointer to QNAME at offset 12.
+            BinaryPrimitives.WriteUInt16BigEndian(response.AsSpan(answerOffset + 2, 2), 1); // TYPE = A
+            BinaryPrimitives.WriteUInt16BigEndian(response.AsSpan(answerOffset + 4, 2), 1); // CLASS = IN
+            BinaryPrimitives.WriteUInt32BigEndian(response.AsSpan(answerOffset + 6, 4), 60u); // TTL = 60s
+            BinaryPrimitives.WriteUInt16BigEndian(response.AsSpan(answerOffset + 10, 2), 4); // RDLENGTH = 4
+            response[answerOffset + 12] = 93;
+            response[answerOffset + 13] = 184;
+            response[answerOffset + 14] = 216;
+            response[answerOffset + 15] = 34;
+            return response;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _cts.CancelAsync().ConfigureAwait(false);
+            _udpClient.Dispose();
+
+            try
+            {
+                await _receiveLoop.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // Best-effort wait on DNS stub loop exit.
+            }
+
+            _cts.Dispose();
+        }
+
+        private async Task ReceiveLoopAsync(CancellationToken cancellationToken)
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    UdpReceiveResult received = await _udpClient
+                        .ReceiveAsync(cancellationToken)
+                        .ConfigureAwait(false);
+
+                    byte[] query = received.Buffer;
+                    _ = _firstQueryTcs.TrySetResult(query);
+
+                    byte[] response = BuildExpectedResponse(query);
+                    _ = await _udpClient
+                        .SendAsync(response, received.RemoteEndPoint, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (SocketException)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    private readonly string _tempRoot;
+
+    public VpnTunnelIntegrationTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorVpnTunnelTests_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    [Fact]
+    public async Task VpnTunnelMux_ConcurrentStreams_FlowControlAndHalfCloseWorkEndToEnd()
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+        CancellationToken ct = timeoutCts.Token;
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        Task<TcpClient> acceptTask = listener.AcceptTcpClientAsync(ct).AsTask();
+        using var clientTcp = new TcpClient { NoDelay = true };
+        await clientTcp.ConnectAsync(IPAddress.Loopback, port, ct);
+        using TcpClient serverTcp = await acceptTask;
+        serverTcp.NoDelay = true;
+
+        await using var serverMux = new VpnTunnelMux(
+            serverTcp.GetStream(),
+            incomingStreamHandler: EchoMuxStreamWithHalfCloseAsync,
+            ownsTransport: true);
+
+        await using var clientMux = new VpnTunnelMux(
+            clientTcp.GetStream(),
+            incomingStreamHandler: null,
+            ownsTransport: true);
+
+        Assert.True(clientMux.IsConnected);
+        Assert.True(serverMux.IsConnected);
+        await clientMux.SendPingAsync(ct);
+
+        const int LargePayloadBytes = 1_400_000;
+        byte[] largePayload = CreateDeterministicPayload(LargePayloadBytes);
+        Assert.True(largePayload.Length > VpnTunnelMux.InitialStreamWindowBytes * 2);
+
+        await using VpnMuxStream streamA = await clientMux.OpenStreamAsync(ct);
+        await using VpnMuxStream streamB = await clientMux.OpenStreamAsync(ct);
+
+        // Start pumping >2x InitialStreamWindowBytes over Stream A while leaving Stream A's reader paused initially
+        // so Stream A saturates its flow-control window while Stream B exchanges echo messages with zero HOL blocking.
+        Task writeStreamATask = Task.Run(
+            async () =>
+            {
+                await streamA.WriteAsync(largePayload, ct);
+                await streamA.ShutdownWriteAsync(ct);
+            },
+            ct);
+
+        for (int i = 0; i < 4; i++)
+        {
+            await VerifySmallMuxEchoRoundTripAsync(streamB, i, ct);
+        }
+
+        // Now drain Stream A concurrently with additional Stream B exchanges so WindowUpdate refills flow both ways.
+        Task<byte[]> readStreamATask = ReadStreamToEndAsync(streamA, LargePayloadBytes, ct);
+
+        for (int i = 4; i < 16; i++)
+        {
+            await VerifySmallMuxEchoRoundTripAsync(streamB, i, ct);
+        }
+
+        // Verify clean half-close on Stream B.
+        await streamB.ShutdownWriteAsync(ct);
+        Assert.False(streamB.CanWrite);
+        byte[] streamBEofProbe = new byte[16];
+        int streamBEofRead = await streamB.ReadAsync(streamBEofProbe, ct);
+        Assert.Equal(0, streamBEofRead);
+
+        await writeStreamATask;
+        byte[] receivedStreamA = await readStreamATask;
+
+        Assert.False(streamA.CanWrite);
+        Assert.Equal(largePayload.Length, receivedStreamA.Length);
+        Assert.True(
+            receivedStreamA.AsSpan().SequenceEqual(largePayload),
+            "Stream A echoed payload differed from original bytes across multi-window flow control.");
+    }
+
+    [Fact]
+    public async Task VpnTunnelEndToEnd_TcpConnect_UdpInTcp_DnsRewrite_KillSwitch_AndIpv6LeakGuard()
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+        CancellationToken ct = timeoutCts.Token;
+
+        await using var tcpEchoServer = new LoopbackTcpEchoServer();
+        await using var udpEchoServer = new LoopbackUdpEchoServer();
+        await using var dnsStubServer = new LoopbackDnsStubServer();
+
+        var muxListener = new TcpListener(IPAddress.Loopback, 0);
+        await using var guestTunnel = new GuestVpnTunnelService(
+            muxListener,
+            ownsListener: true,
+            enforceTunnelProcessPid: false,
+            launchTunnelBinary: false);
+
+        await guestTunnel.EnableAsync(SandvisorConstants.GuestVpnMtu, ct);
+        Assert.True(guestTunnel.IsActive);
+        Assert.NotNull(guestTunnel.LocalSocksPort);
+        Assert.NotNull(guestTunnel.MuxTcpListenPort);
+
+        int socksPort = guestTunnel.LocalSocksPort.Value;
+        int muxPort = guestTunnel.MuxTcpListenPort.Value;
+
+        ResolvedHostVpnAdapter currentAdapter = new(
+            Id: "{sandvisor-test-vpn-adapter}",
+            Name: "Sandvisor Test VPN",
+            Description: "WireGuard Tunnel",
+            IsUp: true,
+            IsLikelyVpn: true,
+            Ipv4InterfaceIndex: 42,
+            Ipv6InterfaceIndex: null,
+            Ipv4Address: IPAddress.Parse("10.8.0.2"),
+            Ipv6Address: null,
+            DnsServersV4: [IPAddress.Loopback],
+            DnsServersV6: [],
+            HasIpv4DefaultRoute: true,
+            HasIpv6DefaultRoute: false);
+
+        await using var hostBridge = new HostVpnTunnelBridge(
+            transportFactory: token => ConnectLoopbackStreamAsync(muxPort, token),
+            adapterResolver: (_, _) => Volatile.Read(ref currentAdapter),
+            policyBuilder: HostVpnAdapterDiscovery.BuildHostAndNonVpnBlockedPolicy,
+            vpnAdapterId: currentAdapter.Id,
+            vpnAdapterName: currentAdapter.Name,
+            allowLoopbackForTests: true,
+            dnsPortOverride: checked((ushort)dnsStubServer.Port));
+
+        hostBridge.Start();
+        Assert.True(hostBridge.IsRunning);
+
+        await WaitUntilAsync(
+            () => hostBridge.IsMuxConnected && guestTunnel.IsMuxConnected,
+            TimeSpan.FromSeconds(5),
+            ct);
+
+        // 1. Real TCP echo through Guest SOCKS5 CmdConnect -> VpnTunnelMux -> HostVpnTunnelBridge -> local TcpListener.
+        using (var tcpSocksClient = new TcpClient { NoDelay = true })
+        {
+            await tcpSocksClient.ConnectAsync(IPAddress.Loopback, socksPort, ct);
+            NetworkStream tcpSocksStream = tcpSocksClient.GetStream();
+
+            byte tcpReply = await VpnSocks5Protocol.PerformClientHandshakeAsync(
+                tcpSocksStream,
+                VpnSocks5Protocol.CmdConnect,
+                IPAddress.Loopback,
+                checked((ushort)tcpEchoServer.Port),
+                ct);
+            Assert.Equal(VpnSocks5Protocol.ReplySucceeded, tcpReply);
+
+            byte[] tcpPayload = CreateDeterministicPayload(8192);
+            await tcpSocksStream.WriteAsync(tcpPayload, ct);
+            byte[] echoedTcp = await ReadExactBytesAsync(tcpSocksStream, tcpPayload.Length, ct);
+            Assert.True(echoedTcp.AsSpan().SequenceEqual(tcpPayload));
+        }
+
+        // 2. Real UDP echo and Virtual DNS rewrite through CmdUdpInTcp.
+        using (var udpSocksClient = new TcpClient { NoDelay = true })
+        {
+            await udpSocksClient.ConnectAsync(IPAddress.Loopback, socksPort, ct);
+            NetworkStream udpSocksStream = udpSocksClient.GetStream();
+
+            byte udpReply = await VpnSocks5Protocol.PerformClientHandshakeAsync(
+                udpSocksStream,
+                VpnSocks5Protocol.CmdUdpInTcp,
+                IPAddress.Any,
+                0,
+                ct);
+            Assert.Equal(VpnSocks5Protocol.ReplySucceeded, udpReply);
+
+            byte[] udpPayload = Encoding.UTF8.GetBytes("sandvisor-udp-in-tcp-echo-check");
+            await VpnSocks5Protocol.WriteUdpInTcpDatagramAsync(
+                udpSocksStream,
+                IPAddress.Loopback,
+                checked((ushort)udpEchoServer.Port),
+                udpPayload,
+                ct);
+
+            byte[] udpRecvBuffer = new byte[4096];
+            VpnUdpInTcpDatagram? maybeEchoDatagram = await VpnSocks5Protocol.ReadUdpInTcpDatagramAsync(
+                udpSocksStream,
+                udpRecvBuffer,
+                ct);
+
+            Assert.True(maybeEchoDatagram.HasValue);
+            Assert.Equal(IPAddress.Loopback, maybeEchoDatagram.Value.DestinationIp);
+            Assert.Equal(checked((ushort)udpEchoServer.Port), maybeEchoDatagram.Value.DestinationPort);
+            Assert.Equal(udpPayload.Length, maybeEchoDatagram.Value.PayloadLength);
+            Assert.True(udpRecvBuffer.AsSpan(0, maybeEchoDatagram.Value.PayloadLength).SequenceEqual(udpPayload));
+
+            // Virtual DNS rewrite: guest sends DNS query to 10.253.0.1:53; host rewrites to local DNS stub
+            // and rewrites the reply source back to 10.253.0.1:53.
+            IPAddress virtualDnsIp = IPAddress.Parse(SandvisorConstants.GuestVpnGatewayIpv4);
+            byte[] dnsQuery = BuildDnsQueryPacket("sandvisor.test", transactionId: 0x5A3C);
+
+            await VpnSocks5Protocol.WriteUdpInTcpDatagramAsync(
+                udpSocksStream,
+                virtualDnsIp,
+                53,
+                dnsQuery,
+                ct);
+
+            VpnUdpInTcpDatagram? maybeDnsReply = await VpnSocks5Protocol.ReadUdpInTcpDatagramAsync(
+                udpSocksStream,
+                udpRecvBuffer,
+                ct);
+
+            byte[] stubReceivedQuery = await dnsStubServer.FirstQueryReceived.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.True(
+                stubReceivedQuery.AsSpan().SequenceEqual(dnsQuery),
+                "Local stub DNS server did not receive the expected rewritten DNS query payload.");
+
+            byte[] expectedDnsResponse = LoopbackDnsStubServer.BuildExpectedResponse(dnsQuery);
+            Assert.True(maybeDnsReply.HasValue);
+            Assert.Equal(virtualDnsIp, maybeDnsReply.Value.DestinationIp);
+            Assert.Equal((ushort)53, maybeDnsReply.Value.DestinationPort);
+            Assert.Equal(expectedDnsResponse.Length, maybeDnsReply.Value.PayloadLength);
+            Assert.True(
+                udpRecvBuffer.AsSpan(0, maybeDnsReply.Value.PayloadLength).SequenceEqual(expectedDnsResponse));
+        }
+
+        // 3. IPv6 leak guard: VPN adapter has Ipv6InterfaceIndex = null -> IPv6 CmdConnect returns NetworkUnreachable.
+        using (var ipv6SocksClient = new TcpClient { NoDelay = true })
+        {
+            await ipv6SocksClient.ConnectAsync(IPAddress.Loopback, socksPort, ct);
+            NetworkStream ipv6SocksStream = ipv6SocksClient.GetStream();
+
+            byte ipv6Reply = await VpnSocks5Protocol.PerformClientHandshakeAsync(
+                ipv6SocksStream,
+                VpnSocks5Protocol.CmdConnect,
+                IPAddress.Parse("2606:4700:4700::1111"),
+                443,
+                ct);
+            Assert.Equal(VpnSocks5Protocol.ReplyNetworkUnreachable, ipv6Reply);
+        }
+
+        // 4. Kill-Switch: flip adapter IsUp = false and invoke UpdateTargetAdapter -> active stream resets
+        // and subsequent TCP CmdConnect immediately returns ReplyNetworkUnreachable (0x03).
+        using (var activeTcpClient = new TcpClient { NoDelay = true })
+        {
+            await activeTcpClient.ConnectAsync(IPAddress.Loopback, socksPort, ct);
+            NetworkStream activeStream = activeTcpClient.GetStream();
+
+            byte activeReply = await VpnSocks5Protocol.PerformClientHandshakeAsync(
+                activeStream,
+                VpnSocks5Protocol.CmdConnect,
+                IPAddress.Loopback,
+                checked((ushort)tcpEchoServer.Port),
+                ct);
+            Assert.Equal(VpnSocks5Protocol.ReplySucceeded, activeReply);
+
+            byte[] probe = Encoding.ASCII.GetBytes("killswitch-alive");
+            await activeStream.WriteAsync(probe, ct);
+            byte[] probeEcho = await ReadExactBytesAsync(activeStream, probe.Length, ct);
+            Assert.True(probeEcho.AsSpan().SequenceEqual(probe));
+
+            byte[] waitBuffer = new byte[64];
+            Task<int> activeReadTask = activeStream.ReadAsync(waitBuffer, ct).AsTask();
+
+            Volatile.Write(ref currentAdapter, currentAdapter with { IsUp = false });
+            hostBridge.UpdateTargetAdapter(currentAdapter.Id, currentAdapter.Name);
+
+            bool streamAbortedOrClosed = false;
+            try
+            {
+                int bytesAfterKill = await activeReadTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                streamAbortedOrClosed = bytesAfterKill == 0;
+            }
+            catch (IOException)
+            {
+                streamAbortedOrClosed = true;
+            }
+            catch (SocketException)
+            {
+                streamAbortedOrClosed = true;
+            }
+
+            Assert.True(streamAbortedOrClosed, "Active VPN tunnel stream should reset or close immediately on Kill-Switch.");
+            Assert.Equal(0, hostBridge.ActiveOutboundSocketCount);
+        }
+
+        using (var postKillClient = new TcpClient { NoDelay = true })
+        {
+            await postKillClient.ConnectAsync(IPAddress.Loopback, socksPort, ct);
+            NetworkStream postKillStream = postKillClient.GetStream();
+
+            byte postKillReply = await VpnSocks5Protocol.PerformClientHandshakeAsync(
+                postKillStream,
+                VpnSocks5Protocol.CmdConnect,
+                IPAddress.Loopback,
+                checked((ushort)tcpEchoServer.Port),
+                ct);
+            Assert.Equal(VpnSocks5Protocol.ReplyNetworkUnreachable, postKillReply);
+        }
+    }
+
+    [Fact]
+    public void VpnEgressAccessPolicy_BlocksHostAndNonVpnLan_WhileAllowingVpnDnsAndPublicInternet()
+    {
+        // Verify native MIB_IPFORWARD_ROW2 x64 struct size matches Windows SDK netioapi.h (104 bytes).
+        MethodInfo? verifySizeMethod = typeof(HostVpnAdapterDiscovery).GetMethod(
+            "VerifyMibIpForwardRow2Size",
+            BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(verifySizeMethod);
+        int mibRowSize = Assert.IsType<int>(verifySizeMethod.Invoke(null, null));
+        Assert.Equal(104, mibRowSize);
+
+        // Verify live host adapter enumeration filters out Loopback and Hyper-V vEthernet switches.
+        IReadOnlyList<HostVpnAdapterInfo> liveAdapters = HostVpnAdapterDiscovery.EnumerateHostVpnAdapters();
+        Assert.All(
+            liveAdapters,
+            adapter =>
+            {
+                Assert.False(
+                    adapter.Name.StartsWith("Loopback", StringComparison.OrdinalIgnoreCase),
+                    $"Loopback adapter '{adapter.Name}' must be excluded.");
+                Assert.False(
+                    adapter.Name.StartsWith("vEthernet", StringComparison.OrdinalIgnoreCase),
+                    $"Hyper-V virtual adapter '{adapter.Name}' must be excluded.");
+                Assert.DoesNotContain("Loopback", adapter.Description, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("Hyper-V Virtual", adapter.Description, StringComparison.OrdinalIgnoreCase);
+            });
+
+        // Build live policy from real host interfaces with a VPN DNS server inside a normally-blocked range.
+        IPAddress vpnDnsServer = IPAddress.Parse("172.28.0.53");
+        var targetVpnAdapter = new ResolvedHostVpnAdapter(
+            Id: "{synthetic-vpn-policy-test}",
+            Name: "Synthetic VPN",
+            Description: "WireGuard Tunnel",
+            IsUp: true,
+            IsLikelyVpn: true,
+            Ipv4InterfaceIndex: 99,
+            Ipv6InterfaceIndex: null,
+            Ipv4Address: IPAddress.Parse("10.8.0.2"),
+            Ipv6Address: null,
+            DnsServersV4: [vpnDnsServer],
+            DnsServersV6: [],
+            HasIpv4DefaultRoute: true,
+            HasIpv6DefaultRoute: false);
+
+        VpnEgressAccessPolicy livePolicy = HostVpnAdapterDiscovery.BuildHostAndNonVpnBlockedPolicy(targetVpnAdapter);
+
+        // Always-blocked special ranges: loopback, link-local, Hyper-V ICS.
+        Assert.True(livePolicy.IsBlocked(IPAddress.Loopback));
+        Assert.True(livePolicy.IsBlocked(IPAddress.IPv6Loopback));
+        Assert.True(livePolicy.IsBlocked(IPAddress.Parse("::ffff:127.0.0.1")));
+        Assert.True(livePolicy.IsBlocked(IPAddress.Parse("169.254.10.20")));
+        Assert.True(livePolicy.IsBlocked(IPAddress.Parse("fe80::1")));
+        Assert.True(livePolicy.IsBlocked(IPAddress.Parse("172.28.0.5")));
+
+        // Verify live host's own IPv4 and non-VPN LAN subnet peer are blocked when a live non-VPN adapter exists.
+        if (TryFindLiveHostNonVpnIpv4AndLanPeer(out IPAddress? liveHostIp, out IPAddress? liveLanPeerIp))
+        {
+            Assert.True(livePolicy.IsBlocked(liveHostIp));
+            Assert.True(livePolicy.IsBlocked(liveLanPeerIp));
+        }
+
+        // Public Internet and target VPN DNS (when isDnsQuery: true) are allowed.
+        Assert.False(livePolicy.IsBlocked(IPAddress.Parse("1.1.1.1")));
+        Assert.False(livePolicy.IsBlocked(vpnDnsServer, isDnsQuery: true));
+        Assert.True(livePolicy.IsBlocked(vpnDnsServer, isDnsQuery: false));
+
+        // Clash Fake-IP and Tailscale CGNAT are allowed whenever not shadowed by another non-target host NIC.
+        IPAddress clashFakeIp = IPAddress.Parse("198.18.0.42");
+        IPAddress tailscaleCgnatIp = IPAddress.Parse("100.100.100.100");
+        if (!IsAddressInAnyLiveHostSubnet(clashFakeIp))
+        {
+            Assert.False(livePolicy.IsBlocked(clashFakeIp));
+        }
+
+        if (!IsAddressInAnyLiveHostSubnet(tailscaleCgnatIp))
+        {
+            Assert.False(livePolicy.IsBlocked(tailscaleCgnatIp));
+        }
+
+        // Deterministic policy check covering host own IP, physical LAN subnet, ICS, Clash Fake-IP,
+        // Tailscale CGNAT, public Internet, and VPN DNS query exemption unconditionally across all hosts.
+        IPAddress syntheticHostIp = IPAddress.Parse("192.168.50.10");
+        IPAddress syntheticLanMask = IPAddress.Parse("255.255.255.0");
+        IPAddress syntheticLanPeer = IPAddress.Parse("192.168.50.99");
+        IPAddress syntheticVpnOwnIp = IPAddress.Parse("10.8.0.2");
+        IPAddress syntheticVpnDns = IPAddress.Parse("192.168.50.1");
+
+        var deterministicPolicy = new VpnEgressAccessPolicy(
+            blockedIpv4Rules:
+            [
+                Ipv4SubnetRule.FromPrefix(0xAC10_0000u, 12), // 172.16.0.0/12 Hyper-V ICS
+                Ipv4SubnetRule.FromHostAddress(syntheticHostIp),
+                Ipv4SubnetRule.FromAddressAndMask(syntheticHostIp, syntheticLanMask),
+                Ipv4SubnetRule.FromHostAddress(syntheticVpnOwnIp),
+            ],
+            blockedIpv6Addresses: [],
+            allowedDnsAddresses: [syntheticVpnDns]);
+
+        Assert.True(deterministicPolicy.IsBlocked(IPAddress.Loopback));
+        Assert.True(deterministicPolicy.IsBlocked(IPAddress.IPv6Loopback));
+        Assert.True(deterministicPolicy.IsBlocked(IPAddress.Parse("169.254.10.20")));
+        Assert.True(deterministicPolicy.IsBlocked(IPAddress.Parse("fe80::1")));
+        Assert.True(deterministicPolicy.IsBlocked(IPAddress.Parse("172.28.0.5")));
+        Assert.True(deterministicPolicy.IsBlocked(syntheticHostIp));
+        Assert.True(deterministicPolicy.IsBlocked(syntheticLanPeer));
+        Assert.True(deterministicPolicy.IsBlocked(syntheticVpnOwnIp));
+        Assert.True(deterministicPolicy.IsBlocked(syntheticVpnDns, isDnsQuery: false));
+
+        Assert.False(deterministicPolicy.IsBlocked(syntheticVpnDns, isDnsQuery: true));
+        Assert.False(deterministicPolicy.IsBlocked(IPAddress.Parse("1.1.1.1")));
+        Assert.False(deterministicPolicy.IsBlocked(clashFakeIp));
+        Assert.False(deterministicPolicy.IsBlocked(tailscaleCgnatIp));
+    }
+
+    [Fact]
+    public async Task GuestControlServer_CheckFileSha256_VerifiesExistingMissingAndRejectsAds()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        string existingFile = Path.Combine(_tempRoot, "vpn-component.bin");
+        byte[] fileBytes = CreateDeterministicPayload(4096);
+        await File.WriteAllBytesAsync(existingFile, fileBytes, ct);
+        string expectedSha256 = Convert.ToHexStringLower(SHA256.HashData(fileBytes));
+
+        await using var mountManager = new Plan9MountManager(startWinFspDispatcher: false);
+        await using GuestControlServer server = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            mountManager: mountManager,
+            ownsMountManager: false);
+
+        server.Start();
+        Assert.True(server.IsRunning);
+        Assert.NotNull(server.LocalListenPort);
+
+        using var client = new TcpClient { NoDelay = true };
+        await client.ConnectAsync(IPAddress.Loopback, server.LocalListenPort.Value, ct);
+        NetworkStream stream = client.GetStream();
+
+        // 1. Existing file returns exact lowercase SHA-256 hex digest.
+        GuestControlResponse existingResponse = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                RequestId: "sha-existing",
+                Command: GuestControlCommands.CheckFileSha256,
+                DestinationPath: existingFile),
+            ct);
+
+        Assert.True(existingResponse.Success, existingResponse.ErrorMessage);
+        Assert.True(existingResponse.FileExists);
+        Assert.Equal(expectedSha256, existingResponse.FileSha256, StringComparer.Ordinal);
+        Assert.Equal(Path.GetFullPath(existingFile), existingResponse.ResolvedGuestPath, StringComparer.OrdinalIgnoreCase);
+
+        // 2. Missing file returns Success = true and FileExists = false.
+        string missingFile = Path.Combine(_tempRoot, "missing-component.bin");
+        GuestControlResponse missingResponse = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                RequestId: "sha-missing",
+                Command: GuestControlCommands.CheckFileSha256,
+                DestinationPath: missingFile),
+            ct);
+
+        Assert.True(missingResponse.Success, missingResponse.ErrorMessage);
+        Assert.False(missingResponse.FileExists);
+        Assert.Null(missingResponse.FileSha256);
+
+        // 3. NTFS Alternate Data Stream path (:stream) is strictly rejected.
+        string adsPath = $"{existingFile}:hiddenstream";
+        GuestControlResponse adsResponse = await SendControlRequestAsync(
+            stream,
+            new GuestControlRequest(
+                RequestId: "sha-ads",
+                Command: GuestControlCommands.CheckFileSha256,
+                DestinationPath: adsPath),
+            ct);
+
+        Assert.False(adsResponse.Success);
+        Assert.NotNull(adsResponse.ErrorMessage);
+        Assert.Contains("Alternate data streams", adsResponse.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void SandboxRuntimeCoordinator_EvaluateVpnAvailabilityWarning_ReturnsExpectedLocalizedWarnings()
+    {
+        static ResolvedHostVpnAdapter CreateAdapter(bool isUp)
+        {
+            return new ResolvedHostVpnAdapter(
+                Id: "{11111111-1111-1111-1111-111111111111}",
+                Name: "wg0",
+                Description: "WireGuard Tunnel",
+                IsUp: isUp,
+                IsLikelyVpn: true,
+                Ipv4InterfaceIndex: 42,
+                Ipv6InterfaceIndex: null,
+                Ipv4Address: IPAddress.Parse("10.66.0.2"),
+                Ipv6Address: null,
+                DnsServersV4: [],
+                DnsServersV6: [],
+                HasIpv4DefaultRoute: isUp,
+                HasIpv6DefaultRoute: false);
+        }
+
+        static ResolvedHostVpnAdapter? ThrowIfCalled(string? adapterId, string? adapterName) =>
+            throw new InvalidOperationException("Non-VPN modes must not probe host VPN adapters.");
+
+        // 1. Non-VPN modes (and null network) never warn and never probe VPN adapters.
+        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(null, ThrowIfCalled));
+        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            ThrowIfCalled));
+        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            ThrowIfCalled));
+        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            new NetworkProfileConfig(NetworkIsolationMode.StandardNat),
+            ThrowIfCalled));
+        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            new NetworkProfileConfig(NetworkIsolationMode.Transparent, ExternalAdapterName: "Ethernet"),
+            ThrowIfCalled));
+
+        var configuredWg0 = new NetworkProfileConfig(
+            Mode: NetworkIsolationMode.VpnTunnel,
+            VpnAdapterId: "{11111111-1111-1111-1111-111111111111}",
+            VpnAdapterName: "wg0");
+        var unconfiguredVpn = new NetworkProfileConfig(Mode: NetworkIsolationMode.VpnTunnel);
+
+        // 2. VpnTunnel with a resolved Up adapter produces no warning.
+        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            configuredWg0,
+            (_, _) => CreateAdapter(isUp: true)));
+
+        // 3. EN localized warnings for unconfigured, missing, and disconnected VPN adapters.
+        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.EnglishLanguageCode))
+        {
+            string? unconfiguredWarning = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+                unconfiguredVpn,
+                ThrowIfCalled);
+            Assert.Equal(SandvisorLocalizer.Get("ServiceWarn.VpnNotConfiguredBlocked"), unconfiguredWarning);
+
+            string? missingWarning = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+                configuredWg0,
+                (_, _) => null);
+            Assert.Equal(SandvisorLocalizer.Format("ServiceWarn.VpnUnavailableBlocked", "wg0"), missingWarning);
+
+            string? downWarning = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+                configuredWg0,
+                (_, _) => CreateAdapter(isUp: false));
+            Assert.Equal(SandvisorLocalizer.Format("ServiceWarn.VpnUnavailableBlocked", "wg0"), downWarning);
+        }
+
+        // 4. ZH localized warnings for unconfigured, missing, and disconnected VPN adapters.
+        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.SimplifiedChineseLanguageCode))
+        {
+            string? unconfiguredZh = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+                unconfiguredVpn,
+                ThrowIfCalled);
+            Assert.NotNull(unconfiguredZh);
+            Assert.Contains("未选择 VPN 网卡", unconfiguredZh, StringComparison.Ordinal);
+            Assert.Equal(SandvisorLocalizer.Get("ServiceWarn.VpnNotConfiguredBlocked"), unconfiguredZh);
+
+            string? missingZh = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+                configuredWg0,
+                (_, _) => null);
+            Assert.NotNull(missingZh);
+            Assert.Contains("VPN「wg0」不可用", missingZh, StringComparison.Ordinal);
+            Assert.Equal(SandvisorLocalizer.Format("ServiceWarn.VpnUnavailableBlocked", "wg0"), missingZh);
+
+            string? downZh = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+                configuredWg0,
+                (_, _) => CreateAdapter(isUp: false));
+            Assert.NotNull(downZh);
+            Assert.Contains("VPN「wg0」不可用", downZh, StringComparison.Ordinal);
+            Assert.Equal(SandvisorLocalizer.Format("ServiceWarn.VpnUnavailableBlocked", "wg0"), downZh);
+        }
+    }
+
+    [Fact]
+    public async Task BaseImageProvisioningService_PrefersVerifiedSiblingWinFspAndRejectsCorruptCache()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        string dataRoot = Path.Combine(_tempRoot, "provisioning-data");
+        Directory.CreateDirectory(dataRoot);
+
+        using var configStore = new SandvisorConfigStore(dataRoot);
+        configStore.EnsureDirectoryStructure();
+
+        var vhdxManager = new VhdxManager();
+        var baseImageBuilder = new BaseImageBuilder(vhdxManager);
+        var hcsComputeManager = new HcsComputeManager();
+        using var hcnNetworkManager = new HcnNetworkManager();
+        await using var warmStandbyPool = new WarmStandbyPool(
+            configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            vhdxManager);
+        var guestControlClient = new GuestControlClient(NullLogger.Instance);
+
+        await using var provisioningService = new BaseImageProvisioningService(
+            configStore,
+            vhdxManager,
+            baseImageBuilder,
+            hcsComputeManager,
+            warmStandbyPool,
+            guestControlClient,
+            NullLogger.Instance,
+            ct);
+
+        // Verify expected WinFsp SHA-256 constant format and reject mismatched/missing temp files.
+        Assert.Equal(64, SandvisorConstants.WinFspExpectedSha256.Length);
+        Assert.All(SandvisorConstants.WinFspExpectedSha256, ch => Assert.True(char.IsAsciiHexDigitLower(ch)));
+
+        string corruptTempFile = Path.Combine(_tempRoot, "corrupt-winfsp.msi");
+        byte[] corruptPayload = Encoding.UTF8.GetBytes("corrupted-winfsp-installer-bytes");
+        await File.WriteAllBytesAsync(corruptTempFile, corruptPayload, ct);
+        string expectedCorruptSha = Convert.ToHexStringLower(SHA256.HashData(corruptPayload));
+
+        Assert.False(InvokeVerifyWinFspSha256(null, corruptTempFile, out string? syncCorruptSha));
+        Assert.Equal(expectedCorruptSha, syncCorruptSha, StringComparer.Ordinal);
+
+        (bool asyncCorruptValid, string? asyncCorruptSha) = await InvokeVerifyWinFspSha256Async(null, corruptTempFile, ct);
+        Assert.False(asyncCorruptValid);
+        Assert.Equal(expectedCorruptSha, asyncCorruptSha, StringComparer.Ordinal);
+
+        string missingTempFile = Path.Combine(_tempRoot, "nonexistent-winfsp.msi");
+        Assert.False(InvokeVerifyWinFspSha256(null, missingTempFile, out string? missingSyncSha));
+        Assert.Null(missingSyncSha);
+
+        (bool missingAsyncValid, string? missingAsyncSha) = await InvokeVerifyWinFspSha256Async(null, missingTempFile, ct);
+        Assert.False(missingAsyncValid);
+        Assert.Null(missingAsyncSha);
+
+        string siblingMsi = Path.Combine(AppContext.BaseDirectory, SandvisorConstants.WinFspInstallerFileName);
+        string cachedMsi = Path.Combine(configStore.CacheDirectory, SandvisorConstants.WinFspInstallerFileName);
+        bool siblingPreExisted = File.Exists(siblingMsi);
+        string? localVerifiedSource = TryFindLocalVerifiedWinFspMsiPath();
+
+        try
+        {
+            if (!siblingPreExisted)
+            {
+                // 1. Corrupt cached MSI with no sibling present must be rejected and deleted.
+                await File.WriteAllBytesAsync(cachedMsi, corruptPayload, ct);
+                Assert.True(File.Exists(cachedMsi));
+
+                string? resolvedCorruptOnly = InvokeResolveExistingWinFspPath(provisioningService, null);
+                Assert.Null(resolvedCorruptOnly);
+                Assert.False(File.Exists(cachedMsi));
+
+                if (localVerifiedSource is not null)
+                {
+                    // 2. Real verified WinFsp MSI passes both sync and async SHA-256 verification.
+                    Assert.True(InvokeVerifyWinFspSha256(null, localVerifiedSource, out string? verifiedSyncSha));
+                    Assert.Equal(SandvisorConstants.WinFspExpectedSha256, verifiedSyncSha, StringComparer.Ordinal);
+
+                    (bool verifiedAsyncValid, string? verifiedAsyncSha) = await InvokeVerifyWinFspSha256Async(
+                        null,
+                        localVerifiedSource,
+                        ct);
+                    Assert.True(verifiedAsyncValid);
+                    Assert.Equal(SandvisorConstants.WinFspExpectedSha256, verifiedAsyncSha, StringComparer.Ordinal);
+
+                    // 3. Corrupt sibling is ignored and resolution falls back to verified cached MSI.
+                    await File.WriteAllBytesAsync(siblingMsi, corruptPayload, ct);
+                    File.Copy(localVerifiedSource, cachedMsi, overwrite: true);
+
+                    string? resolvedFromCache = InvokeResolveExistingWinFspPath(provisioningService, null);
+                    Assert.Equal(cachedMsi, resolvedFromCache, StringComparer.OrdinalIgnoreCase);
+                    Assert.True(File.Exists(siblingMsi));
+
+                    // 4. Verified sibling WinFsp MSI is preferred over cached MSI.
+                    File.Copy(localVerifiedSource, siblingMsi, overwrite: true);
+
+                    string? resolvedFromSibling = InvokeResolveExistingWinFspPath(provisioningService, null);
+                    Assert.Equal(siblingMsi, resolvedFromSibling, StringComparer.OrdinalIgnoreCase);
+                }
+                else
+                {
+                    // Offline checkout without vendor-cache: corrupt sibling + corrupt cache both rejected, cache cleaned.
+                    await File.WriteAllBytesAsync(siblingMsi, corruptPayload, ct);
+                    await File.WriteAllBytesAsync(cachedMsi, corruptPayload, ct);
+
+                    string? resolvedBothCorrupt = InvokeResolveExistingWinFspPath(provisioningService, null);
+                    Assert.Null(resolvedBothCorrupt);
+                    Assert.False(File.Exists(cachedMsi));
+                }
+            }
+            else
+            {
+                // Pre-existing sibling MSI in output directory is verified and preferred over corrupt cache.
+                Assert.True(InvokeVerifyWinFspSha256(null, siblingMsi, out string? preExistingSha));
+                Assert.Equal(SandvisorConstants.WinFspExpectedSha256, preExistingSha, StringComparer.Ordinal);
+
+                await File.WriteAllBytesAsync(cachedMsi, corruptPayload, ct);
+                string? resolvedSibling = InvokeResolveExistingWinFspPath(provisioningService, null);
+                Assert.Equal(siblingMsi, resolvedSibling, StringComparer.OrdinalIgnoreCase);
+            }
+        }
+        finally
+        {
+            if (!siblingPreExisted && File.Exists(siblingMsi))
+            {
+                try
+                {
+                    File.Delete(siblingMsi);
+                }
+                catch (IOException)
+                {
+                    // Best-effort cleanup of test-staged sibling MSI.
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Best-effort cleanup of test-staged sibling MSI.
+                }
+            }
+        }
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            if (!Directory.Exists(_tempRoot))
+            {
+                break;
+            }
+
+            try
+            {
+                Directory.Delete(_tempRoot, recursive: true);
+                break;
+            }
+            catch (IOException)
+            {
+                Thread.Sleep(50);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                Thread.Sleep(50);
+            }
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    private static async Task EchoMuxStreamWithHalfCloseAsync(VpnMuxStream stream, CancellationToken cancellationToken)
+    {
+        byte[] buffer = new byte[32_768];
+        while (true)
+        {
+            int read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                await stream.ShutdownWriteAsync(cancellationToken).ConfigureAwait(false);
+                break;
+            }
+
+            await stream.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task VerifySmallMuxEchoRoundTripAsync(
+        VpnMuxStream stream,
+        int sequence,
+        CancellationToken cancellationToken)
+    {
+        byte[] request = Encoding.UTF8.GetBytes(
+            string.Create(CultureInfo.InvariantCulture, $"vpn-mux-small-echo-{sequence:D3}"));
+        await stream.WriteAsync(request, cancellationToken).ConfigureAwait(false);
+        byte[] response = await ReadExactBytesAsync(stream, request.Length, cancellationToken).ConfigureAwait(false);
+        Assert.True(response.AsSpan().SequenceEqual(request));
+    }
+
+    private static async Task<byte[]> ReadStreamToEndAsync(
+        Stream stream,
+        int initialCapacity,
+        CancellationToken cancellationToken)
+    {
+        using var output = new MemoryStream(initialCapacity);
+        byte[] buffer = new byte[32_768];
+        while (true)
+        {
+            int read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                return output.ToArray();
+            }
+
+            output.Write(buffer, 0, read);
+        }
+    }
+
+    private static async Task<byte[]> ReadExactBytesAsync(
+        Stream stream,
+        int count,
+        CancellationToken cancellationToken)
+    {
+        byte[] buffer = new byte[count];
+        int offset = 0;
+        while (offset < count)
+        {
+            int read = await stream.ReadAsync(buffer.AsMemory(offset, count - offset), cancellationToken)
+                .ConfigureAwait(false);
+            Assert.True(read > 0, $"Unexpected EOF after reading {offset} of {count} bytes.");
+            offset += read;
+        }
+
+        return buffer;
+    }
+
+    private static async Task<Stream> ConnectLoopbackStreamAsync(int port, CancellationToken cancellationToken)
+    {
+        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+        {
+            NoDelay = true,
+        };
+
+        try
+        {
+            await socket.ConnectAsync(IPAddress.Loopback, port, cancellationToken).ConfigureAwait(false);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
+
+    private static async Task WaitUntilAsync(
+        Func<bool> condition,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        long startedAt = Stopwatch.GetTimestamp();
+        while (!condition())
+        {
+            if (Stopwatch.GetElapsedTime(startedAt) >= timeout)
+            {
+                Assert.Fail(
+                    string.Create(CultureInfo.InvariantCulture, $"Condition was not met within {timeout.TotalSeconds:F1}s."));
+            }
+
+            await Task.Delay(20, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<GuestControlResponse> SendControlRequestAsync(
+        Stream stream,
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        await IpcFraming.SendAsync(
+            stream,
+            request,
+            SandvisorIpcJsonContext.Default.GuestControlRequest,
+            cancellationToken).ConfigureAwait(false);
+
+        GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+            stream,
+            SandvisorIpcJsonContext.Default.GuestControlResponse,
+            cancellationToken).ConfigureAwait(false);
+
+        Assert.NotNull(response);
+        return response;
+    }
+
+    private static byte[] BuildDnsQueryPacket(string domain, ushort transactionId)
+    {
+        string[] labels = domain.Split('.');
+        int qnameLength = 1;
+        for (int i = 0; i < labels.Length; i++)
+        {
+            qnameLength += 1 + Encoding.ASCII.GetByteCount(labels[i]);
+        }
+
+        byte[] packet = new byte[12 + qnameLength + 4];
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(0, 2), transactionId);
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(2, 2), 0x0100); // Standard query, RD=1.
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(4, 2), 1); // QDCOUNT = 1
+
+        int offset = 12;
+        for (int i = 0; i < labels.Length; i++)
+        {
+            int written = Encoding.ASCII.GetBytes(labels[i], packet.AsSpan(offset + 1));
+            packet[offset] = (byte)written;
+            offset += 1 + written;
+        }
+
+        packet[offset++] = 0;
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(offset, 2), 1); // QTYPE = A
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(offset + 2, 2), 1); // QCLASS = IN
+        return packet;
+    }
+
+    private static byte[] CreateDeterministicPayload(int length)
+    {
+        byte[] data = new byte[length];
+        for (int i = 0; i < data.Length; i++)
+        {
+            data[i] = (byte)((i * 37 + 13) & 0xFF);
+        }
+
+        return data;
+    }
+
+    private static bool TryFindLiveHostNonVpnIpv4AndLanPeer(
+        [NotNullWhen(true)] out IPAddress? hostIp,
+        [NotNullWhen(true)] out IPAddress? lanPeerIp)
+    {
+        hostIp = null;
+        lanPeerIp = null;
+
+        try
+        {
+            NetworkInterface[] interfaces = NetworkInterface.GetAllNetworkInterfaces();
+            for (int i = 0; i < interfaces.Length; i++)
+            {
+                NetworkInterface nic = interfaces[i];
+                if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback
+                    || nic.OperationalStatus != OperationalStatus.Up)
+                {
+                    continue;
+                }
+
+                IPInterfaceProperties ipProps;
+                try
+                {
+                    ipProps = nic.GetIPProperties();
+                }
+                catch (NetworkInformationException)
+                {
+                    continue;
+                }
+
+                foreach (UnicastIPAddressInformation unicast in ipProps.UnicastAddresses)
+                {
+                    IPAddress addr = unicast.Address;
+                    if (addr.AddressFamily != AddressFamily.InterNetwork
+                        || IPAddress.IsLoopback(addr)
+                        || unicast.IPv4Mask is null)
+                    {
+                        continue;
+                    }
+
+                    uint addrVal = ReadIpv4HostOrder(addr);
+                    if ((addrVal & 0xFFFF_0000u) == 0xA9FE_0000u)
+                    {
+                        continue;
+                    }
+
+                    uint maskVal = ReadIpv4HostOrder(unicast.IPv4Mask);
+                    if (maskVal == 0u || maskVal == 0xFFFF_FFFFu || ~maskVal < 3u)
+                    {
+                        continue;
+                    }
+
+                    uint network = addrVal & maskVal;
+                    uint broadcast = network | ~maskVal;
+                    uint peerVal = addrVal + 1u < broadcast ? addrVal + 1u : addrVal - 1u;
+                    if (peerVal <= network || peerVal >= broadcast || peerVal == addrVal)
+                    {
+                        continue;
+                    }
+
+                    hostIp = addr;
+                    lanPeerIp = CreateIpv4Address(peerVal);
+                    return true;
+                }
+            }
+        }
+        catch (NetworkInformationException)
+        {
+            return false;
+        }
+
+        return false;
+    }
+
+    private static IPAddress CreateIpv4Address(uint hostOrder)
+    {
+        Span<byte> bytes = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(bytes, hostOrder);
+        return new IPAddress(bytes);
+    }
+
+    private static bool IsAddressInAnyLiveHostSubnet(IPAddress candidate)
+    {
+        uint candidateVal = ReadIpv4HostOrder(candidate);
+
+        try
+        {
+            NetworkInterface[] interfaces = NetworkInterface.GetAllNetworkInterfaces();
+            for (int i = 0; i < interfaces.Length; i++)
+            {
+                NetworkInterface nic = interfaces[i];
+                if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                {
+                    continue;
+                }
+
+                IPInterfaceProperties ipProps;
+                try
+                {
+                    ipProps = nic.GetIPProperties();
+                }
+                catch (NetworkInformationException)
+                {
+                    continue;
+                }
+
+                foreach (UnicastIPAddressInformation unicast in ipProps.UnicastAddresses)
+                {
+                    IPAddress addr = unicast.Address;
+                    if (addr.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(addr))
+                    {
+                        continue;
+                    }
+
+                    uint addrVal = ReadIpv4HostOrder(addr);
+                    if (addrVal == candidateVal)
+                    {
+                        return true;
+                    }
+
+                    if (unicast.IPv4Mask is not null)
+                    {
+                        uint maskVal = ReadIpv4HostOrder(unicast.IPv4Mask);
+                        if (maskVal != 0u
+                            && maskVal != 0xFFFF_FFFFu
+                            && (candidateVal & maskVal) == (addrVal & maskVal))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        catch (NetworkInformationException)
+        {
+            return false;
+        }
+
+        return false;
+    }
+
+    private static uint ReadIpv4HostOrder(IPAddress address)
+    {
+        Span<byte> bytes = stackalloc byte[4];
+        bool ok = address.TryWriteBytes(bytes, out int written);
+        Assert.True(ok && written == 4);
+        return BinaryPrimitives.ReadUInt32BigEndian(bytes);
+    }
+
+    private static string? TryFindLocalVerifiedWinFspMsiPath()
+    {
+        string sibling = Path.Combine(AppContext.BaseDirectory, SandvisorConstants.WinFspInstallerFileName);
+        if (File.Exists(sibling) && InvokeVerifyWinFspSha256(null, sibling, out _))
+        {
+            return sibling;
+        }
+
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        for (int depth = 0; depth < 8 && dir is not null; depth++)
+        {
+            string vendorCandidate = Path.Combine(
+                dir.FullName,
+                "artifacts",
+                "vendor-cache",
+                SandvisorConstants.WinFspInstallerFileName);
+            if (File.Exists(vendorCandidate) && InvokeVerifyWinFspSha256(null, vendorCandidate, out _))
+            {
+                return vendorCandidate;
+            }
+
+            dir = dir.Parent;
+        }
+
+        string programDataCandidate = Path.Combine(
+            SandvisorConstants.DefaultDataRoot,
+            "cache",
+            SandvisorConstants.WinFspInstallerFileName);
+        if (File.Exists(programDataCandidate) && InvokeVerifyWinFspSha256(null, programDataCandidate, out _))
+        {
+            return programDataCandidate;
+        }
+
+        return null;
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "ResolveExistingWinFspPath")]
+    private static extern string? InvokeResolveExistingWinFspPath(
+        BaseImageProvisioningService service,
+        string? requestedPath);
+
+    [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "VerifyWinFspSha256")]
+    private static extern bool InvokeVerifyWinFspSha256(
+        BaseImageProvisioningService? target,
+        string filePath,
+        out string? actualSha256);
+
+    [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "VerifyWinFspSha256Async")]
+    private static extern Task<(bool IsValid, string? ActualSha256)> InvokeVerifyWinFspSha256Async(
+        BaseImageProvisioningService? target,
+        string filePath,
+        CancellationToken cancellationToken);
+}

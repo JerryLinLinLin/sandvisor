@@ -194,6 +194,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly List<PendingFileActivation> _pendingFileActivations = [];
     private readonly List<PendingPackageActivation> _pendingPackageActivations = [];
     private readonly ConcurrentDictionary<int, byte> _trackedPidSet = new();
+    private readonly ConcurrentDictionary<int, byte> _excludedInfraPids = new();
     private readonly ConcurrentDictionary<int, string?> _processNameCache = new();
     private readonly ConcurrentDictionary<string, string> _dnsCache = new(StringComparer.OrdinalIgnoreCase);
 
@@ -531,6 +532,47 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         _activeZeroWakeup.Dispose();
     }
 
+    public void AddExcludedInfraPid(int processId)
+    {
+        if (processId <= 0 || processId == _currentProcessId || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        _excludedInfraPids[processId] = 0;
+
+        lock (_stateLock)
+        {
+            _ = _aliveTrackedPids.Remove(processId);
+            _ = _trackedPids.Remove(processId);
+            _ = _trackedPidSet.TryRemove(processId, out _);
+            _ = _explorerPids.Remove(processId);
+            _ = _packageByPid.Remove(processId);
+            _ = _pendingBreakawayHints.Remove(processId);
+            _ = _knownUntrackedMetadata.Remove(processId);
+            if (_activeInstanceKeyByPid.Remove(processId, out ulong activeKey))
+            {
+                _ = _processesByInstanceKey.Remove(activeKey);
+                _processesDirty = true;
+            }
+
+            _ = _activeStartKeyByPid.Remove(processId);
+        }
+    }
+
+    public void RemoveExcludedInfraPid(int processId)
+    {
+        if (processId <= 0)
+        {
+            return;
+        }
+
+        _ = _excludedInfraPids.TryRemove(processId, out _);
+    }
+
+    private bool IsExcludedProcessId(int processId) =>
+        processId == _currentProcessId || _excludedInfraPids.ContainsKey(processId);
+
     internal async Task WaitForActiveTrackedZeroAsync(
         TimeSpan timeout,
         CancellationToken cancellationToken)
@@ -558,7 +600,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     {
         if (!IsTelemetryEnabled
             || processId <= 0
-            || processId == _currentProcessId
+            || IsExcludedProcessId(processId)
             || !_trackedPidSet.ContainsKey(processId)
             || string.IsNullOrWhiteSpace(rawPath))
         {
@@ -616,7 +658,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     {
         if (!IsTelemetryEnabled
             || processId <= 0
-            || processId == _currentProcessId
+            || IsExcludedProcessId(processId)
             || !_trackedPidSet.ContainsKey(processId)
             || string.IsNullOrWhiteSpace(rawKeyPath))
         {
@@ -669,7 +711,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     {
         if (!IsTelemetryEnabled
             || processId <= 0
-            || processId == _currentProcessId
+            || IsExcludedProcessId(processId)
             || !_trackedPidSet.ContainsKey(processId)
             || string.IsNullOrWhiteSpace(remoteEndpoint))
         {

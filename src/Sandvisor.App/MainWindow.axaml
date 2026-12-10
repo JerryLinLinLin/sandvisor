@@ -378,11 +378,13 @@
         <DataTemplate x:DataType="vm:NotificationToastItem">
           <Border Classes="ToastCard"
                   Classes.Info="{Binding IsInfo}"
+                  Classes.Warning="{Binding IsWarning}"
                   Classes.Error="{Binding IsError}">
             <Grid ColumnDefinitions="Auto,*,Auto">
               <Ellipse Grid.Column="0"
                        Classes="StatusDot"
                        Classes.Blue="{Binding IsInfo}"
+                       Classes.Warn="{Binding IsWarning}"
                        Classes.Danger="{Binding IsError}"
                        VerticalAlignment="Top"
                        Margin="0,5,10,0" />
@@ -421,11 +423,12 @@
             Padding="20">
       <views:NewSandboxWizardView Classes="ModalCard"
                                   DataContext="{Binding NewSandboxWizard}"
-                                  HorizontalAlignment="Center"
+                                  HorizontalAlignment="Stretch"
+                                  MaxWidth="600"
                                   VerticalAlignment="Center" />
     </Border>
 
-    <!-- OVERLAY 2B: HOME CUSTOM NETWORK CONFIGURATION DIALOG -->
+    <!-- OVERLAY 2B: CUSTOM NETWORK CONFIGURATION DIALOG (Home & Settings Defaults) -->
     <Border x:Name="CustomNetworkBackdrop"
             Classes="ModalBackdrop"
             Background="{DynamicResource MaskBgBrush}"
@@ -433,117 +436,64 @@
             ZIndex="85"
             Padding="20">
       <Border Classes="ModalCard"
-              Width="450"
-              MaxWidth="480"
-              HorizontalAlignment="Center"
+              HorizontalAlignment="Stretch"
+              MaxWidth="620"
               VerticalAlignment="Center"
               CornerRadius="12"
               Background="{DynamicResource MainBgBrush}"
               BorderBrush="{DynamicResource PopBorderBrush}"
               BorderThickness="1"
               BoxShadow="0 16 40 -8 #380F172A"
-              Padding="22,20,22,18"
+              ClipToBounds="True"
               DataContext="{Binding CustomNetworkDialog}"
               x:DataType="vm:CustomNetworkDialogViewModel">
-        <StackPanel Spacing="14">
-          <StackPanel Spacing="4">
-            <TextBlock Text="{Binding HomeCustomNetTitle, Source={x:Static loc:Loc.Instance}}"
-                       FontSize="15.5"
-                       FontWeight="SemiBold" />
-            <TextBlock Text="{Binding HomeCustomNetSubtitle, Source={x:Static loc:Loc.Instance}}"
-                       FontSize="12.5"
-                       Foreground="{DynamicResource InkSecondaryBrush}"
-                       TextWrapping="Wrap" />
-          </StackPanel>
+        <Grid RowDefinitions="Auto,*,Auto">
+          <!-- Dialog Header -->
+          <Border Grid.Row="0"
+                  Padding="22,18,22,14"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,0,0,1">
+            <StackPanel Spacing="4">
+              <TextBlock Text="{Binding HomeCustomNetTitle, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="15.5"
+                         FontWeight="SemiBold" />
+              <TextBlock Text="{Binding HomeCustomNetSubtitle, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         TextWrapping="Wrap" />
+            </StackPanel>
+          </Border>
 
-          <!-- Mode Cards: Standard NAT vs Physical Bridge -->
-          <StackPanel Spacing="6">
-            <TextBlock Text="{Binding HomeCustomNetModeLabel, Source={x:Static loc:Loc.Instance}}"
-                       FontSize="12"
-                       FontWeight="Medium"
-                       Foreground="{DynamicResource InkSecondaryBrush}" />
-            <Grid ColumnDefinitions="*,10,*">
-              <Button Grid.Column="0"
-                      Classes="ChoiceCard"
-                      Classes.Selected="{Binding IsNatSelected}"
-                      Command="{Binding SelectNatCommand}">
-                <StackPanel Spacing="4">
-                  <TextBlock Text="{Binding HomeCustomNetNatOption, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="13"
-                             FontWeight="SemiBold" />
-                  <TextBlock Text="{Binding HomeCustomNetNatDesc, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="11.5"
-                             Foreground="{DynamicResource InkSecondaryBrush}"
-                             TextWrapping="Wrap" />
-                </StackPanel>
-              </Button>
+          <!-- Unified Custom Network Editor (Scrollable up to 520px) -->
+          <ScrollViewer Grid.Row="1"
+                        MaxHeight="520"
+                        HorizontalScrollBarVisibility="Disabled"
+                        VerticalScrollBarVisibility="Auto">
+            <Border Padding="22,16,22,18">
+              <controls:NetworkConfigEditor x:Name="CustomDialogNetworkEditor"
+                                            DataContext="{Binding NetworkEditor}" />
+            </Border>
+          </ScrollViewer>
 
-              <Button Grid.Column="2"
-                      Classes="ChoiceCard"
-                      Classes.Selected="{Binding IsBridgeSelected}"
-                      Command="{Binding SelectBridgeCommand}">
-                <StackPanel Spacing="4">
-                  <TextBlock Text="{Binding HomeCustomNetBridgeOption, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="13"
-                             FontWeight="SemiBold" />
-                  <TextBlock Text="{Binding HomeCustomNetBridgeDesc, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="11.5"
-                             Foreground="{DynamicResource InkSecondaryBrush}"
-                             TextWrapping="Wrap" />
-                </StackPanel>
-              </Button>
-            </Grid>
-          </StackPanel>
-
-          <!-- Physical Adapter Dropdown (Transparent Bridge Mode Only) -->
-          <StackPanel Spacing="6" IsVisible="{Binding IsBridgeSelected}">
-            <TextBlock Text="{Binding HomeCustomNetAdapterLabel, Source={x:Static loc:Loc.Instance}}"
-                       FontSize="12"
-                       FontWeight="Medium"
-                       Foreground="{DynamicResource InkSecondaryBrush}" />
-            <ComboBox Classes="SelectField"
-                      HorizontalAlignment="Stretch"
-                      ItemsSource="{Binding HostAdapters}"
-                      SelectedItem="{Binding SelectedAdapter}">
-              <ComboBox.ItemTemplate>
-                <DataTemplate x:DataType="vm:AdapterOptionItem">
-                  <TextBlock Text="{Binding Label}" />
-                </DataTemplate>
-              </ComboBox.ItemTemplate>
-            </ComboBox>
-          </StackPanel>
-
-          <!-- Optional Allowed Host / LAN Endpoint (Standard NAT Only) -->
-          <StackPanel Spacing="6" IsVisible="{Binding IsNatSelected}">
-            <TextBlock Text="{Binding HomeCustomNetDomainsLabel, Source={x:Static loc:Loc.Instance}}"
-                       FontSize="12"
-                       FontWeight="Medium"
-                       Foreground="{DynamicResource InkSecondaryBrush}" />
-            <Grid ColumnDefinitions="*,8,120">
-              <TextBox Grid.Column="0"
-                       Classes="Field"
-                       Text="{Binding WhitelistPrefixText}"
-                       PlaceholderText="{Binding HomeCustomNetDomainsHint, Source={x:Static loc:Loc.Instance}}" />
-              <TextBox Grid.Column="2"
-                       Classes="Field"
-                       Text="{Binding WhitelistPortsText}"
-                       PlaceholderText="{Binding HomeCustomNetPortsHint, Source={x:Static loc:Loc.Instance}}" />
-            </Grid>
-          </StackPanel>
-
-          <!-- Dialog Actions -->
-          <StackPanel Orientation="Horizontal"
-                      HorizontalAlignment="Right"
-                      Spacing="8"
-                      Margin="0,4,0,0">
-            <Button Classes="BtnQuiet"
-                    Command="{Binding CancelCommand}"
-                    Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
-            <Button Classes="BtnPrimary"
-                    Command="{Binding ApplyCommand}"
-                    Content="{Binding HomeCustomNetApply, Source={x:Static loc:Loc.Instance}}" />
-          </StackPanel>
-        </StackPanel>
+          <!-- Dialog Footer Actions -->
+          <Border Grid.Row="2"
+                  Padding="22,14"
+                  CornerRadius="0,0,11,11"
+                  Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,1,0,0">
+            <StackPanel Orientation="Horizontal"
+                        HorizontalAlignment="Right"
+                        Spacing="8">
+              <Button Classes="BtnQuiet"
+                      Command="{Binding CancelCommand}"
+                      Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+              <Button Classes="BtnPrimary"
+                      Command="{Binding ApplyCommand}"
+                      Content="{Binding HomeCustomNetApply, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+          </Border>
+        </Grid>
       </Border>
     </Border>
 
@@ -727,6 +677,75 @@
                     Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
           </StackPanel>
         </StackPanel>
+      </Border>
+    </Border>
+
+    <!-- OVERLAY 2E: THIRD-PARTY LICENSES MODAL -->
+    <Border x:Name="LicensesBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding IsLicensesDialogOpen}"
+            ZIndex="86"
+            Padding="20"
+            PointerPressed="OnLicensesBackdropPointerPressed">
+      <Border x:Name="LicensesModalCard"
+              Classes="ModalCard"
+              HorizontalAlignment="Stretch"
+              MaxWidth="660"
+              MaxHeight="560"
+              VerticalAlignment="Center"
+              CornerRadius="12"
+              Background="{DynamicResource MainBgBrush}"
+              BorderBrush="{DynamicResource PopBorderBrush}"
+              BorderThickness="1"
+              BoxShadow="0 16 40 -8 #380F172A"
+              Padding="22,20,22,18">
+        <Grid RowDefinitions="Auto,*,Auto">
+          <!-- Header -->
+          <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="0,0,0,14">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding SettingsLicensesModalTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="15.5"
+                       FontWeight="SemiBold"
+                       VerticalAlignment="Center" />
+            <Button Grid.Column="1"
+                    Classes="IconBtn"
+                    Command="{Binding CloseLicensesDialogCommand}"
+                    ToolTip.Tip="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}">
+              <controls:SvgIcon Kind="Close" IconSize="15" />
+            </Button>
+          </Grid>
+
+          <!-- Body: Recessed Scrollable Monospace Notices -->
+          <Border Grid.Row="1"
+                  Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                  Padding="2">
+            <ScrollViewer HorizontalScrollBarVisibility="Disabled"
+                          VerticalScrollBarVisibility="Auto">
+              <SelectableTextBlock x:Name="ThirdPartyLicensesTextBlock"
+                                   Text="{Binding ThirdPartyLicensesText}"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="12"
+                                   LineHeight="18"
+                                   Foreground="{DynamicResource InkSecondaryBrush}"
+                                   TextWrapping="Wrap"
+                                   Padding="14,12" />
+            </ScrollViewer>
+          </Border>
+
+          <!-- Footer -->
+          <StackPanel Grid.Row="2"
+                      Orientation="Horizontal"
+                      HorizontalAlignment="Right"
+                      Margin="0,14,0,0">
+            <Button Classes="BtnPrimary"
+                    Command="{Binding CloseLicensesDialogCommand}"
+                    Content="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+        </Grid>
       </Border>
     </Border>
 

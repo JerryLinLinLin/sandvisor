@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Net.Sockets;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using Sandvisor.Core.Diagnostics;
@@ -11,6 +12,7 @@ using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
+using Sandvisor.Service.Networking;
 
 namespace Sandvisor.Service.Orchestration;
 
@@ -28,6 +30,11 @@ internal sealed partial class SandboxRuntimeCoordinator
         string HostFilePath,
         string GuestDestinationPath);
 
+    private readonly record struct VpnAvailabilityWarningResult(
+        string Message,
+        string ResourceKey,
+        IReadOnlyList<string>? ResourceArgs);
+
     private const string DefaultIncomingMountPoint = @"C:\SandvisorShares\Incoming";
     private const string DefaultSingleCopyDirectory = @"C:\SandvisorIncoming";
     private const string PublicDesktopDropFolder = @"C:\Users\Public\Desktop";
@@ -37,6 +44,8 @@ internal sealed partial class SandboxRuntimeCoordinator
     private const string DefaultExplorerWorkingDirectory = @"C:\Users";
     private const string HostDriverStoreSharePrefix = "HostDriverStore";
     private const string GuestHostDriverStoreRoot = @"C:\Windows\System32\HostDriverStore\FileRepository";
+    private const string VpnNotConfiguredWarningKey = "ServiceWarn.VpnNotConfiguredBlocked";
+    private const string VpnUnavailableWarningKey = "ServiceWarn.VpnUnavailableBlocked";
     private const int MaxRetainedGuestLogFiles = 8;
 
     private static readonly TimeSpan s_guestBootReadyTimeout = TimeSpan.FromSeconds(120);
@@ -60,6 +69,7 @@ internal sealed partial class SandboxRuntimeCoordinator
     private readonly TimeSpan _templateUnlockWaitTimeout;
     private readonly Func<Guid, CancellationToken, Task<GuestControlResponse?>> _probeActiveProcessesAsync;
     private readonly Func<ActiveSandboxSession, CancellationToken, Task<string?>>? _waitForVmExitAsync;
+    private readonly Func<string?, string?, ResolvedHostVpnAdapter?> _vpnAdapterResolver;
     private Func<ActiveSandboxSession, CancellationToken, Task>? _pollTelemetryAsync;
     private Action<string>? _onSandboxTelemetryCleanup;
     private bool _defaultBehaviorMonitoringEnabled = true;
@@ -85,7 +95,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         TimeSpan? templateUnlockWaitTimeout = null,
         Func<Guid, CancellationToken, Task<GuestControlResponse?>>? probeActiveProcessesAsync = null,
         ActivityLogStore? activityLog = null,
-        Func<ActiveSandboxSession, CancellationToken, Task<string?>>? waitForVmExitAsync = null)
+        Func<ActiveSandboxSession, CancellationToken, Task<string?>>? waitForVmExitAsync = null,
+        Func<string?, string?, ResolvedHostVpnAdapter?>? vpnAdapterResolver = null)
     {
         _configStore = configStore;
         _hcsComputeManager = hcsComputeManager;
@@ -99,6 +110,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         _templateUnlockWaitTimeout = templateUnlockWaitTimeout ?? s_templateUnlockWaitTimeout;
         _probeActiveProcessesAsync = probeActiveProcessesAsync ?? _guestControlClient.TryGetActiveProcessesAsync;
         _waitForVmExitAsync = waitForVmExitAsync;
+        _vpnAdapterResolver = vpnAdapterResolver ?? HostVpnAdapterDiscovery.ResolveAdapterBinding;
     }
 
     public string? CurrentLaunchPhase => Volatile.Read(ref _activeCopyCount) > 0 ? "Copying" : null;
@@ -427,11 +439,17 @@ internal sealed partial class SandboxRuntimeCoordinator
                         existingMaint.RdpTunnel.AllowProcessId(caller.ProcessId);
                     }
 
+                    string? existingMaintVpnWarning = EvaluateAndLogVpnAvailabilityWarning(
+                        existingMaint.SandboxId,
+                        existingMaint.Name,
+                        existingMaint.EffectiveNetwork);
+
                     return new IpcResponse(
                         RequestId: requestId,
                         Success: true,
                         LaunchedSandbox: existingMaint.ToRunningInfo(),
-                        Template: template);
+                        Template: template,
+                        WarningMessage: existingMaintVpnWarning);
                 }
 
                 if (!File.Exists(template.VhdxPath))
@@ -552,11 +570,17 @@ internal sealed partial class SandboxRuntimeCoordinator
                             CultureInfo.InvariantCulture,
                             $"vmId={session.ComputeSystemId}\nruntimeVmId={session.RuntimeVmId:D}\ntemplateId={template.Id}\nmode=Maintenance\nnetwork={session.EffectiveNetwork.Mode}\nrdpPort={session.RdpTunnel.LocalPort}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(template.VhdxPath)}\nvhdx={template.VhdxPath}"));
 
+                    string? maintenanceVpnWarning = EvaluateAndLogVpnAvailabilityWarning(
+                        session.SandboxId,
+                        session.Name,
+                        session.EffectiveNetwork);
+
                     return new IpcResponse(
                         RequestId: requestId,
                         Success: true,
                         LaunchedSandbox: session.ToRunningInfo(launchDescriptor),
-                        Template: template);
+                        Template: template,
+                        WarningMessage: maintenanceVpnWarning);
                 }
                 catch (Exception ex)
                 {
@@ -647,10 +671,11 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
 
         // Existing sandbox path: serialize with lock order templateLock -> sandboxLock.
+        IpcResponse response;
         if (!string.IsNullOrWhiteSpace(launchRequest.SandboxId))
         {
             string targetSandboxId = launchRequest.SandboxId.Trim();
-            return await LaunchExistingSandboxAsync(
+            response = await LaunchExistingSandboxAsync(
                 requestId,
                 launchRequest with { SandboxId = targetSandboxId },
                 targetSandboxId,
@@ -658,13 +683,32 @@ internal sealed partial class SandboxRuntimeCoordinator
                 caller,
                 cancellationToken).ConfigureAwait(false);
         }
+        else
+        {
+            response = await LaunchNewSandboxAsync(
+                requestId,
+                launchRequest,
+                normalizedTargetPaths,
+                caller,
+                cancellationToken).ConfigureAwait(false);
+        }
 
-        return await LaunchNewSandboxAsync(
-            requestId,
-            launchRequest,
-            normalizedTargetPaths,
-            caller,
-            cancellationToken).ConfigureAwait(false);
+        if (response is { Success: true, LaunchedSandbox: RunningSandboxInfo launched })
+        {
+            string? vpnWarning = EvaluateAndLogVpnAvailabilityWarning(
+                launched.SandboxId,
+                launched.Name,
+                launched.EffectiveNetwork);
+            if (!string.IsNullOrWhiteSpace(vpnWarning))
+            {
+                response = response with
+                {
+                    WarningMessage = CombineWarningMessages(response.WarningMessage, vpnWarning),
+                };
+            }
+        }
+
+        return response;
     }
 
     public async Task<IpcResponse> HandleStopSandboxAsync(
@@ -851,13 +895,19 @@ internal sealed partial class SandboxRuntimeCoordinator
                         defaultBehaviorMonitoring: state.Settings.EnableBehaviorMonitoring,
                         cancellationToken: cancellationToken).ConfigureAwait(false);
 
+                    string? restartVpnWarning = EvaluateAndLogVpnAvailabilityWarning(
+                        restartedSession.SandboxId,
+                        restartedSession.Name,
+                        restartedSession.EffectiveNetwork);
+
                     SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
                     return new IpcResponse(
                         RequestId: requestId,
                         Success: true,
                         State: updatedState,
                         LaunchedSandbox: restartedSession.ToRunningInfo(launchDescriptor),
-                        Sandbox: profile);
+                        Sandbox: profile,
+                        WarningMessage: restartVpnWarning);
                 }
                 finally
                 {
@@ -965,6 +1015,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                 teardownStarted = true;
                 session.State = SandboxInstanceState.Draining;
                 await StopWatcherAsync(session, calledFromWatcher: false).ConfigureAwait(false);
+                await DisposeVpnTunnelBridgeBestEffortAsync(session).ConfigureAwait(false);
+                if (session.EffectiveNetwork.Mode == NetworkIsolationMode.VpnTunnel
+                    && session.RuntimeVmId != Guid.Empty)
+                {
+                    await TryDisableGuestVpnTunnelBestEffortAsync(session.RuntimeVmId).ConfigureAwait(false);
+                }
+
                 if (session.RuntimeVmId != Guid.Empty)
                 {
                     _ = await _guestControlClient
@@ -1018,6 +1075,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 {
                     removed = _runningSessions.TryRemove(trimmedId, out _);
                     HostEnvironmentService.TryDeleteFileBestEffort(saveStateFilePath);
+                    await DisposeVpnTunnelBridgeBestEffortAsync(session).ConfigureAwait(false);
                     await session.RdpTunnel.DisposeAsync().ConfigureAwait(false);
                     await ShutdownOrTerminateVmAsync(
                         session.SystemHandle,
@@ -1083,6 +1141,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             removed = true;
             session.State = SandboxInstanceState.Draining;
             await StopWatcherAsync(session, calledFromWatcher).ConfigureAwait(false);
+            await DisposeVpnTunnelBridgeBestEffortAsync(session).ConfigureAwait(false);
             await session.RdpTunnel.DisposeAsync().ConfigureAwait(false);
 
             if (session.RuntimeVmId != Guid.Empty)
@@ -1486,7 +1545,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         : launchRequest.NetworkOverride.HasValue
                             ? persisted with
                             {
-                                Network = persisted.Network with { Mode = launchRequest.NetworkOverride.Value },
+                                Network = ApplyNetworkModeOverride(persisted.Network, launchRequest.NetworkOverride.Value, state.Settings),
                             }
                             : persisted;
 
@@ -1627,7 +1686,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             : launchRequest.NetworkOverride.HasValue
                                 ? persisted with
                                 {
-                                    Network = persisted.Network with { Mode = launchRequest.NetworkOverride.Value },
+                                    Network = ApplyNetworkModeOverride(persisted.Network, launchRequest.NetworkOverride.Value, state.Settings),
                                 }
                                 : persisted;
 
@@ -1638,14 +1697,16 @@ internal sealed partial class SandboxRuntimeCoordinator
                     }
                     else
                     {
-                        NetworkProfileConfig effectiveNetworkConfig = launchRequest.CustomNetworkProfile
-                            ?? new NetworkProfileConfig(launchRequest.NetworkOverride ?? state.Settings.DefaultNetworkMode);
+                        NetworkProfileConfig effectiveNetworkConfig = ResolveEffectiveLaunchNetworkConfig(
+                            launchRequest,
+                            state.Settings);
                         NetworkIsolationMode effectiveNetworkMode = effectiveNetworkConfig.Mode;
                         GpuMode effectiveGpuMode = state.Settings.DefaultGpuMode;
                         int desiredProcessorCount = Math.Clamp(state.Settings.DefaultProcessorCount, 1, Environment.ProcessorCount);
                         int desiredMemoryLimitMb = Math.Clamp(state.Settings.DefaultMemoryLimitMb, 1024, 65536);
 
-                        bool canUseStandby = launchRequest.CustomNetworkProfile is null;
+                        bool canUseStandby = launchRequest.CustomNetworkProfile is null
+                            || effectiveNetworkMode == NetworkIsolationMode.VpnTunnel;
 
                         // Feature F-06: Attempt atomic Warm Standby claim first for 1-2s ephemeral launch.
                         claimedStandby = canUseStandby
@@ -1870,6 +1931,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         HcnEndpointAllocation? endpoint = fromStandby ? standbyVm!.NetworkEndpoint : null;
         SafeHcsSystemHandle? systemHandle = fromStandby ? standbyVm!.SystemHandle : null;
         LoopbackHvSocketTunnel? rdpTunnel = null;
+        HostVpnTunnelBridge? vpnTunnelBridge = null;
         bool guestAgentReached = fromStandby && standbyVm!.GuestAgentReady;
         bool committed = false;
 
@@ -1925,7 +1987,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             {
                 HostEnvironmentService.TryGrantParentChainAccess(_vhdxManager, vhdxPath);
 
-                if (profile.Network.Mode != NetworkIsolationMode.AirGapped)
+                if (profile.Network.Mode is not (NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel))
                 {
                     endpoint = await _hcnNetworkManager
                         .CreateEndpointAsync(profile.Id, profile.Network, cancellationToken)
@@ -2030,7 +2092,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         vmGuid = Guid.NewGuid();
                         computeSystemId = vmGuid.ToString("D");
 
-                        if (profile.Network.Mode != NetworkIsolationMode.AirGapped)
+                        if (profile.Network.Mode is not (NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel))
                         {
                             endpoint = await _hcnNetworkManager
                                 .CreateEndpointAsync(profile.Id, profile.Network, cancellationToken)
@@ -2268,6 +2330,28 @@ internal sealed partial class SandboxRuntimeCoordinator
                 debugLoggingEnabled: IsDebugLoggingEnabled,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
+            if (profile.Network.Mode == NetworkIsolationMode.VpnTunnel)
+            {
+                await _guestControlClient
+                    .EnsureVpnRuntimeDeployedAsync(vmGuid, cancellationToken)
+                    .ConfigureAwait(false);
+
+                _ = await _guestControlClient
+                    .ConfigureVpnTunnelAsync(
+                        vmGuid,
+                        enabled: true,
+                        SandvisorConstants.GuestVpnMtu,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                vpnTunnelBridge = new HostVpnTunnelBridge(
+                    runtimeVmId: vmGuid,
+                    vpnAdapterId: profile.Network.VpnAdapterId,
+                    vpnAdapterName: profile.Network.VpnAdapterName,
+                    logger: _logger);
+                vpnTunnelBridge.Start();
+            }
+
             // P0-1: Interactive GUI apps are NOT spawned in Session 0!
             // Instead, return LaunchCommand on RunningSandboxInfo so Sandvisor.App launches them
             // inside the interactive RDP RAIL session via ITSRemoteProgram3.ServerStartProgram ->
@@ -2311,7 +2395,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 initialLaunchCommand: launchDescriptor,
                 guestAgentExecutablePath: baseImage.GuestAgentExecutablePath,
                 hasGpuPv: hasGpuPv,
-                initialTelemetryEnabled: initialTelemetryEnabled);
+                initialTelemetryEnabled: initialTelemetryEnabled,
+                vpnTunnelBridge: vpnTunnelBridge);
 
             if (!_runningSessions.TryAdd(profile.Id, session))
             {
@@ -2371,6 +2456,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                         forcePersist: true,
                         reason: "launch-failure",
                         CancellationToken.None).ConfigureAwait(false);
+                }
+
+                if (vpnTunnelBridge is not null)
+                {
+                    await vpnTunnelBridge.DisposeAsync().ConfigureAwait(false);
                 }
 
                 if (rdpTunnel is not null)
@@ -2890,6 +2980,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 removed = true;
                 session.State = SandboxInstanceState.Draining;
                 await StopWatcherAsync(session, calledFromWatcher: true).ConfigureAwait(false);
+                await DisposeVpnTunnelBridgeBestEffortAsync(session).ConfigureAwait(false);
                 await session.RdpTunnel.DisposeAsync().ConfigureAwait(false);
 
                 try
@@ -3109,7 +3200,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 AllowMemoryOvercommit: true,
                 EnableColdDiscardHint: true),
             Gpu: new GpuSettings(defaultGpu, EnableHostDriverStore: defaultGpu != GpuMode.Disabled),
-            Network: customNetworkProfile ?? new NetworkProfileConfig(networkOverride ?? state.Settings.DefaultNetworkMode),
+            Network: customNetworkProfile ?? ResolveDefaultNetworkConfig(networkOverride, state.Settings),
             Redirection: new DeviceRedirectionSettings(Clipboard: state.Settings.DefaultClipboardMode),
             SharedFolders: [],
             Snapshots: [],
@@ -3257,15 +3348,182 @@ internal sealed partial class SandboxRuntimeCoordinator
         return CreateFolderExplorerLaunchDescriptor(guestDropFolder);
     }
 
+    internal static string? EvaluateVpnAvailabilityWarning(
+        NetworkProfileConfig? network,
+        Func<string?, string?, ResolvedHostVpnAdapter?>? adapterResolver = null)
+    {
+        return EvaluateVpnAvailabilityWarningDetails(network, adapterResolver)?.Message;
+    }
+
+    internal static string? CombineWarningMessages(string? existingWarning, string? additionalWarning)
+    {
+        if (string.IsNullOrWhiteSpace(additionalWarning))
+        {
+            return existingWarning;
+        }
+
+        if (string.IsNullOrWhiteSpace(existingWarning))
+        {
+            return additionalWarning;
+        }
+
+        return string.Concat(existingWarning.TrimEnd(), " ", additionalWarning.TrimStart());
+    }
+
+    internal string? EvaluateAndLogVpnAvailabilityWarning(
+        string sandboxId,
+        string sandboxName,
+        NetworkProfileConfig? network,
+        ActivityLogStore? activityLogOverride = null)
+    {
+        if (network is null
+            || EvaluateVpnAvailabilityWarningDetails(network, _vpnAdapterResolver) is not VpnAvailabilityWarningResult warning)
+        {
+            return null;
+        }
+
+        string displaySandboxName = string.IsNullOrWhiteSpace(sandboxName) ? sandboxId : sandboxName.Trim();
+        LogVpnAvailabilityWarning(_logger, sandboxId, displaySandboxName, warning.Message);
+
+        ActivityLogStore? activityLog = activityLogOverride ?? _activityLog;
+        activityLog?.Record(
+            ActivityCategory.Network,
+            ActivitySeverity.Warning,
+            warning.Message,
+            displaySandboxName,
+            sandboxId,
+            titleKey: warning.ResourceKey,
+            titleArgs: warning.ResourceArgs,
+            diagnosticTrace: string.Create(
+                CultureInfo.InvariantCulture,
+                $"sandboxId={sandboxId}\nnetwork={network.Mode}\nvpnAdapterId={network.VpnAdapterId ?? "(none)"}\nvpnAdapterName={network.VpnAdapterName ?? "(none)"}"));
+
+        return warning.Message;
+    }
+
+    private static VpnAvailabilityWarningResult? EvaluateVpnAvailabilityWarningDetails(
+        NetworkProfileConfig? network,
+        Func<string?, string?, ResolvedHostVpnAdapter?>? adapterResolver)
+    {
+        if (network is null || network.Mode != NetworkIsolationMode.VpnTunnel)
+        {
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(network.VpnAdapterId)
+            && string.IsNullOrWhiteSpace(network.VpnAdapterName))
+        {
+            return new VpnAvailabilityWarningResult(
+                Message: SandvisorLocalizer.Get(VpnNotConfiguredWarningKey),
+                ResourceKey: VpnNotConfiguredWarningKey,
+                ResourceArgs: null);
+        }
+
+        Func<string?, string?, ResolvedHostVpnAdapter?> resolver =
+            adapterResolver ?? HostVpnAdapterDiscovery.ResolveAdapterBinding;
+        ResolvedHostVpnAdapter? resolved = resolver(network.VpnAdapterId, network.VpnAdapterName);
+        if (resolved is { IsUp: true })
+        {
+            return null;
+        }
+
+        string? resolvedName = resolved?.Name;
+        string displayName = !string.IsNullOrWhiteSpace(network.VpnAdapterName)
+            ? network.VpnAdapterName.Trim()
+            : !string.IsNullOrWhiteSpace(resolvedName)
+                ? resolvedName.Trim()
+                : network.VpnAdapterId!.Trim();
+
+        return new VpnAvailabilityWarningResult(
+            Message: SandvisorLocalizer.Format(VpnUnavailableWarningKey, displayName),
+            ResourceKey: VpnUnavailableWarningKey,
+            ResourceArgs: [displayName]);
+    }
+
     internal static NetworkProfileConfig ResolveTemplateMaintenanceNetwork(SandvisorGlobalSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
 
-        return settings.TemplateNetworkMode is NetworkIsolationMode.StandardNat or NetworkIsolationMode.Transparent
+        return settings.TemplateNetworkMode is NetworkIsolationMode.StandardNat or NetworkIsolationMode.Transparent or NetworkIsolationMode.VpnTunnel
             && settings.TemplateCustomNetworkProfile is not null
             && settings.TemplateCustomNetworkProfile.Mode == settings.TemplateNetworkMode
             ? settings.TemplateCustomNetworkProfile
             : new NetworkProfileConfig(settings.TemplateNetworkMode);
+    }
+
+    private static NetworkProfileConfig ResolveEffectiveLaunchNetworkConfig(
+        LaunchSandboxRequest launchRequest,
+        SandvisorGlobalSettings settings)
+    {
+        if (launchRequest.CustomNetworkProfile is not null)
+        {
+            return launchRequest.CustomNetworkProfile;
+        }
+
+        return ResolveDefaultNetworkConfig(launchRequest.NetworkOverride, settings);
+    }
+
+    private static NetworkProfileConfig ResolveDefaultNetworkConfig(
+        NetworkIsolationMode? modeOverride,
+        SandvisorGlobalSettings settings)
+    {
+        NetworkIsolationMode mode = modeOverride ?? settings.DefaultNetworkMode;
+        if (settings.DefaultCustomNetworkProfile is not null && settings.DefaultCustomNetworkProfile.Mode == mode)
+        {
+            return settings.DefaultCustomNetworkProfile;
+        }
+
+        return new NetworkProfileConfig(mode);
+    }
+
+    private static NetworkProfileConfig ApplyNetworkModeOverride(
+        NetworkProfileConfig existing,
+        NetworkIsolationMode modeOverride,
+        SandvisorGlobalSettings settings)
+    {
+        NetworkProfileConfig updated = existing with { Mode = modeOverride };
+        if (modeOverride == NetworkIsolationMode.VpnTunnel
+            && string.IsNullOrWhiteSpace(updated.VpnAdapterId)
+            && string.IsNullOrWhiteSpace(updated.VpnAdapterName)
+            && settings.DefaultCustomNetworkProfile?.Mode == NetworkIsolationMode.VpnTunnel)
+        {
+            updated = updated with
+            {
+                VpnAdapterId = settings.DefaultCustomNetworkProfile.VpnAdapterId,
+                VpnAdapterName = settings.DefaultCustomNetworkProfile.VpnAdapterName,
+            };
+        }
+
+        return updated;
+    }
+
+    private static async Task DisposeVpnTunnelBridgeBestEffortAsync(ActiveSandboxSession session)
+    {
+        HostVpnTunnelBridge? bridge = session.VpnTunnelBridge;
+        session.VpnTunnelBridge = null;
+        if (bridge is not null)
+        {
+            await bridge.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task TryDisableGuestVpnTunnelBestEffortAsync(Guid runtimeVmId)
+    {
+        if (runtimeVmId == Guid.Empty)
+        {
+            return;
+        }
+
+        try
+        {
+            _ = await _guestControlClient
+                .ConfigureVpnTunnelAsync(runtimeVmId, enabled: false, cancellationToken: CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or TimeoutException or SocketException or IOException)
+        {
+            // Best-effort guest VPN tunnel shutdown.
+        }
     }
 
     internal static (GpuSettings EffectiveGpu, IReadOnlyList<HostGpuDeviceInfo>? HostGpus, bool HasGpuPv) ResolveEffectiveGpuSettings(
@@ -4044,4 +4302,14 @@ internal sealed partial class SandboxRuntimeCoordinator
         string sandboxId,
         string logPath,
         Exception exception);
+
+    [LoggerMessage(
+        EventId = 2040,
+        Level = LogLevel.Warning,
+        Message = "Sandbox {SandboxId} ('{SandboxName}') VPN tunnel unavailable: {WarningMessage}")]
+    private static partial void LogVpnAvailabilityWarning(
+        ILogger logger,
+        string sandboxId,
+        string sandboxName,
+        string warningMessage);
 }

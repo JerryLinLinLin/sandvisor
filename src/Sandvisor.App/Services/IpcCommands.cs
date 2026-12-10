@@ -26,6 +26,7 @@ public static class IpcCommands
     public const string DeleteBaseImage = IpcCommandNames.DeleteBaseImage;
     public const string UpdateNetworkAcl = IpcCommandNames.UpdateNetworkAcl;
     public const string EnumerateHostAdapters = IpcCommandNames.EnumerateHostAdapters;
+    public const string EnumerateHostVpnAdapters = IpcCommandNames.EnumerateHostVpnAdapters;
     public const string UpdateSettings = IpcCommandNames.UpdateSettings;
     public const string GetActivityLog = IpcCommandNames.GetActivityLog;
     public const string ClearActivityLog = IpcCommandNames.ClearActivityLog;

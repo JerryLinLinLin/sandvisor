@@ -7,7 +7,7 @@
 # Sandvisor
 
 <p>
-  A lightweight, hardware-isolated Windows 11 desktop sandbox that launches in seconds, runs apps as native windows, and monitors behavior in real time.
+  A hardware-isolated Windows 11 desktop sandbox that launches in seconds, runs apps as native windows, and monitors behavior in real time.
 </p>
 
 <p>
@@ -42,15 +42,15 @@
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-quick-launch-dark.png">
         <img src="docs/images/feature-quick-launch-light.png" alt="Sandvisor drag-and-drop quick launch and native desktop window with colored isolation border">
       </picture>
-      <p><strong>Lightweight, Hardware-Isolated &amp; Ready in Seconds</strong></p>
-      <p>Drop any app, installer, archive, document, or folder into Sandvisor (or use the File Explorer right-click menu) to run it inside an isolated Windows 11 virtual machine without installing host kernel drivers. Built to stay lightweight on CPU, memory, and disk, Sandvisor launches sandboxes in seconds, displays apps and UAC prompts as native desktop windows with colored borders, and cleans everything automatically when you close them.</p>
+      <p><strong>Full Windows OS &amp; Hardware Isolation</strong></p>
+      <p>Drop any app, installer, or folder to run inside a complete, hardware-isolated Windows 11 OS. Test both user-mode apps and kernel-mode drivers without installing anything on your PC. Sandboxes launch in seconds as native colored-border windows and clean up on close.</p>
     </td>
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-behavior-monitor-dark.png">
         <img src="docs/images/feature-behavior-monitor-light.png" alt="Sandvisor real-time behavior monitor showing process tree, activity tables, and relationship graph">
       </picture>
-      <p><strong>Real-Time Behavior Monitoring &amp; Artifact Extraction</strong></p>
+      <p><strong>Real-Time Behavior Monitoring</strong></p>
       <p>Watch what untrusted software does as it runs. Inspect live process hierarchies, file changes, registry edits, and network connections in searchable tables or an interactive relationship graph. After shutdown, review disk changes and safely extract generated artifacts back to your PC.</p>
     </td>
   </tr>
@@ -60,16 +60,16 @@
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-network-isolation-dark.png">
         <img src="docs/images/feature-network-isolation-light.png" alt="Sandvisor per-sandbox network isolation modes and live settings controls">
       </picture>
-      <p><strong>Flexible Network &amp; Data Isolation</strong></p>
-      <p>Choose Offline, Internet Only (blocks access to your PC and local network), Custom NAT rules, or Bridge for each sandbox. Control shared folders and clipboard policies independently, and adjust live settings such as network rules, border color, or monitoring without restarting.</p>
+      <p><strong>Flexible Network, VPN &amp; Data Isolation</strong></p>
+      <p>Choose Offline, Internet Only, VPN Tunnel, Bridge, or Custom NAT per sandbox. Route all traffic through any host VPN adapter with real-time switching and automatic kill-switch blocking on disconnect. Shared folders, clipboard access, and monitoring stay isolated per sandbox.</p>
     </td>
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-templates-dark.png">
         <img src="docs/images/feature-templates-light.png" alt="Sandvisor reusable software templates and snapshot management">
       </picture>
-      <p><strong>Lightweight Software Templates &amp; Snapshots</strong></p>
-      <p>Import a Windows 11 ISO once to create lightweight software templates that share the same base disk, storing only your incremental changes instead of duplicating full OS images. Run disposable auto-clean sessions for quick checks, or create persistent sandboxes with hibernation and one-click snapshots to roll back anytime.</p>
+      <p><strong>Customizable Templates &amp; Snapshots</strong></p>
+      <p>Import a Windows 11 ISO once to build reusable software templates sharing one base disk. Customize each sandbox's network, devices, shared folders, CPU, and memory independently. Save snapshots or hibernation states anytime to roll back changes or resume work.</p>
     </td>
   </tr>
 </table>
@@ -78,20 +78,23 @@
 
 | Feature | Sandvisor | Windows Sandbox | Sandboxie-Plus | Full VM (Hyper-V / VMware) |
 | :--- | :---: | :---: | :---: | :---: |
-| Hardware-level isolation (no host kernel driver) | ✅ | ✅ | ❌ | ✅ |
-| Lightweight footprint & launches in seconds | ✅ | ⚠️¹ | ✅ | ❌ |
-| Native windows directly on your desktop | ✅ | ❌ | ✅ | ⚠️² |
-| Auto-clean & persistent workspaces with snapshots | ✅ | ❌ | ⚠️³ | ✅ |
+| Hardware-level isolation & security | ✅ | ✅ | ❌ | ✅ |
+| Full Windows OS & kernel-mode drivers | ✅ | ⚠️¹ | ❌ | ✅ |
+| Launches in seconds | ✅ | ⚠️² | ✅ | ❌ |
+| Native windows on your desktop | ✅ | ❌ | ✅ | ⚠️³ |
 | Built-in behavior monitoring & trace graph | ✅ | ❌ | ❌ | ❌ |
-| One-click Offline / Internet-Only / Custom network control | ✅ | ⚠️⁴ | ⚠️⁵ | ✅ |
-| Thin reusable software templates | ✅ | ❌ | ❌ | ⚠️⁶ |
+| Offline / Internet-only / Custom network modes | ✅ | ⚠️⁴ | ⚠️⁵ | ✅ |
+| Host VPN adapter routing & kill switch | ✅ | ❌ | ⚠️⁶ | ❌ |
+| Customizable templates, snapshots & saved states | ✅ | ❌ | ⚠️⁷ | ⚠️⁸ |
 
-¹ Windows Sandbox starts fresh each time, typically taking 5 to 15 seconds.<br>
-² Full VMs open in a separate desktop window by default; individual app windows require extra guest tools and manual setup.<br>
-³ Sandboxie-Plus supports auto-clean and persistent boxes, without disk snapshots or hibernation.<br>
+¹ Windows Sandbox runs a minimal Windows image and discards state on reboot, so drivers or installers that require a restart cannot complete.<br>
+² Windows Sandbox starts fresh each time, typically taking 5 to 15 seconds.<br>
+³ Full VMs open in a separate desktop window by default; individual app windows require extra guest tools and manual setup.<br>
 ⁴ Windows Sandbox only toggles networking on or off, without blocking access to your PC or local network.<br>
-⁵ Sandboxie-Plus filters connections with per-box firewall rules on your PC's existing network instead of an isolated virtual network.<br>
-⁶ Full VMs support linked clones, but require manual base image setup and ongoing maintenance.
+⁵ Sandboxie-Plus filters connections with per-box firewall rules on your PC's existing network, without an isolated virtual network.<br>
+⁶ Sandboxie-Plus binds boxes to a network adapter at the application level, which does not cover software that bypasses standard Windows network APIs.<br>
+⁷ Sandboxie-Plus supports per-box settings and persistent boxes, without reusable OS templates, disk snapshots, or saved states.<br>
+⁸ Full VMs support snapshots, saved states, and custom hardware, while reusable templates require manual base image setup and ongoing maintenance.
 
 ## System Requirements
 
@@ -105,12 +108,9 @@
 
 ## Quick Start
 
-1. Download `Sandvisor-Setup-<version>-win-x64.exe` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest), then verify the installer's SHA-256 checksum.
-2. Run the lightweight standalone installer. No pre-installed .NET runtime or external hypervisor manager is required.
-3. Follow the 3-step onboarding:
-   - Import an official Windows 11 Pro, Enterprise, or Education x64 ISO to create the shared base image.
-   - Wait for the background pre-warming status in the bottom-left corner to show Ready.
-   - Drop any app, installer, archive, document, or folder into Sandvisor, or right-click it in File Explorer to launch it isolated.
+1. Download the latest installer from [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest).
+2. Run the installer (`Sandvisor-Setup-<version>-win-x64.exe`).
+3. Follow the built-in onboarding guide to import a Windows 11 ISO and start using sandboxes.
 
 ## Documentation
 

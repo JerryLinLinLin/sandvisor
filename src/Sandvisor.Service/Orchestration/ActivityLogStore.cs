@@ -41,6 +41,7 @@ public sealed class ActivityLogStore
         NetworkIsolationMode.InternetOnly => "Enum.Network.InternetOnly",
         NetworkIsolationMode.StandardNat => "Enum.Network.StandardNat",
         NetworkIsolationMode.Transparent => "Enum.Network.Transparent",
+        NetworkIsolationMode.VpnTunnel => "Enum.Network.VpnTunnel",
         _ => mode.ToString(),
     };
 

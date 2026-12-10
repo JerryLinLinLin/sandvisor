@@ -53,6 +53,7 @@ public enum IconKind
     Network,
     ChevronsDownUp,
     ChevronsUpDown,
+    Sliders,
 }
 
 /// <summary>
@@ -423,6 +424,21 @@ public sealed class SvgIcon : Control
                 [
                     "M7 15L12 20L17 15",
                     "M7 9L12 4L17 9",
+                ],
+                [],
+                []),
+
+            IconKind.Sliders => new(
+                [
+                    "M10 5H3",
+                    "M12 19H3",
+                    "M14 3v4",
+                    "M16 17v4",
+                    "M21 12h-9",
+                    "M21 19h-5",
+                    "M21 5h-7",
+                    "M8 10v4",
+                    "M8 12H3",
                 ],
                 [],
                 []),

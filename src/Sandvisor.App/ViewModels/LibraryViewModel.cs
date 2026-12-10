@@ -14,7 +14,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     private readonly Func<Task> _refreshStateAsync;
     private readonly Func<RunningSandboxInfo, DeviceRedirectionSettings, CancellationToken, Task<bool>> _attachRailAsync;
     private readonly Func<RunningSandboxInfo, DeviceRedirectionSettings> _resolveRedirection;
-    private readonly Action<string, string> _showToast;
+    private readonly Action<string, string, ToastSeverity> _showToast;
     private readonly Action<string> _showErrorDialog;
     private readonly Action<ModalDialogViewModel> _showDialog;
     private readonly Action _closeDialog;
@@ -27,7 +27,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         Func<Task> refreshStateAsync,
         Func<RunningSandboxInfo, DeviceRedirectionSettings, CancellationToken, Task<bool>> attachRailAsync,
         Func<RunningSandboxInfo, DeviceRedirectionSettings> resolveRedirection,
-        Action<string, string> showToast,
+        Action<string, string, ToastSeverity> showToast,
         Action<string> showErrorDialog,
         Action<ModalDialogViewModel> showDialog,
         Action closeDialog)
@@ -538,7 +538,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         NewTemplateName = string.Empty;
         NewTemplateDescription = string.Empty;
         IsCreateTemplateOpen = false;
-        _showToast(Loc.Instance.LibraryNewTemplate, Loc.FormatApp("Library.CreatedTemplateStatus", name));
+        ShowToast(Loc.Instance.LibraryNewTemplate, Loc.FormatApp("Library.CreatedTemplateStatus", name));
         await _refreshStateAsync();
     }
 
@@ -579,7 +579,12 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
             if (attached)
             {
-                _showToast(template.Name, Loc.FormatApp("Library.MaintenanceStartedStatus", template.Name));
+                ShowToast(template.Name, Loc.FormatApp("Library.MaintenanceStartedStatus", template.Name));
+            }
+
+            if (!string.IsNullOrWhiteSpace(response.WarningMessage))
+            {
+                ShowToast(Loc.Instance.NetworkVpnWarningTitle, response.WarningMessage, ToastSeverity.Warning);
             }
 
             await _refreshStateAsync();
@@ -617,7 +622,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             }
 
             string clonedName = response.Template?.Name ?? template.Name;
-            _showToast(clonedName, Loc.FormatApp("Library.ClonedTemplateStatus", clonedName));
+            ShowToast(clonedName, Loc.FormatApp("Library.ClonedTemplateStatus", clonedName));
             await _refreshStateAsync();
         }
         finally
@@ -650,7 +655,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         }
 
         string displayName = string.IsNullOrWhiteSpace(fallbackName) ? templateId : fallbackName;
-        _showToast(displayName, Loc.FormatApp("Library.SealedTemplateStatus", displayName));
+        ShowToast(displayName, Loc.FormatApp("Library.SealedTemplateStatus", displayName));
         await _refreshStateAsync();
     }
 
@@ -679,7 +684,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            _showToast(template.Name, Loc.FormatApp("Library.SealedTemplateStatus", template.Name));
+            ShowToast(template.Name, Loc.FormatApp("Library.SealedTemplateStatus", template.Name));
             await _refreshStateAsync();
         }
         finally
@@ -774,7 +779,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             }
 
             NewImageName = string.Empty;
-            _showToast(
+            ShowToast(
                 Loc.Instance.LibraryIsoInspectedTitle,
                 Loc.FormatApp("Library.IsoInspectedBody", IsoEditions.Count));
         }
@@ -857,7 +862,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         BuildSteps.Clear();
         OnPropertyChanged(nameof(HasBuildSteps));
         ActivityStatusChanged?.Invoke();
-        _showToast(name, Loc.Instance.LibraryBuildCompleted);
+        ShowToast(name, Loc.Instance.LibraryBuildCompleted);
         await _refreshStateAsync();
     }
 
@@ -899,7 +904,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            _showToast(Loc.Instance.SandboxesDelete, Loc.FormatApp("Library.DeletedTemplateStatus", template.Name));
+            ShowToast(Loc.Instance.SandboxesDelete, Loc.FormatApp("Library.DeletedTemplateStatus", template.Name));
             await _refreshStateAsync();
         }
         finally
@@ -928,7 +933,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            _showToast(Loc.Instance.SandboxesDelete, Loc.FormatApp("Library.DeletedBaseImageStatus", image.Name));
+            ShowToast(Loc.Instance.SandboxesDelete, Loc.FormatApp("Library.DeletedBaseImageStatus", image.Name));
             await _refreshStateAsync();
         }
         finally
@@ -975,7 +980,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
                         else
                         {
                             AppDiagnostics.Debug("Library", $"Base image build op='{operationId}' completed.");
-                            _showToast(Loc.Instance.LibraryTabBaseImages, Loc.Instance.LibraryBuildCompleted);
+                            ShowToast(Loc.Instance.LibraryTabBaseImages, Loc.Instance.LibraryBuildCompleted);
                             await _refreshStateAsync();
                         }
 
@@ -1047,6 +1052,11 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
         OnPropertyChanged(nameof(HasBuildSteps));
         ActivityStatusChanged?.Invoke();
+    }
+
+    private void ShowToast(string title, string body, ToastSeverity severity = ToastSeverity.Info)
+    {
+        _showToast(title, body, severity);
     }
 
     private int FindBaseImageIndex(string id)

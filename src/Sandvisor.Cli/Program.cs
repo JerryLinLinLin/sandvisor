@@ -7,6 +7,7 @@ using System.Text.Json;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 
@@ -69,6 +70,7 @@ internal static class Program
         string? templateId = null;
         string? sandboxId = null;
         NetworkIsolationMode? networkOverride = null;
+        string? vpnAdapter = null;
         bool forceHostInstalled = false;
         string? targetPath = null;
         string? passThroughArgs = null;
@@ -87,7 +89,20 @@ internal static class Program
                     sandboxId = args[++i];
                     break;
                 case "--network" when i + 1 < args.Length:
-                    networkOverride = Enum.Parse<NetworkIsolationMode>(args[++i], ignoreCase: true);
+                    string rawNetwork = args[++i];
+                    if (!TryParseNetworkMode(rawNetwork, out NetworkIsolationMode parsedNetwork))
+                    {
+                        logger.Warning(CliLogCategory, $"CLI 'run' invoked with invalid --network '{rawNetwork}'.");
+                        await Console.Error.WriteLineAsync(
+                            $"Invalid network mode '{rawNetwork}'. Valid modes: AirGapped, InternetOnly, StandardNat, Transparent, VpnTunnel.")
+                            .ConfigureAwait(false);
+                        return 2;
+                    }
+
+                    networkOverride = parsedNetwork;
+                    break;
+                case "--vpn-adapter" when i + 1 < args.Length:
+                    vpnAdapter = args[++i];
                     break;
                 case "--args" when i + 1 < args.Length:
                     passThroughArgs = args[++i];
@@ -103,6 +118,24 @@ internal static class Program
 
                     break;
             }
+        }
+
+        if (!string.IsNullOrWhiteSpace(vpnAdapter) && !networkOverride.HasValue)
+        {
+            networkOverride = NetworkIsolationMode.VpnTunnel;
+        }
+
+        NetworkProfileConfig? customNetworkProfile = null;
+        if (networkOverride == NetworkIsolationMode.VpnTunnel && !string.IsNullOrWhiteSpace(vpnAdapter))
+        {
+            string trimmedAdapter = vpnAdapter.Trim();
+            ResolvedHostVpnAdapter? resolvedAdapter = HostVpnAdapterDiscovery.ResolveAdapterBinding(
+                trimmedAdapter,
+                trimmedAdapter);
+            customNetworkProfile = new NetworkProfileConfig(
+                Mode: NetworkIsolationMode.VpnTunnel,
+                VpnAdapterId: resolvedAdapter?.Id ?? trimmedAdapter,
+                VpnAdapterName: resolvedAdapter?.Name ?? trimmedAdapter);
         }
 
         if (string.IsNullOrWhiteSpace(targetPath))
@@ -131,7 +164,8 @@ internal static class Program
             SandboxId: sandboxId,
             TemplateId: templateId,
             NetworkOverride: networkOverride,
-            ForceHostInstalledRun: forceHostInstalled);
+            ForceHostInstalledRun: forceHostInstalled,
+            CustomNetworkProfile: customNetworkProfile);
 
         IpcResponse response = await SendPipeRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.LaunchSandbox, Launch: launchRequest),
@@ -472,10 +506,29 @@ internal static class Program
         return 2;
     }
 
+    private static bool TryParseNetworkMode(string raw, out NetworkIsolationMode mode)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            mode = default;
+            return false;
+        }
+
+        string trimmed = raw.Trim();
+        if (string.Equals(trimmed, "vpn", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "vpn-tunnel", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = NetworkIsolationMode.VpnTunnel;
+            return true;
+        }
+
+        return Enum.TryParse(trimmed, ignoreCase: true, out mode) && Enum.IsDefined(mode);
+    }
+
     private static void PrintUsage()
     {
         Console.WriteLine("Usage:");
-        Console.WriteLine("  sandvisor-cli run --mode ephemeral|persistent [--template <id>] [--sandbox <id>] [--network <mode>] [--args <str>] [--force] <path>");
+        Console.WriteLine("  sandvisor-cli run --mode ephemeral|persistent [--template <id>] [--sandbox <id>] [--network AirGapped|InternetOnly|StandardNat|Transparent|VpnTunnel] [--vpn-adapter <name-or-id>] [--args <str>] [--force] <path>");
         Console.WriteLine("  sandvisor-cli choose <path>");
         Console.WriteLine("  sandvisor-cli install-menu [icon-path]");
         Console.WriteLine("  sandvisor-cli uninstall-menu");

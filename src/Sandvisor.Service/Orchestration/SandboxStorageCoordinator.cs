@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.Core.Interop;
@@ -8,6 +9,7 @@ using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
+using Sandvisor.Service.Networking;
 
 namespace Sandvisor.Service.Orchestration;
 
@@ -757,10 +759,11 @@ internal sealed partial class SandboxStorageCoordinator
 
                     List<string> liveApplied = [];
                     List<string> restartRequiredFields = [];
+                    string? vpnWarning = null;
 
                     if (isRunning && runningSession is not null)
                     {
-                        await ApplyRunningSandboxChangesAsync(
+                        vpnWarning = await ApplyRunningSandboxChangesAsync(
                             runningSession,
                             existing,
                             normalized,
@@ -788,6 +791,7 @@ internal sealed partial class SandboxStorageCoordinator
                         : clearedSavedStateForHardwareOrNetwork
                             ? SandvisorLocalizer.Get("ServiceErr.SavedStateClearedConfigChanged")
                             : null;
+                    warningMessage = SandboxRuntimeCoordinator.CombineWarningMessages(warningMessage, vpnWarning);
 
                     SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
                     return new IpcResponse(
@@ -1391,10 +1395,11 @@ internal sealed partial class SandboxStorageCoordinator
 
             if (runningSession is not null)
             {
+                string? vpnWarning;
                 await runningSession.SessionLock.WaitAsync(cancellationToken).ConfigureAwait(false);
                 try
                 {
-                    await ApplyNetworkChangeOnRunningSessionAsync(
+                    vpnWarning = await ApplyNetworkChangeOnRunningSessionAsync(
                         runningSession,
                         aclRequest.Network,
                         liveApplied,
@@ -1409,6 +1414,8 @@ internal sealed partial class SandboxStorageCoordinator
                 {
                     runningSession.SessionLock.Release();
                 }
+
+                warningMessage = SandboxRuntimeCoordinator.CombineWarningMessages(warningMessage, vpnWarning);
             }
 
             SandboxProfile updatedProfile = persistedProfile
@@ -1474,7 +1481,7 @@ internal sealed partial class SandboxStorageCoordinator
         List<string> liveApplied = [];
         List<string> ignoredRestartFields = [];
 
-        await ApplyRunningSandboxChangesAsync(
+        string? vpnWarning = await ApplyRunningSandboxChangesAsync(
             runningSession,
             previousProfile: null,
             targetProfile,
@@ -1497,6 +1504,7 @@ internal sealed partial class SandboxStorageCoordinator
             State: state,
             Sandbox: BuildTransientSandboxProfile(runningSession, incomingProfile),
             RequiresRestart: false,
+            WarningMessage: vpnWarning,
             LiveAppliedChanges: liveApplied.Count > 0 ? liveApplied : null);
     }
 
@@ -1537,7 +1545,7 @@ internal sealed partial class SandboxStorageCoordinator
             EnableBehaviorMonitoring: session.IsTelemetryEnabled);
     }
 
-    private async Task ApplyRunningSandboxChangesAsync(
+    private async Task<string?> ApplyRunningSandboxChangesAsync(
         ActiveSandboxSession session,
         SandboxProfile? previousProfile,
         SandboxProfile updatedProfile,
@@ -1556,9 +1564,10 @@ internal sealed partial class SandboxStorageCoordinator
             }
 
             // 2. Network -> live-apply compatible NAT ACL changes; flag restart for NIC topology changes.
+            string? vpnWarning = null;
             if (!AreNetworkConfigsEqual(session.EffectiveNetwork, updatedProfile.Network))
             {
-                await ApplyNetworkChangeOnRunningSessionAsync(
+                vpnWarning = await ApplyNetworkChangeOnRunningSessionAsync(
                     session,
                     updatedProfile.Network,
                     liveApplied,
@@ -1608,6 +1617,8 @@ internal sealed partial class SandboxStorageCoordinator
                     restartRequiredFields.Add("LifecycleMode");
                 }
             }
+
+            return vpnWarning;
         }
         finally
         {
@@ -1615,7 +1626,7 @@ internal sealed partial class SandboxStorageCoordinator
         }
     }
 
-    private async Task ApplyNetworkChangeOnRunningSessionAsync(
+    private async Task<string?> ApplyNetworkChangeOnRunningSessionAsync(
         ActiveSandboxSession session,
         NetworkProfileConfig nextNetwork,
         List<string> liveApplied,
@@ -1625,7 +1636,82 @@ internal sealed partial class SandboxStorageCoordinator
         NetworkProfileConfig currentNetwork = session.EffectiveNetwork;
         if (AreNetworkConfigsEqual(currentNetwork, nextNetwork))
         {
-            return;
+            return null;
+        }
+
+        if (currentNetwork.Mode == NetworkIsolationMode.VpnTunnel
+            && nextNetwork.Mode == NetworkIsolationMode.VpnTunnel)
+        {
+            if (session.VpnTunnelBridge is not null)
+            {
+                session.VpnTunnelBridge.UpdateTargetAdapter(nextNetwork.VpnAdapterId, nextNetwork.VpnAdapterName);
+            }
+            else if (session.RuntimeVmId != Guid.Empty)
+            {
+                await EnableVpnTunnelOnRunningSessionAsync(session, nextNetwork, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            session.EffectiveNetwork = nextNetwork;
+            liveApplied.Add("NetworkAcl");
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                string targetLabel = nextNetwork.VpnAdapterName ?? nextNetwork.VpnAdapterId ?? "(none)";
+                LogLiveVpnAdapterSwitched(_logger, session.SandboxId, targetLabel);
+            }
+
+            return _runtime.EvaluateAndLogVpnAvailabilityWarning(
+                session.SandboxId,
+                session.Name,
+                session.EffectiveNetwork,
+                _activityLog);
+        }
+
+        if (currentNetwork.Mode == NetworkIsolationMode.AirGapped
+            && nextNetwork.Mode == NetworkIsolationMode.VpnTunnel)
+        {
+            if (session.RuntimeVmId != Guid.Empty)
+            {
+                await EnableVpnTunnelOnRunningSessionAsync(session, nextNetwork, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            session.EffectiveNetwork = nextNetwork;
+            liveApplied.Add("NetworkAcl");
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                string targetLabel = nextNetwork.VpnAdapterName ?? nextNetwork.VpnAdapterId ?? "(none)";
+                LogLiveVpnTunnelEnabled(_logger, session.SandboxId, targetLabel);
+            }
+
+            return _runtime.EvaluateAndLogVpnAvailabilityWarning(
+                session.SandboxId,
+                session.Name,
+                session.EffectiveNetwork,
+                _activityLog);
+        }
+
+        if (currentNetwork.Mode == NetworkIsolationMode.VpnTunnel
+            && nextNetwork.Mode == NetworkIsolationMode.AirGapped)
+        {
+            HostVpnTunnelBridge? existingBridge = session.VpnTunnelBridge;
+            session.VpnTunnelBridge = null;
+            if (existingBridge is not null)
+            {
+                await existingBridge.DisposeAsync().ConfigureAwait(false);
+            }
+
+            if (session.RuntimeVmId != Guid.Empty)
+            {
+                _ = await _guestControlClient
+                    .ConfigureVpnTunnelAsync(session.RuntimeVmId, enabled: false, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            session.EffectiveNetwork = nextNetwork;
+            liveApplied.Add("NetworkAcl");
+            LogLiveVpnTunnelDisabled(_logger, session.SandboxId);
+            return null;
         }
 
         bool topologyCompatible = CanUpdateEndpointAclLive(currentNetwork, nextNetwork)
@@ -1636,7 +1722,7 @@ internal sealed partial class SandboxStorageCoordinator
         {
             reportRestartNeeded(
                 SandvisorLocalizer.Format("ServiceErr.SettingsRestartWarning", "Network"));
-            return;
+            return null;
         }
 
         bool aclOrModeChanged = currentNetwork.Mode != nextNetwork.Mode
@@ -1663,6 +1749,8 @@ internal sealed partial class SandboxStorageCoordinator
             reportRestartNeeded(
                 SandvisorLocalizer.Format("ServiceErr.SettingsRestartWarning", "PortMappings"));
         }
+
+        return null;
     }
 
     private async Task ApplySharedFolderChangesOnRunningSessionAsync(
@@ -1842,11 +1930,75 @@ internal sealed partial class SandboxStorageCoordinator
         await destinationStream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    private async Task EnableVpnTunnelOnRunningSessionAsync(
+        ActiveSandboxSession session,
+        NetworkProfileConfig vpnNetwork,
+        CancellationToken cancellationToken)
+    {
+        HostVpnTunnelBridge? previousBridge = session.VpnTunnelBridge;
+        session.VpnTunnelBridge = null;
+        if (previousBridge is not null)
+        {
+            await previousBridge.DisposeAsync().ConfigureAwait(false);
+        }
+
+        HostVpnTunnelBridge? newBridge = null;
+        bool guestEnabled = false;
+        try
+        {
+            await _guestControlClient
+                .EnsureVpnRuntimeDeployedAsync(session.RuntimeVmId, cancellationToken)
+                .ConfigureAwait(false);
+
+            _ = await _guestControlClient
+                .ConfigureVpnTunnelAsync(
+                    session.RuntimeVmId,
+                    enabled: true,
+                    SandvisorConstants.GuestVpnMtu,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            guestEnabled = true;
+
+            newBridge = new HostVpnTunnelBridge(
+                runtimeVmId: session.RuntimeVmId,
+                vpnAdapterId: vpnNetwork.VpnAdapterId,
+                vpnAdapterName: vpnNetwork.VpnAdapterName,
+                logger: _logger);
+            newBridge.Start();
+            session.VpnTunnelBridge = newBridge;
+            newBridge = null;
+        }
+        catch
+        {
+            if (newBridge is not null)
+            {
+                await newBridge.DisposeAsync().ConfigureAwait(false);
+            }
+
+            if (guestEnabled)
+            {
+                try
+                {
+                    _ = await _guestControlClient
+                        .ConfigureVpnTunnelAsync(session.RuntimeVmId, enabled: false, cancellationToken: CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception rollbackEx) when (rollbackEx is InvalidOperationException or TimeoutException or SocketException or IOException)
+                {
+                    // Best-effort guest VPN rollback after live-switch failure.
+                }
+            }
+
+            throw;
+        }
+    }
+
     private static bool CanUpdateEndpointAclLive(
         NetworkProfileConfig current,
         NetworkProfileConfig next)
     {
-        if (current.Mode == NetworkIsolationMode.AirGapped || next.Mode == NetworkIsolationMode.AirGapped)
+        if (current.Mode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel
+            || next.Mode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel)
         {
             return false;
         }
@@ -1894,6 +2046,14 @@ internal sealed partial class SandboxStorageCoordinator
             && string.Equals(
                 left.ExternalAdapterName?.Trim() ?? string.Empty,
                 right.ExternalAdapterName?.Trim() ?? string.Empty,
+                StringComparison.OrdinalIgnoreCase)
+            && string.Equals(
+                left.VpnAdapterId?.Trim() ?? string.Empty,
+                right.VpnAdapterId?.Trim() ?? string.Empty,
+                StringComparison.OrdinalIgnoreCase)
+            && string.Equals(
+                left.VpnAdapterName?.Trim() ?? string.Empty,
+                right.VpnAdapterName?.Trim() ?? string.Empty,
                 StringComparison.OrdinalIgnoreCase)
             && AreWhitelistRulesEqual(left.WhitelistRules, right.WhitelistRules)
             && ArePortMappingsEqual(left.PortMappings, right.PortMappings);
@@ -2209,4 +2369,30 @@ internal sealed partial class SandboxStorageCoordinator
         string accessName,
         string mountPoint,
         bool readOnly);
+
+    [LoggerMessage(
+        EventId = 2211,
+        Level = LogLevel.Information,
+        Message = "Switched live VPN tunnel adapter on sandbox {SandboxId} to '{Adapter}'.")]
+    private static partial void LogLiveVpnAdapterSwitched(
+        ILogger logger,
+        string sandboxId,
+        string adapter);
+
+    [LoggerMessage(
+        EventId = 2212,
+        Level = LogLevel.Information,
+        Message = "Live-enabled VPN tunnel on sandbox {SandboxId} (adapter='{Adapter}').")]
+    private static partial void LogLiveVpnTunnelEnabled(
+        ILogger logger,
+        string sandboxId,
+        string adapter);
+
+    [LoggerMessage(
+        EventId = 2213,
+        Level = LogLevel.Information,
+        Message = "Live-disabled VPN tunnel on sandbox {SandboxId} (switched to AirGapped).")]
+    private static partial void LogLiveVpnTunnelDisabled(
+        ILogger logger,
+        string sandboxId);
 }

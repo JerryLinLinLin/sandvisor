@@ -1589,6 +1589,34 @@ public sealed partial class BaseImageBuilder
         string destinationExe = Path.Combine(svcHostDir, guestAgentFileName);
         File.Copy(guestAgentBinaryPath, destinationExe, overwrite: true);
 
+        string? hostAgentDir = Path.GetDirectoryName(Path.GetFullPath(guestAgentBinaryPath));
+        if (!string.IsNullOrEmpty(hostAgentDir))
+        {
+            string hostWintunPath = Path.Combine(hostAgentDir, SandvisorConstants.WintunDllFileName);
+            string hostHevPath = Path.Combine(hostAgentDir, SandvisorConstants.HevSocks5TunnelFileName);
+            if (File.Exists(hostWintunPath) || File.Exists(hostHevPath))
+            {
+                string guestSandvisorDir = Path.Combine(windowsRoot, "Program Files", "Sandvisor");
+                Directory.CreateDirectory(guestSandvisorDir);
+
+                if (File.Exists(hostWintunPath))
+                {
+                    File.Copy(
+                        hostWintunPath,
+                        Path.Combine(guestSandvisorDir, SandvisorConstants.WintunDllFileName),
+                        overwrite: true);
+                }
+
+                if (File.Exists(hostHevPath))
+                {
+                    File.Copy(
+                        hostHevPath,
+                        Path.Combine(guestSandvisorDir, SandvisorConstants.HevSocks5TunnelFileName),
+                        overwrite: true);
+                }
+            }
+        }
+
         if (!string.IsNullOrWhiteSpace(winFspMsiPath))
         {
             string destinationMsi = Path.Combine(svcHostDir, SandvisorConstants.WinFspInstallerFileName);

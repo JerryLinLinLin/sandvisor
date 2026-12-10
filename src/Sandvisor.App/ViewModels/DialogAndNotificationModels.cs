@@ -3,14 +3,26 @@ using CommunityToolkit.Mvvm.Input;
 
 namespace Sandvisor.App.ViewModels;
 
+public enum ToastSeverity
+{
+    Info = 0,
+    Warning = 1,
+    Error = 2,
+}
+
 public sealed class NotificationToastItem
 {
     public NotificationToastItem(string title, string body, bool isError = false)
+        : this(title, body, isError ? ToastSeverity.Error : ToastSeverity.Info)
+    {
+    }
+
+    public NotificationToastItem(string title, string body, ToastSeverity severity)
     {
         Id = Guid.NewGuid().ToString("N");
         Title = title;
         Body = body;
-        IsError = isError;
+        Severity = severity;
     }
 
     public string Id { get; }
@@ -19,9 +31,13 @@ public sealed class NotificationToastItem
 
     public string Body { get; }
 
-    public bool IsError { get; }
+    public ToastSeverity Severity { get; }
 
-    public bool IsInfo => !IsError;
+    public bool IsError => Severity == ToastSeverity.Error;
+
+    public bool IsWarning => Severity == ToastSeverity.Warning;
+
+    public bool IsInfo => Severity == ToastSeverity.Info;
 }
 
 public enum ModalDialogKind

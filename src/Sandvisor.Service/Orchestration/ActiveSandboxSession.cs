@@ -3,6 +3,7 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Service.Networking;
 
 namespace Sandvisor.Service.Orchestration;
 
@@ -30,6 +31,7 @@ internal sealed class ActiveSandboxSession
     private int _nextDynamicMountIndex;
     private bool _hasLaunchedTargetProcess;
     private NetworkProfileConfig _effectiveNetwork;
+    private HostVpnTunnelBridge? _vpnTunnelBridge;
     private string _borderAccentHex;
     private GuestLaunchDescriptor? _lastLaunchCommand;
 
@@ -61,7 +63,8 @@ internal sealed class ActiveSandboxSession
         GuestLaunchDescriptor? initialLaunchCommand = null,
         string? guestAgentExecutablePath = null,
         bool hasGpuPv = false,
-        bool initialTelemetryEnabled = true)
+        bool initialTelemetryEnabled = true,
+        HostVpnTunnelBridge? vpnTunnelBridge = null)
     {
         SandboxId = sandboxId;
         ComputeSystemId = computeSystemId;
@@ -75,6 +78,7 @@ internal sealed class ActiveSandboxSession
         RdpTunnel = rdpTunnel;
         NetworkEndpoint = networkEndpoint;
         _effectiveNetwork = effectiveNetwork;
+        _vpnTunnelBridge = vpnTunnelBridge;
         _borderAccentHex = borderAccentHex;
         GuestUsername = guestUsername;
         ProtectedPasswordBase64 = protectedPasswordBase64;
@@ -278,6 +282,24 @@ internal sealed class ActiveSandboxSession
             lock (_stateLock)
             {
                 _effectiveNetwork = value;
+            }
+        }
+    }
+
+    public HostVpnTunnelBridge? VpnTunnelBridge
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _vpnTunnelBridge;
+            }
+        }
+        set
+        {
+            lock (_stateLock)
+            {
+                _vpnTunnelBridge = value;
             }
         }
     }

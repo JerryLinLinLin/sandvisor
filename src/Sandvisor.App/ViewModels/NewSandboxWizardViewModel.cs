@@ -24,10 +24,18 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
 
     public NewSandboxWizardViewModel(
         Func<SandboxProfile, bool, Task> onSubmitAsync,
-        Action onClose)
+        Action onClose,
+        Func<CancellationToken, Task<IReadOnlyList<string>>>? refreshPhysicalAdaptersAsync = null,
+        Func<CancellationToken, Task<IReadOnlyList<HostVpnAdapterInfo>>>? refreshVpnAdaptersAsync = null)
     {
         _onSubmitAsync = onSubmitAsync;
         _onClose = onClose;
+
+        NetworkEditor = new NetworkConfigEditorViewModel(
+            includeBasicModes: true,
+            refreshPhysicalAdaptersAsync: refreshPhysicalAdaptersAsync,
+            refreshVpnAdaptersAsync: refreshVpnAdaptersAsync);
+        NetworkEditor.ConfigurationChanged += OnNetworkEditorConfigurationChanged;
 
         (LightweightSpec, BalancedSpec, PerformanceSpec) = ComputeDynamicProfiles(
             Environment.ProcessorCount,
@@ -45,10 +53,11 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         ColorSwatches = ColorSwatchItem.CreatePalette(SelectedBorderHex);
         CurrentStep = 1;
         LifecycleMode = LifecycleMode.Persistent;
-        NetworkMode = NetworkIsolationMode.InternetOnly;
         SelectedClipboard = ClipboardOptions[0];
         SelectedHardwareProfile = WizardHardwareProfile.Balanced;
     }
+
+    public NetworkConfigEditorViewModel NetworkEditor { get; }
 
     public WizardHardwareSpec LightweightSpec { get; }
 
@@ -115,23 +124,6 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
     public partial TemplateOptionItem? SelectedTemplate { get; set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsNetOffline))]
-    [NotifyPropertyChangedFor(nameof(IsNetInternet))]
-    [NotifyPropertyChangedFor(nameof(IsNetNat))]
-    [NotifyPropertyChangedFor(nameof(IsNetBridge))]
-    [NotifyPropertyChangedFor(nameof(SummaryNetwork))]
-    [NotifyPropertyChangedFor(nameof(SummaryText))]
-    public partial NetworkIsolationMode NetworkMode { get; set; }
-
-    public bool IsNetOffline => NetworkMode == NetworkIsolationMode.AirGapped;
-
-    public bool IsNetInternet => NetworkMode == NetworkIsolationMode.InternetOnly;
-
-    public bool IsNetNat => NetworkMode == NetworkIsolationMode.StandardNat;
-
-    public bool IsNetBridge => NetworkMode == NetworkIsolationMode.Transparent;
-
-    [ObservableProperty]
     public partial ClipboardOptionItem? SelectedClipboard { get; set; }
 
     [ObservableProperty]
@@ -172,7 +164,7 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         ? Loc.Instance.WizardAutoCleanTitle
         : Loc.Instance.WizardKeepDataTitle;
 
-    public string SummaryNetwork => SandboxListItemViewModel.FormatShortNetworkMode(NetworkMode);
+    public string SummaryNetwork => SandboxListItemViewModel.FormatShortNetworkMode(NetworkEditor.SelectedMode);
 
     public string SummaryResources => Loc.FormatApp(
         "Wizard.SummaryResourcesFormat",
@@ -192,10 +184,12 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         int existingSandboxCount,
         string? defaultTemplateId,
         LifecycleMode defaultLifecycleMode,
-        NetworkIsolationMode defaultNetworkMode,
+        NetworkProfileConfig? defaultNetworkProfile,
         string? defaultBorderHex,
         ClipboardMode defaultClipboardMode = ClipboardMode.Disabled,
-        bool defaultBehaviorMonitoring = true)
+        bool defaultBehaviorMonitoring = true,
+        IReadOnlyList<string>? hostPhysicalAdapters = null,
+        IReadOnlyList<HostVpnAdapterInfo>? hostVpnAdapters = null)
     {
         CurrentStep = 1;
         _defaultSandboxSequenceNumber = Math.Max(1, existingSandboxCount + 1);
@@ -205,7 +199,6 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         LifecycleMode = defaultLifecycleMode == LifecycleMode.Ephemeral
             ? LifecycleMode.Persistent
             : defaultLifecycleMode;
-        NetworkMode = defaultNetworkMode;
         SelectedClipboard = FindClipboardOption(defaultClipboardMode);
         SelectedHardwareProfile = WizardHardwareProfile.Balanced;
         SelectedBorderHex = string.IsNullOrWhiteSpace(defaultBorderHex) ? "#0066CC" : defaultBorderHex;
@@ -225,7 +218,18 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         }
 
         SelectedTemplate = match ?? (TemplateOptions.Count > 0 ? TemplateOptions[0] : null);
+        NetworkEditor.LoadFrom(
+            defaultNetworkProfile,
+            hostPhysicalAdapters ?? [],
+            hostVpnAdapters ?? []);
         NotifySummaryChanged();
+    }
+
+    public async Task RefreshAdaptersAsync()
+    {
+        await Task.WhenAll(
+            NetworkEditor.RefreshPhysicalAdaptersCommand.ExecuteAsync(null),
+            NetworkEditor.RefreshVpnAdaptersCommand.ExecuteAsync(null));
     }
 
     public void RefreshLocalizedText()
@@ -239,6 +243,8 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         {
             ClipboardOptions[i].RefreshLocalizedText();
         }
+
+        NetworkEditor.RefreshLocalizedText();
 
         OnPropertyChanged(nameof(LightweightSpecText));
         OnPropertyChanged(nameof(BalancedSpecText));
@@ -291,15 +297,6 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
     private void SelectKeepData()
     {
         LifecycleMode = LifecycleMode.Persistent;
-    }
-
-    [RelayCommand]
-    private void SelectNetworkMode(string? modeName)
-    {
-        if (Enum.TryParse(modeName, ignoreCase: true, out NetworkIsolationMode mode))
-        {
-            NetworkMode = mode;
-        }
     }
 
     [RelayCommand]
@@ -395,7 +392,7 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
                     Mode: spec.GpuMode,
                     DeviceInterfacePath: null,
                     EnableHostDriverStore: spec.GpuMode != GpuMode.Disabled),
-                Network: new NetworkProfileConfig(NetworkMode),
+                Network: NetworkEditor.BuildNetworkProfileConfig(),
                 Redirection: new DeviceRedirectionSettings(
                     Clipboard: SelectedClipboard?.Value ?? ClipboardMode.Disabled,
                     RedirectAudioOutput: true,
@@ -417,6 +414,12 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         {
             IsSubmitting = false;
         }
+    }
+
+    private void OnNetworkEditorConfigurationChanged()
+    {
+        OnPropertyChanged(nameof(SummaryNetwork));
+        OnPropertyChanged(nameof(SummaryText));
     }
 
     private ClipboardOptionItem FindClipboardOption(ClipboardMode mode)

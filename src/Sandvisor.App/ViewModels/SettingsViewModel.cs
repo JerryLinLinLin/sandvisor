@@ -164,6 +164,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     public event Func<NetworkProfileConfig?, Task>? RequestOpenTemplateCustomNetworkDialog;
 
+    public event Action? RequestOpenLicensesDialog;
+
     public IReadOnlyList<LanguageOptionItem> LanguageOptions { get; }
 
     public IReadOnlyList<ToastPositionOptionItem> ToastPositionOptions { get; }
@@ -247,7 +249,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     public bool IsDefaultNetInternet => DefaultNetworkMode == NetworkIsolationMode.InternetOnly;
 
-    public bool IsDefaultNetNat => DefaultNetworkMode is NetworkIsolationMode.StandardNat or NetworkIsolationMode.Transparent;
+    public bool IsDefaultNetNat => DefaultNetworkMode is NetworkIsolationMode.StandardNat
+        or NetworkIsolationMode.Transparent
+        or NetworkIsolationMode.VpnTunnel;
 
     public string DefaultCustomNetworkButtonLabel => FormatCustomNetworkButtonLabel(
         IsDefaultNetNat,
@@ -320,7 +324,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     public bool IsTemplateNetInternet => TemplateNetworkMode == NetworkIsolationMode.InternetOnly;
 
-    public bool IsTemplateNetNat => TemplateNetworkMode is NetworkIsolationMode.StandardNat or NetworkIsolationMode.Transparent;
+    public bool IsTemplateNetNat => TemplateNetworkMode is NetworkIsolationMode.StandardNat
+        or NetworkIsolationMode.Transparent
+        or NetworkIsolationMode.VpnTunnel;
 
     public string TemplateCustomNetworkButtonLabel => FormatCustomNetworkButtonLabel(
         IsTemplateNetNat,
@@ -887,7 +893,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         if (RequestOpenCustomNetworkDialog is not null)
         {
-            await RequestOpenCustomNetworkDialog.Invoke(DefaultCustomNetworkProfile);
+            NetworkProfileConfig? initial = DefaultCustomNetworkProfile
+                ?? (IsDefaultNetNat ? new NetworkProfileConfig(DefaultNetworkMode) : null);
+            await RequestOpenCustomNetworkDialog.Invoke(initial);
         }
     }
 
@@ -920,7 +928,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         if (RequestOpenTemplateCustomNetworkDialog is not null)
         {
-            await RequestOpenTemplateCustomNetworkDialog.Invoke(TemplateCustomNetworkProfile);
+            NetworkProfileConfig? initial = TemplateCustomNetworkProfile
+                ?? (IsTemplateNetNat ? new NetworkProfileConfig(TemplateNetworkMode) : null);
+            await RequestOpenTemplateCustomNetworkDialog.Invoke(initial);
         }
     }
 
@@ -1007,6 +1017,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
 
         ApplyBorderAccentSelection(swatch.Hex);
+    }
+
+    [RelayCommand]
+    private void OpenLicensesDialog()
+    {
+        RequestOpenLicensesDialog?.Invoke();
     }
 
     [RelayCommand]
@@ -1620,9 +1636,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
 
         NetworkIsolationMode customMode = customProfile?.Mode ?? activeMode;
-        string modeTag = customMode == NetworkIsolationMode.Transparent
-            ? Loc.Instance.HomeCustomNetSummaryBridge
-            : Loc.Instance.HomeCustomNetSummaryNat;
+        string modeTag = customMode switch
+        {
+            NetworkIsolationMode.Transparent => Loc.Instance.HomeCustomNetSummaryBridge,
+            NetworkIsolationMode.VpnTunnel => Loc.Instance.HomeCustomNetSummaryVpn,
+            _ => Loc.Instance.HomeCustomNetSummaryNat,
+        };
         return $"{Loc.Instance.HomePrefCustomNet} ({modeTag})";
     }
 

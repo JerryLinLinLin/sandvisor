@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using Microsoft.Extensions.Logging;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
@@ -542,15 +543,59 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         ProgressReporter reportProgress,
         CancellationToken cancellationToken)
     {
+        string siblingMsi = Path.Combine(AppContext.BaseDirectory, SandvisorConstants.WinFspInstallerFileName);
+        string cachedPath = Path.Combine(_configStore.CacheDirectory, SandvisorConstants.WinFspInstallerFileName);
+
         if (!string.IsNullOrWhiteSpace(existingPath) && File.Exists(existingPath))
         {
-            return existingPath;
+            string fullExisting = Path.GetFullPath(existingPath);
+            if (!string.Equals(fullExisting, siblingMsi, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(fullExisting, cachedPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return existingPath;
+            }
         }
 
-        string cachedPath = Path.Combine(_configStore.CacheDirectory, SandvisorConstants.WinFspInstallerFileName);
+        if (File.Exists(siblingMsi))
+        {
+            (bool siblingValid, string? actualSiblingSha) = await VerifyWinFspSha256Async(siblingMsi, cancellationToken)
+                .ConfigureAwait(false);
+            if (siblingValid)
+            {
+                return siblingMsi;
+            }
+
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                string actualDisplay = actualSiblingSha ?? "unreadable";
+                LogWinFspChecksumMismatch(
+                    _logger,
+                    siblingMsi,
+                    SandvisorConstants.WinFspExpectedSha256,
+                    actualDisplay);
+            }
+        }
+
         if (File.Exists(cachedPath))
         {
-            return cachedPath;
+            (bool cacheValid, string? actualCacheSha) = await VerifyWinFspSha256Async(cachedPath, cancellationToken)
+                .ConfigureAwait(false);
+            if (cacheValid)
+            {
+                return cachedPath;
+            }
+
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                string actualDisplay = actualCacheSha ?? "unreadable";
+                LogWinFspChecksumMismatch(
+                    _logger,
+                    cachedPath,
+                    SandvisorConstants.WinFspExpectedSha256,
+                    actualDisplay);
+            }
+
+            HostEnvironmentService.TryDeleteFileBestEffort(cachedPath, _logger);
         }
 
         Directory.CreateDirectory(_configStore.CacheDirectory);
@@ -583,6 +628,15 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             {
                 await remoteStream.CopyToAsync(localFile, cancellationToken).ConfigureAwait(false);
                 await localFile.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            (bool downloadValid, string? actualDownloadSha) = await VerifyWinFspSha256Async(tempPath, cancellationToken)
+                .ConfigureAwait(false);
+            if (!downloadValid)
+            {
+                HostEnvironmentService.TryDeleteFileBestEffort(tempPath, _logger);
+                throw new InvalidDataException(
+                    $"Downloaded WinFsp installer '{SandvisorConstants.WinFspInstallerFileName}' failed SHA-256 verification (expected '{SandvisorConstants.WinFspExpectedSha256}', actual '{actualDownloadSha ?? "unreadable"}').");
             }
 
             File.Move(tempPath, cachedPath, overwrite: true);
@@ -834,14 +888,104 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             return Path.GetFullPath(requestedPath.Trim().Trim('"'));
         }
 
+        string siblingMsi = Path.Combine(AppContext.BaseDirectory, SandvisorConstants.WinFspInstallerFileName);
+        if (File.Exists(siblingMsi))
+        {
+            if (VerifyWinFspSha256(siblingMsi, out string? actualSiblingSha))
+            {
+                return siblingMsi;
+            }
+
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                string actualDisplay = actualSiblingSha ?? "unreadable";
+                LogWinFspChecksumMismatch(
+                    _logger,
+                    siblingMsi,
+                    SandvisorConstants.WinFspExpectedSha256,
+                    actualDisplay);
+            }
+        }
+
         string cachedMsi = Path.Combine(_configStore.CacheDirectory, SandvisorConstants.WinFspInstallerFileName);
         if (File.Exists(cachedMsi))
         {
-            return cachedMsi;
+            if (VerifyWinFspSha256(cachedMsi, out string? actualCacheSha))
+            {
+                return cachedMsi;
+            }
+
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                string actualDisplay = actualCacheSha ?? "unreadable";
+                LogWinFspChecksumMismatch(
+                    _logger,
+                    cachedMsi,
+                    SandvisorConstants.WinFspExpectedSha256,
+                    actualDisplay);
+            }
+
+            HostEnvironmentService.TryDeleteFileBestEffort(cachedMsi, _logger);
         }
 
-        string siblingMsi = Path.Combine(AppContext.BaseDirectory, SandvisorConstants.WinFspInstallerFileName);
-        return File.Exists(siblingMsi) ? siblingMsi : null;
+        return null;
+    }
+
+    private static bool VerifyWinFspSha256(string filePath, out string? actualSha256)
+    {
+        try
+        {
+            using var stream = new FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                bufferSize: 81920,
+                FileOptions.SequentialScan);
+
+            byte[] hash = SHA256.HashData(stream);
+            actualSha256 = Convert.ToHexStringLower(hash);
+            return string.Equals(actualSha256, SandvisorConstants.WinFspExpectedSha256, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (IOException)
+        {
+            actualSha256 = null;
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            actualSha256 = null;
+            return false;
+        }
+    }
+
+    private static async Task<(bool IsValid, string? ActualSha256)> VerifyWinFspSha256Async(
+        string filePath,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using var stream = new FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                bufferSize: 81920,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+            byte[] hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
+            string actual = Convert.ToHexStringLower(hash);
+            bool valid = string.Equals(actual, SandvisorConstants.WinFspExpectedSha256, StringComparison.OrdinalIgnoreCase);
+            return (valid, actual);
+        }
+        catch (IOException)
+        {
+            return (false, null);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return (false, null);
+        }
     }
 
     private static HttpClient CreateHttpClient()
@@ -922,4 +1066,14 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         ILogger logger,
         string computeSystemId,
         string reason);
+
+    [LoggerMessage(
+        EventId = 2044,
+        Level = LogLevel.Warning,
+        Message = "WinFsp installer '{FilePath}' failed SHA-256 verification (expected={ExpectedSha256}, actual={ActualSha256}).")]
+    private static partial void LogWinFspChecksumMismatch(
+        ILogger logger,
+        string filePath,
+        string expectedSha256,
+        string actualSha256);
 }

@@ -638,12 +638,20 @@
                          Text="{Binding SettingsAboutDescription, Source={x:Static loc:Loc.Instance}}" />
             </StackPanel>
           </StackPanel>
-          <TextBlock Grid.Column="1"
-                     Text="{Binding AppVersionDisplay}"
-                     FontFamily="{StaticResource MonoFontFamily}"
-                     FontSize="12.5"
-                     Foreground="{DynamicResource InkMutedBrush}"
-                     VerticalAlignment="Center" />
+          <StackPanel Grid.Column="1"
+                      Orientation="Horizontal"
+                      Spacing="12"
+                      VerticalAlignment="Center">
+            <TextBlock Text="{Binding AppVersionDisplay}"
+                       FontFamily="{StaticResource MonoFontFamily}"
+                       FontSize="12.5"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       VerticalAlignment="Center" />
+            <Button x:Name="ViewLicensesButton"
+                    Classes="BtnSecondary"
+                    Command="{Binding OpenLicensesDialogCommand}"
+                    Content="{Binding SettingsViewLicensesButton, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
         </Grid>
       </Border>
     </Border>

@@ -61,16 +61,36 @@ Lucide Icons (interface and documentation SVG icon designs)
 - Source: https://github.com/lucide-icons/lucide
 
 ================================================================================
-2. Optional Guest Component Downloaded During Base Image Provisioning
+2. Bundled Guest & Tunnel Components
 ================================================================================
 
 WinFsp (Windows File System Proxy)
 - License: GNU General Public License v3.0 with FLOSS License Exception
-- Copyright: Copyright (c) Bill Zissimopoulos
+- Copyright: WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
 - Source: https://github.com/winfsp/winfsp
-- Note: WinFsp is not bundled inside the Sandvisor host installer. It is
-  downloaded directly from its official release channel only when provisioning
-  a Windows guest base image so shared folders can be mounted inside the guest.
+- Note: Unmodified official winfsp-2.2.26323.msi is bundled with the Sandvisor
+  installer for offline Windows guest base-image provisioning.
+
+Wintun
+- License: Wintun Prebuilt Binaries License (binary);
+  GNU General Public License v2.0 (source)
+- Copyright: Copyright (C) 2018-2021 WireGuard LLC. All Rights Reserved.
+- Source: https://www.wintun.net/
+- Note: Unmodified official signed wintun.dll (v0.14.1) is deployed inside
+  VPN-tunnel sandboxes for Layer 3 virtual network tunneling.
+
+HevSocks5Tunnel
+- License: MIT License
+- Copyright: Copyright (c) Heiher
+- Source: https://github.com/heiher/hev-socks5-tunnel
+- Note: Bundled hev-socks5-tunnel.exe (v2.21.0) runs inside VPN-tunnel
+  sandboxes to bridge the guest Wintun interface to Sandvisor's HvSocket tunnel.
+
+lwIP (Lightweight IP, embedded in HevSocks5Tunnel)
+- License: BSD 3-Clause License (BSD-3-Clause)
+- Copyright: Copyright (c) 2001-2004 Swedish Institute of Computer Science;
+  lwIP Contributors
+- Source: https://savannah.nongnu.org/projects/lwip/
 
 ================================================================================
 3. Test-Only Dependencies (Not Distributed in Release Installers)
