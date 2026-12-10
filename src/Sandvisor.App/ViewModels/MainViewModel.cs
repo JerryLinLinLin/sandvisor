@@ -188,6 +188,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsHomeIdle))]
+    [NotifyPropertyChangedFor(nameof(ShowHomeOutdatedComposerOverlay))]
+    [NotifyPropertyChangedFor(nameof(IsHomeComposerEnabled))]
+    [NotifyPropertyChangedFor(nameof(HomeComposerOpacity))]
     public partial bool IsHomeLaunching { get; set; }
 
     public bool IsHomeIdle => !IsHomeLaunching;
@@ -443,8 +446,60 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private bool HasBaseImageInstalled => _lastState is { BaseImages.Count: > 0 };
 
+    public bool HasAnyCompatibleBaseImage => GuestEnvironmentCompatibility.HasAnyCompatibleBaseImage(_lastState);
+
+    public bool HasOutdatedBaseImages
+    {
+        get
+        {
+            if (_lastState is null)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < _lastState.BaseImages.Count; i++)
+            {
+                if (GuestEnvironmentCompatibility.IsBaseImageOutdated(_lastState.BaseImages[i]))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    public bool HasAllBaseImagesOutdated => _lastState is not null
+        && HasOutdatedBaseImages
+        && !HasAnyCompatibleBaseImage;
+
+    public bool HasAllTemplatesOutdated =>
+        GuestEnvironmentCompatibility.HasOutdatedTemplatesWithoutCompatible(_lastState);
+
+    public bool IsHomeComposerLockedOutdated => HasAllBaseImagesOutdated || HasAllTemplatesOutdated;
+
+    public bool ShowHomeOutdatedComposerOverlay => IsHomeIdle && IsHomeComposerLockedOutdated;
+
+    public bool IsHomeComposerEnabled => !ShowHomeOutdatedComposerOverlay;
+
+    public double HomeComposerOpacity => ShowHomeOutdatedComposerOverlay ? 0.42 : 1.0;
+
+    public string HomeOutdatedOverlayTitle => HasAllBaseImagesOutdated
+        ? Loc.Instance.HomeOutdatedOverlayTitle
+        : Loc.Instance.HomeOutdatedTemplatesOverlayTitle;
+
+    public string HomeOutdatedOverlaySubtitle => HasAllBaseImagesOutdated
+        ? Loc.Instance.HomeOutdatedOverlayDesc
+        : Loc.Instance.HomeOutdatedTemplatesOverlayDesc;
+
+    public string HomeOutdatedOverlayActionText => HasAllBaseImagesOutdated
+        ? Loc.Instance.HomeOutdatedOverlayAction
+        : Loc.Instance.HomeOutdatedTemplatesOverlayAction;
+
     public bool HasSidebarJumpTarget => TryResolveActiveOperation(out _, out _, out _)
-        || (IsServiceConnected && _lastState is not null && !HasBaseImageInstalled);
+        || (IsServiceConnected
+            && _lastState is not null
+            && (!HasBaseImageInstalled || HasAllBaseImagesOutdated || HasAllTemplatesOutdated));
 
     public bool HasNoSidebarJumpTarget => !HasSidebarJumpTarget;
 
@@ -502,14 +557,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
 
             return IsServiceConnected
-                && HasBaseImageInstalled
+                && HasAnyCompatibleBaseImage
+                && !HasAllTemplatesOutdated
                 && WarmStandbyStatus is { Enabled: true, Ready: false };
         }
     }
 
     public bool IsStandbyDotBlue => IsSidebarStatusBusy;
 
-    public bool IsStandbyDotWarn => !IsSidebarStatusBusy && IsServiceConnected && _lastState is not null && !HasBaseImageInstalled;
+    public bool IsStandbyDotWarn => !IsSidebarStatusBusy
+        && IsServiceConnected
+        && _lastState is not null
+        && (!HasBaseImageInstalled || HasAllBaseImagesOutdated || HasAllTemplatesOutdated);
 
     public bool IsStandbyDotOn => !IsSidebarStatusBusy && !IsStandbyDotWarn && IsServiceConnected && WarmStandbyStatus is { Enabled: true, Ready: true };
 
@@ -532,6 +591,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             if (_lastState is not null && !HasBaseImageInstalled)
             {
                 return Loc.Instance.StandbyNoBaseImage;
+            }
+
+            if (HasAllBaseImagesOutdated)
+            {
+                return Loc.Instance.StandbyBaseImageOutdated;
+            }
+
+            if (HasAllTemplatesOutdated)
+            {
+                return Loc.Instance.StandbyTemplatesOutdated;
             }
 
             if (!WarmStandbyStatus.Enabled)
@@ -562,6 +631,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return Loc.Instance.StandbyNoBaseImage;
             }
 
+            if (HasAllBaseImagesOutdated)
+            {
+                return Loc.Instance.StandbyBaseImageOutdatedTooltip;
+            }
+
+            if (HasAllTemplatesOutdated)
+            {
+                return Loc.Instance.StandbyTemplatesOutdatedTooltip;
+            }
+
             int runningCount = CountRunningUserSandboxes();
             string baseTooltip = !WarmStandbyStatus.Enabled
                 ? Loc.Instance.StandbyDisabledTooltip
@@ -576,6 +655,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
+    private void NavigateFromHomeOutdatedOverlay()
+    {
+        CurrentSection = HasAllBaseImagesOutdated
+            ? NavigationSection.BaseImages
+            : NavigationSection.Templates;
+    }
+
+    [RelayCommand]
     private void JumpToActiveSidebarOperation()
     {
         if (TryResolveActiveOperation(out _, out _, out NavigationSection target))
@@ -584,9 +671,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (IsServiceConnected && _lastState is not null && !HasBaseImageInstalled)
+        if (IsServiceConnected && _lastState is not null)
         {
-            CurrentSection = NavigationSection.BaseImages;
+            if (!HasBaseImageInstalled || HasAllBaseImagesOutdated)
+            {
+                CurrentSection = NavigationSection.BaseImages;
+            }
+            else if (HasAllTemplatesOutdated)
+            {
+                CurrentSection = NavigationSection.Templates;
+            }
         }
     }
 
@@ -649,7 +743,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             Sandboxes.UpdateFromState(state, _lastRunning, response.HostGpus ?? []);
             Inspector.UpdateSandboxes(state, _lastRunning);
             Library.UpdateFromState(state, _lastRunning);
-            Library.SyncLiveBuildProgress(response.BuildProgress);
             Settings.UpdateFromState(state, IsServiceConnected);
             bool debugEnabled = Settings.IsLogLevelDebug;
             AppDiagnostics.SetDebugEnabled(debugEnabled);
@@ -667,7 +760,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             if (IsOnboardingActive)
             {
-                Onboarding.SyncFromState(state, WarmStandbyStatus, response.BuildProgress);
+                Onboarding.SyncFromState(state, WarmStandbyStatus, response.BuildProgress, response.TemplateBuildProgress);
+            }
+            else
+            {
+                Library.SyncLiveBuildProgress(response.BuildProgress);
+                Library.SyncExternalTemplateBuildProgress(response.TemplateBuildProgress, state);
             }
         }
 
@@ -1044,7 +1142,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void OpenNewSandboxWizard()
     {
-        IReadOnlyList<SoftwareTemplateRecord> templates = _lastState?.Templates ?? [];
+        if (_lastState is not null && !GuestEnvironmentCompatibility.HasAnyCompatibleSealedTemplate(_lastState))
+        {
+            return;
+        }
+
+        IReadOnlyList<SoftwareTemplateRecord> templates = _lastState is not null
+            ? GuestEnvironmentCompatibility.GetCompatibleSealedTemplates(_lastState)
+            : [];
         SandvisorGlobalSettings? settings = _lastState?.Settings;
         NetworkIsolationMode defaultNetworkMode = settings?.DefaultNetworkMode ?? NetworkIsolationMode.InternetOnly;
         NetworkProfileConfig initialNetwork = settings?.DefaultCustomNetworkProfile is { } customDefault
@@ -1060,7 +1165,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             initialNetwork,
             settings?.DefaultBorderAccentHex,
             settings?.DefaultClipboardMode ?? ClipboardMode.Disabled,
-            settings?.EnableBehaviorMonitoring ?? true);
+            settings?.EnableBehaviorMonitoring ?? true,
+            baseImages: _lastState?.BaseImages);
 
         IsWizardOpen = true;
         _ = NewSandboxWizard.RefreshAdaptersAsync();
@@ -1261,7 +1367,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task LaunchSandboxRowAsync(HomeSandboxRowViewModel? row)
     {
-        if (row is null || row.IsBusy)
+        if (row is null || row.IsBusy || row.IsOutdated)
         {
             return;
         }
@@ -1351,6 +1457,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             Sandboxes.SetSandboxBusy(row.SandboxId, SandboxBusyAction.None);
             ExitBusy();
         }
+    }
+
+    [RelayCommand]
+    private void RequestDeleteHomeSandbox(HomeSandboxRowViewModel? row)
+    {
+        if (row is null || row.IsBusy)
+        {
+            return;
+        }
+
+        Sandboxes.RequestDeleteSandboxById(row.SandboxId, row.Name);
     }
 
     [RelayCommand]
@@ -2458,7 +2575,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void UpdateTemplateDropdown(SandvisorStateDocument state)
     {
         string? currentTemplateId = SelectedTemplateId;
-        List<TemplateOptionItem> deduped = TemplateOptionItem.BuildDeduplicatedList(state.Templates);
+        IReadOnlyList<SoftwareTemplateRecord> compatibleTemplates =
+            GuestEnvironmentCompatibility.GetCompatibleSealedTemplates(state);
+        List<TemplateOptionItem> deduped = TemplateOptionItem.BuildDeduplicatedList(compatibleTemplates);
 
         if (!TemplateOptionItem.ReconcileInPlace(TemplateOptions, deduped) && SelectedTemplateOption is not null)
         {
@@ -2509,20 +2628,27 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             RunningSandboxInfo running = runningSandboxes[i];
             if (running.State == SandboxInstanceState.Maintenance
-                || profilesById.ContainsKey(running.SandboxId)
-                || !addedExistingIds.Add(running.SandboxId))
+                || profilesById.ContainsKey(running.SandboxId))
             {
                 continue;
             }
 
             SandboxProfile transient = SandboxesViewModel.CreateTransientDisplayProfile(running, state.Settings);
+            bool isTransientOutdated = !string.IsNullOrWhiteSpace(transient.TemplateId)
+                ? GuestEnvironmentCompatibility.IsSandboxOutdated(state, transient)
+                : !GuestEnvironmentCompatibility.HasAnyCompatibleBaseImage(state);
+            if (isTransientOutdated || !addedExistingIds.Add(running.SandboxId))
+            {
+                continue;
+            }
+
             desiredExisting.Add((transient, true, true));
         }
 
         for (int i = 0; i < state.Sandboxes.Count; i++)
         {
             SandboxProfile p = state.Sandboxes[i];
-            if (!addedExistingIds.Add(p.Id))
+            if (GuestEnvironmentCompatibility.IsSandboxOutdated(state, p) || !addedExistingIds.Add(p.Id))
             {
                 continue;
             }
@@ -2591,7 +2717,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(SelectedExistingSandboxSummary));
 
         // Reconcile flat HomeSandboxes list IN PLACE (running first, then pinned/persistent).
-        List<(string Id, string Name, LifecycleMode Lifecycle, NetworkIsolationMode NetMode, bool IsRunning, int Windows, long? DiskBytes, string BorderHex)> desiredHome = [];
+        List<(string Id, string Name, LifecycleMode Lifecycle, NetworkIsolationMode NetMode, bool IsRunning, int Windows, long? DiskBytes, string BorderHex, bool IsOutdated)> desiredHome = [];
         HashSet<string> includedIds = new(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < runningSandboxes.Count; i++)
@@ -2608,6 +2734,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             long? diskSize = FileSizeHelper.TryReadFileSizeBytes(profile?.ActiveVhdxPath);
             int trackedWindows = _railController.GetTrackedWindowCount(running.SandboxId);
             int windowCount = Math.Max(running.ActiveWindowCount, trackedWindows);
+            bool isOutdated = profile is not null
+                ? GuestEnvironmentCompatibility.IsSandboxOutdated(state, profile)
+                : !string.IsNullOrWhiteSpace(running.TemplateId)
+                    ? GuestEnvironmentCompatibility.IsSandboxOutdated(
+                        state,
+                        SandboxesViewModel.CreateTransientDisplayProfile(running, state.Settings))
+                    : !GuestEnvironmentCompatibility.HasAnyCompatibleBaseImage(state);
 
             desiredHome.Add((
                 running.SandboxId,
@@ -2617,7 +2750,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 true,
                 windowCount,
                 diskSize,
-                running.BorderAccentHex));
+                running.BorderAccentHex,
+                isOutdated));
         }
 
         for (int i = 0; i < state.Sandboxes.Count; i++)
@@ -2634,6 +2768,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
 
             long? diskSize = FileSizeHelper.TryReadFileSizeBytes(profile.ActiveVhdxPath);
+            bool isOutdated = GuestEnvironmentCompatibility.IsSandboxOutdated(state, profile);
             desiredHome.Add((
                 profile.Id,
                 profile.Name,
@@ -2642,7 +2777,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 false,
                 0,
                 diskSize,
-                profile.BorderAccentHex));
+                profile.BorderAccentHex,
+                isOutdated));
         }
 
         for (int i = HomeSandboxes.Count - 1; i >= 0; i--)
@@ -2667,7 +2803,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     entry.IsRunning,
                     entry.Windows,
                     entry.DiskBytes,
-                    entry.BorderHex);
+                    entry.BorderHex,
+                    entry.IsOutdated);
                 HomeSandboxes[existingIdx].BusyAction = busyAction;
                 if (existingIdx != i)
                 {
@@ -2684,7 +2821,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     entry.IsRunning,
                     entry.Windows,
                     entry.DiskBytes,
-                    entry.BorderHex)
+                    entry.BorderHex,
+                    entry.IsOutdated)
                 {
                     BusyAction = busyAction,
                 };
@@ -2977,6 +3115,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private void NotifySidebarStatusChanged()
     {
+        OnPropertyChanged(nameof(HasAnyCompatibleBaseImage));
+        OnPropertyChanged(nameof(HasOutdatedBaseImages));
+        OnPropertyChanged(nameof(HasAllBaseImagesOutdated));
+        OnPropertyChanged(nameof(HasAllTemplatesOutdated));
+        OnPropertyChanged(nameof(IsHomeComposerLockedOutdated));
+        OnPropertyChanged(nameof(ShowHomeOutdatedComposerOverlay));
+        OnPropertyChanged(nameof(IsHomeComposerEnabled));
+        OnPropertyChanged(nameof(HomeComposerOpacity));
+        OnPropertyChanged(nameof(HomeOutdatedOverlayTitle));
+        OnPropertyChanged(nameof(HomeOutdatedOverlaySubtitle));
+        OnPropertyChanged(nameof(HomeOutdatedOverlayActionText));
         OnPropertyChanged(nameof(IsSidebarStatusBusy));
         OnPropertyChanged(nameof(HasSidebarJumpTarget));
         OnPropertyChanged(nameof(HasNoSidebarJumpTarget));

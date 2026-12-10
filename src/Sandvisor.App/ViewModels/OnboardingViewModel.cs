@@ -71,6 +71,12 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     private readonly Action<string> _showErrorDialog;
 
     private CancellationTokenSource? _buildPollCts;
+    private CancellationTokenSource? _templateBuildPollCts;
+    private BuildProgressInfo? _lastTemplateBuildProgress;
+    private string? _activeBuildOperationId;
+    private string? _handledBuildOperationId;
+    private string? _activeTemplateBuildOperationId;
+    private string? _handledTemplateBuildOperationId;
     private string? _builtBaseImageId;
     private string? _builtBaseImageName;
     private string? _customCreatedTemplateName;
@@ -106,6 +112,8 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         IsCleanTemplateChoice = true;
         CustomTemplateName = string.Empty;
         CustomTemplateDescription = string.Empty;
+        TemplateBuildTargetName = string.Empty;
+        TemplateBuildProgressStage = string.Empty;
     }
 
     public TimeSpan BuildPollInterval { get; set; } = TimeSpan.FromMilliseconds(800);
@@ -113,6 +121,10 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     public ObservableCollection<IsoEditionItemViewModel> IsoEditions { get; } = [];
 
     public ObservableCollection<OnboardingBuildStepItem> BuildSteps { get; } = [];
+
+    public ObservableCollection<OnboardingBuildStepItem> TemplateBuildSteps { get; } = [];
+
+    public bool HasTemplateBuildSteps => TemplateBuildSteps.Count > 0;
 
     public bool IsDarkTheme => _isDarkTheme();
 
@@ -217,9 +229,29 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNotCreatingTemplate))]
+    [NotifyPropertyChangedFor(nameof(ShowTemplateBuildProgress))]
+    [NotifyPropertyChangedFor(nameof(TemplateBuildProgressTitle))]
     public partial bool IsCreatingTemplate { get; set; }
 
     public bool IsNotCreatingTemplate => !IsCreatingTemplate;
+
+    [ObservableProperty]
+    public partial int TemplateBuildProgressPercent { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowTemplateBuildProgress))]
+    public partial string TemplateBuildProgressStage { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(TemplateBuildProgressTitle))]
+    public partial string TemplateBuildTargetName { get; set; }
+
+    public bool ShowTemplateBuildProgress => IsCreatingTemplate
+        && (TemplateBuildSteps.Count > 0 || !string.IsNullOrWhiteSpace(TemplateBuildProgressStage));
+
+    public string TemplateBuildProgressTitle => !string.IsNullOrWhiteSpace(TemplateBuildTargetName)
+        ? Loc.FormatApp("Library.TemplateBuildProgressTitleFormat", TemplateBuildTargetName)
+        : Loc.Instance.LibraryTemplateBuildProgressTitleFallback;
 
     public string TemplateStepContinueLabel => IsCustomTemplateChoice
         ? Loc.Instance.OnboardingCreateContinueButton
@@ -259,7 +291,8 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     public void SyncFromState(
         SandvisorStateDocument state,
         WarmStandbyStatus standbyStatus,
-        BuildProgressInfo? buildProgress = null)
+        BuildProgressInfo? buildProgress = null,
+        BuildProgressInfo? templateBuildProgress = null)
     {
         _standbyStatus = standbyStatus;
         _knownTemplateCount = state.Templates.Count;
@@ -284,6 +317,12 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         if (buildProgress is { IsCompleted: false } activeBuild
             && CurrentStep is OnboardingStep.SelectIso or OnboardingStep.PickEdition)
         {
+            _activeBuildOperationId = activeBuild.OperationId;
+            if (string.Equals(_handledBuildOperationId, activeBuild.OperationId, StringComparison.Ordinal))
+            {
+                _handledBuildOperationId = null;
+            }
+
             CurrentStep = OnboardingStep.Building;
             IsBuilding = true;
             ApplyBuildProgress(activeBuild);
@@ -291,10 +330,17 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         }
         else if (CurrentStep == OnboardingStep.Building && buildProgress is not null)
         {
-            ApplyBuildProgress(buildProgress);
-            if (buildProgress.IsCompleted && !IsBuilding)
+            bool matchesActiveBuild = string.IsNullOrWhiteSpace(_activeBuildOperationId)
+                || string.Equals(_activeBuildOperationId, buildProgress.OperationId, StringComparison.Ordinal);
+            if (matchesActiveBuild)
             {
-                _ = HandleBuildFinishedAsync(buildProgress);
+                ApplyBuildProgress(buildProgress);
+                bool alreadyHandled = !string.IsNullOrWhiteSpace(buildProgress.OperationId)
+                    && string.Equals(_handledBuildOperationId, buildProgress.OperationId, StringComparison.Ordinal);
+                if (buildProgress.IsCompleted && !IsBuilding && !alreadyHandled)
+                {
+                    _ = HandleBuildFinishedAsync(buildProgress);
+                }
             }
         }
         else if (state.BaseImages.Count > 0
@@ -302,6 +348,46 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
             && (buildProgress is null || (buildProgress.IsCompleted && string.IsNullOrWhiteSpace(buildProgress.ErrorMessage))))
         {
             CurrentStep = OnboardingStep.TemplateGuide;
+        }
+
+        if (CurrentStep == OnboardingStep.TemplateGuide && templateBuildProgress is not null)
+        {
+            if (!templateBuildProgress.IsCompleted)
+            {
+                if (!IsCreatingTemplate)
+                {
+                    IsCleanTemplateChoice = false;
+                    IsCreatingTemplate = true;
+                    _activeTemplateBuildOperationId = templateBuildProgress.OperationId;
+                    if (string.Equals(_handledTemplateBuildOperationId, templateBuildProgress.OperationId, StringComparison.Ordinal))
+                    {
+                        _handledTemplateBuildOperationId = null;
+                    }
+
+                    string targetName = !string.IsNullOrWhiteSpace(templateBuildProgress.TargetName)
+                        ? templateBuildProgress.TargetName
+                        : CustomTemplateName.Trim();
+                    TemplateBuildTargetName = targetName;
+                    ApplyTemplateBuildProgress(templateBuildProgress);
+                    _ = ResumeTemplateBuildPollAsync(templateBuildProgress.OperationId, targetName);
+                }
+                else if (string.IsNullOrWhiteSpace(_activeTemplateBuildOperationId)
+                    || string.Equals(_activeTemplateBuildOperationId, templateBuildProgress.OperationId, StringComparison.Ordinal))
+                {
+                    ApplyTemplateBuildProgress(templateBuildProgress);
+                }
+            }
+            else if (IsCreatingTemplate
+                && _templateBuildPollCts is null
+                && !string.IsNullOrWhiteSpace(_activeTemplateBuildOperationId)
+                && string.Equals(_activeTemplateBuildOperationId, templateBuildProgress.OperationId, StringComparison.Ordinal)
+                && !string.Equals(_handledTemplateBuildOperationId, templateBuildProgress.OperationId, StringComparison.Ordinal))
+            {
+                string targetName = !string.IsNullOrWhiteSpace(templateBuildProgress.TargetName)
+                    ? templateBuildProgress.TargetName
+                    : TemplateBuildTargetName;
+                _ = HandleTemplateBuildFinishedAsync(templateBuildProgress, targetName, createdTemplate: null);
+            }
         }
 
         OnPropertyChanged(nameof(IsStandbyDotOn));
@@ -328,6 +414,20 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
             BuildSteps[i].RefreshLocalizedText();
         }
 
+        for (int i = 0; i < TemplateBuildSteps.Count; i++)
+        {
+            TemplateBuildSteps[i].RefreshLocalizedText();
+        }
+
+        if (_lastTemplateBuildProgress is not null && IsCreatingTemplate)
+        {
+            TemplateBuildProgressStage = SandvisorLocalizer.FormatOrFallback(
+                _lastTemplateBuildProgress.StageKey,
+                _lastTemplateBuildProgress.StageArgs,
+                _lastTemplateBuildProgress.Stage);
+        }
+
+        OnPropertyChanged(nameof(TemplateBuildProgressTitle));
         OnPropertyChanged(nameof(TemplateStepContinueLabel));
         OnPropertyChanged(nameof(DefaultImageNamePlaceholder));
         OnPropertyChanged(nameof(EffectiveImageName));
@@ -404,6 +504,12 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         _buildPollCts?.Dispose();
         _buildPollCts = null;
         IsBuilding = false;
+
+        _templateBuildPollCts?.Cancel();
+        _templateBuildPollCts?.Dispose();
+        _templateBuildPollCts = null;
+        ClearTemplateBuildProgress();
+        IsCreatingTemplate = false;
     }
 
     public void Dispose()
@@ -460,6 +566,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 
         BuildSteps.Clear();
         BuildProgressPercent = 0;
+        _activeBuildOperationId = null;
         IsBuilding = true;
         CurrentStep = OnboardingStep.Building;
 
@@ -484,6 +591,12 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 
         if (response.BuildProgress is BuildProgressInfo initialProgress)
         {
+            _activeBuildOperationId = initialProgress.OperationId;
+            if (string.Equals(_handledBuildOperationId, initialProgress.OperationId, StringComparison.Ordinal))
+            {
+                _handledBuildOperationId = null;
+            }
+
             ApplyBuildProgress(initialProgress);
             if (initialProgress.IsCompleted)
             {
@@ -540,6 +653,9 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
             : CustomTemplateName.Trim();
 
         IsCreatingTemplate = true;
+        _activeTemplateBuildOperationId = null;
+        ClearTemplateBuildProgress();
+        TemplateBuildTargetName = templateName;
         try
         {
             var createReq = new CreateTemplateRequest(
@@ -557,6 +673,30 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            if (response.TemplateBuildProgress is BuildProgressInfo initialProgress)
+            {
+                _activeTemplateBuildOperationId = initialProgress.OperationId;
+                if (string.Equals(_handledTemplateBuildOperationId, initialProgress.OperationId, StringComparison.Ordinal))
+                {
+                    _handledTemplateBuildOperationId = null;
+                }
+
+                string targetName = !string.IsNullOrWhiteSpace(initialProgress.TargetName)
+                    ? initialProgress.TargetName
+                    : templateName;
+                TemplateBuildTargetName = targetName;
+                ApplyTemplateBuildProgress(initialProgress);
+
+                if (initialProgress.IsCompleted)
+                {
+                    await HandleTemplateBuildFinishedAsync(initialProgress, targetName, response.Template);
+                    return;
+                }
+
+                await PollTemplateBuildProgressAsync(initialProgress.OperationId, targetName);
+                return;
+            }
+
             _customCreatedTemplateName = response.Template?.Name ?? templateName;
             await _refreshStateAsync();
             OnPropertyChanged(nameof(SummaryDefaultTemplateName));
@@ -564,6 +704,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         }
         finally
         {
+            ClearTemplateBuildProgress();
             IsCreatingTemplate = false;
         }
     }
@@ -638,6 +779,17 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 
     private async Task HandleBuildFinishedAsync(BuildProgressInfo progress)
     {
+        if (!string.IsNullOrWhiteSpace(progress.OperationId))
+        {
+            if (string.Equals(_handledBuildOperationId, progress.OperationId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _handledBuildOperationId = progress.OperationId;
+        }
+
+        _activeBuildOperationId = null;
         IsBuilding = false;
         if (!string.IsNullOrWhiteSpace(progress.ErrorMessage))
         {
@@ -650,9 +802,9 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         AppDiagnostics.Debug("Onboarding", $"Onboarding build op='{progress.OperationId}' completed.");
 
         BuildProgressPercent = 100;
+        CurrentStep = OnboardingStep.TemplateGuide;
         await _refreshStateAsync();
         OnPropertyChanged(nameof(SummaryBaseImageName));
-        CurrentStep = OnboardingStep.TemplateGuide;
     }
 
     public void ApplyBuildProgress(BuildProgressInfo progress)
@@ -706,5 +858,194 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         {
             BuildSteps.RemoveAt(BuildSteps.Count - 1);
         }
+    }
+
+    public void ApplyTemplateBuildProgress(BuildProgressInfo progress)
+    {
+        _lastTemplateBuildProgress = progress;
+        if (!string.IsNullOrWhiteSpace(progress.TargetName))
+        {
+            TemplateBuildTargetName = progress.TargetName;
+        }
+
+        TemplateBuildProgressPercent = Math.Clamp(progress.PercentComplete, 0, 100);
+        TemplateBuildProgressStage = SandvisorLocalizer.FormatOrFallback(
+            progress.StageKey,
+            progress.StageArgs,
+            progress.Stage);
+
+        List<(string? Key, IReadOnlyList<string>? Args, string Fallback, bool IsCompleted)> desired = [];
+        HashSet<string> completedKeys = new(StringComparer.OrdinalIgnoreCase);
+
+        if (progress.CompletedSteps is { Count: > 0 } completedSteps)
+        {
+            for (int i = 0; i < completedSteps.Count; i++)
+            {
+                BuildStepProgress step = completedSteps[i];
+                if (!string.IsNullOrWhiteSpace(step.StepKey))
+                {
+                    completedKeys.Add(step.StepKey);
+                }
+
+                desired.Add((step.StepKey, step.Args, step.Label, true));
+            }
+        }
+
+        if (!progress.IsCompleted
+            && (!string.IsNullOrWhiteSpace(progress.StageKey) || !string.IsNullOrWhiteSpace(progress.Stage)))
+        {
+            bool alreadyCompleted = !string.IsNullOrWhiteSpace(progress.StageKey)
+                && completedKeys.Contains(progress.StageKey);
+            if (!alreadyCompleted)
+            {
+                desired.Add((progress.StageKey, progress.StageArgs, progress.Stage, false));
+            }
+        }
+
+        for (int i = 0; i < desired.Count; i++)
+        {
+            (string? key, IReadOnlyList<string>? args, string fallback, bool isCompleted) = desired[i];
+            if (i < TemplateBuildSteps.Count)
+            {
+                TemplateBuildSteps[i].Update(key, args, fallback, isCompleted);
+            }
+            else
+            {
+                TemplateBuildSteps.Add(new OnboardingBuildStepItem(key, args, fallback, isCompleted));
+            }
+        }
+
+        while (TemplateBuildSteps.Count > desired.Count)
+        {
+            TemplateBuildSteps.RemoveAt(TemplateBuildSteps.Count - 1);
+        }
+
+        OnPropertyChanged(nameof(HasTemplateBuildSteps));
+        OnPropertyChanged(nameof(ShowTemplateBuildProgress));
+        OnPropertyChanged(nameof(TemplateBuildProgressTitle));
+    }
+
+    private async Task ResumeTemplateBuildPollAsync(string operationId, string fallbackTargetName)
+    {
+        try
+        {
+            await PollTemplateBuildProgressAsync(operationId, fallbackTargetName);
+        }
+        finally
+        {
+            ClearTemplateBuildProgress();
+            IsCreatingTemplate = false;
+        }
+    }
+
+    private async Task PollTemplateBuildProgressAsync(string operationId, string fallbackTargetName)
+    {
+        var cts = new CancellationTokenSource();
+        _templateBuildPollCts?.Cancel();
+        _templateBuildPollCts?.Dispose();
+        _templateBuildPollCts = cts;
+        CancellationToken ct = cts.Token;
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(BuildPollInterval, ct);
+                IpcResponse pollResponse = await _backend.SendAsync(
+                    new IpcRequest(
+                        Guid.NewGuid().ToString("N"),
+                        IpcCommands.GetTemplateBuildProgress,
+                        Name: operationId),
+                    ct);
+
+                if (!pollResponse.Success)
+                {
+                    AppDiagnostics.Warning("Onboarding", $"GetTemplateBuildProgress failed for op='{operationId}': {pollResponse.ErrorMessage}");
+                    _showErrorDialog(pollResponse.ErrorMessage ?? Loc.Instance.CommonError);
+                    return;
+                }
+
+                if (pollResponse.TemplateBuildProgress is BuildProgressInfo progress)
+                {
+                    ApplyTemplateBuildProgress(progress);
+                    if (progress.IsCompleted)
+                    {
+                        await HandleTemplateBuildFinishedAsync(progress, fallbackTargetName, pollResponse.Template);
+                        return;
+                    }
+                }
+                else
+                {
+                    await _refreshStateAsync();
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (ReferenceEquals(_templateBuildPollCts, cts))
+            {
+                _templateBuildPollCts = null;
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    private async Task HandleTemplateBuildFinishedAsync(
+        BuildProgressInfo progress,
+        string fallbackTargetName,
+        SoftwareTemplateRecord? createdTemplate)
+    {
+        if (!string.IsNullOrWhiteSpace(progress.OperationId))
+        {
+            if (string.Equals(_handledTemplateBuildOperationId, progress.OperationId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _handledTemplateBuildOperationId = progress.OperationId;
+        }
+
+        _activeTemplateBuildOperationId = null;
+
+        bool isCanceled = string.Equals(progress.StageKey, "BuildStep.TemplateCanceled", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(progress.StageKey, "BuildStep.Canceled", StringComparison.OrdinalIgnoreCase);
+
+        if (isCanceled)
+        {
+            AppDiagnostics.Info("Onboarding", $"Onboarding template build op='{progress.OperationId}' canceled.");
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(progress.ErrorMessage))
+        {
+            AppDiagnostics.Error("Onboarding", $"Onboarding template build op='{progress.OperationId}' failed: {progress.ErrorMessage}");
+            _showErrorDialog(progress.ErrorMessage);
+            return;
+        }
+
+        AppDiagnostics.Debug("Onboarding", $"Onboarding template build op='{progress.OperationId}' completed.");
+        TemplateBuildProgressPercent = 100;
+        _customCreatedTemplateName = createdTemplate?.Name
+            ?? (!string.IsNullOrWhiteSpace(progress.TargetName) ? progress.TargetName : fallbackTargetName);
+        CurrentStep = OnboardingStep.Ready;
+        await _refreshStateAsync();
+        OnPropertyChanged(nameof(SummaryDefaultTemplateName));
+    }
+
+    private void ClearTemplateBuildProgress()
+    {
+        _lastTemplateBuildProgress = null;
+        TemplateBuildProgressPercent = 0;
+        TemplateBuildProgressStage = string.Empty;
+        TemplateBuildTargetName = string.Empty;
+        TemplateBuildSteps.Clear();
+        OnPropertyChanged(nameof(HasTemplateBuildSteps));
+        OnPropertyChanged(nameof(ShowTemplateBuildProgress));
+        OnPropertyChanged(nameof(TemplateBuildProgressTitle));
     }
 }

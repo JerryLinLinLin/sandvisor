@@ -33,7 +33,6 @@ internal static partial class RailProcessLauncher
     private const int WtsConnectStateInfoClass = 8;
     private const int WtsSessionDisconnected = 4;
     private const uint WtsCurrentSession = 0xFFFFFFFFu;
-    private const string RailExecLogFileName = "sandvisor-rail-exec.log";
     private const long MaxRailExecLogBytes = 256L * 1024;
     private const int TrimmedRailExecTailBytes = 64 * 1024;
 
@@ -59,7 +58,7 @@ internal static partial class RailProcessLauncher
             && string.IsNullOrWhiteSpace(options.FilePath))
         {
             await Console.Error
-                .WriteLineAsync("Sandvisor.GuestAgent --rail-exec requires --exe <path> or --file <path>.")
+                .WriteLineAsync("Required option --exe <path> or --file <path> is missing.")
                 .ConfigureAwait(false);
             return 2;
         }
@@ -145,7 +144,7 @@ internal static partial class RailProcessLauncher
                 if (Console.IsErrorRedirected)
                 {
                     await Console.Error
-                        .WriteLineAsync($"Sandvisor --rail-exec launch failed: {ex.Message}")
+                        .WriteLineAsync($"Process launch failed: {ex.Message}")
                         .ConfigureAwait(false);
                 }
 
@@ -580,11 +579,15 @@ internal static partial class RailProcessLauncher
         string summary,
         Exception? exception)
     {
+        // Avoid writing any diagnostic files inside the guest unless an explicit log path is configured.
+        if (string.IsNullOrWhiteSpace(options.DiagnosticLogPath))
+        {
+            return;
+        }
+
         try
         {
-            string logPath = string.IsNullOrWhiteSpace(options.DiagnosticLogPath)
-                ? Path.Combine(Path.GetTempPath(), RailExecLogFileName)
-                : options.DiagnosticLogPath;
+            string logPath = options.DiagnosticLogPath;
 
             string? parentDir = Path.GetDirectoryName(logPath);
             if (!string.IsNullOrWhiteSpace(parentDir))
@@ -675,7 +678,7 @@ internal static partial class RailProcessLauncher
 
             string header = string.Create(
                 CultureInfo.InvariantCulture,
-                $"[{DateTimeOffset.UtcNow:O}] [INF] Rolled sandvisor-rail-exec.log after exceeding {MaxRailExecLogBytes} bytes.{Environment.NewLine}");
+                $"[{DateTimeOffset.UtcNow:O}] [INF] Rolled diagnostic log after exceeding {MaxRailExecLogBytes} bytes.{Environment.NewLine}");
 
             using var writeStream = new FileStream(
                 logPath,

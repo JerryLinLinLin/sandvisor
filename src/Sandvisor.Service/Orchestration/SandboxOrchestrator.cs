@@ -36,6 +36,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly WarmStandbyPool _warmStandbyPool;
     private readonly GuestControlClient _guestControlClient;
     private readonly ActivityLogStore _activityLog = new();
+    private readonly TemplateProvisioningService _templateProvisioningService;
     private readonly BaseImageProvisioningService _provisioningService;
     private readonly SandboxRuntimeCoordinator _runtimeCoordinator;
     private readonly SandboxStorageCoordinator _storageCoordinator;
@@ -60,6 +61,56 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         ILogger<SandboxOrchestrator>? logger = null,
         bool ownsDependencies = false,
         Action<bool>? onDebugLogLevelChanged = null)
+        : this(
+            configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            vhdxManager,
+            baseImageBuilder,
+            warmStandbyPool,
+            logger,
+            ownsDependencies,
+            onDebugLogLevelChanged,
+            templateProvisioningHook: null)
+    {
+    }
+
+    internal SandboxOrchestrator(
+        SandvisorConfigStore configStore,
+        HcsComputeManager hcsComputeManager,
+        HcnNetworkManager hcnNetworkManager,
+        VhdxManager vhdxManager,
+        BaseImageBuilder baseImageBuilder,
+        WarmStandbyPool warmStandbyPool,
+        TemplateProvisioningHook templateProvisioningHook,
+        ILogger<SandboxOrchestrator>? logger = null,
+        bool ownsDependencies = false,
+        Action<bool>? onDebugLogLevelChanged = null)
+        : this(
+            configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            vhdxManager,
+            baseImageBuilder,
+            warmStandbyPool,
+            logger,
+            ownsDependencies,
+            onDebugLogLevelChanged,
+            templateProvisioningHook ?? throw new ArgumentNullException(nameof(templateProvisioningHook)))
+    {
+    }
+
+    private SandboxOrchestrator(
+        SandvisorConfigStore configStore,
+        HcsComputeManager hcsComputeManager,
+        HcnNetworkManager hcnNetworkManager,
+        VhdxManager vhdxManager,
+        BaseImageBuilder baseImageBuilder,
+        WarmStandbyPool warmStandbyPool,
+        ILogger<SandboxOrchestrator>? logger,
+        bool ownsDependencies,
+        Action<bool>? onDebugLogLevelChanged,
+        TemplateProvisioningHook? templateProvisioningHook)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(hcsComputeManager);
@@ -79,13 +130,22 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
 
         _guestControlClient = new GuestControlClient(_logger);
         _warmStandbyPool.AttachActivityLog(_activityLog);
-        _provisioningService = new BaseImageProvisioningService(
+        _templateProvisioningService = new TemplateProvisioningService(
             _configStore,
             _vhdxManager,
             baseImageBuilder,
             _hcsComputeManager,
-            _warmStandbyPool,
             _guestControlClient,
+            _logger,
+            _orchestratorCts.Token,
+            _activityLog,
+            templateProvisioningHook);
+        _provisioningService = new BaseImageProvisioningService(
+            _configStore,
+            _vhdxManager,
+            baseImageBuilder,
+            _templateProvisioningService,
+            _warmStandbyPool,
             _logger,
             _orchestratorCts.Token,
             _activityLog);
@@ -106,6 +166,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _warmStandbyPool,
             _guestControlClient,
             _runtimeCoordinator,
+            _templateProvisioningService,
             _activityLog,
             _logger);
         _telemetryCoordinator = new SandboxTelemetryCoordinator(
@@ -212,7 +273,11 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 "DELETEBASEIMAGE" =>
                     await _storageCoordinator.HandleDeleteBaseImageAsync(requestId, request.BaseImageId, cancellationToken).ConfigureAwait(false),
                 "CREATETEMPLATE" =>
-                    await _storageCoordinator.HandleCreateTemplateAsync(requestId, request.CreateTemplate, cancellationToken).ConfigureAwait(false),
+                    await _templateProvisioningService.HandleCreateTemplateAsync(requestId, request.CreateTemplate, cancellationToken).ConfigureAwait(false),
+                "GETTEMPLATEBUILDPROGRESS" =>
+                    await _templateProvisioningService.HandleGetTemplateBuildProgressAsync(requestId, cancellationToken).ConfigureAwait(false),
+                "CANCELTEMPLATEBUILD" =>
+                    await _templateProvisioningService.HandleCancelTemplateBuildAsync(requestId, cancellationToken).ConfigureAwait(false),
                 "CLONETEMPLATE" =>
                     await _storageCoordinator.HandleCloneTemplateAsync(requestId, request.TemplateId, request.Name, cancellationToken).ConfigureAwait(false),
                 "STARTTEMPLATEMAINTENANCE" =>
@@ -307,6 +372,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
 
         await _orchestratorCts.CancelAsync().ConfigureAwait(false);
         await _provisioningService.DisposeAsync().ConfigureAwait(false);
+        await _templateProvisioningService.DisposeAsync().ConfigureAwait(false);
         await _runtimeCoordinator.StopAllSessionsBestEffortAsync().ConfigureAwait(false);
         await _warmStandbyPool.DisposeAsync().ConfigureAwait(false);
         _telemetryCoordinator.Dispose();
@@ -341,6 +407,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         WarmStandbyStatus standby = await _warmStandbyPool.GetStatusAsync(cancellationToken).ConfigureAwait(false);
         IReadOnlyList<HostGpuDeviceInfo> hostGpus = GetCachedHostGpus();
         BuildProgressInfo? buildProgress = _provisioningService.GetLatestProgress();
+        BuildProgressInfo? templateBuildProgress = _templateProvisioningService.GetLatestProgress();
 
         return new IpcResponse(
             RequestId: requestId,
@@ -350,6 +417,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             StandbyStatus: standby,
             HostGpus: hostGpus,
             BuildProgress: buildProgress,
+            TemplateBuildProgress: templateBuildProgress,
             ActiveLaunchPhase: _runtimeCoordinator.CurrentLaunchPhase);
     }
 
@@ -759,7 +827,20 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             });
         }
 
-        return state with { BaseImages = redactedBaseImages };
+        List<SoftwareTemplateRecord> redactedTemplates = new(state.Templates.Count);
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            SoftwareTemplateRecord template = state.Templates[i];
+            redactedTemplates.Add(string.IsNullOrEmpty(template.ProtectedPasswordBase64)
+                ? template
+                : template with { ProtectedPasswordBase64 = RedactedSecretPlaceholder });
+        }
+
+        return state with
+        {
+            BaseImages = redactedBaseImages,
+            Templates = redactedTemplates,
+        };
     }
 
     private static string BuildActivityTimelineText(IReadOnlyList<ActivityLogEntry> entries)

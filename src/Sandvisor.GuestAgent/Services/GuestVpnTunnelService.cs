@@ -37,6 +37,8 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
     private readonly bool _enforceTunnelProcessPid;
     private readonly bool _launchTunnelBinary;
     private readonly string? _explicitRuntimeDirectory;
+    private readonly string? _defaultTunnelExecutablePath;
+    private readonly string _defaultAdapterName;
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
     private readonly Lock _muxStateLock = new();
     private readonly ConcurrentDictionary<long, Task> _activeClientTasks = new();
@@ -54,6 +56,8 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
     private ProcessTreeJobTracker? _tunnelJobTracker;
     private SafeKernelHandle? _tunnelProcessHandle;
     private string? _configFilePath;
+    private string? _activeTunnelExecutablePath;
+    private string _activeAdapterName = SandvisorConstants.GuestVpnAdapterName;
     private int _authorizedTunnelPid;
     private int _activeMtu;
     private long _nextClientId;
@@ -62,12 +66,26 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
 
     public GuestVpnTunnelService(
         KernelTelemetryCollector? telemetryCollector = null,
-        ILogger<GuestVpnTunnelService>? logger = null)
+        ILogger<GuestVpnTunnelService>? logger = null,
+        string? tunnelExecutablePath = null,
+        string? adapterName = null)
     {
         _telemetryCollector = telemetryCollector;
         _logger = logger;
         _enforceTunnelProcessPid = true;
         _launchTunnelBinary = true;
+        _defaultTunnelExecutablePath = string.IsNullOrWhiteSpace(tunnelExecutablePath)
+            ? null
+            : Path.GetFullPath(tunnelExecutablePath.Trim().Trim('"'));
+        _defaultAdapterName = string.IsNullOrWhiteSpace(adapterName)
+            ? SandvisorConstants.GuestVpnAdapterName
+            : adapterName.Trim();
+        _activeAdapterName = _defaultAdapterName;
+
+        if (!string.IsNullOrWhiteSpace(_defaultTunnelExecutablePath))
+        {
+            _telemetryCollector?.AddExcludedInfraProcessName(Path.GetFileName(_defaultTunnelExecutablePath));
+        }
     }
 
     public GuestVpnTunnelService(
@@ -78,7 +96,9 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
         bool enforceTunnelProcessPid = false,
         bool launchTunnelBinary = false,
         string? runtimeDirectory = null,
-        ILogger<GuestVpnTunnelService>? logger = null)
+        ILogger<GuestVpnTunnelService>? logger = null,
+        string? tunnelExecutablePath = null,
+        string? adapterName = null)
     {
         ArgumentNullException.ThrowIfNull(muxTcpListener);
 
@@ -89,6 +109,13 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
         _enforceTunnelProcessPid = enforceTunnelProcessPid;
         _launchTunnelBinary = launchTunnelBinary;
         _explicitRuntimeDirectory = string.IsNullOrWhiteSpace(runtimeDirectory) ? null : Path.GetFullPath(runtimeDirectory);
+        _defaultTunnelExecutablePath = string.IsNullOrWhiteSpace(tunnelExecutablePath)
+            ? null
+            : Path.GetFullPath(tunnelExecutablePath.Trim().Trim('"'));
+        _defaultAdapterName = string.IsNullOrWhiteSpace(adapterName)
+            ? SandvisorConstants.GuestVpnAdapterName
+            : adapterName.Trim();
+        _activeAdapterName = _defaultAdapterName;
         _logger = logger;
     }
 
@@ -99,7 +126,9 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
         bool enforceTunnelProcessPid = false,
         bool launchTunnelBinary = false,
         string? runtimeDirectory = null,
-        ILogger<GuestVpnTunnelService>? logger = null)
+        ILogger<GuestVpnTunnelService>? logger = null,
+        string? tunnelExecutablePath = null,
+        string? adapterName = null)
     {
         ArgumentNullException.ThrowIfNull(acceptMuxTransportAsync);
 
@@ -109,6 +138,13 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
         _enforceTunnelProcessPid = enforceTunnelProcessPid;
         _launchTunnelBinary = launchTunnelBinary;
         _explicitRuntimeDirectory = string.IsNullOrWhiteSpace(runtimeDirectory) ? null : Path.GetFullPath(runtimeDirectory);
+        _defaultTunnelExecutablePath = string.IsNullOrWhiteSpace(tunnelExecutablePath)
+            ? null
+            : Path.GetFullPath(tunnelExecutablePath.Trim().Trim('"'));
+        _defaultAdapterName = string.IsNullOrWhiteSpace(adapterName)
+            ? SandvisorConstants.GuestVpnAdapterName
+            : adapterName.Trim();
+        _activeAdapterName = _defaultAdapterName;
         _logger = logger;
     }
 
@@ -131,26 +167,45 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
 
     internal string? ActiveConfigPath => _configFilePath;
 
+    internal string ActiveAdapterName => _activeAdapterName;
+
+    internal string? ActiveTunnelExecutablePath => _activeTunnelExecutablePath;
+
     internal void SetAuthorizedTunnelPidForTesting(int? processId)
     {
         Volatile.Write(ref _authorizedTunnelPid, processId ?? 0);
     }
 
-    public async Task EnableAsync(
+    public Task EnableAsync(
         int mtu = SandvisorConstants.GuestVpnMtu,
+        CancellationToken cancellationToken = default) =>
+        EnableAsync(mtu, tunnelExecutablePath: null, adapterName: null, cancellationToken);
+
+    public async Task EnableAsync(
+        int mtu,
+        string? tunnelExecutablePath,
+        string? adapterName,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentOutOfRangeException.ThrowIfLessThan(mtu, 576);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(mtu, 9000);
 
+        string effectiveAdapterName = string.IsNullOrWhiteSpace(adapterName)
+            ? _defaultAdapterName
+            : adapterName.Trim();
+
         await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
+            (string? runtimeDir, string? resolvedTunnelExe) = ResolveAndValidateRuntimeBinary(tunnelExecutablePath);
+
             if (Volatile.Read(ref _active) != 0
                 && _activeMtu == mtu
+                && string.Equals(_activeAdapterName, effectiveAdapterName, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(_activeTunnelExecutablePath, resolvedTunnelExe, StringComparison.OrdinalIgnoreCase)
                 && (_socksAcceptLoopTask is not { IsCompleted: true })
                 && (!_launchTunnelBinary || IsTunnelProcessAlive()))
             {
@@ -161,8 +216,6 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
             {
                 await DisableCoreLockedAsync().ConfigureAwait(false);
             }
-
-            string? runtimeDir = ResolveAndValidateRuntimeDirectory();
 
             var sessionCts = new CancellationTokenSource();
             _sessionCts = sessionCts;
@@ -181,27 +234,32 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
                     () => AcceptSocksClientsLoopAsync(socksListener, localSocksPort, sessionToken),
                     CancellationToken.None);
 
-                string configPath = Path.Combine(Path.GetTempPath(), $"sandvisor-vpn-{Guid.NewGuid():N}.yml");
-                string yamlContent = BuildTunnelConfigYaml(mtu, localSocksPort);
+                string configToken = Guid.NewGuid().ToString("N")[..12];
+                string configPath = Path.Combine(Path.GetTempPath(), $"net{configToken}.tmp");
+                string yamlContent = BuildTunnelConfigYaml(effectiveAdapterName, mtu, localSocksPort);
                 await File.WriteAllTextAsync(configPath, yamlContent, s_utf8NoBom, cancellationToken)
                     .ConfigureAwait(false);
                 _configFilePath = configPath;
+                _activeAdapterName = effectiveAdapterName;
+                _activeTunnelExecutablePath = resolvedTunnelExe;
 
                 if (_launchTunnelBinary)
                 {
-                    if (string.IsNullOrWhiteSpace(runtimeDir))
+                    if (string.IsNullOrWhiteSpace(runtimeDir) || string.IsNullOrWhiteSpace(resolvedTunnelExe))
                     {
-                        throw new DirectoryNotFoundException("VPN runtime directory could not be resolved.");
+                        throw new DirectoryNotFoundException("VPN runtime binary path could not be resolved.");
                     }
 
-                    string tunnelExePath = Path.Combine(runtimeDir, SandvisorConstants.HevSocks5TunnelFileName);
-                    LaunchTunnelProcessLocked(tunnelExePath, configPath, runtimeDir);
+                    _telemetryCollector?.AddExcludedInfraProcessName(Path.GetFileName(resolvedTunnelExe));
+                    LaunchTunnelProcessLocked(resolvedTunnelExe, configPath, runtimeDir);
 
                     (int v4IfIndex, int? v6IfIndex) = await WaitForWintunAdapterAsync(
+                        effectiveAdapterName,
+                        resolvedTunnelExe,
                         s_adapterWaitTimeout,
                         cancellationToken).ConfigureAwait(false);
 
-                    await ConfigureGuestRoutesAndDnsAsync(v4IfIndex, v6IfIndex, cancellationToken)
+                    await ConfigureGuestRoutesAndDnsAsync(effectiveAdapterName, v4IfIndex, v6IfIndex, cancellationToken)
                         .ConfigureAwait(false);
                     TryFlushDnsCacheBestEffort();
                 }
@@ -283,49 +341,47 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
         }
     }
 
-    private string? ResolveAndValidateRuntimeDirectory()
+    private (string? RuntimeDirectory, string? TunnelExecutablePath) ResolveAndValidateRuntimeBinary(
+        string? overrideTunnelExecutablePath)
     {
-        bool requireBinaries = _launchTunnelBinary || !string.IsNullOrEmpty(_explicitRuntimeDirectory);
+        bool requireBinaries = _launchTunnelBinary
+            || !string.IsNullOrEmpty(_explicitRuntimeDirectory)
+            || !string.IsNullOrWhiteSpace(overrideTunnelExecutablePath);
         if (!requireBinaries)
         {
-            return null;
+            return (null, null);
+        }
+
+        string? explicitExe = !string.IsNullOrWhiteSpace(overrideTunnelExecutablePath)
+            ? Path.GetFullPath(overrideTunnelExecutablePath.Trim().Trim('"'))
+            : _defaultTunnelExecutablePath;
+
+        if (!string.IsNullOrWhiteSpace(explicitExe))
+        {
+            string? exeDir = Path.GetDirectoryName(explicitExe);
+            if (string.IsNullOrWhiteSpace(exeDir))
+            {
+                throw new DirectoryNotFoundException($"VPN runtime directory could not be determined for '{explicitExe}'.");
+            }
+
+            ValidateBinariesExist(exeDir, explicitExe);
+            return (exeDir, explicitExe);
         }
 
         if (!string.IsNullOrEmpty(_explicitRuntimeDirectory))
         {
-            ValidateBinariesExist(_explicitRuntimeDirectory);
-            return _explicitRuntimeDirectory;
+            string defaultExeInDir = Path.Combine(_explicitRuntimeDirectory, SandvisorConstants.HevSocks5TunnelFileName);
+            ValidateBinariesExist(_explicitRuntimeDirectory, defaultExeInDir);
+            return (_explicitRuntimeDirectory, defaultExeInDir);
         }
 
         string baseDir = AppContext.BaseDirectory;
-        if (HasAllRequiredBinaries(baseDir))
-        {
-            return baseDir;
-        }
-
-        string? installedDir = Path.GetDirectoryName(SandvisorConstants.GuestAgentInstalledPath);
-        if (!string.IsNullOrWhiteSpace(installedDir)
-            && !string.Equals(
-                Path.TrimEndingDirectorySeparator(baseDir),
-                Path.TrimEndingDirectorySeparator(installedDir),
-                StringComparison.OrdinalIgnoreCase)
-            && HasAllRequiredBinaries(installedDir))
-        {
-            return installedDir;
-        }
-
-        // Throw a clear FileNotFoundException identifying the missing binary in AppContext.BaseDirectory.
-        ValidateBinariesExist(baseDir);
-        return baseDir;
+        string baseDirExe = Path.Combine(baseDir, SandvisorConstants.HevSocks5TunnelFileName);
+        ValidateBinariesExist(baseDir, baseDirExe);
+        return (baseDir, baseDirExe);
     }
 
-    private static bool HasAllRequiredBinaries(string directory)
-    {
-        return File.Exists(Path.Combine(directory, SandvisorConstants.WintunDllFileName))
-            && File.Exists(Path.Combine(directory, SandvisorConstants.HevSocks5TunnelFileName));
-    }
-
-    private static void ValidateBinariesExist(string directory)
+    private static void ValidateBinariesExist(string directory, string tunnelExePath)
     {
         string wintunPath = Path.Combine(directory, SandvisorConstants.WintunDllFileName);
         if (!File.Exists(wintunPath))
@@ -335,22 +391,21 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
                 wintunPath);
         }
 
-        string tunnelExePath = Path.Combine(directory, SandvisorConstants.HevSocks5TunnelFileName);
         if (!File.Exists(tunnelExePath))
         {
             throw new FileNotFoundException(
-                $"Required VPN tunnel executable '{SandvisorConstants.HevSocks5TunnelFileName}' was not found in '{directory}'.",
+                $"Required VPN tunnel executable '{Path.GetFileName(tunnelExePath)}' was not found in '{directory}'.",
                 tunnelExePath);
         }
     }
 
-    private static string BuildTunnelConfigYaml(int mtu, int socksPort)
+    internal static string BuildTunnelConfigYaml(string adapterName, int mtu, int socksPort)
     {
         return string.Create(
             CultureInfo.InvariantCulture,
             $"""
             tunnel:
-              name: {SandvisorConstants.GuestVpnAdapterName}
+              name: {adapterName}
               mtu: {mtu}
               ipv4: {SandvisorConstants.GuestVpnIpv4Address}
               ipv6: '{SandvisorConstants.GuestVpnIpv6Address}'
@@ -505,6 +560,8 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
     }
 
     private async Task<(int Ipv4IfIndex, int? Ipv6IfIndex)> WaitForWintunAdapterAsync(
+        string adapterName,
+        string tunnelExePath,
         TimeSpan timeout,
         CancellationToken cancellationToken)
     {
@@ -521,10 +578,10 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
                 && exitCode != GuestSystemNative.StillActiveExitCode)
             {
                 throw new InvalidOperationException(
-                    $"'{SandvisorConstants.HevSocks5TunnelFileName}' exited unexpectedly with code {unchecked((int)exitCode)} before Wintun adapter '{SandvisorConstants.GuestVpnAdapterName}' initialized.");
+                    $"'{Path.GetFileName(tunnelExePath)}' exited unexpectedly with code {unchecked((int)exitCode)} before Wintun adapter '{adapterName}' initialized.");
             }
 
-            if (TryFindGuestVpnAdapter(out int v4IfIndex, out int? v6IfIndex))
+            if (TryFindGuestVpnAdapter(adapterName, out int v4IfIndex, out int? v6IfIndex))
             {
                 return (v4IfIndex, v6IfIndex);
             }
@@ -532,14 +589,14 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
             if (Stopwatch.GetElapsedTime(startedAt) >= timeout)
             {
                 throw new TimeoutException(
-                    $"Timed out after {timeout.TotalSeconds:F0}s waiting for Wintun adapter '{SandvisorConstants.GuestVpnAdapterName}' to come online.");
+                    $"Timed out after {timeout.TotalSeconds:F0}s waiting for Wintun adapter '{adapterName}' to come online.");
             }
 
             await Task.Delay(s_adapterPollInterval, cancellationToken).ConfigureAwait(false);
         }
     }
 
-    private static bool TryFindGuestVpnAdapter(out int ipv4IfIndex, out int? ipv6IfIndex)
+    private static bool TryFindGuestVpnAdapter(string adapterName, out int ipv4IfIndex, out int? ipv6IfIndex)
     {
         ipv4IfIndex = 0;
         ipv6IfIndex = null;
@@ -550,7 +607,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
             for (int i = 0; i < interfaces.Length; i++)
             {
                 NetworkInterface nic = interfaces[i];
-                if (!string.Equals(nic.Name, SandvisorConstants.GuestVpnAdapterName, StringComparison.OrdinalIgnoreCase)
+                if (!string.Equals(nic.Name, adapterName, StringComparison.OrdinalIgnoreCase)
                     || nic.OperationalStatus != OperationalStatus.Up)
                 {
                     continue;
@@ -604,6 +661,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
     }
 
     private async Task ConfigureGuestRoutesAndDnsAsync(
+        string adapterName,
         int ipv4IfIndex,
         int? ipv6IfIndex,
         CancellationToken cancellationToken)
@@ -643,7 +701,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
             if (setV4Exit != 0)
             {
                 throw new InvalidOperationException(
-                    $"Failed to configure IPv4 default route for '{SandvisorConstants.GuestVpnAdapterName}' (add exit={addV4Exit}: '{addV4Out} {addV4Err}'; set exit={setV4Exit}: '{setV4Out} {setV4Err}').");
+                    $"Failed to configure IPv4 default route for '{adapterName}' (add exit={addV4Exit}: '{addV4Out} {addV4Err}'; set exit={setV4Exit}: '{setV4Out} {setV4Err}').");
             }
         }
 
@@ -653,7 +711,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
                 "ipv4",
                 "set",
                 "dnsservers",
-                $"name={SandvisorConstants.GuestVpnAdapterName}",
+                $"name={adapterName}",
                 "static",
                 SandvisorConstants.GuestVpnGatewayIpv4,
                 "primary",
@@ -664,7 +722,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
         if (dnsV4Exit != 0)
         {
             throw new InvalidOperationException(
-                $"Failed to configure IPv4 DNS server for '{SandvisorConstants.GuestVpnAdapterName}' (exit={dnsV4Exit}: '{dnsV4Out} {dnsV4Err}').");
+                $"Failed to configure IPv4 DNS server for '{adapterName}' (exit={dnsV4Exit}: '{dnsV4Out} {dnsV4Err}').");
         }
 
         if (ipv6IfIndex is int v6If && v6If > 0)
@@ -714,7 +772,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
                     "ipv6",
                     "set",
                     "dnsservers",
-                    $"name={SandvisorConstants.GuestVpnAdapterName}",
+                    $"name={adapterName}",
                     "static",
                     SandvisorConstants.GuestVpnGatewayIpv6,
                     "primary",

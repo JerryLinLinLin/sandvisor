@@ -35,8 +35,6 @@ internal sealed partial class SandboxRuntimeCoordinator
         string ResourceKey,
         IReadOnlyList<string>? ResourceArgs);
 
-    private const string DefaultIncomingMountPoint = @"C:\SandvisorShares\Incoming";
-    private const string DefaultSingleCopyDirectory = @"C:\SandvisorIncoming";
     private const string PublicDesktopDropFolder = @"C:\Users\Public\Desktop";
     private const string PublicDownloadsDropFolder = @"C:\Users\Public\Downloads";
     private const string MaintenanceBorderAccentHex = "#FF9F0A";
@@ -337,6 +335,37 @@ internal sealed partial class SandboxRuntimeCoordinator
         return names;
     }
 
+    public IReadOnlyList<string> GetRunningDependentSessionNames(IReadOnlyCollection<string> templateIds)
+    {
+        ArgumentNullException.ThrowIfNull(templateIds);
+        if (templateIds.Count == 0)
+        {
+            return [];
+        }
+
+        HashSet<string> targetSet = templateIds as HashSet<string>
+            ?? new HashSet<string>(templateIds, StringComparer.OrdinalIgnoreCase);
+
+        var names = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (ActiveSandboxSession session in _runningSessions.Values)
+        {
+            bool matchesTemplate = !string.IsNullOrWhiteSpace(session.TemplateId)
+                && targetSet.Contains(session.TemplateId);
+            bool matchesMaintenance = session.IsTemplateMaintenance
+                && !string.IsNullOrWhiteSpace(session.MaintenanceTemplateId)
+                && targetSet.Contains(session.MaintenanceTemplateId);
+
+            if ((matchesTemplate || matchesMaintenance) && seen.Add(session.Name))
+            {
+                names.Add(session.Name);
+            }
+        }
+
+        return names;
+    }
+
     public IReadOnlyList<RunningSandboxInfo> GetRunningSandboxesSnapshot()
     {
         var results = new List<RunningSandboxInfo>(_runningSessions.Count);
@@ -429,6 +458,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                             "ServiceErr.TemplateBaseImageNotFound",
                             template.BaseImageId,
                             template.Name));
+                }
+
+                if (GuestEnvironmentCompatibility.IsTemplateOutdated(state, template))
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateOutdated", template.Name));
                 }
 
                 if (_runningSessions.TryGetValue(maintenanceSandboxId, out ActiveSandboxSession? existingMaint))
@@ -547,6 +584,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                     (ActiveSandboxSession session, GuestLaunchDescriptor launchDescriptor) = await BootNewSessionAsync(
                         profile: maintenanceProfile,
+                        template: template,
                         baseImage: baseImage,
                         targetPaths: maintenanceTargets,
                         arguments: null,
@@ -834,14 +872,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                             ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", profile.TemplateId));
                     }
 
-                    if (IsTemplateInMaintenance(template.Id))
-                    {
-                        return new IpcResponse(
-                            requestId,
-                            Success: false,
-                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name));
-                    }
-
                     BaseImageRecord? baseImage = FindBaseImage(state, template.BaseImageId);
                     if (baseImage is null)
                     {
@@ -849,6 +879,22 @@ internal sealed partial class SandboxRuntimeCoordinator
                             requestId,
                             Success: false,
                             ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", template.BaseImageId));
+                    }
+
+                    if (GuestEnvironmentCompatibility.IsSandboxOutdated(state, profile))
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", profile.Name));
+                    }
+
+                    if (IsTemplateInMaintenance(template.Id))
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name));
                     }
 
                     if (runningSession is not null)
@@ -884,6 +930,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                     (ActiveSandboxSession restartedSession, GuestLaunchDescriptor launchDescriptor) = await BootNewSessionAsync(
                         profile: profile,
+                        template: template,
                         baseImage: baseImage,
                         targetPaths: [],
                         arguments: null,
@@ -966,13 +1013,22 @@ internal sealed partial class SandboxRuntimeCoordinator
                     ErrorMessage: SandvisorLocalizer.Get("ServiceErr.SandboxPersistentOnly"));
             }
 
-            SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+            SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            SandboxProfile? profile = FindSandbox(state, trimmedId);
             if (profile is null)
             {
                 return new IpcResponse(
                     requestId,
                     Success: false,
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+            }
+
+            if (GuestEnvironmentCompatibility.IsSandboxOutdated(state, profile))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", profile.Name));
             }
 
             if (profile.LifecycleMode != LifecycleMode.Persistent)
@@ -1060,11 +1116,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                     },
                     cancellationToken).ConfigureAwait(false);
 
-                SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
                 return new IpcResponse(
                     RequestId: requestId,
                     Success: true,
-                    State: state,
+                    State: updatedState,
                     Sandbox: updatedProfile);
             }
             catch (Exception ex)
@@ -1422,6 +1478,17 @@ internal sealed partial class SandboxRuntimeCoordinator
             {
                 if (_runningSessions.TryGetValue(targetSandboxId, out ActiveSandboxSession? existingSession))
                 {
+                    SandvisorStateDocument fastState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                    SandboxProfile? fastPersisted = FindSandbox(fastState, targetSandboxId);
+                    if (fastPersisted is not null
+                        && GuestEnvironmentCompatibility.IsSandboxOutdated(fastState, fastPersisted))
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", fastPersisted.Name));
+                    }
+
                     RunningSandboxInfo reused = await LaunchInsideExistingSessionAsync(
                         existingSession,
                         normalizedTargetPaths,
@@ -1511,14 +1578,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                             ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", persisted.TemplateId));
                     }
 
-                    if (IsTemplateInMaintenance(template.Id))
-                    {
-                        return new IpcResponse(
-                            requestId,
-                            Success: false,
-                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name));
-                    }
-
                     BaseImageRecord? baseImage = FindBaseImage(state, template.BaseImageId);
                     if (baseImage is null)
                     {
@@ -1526,6 +1585,22 @@ internal sealed partial class SandboxRuntimeCoordinator
                             requestId,
                             Success: false,
                             ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", template.BaseImageId));
+                    }
+
+                    if (GuestEnvironmentCompatibility.IsSandboxOutdated(state, persisted))
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", persisted.Name));
+                    }
+
+                    if (IsTemplateInMaintenance(template.Id))
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name));
                     }
 
                     if (string.IsNullOrWhiteSpace(persisted.ActiveVhdxPath) || !File.Exists(persisted.ActiveVhdxPath))
@@ -1566,6 +1641,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     return await BootNewSessionWithActivityAsync(
                         requestId: requestId,
                         effectiveProfile: effectiveProfile,
+                        template: template,
                         baseImage: baseImage,
                         normalizedTargetPaths: normalizedTargetPaths,
                         arguments: launchRequest.Arguments,
@@ -1603,6 +1679,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         CancellationToken cancellationToken)
     {
         SandboxProfile? effectiveProfile = null;
+        SoftwareTemplateRecord? resolvedTemplate = null;
         BaseImageRecord? baseImage = null;
         string? guestDropFolder = null;
         ActiveVmHandle? claimedStandby = null;
@@ -1617,10 +1694,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                 SoftwareTemplateRecord? peekTemplate = ResolveTemplate(peekState, launchRequest.TemplateId);
                 if (peekTemplate is null)
                 {
+                    string errorMessage = !string.IsNullOrWhiteSpace(launchRequest.TemplateId)
+                        ? SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", launchRequest.TemplateId)
+                        : SandvisorLocalizer.Get("ServiceErr.NoCompatibleTemplate");
                     return new IpcResponse(
                         requestId,
                         Success: false,
-                        ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoSealedTemplate"));
+                        ErrorMessage: errorMessage);
                 }
 
                 SemaphoreSlim templateLock = GetTemplateLock(peekTemplate.Id);
@@ -1632,6 +1712,24 @@ internal sealed partial class SandboxRuntimeCoordinator
                     if (template is null)
                     {
                         continue;
+                    }
+
+                    resolvedTemplate = template;
+                    baseImage = FindBaseImage(state, template.BaseImageId);
+                    if (baseImage is null)
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", template.BaseImageId));
+                    }
+
+                    if (GuestEnvironmentCompatibility.IsTemplateOutdated(state, template))
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateOutdated", template.Name));
                     }
 
                     if (IsTemplateInMaintenance(template.Id))
@@ -1648,15 +1746,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                             requestId,
                             Success: false,
                             ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFinalized", template.Name));
-                    }
-
-                    baseImage = FindBaseImage(state, template.BaseImageId);
-                    if (baseImage is null)
-                    {
-                        return new IpcResponse(
-                            requestId,
-                            Success: false,
-                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", template.BaseImageId));
                     }
 
                     guestDropFolder = ResolveGuestDropFolder(state.Settings.DefaultDropLocation);
@@ -1764,17 +1853,21 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
             }
 
-            if (effectiveProfile is null || baseImage is null || guestDropFolder is null)
+            if (effectiveProfile is null || resolvedTemplate is null || baseImage is null || guestDropFolder is null)
             {
+                string errorMessage = !string.IsNullOrWhiteSpace(launchRequest.TemplateId)
+                    ? SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", launchRequest.TemplateId)
+                    : SandvisorLocalizer.Get("ServiceErr.NoCompatibleTemplate");
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoSealedTemplate"));
+                    ErrorMessage: errorMessage);
             }
 
             return await BootNewSessionWithActivityAsync(
                 requestId: requestId,
                 effectiveProfile: effectiveProfile,
+                template: resolvedTemplate,
                 baseImage: baseImage,
                 normalizedTargetPaths: normalizedTargetPaths,
                 arguments: launchRequest.Arguments,
@@ -1793,6 +1886,7 @@ internal sealed partial class SandboxRuntimeCoordinator
     private async Task<IpcResponse> BootNewSessionWithActivityAsync(
         string requestId,
         SandboxProfile effectiveProfile,
+        SoftwareTemplateRecord template,
         BaseImageRecord baseImage,
         IReadOnlyList<string> normalizedTargetPaths,
         string? arguments,
@@ -1835,6 +1929,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         {
             (ActiveSandboxSession launchedSession, GuestLaunchDescriptor launchDescriptor) = await BootNewSessionAsync(
                 profile: effectiveProfile,
+                template: template,
                 baseImage: baseImage,
                 targetPaths: normalizedTargetPaths,
                 arguments: arguments,
@@ -1888,6 +1983,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     private async Task<(ActiveSandboxSession Session, GuestLaunchDescriptor LaunchDescriptor)> BootNewSessionAsync(
         SandboxProfile profile,
+        SoftwareTemplateRecord template,
         BaseImageRecord baseImage,
         IReadOnlyList<string> targetPaths,
         string? arguments,
@@ -2210,10 +2306,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                 guestAgentReached = true;
             }
 
-            // Auto-upgrade legacy GuestAgent binaries over HvSocket before mounting Plan 9 shares.
+            // Auto-upgrade older GuestAgent binaries over HvSocket before mounting Plan 9 shares.
             bool guestAgentUpToDate = await _guestControlClient
                 .TryEnsureGuestAgentUpToDateAsync(
                     vmGuid,
+                    template,
                     baseImage,
                     _activityLog,
                     profile.Id,
@@ -2242,7 +2339,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     profile.Id,
                     diagnosticTrace: string.Create(
                         CultureInfo.InvariantCulture,
-                        $"sandboxId={profile.Id}\nruntimeVmId={vmGuid:D}\nbaseImageId={baseImage.Id}\nexpectedVersion={GuestControlClient.ExpectedGuestAgentVersion}"));
+                        $"sandboxId={profile.Id}\nruntimeVmId={vmGuid:D}\ntemplateId={template.Id}\nbaseImageId={baseImage.Id}\nexpectedVersion={GuestControlClient.ExpectedGuestAgentVersion}"));
             }
 
             // P0-3: Mount GPU-PV HostDriverStore Plan 9 shares inside guest before user apps start (Cold Boot only;
@@ -2333,7 +2430,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             if (profile.Network.Mode == NetworkIsolationMode.VpnTunnel)
             {
                 await _guestControlClient
-                    .EnsureVpnRuntimeDeployedAsync(vmGuid, cancellationToken)
+                    .EnsureVpnRuntimeDeployedAsync(vmGuid, template, baseImage, cancellationToken)
                     .ConfigureAwait(false);
 
                 _ = await _guestControlClient
@@ -2341,6 +2438,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                         vmGuid,
                         enabled: true,
                         SandvisorConstants.GuestVpnMtu,
+                        template,
+                        baseImage,
                         cancellationToken)
                     .ConfigureAwait(false);
 
@@ -2355,7 +2454,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             // P0-1: Interactive GUI apps are NOT spawned in Session 0!
             // Instead, return LaunchCommand on RunningSandboxInfo so Sandvisor.App launches them
             // inside the interactive RDP RAIL session via ITSRemoteProgram3.ServerStartProgram ->
-            // Sandvisor.GuestAgent.exe --rail-exec ...
+            // <randomized guest agent> --rail-exec ...
             bool hasPlan9Device = fromStandby
                 || plannedMounts.Count > 0
                 || gpuDriverStoreShares.Count > 0;
@@ -2379,8 +2478,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 networkEndpoint: endpoint,
                 effectiveNetwork: profile.Network,
                 borderAccentHex: profile.BorderAccentHex,
-                guestUsername: baseImage.GuestUsername,
-                protectedPasswordBase64: baseImage.ProtectedPasswordBase64,
+                guestUsername: BaseImageBuilder.ResolveGuestUsername(template, baseImage),
+                protectedPasswordBase64: BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage),
                 ownerSid: caller.Sid,
                 isTemplateMaintenance: isTemplateMaintenance,
                 maintenanceTemplateId: maintenanceTemplateId,
@@ -2393,10 +2492,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                     : SandboxInstanceState.Running,
                 startedAtUtc: DateTimeOffset.UtcNow,
                 initialLaunchCommand: launchDescriptor,
-                guestAgentExecutablePath: baseImage.GuestAgentExecutablePath,
+                guestAgentExecutablePath: BaseImageBuilder.ResolveGuestAgentExecutablePath(template, baseImage),
                 hasGpuPv: hasGpuPv,
                 initialTelemetryEnabled: initialTelemetryEnabled,
-                vpnTunnelBridge: vpnTunnelBridge);
+                vpnTunnelBridge: vpnTunnelBridge,
+                guestRailTrackerPipeName: BaseImageBuilder.ResolveGuestRailTrackerPipeName(template, baseImage),
+                baseImage: baseImage,
+                template: template);
 
             if (!_runningSessions.TryAdd(profile.Id, session))
             {
@@ -2413,18 +2515,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             for (int i = 0; i < plannedCopies.Count; i++)
             {
-                string destinationPath = plannedCopies[i].GuestDestinationPath;
-                session.RecordDeliveredDropPath(destinationPath);
-
-                string? destinationDirectory = Path.GetDirectoryName(destinationPath);
-                if (!string.IsNullOrWhiteSpace(destinationDirectory)
-                    && string.Equals(
-                        Path.TrimEndingDirectorySeparator(destinationDirectory),
-                        DefaultSingleCopyDirectory,
-                        StringComparison.OrdinalIgnoreCase))
-                {
-                    session.RecordDeliveredIncomingFileName(Path.GetFileName(destinationPath));
-                }
+                session.RecordDeliveredDropPath(plannedCopies[i].GuestDestinationPath);
             }
 
             session.WatcherTask = Task.Run(() => WatchSessionLifecycleAsync(session), CancellationToken.None);
@@ -2533,13 +2624,25 @@ internal sealed partial class SandboxRuntimeCoordinator
             GuestLaunchDescriptor launchDescriptor;
             if (targetPaths.Count == 1)
             {
+                SandvisorGlobalSettings settings = await _configStore
+                    .GetSettingsAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                string guestDropFolder = ResolveGuestDropFolder(settings.DefaultDropLocation);
+                HashSet<string> usedEntryNames = CreateSeededDropEntryNames(
+                    session.GetOccupiedGuestMountPointsSnapshot(),
+                    session.GetDeliveredDropPathsSnapshot(),
+                    guestDropFolder);
+
                 string targetPath = targetPaths[0];
                 bool isDirectory = Directory.Exists(targetPath);
 
                 if (!isDirectory)
                 {
-                    string uniqueFileName = session.AllocateUniqueIncomingFileName(Path.GetFileName(targetPath));
-                    string destination = Path.Combine(DefaultSingleCopyDirectory, uniqueFileName);
+                    string uniqueFileName = AllocateUniqueDropEntryName(
+                        targetPath,
+                        isDirectory: false,
+                        usedEntryNames);
+                    string destination = Path.Combine(guestDropFolder, uniqueFileName);
                     Interlocked.Increment(ref _activeCopyCount);
                     try
                     {
@@ -2554,25 +2657,28 @@ internal sealed partial class SandboxRuntimeCoordinator
                         Interlocked.Decrement(ref _activeCopyCount);
                     }
 
+                    session.RecordDeliveredDropPath(destination);
                     TryAddWatchPath(newWatchPaths, seenWatchPaths, destination);
 
                     launchDescriptor = BuildGuestLaunchDescriptor(
                         targetPath,
                         isDirectory: false,
-                        DefaultSingleCopyDirectory,
+                        guestDropFolder,
                         arguments,
                         guestFileNameOverride: uniqueFileName);
                 }
                 else if (session.HasPlan9Device)
                 {
+                    string uniqueFolderName = AllocateUniqueDropEntryName(
+                        targetPath,
+                        isDirectory: true,
+                        usedEntryNames);
+                    string mountPoint = Path.Combine(guestDropFolder, uniqueFolderName);
                     int mountIndex = session.AllocateDynamicMountIndex();
                     string accessName = string.Create(CultureInfo.InvariantCulture, $"Incoming{mountIndex}");
-                    string mountPoint = string.Create(
-                        CultureInfo.InvariantCulture,
-                        $@"{SandvisorConstants.DefaultGuestSharesRoot}\Incoming{mountIndex}");
 
                     var share = new HcsPlan9Share(
-                        Name: $"target-{Guid.NewGuid().ToString("N")[..8]}",
+                        Name: $"incoming-{Guid.NewGuid().ToString("N")[..8]}",
                         AccessName: accessName,
                         Path: targetPath,
                         Port: SandvisorConstants.Plan9Port,
@@ -3259,6 +3365,14 @@ internal sealed partial class SandboxRuntimeCoordinator
             return CreateDefaultExplorerLaunchDescriptor();
         }
 
+        string effectiveDropFolder = string.IsNullOrWhiteSpace(guestDropFolder)
+            ? PublicDesktopDropFolder
+            : guestDropFolder.Trim();
+        HashSet<string> usedEntryNames = CreateSeededDropEntryNames(
+            plannedMounts,
+            plannedCopies,
+            effectiveDropFolder);
+
         if (targetPaths.Count == 1)
         {
             string targetPath = targetPaths[0];
@@ -3266,10 +3380,18 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             if (!isDirectory)
             {
-                string fileName = Path.GetFileName(targetPath);
-                string guestDestination = Path.Combine(DefaultSingleCopyDirectory, fileName);
+                string uniqueFileName = AllocateUniqueDropEntryName(
+                    targetPath,
+                    isDirectory: false,
+                    usedEntryNames);
+                string guestDestination = Path.Combine(effectiveDropFolder, uniqueFileName);
                 plannedCopies.Add(new PlannedSingleCopyFile(targetPath, guestDestination));
-                return BuildGuestLaunchDescriptor(targetPath, isDirectory: false, DefaultSingleCopyDirectory, arguments);
+                return BuildGuestLaunchDescriptor(
+                    targetPath,
+                    isDirectory: false,
+                    effectiveDropFolder,
+                    arguments,
+                    guestFileNameOverride: uniqueFileName);
             }
 
             if (restoringSavedState)
@@ -3278,8 +3400,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                     SandvisorLocalizer.Get("ServiceErr.SandboxCannotRestoreDirectory"));
             }
 
+            string uniqueFolderName = AllocateUniqueDropEntryName(
+                targetPath,
+                isDirectory: true,
+                usedEntryNames);
+            string guestMountPoint = Path.Combine(effectiveDropFolder, uniqueFolderName);
+
             var incomingShare = new HcsPlan9Share(
-                Name: "sandvisor-incoming",
+                Name: "incoming",
                 AccessName: "Incoming",
                 Path: targetPath,
                 Port: SandvisorConstants.Plan9Port,
@@ -3288,15 +3416,14 @@ internal sealed partial class SandboxRuntimeCoordinator
             plannedMounts.Add(new PlannedShareMount(
                 RuleId: null,
                 Share: incomingShare,
-                GuestMountPoint: DefaultIncomingMountPoint,
+                GuestMountPoint: guestMountPoint,
                 ReadOnly: true,
                 AddAtRuntime: fromStandby,
                 IsExtraShare: true));
 
-            return BuildGuestLaunchDescriptor(targetPath, isDirectory: true, DefaultIncomingMountPoint, arguments);
+            return BuildGuestLaunchDescriptor(targetPath, isDirectory: true, guestMountPoint, arguments);
         }
 
-        HashSet<string> usedEntryNames = new(StringComparer.OrdinalIgnoreCase);
         int batchShareIndex = 0;
 
         for (int i = 0; i < targetPaths.Count; i++)
@@ -3316,11 +3443,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                     targetPath,
                     isDirectory: true,
                     usedEntryNames);
-                string guestMountPoint = Path.Combine(guestDropFolder, uniqueFolderName);
+                string guestMountPoint = Path.Combine(effectiveDropFolder, uniqueFolderName);
                 batchShareIndex++;
 
                 var batchShare = new HcsPlan9Share(
-                    Name: string.Create(CultureInfo.InvariantCulture, $"sandvisor-drop-{batchShareIndex}"),
+                    Name: string.Create(CultureInfo.InvariantCulture, $"drop-{batchShareIndex}"),
                     AccessName: string.Create(CultureInfo.InvariantCulture, $"DropDir{batchShareIndex}"),
                     Path: targetPath,
                     Port: SandvisorConstants.Plan9Port,
@@ -3340,12 +3467,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                     targetPath,
                     isDirectory: false,
                     usedEntryNames);
-                string guestDestination = Path.Combine(guestDropFolder, uniqueFileName);
+                string guestDestination = Path.Combine(effectiveDropFolder, uniqueFileName);
                 plannedCopies.Add(new PlannedSingleCopyFile(targetPath, guestDestination));
             }
         }
 
-        return CreateFolderExplorerLaunchDescriptor(guestDropFolder);
+        return CreateFolderExplorerLaunchDescriptor(effectiveDropFolder);
     }
 
     internal static string? EvaluateVpnAvailabilityWarning(
@@ -3717,9 +3844,9 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     internal static string ResolveGuestDropFolder(string? defaultDropLocation)
     {
-        return string.Equals(defaultDropLocation?.Trim(), "desktop", StringComparison.OrdinalIgnoreCase)
-            ? PublicDesktopDropFolder
-            : PublicDownloadsDropFolder;
+        return string.Equals(defaultDropLocation?.Trim(), "downloads", StringComparison.OrdinalIgnoreCase)
+            ? PublicDownloadsDropFolder
+            : PublicDesktopDropFolder;
     }
 
     internal static string AllocateUniqueDropEntryName(
@@ -3821,6 +3948,27 @@ internal sealed partial class SandboxRuntimeCoordinator
     }
 
     private static HashSet<string> CreateSeededDropEntryNames(
+        List<PlannedShareMount> plannedMounts,
+        List<PlannedSingleCopyFile> plannedCopies,
+        string guestDropFolder)
+    {
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string normalizedDropFolder = Path.TrimEndingDirectorySeparator(guestDropFolder.Trim());
+
+        for (int i = 0; i < plannedMounts.Count; i++)
+        {
+            TryAddMatchingLeafName(plannedMounts[i].GuestMountPoint, normalizedDropFolder, used);
+        }
+
+        for (int i = 0; i < plannedCopies.Count; i++)
+        {
+            TryAddMatchingLeafName(plannedCopies[i].GuestDestinationPath, normalizedDropFolder, used);
+        }
+
+        return used;
+    }
+
+    private static HashSet<string> CreateSeededDropEntryNames(
         IReadOnlyList<string> occupiedMountPoints,
         IReadOnlyList<string> deliveredDropPaths,
         string guestDropFolder)
@@ -3841,19 +3989,32 @@ internal sealed partial class SandboxRuntimeCoordinator
     {
         for (int i = 0; i < guestPaths.Count; i++)
         {
-            string entryPath = Path.TrimEndingDirectorySeparator(guestPaths[i].Trim());
-            string? parentDir = Path.GetDirectoryName(entryPath);
-            if (!string.IsNullOrWhiteSpace(parentDir)
-                && string.Equals(
-                    Path.TrimEndingDirectorySeparator(parentDir),
-                    normalizedDropFolder,
-                    StringComparison.OrdinalIgnoreCase))
+            TryAddMatchingLeafName(guestPaths[i], normalizedDropFolder, used);
+        }
+    }
+
+    private static void TryAddMatchingLeafName(
+        string guestPath,
+        string normalizedDropFolder,
+        HashSet<string> used)
+    {
+        if (string.IsNullOrWhiteSpace(guestPath))
+        {
+            return;
+        }
+
+        string entryPath = Path.TrimEndingDirectorySeparator(guestPath.Trim());
+        string? parentDir = Path.GetDirectoryName(entryPath);
+        if (!string.IsNullOrWhiteSpace(parentDir)
+            && string.Equals(
+                Path.TrimEndingDirectorySeparator(parentDir),
+                normalizedDropFolder,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            string leaf = Path.GetFileName(entryPath);
+            if (!string.IsNullOrWhiteSpace(leaf))
             {
-                string leaf = Path.GetFileName(entryPath);
-                if (!string.IsNullOrWhiteSpace(leaf))
-                {
-                    used.Add(leaf);
-                }
+                used.Add(leaf);
             }
         }
     }
@@ -3904,7 +4065,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         List<PlannedSingleCopyFile> plannedCopies)
     {
         string destinationBase = string.IsNullOrWhiteSpace(rule.GuestMountPath)
-            ? DefaultSingleCopyDirectory
+            ? PublicDesktopDropFolder
             : rule.GuestMountPath;
 
         if (File.Exists(rule.HostPath))
@@ -4002,24 +4163,28 @@ internal sealed partial class SandboxRuntimeCoordinator
             return FindTemplate(state, requestedTemplateId);
         }
 
+        IReadOnlyList<SoftwareTemplateRecord> compatibleSealed =
+            GuestEnvironmentCompatibility.GetCompatibleSealedTemplates(state);
+        if (compatibleSealed.Count == 0)
+        {
+            return null;
+        }
+
         if (!string.IsNullOrWhiteSpace(state.Settings.DefaultTemplateId))
         {
-            SoftwareTemplateRecord? defaultTemplate = FindTemplate(state, state.Settings.DefaultTemplateId);
-            if (defaultTemplate is not null && defaultTemplate.IsSealedReadOnly)
+            for (int i = 0; i < compatibleSealed.Count; i++)
             {
-                return defaultTemplate;
+                if (string.Equals(
+                    compatibleSealed[i].Id,
+                    state.Settings.DefaultTemplateId,
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    return compatibleSealed[i];
+                }
             }
         }
 
-        for (int i = 0; i < state.Templates.Count; i++)
-        {
-            if (state.Templates[i].IsSealedReadOnly)
-            {
-                return state.Templates[i];
-            }
-        }
-
-        return null;
+        return compatibleSealed[0];
     }
 
     private static SandboxProfile? FindSandbox(SandvisorStateDocument state, string sandboxId)

@@ -52,9 +52,20 @@ public sealed partial class ReadOnlyVhdxVolumeMount : IDisposable
 
     public int DiskNumber { get; }
 
-    public static async Task<ReadOnlyVhdxVolumeMount> AttachAsync(
+    public static Task<ReadOnlyVhdxVolumeMount> AttachAsync(
         string vhdxPath,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        AttachInternalAsync(vhdxPath, readOnly: true, cancellationToken);
+
+    public static Task<ReadOnlyVhdxVolumeMount> AttachReadWriteAsync(
+        string vhdxPath,
+        CancellationToken cancellationToken = default) =>
+        AttachInternalAsync(vhdxPath, readOnly: false, cancellationToken);
+
+    private static async Task<ReadOnlyVhdxVolumeMount> AttachInternalAsync(
+        string vhdxPath,
+        bool readOnly,
+        CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(vhdxPath);
 
@@ -66,18 +77,19 @@ public sealed partial class ReadOnlyVhdxVolumeMount : IDisposable
 
         SafeVirtualDiskHandle handle = VirtDisk.OpenVhdx(
             fullPath,
-            readOnly: true,
+            readOnly: readOnly,
             getInfoOnly: false,
             VirtDisk.OPEN_VIRTUAL_DISK_FLAG.OPEN_VIRTUAL_DISK_FLAG_NONE);
 
         bool attached = false;
         try
         {
-            VirtDisk.Attach(
-                handle,
-                VirtDisk.ATTACH_VIRTUAL_DISK_FLAG.ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY
-                    | VirtDisk.ATTACH_VIRTUAL_DISK_FLAG.ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER,
-                fullPath);
+            VirtDisk.ATTACH_VIRTUAL_DISK_FLAG flags = readOnly
+                ? VirtDisk.ATTACH_VIRTUAL_DISK_FLAG.ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY
+                    | VirtDisk.ATTACH_VIRTUAL_DISK_FLAG.ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER
+                : VirtDisk.ATTACH_VIRTUAL_DISK_FLAG.ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER;
+
+            VirtDisk.Attach(handle, flags, fullPath);
             attached = true;
 
             string physicalPath = VirtDisk.GetPhysicalPath(handle, fullPath);

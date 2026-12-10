@@ -1,4 +1,3 @@
-using System.Globalization;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
@@ -20,7 +19,6 @@ internal sealed class ActiveSandboxSession
     private readonly List<HcsPlan9Share> _extraPlan9Shares = [];
     private readonly List<ActivePlan9Mount> _profilePlan9Mounts = [];
     private readonly HashSet<string> _occupiedGuestMountPoints = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _deliveredIncomingFileNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _deliveredDropPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly bool _canSaveVmState;
 
@@ -64,7 +62,10 @@ internal sealed class ActiveSandboxSession
         string? guestAgentExecutablePath = null,
         bool hasGpuPv = false,
         bool initialTelemetryEnabled = true,
-        HostVpnTunnelBridge? vpnTunnelBridge = null)
+        HostVpnTunnelBridge? vpnTunnelBridge = null,
+        string? guestRailTrackerPipeName = null,
+        BaseImageRecord? baseImage = null,
+        SoftwareTemplateRecord? template = null)
     {
         SandboxId = sandboxId;
         ComputeSystemId = computeSystemId;
@@ -93,6 +94,9 @@ internal sealed class ActiveSandboxSession
         StartedAtUtc = startedAtUtc;
         _lastLaunchCommand = initialLaunchCommand;
         GuestAgentExecutablePath = guestAgentExecutablePath;
+        GuestRailTrackerPipeName = guestRailTrackerPipeName;
+        BaseImage = baseImage;
+        Template = template;
         WatcherCts = new CancellationTokenSource();
         SessionLock = new SemaphoreSlim(1, 1);
 
@@ -142,6 +146,12 @@ internal sealed class ActiveSandboxSession
     public string ProtectedPasswordBase64 { get; }
 
     public string? GuestAgentExecutablePath { get; }
+
+    public string? GuestRailTrackerPipeName { get; }
+
+    public BaseImageRecord? BaseImage { get; }
+
+    public SoftwareTemplateRecord? Template { get; }
 
     public string OwnerSid { get; }
 
@@ -400,59 +410,6 @@ internal sealed class ActiveSandboxSession
         }
     }
 
-    public void RecordDeliveredIncomingFileName(string fileName)
-    {
-        if (string.IsNullOrWhiteSpace(fileName))
-        {
-            return;
-        }
-
-        string leaf = Path.GetFileName(fileName.Trim());
-        if (string.IsNullOrWhiteSpace(leaf))
-        {
-            return;
-        }
-
-        lock (_stateLock)
-        {
-            _deliveredIncomingFileNames.Add(leaf);
-        }
-    }
-
-    public string AllocateUniqueIncomingFileName(string fileName)
-    {
-        string leaf = Path.GetFileName(fileName?.Trim() ?? string.Empty);
-        if (string.IsNullOrWhiteSpace(leaf))
-        {
-            leaf = "File";
-        }
-
-        lock (_stateLock)
-        {
-            if (_deliveredIncomingFileNames.Add(leaf))
-            {
-                return leaf;
-            }
-
-            string stem = Path.GetFileNameWithoutExtension(leaf);
-            string extension = Path.GetExtension(leaf);
-            if (string.IsNullOrEmpty(stem))
-            {
-                stem = leaf;
-                extension = string.Empty;
-            }
-
-            for (int suffix = 2; ; suffix++)
-            {
-                string candidate = string.Create(CultureInfo.InvariantCulture, $"{stem} ({suffix}){extension}");
-                if (_deliveredIncomingFileNames.Add(candidate))
-                {
-                    return candidate;
-                }
-            }
-        }
-    }
-
     public void RecordDeliveredDropPath(string guestPath)
     {
         if (string.IsNullOrWhiteSpace(guestPath))
@@ -513,7 +470,8 @@ internal sealed class ActiveSandboxSession
                 HasPlan9Device: HasPlan9Device,
                 IsTelemetryEnabled: IsTelemetryEnabled,
                 EffectiveNetwork: _effectiveNetwork,
-                ActiveSharedFolders: activeSharedFolders);
+                ActiveSharedFolders: activeSharedFolders,
+                GuestRailTrackerPipeName: GuestRailTrackerPipeName);
         }
     }
 }

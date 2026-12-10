@@ -6,7 +6,7 @@ namespace Sandvisor.Core.Protocols;
 
 public sealed class SandvisorConfigStore : IDisposable
 {
-    public const int CurrentSchemaVersion = 1;
+    public const int CurrentSchemaVersion = 2;
     public const string StateFileName = "state.json";
     public const string BaseImagesDirectoryName = "base-images";
     public const string TemplatesDirectoryName = "templates";
@@ -737,7 +737,7 @@ public sealed class SandvisorConfigStore : IDisposable
             ? "system"
             : settings.UiTheme;
         string resolvedDropLocation = string.IsNullOrWhiteSpace(settings.DefaultDropLocation)
-            ? "downloads"
+            ? "desktop"
             : settings.DefaultDropLocation;
         string resolvedToastPosition = string.IsNullOrWhiteSpace(settings.ToastPosition)
             ? "bottom-right"
@@ -809,7 +809,8 @@ public sealed class SandvisorConfigStore : IDisposable
         bool changed = false;
         for (int i = 0; i < baseImages.Count; i++)
         {
-            if (baseImages[i] is null)
+            BaseImageRecord? image = baseImages[i];
+            if (image is null || image.GuestEnvironmentVersion <= 0)
             {
                 changed = true;
                 break;
@@ -824,10 +825,15 @@ public sealed class SandvisorConfigStore : IDisposable
         List<BaseImageRecord> cleaned = new(baseImages.Count);
         for (int i = 0; i < baseImages.Count; i++)
         {
-            if (baseImages[i] is not null)
+            BaseImageRecord? image = baseImages[i];
+            if (image is null)
             {
-                cleaned.Add(baseImages[i]);
+                continue;
             }
+
+            cleaned.Add(image.GuestEnvironmentVersion <= 0
+                ? image with { GuestEnvironmentVersion = GuestEnvironmentCompatibility.LegacyBaseImageFormatVersion }
+                : image);
         }
 
         return cleaned;
@@ -844,7 +850,9 @@ public sealed class SandvisorConfigStore : IDisposable
         for (int i = 0; i < templates.Count; i++)
         {
             SoftwareTemplateRecord? template = templates[i];
-            if (template is null || template.InstalledSoftware is null)
+            if (template is null
+                || template.InstalledSoftware is null
+                || template.TemplateEnvironmentVersion <= 0)
             {
                 changed = true;
                 break;
@@ -865,9 +873,20 @@ public sealed class SandvisorConfigStore : IDisposable
                 continue;
             }
 
-            cleaned.Add(template.InstalledSoftware is null
-                ? template with { InstalledSoftware = [] }
-                : template);
+            if (template.InstalledSoftware is null || template.TemplateEnvironmentVersion <= 0)
+            {
+                cleaned.Add(template with
+                {
+                    InstalledSoftware = template.InstalledSoftware ?? [],
+                    TemplateEnvironmentVersion = template.TemplateEnvironmentVersion <= 0
+                        ? GuestEnvironmentCompatibility.LegacyTemplateEnvironmentVersion
+                        : template.TemplateEnvironmentVersion,
+                });
+            }
+            else
+            {
+                cleaned.Add(template);
+            }
         }
 
         return cleaned;

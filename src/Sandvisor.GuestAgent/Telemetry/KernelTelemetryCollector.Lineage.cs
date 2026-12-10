@@ -69,7 +69,6 @@ public sealed partial class KernelTelemetryCollector
         "TrustedInstaller.exe",
         "WUDFHost.exe",
         "smartscreen.exe",
-        "Sandvisor.GuestAgent.exe",
         "hev-socks5-tunnel.exe",
     };
 
@@ -218,7 +217,7 @@ public sealed partial class KernelTelemetryCollector
                     string filePath = normalized.TrimEnd('\\');
                     string fileName = Path.GetFileName(filePath);
                     if (string.Equals(fileName, "explorer.exe", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(fileName, "Sandvisor.GuestAgent.exe", StringComparison.OrdinalIgnoreCase))
+                        || IsExcludedInfraProcessName(fileName))
                     {
                         continue;
                     }
@@ -305,7 +304,7 @@ public sealed partial class KernelTelemetryCollector
         }
 
         string? fileName = ResolveProcessName(pid);
-        if (string.Equals(fileName, "Sandvisor.GuestAgent.exe", StringComparison.OrdinalIgnoreCase))
+        if (IsExcludedInfraProcessName(fileName))
         {
             return;
         }
@@ -612,6 +611,9 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
+    internal bool IsNoisyOrInfraProcess(string? imageName) =>
+        IsNoisySystemProcess(imageName) || IsExcludedInfraProcessName(imageName);
+
     internal static bool IsNoisySystemProcess(string? imageName)
     {
         if (string.IsNullOrWhiteSpace(imageName))
@@ -625,8 +627,18 @@ public sealed partial class KernelTelemetryCollector
             return true;
         }
 
-        return trimmed.StartsWith("wintasksvc-", StringComparison.OrdinalIgnoreCase)
-            && trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+        string? currentExe = Environment.ProcessPath;
+        if (!string.IsNullOrWhiteSpace(currentExe))
+        {
+            string currentFileName = Path.GetFileName(currentExe);
+            if (!string.IsNullOrWhiteSpace(currentFileName)
+                && string.Equals(trimmed, currentFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     internal static bool IsNoisySystemPackage(string? packageFullName)
@@ -805,7 +817,7 @@ public sealed partial class KernelTelemetryCollector
         string rawFileName = !string.IsNullOrWhiteSpace(rawImagePath)
             ? Path.GetFileName(rawImagePath.Trim())
             : string.Empty;
-        bool isNoisyProcess = !string.IsNullOrEmpty(rawFileName) && IsNoisySystemProcess(rawFileName);
+        bool isNoisyProcess = !string.IsNullOrEmpty(rawFileName) && IsNoisyOrInfraProcess(rawFileName);
 
         bool parentOrCreatorTracked =
             _trackedPidSet.ContainsKey(processId)
@@ -881,7 +893,7 @@ public sealed partial class KernelTelemetryCollector
             ? Path.GetFileName(normalizedPath)
             : $"pid-{processId}";
 
-        bool isNoisyImage = IsNoisySystemProcess(imageName);
+        bool isNoisyImage = IsNoisyOrInfraProcess(imageName);
         bool trackInteractiveShell = Volatile.Read(ref _trackInteractiveShellChildren) != 0;
 
         string? resolvedParentName = null;
@@ -1224,7 +1236,7 @@ public sealed partial class KernelTelemetryCollector
         }
 
         string? targetImage = ResolveProcessName(targetPid);
-        if (string.Equals(targetImage, "Sandvisor.GuestAgent.exe", StringComparison.OrdinalIgnoreCase))
+        if (IsExcludedInfraProcessName(targetImage))
         {
             return;
         }
@@ -1359,7 +1371,7 @@ public sealed partial class KernelTelemetryCollector
             }
         }
 
-        if (string.Equals(exeFileName, "Sandvisor.GuestAgent.exe", StringComparison.OrdinalIgnoreCase))
+        if (IsExcludedInfraProcessName(exeFileName))
         {
             return;
         }
@@ -1495,7 +1507,7 @@ public sealed partial class KernelTelemetryCollector
         }
 
         string? targetImage = ResolveProcessName(targetPid);
-        if (!string.IsNullOrEmpty(targetImage) && IsNoisySystemProcess(targetImage))
+        if (!string.IsNullOrEmpty(targetImage) && IsNoisyOrInfraProcess(targetImage))
         {
             return;
         }
@@ -1556,7 +1568,7 @@ public sealed partial class KernelTelemetryCollector
             else if (Volatile.Read(ref _trackInteractiveShellChildren) != 0
                 && parentProcessId > 4
                 && _explorerPids.Contains(parentProcessId)
-                && !IsNoisySystemProcess(exeName))
+                && !IsNoisyOrInfraProcess(exeName))
             {
                 shouldPromote = true;
                 isTrackedRoot = true;
@@ -1593,7 +1605,7 @@ public sealed partial class KernelTelemetryCollector
             return true;
         }
 
-        if (IsNoisySystemProcess(imageName))
+        if (IsNoisyOrInfraProcess(imageName))
         {
             return false;
         }
@@ -1718,7 +1730,7 @@ public sealed partial class KernelTelemetryCollector
             }
 
             if (!IsBrokerHostProcess(imageName)
-                && !IsNoisySystemProcess(imageName)
+                && !IsNoisyOrInfraProcess(imageName)
                 && !string.IsNullOrEmpty(activation.HandlerExecutableName)
                 && string.Equals(imageName, activation.HandlerExecutableName, StringComparison.OrdinalIgnoreCase))
             {
@@ -2166,7 +2178,7 @@ public sealed partial class KernelTelemetryCollector
         }
 
         string fileName = Path.GetFileName(normalizedPath);
-        if (IsNoisySystemProcess(fileName))
+        if (IsNoisyOrInfraProcess(fileName))
         {
             return;
         }
@@ -2333,8 +2345,9 @@ public sealed partial class KernelTelemetryCollector
     }
 
     private bool IsGuestAgentPid(int pid) =>
-        _processNameCache.TryGetValue(pid, out string? name)
-        && string.Equals(name, "Sandvisor.GuestAgent.exe", StringComparison.OrdinalIgnoreCase);
+        pid == _currentProcessId
+        || (_processNameCache.TryGetValue(pid, out string? name)
+            && IsExcludedInfraProcessName(name));
 
     private void RemoveSyntheticPidStateLocked(int pid)
     {

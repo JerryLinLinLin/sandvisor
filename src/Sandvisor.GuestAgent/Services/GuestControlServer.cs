@@ -329,6 +329,13 @@ public sealed class GuestControlServer : IAsyncDisposable
 
         try
         {
+            string setupCompletePath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                "Setup",
+                "Scripts",
+                "SetupComplete.cmd");
+            TryDeleteFileBestEffort(setupCompletePath);
+
             using RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
             ApplyGuestSessionHardeningToHive(hklm, disableTimeZoneScheduledTask: true);
             if (logger is not null)
@@ -1351,8 +1358,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             GuestDiagnosticRingBuffer.DefaultRailExecTailBytes);
 
         var sb = new StringBuilder(4096);
-        sb.AppendLine("Sandvisor GuestAgent Diagnostics");
-        sb.AppendLine("================================");
+        sb.AppendLine("Guest Runtime Diagnostics");
+        sb.AppendLine("=========================");
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"CapturedAtUtc: {DateTimeOffset.UtcNow:O}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"GuestAgentVersion: {AgentVersion}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ProcessId: {Environment.ProcessId}"));
@@ -1387,8 +1394,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         if (!string.IsNullOrWhiteSpace(railExecTail))
         {
             sb.AppendLine();
-            sb.AppendLine("sandvisor-rail-exec.log Tail");
-            sb.AppendLine("----------------------------");
+            sb.AppendLine("Session Launcher Log Tail");
+            sb.AppendLine("-------------------------");
             sb.AppendLine(railExecTail);
         }
 
@@ -1634,7 +1641,9 @@ public sealed class GuestControlServer : IAsyncDisposable
         if (enabled)
         {
             int mtu = request.VpnMtu is > 0 ? request.VpnMtu.Value : SandvisorConstants.GuestVpnMtu;
-            await _vpnTunnelService.EnableAsync(mtu, cancellationToken).ConfigureAwait(false);
+            await _vpnTunnelService
+                .EnableAsync(mtu, request.VpnTunnelExecutablePath, request.VpnAdapterName, cancellationToken)
+                .ConfigureAwait(false);
         }
         else
         {
@@ -2719,7 +2728,7 @@ public sealed class GuestControlServer : IAsyncDisposable
 
         if (!GuestSystemNative.InitiateSystemShutdownExW(
                 machineName: null,
-                message: "Sandvisor guest shutdown requested.",
+                message: null,
                 timeoutSeconds: 0,
                 forceAppsClosed: true,
                 rebootAfterShutdown: false,
@@ -3113,7 +3122,7 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
 
         string fileName = Path.GetFileName(trimmed);
-        return !string.Equals(fileName, "Sandvisor.GuestAgent.exe", StringComparison.OrdinalIgnoreCase);
+        return !IsGuestAgentExecutableName(fileName);
     }
 
     private static bool ShouldTrackRailProcessAsRoot(string? targetPath, int processId)
@@ -3126,12 +3135,33 @@ public sealed class GuestControlServer : IAsyncDisposable
         string? liveFileName = TryQueryLiveProcessFileName(processId);
         if (!string.IsNullOrWhiteSpace(liveFileName)
             && (string.Equals(liveFileName, "explorer.exe", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(liveFileName, "Sandvisor.GuestAgent.exe", StringComparison.OrdinalIgnoreCase)))
+                || IsGuestAgentExecutableName(liveFileName)))
         {
             return false;
         }
 
         return true;
+    }
+
+    private static bool IsGuestAgentExecutableName(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return false;
+        }
+
+        string? currentExe = Environment.ProcessPath;
+        if (!string.IsNullOrWhiteSpace(currentExe))
+        {
+            string currentFileName = Path.GetFileName(currentExe);
+            if (!string.IsNullOrWhiteSpace(currentFileName)
+                && string.Equals(fileName, currentFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static unsafe string? TryQueryLiveProcessFileName(int processId)

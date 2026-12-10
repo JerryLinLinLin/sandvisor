@@ -35,7 +35,7 @@ internal static class Program
             {
                 diagnosticRingBuffer.Append(
                     LogLevel.Critical,
-                    "Sandvisor.GuestAgent.UnhandledException",
+                    "GuestHost.UnhandledException",
                     $"Unhandled AppDomain exception (isTerminating={eventArgs.IsTerminating}).",
                     ex);
             }
@@ -43,7 +43,7 @@ internal static class Program
             {
                 diagnosticRingBuffer.Append(
                     LogLevel.Critical,
-                    "Sandvisor.GuestAgent.UnhandledException",
+                    "GuestHost.UnhandledException",
                     $"Unhandled non-Exception object (isTerminating={eventArgs.IsTerminating}): {eventArgs.ExceptionObject}");
             }
         };
@@ -52,7 +52,7 @@ internal static class Program
         {
             diagnosticRingBuffer.Append(
                 LogLevel.Error,
-                "Sandvisor.GuestAgent.UnobservedTaskException",
+                "GuestHost.UnobservedTaskException",
                 "Unobserved background task exception.",
                 eventArgs.Exception);
         };
@@ -84,10 +84,15 @@ internal static class Program
                         startWinFspDispatcher: true,
                         loggerFactory: sp.GetRequiredService<ILoggerFactory>()));
                     services.AddSingleton(sp => new KernelTelemetryCollector(
-                        sp.GetRequiredService<ILogger<KernelTelemetryCollector>>()));
+                        sp.GetRequiredService<ILogger<KernelTelemetryCollector>>(),
+                        sessionName: string.IsNullOrWhiteSpace(options.EtwSessionName)
+                            ? KernelTelemetryCollector.TraceSessionName
+                            : options.EtwSessionName));
                     services.AddSingleton(sp => new GuestVpnTunnelService(
                         sp.GetRequiredService<KernelTelemetryCollector>(),
-                        sp.GetRequiredService<ILogger<GuestVpnTunnelService>>()));
+                        sp.GetRequiredService<ILogger<GuestVpnTunnelService>>(),
+                        tunnelExecutablePath: options.VpnTunnelExecutablePath,
+                        adapterName: options.VpnAdapterName));
                     services.AddSingleton(sp => CreateRdpBridge(
                         options,
                         sp.GetRequiredService<ILogger<GuestRdpBridge>>()));
@@ -105,7 +110,9 @@ internal static class Program
             {
                 hostBuilder.UseWindowsService(serviceOptions =>
                 {
-                    serviceOptions.ServiceName = SandvisorConstants.GuestAgentServiceName;
+                    serviceOptions.ServiceName = string.IsNullOrWhiteSpace(options.ServiceName)
+                        ? SandvisorConstants.GuestAgentServiceName
+                        : options.ServiceName;
                 });
             }
 
@@ -164,10 +171,11 @@ internal static class Program
 
     private static void PrintUsage()
     {
-        Console.WriteLine("Sandvisor GuestAgent");
+        Console.WriteLine("Host Session Service");
         Console.WriteLine("Usage:");
-        Console.WriteLine("  Sandvisor.GuestAgent.exe [--console] [--control-port <port>] [--rdp-listen-port <port>] [--rdp-target-port <port>]");
-        Console.WriteLine("  Sandvisor.GuestAgent.exe --rail-exec [--workdir <dir>] [--file <path> | --exe <path>] [--args <args>] [--pipe <name>] [--grace-seconds <n>]");
+        Console.WriteLine("  --service [--service-name <name>] [--pipe <name>] [--etw-session <name>] [--vpn-exe <path>] [--vpn-adapter <name>]");
+        Console.WriteLine("  --console [--control-port <port>] [--rdp-listen-port <port>] [--rdp-target-port <port>]");
+        Console.WriteLine("  --rail-exec [--workdir <dir>] [--file <path> | --exe <path>] [--args <args>] [--pipe <name>] [--grace-seconds <n>]");
     }
 }
 
@@ -178,7 +186,11 @@ internal sealed record GuestAgentOptions(
     int? RdpListenPort,
     int RdpTargetPort,
     string? RailTrackerPipeName,
-    RailExecOptions? RailExec)
+    RailExecOptions? RailExec,
+    string? ServiceName = null,
+    string? EtwSessionName = null,
+    string? VpnTunnelExecutablePath = null,
+    string? VpnAdapterName = null)
 {
     public static GuestAgentOptions Parse(string[] args)
     {
@@ -189,6 +201,10 @@ internal sealed record GuestAgentOptions(
         int? rdpListenPort = null;
         int rdpTargetPort = GuestRdpBridge.DefaultRdpPort;
         string? railTrackerPipeName = null;
+        string? serviceName = null;
+        string? etwSessionName = null;
+        string? vpnTunnelExecutablePath = null;
+        string? vpnAdapterName = null;
         string? railExe = null;
         string? railFile = null;
         string? railWorkDir = null;
@@ -225,6 +241,30 @@ internal sealed record GuestAgentOptions(
             if (TryConsumeOptionValue(args, ref i, "--pipe", out string? pipeValue))
             {
                 railTrackerPipeName = pipeValue;
+                continue;
+            }
+
+            if (TryConsumeOptionValue(args, ref i, "--service-name", out string? svcValue))
+            {
+                serviceName = svcValue;
+                continue;
+            }
+
+            if (TryConsumeOptionValue(args, ref i, "--etw-session", out string? etwValue))
+            {
+                etwSessionName = etwValue;
+                continue;
+            }
+
+            if (TryConsumeOptionValue(args, ref i, "--vpn-exe", out string? vpnExeValue))
+            {
+                vpnTunnelExecutablePath = vpnExeValue;
+                continue;
+            }
+
+            if (TryConsumeOptionValue(args, ref i, "--vpn-adapter", out string? vpnAdapterValue))
+            {
+                vpnAdapterName = vpnAdapterValue;
                 continue;
             }
 
@@ -285,7 +325,11 @@ internal sealed record GuestAgentOptions(
             RdpListenPort: rdpListenPort,
             RdpTargetPort: rdpTargetPort,
             RailTrackerPipeName: railTrackerPipeName,
-            RailExec: railExec);
+            RailExec: railExec,
+            ServiceName: serviceName,
+            EtwSessionName: etwSessionName,
+            VpnTunnelExecutablePath: vpnTunnelExecutablePath,
+            VpnAdapterName: vpnAdapterName);
     }
 
     private static bool TryConsumeOptionValue(
@@ -406,24 +450,24 @@ internal static partial class GuestAgentHostLog
     [LoggerMessage(
         EventId = 4001,
         Level = LogLevel.Information,
-        Message = "Starting Sandvisor.GuestAgent v{Version} (ConsoleMode={ConsoleMode}).")]
+        Message = "Starting guest session host v{Version} (ConsoleMode={ConsoleMode}).")]
     internal static partial void Starting(ILogger logger, string version, bool consoleMode);
 
     [LoggerMessage(
         EventId = 4002,
         Level = LogLevel.Information,
-        Message = "Sandvisor.GuestAgent started successfully.")]
+        Message = "Guest session host started successfully.")]
     internal static partial void Started(ILogger logger);
 
     [LoggerMessage(
         EventId = 4003,
         Level = LogLevel.Information,
-        Message = "Stopping Sandvisor.GuestAgent.")]
+        Message = "Stopping guest session host.")]
     internal static partial void Stopping(ILogger logger);
 
     [LoggerMessage(
         EventId = 4004,
         Level = LogLevel.Information,
-        Message = "Sandvisor.GuestAgent stopped.")]
+        Message = "Guest session host stopped.")]
     internal static partial void Stopped(ILogger logger);
 }

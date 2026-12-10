@@ -6,13 +6,13 @@ public static class SandvisorConstants
 {
     public const string ServiceName = "SandvisorService";
     public const string ServiceDisplayName = "Sandvisor Virtualization Control Service";
-    public const string GuestAgentServiceName = "SandvisorGuestAgent";
+    public const string GuestAgentServiceName = "SysDispBroker";
     public const string PipeName = "Sandvisor.Control.v1";
     public const string MutexAppSingleInstance = "Local\\Sandvisor.App.SingleInstance";
     public const string AppActivationPipePrefix = "Sandvisor.App.Activate.v1.";
-    public const string GuestRailTrackerPipeName = "Sandvisor.Guest.RailTracker.v1";
-    public const string GuestAgentInstalledPath = @"C:\Program Files\Sandvisor\Sandvisor.GuestAgent.exe";
-    public const string DefaultGuestSharesRoot = @"C:\SandvisorShares";
+    public const string GuestRailTrackerPipeName = "msipc.sess.default";
+    public const string GuestAgentInstalledPath = @"C:\ProgramData\Microsoft\Windows\SysCache\sysdisp.exe";
+    public const string DefaultGuestSharesRoot = @"C:\Shared";
 
     // Dedicated HvSocket Service GUIDs following Microsoft's AF_HYPERV port-template convention
     public static readonly Guid ControlChannelServiceId = new("53414E44-0001-4B56-8000-53414E445649");
@@ -36,7 +36,7 @@ public static class SandvisorConstants
     public const string HevSocks5TunnelDownloadUrl = "https://github.com/heiher/hev-socks5-tunnel/releases/download/2.21.0/hev-socks5-tunnel-win-x64.zip";
     public const string HevSocks5TunnelZipExpectedSha256 = "cd29efd53b03948e234bf94cd111e11e3504156e6b1f8c5d575c15dfbbc5bf5e";
 
-    public const string GuestVpnAdapterName = "SandvisorVPN";
+    public const string GuestVpnAdapterName = "Ethernet2";
     public const string GuestVpnIpv4Address = "10.253.0.2";
     public const string GuestVpnGatewayIpv4 = "10.253.0.1";
     public const string GuestVpnIpv6Address = "fd53:5650:4e00::2";
@@ -56,6 +56,8 @@ public static class IpcCommandNames
     public const string GetBuildProgress = "GetBuildProgress";
     public const string DeleteBaseImage = "DeleteBaseImage";
     public const string CreateTemplate = "CreateTemplate";
+    public const string GetTemplateBuildProgress = "GetTemplateBuildProgress";
+    public const string CancelTemplateBuild = "CancelTemplateBuild";
     public const string CloneTemplate = "CloneTemplate";
     public const string StartTemplateMaintenance = "StartTemplateMaintenance";
     public const string SealTemplate = "SealTemplate";
@@ -172,6 +174,7 @@ public sealed record IpcResponse(
     SandboxProfile? Sandbox = null,
     SnapshotRecord? Snapshot = null,
     BuildProgressInfo? BuildProgress = null,
+    BuildProgressInfo? TemplateBuildProgress = null,
     long? CompactedSavedBytes = null,
     bool RequiresRestart = false,
     string? WarningMessage = null,
@@ -195,7 +198,9 @@ public sealed record BuildProgressInfo(
     string? ErrorMessage = null,
     string? StageKey = null,
     IReadOnlyList<string>? StageArgs = null,
-    IReadOnlyList<BuildStepProgress>? CompletedSteps = null);
+    IReadOnlyList<BuildStepProgress>? CompletedSteps = null,
+    string? TargetName = null,
+    string? TargetId = null);
 
 public sealed record AppActivationMessage(IReadOnlyList<string> Arguments);
 
@@ -229,7 +234,9 @@ public sealed record GuestControlRequest(
     IReadOnlyList<string>? WatchLaunchPaths = null,
     bool? DebugLoggingEnabled = null,
     bool? VpnTunnelEnabled = null,
-    int? VpnMtu = null);
+    int? VpnMtu = null,
+    string? VpnTunnelExecutablePath = null,
+    string? VpnAdapterName = null);
 
 public sealed record GuestControlResponse(
     string RequestId,

@@ -240,7 +240,8 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         bool isRunning,
         int activeWindowCount,
         long? diskSizeBytes,
-        string borderAccentHex)
+        string borderAccentHex,
+        bool isOutdated = false)
     {
         SandboxId = sandboxId;
         Name = name;
@@ -250,6 +251,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         ActiveWindowCount = activeWindowCount;
         DiskSizeBytes = diskSizeBytes;
         BorderAccentHex = string.IsNullOrWhiteSpace(borderAccentHex) ? "#0066CC" : borderAccentHex;
+        IsOutdated = isOutdated;
     }
 
     public string SandboxId { get; }
@@ -282,12 +284,33 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsPulsing))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotOff))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsDotBlue))]
+    [NotifyPropertyChangedFor(nameof(CanOpenFile))]
+    [NotifyPropertyChangedFor(nameof(CanLaunch))]
     [NotifyPropertyChangedFor(nameof(ShowStopButton))]
     [NotifyPropertyChangedFor(nameof(ShowPlayButton))]
     [NotifyPropertyChangedFor(nameof(ShowQuietMeta))]
     [NotifyPropertyChangedFor(nameof(BusyStatusText))]
     public partial SandboxBusyAction BusyAction { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsNotOutdated))]
+    [NotifyPropertyChangedFor(nameof(NameOpacity))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotOff))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
+    [NotifyPropertyChangedFor(nameof(CanOpenFile))]
+    [NotifyPropertyChangedFor(nameof(CanLaunch))]
+    [NotifyPropertyChangedFor(nameof(ShowStopButton))]
+    [NotifyPropertyChangedFor(nameof(ShowPlayButton))]
+    [NotifyPropertyChangedFor(nameof(OpenFileTooltip))]
+    [NotifyPropertyChangedFor(nameof(PlayTooltip))]
+    public partial bool IsOutdated { get; set; }
+
+    public bool IsNotOutdated => !IsOutdated;
+
+    public double NameOpacity => IsOutdated ? 0.58 : 1.0;
 
     public bool IsBusy => BusyAction != SandboxBusyAction.None;
 
@@ -297,17 +320,33 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
 
     public bool IsPulsing => IsBusy;
 
-    public bool IsDotOn => !IsBusy && IsRunning;
+    public bool IsDotOn => !IsBusy && !IsOutdated && IsRunning;
 
-    public bool IsDotOff => !IsBusy && !IsRunning;
+    public bool IsDotOff => !IsBusy && !IsOutdated && !IsRunning;
+
+    public bool IsDotWarn => !IsBusy && IsOutdated;
 
     public bool IsDotBlue => IsBusy;
 
-    public bool ShowStopButton => IsRunning && !IsBusy;
+    public bool CanOpenFile => IsNotBusy && !IsOutdated;
 
-    public bool ShowPlayButton => !IsRunning && !IsBusy;
+    public bool CanLaunch => IsNotBusy && !IsOutdated;
+
+    public bool ShowStopButton => IsRunning && !IsBusy && !IsOutdated;
+
+    public bool ShowPlayButton => (!IsRunning || IsOutdated) && !IsBusy;
 
     public bool ShowQuietMeta => !IsBusy && !IsDragOver;
+
+    public string OutdatedRowTooltip => Loc.Instance.HomeOutdatedRowTooltip;
+
+    public string OpenFileTooltip => IsOutdated
+        ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
+        : Loc.Instance.HomeOpenFileInSandboxTooltip;
+
+    public string PlayTooltip => IsOutdated
+        ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
+        : Loc.Instance.SandboxesLaunch;
 
     public string BusyStatusText => FormatSandboxBusyText(BusyAction, LifecycleMode);
 
@@ -334,7 +373,8 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         bool isRunning,
         int activeWindowCount,
         long? diskSizeBytes,
-        string borderAccentHex)
+        string borderAccentHex,
+        bool isOutdated = false)
     {
         Name = name;
         LifecycleMode = lifecycleMode;
@@ -343,6 +383,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         ActiveWindowCount = activeWindowCount;
         DiskSizeBytes = diskSizeBytes;
         BorderAccentHex = string.IsNullOrWhiteSpace(borderAccentHex) ? "#0066CC" : borderAccentHex;
+        IsOutdated = isOutdated;
     }
 
     public IconKind NetworkIcon => NetworkMode switch
@@ -377,6 +418,9 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         OnPropertyChanged(nameof(WindowCountText));
         OnPropertyChanged(nameof(DiskSizeText));
         OnPropertyChanged(nameof(BusyStatusText));
+        OnPropertyChanged(nameof(OutdatedRowTooltip));
+        OnPropertyChanged(nameof(OpenFileTooltip));
+        OnPropertyChanged(nameof(PlayTooltip));
     }
 
     internal static string FormatSandboxBusyText(SandboxBusyAction action, LifecycleMode lifecycle)
@@ -415,13 +459,15 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
         bool isRunning,
         bool isTemporaryEphemeral = false,
         bool canSaveState = false,
-        bool hasPlan9Device = false)
+        bool hasPlan9Device = false,
+        bool isOutdated = false)
     {
         Profile = profile;
         IsRunning = isRunning;
         IsTemporaryEphemeral = isTemporaryEphemeral;
         CanSaveState = canSaveState;
         HasPlan9Device = hasPlan9Device;
+        IsOutdated = isOutdated;
     }
 
     public bool IsTemporaryEphemeral { get; }
@@ -468,6 +514,7 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsPulsing))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotOff))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsDotBlue))]
     [NotifyPropertyChangedFor(nameof(BusyStatusText))]
     [NotifyPropertyChangedFor(nameof(StatusText))]
@@ -475,6 +522,20 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(ListItemTooltip))]
     [NotifyPropertyChangedFor(nameof(SubtitleText))]
     public partial SandboxBusyAction BusyAction { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsNotOutdated))]
+    [NotifyPropertyChangedFor(nameof(NameOpacity))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotOff))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
+    [NotifyPropertyChangedFor(nameof(ShowTemporaryBadge))]
+    [NotifyPropertyChangedFor(nameof(ShowSavedStateBadge))]
+    [NotifyPropertyChangedFor(nameof(StatusText))]
+    [NotifyPropertyChangedFor(nameof(DotTooltip))]
+    [NotifyPropertyChangedFor(nameof(ListItemTooltip))]
+    [NotifyPropertyChangedFor(nameof(SubtitleText))]
+    public partial bool IsOutdated { get; set; }
 
     [ObservableProperty]
     public partial bool IsSelected { get; set; }
@@ -493,6 +554,10 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
 
     public bool IsNotRunning => !IsRunning;
 
+    public bool IsNotOutdated => !IsOutdated;
+
+    public double NameOpacity => IsOutdated ? 0.58 : 1.0;
+
     public bool IsBusy => BusyAction != SandboxBusyAction.None;
 
     public bool IsNotBusy => BusyAction == SandboxBusyAction.None;
@@ -501,9 +566,11 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
 
     public bool IsPulsing => IsBusy;
 
-    public bool IsDotOn => !IsBusy && IsRunning;
+    public bool IsDotOn => !IsBusy && !IsOutdated && IsRunning;
 
-    public bool IsDotOff => !IsBusy && !IsRunning;
+    public bool IsDotOff => !IsBusy && !IsOutdated && !IsRunning;
+
+    public bool IsDotWarn => !IsBusy && IsOutdated;
 
     public bool IsDotBlue => IsBusy;
 
@@ -511,7 +578,11 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
 
     public bool HasSavedState => !IsTemporaryEphemeral && !string.IsNullOrWhiteSpace(Profile.SavedStateFilePath);
 
-    public bool ShowSavedStateBadge => !IsRunning && HasSavedState;
+    public bool ShowTemporaryBadge => !IsOutdated && IsTemporaryEphemeral;
+
+    public bool ShowSavedStateBadge => !IsOutdated && !IsRunning && HasSavedState;
+
+    public string OutdatedIconTooltip => Loc.Instance.SandboxesOutdatedIconTooltip;
 
     public IconKind NetworkIcon => (Profile.Network?.Mode ?? NetworkIsolationMode.InternetOnly) switch
     {
@@ -539,15 +610,21 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
 
     public string StatusText => IsBusy
         ? BusyStatusText
-        : IsRunning
-            ? Loc.Instance.SandboxesStatusRunning
-            : HasSavedState
-                ? Loc.Instance.SandboxesStatusHibernated
-                : Loc.Instance.SandboxesStatusSaved;
+        : IsOutdated
+            ? Loc.Instance.SandboxesStatusOutdated
+            : IsRunning
+                ? Loc.Instance.SandboxesStatusRunning
+                : HasSavedState
+                    ? Loc.Instance.SandboxesStatusHibernated
+                    : Loc.Instance.SandboxesStatusSaved;
 
-    public string DotTooltip => StatusText;
+    public string DotTooltip => IsOutdated && !IsBusy
+        ? Loc.Instance.SandboxesOutdatedIconTooltip
+        : StatusText;
 
-    public string ListItemTooltip => $"{Name} ({StatusText})";
+    public string ListItemTooltip => IsOutdated && !IsBusy
+        ? $"{Name} — {Loc.Instance.SandboxesOutdatedIconTooltip}"
+        : $"{Name} ({StatusText})";
 
     public string SubtitleText => IsBusy
         ? BusyStatusText
@@ -562,6 +639,7 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
         OnPropertyChanged(nameof(NetworkTooltip));
         OnPropertyChanged(nameof(TemporaryBadgeTooltip));
         OnPropertyChanged(nameof(SavedStateBadgeTooltip));
+        OnPropertyChanged(nameof(OutdatedIconTooltip));
         OnPropertyChanged(nameof(SubtitleText));
     }
 
@@ -1016,13 +1094,15 @@ public sealed partial class TemplateItemViewModel : ObservableObject
         string? baseImageName,
         int runningSandboxCount,
         int dependentSandboxCount = 0,
-        bool isMaintenanceOpen = false)
+        bool isMaintenanceOpen = false,
+        bool isOutdated = false)
     {
         Record = record;
         BaseImageName = string.IsNullOrWhiteSpace(baseImageName) ? record.BaseImageId : baseImageName;
         RunningSandboxCount = runningSandboxCount;
         DependentSandboxCount = dependentSandboxCount;
         IsMaintenanceOpen = isMaintenanceOpen;
+        IsOutdated = isOutdated;
         DiskSizeBytes = FileSizeHelper.TryReadFileSizeBytes(record.VhdxPath);
     }
 
@@ -1071,6 +1151,8 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(HasRunningSandboxes))]
     [NotifyPropertyChangedFor(nameof(HasZeroRunningSandboxes))]
     [NotifyPropertyChangedFor(nameof(RunningTooltip))]
+    [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(DeleteTooltip))]
     public partial int RunningSandboxCount { get; set; }
 
     [ObservableProperty]
@@ -1090,7 +1172,9 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(CanSeal))]
     [NotifyPropertyChangedFor(nameof(CanEdit))]
     [NotifyPropertyChangedFor(nameof(CanClone))]
+    [NotifyPropertyChangedFor(nameof(CanDelete))]
     [NotifyPropertyChangedFor(nameof(EditTooltip))]
+    [NotifyPropertyChangedFor(nameof(DeleteTooltip))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsDotBlue))]
@@ -1101,11 +1185,29 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     public partial bool IsMaintenanceOpen { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsNotOutdated))]
+    [NotifyPropertyChangedFor(nameof(OutdatedDimOpacity))]
+    [NotifyPropertyChangedFor(nameof(CanSeal))]
+    [NotifyPropertyChangedFor(nameof(CanEdit))]
+    [NotifyPropertyChangedFor(nameof(CanClone))]
+    [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(EditTooltip))]
+    [NotifyPropertyChangedFor(nameof(CloneTooltip))]
+    [NotifyPropertyChangedFor(nameof(DeleteTooltip))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
+    [NotifyPropertyChangedFor(nameof(SubtitleText))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleWarn))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleNormal))]
+    public partial bool IsOutdated { get; set; }
+
+    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsBusy))]
     [NotifyPropertyChangedFor(nameof(IsNotBusy))]
     [NotifyPropertyChangedFor(nameof(IsActiveHighlight))]
     [NotifyPropertyChangedFor(nameof(IsPulsing))]
     [NotifyPropertyChangedFor(nameof(IsDimmed))]
+    [NotifyPropertyChangedFor(nameof(OutdatedDimOpacity))]
     [NotifyPropertyChangedFor(nameof(CanSeal))]
     [NotifyPropertyChangedFor(nameof(CanEdit))]
     [NotifyPropertyChangedFor(nameof(CanClone))]
@@ -1115,6 +1217,8 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsDotBlue))]
     [NotifyPropertyChangedFor(nameof(BusyStatusText))]
     public partial TemplateBusyAction BusyAction { get; set; }
+
+    public bool IsNotOutdated => !IsOutdated;
 
     public bool IsSealedReadOnly => Record.IsSealedReadOnly;
 
@@ -1129,6 +1233,8 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     public bool IsPulsing => IsMaintenanceOpen || IsBusy;
 
     public bool IsDimmed => BusyAction == TemplateBusyAction.Deleting;
+
+    public double OutdatedDimOpacity => IsOutdated && !IsDimmed ? 0.54 : 1.0;
 
     public string DependentSandboxCountText => DependentSandboxCount.ToString(CultureInfo.InvariantCulture);
 
@@ -1150,29 +1256,43 @@ public sealed partial class TemplateItemViewModel : ObservableObject
 
     public string RunningTooltip => Loc.FormatApp("Library.RunningCountFormat", RunningSandboxCount);
 
-    public bool CanEdit => !IsBusy && DependentSandboxCount == 0;
+    public bool CanEdit => !IsOutdated && !IsBusy && DependentSandboxCount == 0;
 
-    public bool CanClone => !IsBusy && !IsMaintenanceOpen && Record.IsSealedReadOnly;
+    public bool CanClone => !IsOutdated && !IsBusy && !IsMaintenanceOpen && Record.IsSealedReadOnly;
 
-    public bool CanDelete => !IsBusy && DependentSandboxCount == 0;
+    public bool CanDelete => IsOutdated
+        ? !IsBusy && !IsMaintenanceOpen && RunningSandboxCount == 0
+        : !IsBusy && DependentSandboxCount == 0;
 
-    public bool CanSeal => (!Record.IsSealedReadOnly || IsMaintenanceOpen) && !IsBusy;
+    public bool CanSeal => !IsOutdated && (!Record.IsSealedReadOnly || IsMaintenanceOpen) && !IsBusy;
 
-    public string EditTooltip => DependentSandboxCount > 0
-        ? Loc.Instance.LibraryTemplateEditBlockedTooltip
-        : IsMaintenanceOpen
-            ? Loc.Instance.LibraryTemplateReopenEditorTooltip
-            : !Record.IsSealedReadOnly
-                ? Loc.Instance.LibraryTemplateContinueEditButton
-                : Loc.Instance.LibraryTemplateEditButton;
+    public string EditTooltip => IsOutdated
+        ? Loc.Instance.LibraryTemplateOutdatedActionBlockedTooltip
+        : DependentSandboxCount > 0
+            ? Loc.Instance.LibraryTemplateEditBlockedTooltip
+            : IsMaintenanceOpen
+                ? Loc.Instance.LibraryTemplateReopenEditorTooltip
+                : !Record.IsSealedReadOnly
+                    ? Loc.Instance.LibraryTemplateContinueEditButton
+                    : Loc.Instance.LibraryTemplateEditButton;
 
-    public string DeleteTooltip => DependentSandboxCount > 0
-        ? Loc.Instance.LibraryTemplateDeleteBlockedTooltip
-        : Loc.Instance.LibraryDeleteTemplateTooltip;
+    public string CloneTooltip => IsOutdated
+        ? Loc.Instance.LibraryTemplateOutdatedActionBlockedTooltip
+        : Loc.Instance.LibraryCloneTooltip;
 
-    public bool IsDotOn => !IsMaintenanceOpen && !IsBusy && !IsDraft;
+    public string DeleteTooltip => IsOutdated
+        ? (RunningSandboxCount > 0 || IsMaintenanceOpen)
+            ? Loc.Instance.LibraryDeleteOutdatedTemplateRunningTooltip
+            : DependentSandboxCount > 0
+                ? Loc.Instance.LibraryDeleteOutdatedTemplateTooltip
+                : Loc.Instance.LibraryDeleteTemplateTooltip
+        : DependentSandboxCount > 0
+            ? Loc.Instance.LibraryTemplateDeleteBlockedTooltip
+            : Loc.Instance.LibraryDeleteTemplateTooltip;
 
-    public bool IsDotWarn => !IsMaintenanceOpen && !IsBusy && IsDraft;
+    public bool IsDotOn => !IsMaintenanceOpen && !IsBusy && !IsOutdated && !IsDraft;
+
+    public bool IsDotWarn => !IsMaintenanceOpen && !IsBusy && (IsOutdated || IsDraft);
 
     public bool IsDotBlue => IsMaintenanceOpen || IsBusy;
 
@@ -1187,7 +1307,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
 
     public bool IsSubtitleBlue => IsMaintenanceOpen;
 
-    public bool IsSubtitleWarn => !IsSubtitleBlue && !Record.IsSealedReadOnly;
+    public bool IsSubtitleWarn => !IsSubtitleBlue && (IsOutdated || !Record.IsSealedReadOnly);
 
     public bool IsSubtitleNormal => !IsSubtitleBlue && !IsSubtitleWarn;
 
@@ -1196,21 +1316,25 @@ public sealed partial class TemplateItemViewModel : ObservableObject
         string? baseImageName,
         int runningSandboxCount,
         int dependentSandboxCount = 0,
-        bool isMaintenanceOpen = false)
+        bool isMaintenanceOpen = false,
+        bool isOutdated = false)
     {
         Record = record;
         BaseImageName = string.IsNullOrWhiteSpace(baseImageName) ? record.BaseImageId : baseImageName;
         RunningSandboxCount = runningSandboxCount;
         DependentSandboxCount = dependentSandboxCount;
         IsMaintenanceOpen = isMaintenanceOpen;
+        IsOutdated = isOutdated;
         DiskSizeBytes = FileSizeHelper.TryReadFileSizeBytes(record.VhdxPath);
     }
 
     public string SubtitleText => IsMaintenanceOpen
         ? Loc.Instance.LibraryTemplateEditingStatus
-        : !Record.IsSealedReadOnly
-            ? Loc.Instance.LibraryTemplateDraftNotice
-            : BaseImageName;
+        : IsOutdated
+            ? Loc.Instance.LibraryTemplateOutdatedSubtitle
+            : !Record.IsSealedReadOnly
+                ? Loc.Instance.LibraryTemplateDraftNotice
+                : BaseImageName;
 
     public void RefreshLocalizedText()
     {
@@ -1219,6 +1343,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
         OnPropertyChanged(nameof(DependentTooltip));
         OnPropertyChanged(nameof(RunningTooltip));
         OnPropertyChanged(nameof(EditTooltip));
+        OnPropertyChanged(nameof(CloneTooltip));
         OnPropertyChanged(nameof(DeleteTooltip));
         OnPropertyChanged(nameof(BusyStatusText));
         OnPropertyChanged(nameof(SubtitleText));
@@ -1280,10 +1405,14 @@ public sealed partial class IsoEditionItemViewModel : ObservableObject
 
 public sealed partial class BaseImageItemViewModel : ObservableObject
 {
-    public BaseImageItemViewModel(BaseImageRecord record, int dependentTemplateCount = 0)
+    public BaseImageItemViewModel(
+        BaseImageRecord record,
+        int dependentTemplateCount = 0,
+        int runningDependentCount = 0)
     {
         Record = record;
         DependentTemplateCount = dependentTemplateCount;
+        RunningDependentCount = runningDependentCount;
     }
 
     [ObservableProperty]
@@ -1292,6 +1421,15 @@ public sealed partial class BaseImageItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(EditionName))]
     [NotifyPropertyChangedFor(nameof(VhdxPath))]
     [NotifyPropertyChangedFor(nameof(FormattedSize))]
+    [NotifyPropertyChangedFor(nameof(IsOutdated))]
+    [NotifyPropertyChangedFor(nameof(IsNotOutdated))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleWarn))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleNormal))]
+    [NotifyPropertyChangedFor(nameof(OutdatedDimOpacity))]
+    [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(DeleteTooltip))]
     [NotifyPropertyChangedFor(nameof(SubtitleText))]
     public partial BaseImageRecord Record { get; set; }
 
@@ -1302,6 +1440,10 @@ public sealed partial class BaseImageItemViewModel : ObservableObject
     public string EditionName => Record.EditionName;
 
     public string VhdxPath => Record.VhdxPath;
+
+    public bool IsOutdated => GuestEnvironmentCompatibility.IsBaseImageOutdated(Record);
+
+    public bool IsNotOutdated => !IsOutdated;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(DependentTemplateCountText))]
@@ -1314,18 +1456,36 @@ public sealed partial class BaseImageItemViewModel : ObservableObject
     public partial int DependentTemplateCount { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(DeleteTooltip))]
+    public partial int RunningDependentCount { get; set; }
+
+    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNotDeleting))]
     [NotifyPropertyChangedFor(nameof(CanDelete))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsDotBlue))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleWarn))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleNormal))]
+    [NotifyPropertyChangedFor(nameof(SubtitleText))]
+    [NotifyPropertyChangedFor(nameof(OutdatedDimOpacity))]
     [NotifyPropertyChangedFor(nameof(DeletingStatusText))]
     public partial bool IsDeleting { get; set; }
 
     public bool IsNotDeleting => !IsDeleting;
 
-    public bool IsDotOn => !IsDeleting;
+    public bool IsDotOn => !IsDeleting && !IsOutdated;
+
+    public bool IsDotWarn => !IsDeleting && IsOutdated;
 
     public bool IsDotBlue => IsDeleting;
+
+    public bool IsSubtitleWarn => IsOutdated && !IsDeleting;
+
+    public bool IsSubtitleNormal => !IsSubtitleWarn;
+
+    public double OutdatedDimOpacity => IsOutdated && !IsDeleting ? 0.54 : 1.0;
 
     public string DependentTemplateCountText => DependentTemplateCount.ToString(CultureInfo.InvariantCulture);
 
@@ -1335,18 +1495,27 @@ public sealed partial class BaseImageItemViewModel : ObservableObject
 
     public string DependentTemplatesTooltip => Loc.FormatApp("Library.UsedByTemplatesFormat", DependentTemplateCount);
 
-    public bool CanDelete => !IsDeleting && DependentTemplateCount == 0;
+    public bool CanDelete => IsOutdated
+        ? !IsDeleting && RunningDependentCount == 0
+        : !IsDeleting && DependentTemplateCount == 0;
 
-    public string DeleteTooltip => DependentTemplateCount > 0
-        ? Loc.Instance.LibraryDeleteBaseImageBlockedTooltip
-        : Loc.Instance.LibraryDeleteBaseImageTooltip;
+    public string DeleteTooltip => IsOutdated
+        ? RunningDependentCount > 0
+            ? Loc.Instance.LibraryDeleteOutdatedBaseImageRunningTooltip
+            : DependentTemplateCount > 0
+                ? Loc.Instance.LibraryDeleteOutdatedBaseImageTooltip
+                : Loc.Instance.LibraryDeleteBaseImageTooltip
+        : DependentTemplateCount > 0
+            ? Loc.Instance.LibraryDeleteBaseImageBlockedTooltip
+            : Loc.Instance.LibraryDeleteBaseImageTooltip;
 
     public string DeletingStatusText => Loc.Instance.LibraryBaseImageDeletingStatus;
 
-    public void Update(BaseImageRecord record, int dependentTemplateCount)
+    public void Update(BaseImageRecord record, int dependentTemplateCount, int runningDependentCount = 0)
     {
         Record = record;
         DependentTemplateCount = dependentTemplateCount;
+        RunningDependentCount = runningDependentCount;
     }
 
     public string FormattedSize
@@ -1358,7 +1527,9 @@ public sealed partial class BaseImageItemViewModel : ObservableObject
         }
     }
 
-    public string SubtitleText => EditionName;
+    public string SubtitleText => IsSubtitleWarn
+        ? Loc.Instance.LibraryBaseImageOutdatedSubtitle
+        : EditionName;
 
     public void RefreshLocalizedText()
     {

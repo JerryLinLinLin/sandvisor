@@ -235,7 +235,8 @@ public sealed partial class RailSessionManager : IDisposable
         string? filePath,
         string? workingDirectory,
         string? arguments,
-        int gracePeriodSeconds = 30)
+        int gracePeriodSeconds = 30,
+        string? railTrackerPipeName = null)
     {
         var sb = new StringBuilder("--rail-exec");
 
@@ -260,6 +261,12 @@ public sealed partial class RailSessionManager : IDisposable
         {
             sb.Append(" --args ");
             sb.Append(QuoteWindowsArgument(arguments.Trim()));
+        }
+
+        if (!string.IsNullOrWhiteSpace(railTrackerPipeName))
+        {
+            sb.Append(" --pipe ");
+            sb.Append(QuoteWindowsArgument(railTrackerPipeName.Trim()));
         }
 
         int clampedGrace = Math.Max(0, gracePeriodSeconds);
@@ -465,7 +472,8 @@ public sealed partial class RailSessionManager : IDisposable
                 filePath,
                 workingDirectory,
                 arguments,
-                gracePeriodSeconds);
+                gracePeriodSeconds,
+                _sandbox.GuestRailTrackerPipeName);
 
             return Dispatcher.UIThread.InvokeAsync(() =>
             {

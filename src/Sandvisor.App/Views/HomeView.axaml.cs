@@ -42,7 +42,9 @@ public sealed partial class HomeView : UserControl
 
     public async Task HandlePasteFromClipboardAsync()
     {
-        if (DataContext is not MainViewModel vm || vm.IsHomeLaunching)
+        if (DataContext is not MainViewModel vm
+            || vm.IsHomeLaunching
+            || vm.ShowHomeOutdatedComposerOverlay)
         {
             return;
         }
@@ -103,7 +105,7 @@ public sealed partial class HomeView : UserControl
     private async void OnOpenFileInSandboxClick(object? sender, RoutedEventArgs e)
     {
         e.Handled = true;
-        if (sender is Button { Tag: HomeSandboxRowViewModel row } && !row.IsBusy)
+        if (sender is Button { Tag: HomeSandboxRowViewModel row } && !row.IsBusy && !row.IsOutdated)
         {
             await BrowseFileCoreAsync(installersOnly: false, targetSandboxId: row.SandboxId);
         }
@@ -111,7 +113,9 @@ public sealed partial class HomeView : UserControl
 
     private async Task BrowseFileCoreAsync(bool installersOnly, string? targetSandboxId)
     {
-        if (DataContext is not MainViewModel vm || vm.IsHomeLaunching)
+        if (DataContext is not MainViewModel vm
+            || vm.IsHomeLaunching
+            || (string.IsNullOrWhiteSpace(targetSandboxId) && vm.ShowHomeOutdatedComposerOverlay))
         {
             return;
         }
@@ -162,7 +166,9 @@ public sealed partial class HomeView : UserControl
     private async void OnBrowseFolderClick(object? sender, RoutedEventArgs e)
     {
         e.Handled = true;
-        if (DataContext is not MainViewModel vm || vm.IsHomeLaunching)
+        if (DataContext is not MainViewModel vm
+            || vm.IsHomeLaunching
+            || vm.ShowHomeOutdatedComposerOverlay)
         {
             return;
         }
@@ -209,6 +215,7 @@ public sealed partial class HomeView : UserControl
     {
         if (DataContext is MainViewModel vm
             && !vm.IsHomeLaunching
+            && !vm.ShowHomeOutdatedComposerOverlay
             && HasSupportedDropPayload(e.DataTransfer))
         {
             e.DragEffects = DragDropEffects.Copy;
@@ -233,7 +240,9 @@ public sealed partial class HomeView : UserControl
         HeroDropZone.Classes.Set("DragOver", false);
         e.Handled = true;
 
-        if (DataContext is not MainViewModel vm || vm.IsHomeLaunching)
+        if (DataContext is not MainViewModel vm
+            || vm.IsHomeLaunching
+            || vm.ShowHomeOutdatedComposerOverlay)
         {
             return;
         }
@@ -272,6 +281,7 @@ public sealed partial class HomeView : UserControl
         if (sender is Border { DataContext: HomeSandboxRowViewModel rowVm }
             && DataContext is MainViewModel vm
             && !rowVm.IsBusy
+            && !rowVm.IsOutdated
             && !vm.IsHomeLaunching
             && HasSupportedDropPayload(e.DataTransfer))
         {
@@ -309,7 +319,7 @@ public sealed partial class HomeView : UserControl
 
         rowVm.IsDragOver = false;
 
-        if (DataContext is not MainViewModel vm || rowVm.IsBusy || vm.IsHomeLaunching)
+        if (DataContext is not MainViewModel vm || rowVm.IsBusy || rowVm.IsOutdated || vm.IsHomeLaunching)
         {
             return;
         }

@@ -154,6 +154,7 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SidebarBusyDeleting => GetApp("Sidebar.BusyDeleting");
     public string SidebarBusyBuildingImage => GetApp("Sidebar.BusyBuildingImage");
     public string SidebarBusyDeletingImage => GetApp("Sidebar.BusyDeletingImage");
+    public string SidebarBusyCreatingTemplate => GetApp("Sidebar.BusyCreatingTemplate");
     public string SidebarBusyOpeningTemplate => GetApp("Sidebar.BusyOpeningTemplate");
     public string SidebarBusyEditingTemplate => GetApp("Sidebar.BusyEditingTemplate");
     public string SidebarBusyFinalizingTemplate => GetApp("Sidebar.BusyFinalizingTemplate");
@@ -746,6 +747,36 @@ public sealed partial class Loc : INotifyPropertyChanged
 
     public string HomeCustomNetSummaryVpn => GetApp("Home.CustomNetSummaryVpn");
     public string SandboxesLiveChangeVpnTunnel => GetApp("Sandboxes.LiveChangeVpnTunnel");
+
+    public string StandbyBaseImageOutdated => GetApp("Standby.BaseImageOutdated");
+    public string StandbyBaseImageOutdatedTooltip => GetApp("Standby.BaseImageOutdatedTooltip");
+    public string StandbyTemplatesOutdated => GetApp("Standby.TemplatesOutdated");
+    public string StandbyTemplatesOutdatedTooltip => GetApp("Standby.TemplatesOutdatedTooltip");
+    public string HomeOutdatedOverlayTitle => GetApp("Home.OutdatedOverlayTitle");
+    public string HomeOutdatedOverlayDesc => GetApp("Home.OutdatedOverlayDesc");
+    public string HomeOutdatedOverlayAction => GetApp("Home.OutdatedOverlayAction");
+    public string HomeOutdatedTemplatesOverlayTitle => GetApp("Home.OutdatedTemplatesOverlayTitle");
+    public string HomeOutdatedTemplatesOverlayDesc => GetApp("Home.OutdatedTemplatesOverlayDesc");
+    public string HomeOutdatedTemplatesOverlayAction => GetApp("Home.OutdatedTemplatesOverlayAction");
+    public string HomeOutdatedRowTooltip => GetApp("Home.OutdatedRowTooltip");
+    public string LibraryBaseImageOutdatedSubtitle => GetApp("Library.BaseImageOutdatedSubtitle");
+    public string LibraryDeleteOutdatedBaseImageTooltip => GetApp("Library.DeleteOutdatedBaseImageTooltip");
+    public string LibraryDeleteOutdatedBaseImageRunningTooltip => GetApp("Library.DeleteOutdatedBaseImageRunningTooltip");
+    public string LibraryTemplateOutdatedSubtitle => GetApp("Library.TemplateOutdatedSubtitle");
+    public string LibraryTemplateOutdatedActionBlockedTooltip => GetApp("Library.TemplateOutdatedActionBlockedTooltip");
+    public string LibraryDeleteOutdatedTemplateTooltip => GetApp("Library.DeleteOutdatedTemplateTooltip");
+    public string LibraryDeleteOutdatedTemplateRunningTooltip => GetApp("Library.DeleteOutdatedTemplateRunningTooltip");
+    public string LibraryNewTemplateNoCompatibleImageTooltip => GetApp("Library.NewTemplateNoCompatibleImageTooltip");
+    public string LibraryNewTemplateBuildInProgressTooltip => GetApp("Library.NewTemplateBuildInProgressTooltip");
+    public string LibraryTemplateBuildProgressTitleFallback => GetApp("Library.TemplateBuildProgressTitleFallback");
+    public string LibraryTemplateBuildReadyFallback => GetApp("Library.TemplateBuildReadyFallback");
+    public string LibraryTemplateBuildCanceledToast => GetApp("Library.TemplateBuildCanceledToast");
+    public string LibraryTemplateBuildCanceling => GetApp("Library.TemplateBuildCanceling");
+    public string SandboxesStatusOutdated => GetApp("Sandboxes.StatusOutdated");
+    public string SandboxesOutdatedIconTooltip => GetApp("Sandboxes.OutdatedIconTooltip");
+    public string SandboxesOutdatedDetailBanner => GetApp("Sandboxes.OutdatedDetailBanner");
+    public string SandboxesOutdatedActionBlockedTooltip => GetApp("Sandboxes.OutdatedActionBlockedTooltip");
+    public string SandboxesNewSandboxNoCompatibleTemplateTooltip => GetApp("Sandboxes.NewSandboxNoCompatibleTemplateTooltip");
 
     public static bool HasAppKey(string? key)
     {

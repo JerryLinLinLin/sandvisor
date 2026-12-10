@@ -19,12 +19,12 @@
 
       <Button Grid.Column="1"
               Classes="BtnSecondary"
-              IsVisible="{Binding HasBaseImages}"
+              IsVisible="{Binding HasCompatibleBaseImages}"
               Command="{Binding ToggleImportIsoPanelCommand}"
               Content="{Binding LibraryImportIsoButton, Source={x:Static loc:Loc.Instance}}" />
       <Button Grid.Column="1"
               Classes="BtnPrimary"
-              IsVisible="{Binding HasNoBaseImages}"
+              IsVisible="{Binding HasNoCompatibleBaseImages}"
               Command="{Binding ToggleImportIsoPanelCommand}"
               Content="{Binding LibraryImportIsoButton, Source={x:Static loc:Loc.Instance}}" />
     </Grid>
@@ -149,22 +149,31 @@
             <Border Classes="FlatRow"
                     Classes.Dimmed="{Binding IsDeleting}">
               <Grid ColumnDefinitions="*,16,224,16,96">
-                <!-- Col 0: Dot + Name + Clean Edition Subtitle -->
+                <!-- Col 0: Dot + Name + Clean Edition or Outdated Subtitle -->
                 <Grid Grid.Column="0" ColumnDefinitions="Auto,*" VerticalAlignment="Center">
                   <Panel Grid.Column="0" Width="15" Height="15" Margin="0,0,9,0" VerticalAlignment="Center">
                     <Ellipse Classes="StatusPulseRing"
                              IsVisible="{Binding IsDeleting}" />
                     <Ellipse Classes="StatusDot"
                              Classes.On="{Binding IsDotOn}"
+                             Classes.Warn="{Binding IsDotWarn}"
                              Classes.Blue="{Binding IsDotBlue}" />
                   </Panel>
                   <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                     <TextBlock Classes="RowName"
+                               Opacity="{Binding OutdatedDimOpacity}"
                                Text="{Binding Name}"
                                TextTrimming="CharacterEllipsis" />
                     <TextBlock Classes="PropSub"
                                Text="{Binding SubtitleText}"
-                               TextTrimming="CharacterEllipsis" />
+                               TextTrimming="CharacterEllipsis"
+                               IsVisible="{Binding IsSubtitleNormal}" />
+                    <TextBlock FontSize="12"
+                               FontWeight="Medium"
+                               Foreground="{DynamicResource DotWarnBrush}"
+                               Text="{Binding SubtitleText}"
+                               TextTrimming="CharacterEllipsis"
+                               IsVisible="{Binding IsSubtitleWarn}" />
                   </StackPanel>
                 </Grid>
 
@@ -197,6 +206,7 @@
 
                   <Grid ColumnDefinitions="76,*"
                         VerticalAlignment="Center"
+                        Opacity="{Binding OutdatedDimOpacity}"
                         IsVisible="{Binding IsNotDeleting}">
                     <!-- Slot 0: Dependent Templates Count -->
                     <Border Grid.Column="0"

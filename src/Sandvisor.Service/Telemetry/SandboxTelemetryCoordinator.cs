@@ -566,11 +566,17 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             }
 
             SoftwareTemplateRecord? template = FindTemplate(stateDoc, profile.TemplateId);
+            BaseImageRecord? baseImage = template is not null
+                ? FindBaseImage(stateDoc, template.BaseImageId)
+                : null;
+            IReadOnlyList<string> exclusionPrefixes =
+                GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(template, baseImage);
 
             OfflineDiffResult diff = await _offlineDiffer.ScanVhdxDiffAsync(
                 profile.ActiveVhdxPath,
                 template?.VhdxPath,
                 profile.CreatedAtUtc,
+                exclusionPrefixes,
                 cancellationToken).ConfigureAwait(false);
 
             MergeOfflineArtifacts(profile.Id, profile.Name, diff);
@@ -1499,6 +1505,19 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             if (string.Equals(state.Templates[i].Id, templateId, StringComparison.OrdinalIgnoreCase))
             {
                 return state.Templates[i];
+            }
+        }
+
+        return null;
+    }
+
+    private static BaseImageRecord? FindBaseImage(SandvisorStateDocument state, string baseImageId)
+    {
+        for (int i = 0; i < state.BaseImages.Count; i++)
+        {
+            if (string.Equals(state.BaseImages[i].Id, baseImageId, StringComparison.OrdinalIgnoreCase))
+            {
+                return state.BaseImages[i];
             }
         }
 

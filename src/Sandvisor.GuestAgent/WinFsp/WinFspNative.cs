@@ -1,4 +1,5 @@
 using System.Reflection;
+using Microsoft.Win32;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -111,14 +112,14 @@ internal static unsafe partial class WinFspNative
                 return true;
             }
 
-            string[] candidates =
-            [
-                Path.Combine(@"C:\Program Files (x86)\WinFsp\bin", architectureDllName),
-                Path.Combine(@"C:\Program Files\WinFsp\bin", architectureDllName),
-            ];
+            IReadOnlyList<string> candidates = ResolveCandidateDllPaths(
+                architectureDllName,
+                TryReadWinFspInstallDir(RegistryView.Registry32),
+                TryReadWinFspInstallDir(RegistryView.Registry64));
 
-            foreach (string path in candidates)
+            for (int i = 0; i < candidates.Count; i++)
             {
+                string path = candidates[i];
                 if (File.Exists(path) && NativeLibrary.TryLoad(path, out nint handle))
                 {
                     Volatile.Write(ref s_loadedDllHandle, handle);
@@ -127,6 +128,72 @@ internal static unsafe partial class WinFspNative
             }
 
             return false;
+        }
+    }
+
+    internal static IReadOnlyList<string> ResolveCandidateDllPaths(
+        string architectureDllName,
+        string? registryInstallDir32,
+        string? registryInstallDir64)
+    {
+        List<string> candidates = [];
+
+        void TryAddInstallDir(string? installDir)
+        {
+            if (string.IsNullOrWhiteSpace(installDir))
+            {
+                return;
+            }
+
+            string trimmed = installDir.Trim().Trim('"').TrimEnd('\\');
+            if (string.IsNullOrWhiteSpace(trimmed))
+            {
+                return;
+            }
+
+            string dllPath = Path.Combine(trimmed, "bin", architectureDllName);
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                if (string.Equals(candidates[i], dllPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+            }
+
+            candidates.Add(dllPath);
+        }
+
+        TryAddInstallDir(registryInstallDir32);
+        TryAddInstallDir(registryInstallDir64);
+        TryAddInstallDir(@"C:\Program Files (x86)\WinFsp");
+        TryAddInstallDir(@"C:\Program Files\WinFsp");
+        return candidates;
+    }
+
+    private static string? TryReadWinFspInstallDir(RegistryView view)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return null;
+        }
+
+        try
+        {
+            using RegistryKey baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+            using RegistryKey? winFspKey = baseKey.OpenSubKey(@"SOFTWARE\WinFsp", writable: false);
+            return winFspKey?.GetValue("InstallDir") as string;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+        catch (System.Security.SecurityException)
+        {
+            return null;
+        }
+        catch (IOException)
+        {
+            return null;
         }
     }
 

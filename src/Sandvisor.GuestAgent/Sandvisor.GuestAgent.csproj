@@ -5,6 +5,14 @@
     <IsAotCompatible>true</IsAotCompatible>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Sandvisor.GuestAgent</RootNamespace>
+    <!-- Strip all identifying PE version metadata (FileDescription, Company, Product, OriginalFilename, InternalName) -->
+    <Company></Company>
+    <Product></Product>
+    <AssemblyTitle></AssemblyTitle>
+    <Description></Description>
+    <Copyright></Copyright>
+    <Authors></Authors>
+    <Win32Resource>Resources\EmptyVersion.res</Win32Resource>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Sandvisor.Core\Sandvisor.Core.csproj" />

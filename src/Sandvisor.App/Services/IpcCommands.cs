@@ -16,6 +16,8 @@ public static class IpcCommands
     public const string DeleteSnapshot = IpcCommandNames.DeleteSnapshot;
     public const string CompactSandbox = IpcCommandNames.CompactSandboxDisk;
     public const string CreateTemplate = IpcCommandNames.CreateTemplate;
+    public const string GetTemplateBuildProgress = IpcCommandNames.GetTemplateBuildProgress;
+    public const string CancelTemplateBuild = IpcCommandNames.CancelTemplateBuild;
     public const string CloneTemplate = IpcCommandNames.CloneTemplate;
     public const string StartTemplateMaintenance = IpcCommandNames.StartTemplateMaintenance;
     public const string SealTemplate = IpcCommandNames.SealTemplate;

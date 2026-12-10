@@ -17,11 +17,118 @@
                  Margin="0,0,16,0"
                  VerticalAlignment="Center" />
 
-      <Button Grid.Column="1"
-              Classes="BtnSecondary"
+      <Button x:Name="NewTemplateButton"
+              Grid.Column="1"
+              Classes.BtnPrimary="{Binding IsNewTemplatePrimaryCta}"
+              Classes.BtnSecondary="{Binding IsNewTemplateSecondaryCta}"
+              IsEnabled="{Binding CanCreateTemplate}"
               Command="{Binding ToggleCreateTemplatePanelCommand}"
+              ToolTip.Tip="{Binding NewTemplateButtonTooltip}"
+              ToolTip.ShowOnDisabled="True"
               Content="{Binding LibraryNewTemplate, Source={x:Static loc:Loc.Instance}}" />
     </Grid>
+
+    <!-- Active Template Build Progress Card (Twin of BaseImagesView) -->
+    <Border x:Name="TemplateBuildProgressCard"
+            IsVisible="{Binding HasTemplateBuildProgress}"
+            Background="{DynamicResource SubtleBgBrush}"
+            BorderBrush="{DynamicResource LineBrush}"
+            BorderThickness="1"
+            CornerRadius="10"
+            Padding="18,16">
+      <StackPanel Spacing="11">
+        <Grid ColumnDefinitions="*,Auto">
+          <StackPanel Grid.Column="0"
+                      Orientation="Horizontal"
+                      Spacing="9"
+                      VerticalAlignment="Center">
+            <Panel Width="15" Height="15" VerticalAlignment="Center">
+              <Ellipse Classes="StatusPulseRing" IsVisible="{Binding IsTemplateBuilding}" />
+              <Ellipse Classes="StatusDot Blue" />
+            </Panel>
+            <TextBlock Text="{Binding TemplateBuildProgressTitle}"
+                       FontSize="13.5"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+
+          <Button x:Name="CancelTemplateBuildButton"
+                  Grid.Column="1"
+                  Classes="BtnQuiet"
+                  Height="28"
+                  Padding="11,0"
+                  FontSize="12"
+                  Margin="12,0,0,0"
+                  IsVisible="{Binding IsTemplateBuilding}"
+                  IsEnabled="{Binding CanCancelTemplateBuild}"
+                  Command="{Binding CancelTemplateBuildCommand}"
+                  Content="{Binding TemplateBuildCancelButtonText}" />
+        </Grid>
+
+        <ProgressBar Classes="FlatProgress"
+                     Height="4"
+                     MinHeight="4"
+                     CornerRadius="2"
+                     Minimum="0"
+                     Maximum="100"
+                     Value="{Binding TemplateBuildProgressPercent}" />
+
+        <ItemsControl ItemsSource="{Binding TemplateBuildSteps}"
+                      IsVisible="{Binding HasTemplateBuildSteps}"
+                      Margin="0,3,0,0">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <StackPanel Spacing="9" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:OnboardingBuildStepItem">
+              <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <Panel Width="16" Height="16" VerticalAlignment="Center">
+                  <controls:SvgIcon Kind="Check"
+                                    IconSize="14"
+                                    StrokeThickness="2.4"
+                                    Foreground="{DynamicResource DotOnBrush}"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    IsVisible="{Binding IsCompleted}" />
+                  <Panel Width="13"
+                         Height="13"
+                         HorizontalAlignment="Center"
+                         VerticalAlignment="Center"
+                         IsVisible="{Binding IsActive}">
+                    <Ellipse Width="13"
+                             Height="13"
+                             Stroke="{DynamicResource LineStrongBrush}"
+                             StrokeThickness="1.8" />
+                    <Arc Classes="OnboardingSpinner"
+                         Width="13"
+                         Height="13"
+                         StartAngle="0"
+                         SweepAngle="100"
+                         Stroke="{DynamicResource AccentTextBrush}"
+                         StrokeThickness="1.8"
+                         StrokeLineCap="Round" />
+                  </Panel>
+                </Panel>
+                <TextBlock Text="{Binding DisplayText}"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           VerticalAlignment="Center"
+                           IsVisible="{Binding IsCompleted}" />
+                <TextBlock Text="{Binding DisplayText}"
+                           FontSize="12.5"
+                           FontWeight="Medium"
+                           Foreground="{DynamicResource InkBrush}"
+                           VerticalAlignment="Center"
+                           IsVisible="{Binding IsActive}" />
+              </StackPanel>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </StackPanel>
+    </Border>
 
     <!-- Templates 3-Column Aligned Hairline Table -->
     <TextBlock Text="{Binding LibraryEmptyTemplates, Source={x:Static loc:Loc.Instance}}"
@@ -78,6 +185,7 @@
 
                   <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                     <TextBlock Classes="RowName"
+                               Opacity="{Binding OutdatedDimOpacity}"
                                Text="{Binding Name}"
                                TextTrimming="CharacterEllipsis" />
                     <TextBlock Classes="PropSub"
@@ -129,6 +237,7 @@
 
                   <Grid ColumnDefinitions="56,56,*"
                         VerticalAlignment="Center"
+                        Opacity="{Binding OutdatedDimOpacity}"
                         IsVisible="{Binding IsNotBusy}">
                     <!-- Slot 0: Dependent Sandboxes -->
                     <Border Grid.Column="0"
@@ -241,13 +350,14 @@
                             IsEnabled="{Binding CanClone}"
                             Command="{Binding $parent[UserControl].((vm:LibraryViewModel)DataContext).CloneTemplateCommand}"
                             CommandParameter="{Binding}"
-                            ToolTip.Tip="{Binding LibraryCloneTooltip, Source={x:Static loc:Loc.Instance}}"
+                            ToolTip.Tip="{Binding CloneTooltip}"
                             ToolTip.ShowOnDisabled="True">
                       <controls:SvgIcon Kind="Copy" IconSize="15" />
                     </Button>
 
                     <Button Grid.Column="4"
                             Classes="IconBtn Danger"
+                            Classes.Emphasized="{Binding IsOutdated}"
                             IsEnabled="{Binding CanDelete}"
                             Command="{Binding $parent[UserControl].((vm:LibraryViewModel)DataContext).RequestDeleteTemplateCommand}"
                             CommandParameter="{Binding}"

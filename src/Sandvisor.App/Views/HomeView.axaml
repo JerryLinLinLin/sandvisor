@@ -15,7 +15,9 @@
       <Panel MinHeight="330">
         <!-- IDLE COMPOSER (Hidden While Launching; Responsive Right Cap Prevents Overstretching on Wide Screens) -->
         <Grid MinHeight="330"
-              IsVisible="{Binding IsHomeIdle}">
+              IsVisible="{Binding IsHomeIdle}"
+              IsEnabled="{Binding IsHomeComposerEnabled}"
+              Opacity="{Binding HomeComposerOpacity}">
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*" MinWidth="260" />
             <ColumnDefinition Width="0.72*" MinWidth="310" MaxWidth="440" />
@@ -214,6 +216,50 @@
         </Border>
       </Grid>
 
+        <!-- OUTDATED BASE IMAGES / TEMPLATES OVERLAY (Centered Card Over Disabled Composer) -->
+        <Border x:Name="HomeOutdatedComposerOverlay"
+                CornerRadius="11"
+                Background="Transparent"
+                IsVisible="{Binding ShowHomeOutdatedComposerOverlay}"
+                Padding="24">
+          <Border HorizontalAlignment="Center"
+                  VerticalAlignment="Center"
+                  MaxWidth="420"
+                  CornerRadius="10"
+                  Background="{DynamicResource ToastBgBrush}"
+                  BorderBrush="{DynamicResource LineStrongBrush}"
+                  BorderThickness="1"
+                  BoxShadow="{DynamicResource ToastShadow}"
+                  Padding="24,20">
+            <StackPanel Spacing="10" HorizontalAlignment="Center">
+              <controls:SvgIcon Kind="AlertTriangle"
+                                IconSize="26"
+                                Foreground="{DynamicResource DotWarnBrush}"
+                                HorizontalAlignment="Center" />
+              <TextBlock Text="{Binding HomeOutdatedOverlayTitle}"
+                         FontSize="15"
+                         FontWeight="SemiBold"
+                         Foreground="{DynamicResource InkBrush}"
+                         HorizontalAlignment="Center"
+                         TextAlignment="Center"
+                         TextWrapping="Wrap" />
+              <TextBlock Text="{Binding HomeOutdatedOverlaySubtitle}"
+                         FontSize="12.5"
+                         LineHeight="18"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         HorizontalAlignment="Center"
+                         TextAlignment="Center"
+                         TextWrapping="Wrap" />
+              <Button x:Name="HomeOutdatedOverlayActionButton"
+                      Classes="BtnPrimary"
+                      Margin="0,4,0,0"
+                      HorizontalAlignment="Center"
+                      Command="{Binding NavigateFromHomeOutdatedOverlayCommand}"
+                      Content="{Binding HomeOutdatedOverlayActionText}" />
+            </StackPanel>
+          </Border>
+        </Border>
+
         <!-- ACTIVE LAUNCHING VIEW: Pure Minimal Checklist Only (✓ / Spinner + One Explanatory Line) -->
         <Border x:Name="HomeLaunchStatusPanel"
                 CornerRadius="11"
@@ -330,10 +376,12 @@
                                IsVisible="{Binding IsPulsing}" />
                       <Ellipse Classes="StatusDot"
                                Classes.On="{Binding IsDotOn}"
+                               Classes.Warn="{Binding IsDotWarn}"
                                Classes.Blue="{Binding IsDotBlue}"
                                Classes.Off="{Binding IsDotOff}" />
                     </Panel>
                     <TextBlock Classes="RowName"
+                               Opacity="{Binding NameOpacity}"
                                Text="{Binding Name}"
                                VerticalAlignment="Center" />
                   </StackPanel>
@@ -382,9 +430,20 @@
                                 Spacing="14"
                                 VerticalAlignment="Center"
                                 IsVisible="{Binding ShowQuietMeta}">
+                      <!-- Outdated Warning Outline Icon with Tooltip (Zero Redundant Text Label) -->
+                      <Border Background="Transparent"
+                              Padding="2"
+                              IsVisible="{Binding IsOutdated}"
+                              ToolTip.Tip="{Binding OutdatedRowTooltip}">
+                        <controls:SvgIcon Kind="AlertTriangle"
+                                          IconSize="14"
+                                          Foreground="{DynamicResource DotWarnBrush}" />
+                      </Border>
+
                       <!-- Quiet Network Icon with Tooltip -->
                       <Border Background="Transparent"
                               Padding="2"
+                              IsVisible="{Binding IsNotOutdated}"
                               ToolTip.Tip="{Binding NetworkTooltip}">
                         <controls:SvgIcon Kind="{Binding NetworkIcon}"
                                           IconSize="14"
@@ -406,8 +465,9 @@
                         <Button Classes="IconBtn"
                                 Click="OnOpenFileInSandboxClick"
                                 Tag="{Binding}"
-                                IsEnabled="{Binding IsNotBusy}"
-                                ToolTip.Tip="{Binding HomeOpenFileInSandboxTooltip, Source={x:Static loc:Loc.Instance}}">
+                                IsEnabled="{Binding CanOpenFile}"
+                                ToolTip.Tip="{Binding OpenFileTooltip}"
+                                ToolTip.ShowOnDisabled="True">
                           <controls:SvgIcon Kind="FilePlus" IconSize="16" />
                         </Button>
 
@@ -421,10 +481,21 @@
 
                         <Button Classes="IconBtn"
                                 IsVisible="{Binding ShowPlayButton}"
+                                IsEnabled="{Binding CanLaunch}"
                                 Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).LaunchSandboxRowCommand}"
                                 CommandParameter="{Binding}"
-                                ToolTip.Tip="{Binding SandboxesLaunch, Source={x:Static loc:Loc.Instance}}">
+                                ToolTip.Tip="{Binding PlayTooltip}"
+                                ToolTip.ShowOnDisabled="True">
                           <controls:SvgIcon Kind="Play" IconSize="15" />
+                        </Button>
+
+                        <Button Classes="IconBtn Danger Emphasized"
+                                IsVisible="{Binding IsOutdated}"
+                                IsEnabled="{Binding IsNotBusy}"
+                                Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).RequestDeleteHomeSandboxCommand}"
+                                CommandParameter="{Binding}"
+                                ToolTip.Tip="{Binding SandboxesDeleteTooltip, Source={x:Static loc:Loc.Instance}}">
+                          <controls:SvgIcon Kind="Trash" IconSize="15" />
                         </Button>
                       </StackPanel>
                     </StackPanel>
