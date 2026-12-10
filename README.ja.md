@@ -17,20 +17,6 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2E7D32" alt="License: Apache-2.0"></a>
 </p>
 
-<p>
-  <a href="#主な機能">主な機能</a> |
-  <a href="#比較">比較</a> |
-  <a href="#クイックスタート">クイックスタート</a> |
-  <a href="#ドキュメント">ドキュメント</a>
-</p>
-
-<br>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png">
-  <img src="docs/images/hero-light.png" alt="Sandvisor のメイン画面：ドラッグ＆ドロップによるサンドボックス起動、待機状態、実行中の隔離サンドボックスを表示">
-</picture>
-
 </div>
 
 ## 主な機能

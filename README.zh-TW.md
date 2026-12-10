@@ -17,20 +17,6 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2E7D32" alt="License: Apache-2.0"></a>
 </p>
 
-<p>
-  <a href="#核心功能">核心功能</a> |
-  <a href="#方案比較">方案比較</a> |
-  <a href="#快速開始">快速開始</a> |
-  <a href="#相關文件">相關文件</a>
-</p>
-
-<br>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png">
-  <img src="docs/images/hero-light.png" alt="Sandvisor 主介面：支援拖曳檔案至沙盒執行，顯示背景待命狀態與執行中的隔離沙盒">
-</picture>
-
 </div>
 
 ## 核心功能
