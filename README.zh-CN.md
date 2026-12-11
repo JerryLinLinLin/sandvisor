@@ -118,7 +118,7 @@
 
 ## 开源协议
 
-Sandvisor 基于 [Apache License 2.0](LICENSE) 协议开源。版权与归属说明请参阅 [NOTICE](NOTICE)。
+Copyright © 2026 Hai Lin。Sandvisor 基于 [Apache License 2.0](LICENSE) 协议开源。版权与归属说明请参阅 [NOTICE](NOTICE)。
 
 <!-- 仓库公开后取消下方注释即可显示 Star History：
 ## Star History
