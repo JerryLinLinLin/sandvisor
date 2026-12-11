@@ -76,12 +76,20 @@
                       VerticalAlignment="Center"
                       IsVisible="{Binding HasSelectedSandbox}">
             <Ellipse Classes="StatusDot"
-                     Classes.On="{Binding IsSelectedRunning}"
+                     Classes.On="{Binding IsSelectedRunningHealthy}"
+                     Classes.Warn="{Binding IsSelectedAgentUnresponsive}"
                      Classes.Off="{Binding IsSelectedStopped}" />
             <TextBlock Text="{Binding SelectedStatusLabel}"
                        FontSize="12.5"
                        Foreground="{DynamicResource InkSecondaryBrush}"
-                       VerticalAlignment="Center" />
+                       VerticalAlignment="Center"
+                       IsVisible="{Binding !IsSelectedAgentUnresponsive}" />
+            <TextBlock Text="{Binding SelectedStatusLabel}"
+                       FontSize="12.5"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource DotWarnBrush}"
+                       VerticalAlignment="Center"
+                       IsVisible="{Binding IsSelectedAgentUnresponsive}" />
             <Button Classes="IconBtn"
                     Width="28"
                     Height="28"
@@ -141,37 +149,72 @@
         </Grid>
       </Border>
 
-      <!-- CALM MONITORING-DISABLED BANNER -->
-      <Border x:Name="MonitoringDisabledBanner"
-              Grid.Row="1"
-              IsVisible="{Binding ShowMonitoringDisabledBanner}"
-              Background="{DynamicResource SubtleBgBrush}"
-              BorderBrush="{DynamicResource LineBrush}"
-              BorderThickness="0,0,0,1"
-              Padding="24,8">
-        <Grid ColumnDefinitions="*,Auto">
-          <StackPanel Grid.Column="0"
-                      Orientation="Horizontal"
-                      Spacing="8"
-                      VerticalAlignment="Center">
-            <controls:SvgIcon Kind="Info"
-                              IconSize="14"
-                              Foreground="{DynamicResource InkSecondaryBrush}"
-                              VerticalAlignment="Center" />
-            <TextBlock Text="{Binding InspectorMonitoringDisabledBanner, Source={x:Static loc:Loc.Instance}}"
-                       FontSize="12.5"
-                       Foreground="{DynamicResource InkSecondaryBrush}"
-                       VerticalAlignment="Center"
-                       TextTrimming="CharacterEllipsis" />
-          </StackPanel>
+      <!-- TOP CALM STATUS BANNERS (MUTUALLY EXCLUSIVE) -->
+      <StackPanel Grid.Row="1" Spacing="0">
+        <!-- CALM AGENT-UNRESPONSIVE BANNER -->
+        <Border x:Name="AgentUnresponsiveBanner"
+                IsVisible="{Binding ShowAgentUnresponsiveBanner}"
+                Background="{DynamicResource WarnSoftBrush}"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="24,8">
+          <Grid ColumnDefinitions="*,12,Auto">
+            <Grid Grid.Column="0" ColumnDefinitions="Auto,*">
+              <controls:SvgIcon Grid.Column="0"
+                                Kind="Unplug"
+                                IconSize="14"
+                                StrokeThickness="1.75"
+                                Foreground="{DynamicResource DotWarnBrush}"
+                                VerticalAlignment="Center"
+                                Margin="0,0,8,0" />
+              <TextBlock Grid.Column="1"
+                         Text="{Binding AgentInspectorBanner, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkBrush}"
+                         VerticalAlignment="Center"
+                         TextWrapping="Wrap" />
+            </Grid>
 
-          <Button x:Name="OpenSettingsFromBannerButton"
-                  Grid.Column="1"
-                  Classes="BtnQuietLink"
-                  Command="{Binding OpenSelectedSandboxSettingsCommand}"
-                  Content="{Binding InspectorMonitoringOpenSandbox, Source={x:Static loc:Loc.Instance}}" />
-        </Grid>
-      </Border>
+            <Button x:Name="OpenSandboxFromAgentBannerButton"
+                    Grid.Column="2"
+                    Classes="BtnQuietLink"
+                    VerticalAlignment="Center"
+                    Command="{Binding OpenSelectedSandboxStatusCommand}"
+                    Content="{Binding AgentInspectorOpenSandbox, Source={x:Static loc:Loc.Instance}}" />
+          </Grid>
+        </Border>
+
+        <!-- CALM MONITORING-DISABLED BANNER -->
+        <Border x:Name="MonitoringDisabledBanner"
+                IsVisible="{Binding ShowMonitoringDisabledBanner}"
+                Background="{DynamicResource SubtleBgBrush}"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="24,8">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0"
+                        Orientation="Horizontal"
+                        Spacing="8"
+                        VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Info"
+                                IconSize="14"
+                                Foreground="{DynamicResource InkSecondaryBrush}"
+                                VerticalAlignment="Center" />
+              <TextBlock Text="{Binding InspectorMonitoringDisabledBanner, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center"
+                         TextTrimming="CharacterEllipsis" />
+            </StackPanel>
+
+            <Button x:Name="OpenSettingsFromBannerButton"
+                    Grid.Column="1"
+                    Classes="BtnQuietLink"
+                    Command="{Binding OpenSelectedSandboxSettingsCommand}"
+                    Content="{Binding InspectorMonitoringOpenSandbox, Source={x:Static loc:Loc.Instance}}" />
+          </Grid>
+        </Border>
+      </StackPanel>
 
       <!-- MAIN STAGE: EMPTY SANDBOXES STATE OR WORKSPACE + RIGHT DETAIL DRAWER SPLIT -->
       <Panel Grid.Row="2">
@@ -977,6 +1020,8 @@
                                             VerticalAlignment="Center"
                                             Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).ExtractSingleArtifactRowCommand}"
                                             CommandParameter="{Binding}"
+                                            ToolTip.Tip="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).ExtractSingleArtifactTooltip}"
+                                            ToolTip.ShowOnDisabled="True"
                                             Content="{Binding InspectorArtifactExtractButton, Source={x:Static loc:Loc.Instance}}" />
                                   </Border>
                                 </StackPanel>
@@ -2008,6 +2053,8 @@
                           HorizontalAlignment="Stretch"
                           IsVisible="{Binding SelectedDetail.CanDumpMemory, FallbackValue=False}"
                           IsEnabled="{Binding CanDumpSelectedProcess}"
+                          ToolTip.Tip="{Binding DumpMemoryTooltip}"
+                          ToolTip.ShowOnDisabled="True"
                           Command="{Binding DumpProcessMemoryCommand}">
                     <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
                       <controls:SvgIcon Kind="Download" IconSize="14" VerticalAlignment="Center" />
@@ -2020,6 +2067,8 @@
                           HorizontalAlignment="Stretch"
                           IsVisible="{Binding SelectedDetail.CanExtractArtifact, FallbackValue=False}"
                           IsEnabled="{Binding CanExtractSelectedArtifact}"
+                          ToolTip.Tip="{Binding ExtractSingleArtifactTooltip}"
+                          ToolTip.ShowOnDisabled="True"
                           Command="{Binding ExtractSingleArtifactCommand}">
                     <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
                       <controls:SvgIcon Kind="Download" IconSize="14" VerticalAlignment="Center" />

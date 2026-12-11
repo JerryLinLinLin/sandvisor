@@ -149,6 +149,46 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         }
     }
 
+    public void MarkSandboxStopped(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        TryExecuteWithDatabase(
+            sandboxId,
+            fallbackName: null,
+            createIfMissing: false,
+            preOpenGuard: null,
+            db =>
+            {
+                _ = db.MarkRunningProcessesExited();
+                return true;
+            },
+            out _);
+    }
+
+    public void NotifyAgentRestarted(string sandboxId, string? newAgentInstanceId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        TryExecuteWithDatabase(
+            sandboxId,
+            fallbackName: null,
+            createIfMissing: false,
+            preOpenGuard: null,
+            db =>
+            {
+                db.ResetGuestCursorForAgentRestart(newAgentInstanceId);
+                return true;
+            },
+            out _);
+    }
+
     public async Task PollRunningSessionAsync(
         ActiveSandboxSession session,
         CancellationToken cancellationToken = default)
@@ -157,6 +197,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
         if (!session.IsTelemetryEnabled
             || session.RuntimeVmId == Guid.Empty
+            || session.AgentHealth == GuestAgentHealth.Unresponsive
             || Volatile.Read(ref _disposed) != 0)
         {
             return;
@@ -182,7 +223,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 session.Name,
                 createIfMissing: true,
                 preOpenGuard: IsSessionStillActive,
-                db => db.PreparePollCursor(session.Name, session.RuntimeVmId),
+                db => db.PreparePollCursor(session.Name, session.RuntimeVmId, session.LastKnownAgentInstanceId),
                 out long afterGuestSequence))
             {
                 return;
@@ -304,6 +345,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             : profile?.EnableBehaviorMonitoring
                 ?? (await _configStore.GetSettingsAsync(cancellationToken).ConfigureAwait(false)).EnableBehaviorMonitoring;
         string? knownName = runningSession?.Name ?? profile?.Name;
+        GuestAgentHealth agentHealth = runningSession?.AgentHealth ?? GuestAgentHealth.Healthy;
 
         bool hasDb = TryExecuteWithDatabase(
             trimmedId,
@@ -315,7 +357,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 isRunning,
                 isMonitoringEnabled,
                 canOfflineScan,
-                afterSequence),
+                afterSequence,
+                agentHealth),
             out SandboxTelemetrySnapshot snapshot);
 
         if (!isRunning && profile is null && !hasDb)
@@ -343,7 +386,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 OfflineArtifacts: [],
                 ProcessIconsBase64: null,
                 DatabaseSizeBytes: 0,
-                IsMonitoringEnabled: isMonitoringEnabled);
+                IsMonitoringEnabled: isMonitoringEnabled,
+                AgentHealth: agentHealth);
         }
 
         return new IpcResponse(
@@ -388,6 +432,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             : profile?.EnableBehaviorMonitoring
                 ?? (await _configStore.GetSettingsAsync(cancellationToken).ConfigureAwait(false)).EnableBehaviorMonitoring;
         string? knownName = runningSession?.Name ?? profile?.Name;
+        GuestAgentHealth agentHealth = runningSession?.AgentHealth ?? GuestAgentHealth.Healthy;
 
         bool hasDb = TryExecuteWithDatabase(
             trimmedId,
@@ -398,7 +443,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 knownName ?? db.SandboxName,
                 isRunning,
                 isMonitoringEnabled,
-                canOfflineScan),
+                canOfflineScan,
+                agentHealth),
             out TelemetrySummaryResponse summary);
 
         if (!isRunning && profile is null && !hasDb)
@@ -430,7 +476,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 GraphProcesses: [],
                 GraphFiles: [],
                 GraphRegistry: [],
-                GraphNetwork: []);
+                GraphNetwork: [],
+                AgentHealth: agentHealth);
         }
 
         return new IpcResponse(
@@ -695,6 +742,13 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             if (isRunning)
             {
                 HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession!);
+                if (runningSession!.AgentHealth == GuestAgentHealth.Unresponsive)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", runningSession.Name));
+                }
             }
 
             SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
@@ -921,6 +975,14 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         }
 
         HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession);
+
+        if (runningSession.AgentHealth == GuestAgentHealth.Unresponsive)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", runningSession.Name));
+        }
 
         string outputPath = ResolveMemoryDumpOutputPath(
             _configStore.DataRootPath,

@@ -179,14 +179,22 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasSelectedSandbox))]
+    [NotifyPropertyChangedFor(nameof(ShowAgentUnresponsiveBanner))]
     [NotifyPropertyChangedFor(nameof(ShowMonitoringDisabledBanner))]
     [NotifyPropertyChangedFor(nameof(IsSelectedRunning))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedRunningHealthy))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedAgentUnresponsive))]
     [NotifyPropertyChangedFor(nameof(IsSelectedStopped))]
     [NotifyPropertyChangedFor(nameof(SelectedStatusLabel))]
     [NotifyPropertyChangedFor(nameof(CanOfflineScan))]
     [NotifyPropertyChangedFor(nameof(CanRunOfflineScan))]
     [NotifyPropertyChangedFor(nameof(OfflineScanTooltip))]
     [NotifyPropertyChangedFor(nameof(CanExtractAllArtifacts))]
+    [NotifyPropertyChangedFor(nameof(ExportAllTooltip))]
+    [NotifyPropertyChangedFor(nameof(CanDumpSelectedProcess))]
+    [NotifyPropertyChangedFor(nameof(DumpMemoryTooltip))]
+    [NotifyPropertyChangedFor(nameof(CanExtractSelectedArtifact))]
+    [NotifyPropertyChangedFor(nameof(ExtractSingleArtifactTooltip))]
     [NotifyCanExecuteChangedFor(nameof(ExtractSingleArtifactRowCommand))]
     public partial InspectorSandboxOption? SelectedSandbox { get; set; }
 
@@ -198,11 +206,19 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     public bool IsSelectedRunning => _summary?.IsRunning ?? SelectedSandbox?.IsRunning ?? false;
 
+    public bool IsSelectedAgentUnresponsive => IsSelectedRunning
+        && (SelectedSandbox?.AgentHealth == GuestAgentHealth.Unresponsive
+            || _summary?.AgentHealth == GuestAgentHealth.Unresponsive);
+
+    public bool IsSelectedRunningHealthy => IsSelectedRunning && !IsSelectedAgentUnresponsive;
+
     public bool IsSelectedStopped => HasSelectedSandbox && !IsSelectedRunning;
 
-    public string SelectedStatusLabel => IsSelectedRunning
-        ? Loc.Instance.SandboxesStatusRunning
-        : Loc.Instance.SandboxesStatusSaved;
+    public string SelectedStatusLabel => IsSelectedAgentUnresponsive
+        ? Loc.Instance.AgentUnresponsiveShort
+        : IsSelectedRunning
+            ? Loc.Instance.SandboxesStatusRunning
+            : Loc.Instance.SandboxesStatusSaved;
 
     public bool CanOfflineScan => _summary?.CanOfflineScan ?? SelectedSandbox?.CanOfflineScan ?? false;
 
@@ -237,11 +253,16 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyCanExecuteChangedFor(nameof(ExtractSingleArtifactRowCommand))]
     public partial bool IsExtracting { get; set; }
 
-    public bool CanExtractAllArtifacts => SelectedSandbox is not null && HasExtractableFiles && !IsExtracting;
+    public bool CanExtractAllArtifacts => SelectedSandbox is not null
+        && HasExtractableFiles
+        && !IsExtracting
+        && !IsSelectedAgentUnresponsive;
 
-    public string ExportAllTooltip => HasExtractableFiles
-        ? Loc.Instance.InspectorExportAllTooltip
-        : Loc.Instance.InspectorNoExtractableArtifactsTooltip;
+    public string ExportAllTooltip => IsSelectedAgentUnresponsive
+        ? Loc.Instance.AgentUnavailableControlTooltip
+        : HasExtractableFiles
+            ? Loc.Instance.InspectorExportAllTooltip
+            : Loc.Instance.InspectorNoExtractableArtifactsTooltip;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanDumpSelectedProcess))]
@@ -254,7 +275,11 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     public bool IsMonitoringDisabled => !IsMonitoringEnabled;
 
-    public bool ShowMonitoringDisabledBanner => HasSelectedSandbox && !IsMonitoringEnabled;
+    public bool ShowAgentUnresponsiveBanner => HasSelectedSandbox && IsSelectedAgentUnresponsive;
+
+    public bool ShowMonitoringDisabledBanner => HasSelectedSandbox
+        && !IsMonitoringEnabled
+        && !ShowAgentUnresponsiveBanner;
 
     // ---------- 6 Tabs (EXACT Order: Graph, Process Tree, Artifacts, Files, Registry, Network) ----------
 
@@ -663,9 +688,22 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             or BehaviorGraphNodeKind.Registry
             or BehaviorGraphNodeKind.Network };
 
-    public bool CanDumpSelectedProcess => SelectedDetail is { CanDumpMemory: true } && !IsDumpingMemory;
+    public bool CanDumpSelectedProcess => SelectedDetail is { CanDumpMemory: true }
+        && IsSelectedRunning
+        && !IsDumpingMemory
+        && !IsSelectedAgentUnresponsive;
 
-    public bool CanExtractSelectedArtifact => SelectedDetail is { CanExtractArtifact: true } && !IsExtracting;
+    public string? DumpMemoryTooltip => IsSelectedAgentUnresponsive
+        ? Loc.Instance.AgentUnavailableControlTooltip
+        : null;
+
+    public bool CanExtractSelectedArtifact => SelectedDetail is { CanExtractArtifact: true }
+        && !IsExtracting
+        && !IsSelectedAgentUnresponsive;
+
+    public string? ExtractSingleArtifactTooltip => IsSelectedAgentUnresponsive
+        ? Loc.Instance.AgentUnavailableControlTooltip
+        : null;
 
     // ---------- Public Synchronization & Entry Points ----------
 
@@ -673,16 +711,16 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         SandvisorStateDocument state,
         IReadOnlyList<RunningSandboxInfo> runningSandboxes)
     {
-        HashSet<string> runningIds = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, GuestAgentHealth> runningHealthById = new(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < runningSandboxes.Count; i++)
         {
             if (runningSandboxes[i].State != SandboxInstanceState.Maintenance)
             {
-                runningIds.Add(runningSandboxes[i].SandboxId);
+                runningHealthById[runningSandboxes[i].SandboxId] = runningSandboxes[i].AgentHealth;
             }
         }
 
-        List<(string Id, string Name, bool IsRunning, bool CanOfflineScan)> desired = [];
+        List<(string Id, string Name, bool IsRunning, bool CanOfflineScan, GuestAgentHealth AgentHealth)> desired = [];
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < runningSandboxes.Count; i++)
@@ -703,7 +741,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 }
             }
 
-            desired.Add((r.SandboxId, r.Name, true, hasProfileDisk));
+            desired.Add((r.SandboxId, r.Name, true, hasProfileDisk, r.AgentHealth));
         }
 
         for (int i = 0; i < state.Sandboxes.Count; i++)
@@ -714,12 +752,13 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 continue;
             }
 
-            bool isRunning = runningIds.Contains(p.Id);
+            bool isRunning = runningHealthById.TryGetValue(p.Id, out GuestAgentHealth health);
             bool canScan = !string.IsNullOrWhiteSpace(p.ActiveVhdxPath);
-            desired.Add((p.Id, p.Name, isRunning, canScan));
+            desired.Add((p.Id, p.Name, isRunning, canScan, isRunning ? health : GuestAgentHealth.Healthy));
         }
 
         string? previousSelectedId = SelectedSandbox?.SandboxId;
+        bool selectedRunningStateChanged = false;
         _suppressSelectionFetch = true;
         try
         {
@@ -738,9 +777,17 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 if (existingIdx >= 0)
                 {
                     InspectorSandboxOption item = Sandboxes[existingIdx];
+                    bool isSelectedItem = previousSelectedId is not null
+                        && string.Equals(item.SandboxId, previousSelectedId, StringComparison.OrdinalIgnoreCase);
+                    if (isSelectedItem && item.IsRunning != entry.IsRunning)
+                    {
+                        selectedRunningStateChanged = true;
+                    }
+
                     item.Name = entry.Name;
                     item.IsRunning = entry.IsRunning;
                     item.CanOfflineScan = entry.CanOfflineScan;
+                    item.AgentHealth = entry.AgentHealth;
                     if (existingIdx != i)
                     {
                         Sandboxes.Move(existingIdx, i);
@@ -748,7 +795,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 }
                 else
                 {
-                    Sandboxes.Insert(i, new InspectorSandboxOption(entry.Id, entry.Name, entry.IsRunning, entry.CanOfflineScan));
+                    Sandboxes.Insert(
+                        i,
+                        new InspectorSandboxOption(entry.Id, entry.Name, entry.IsRunning, entry.CanOfflineScan, entry.AgentHealth));
                 }
             }
 
@@ -760,6 +809,10 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             if (!ReferenceEquals(SelectedSandbox, next))
             {
                 SelectedSandbox = next;
+            }
+            else if (selectedRunningStateChanged)
+            {
+                _loadedPageTab = null;
             }
         }
         finally
@@ -1048,6 +1101,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
         _openSettings?.Invoke();
     }
+
+    [RelayCommand]
+    private void OpenSelectedSandboxStatus() => OpenSelectedSandboxSettings();
 
     [RelayCommand]
     private void GoToHome() => _openHome?.Invoke();
@@ -1587,7 +1643,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             || SelectedDetail is null
             || !SelectedDetail.CanExtractArtifact
             || string.IsNullOrWhiteSpace(SelectedDetail.TargetGuestPath)
-            || IsExtracting)
+            || IsExtracting
+            || IsSelectedAgentUnresponsive)
         {
             return;
         }
@@ -1600,6 +1657,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         return row is { CanExtract: true }
             && !string.IsNullOrWhiteSpace(row.Path)
             && !IsExtracting
+            && !IsSelectedAgentUnresponsive
             && SelectedSandbox is not null;
     }
 
@@ -1672,7 +1730,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             || SelectedDetail is null
             || !SelectedDetail.CanDumpMemory
             || !SelectedDetail.TargetProcessId.HasValue
-            || IsDumpingMemory)
+            || !IsSelectedRunning
+            || IsDumpingMemory
+            || IsSelectedAgentUnresponsive)
         {
             return;
         }
@@ -1736,6 +1796,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
         if (!string.Equals(left.SandboxId, right.SandboxId, StringComparison.OrdinalIgnoreCase)
             || left.IsRunning != right.IsRunning
+            || left.AgentHealth != right.AgentHealth
             || left.IsMonitoringEnabled != right.IsMonitoringEnabled
             || left.CanOfflineScan != right.CanOfflineScan
             || left.HasOfflineScan != right.HasOfflineScan
@@ -1759,6 +1820,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             TelemetryProcessRecord rp = right.GraphProcesses[i];
             if (lp.ProcessId != rp.ProcessId
                 || lp.ParentProcessId != rp.ParentProcessId
+                || lp.ProcessStartKey != rp.ProcessStartKey
+                || lp.StartedAtUtc != rp.StartedAtUtc
                 || lp.IsAlive != rp.IsAlive
                 || lp.ExitCode != rp.ExitCode
                 || lp.ExitedAtUtc != rp.ExitedAtUtc
@@ -1780,6 +1843,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         bool sameSummary = AreSummariesEquivalent(_summary, summary);
         bool activeTableAlreadyLoaded = SelectedTab == InspectorTab.Graph
             || (!forcePageRefresh
+                && sameSummary
                 && _loadedPageTab == SelectedTab
                 && string.Equals(_loadedPageSandboxId, summary.SandboxId, StringComparison.OrdinalIgnoreCase)
                 && _loadedPageSequence == summary.LastSequence);
@@ -2456,8 +2520,11 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasSandboxes));
         OnPropertyChanged(nameof(HasNoSandboxes));
         OnPropertyChanged(nameof(HasSelectedSandbox));
+        OnPropertyChanged(nameof(ShowAgentUnresponsiveBanner));
         OnPropertyChanged(nameof(ShowMonitoringDisabledBanner));
         OnPropertyChanged(nameof(IsSelectedRunning));
+        OnPropertyChanged(nameof(IsSelectedRunningHealthy));
+        OnPropertyChanged(nameof(IsSelectedAgentUnresponsive));
         OnPropertyChanged(nameof(IsSelectedStopped));
         OnPropertyChanged(nameof(SelectedStatusLabel));
         OnPropertyChanged(nameof(CanOfflineScan));
@@ -2467,8 +2534,11 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(CanExtractAllArtifacts));
         OnPropertyChanged(nameof(ExportAllTooltip));
         OnPropertyChanged(nameof(CanDumpSelectedProcess));
+        OnPropertyChanged(nameof(DumpMemoryTooltip));
         OnPropertyChanged(nameof(CanExtractSelectedArtifact));
+        OnPropertyChanged(nameof(ExtractSingleArtifactTooltip));
         OnPropertyChanged(nameof(CanJumpToSelectedDetailTable));
+        ExtractSingleArtifactRowCommand.NotifyCanExecuteChanged();
     }
 
     private void NotifyTableEmptinessChanged()

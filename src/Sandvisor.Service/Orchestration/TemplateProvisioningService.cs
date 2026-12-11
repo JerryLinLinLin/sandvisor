@@ -56,6 +56,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
     private readonly CancellationToken _orchestratorToken;
     private readonly ActivityLogStore? _activityLog;
     private readonly TemplateProvisioningHook? _provisioningHook;
+    private readonly Action<SoftwareTemplateRecord>? _onTemplateSealed;
     private readonly Lock _buildStateLock = new();
     private readonly HashSet<string> _deletingBaseImageIds = new(StringComparer.OrdinalIgnoreCase);
 
@@ -79,7 +80,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         ILogger logger,
         CancellationToken orchestratorToken,
         ActivityLogStore? activityLog = null,
-        TemplateProvisioningHook? provisioningHook = null)
+        TemplateProvisioningHook? provisioningHook = null,
+        Action<SoftwareTemplateRecord>? onTemplateSealed = null)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(vhdxManager);
@@ -97,6 +99,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         _orchestratorToken = orchestratorToken;
         _activityLog = activityLog;
         _provisioningHook = provisioningHook;
+        _onTemplateSealed = onTemplateSealed;
     }
 
     public bool HasCustomProvisioningHook => _provisioningHook is not null;
@@ -1060,9 +1063,13 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                 AddCompletedStep("TemplateStep.SpecializingWindowsDone");
             }
 
-            // Step 5: Persist manual template as Draft (IsSealedReadOnly = false) so user can install apps or finalize.
+            // Step 5: Lock template VHDX read-only, persist as sealed/ready, ensure default template if needed,
+            // and trigger WarmStandbyPool reconciliation in the background.
             cancellationToken.ThrowIfCancellationRequested();
             ReportProgress("TemplateStep.Finalizing", 95);
+
+            _vhdxManager.SetReadOnlyLock(templateVhdxPath, readOnly: true);
+            HostEnvironmentService.TryGrantVmGroupAccess(templateVhdxPath, _logger);
 
             SoftwareTemplateRecord template = BuildTemplateRecord(
                 templateId: templateId,
@@ -1071,10 +1078,12 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                 baseImageId: baseImage.Id,
                 templateVhdxPath: templateVhdxPath,
                 staged: staged,
-                isSealedReadOnly: false);
+                isSealedReadOnly: true);
 
             await _configStore.UpsertTemplateAsync(template, cancellationToken).ConfigureAwait(false);
             templatePersisted = true;
+
+            await EnsureDefaultTemplateSettingAsync(template.Id, cancellationToken).ConfigureAwait(false);
 
             lock (_buildStateLock)
             {
@@ -1084,6 +1093,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
             AddCompletedStep("TemplateStep.Ready");
             ReportProgress("TemplateStep.Ready", 100, isCompleted: true);
             LogTemplateBuilt(_logger, template.Id, baseImage.Id, template.IsSealedReadOnly);
+            InvokeTemplateSealedCallbackBestEffort(template);
         }
         catch (OperationCanceledException)
         {
@@ -1383,6 +1393,23 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
             GuestComputerName: layout.GuestComputerName);
     }
 
+    private void InvokeTemplateSealedCallbackBestEffort(SoftwareTemplateRecord template)
+    {
+        if (_onTemplateSealed is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _onTemplateSealed(template);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogTemplateSealedCallbackWarning(_logger, template.Id, ex);
+        }
+    }
+
     private static HttpClient CreateHttpClient()
     {
         var client = new HttpClient
@@ -1480,4 +1507,13 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         ILogger logger,
         string computeSystemId,
         string reason);
+
+    [LoggerMessage(
+        EventId = 2412,
+        Level = LogLevel.Warning,
+        Message = "Post-seal notification callback failed for template '{TemplateId}'.")]
+    private static partial void LogTemplateSealedCallbackWarning(
+        ILogger logger,
+        string templateId,
+        Exception exception);
 }

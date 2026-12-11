@@ -976,6 +976,17 @@ internal sealed partial class SandboxStorageCoordinator
                             ?? state.Settings.EnableBehaviorMonitoring,
                     };
 
+                    if (isRunning
+                        && runningSession is not null
+                        && runningSession.AgentHealth == GuestAgentHealth.Unresponsive
+                        && RequiresLiveGuestAgentUpdate(runningSession, normalized))
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", runningSession.Name));
+                    }
+
                     await _configStore.UpsertSandboxAsync(normalized, cancellationToken).ConfigureAwait(false);
 
                     List<string> liveApplied = [];
@@ -1900,6 +1911,12 @@ internal sealed partial class SandboxStorageCoordinator
             }
             else if (session.RuntimeVmId != Guid.Empty)
             {
+                if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+                {
+                    throw new InvalidOperationException(
+                        SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
+                }
+
                 await EnableVpnTunnelOnRunningSessionAsync(session, nextNetwork, cancellationToken)
                     .ConfigureAwait(false);
             }
@@ -1924,6 +1941,12 @@ internal sealed partial class SandboxStorageCoordinator
         {
             if (session.RuntimeVmId != Guid.Empty)
             {
+                if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+                {
+                    throw new InvalidOperationException(
+                        SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
+                }
+
                 await EnableVpnTunnelOnRunningSessionAsync(session, nextNetwork, cancellationToken)
                     .ConfigureAwait(false);
             }
@@ -1953,7 +1976,7 @@ internal sealed partial class SandboxStorageCoordinator
                 await existingBridge.DisposeAsync().ConfigureAwait(false);
             }
 
-            if (session.RuntimeVmId != Guid.Empty)
+            if (session.RuntimeVmId != Guid.Empty && session.AgentHealth != GuestAgentHealth.Unresponsive)
             {
                 _ = await _guestControlClient
                     .ConfigureVpnTunnelAsync(session.RuntimeVmId, enabled: false, cancellationToken: cancellationToken)
@@ -2050,6 +2073,11 @@ internal sealed partial class SandboxStorageCoordinator
             {
                 restartRequiredFields.Add("SharedFolders");
             }
+            else if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+            {
+                throw new InvalidOperationException(
+                    SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
+            }
             else
             {
                 for (int i = 0; i < toRemove.Count; i++)
@@ -2066,6 +2094,7 @@ internal sealed partial class SandboxStorageCoordinator
                     session.RemoveProfilePlan9Mount(mount);
                 }
 
+                List<string>? addedMountPoints = null;
                 for (int i = 0; i < toAdd.Count; i++)
                 {
                     SharedFolderRule rule = toAdd[i];
@@ -2097,7 +2126,23 @@ internal sealed partial class SandboxStorageCoordinator
                         GuestMountPoint: mountPoint,
                         ReadOnly: rule.ReadOnly,
                         Share: share));
+                    addedMountPoints ??= [];
+                    addedMountPoints.Add(mountPoint);
                     LogLivePlan9MountAdded(_logger, session.SandboxId, share.AccessName, mountPoint, rule.ReadOnly);
+                }
+
+                if (addedMountPoints is { Count: > 0 } && !session.IsTemplateMaintenance)
+                {
+                    session.RecordWatchLaunchPaths(addedMountPoints);
+                    if (session.RuntimeVmId != Guid.Empty)
+                    {
+                        _ = await _guestControlClient.ConfigureTelemetryAsync(
+                            session.RuntimeVmId,
+                            telemetryEnabled: null,
+                            trackInteractiveShellChildren: null,
+                            watchLaunchPaths: addedMountPoints,
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
+                    }
                 }
 
                 liveApplied.Add("SharedFolders");
@@ -2257,6 +2302,64 @@ internal sealed partial class SandboxStorageCoordinator
 
             throw;
         }
+    }
+
+    private static bool RequiresLiveGuestAgentUpdate(ActiveSandboxSession session, SandboxProfile nextProfile)
+    {
+        bool desiredMonitoring = nextProfile.EnableBehaviorMonitoring ?? true;
+        if (session.IsTelemetryEnabled != desiredMonitoring)
+        {
+            return true;
+        }
+
+        if (session.HasPlan9Device)
+        {
+            IReadOnlyList<ActivePlan9Mount> activeMounts = session.GetProfilePlan9MountsSnapshot();
+            List<SharedFolderRule> nextPlan9Rules = [];
+            for (int i = 0; i < nextProfile.SharedFolders.Count; i++)
+            {
+                SharedFolderRule rule = nextProfile.SharedFolders[i];
+                if (!rule.UseSingleCopy && !string.IsNullOrWhiteSpace(rule.HostPath))
+                {
+                    nextPlan9Rules.Add(rule);
+                }
+            }
+
+            for (int i = 0; i < activeMounts.Count; i++)
+            {
+                if (!ContainsMatchingRule(nextPlan9Rules, activeMounts[i]))
+                {
+                    return true;
+                }
+            }
+
+            for (int i = 0; i < nextPlan9Rules.Count; i++)
+            {
+                if (!ContainsMatchingMount(activeMounts, nextPlan9Rules[i]))
+                {
+                    return true;
+                }
+            }
+        }
+
+        NetworkProfileConfig currentNetwork = session.EffectiveNetwork;
+        if (!AreNetworkConfigsEqual(currentNetwork, nextProfile.Network) && session.RuntimeVmId != Guid.Empty)
+        {
+            if (currentNetwork.Mode == NetworkIsolationMode.AirGapped
+                && nextProfile.Network.Mode == NetworkIsolationMode.VpnTunnel)
+            {
+                return true;
+            }
+
+            if (currentNetwork.Mode == NetworkIsolationMode.VpnTunnel
+                && nextProfile.Network.Mode == NetworkIsolationMode.VpnTunnel
+                && session.VpnTunnelBridge is null)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool CanUpdateEndpointAclLive(

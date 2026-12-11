@@ -118,6 +118,15 @@
                             </Border>
                             <Border Background="Transparent"
                                     Padding="1"
+                                    IsVisible="{Binding ShowAgentOfflineIcon}"
+                                    ToolTip.Tip="{Binding AgentOfflineIconTooltip}">
+                              <controls:SvgIcon Kind="Unplug"
+                                                IconSize="13"
+                                                StrokeThickness="1.75"
+                                                Foreground="{DynamicResource DotWarnBrush}" />
+                            </Border>
+                            <Border Background="Transparent"
+                                    Padding="1"
                                     IsVisible="{Binding ShowTemporaryBadge}"
                                     ToolTip.Tip="{Binding TemporaryBadgeTooltip}">
                               <controls:SvgIcon Kind="Hourglass"
@@ -285,7 +294,7 @@
                        Foreground="{DynamicResource DotWarnBrush}"
                        VerticalAlignment="Center"
                        Margin="2,2,0,0"
-                       IsVisible="{Binding ShowSelectedStatusOutdated}" />
+                       IsVisible="{Binding ShowSelectedStatusWarn}" />
           </StackPanel>
 
           <StackPanel Grid.Column="1"
@@ -301,6 +310,8 @@
             </Button>
 
             <Button Classes="IconBtn Bordered"
+                    Classes.Danger="{Binding IsSelectedSandboxAgentUnresponsive}"
+                    Classes.Emphasized="{Binding IsSelectedSandboxAgentUnresponsive}"
                     IsEnabled="{Binding CanStopSelected}"
                     Command="{Binding StopSelectedCommand}"
                     ToolTip.Tip="{Binding StopTooltip}"
@@ -423,6 +434,56 @@
                        Foreground="{DynamicResource InkBrush}"
                        TextWrapping="Wrap"
                        VerticalAlignment="Center" />
+          </Grid>
+        </Border>
+
+        <!-- Guest Agent Unresponsive Notice Banner -->
+        <Border x:Name="AgentUnresponsiveBanner"
+                Classes="WarnBanner"
+                Padding="14,12"
+                IsVisible="{Binding ShowSelectedAgentUnresponsiveBanner}">
+          <Grid ColumnDefinitions="*,14,Auto">
+            <Grid Grid.Column="0" ColumnDefinitions="Auto,*">
+              <controls:SvgIcon Grid.Column="0"
+                                Kind="Unplug"
+                                IconSize="16"
+                                StrokeThickness="1.75"
+                                Foreground="{DynamicResource DotWarnBrush}"
+                                VerticalAlignment="Top"
+                                Margin="0,2,10,0" />
+              <StackPanel Grid.Column="1" Spacing="3">
+                <TextBlock Text="{Binding AgentBannerTitle, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="13"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource InkBrush}"
+                           TextWrapping="Wrap" />
+                <TextBlock Text="{Binding SelectedAgentUnresponsiveBannerDesc}"
+                           FontSize="12"
+                           LineHeight="18"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextWrapping="Wrap" />
+              </StackPanel>
+            </Grid>
+
+            <StackPanel Grid.Column="2"
+                        Orientation="Horizontal"
+                        Spacing="8"
+                        VerticalAlignment="Center">
+              <Button x:Name="AgentRestartSandboxButton"
+                      Classes="BtnSecondary Compact"
+                      IsVisible="{Binding ShowAgentRestartButton}"
+                      IsEnabled="{Binding CanRestartSelectedNow}"
+                      Command="{Binding RestartSelectedNowCommand}"
+                      Content="{Binding AgentRestartSandbox, Source={x:Static loc:Loc.Instance}}" />
+              <Button x:Name="AgentForceStopButton"
+                      Classes="BtnDanger"
+                      Height="28"
+                      Padding="11,0"
+                      FontSize="12.5"
+                      IsEnabled="{Binding CanStopSelected}"
+                      Command="{Binding StopSelectedCommand}"
+                      Content="{Binding AgentForceStop, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
           </Grid>
         </Border>
 
@@ -748,8 +809,11 @@
             </Grid>
           </Border>
 
-          <Border Classes="PropRow">
-            <Grid ColumnDefinitions="*,Auto">
+          <Border Classes="PropRow"
+                  Background="Transparent"
+                  ToolTip.Tip="{Binding BehaviorMonitoringTooltip}"
+                  ToolTip.ShowOnDisabled="True">
+            <Grid ColumnDefinitions="*,Auto" Opacity="{Binding BehaviorMonitoringOpacity}">
               <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                 <TextBlock Classes="PropKey"
                            Text="{Binding SandboxesBehaviorMonitoringLabel, Source={x:Static loc:Loc.Instance}}"
@@ -759,6 +823,9 @@
               <ToggleButton x:Name="SandboxBehaviorMonitoringToggle"
                             Grid.Column="1"
                             Classes="FlatToggle"
+                            IsEnabled="{Binding CanToggleBehaviorMonitoring}"
+                            ToolTip.Tip="{Binding BehaviorMonitoringTooltip}"
+                            ToolTip.ShowOnDisabled="True"
                             IsChecked="{Binding EditEnableBehaviorMonitoring}" />
             </Grid>
           </Border>
@@ -780,6 +847,13 @@
           <StackPanel Spacing="0"
                       Opacity="{Binding FoldersTabOpacity}"
                       IsHitTestVisible="{Binding CanEditTemporarySharesLive}">
+          <!-- Live Shared Folders (Disabled When Guest Agent Is Unresponsive) -->
+          <Border Background="Transparent"
+                  ToolTip.Tip="{Binding SharedFoldersTooltip}"
+                  ToolTip.ShowOnDisabled="True">
+            <StackPanel Spacing="0"
+                        Opacity="{Binding SharedFoldersOpacity}"
+                        IsEnabled="{Binding CanEditLiveShares}">
           <!-- Existing Shared Folders -->
           <ItemsControl ItemsSource="{Binding EditSharedFolders}">
             <ItemsControl.ItemTemplate>
@@ -843,6 +917,8 @@
                           Content="{Binding SandboxesSingleCopy, Source={x:Static loc:Loc.Instance}}" />
                 <controls:InfoTip Tip="{Binding TipSandboxesShares, Source={x:Static loc:Loc.Instance}}" />
               </StackPanel>
+            </StackPanel>
+          </Border>
             </StackPanel>
           </Border>
 

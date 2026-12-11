@@ -105,7 +105,10 @@ public sealed partial class HomeView : UserControl
     private async void OnOpenFileInSandboxClick(object? sender, RoutedEventArgs e)
     {
         e.Handled = true;
-        if (sender is Button { Tag: HomeSandboxRowViewModel row } && !row.IsBusy && !row.IsOutdated)
+        if (sender is Button { Tag: HomeSandboxRowViewModel row }
+            && !row.IsBusy
+            && !row.IsOutdated
+            && !row.IsAgentUnresponsive)
         {
             await BrowseFileCoreAsync(installersOnly: false, targetSandboxId: row.SandboxId);
         }
@@ -282,6 +285,7 @@ public sealed partial class HomeView : UserControl
             && DataContext is MainViewModel vm
             && !rowVm.IsBusy
             && !rowVm.IsOutdated
+            && !rowVm.IsAgentUnresponsive
             && !vm.IsHomeLaunching
             && HasSupportedDropPayload(e.DataTransfer))
         {
@@ -319,7 +323,11 @@ public sealed partial class HomeView : UserControl
 
         rowVm.IsDragOver = false;
 
-        if (DataContext is not MainViewModel vm || rowVm.IsBusy || rowVm.IsOutdated || vm.IsHomeLaunching)
+        if (DataContext is not MainViewModel vm
+            || rowVm.IsBusy
+            || rowVm.IsOutdated
+            || rowVm.IsAgentUnresponsive
+            || vm.IsHomeLaunching)
         {
             return;
         }

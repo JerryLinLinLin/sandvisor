@@ -44,8 +44,6 @@
   "Progress.UninstallingTitle": "正在卸载 Sandvisor...",
   "Complete.InstalledTitle": "Sandvisor 已就绪",
   "Complete.RemovedTitle": "Sandvisor 已移除",
-  "Complete.RemovedDataKept": "程序文件与服务已移除，C:\\ProgramData\\Sandvisor 中的数据已保留。",
-  "Complete.RemovedDataPurged": "程序文件、服务及沙盒数据已全部移除。",
   "Error.InstallTitle": "安装未能完成",
   "Error.UninstallTitle": "卸载未能完成",
   "Error.RollbackSucceededNote": "已自动回滚并恢复先前的 Sandvisor 安装状态。",

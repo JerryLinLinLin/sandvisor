@@ -21,11 +21,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private readonly ISandvisorBackendClient _backend;
     private readonly IRailSessionController _railController;
+    private readonly INativeNotificationService? _nativeNotifications;
     private readonly bool _ownsBackend;
     private readonly bool _ownsRailController;
 
     private SandvisorStateDocument? _lastState;
     private IReadOnlyList<RunningSandboxInfo> _lastRunning = [];
+    private readonly HashSet<string> _notifiedUnresponsiveSandboxIds = new(StringComparer.OrdinalIgnoreCase);
     private NetworkProfileConfig? _customHomeNetworkConfig;
     private Action<NetworkProfileConfig>? _customNetworkApplyCallback;
     private IReadOnlyList<string> _pendingHostInstallAdditionalPaths = [];
@@ -46,12 +48,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public MainViewModel(
         ISandvisorBackendClient? backend = null,
-        IRailSessionController? railController = null)
+        IRailSessionController? railController = null,
+        INativeNotificationService? nativeNotifications = null)
     {
         _ownsBackend = backend is null;
         _ownsRailController = railController is null;
         _backend = backend ?? new NamedPipeBackendClient();
         _railController = railController ?? new OutOfProcessRailController();
+        _nativeNotifications = nativeNotifications;
 
         CurrentSection = NavigationSection.Home;
         IsSidebarExpanded = true;
@@ -61,8 +65,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             TargetMode = HomeTargetMode.NewSandbox;
             SelectedLifecycleMode = LifecycleMode.Ephemeral;
             SelectedNetworkMode = NetworkIsolationMode.InternetOnly;
-            TemplateOptions.Add(new TemplateOptionItem(null, string.Empty, isCleanSystem: true));
-            SelectedTemplateOption = TemplateOptions[0];
         }
         finally
         {
@@ -215,6 +217,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool HasExistingSandboxes => ExistingSandboxes.Count > 0;
 
     public bool HasNoExistingSandboxes => ExistingSandboxes.Count == 0;
+
+    public bool HasTemplateOptions => TemplateOptions.Count > 0;
+
+    public bool HasNoTemplateOptions => TemplateOptions.Count == 0;
 
     // ---------- Primary Navigation & Shell Chrome ----------
 
@@ -480,30 +486,81 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool HasAllTemplatesOutdated =>
         GuestEnvironmentCompatibility.HasOutdatedTemplatesWithoutCompatible(_lastState);
 
+    public bool HasAnyCompatibleSealedTemplate =>
+        GuestEnvironmentCompatibility.HasAnyCompatibleSealedTemplate(_lastState);
+
     public bool IsHomeComposerLockedOutdated => HasAllBaseImagesOutdated || HasAllTemplatesOutdated;
 
-    public bool ShowHomeOutdatedComposerOverlay => IsHomeIdle && IsHomeComposerLockedOutdated;
+    public bool IsHomeComposerLocked => _lastState is not null
+        && (HasAllBaseImagesOutdated
+            || !HasBaseImageInstalled
+            || HasAllTemplatesOutdated
+            || !HasAnyCompatibleSealedTemplate);
+
+    public bool ShowHomeOutdatedComposerOverlay => IsHomeIdle && IsHomeComposerLocked;
 
     public bool IsHomeComposerEnabled => !ShowHomeOutdatedComposerOverlay;
 
-    public double HomeComposerOpacity => ShowHomeOutdatedComposerOverlay ? 0.42 : 1.0;
+    public double HomeComposerOpacity => ShowHomeOutdatedComposerOverlay ? 0.38 : 1.0;
+
+    public bool ShowHomeOverlayOutdatedIcon =>
+        HasAllBaseImagesOutdated || (HasAllTemplatesOutdated && !Library.IsTemplateBuilding);
+
+    public bool ShowHomeOverlayNoBaseImageIcon =>
+        _lastState is not null && !HasBaseImageInstalled && !HasAllBaseImagesOutdated;
+
+    public bool ShowHomeOverlayBuildingIcon =>
+        _lastState is not null
+        && HasBaseImageInstalled
+        && !HasAllBaseImagesOutdated
+        && !HasAnyCompatibleSealedTemplate
+        && Library.IsTemplateBuilding;
+
+    public bool ShowHomeOverlayNoTemplateIcon =>
+        _lastState is not null
+        && HasBaseImageInstalled
+        && !HasAllBaseImagesOutdated
+        && !HasAllTemplatesOutdated
+        && !HasAnyCompatibleSealedTemplate
+        && !Library.IsTemplateBuilding;
 
     public string HomeOutdatedOverlayTitle => HasAllBaseImagesOutdated
         ? Loc.Instance.HomeOutdatedOverlayTitle
-        : Loc.Instance.HomeOutdatedTemplatesOverlayTitle;
+        : (_lastState is not null && !HasBaseImageInstalled)
+            ? Loc.Instance.HomeNoBaseImageOverlayTitle
+            : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
+                ? Loc.Instance.HomeBuildingTemplateOverlayTitle
+                : HasAllTemplatesOutdated
+                    ? Loc.Instance.HomeOutdatedTemplatesOverlayTitle
+                    : Loc.Instance.HomeNoTemplateOverlayTitle;
 
     public string HomeOutdatedOverlaySubtitle => HasAllBaseImagesOutdated
         ? Loc.Instance.HomeOutdatedOverlayDesc
-        : Loc.Instance.HomeOutdatedTemplatesOverlayDesc;
+        : (_lastState is not null && !HasBaseImageInstalled)
+            ? Loc.Instance.HomeNoBaseImageOverlayDesc
+            : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
+                ? Loc.Instance.HomeBuildingTemplateOverlayDesc
+                : HasAllTemplatesOutdated
+                    ? Loc.Instance.HomeOutdatedTemplatesOverlayDesc
+                    : Loc.Instance.HomeNoTemplateOverlayDesc;
 
     public string HomeOutdatedOverlayActionText => HasAllBaseImagesOutdated
         ? Loc.Instance.HomeOutdatedOverlayAction
-        : Loc.Instance.HomeOutdatedTemplatesOverlayAction;
+        : (_lastState is not null && !HasBaseImageInstalled)
+            ? Loc.Instance.HomeNoBaseImageOverlayAction
+            : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
+                ? Loc.Instance.HomeBuildingTemplateOverlayAction
+                : HasAllTemplatesOutdated
+                    ? Loc.Instance.HomeOutdatedTemplatesOverlayAction
+                    : Loc.Instance.HomeNoTemplateOverlayAction;
 
     public bool HasSidebarJumpTarget => TryResolveActiveOperation(out _, out _, out _)
         || (IsServiceConnected
             && _lastState is not null
-            && (!HasBaseImageInstalled || HasAllBaseImagesOutdated || HasAllTemplatesOutdated));
+            && (!HasBaseImageInstalled
+                || HasAllBaseImagesOutdated
+                || HasAllTemplatesOutdated
+                || !HasAnyCompatibleSealedTemplate));
 
     public bool HasNoSidebarJumpTarget => !HasSidebarJumpTarget;
 
@@ -562,6 +619,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             return IsServiceConnected
                 && HasAnyCompatibleBaseImage
+                && HasAnyCompatibleSealedTemplate
                 && !HasAllTemplatesOutdated
                 && WarmStandbyStatus is { Enabled: true, Ready: false };
         }
@@ -572,7 +630,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool IsStandbyDotWarn => !IsSidebarStatusBusy
         && IsServiceConnected
         && _lastState is not null
-        && (!HasBaseImageInstalled || HasAllBaseImagesOutdated || HasAllTemplatesOutdated);
+        && (!HasBaseImageInstalled
+            || HasAllBaseImagesOutdated
+            || HasAllTemplatesOutdated
+            || !HasAnyCompatibleSealedTemplate);
 
     public bool IsStandbyDotOn => !IsSidebarStatusBusy && !IsStandbyDotWarn && IsServiceConnected && WarmStandbyStatus is { Enabled: true, Ready: true };
 
@@ -605,6 +666,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             if (HasAllTemplatesOutdated)
             {
                 return Loc.Instance.StandbyTemplatesOutdated;
+            }
+
+            if (_lastState is not null && !HasAnyCompatibleSealedTemplate)
+            {
+                return Loc.Instance.StandbyNoTemplates;
             }
 
             if (!WarmStandbyStatus.Enabled)
@@ -645,6 +711,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return Loc.Instance.StandbyTemplatesOutdatedTooltip;
             }
 
+            if (_lastState is not null && !HasAnyCompatibleSealedTemplate)
+            {
+                return Loc.Instance.HomeNoTemplateOverlayDesc;
+            }
+
             int runningCount = CountRunningUserSandboxes();
             string baseTooltip = !WarmStandbyStatus.Enabled
                 ? Loc.Instance.StandbyDisabledTooltip
@@ -661,7 +732,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void NavigateFromHomeOutdatedOverlay()
     {
-        CurrentSection = HasAllBaseImagesOutdated
+        CurrentSection = HasAllBaseImagesOutdated || (_lastState is not null && !HasBaseImageInstalled)
             ? NavigationSection.BaseImages
             : NavigationSection.Templates;
     }
@@ -681,7 +752,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             {
                 CurrentSection = NavigationSection.BaseImages;
             }
-            else if (HasAllTemplatesOutdated)
+            else if (HasAllTemplatesOutdated || !HasAnyCompatibleSealedTemplate)
             {
                 CurrentSection = NavigationSection.Templates;
             }
@@ -715,6 +786,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         _lastRunning = response.RunningSandboxes ?? [];
+        NotifyUnresponsiveGuestAgents(_lastRunning);
 
         var activeIds = new HashSet<string>(_lastRunning.Count, StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < _lastRunning.Count; i++)
@@ -862,7 +934,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
                 AppDiagnostics.Warning("DropIntake", $"Rejected dropped path '{rawPath}': {ex.Message}", ex);
-                ShowErrorDialog(ex.Message);
+                if (_nativeNotifications is { IsMainWindowVisibleToUser: false })
+                {
+                    _nativeNotifications.Show(
+                        Loc.Instance.NotifyFailedTitle,
+                        ex.Message,
+                        NativeNotificationSeverity.Error);
+                }
+                else
+                {
+                    ShowErrorDialog(ex.Message);
+                }
+
                 return;
             }
 
@@ -983,11 +1066,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         for (int i = 0; i < args.Count; i++)
         {
-            if (string.Equals(args[i], "--choose", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
+            if (string.Equals(args[i], "--choose", StringComparison.OrdinalIgnoreCase))
             {
-                string rawPath = args[++i];
-                await EnqueueBatchedActivationAsync(ActivationBatchKind.Choose, [rawPath], cancellationToken);
-                return;
+                List<string> rawPaths = CollectFollowingPaths(args, ref i);
+                if (rawPaths.Count > 0)
+                {
+                    await EnqueueBatchedActivationAsync(ActivationBatchKind.Choose, rawPaths, cancellationToken);
+                    return;
+                }
             }
 
             if (string.Equals(args[i], "--attach", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
@@ -997,20 +1083,37 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            if (string.Equals(args[i], "--run-ephemeral", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
+            if (string.Equals(args[i], "--run-ephemeral", StringComparison.OrdinalIgnoreCase))
             {
-                string rawPath = args[++i];
-                await EnqueueBatchedActivationAsync(ActivationBatchKind.RunEphemeral, [rawPath], cancellationToken);
-                return;
+                List<string> rawPaths = CollectFollowingPaths(args, ref i);
+                if (rawPaths.Count > 0)
+                {
+                    await EnqueueBatchedActivationAsync(ActivationBatchKind.RunEphemeral, rawPaths, cancellationToken);
+                    return;
+                }
             }
 
-            if (string.Equals(args[i], "--run-persistent", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
+            if (string.Equals(args[i], "--run-persistent", StringComparison.OrdinalIgnoreCase))
             {
-                string rawPath = args[++i];
-                await EnqueueBatchedActivationAsync(ActivationBatchKind.RunPersistent, [rawPath], cancellationToken);
-                return;
+                List<string> rawPaths = CollectFollowingPaths(args, ref i);
+                if (rawPaths.Count > 0)
+                {
+                    await EnqueueBatchedActivationAsync(ActivationBatchKind.RunPersistent, rawPaths, cancellationToken);
+                    return;
+                }
             }
         }
+    }
+
+    public void OpenSandboxById(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return;
+        }
+
+        Sandboxes.SelectSandboxById(sandboxId);
+        CurrentSection = NavigationSection.Sandboxes;
     }
 
     public void Dispose()
@@ -1672,6 +1775,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 "Launch",
                 $"Launching {normalizedPaths.Count} path(s) target='{hasTargetSandbox}' sandboxId='{targetSandboxId ?? "<new>"}' lifecycle={lifecycle}.");
 
+            string targetDisplayLabel = FormatLaunchTargetDisplayLabel(normalizedPaths);
+            bool shouldUseNativeNotifications = _nativeNotifications is { IsMainWindowVisibleToUser: false };
+            if (shouldUseNativeNotifications)
+            {
+                _nativeNotifications!.Show(
+                    Loc.Instance.NotifyStartingTitle,
+                    targetDisplayLabel,
+                    NativeNotificationSeverity.Info);
+            }
+
             DateTimeOffset launchStartedUtc = DateTimeOffset.UtcNow;
             IpcResponse response;
             if ((hasFilesToCopy || isVpnNetwork) && !isTargetAlreadyRunning)
@@ -1706,7 +1819,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             if (!response.Success || response.LaunchedSandbox is null)
             {
                 AppDiagnostics.Warning("Launch", $"LaunchSandbox failed for '{normalizedPaths[0]}': {response.ErrorMessage}");
-                ShowErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                if (_nativeNotifications is { IsMainWindowVisibleToUser: false })
+                {
+                    _nativeNotifications.Show(
+                        Loc.Instance.NotifyFailedTitle,
+                        response.ErrorMessage ?? Loc.Instance.CommonError,
+                        NativeNotificationSeverity.Error);
+                }
+                else
+                {
+                    ShowErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                }
+
                 return;
             }
 
@@ -1720,6 +1844,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 launchStartedUtc,
                 cancellationToken);
 
+            bool isHiddenOnCompletion = _nativeNotifications is { IsMainWindowVisibleToUser: false };
             if (attached)
             {
                 CompleteHomeLaunchSteps();
@@ -1734,12 +1859,34 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     }
                 }
 
-                ShowToast(
-                    response.LaunchedSandbox.Name,
-                    SandvisorLocalizer.Format("Home.LaunchedStatus", response.LaunchedSandbox.Name));
+                if (isHiddenOnCompletion)
+                {
+                    if (!string.IsNullOrWhiteSpace(response.WarningMessage))
+                    {
+                        _nativeNotifications!.Show(
+                            Loc.Instance.NotifyStartedTitle,
+                            $"{targetDisplayLabel} — {response.WarningMessage}",
+                            NativeNotificationSeverity.Warning,
+                            sandboxIdToOpen: response.LaunchedSandbox.SandboxId);
+                    }
+                    else
+                    {
+                        _nativeNotifications!.Show(
+                            Loc.Instance.NotifyStartedTitle,
+                            targetDisplayLabel,
+                            NativeNotificationSeverity.Info,
+                            sandboxIdToOpen: response.LaunchedSandbox.SandboxId);
+                    }
+                }
+                else
+                {
+                    ShowToast(
+                        response.LaunchedSandbox.Name,
+                        SandvisorLocalizer.Format("Home.LaunchedStatus", response.LaunchedSandbox.Name));
+                }
             }
 
-            if (!string.IsNullOrWhiteSpace(response.WarningMessage))
+            if (!isHiddenOnCompletion && !string.IsNullOrWhiteSpace(response.WarningMessage))
             {
                 ShowToast(Loc.Instance.NetworkVpnWarningTitle, response.WarningMessage, ToastSeverity.Warning);
             }
@@ -2096,7 +2243,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 launched.SandboxId,
                 titleKey: "AppActivity.DisplayConnectionFailed",
                 titleArgs: [launched.Name]);
-            ShowErrorDialog(ex.Message);
+            if (_nativeNotifications is { IsMainWindowVisibleToUser: false })
+            {
+                _nativeNotifications.Show(
+                    Loc.Instance.NotifyFailedTitle,
+                    ex.Message,
+                    NativeNotificationSeverity.Error);
+            }
+            else
+            {
+                ShowErrorDialog(ex.Message);
+            }
+
             return false;
         }
         finally
@@ -2284,7 +2442,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         return readyTcs.Task.IsCompleted ? await readyTcs.Task : true;
     }
 
-    private void PrepareChooseTargetDialog(IReadOnlyList<string> rawPaths)
+    private void PrepareChooseTargetDialog(List<string> rawPaths)
     {
         if (rawPaths.Count == 0)
         {
@@ -2386,7 +2544,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task EnqueueBatchedActivationAsync(
         ActivationBatchKind kind,
-        IReadOnlyList<string> rawPaths,
+        List<string> rawPaths,
         CancellationToken cancellationToken)
     {
         if (rawPaths.Count == 0)
@@ -2518,7 +2676,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task ExecuteActivationBatchCoreAsync(
         ActivationBatchKind kind,
-        IReadOnlyList<string> rawPaths,
+        List<string> rawPaths,
         CancellationToken cancellationToken)
     {
         switch (kind)
@@ -2984,7 +3142,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             GuestEnvironmentCompatibility.GetCompatibleSealedTemplates(state);
         List<TemplateOptionItem> deduped = TemplateOptionItem.BuildDeduplicatedList(compatibleTemplates);
 
-        if (!TemplateOptionItem.ReconcileInPlace(TemplateOptions, deduped) && SelectedTemplateOption is not null)
+        bool changed = TemplateOptionItem.ReconcileInPlace(TemplateOptions, deduped);
+        bool selectionValid = TemplateOptions.Count == 0
+            ? SelectedTemplateOption is null
+            : SelectedTemplateOption is not null;
+
+        if (!changed && selectionValid)
         {
             return;
         }
@@ -3006,6 +3169,85 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             SelectedTemplateOption = restored;
         }
+
+        OnPropertyChanged(nameof(HasTemplateOptions));
+        OnPropertyChanged(nameof(HasNoTemplateOptions));
+    }
+
+    private void NotifyUnresponsiveGuestAgents(IReadOnlyList<RunningSandboxInfo> runningSandboxes)
+    {
+        HashSet<string> activeUnresponsiveKeys = new(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < runningSandboxes.Count; i++)
+        {
+            RunningSandboxInfo running = runningSandboxes[i];
+            if (running.State == SandboxInstanceState.Maintenance
+                || running.AgentHealth != GuestAgentHealth.Unresponsive)
+            {
+                continue;
+            }
+
+            string key = $"{running.SandboxId}:{running.ComputeSystemId}";
+            activeUnresponsiveKeys.Add(key);
+
+            if (!_notifiedUnresponsiveSandboxIds.Add(key))
+            {
+                continue;
+            }
+
+            string title = Loc.FormatApp("Notify.AgentUnresponsiveTitle", running.Name);
+            if (_nativeNotifications is { IsMainWindowVisibleToUser: false })
+            {
+                _nativeNotifications.Show(
+                    title,
+                    Loc.Instance.NotifyAgentUnresponsiveBody,
+                    NativeNotificationSeverity.Warning,
+                    sandboxIdToOpen: running.SandboxId);
+            }
+            else
+            {
+                ShowToast(title, Loc.Instance.AgentUnresponsiveRowTooltip, ToastSeverity.Warning);
+            }
+        }
+
+        if (_notifiedUnresponsiveSandboxIds.Count > 0)
+        {
+            _notifiedUnresponsiveSandboxIds.RemoveWhere(key => !activeUnresponsiveKeys.Contains(key));
+        }
+    }
+
+    private static List<string> CollectFollowingPaths(IReadOnlyList<string> args, ref int index)
+    {
+        List<string> collected = [];
+        while (index + 1 < args.Count && !args[index + 1].StartsWith("--", StringComparison.Ordinal))
+        {
+            string candidate = args[++index];
+            if (!string.IsNullOrWhiteSpace(candidate))
+            {
+                collected.Add(candidate);
+            }
+        }
+
+        return collected;
+    }
+
+    internal static string FormatLaunchTargetDisplayLabel(IReadOnlyList<string> normalizedPaths)
+    {
+        if (normalizedPaths.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        string trimmedFirst = Path.TrimEndingDirectorySeparator(normalizedPaths[0]);
+        string firstLeaf = Path.GetFileName(trimmedFirst);
+        if (string.IsNullOrWhiteSpace(firstLeaf))
+        {
+            firstLeaf = normalizedPaths[0];
+        }
+
+        return normalizedPaths.Count == 1
+            ? firstLeaf
+            : Loc.FormatApp("Notify.MultiTargetFormat", firstLeaf, normalizedPaths.Count);
     }
 
     private void RebuildHomeSandboxes(
@@ -3018,15 +3260,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             profilesById[state.Sandboxes[i].Id] = state.Sandboxes[i];
         }
 
-        HashSet<string> runningIds = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, GuestAgentHealth> runningHealthById = new(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < runningSandboxes.Count; i++)
         {
-            runningIds.Add(runningSandboxes[i].SandboxId);
+            runningHealthById[runningSandboxes[i].SandboxId] = runningSandboxes[i].AgentHealth;
         }
 
         // Reconcile ExistingSandboxes IN PLACE so open dropdowns never flicker on 4s polling.
         string? prevExistingId = SelectedExistingSandbox?.Id;
-        List<(SandboxProfile Profile, bool IsRunning, bool IsTemporary)> desiredExisting = [];
+        List<(SandboxProfile Profile, bool IsRunning, bool IsTemporary, GuestAgentHealth AgentHealth)> desiredExisting = [];
         HashSet<string> addedExistingIds = new(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < runningSandboxes.Count; i++)
@@ -3047,7 +3289,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 continue;
             }
 
-            desiredExisting.Add((transient, true, true));
+            desiredExisting.Add((transient, true, true, running.AgentHealth));
         }
 
         for (int i = 0; i < state.Sandboxes.Count; i++)
@@ -3058,7 +3300,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 continue;
             }
 
-            desiredExisting.Add((p, runningIds.Contains(p.Id), false));
+            bool isRunning = runningHealthById.TryGetValue(p.Id, out GuestAgentHealth health);
+            desiredExisting.Add((p, isRunning, false, isRunning ? health : GuestAgentHealth.Healthy));
         }
 
         for (int i = ExistingSandboxes.Count - 1; i >= 0; i--)
@@ -3072,7 +3315,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         SandboxListItemViewModel? restoredExisting = null;
         for (int i = 0; i < desiredExisting.Count; i++)
         {
-            (SandboxProfile profile, bool isRunning, bool isTemp) = desiredExisting[i];
+            (SandboxProfile profile, bool isRunning, bool isTemp, GuestAgentHealth agentHealth) = desiredExisting[i];
             int existingIdx = FindExistingSandboxIndex(profile.Id);
             SandboxListItemViewModel item;
 
@@ -3081,6 +3324,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 item = ExistingSandboxes[existingIdx];
                 item.Profile = profile;
                 item.IsRunning = isRunning;
+                item.AgentHealth = agentHealth;
                 if (existingIdx != i)
                 {
                     ExistingSandboxes.Move(existingIdx, i);
@@ -3093,7 +3337,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     ExistingSandboxes.RemoveAt(existingIdx);
                 }
 
-                item = new SandboxListItemViewModel(profile, isRunning, isTemporaryEphemeral: isTemp);
+                item = new SandboxListItemViewModel(
+                    profile,
+                    isRunning,
+                    isTemporaryEphemeral: isTemp,
+                    agentHealth: agentHealth);
                 ExistingSandboxes.Insert(i, item);
             }
 
@@ -3122,7 +3370,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(SelectedExistingSandboxSummary));
 
         // Reconcile flat HomeSandboxes list IN PLACE (running first, then pinned/persistent).
-        List<(string Id, string Name, LifecycleMode Lifecycle, NetworkIsolationMode NetMode, bool IsRunning, int Windows, long? DiskBytes, string BorderHex, bool IsOutdated)> desiredHome = [];
+        List<(string Id, string Name, LifecycleMode Lifecycle, NetworkIsolationMode NetMode, bool IsRunning, int Windows, long? DiskBytes, string BorderHex, bool IsOutdated, GuestAgentHealth AgentHealth)> desiredHome = [];
         HashSet<string> includedIds = new(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < runningSandboxes.Count; i++)
@@ -3156,7 +3404,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 windowCount,
                 diskSize,
                 running.BorderAccentHex,
-                isOutdated));
+                isOutdated,
+                running.AgentHealth));
         }
 
         for (int i = 0; i < state.Sandboxes.Count; i++)
@@ -3183,7 +3432,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 0,
                 diskSize,
                 profile.BorderAccentHex,
-                isOutdated));
+                isOutdated,
+                GuestAgentHealth.Healthy));
         }
 
         for (int i = HomeSandboxes.Count - 1; i >= 0; i--)
@@ -3209,7 +3459,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     entry.Windows,
                     entry.DiskBytes,
                     entry.BorderHex,
-                    entry.IsOutdated);
+                    entry.IsOutdated,
+                    entry.AgentHealth);
                 HomeSandboxes[existingIdx].BusyAction = busyAction;
                 if (existingIdx != i)
                 {
@@ -3227,7 +3478,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     entry.Windows,
                     entry.DiskBytes,
                     entry.BorderHex,
-                    entry.IsOutdated)
+                    entry.IsOutdated,
+                    entry.AgentHealth)
                 {
                     BusyAction = busyAction,
                 };
@@ -3525,10 +3777,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasOutdatedBaseImages));
         OnPropertyChanged(nameof(HasAllBaseImagesOutdated));
         OnPropertyChanged(nameof(HasAllTemplatesOutdated));
+        OnPropertyChanged(nameof(HasAnyCompatibleSealedTemplate));
         OnPropertyChanged(nameof(IsHomeComposerLockedOutdated));
+        OnPropertyChanged(nameof(IsHomeComposerLocked));
         OnPropertyChanged(nameof(ShowHomeOutdatedComposerOverlay));
         OnPropertyChanged(nameof(IsHomeComposerEnabled));
         OnPropertyChanged(nameof(HomeComposerOpacity));
+        OnPropertyChanged(nameof(ShowHomeOverlayOutdatedIcon));
+        OnPropertyChanged(nameof(ShowHomeOverlayNoBaseImageIcon));
+        OnPropertyChanged(nameof(ShowHomeOverlayBuildingIcon));
+        OnPropertyChanged(nameof(ShowHomeOverlayNoTemplateIcon));
         OnPropertyChanged(nameof(HomeOutdatedOverlayTitle));
         OnPropertyChanged(nameof(HomeOutdatedOverlaySubtitle));
         OnPropertyChanged(nameof(HomeOutdatedOverlayActionText));

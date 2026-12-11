@@ -310,6 +310,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsSelectedSandboxTemporary))]
     [NotifyPropertyChangedFor(nameof(IsSelectedSandboxOutdated))]
     [NotifyPropertyChangedFor(nameof(IsSelectedSandboxNotOutdated))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedSandboxAgentUnresponsive))]
     [NotifyPropertyChangedFor(nameof(IsSelectedSandboxBusy))]
     [NotifyPropertyChangedFor(nameof(IsSelectedSandboxNotBusy))]
     [NotifyPropertyChangedFor(nameof(IsSelectedDotOn))]
@@ -318,8 +319,11 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsSelectedDotBlue))]
     [NotifyPropertyChangedFor(nameof(SelectedNameOpacity))]
     [NotifyPropertyChangedFor(nameof(ShowSelectedStatusNormal))]
-    [NotifyPropertyChangedFor(nameof(ShowSelectedStatusOutdated))]
+    [NotifyPropertyChangedFor(nameof(ShowSelectedStatusWarn))]
     [NotifyPropertyChangedFor(nameof(ShowSelectedOutdatedBanner))]
+    [NotifyPropertyChangedFor(nameof(ShowSelectedAgentUnresponsiveBanner))]
+    [NotifyPropertyChangedFor(nameof(SelectedAgentUnresponsiveBannerDesc))]
+    [NotifyPropertyChangedFor(nameof(ShowAgentRestartButton))]
     [NotifyPropertyChangedFor(nameof(ShowDeleteButtonForSelected))]
     [NotifyPropertyChangedFor(nameof(OutdatedWorkspaceOpacity))]
     [NotifyPropertyChangedFor(nameof(SelectedBusyStatusText))]
@@ -331,6 +335,12 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(CanDeleteSelected))]
     [NotifyPropertyChangedFor(nameof(CanRestartSelectedNow))]
     [NotifyPropertyChangedFor(nameof(CanEditSelectedTemplate))]
+    [NotifyPropertyChangedFor(nameof(CanToggleBehaviorMonitoring))]
+    [NotifyPropertyChangedFor(nameof(BehaviorMonitoringOpacity))]
+    [NotifyPropertyChangedFor(nameof(BehaviorMonitoringTooltip))]
+    [NotifyPropertyChangedFor(nameof(CanEditLiveShares))]
+    [NotifyPropertyChangedFor(nameof(SharedFoldersOpacity))]
+    [NotifyPropertyChangedFor(nameof(SharedFoldersTooltip))]
     [NotifyPropertyChangedFor(nameof(TemplateSelectorTooltip))]
     [NotifyPropertyChangedFor(nameof(LaunchTooltip))]
     [NotifyPropertyChangedFor(nameof(StopTooltip))]
@@ -407,6 +417,27 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public double FoldersTabOpacity => CanEditTemporarySharesLive ? 1.0 : 0.42;
 
+    public bool CanEditLiveShares => !IsSelectedSandboxOutdated
+        && CanEditTemporarySharesLive
+        && !IsSelectedSandboxAgentUnresponsive;
+
+    public double SharedFoldersOpacity => IsSelectedSandboxAgentUnresponsive && CanEditTemporarySharesLive
+        ? 0.46
+        : 1.0;
+
+    public string? SharedFoldersTooltip => IsSelectedSandboxAgentUnresponsive
+        ? Loc.Instance.AgentUnavailableControlTooltip
+        : null;
+
+    public bool CanToggleBehaviorMonitoring => !IsSelectedSandboxOutdated
+        && !IsSelectedSandboxAgentUnresponsive;
+
+    public double BehaviorMonitoringOpacity => CanToggleBehaviorMonitoring ? 1.0 : 0.46;
+
+    public string? BehaviorMonitoringTooltip => IsSelectedSandboxAgentUnresponsive
+        ? Loc.Instance.AgentUnavailableControlTooltip
+        : null;
+
     public bool CanUseSingleCopyShare => !IsSelectedSandboxTemporary;
 
     public string? TemporarySingleCopyTooltip => IsSelectedSandboxTemporary
@@ -437,6 +468,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public bool IsSelectedSandboxNotOutdated => !IsSelectedSandboxOutdated;
 
+    public bool IsSelectedSandboxAgentUnresponsive => SelectedSandboxItem is { IsAgentUnresponsive: true };
+
     public bool IsSelectedSandboxBusy => SelectedSandboxItem is { IsBusy: true };
 
     public bool IsSelectedSandboxNotBusy => !IsSelectedSandboxBusy;
@@ -451,11 +484,26 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public double SelectedNameOpacity => IsSelectedSandboxOutdated ? 0.58 : 1.0;
 
-    public bool ShowSelectedStatusNormal => IsSelectedSandboxNotBusy && !IsSelectedSandboxOutdated;
+    public bool ShowSelectedStatusNormal => IsSelectedSandboxNotBusy
+        && !IsSelectedSandboxOutdated
+        && !IsSelectedSandboxAgentUnresponsive;
 
-    public bool ShowSelectedStatusOutdated => IsSelectedSandboxNotBusy && IsSelectedSandboxOutdated;
+    public bool ShowSelectedStatusWarn => IsSelectedSandboxNotBusy
+        && (IsSelectedSandboxOutdated || IsSelectedSandboxAgentUnresponsive);
 
     public bool ShowSelectedOutdatedBanner => HasSelectedSandbox && IsSelectedSandboxOutdated && IsSelectedSandboxNotBusy;
+
+    public bool ShowSelectedAgentUnresponsiveBanner => HasSelectedSandbox
+        && IsSelectedSandboxAgentUnresponsive
+        && IsSelectedSandboxNotBusy;
+
+    public bool ShowAgentRestartButton => IsSelectedSandboxPersistent
+        && SelectedSandboxItem is { LifecycleMode: LifecycleMode.Persistent }
+        && EditLifecycleMode == LifecycleMode.Persistent;
+
+    public string SelectedAgentUnresponsiveBannerDesc => ShowAgentRestartButton
+        ? Loc.Instance.AgentBannerPersistentDesc
+        : Loc.Instance.AgentBannerTemporaryDesc;
 
     public bool ShowDeleteButtonForSelected => IsSelectedSandboxPersistent || IsSelectedSandboxOutdated;
 
@@ -463,7 +511,12 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public string SelectedBusyStatusText => SelectedSandboxItem?.BusyStatusText ?? string.Empty;
 
-    public bool CanLaunchSelected => SelectedSandboxItem is { IsBusy: false, IsOutdated: false };
+    public bool CanLaunchSelected => SelectedSandboxItem is
+    {
+        IsBusy: false,
+        IsOutdated: false,
+        IsAgentUnresponsive: false,
+    };
 
     public bool CanStopSelected => SelectedSandboxItem is { IsRunning: true, IsBusy: false, IsOutdated: false };
 
@@ -484,6 +537,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         IsBusy: false,
         CanSaveState: true,
         IsOutdated: false,
+        IsAgentUnresponsive: false,
     };
 
     public bool CanSnapshotSelected => SelectedSandboxItem is
@@ -500,23 +554,29 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public string LaunchTooltip => IsSelectedSandboxOutdated
         ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
-        : Loc.Instance.SandboxesLaunchFocusTooltip;
+        : IsSelectedSandboxAgentUnresponsive
+            ? Loc.Instance.AgentUnavailableControlTooltip
+            : Loc.Instance.SandboxesLaunchFocusTooltip;
 
     public string StopTooltip => IsSelectedSandboxOutdated
         ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
-        : Loc.Instance.SandboxesStop;
+        : IsSelectedSandboxAgentUnresponsive
+            ? Loc.Instance.AgentForceStopTooltip
+            : Loc.Instance.SandboxesStop;
 
     public string HibernateTooltip => IsSelectedSandboxOutdated
         ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
-        : SelectedSandboxItem is
-        {
-            IsRunning: true,
-            IsPersistentProfile: true,
-            LifecycleMode: LifecycleMode.Persistent,
-            CanSaveState: false,
-        }
-            ? Loc.Instance.SandboxesHibernateUnavailableTooltip
-            : Loc.Instance.SandboxesHibernateTooltip;
+        : IsSelectedSandboxAgentUnresponsive
+            ? Loc.Instance.AgentUnavailableControlTooltip
+            : SelectedSandboxItem is
+            {
+                IsRunning: true,
+                IsPersistentProfile: true,
+                LifecycleMode: LifecycleMode.Persistent,
+                CanSaveState: false,
+            }
+                ? Loc.Instance.SandboxesHibernateUnavailableTooltip
+                : Loc.Instance.SandboxesHibernateTooltip;
 
     public string SnapshotTooltip => IsSelectedSandboxOutdated
         ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
@@ -621,6 +681,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsEditEphemeral))]
     [NotifyPropertyChangedFor(nameof(IsEditPersistent))]
     [NotifyPropertyChangedFor(nameof(CanRestartSelectedNow))]
+    [NotifyPropertyChangedFor(nameof(ShowAgentRestartButton))]
+    [NotifyPropertyChangedFor(nameof(SelectedAgentUnresponsiveBannerDesc))]
     public partial LifecycleMode EditLifecycleMode { get; set; }
 
     public bool IsEditEphemeral => EditLifecycleMode == LifecycleMode.Ephemeral;
@@ -785,6 +847,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 existingItem.CanSaveState = running.CanSaveState;
                 existingItem.HasPlan9Device = running.HasPlan9Device;
                 existingItem.IsOutdated = isOutdated;
+                existingItem.AgentHealth = running.AgentHealth;
                 existingItem.BusyAction = busyAction;
             }
             else
@@ -795,7 +858,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                     isTemporaryEphemeral: true,
                     canSaveState: running.CanSaveState,
                     hasPlan9Device: running.HasPlan9Device,
-                    isOutdated: isOutdated)
+                    isOutdated: isOutdated,
+                    agentHealth: running.AgentHealth)
                 {
                     BusyAction = busyAction,
                 };
@@ -809,6 +873,9 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             bool isRunning = _runningById.TryGetValue(profile.Id, out RunningSandboxInfo? runInfo);
             bool canSaveState = runInfo?.CanSaveState ?? false;
             bool hasPlan9Device = runInfo?.HasPlan9Device ?? false;
+            GuestAgentHealth agentHealth = isRunning
+                ? (runInfo?.AgentHealth ?? GuestAgentHealth.Healthy)
+                : GuestAgentHealth.Healthy;
             bool isOutdated = GuestEnvironmentCompatibility.IsSandboxOutdated(state, profile);
             SandboxBusyAction busyAction = GetBusyAction(profile.Id);
             SandboxListItemViewModel? existingItem = FindListItem(profile.Id);
@@ -819,6 +886,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 existingItem.CanSaveState = canSaveState;
                 existingItem.HasPlan9Device = hasPlan9Device;
                 existingItem.IsOutdated = isOutdated;
+                existingItem.AgentHealth = agentHealth;
                 existingItem.BusyAction = busyAction;
             }
             else
@@ -829,7 +897,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                     isTemporaryEphemeral: false,
                     canSaveState: canSaveState,
                     hasPlan9Device: hasPlan9Device,
-                    isOutdated: isOutdated)
+                    isOutdated: isOutdated,
+                    agentHealth: agentHealth)
                 {
                     BusyAction = busyAction,
                 };
@@ -970,6 +1039,9 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         SyncNetworkEditorAvailability();
 
         OnPropertyChanged(nameof(SelectedStatusText));
+        OnPropertyChanged(nameof(SelectedAgentUnresponsiveBannerDesc));
+        OnPropertyChanged(nameof(BehaviorMonitoringTooltip));
+        OnPropertyChanged(nameof(SharedFoldersTooltip));
         OnPropertyChanged(nameof(NewSandboxButtonTooltip));
         OnPropertyChanged(nameof(NewSandboxButtonDisabledTooltip));
         OnPropertyChanged(nameof(LaunchTooltip));
@@ -1517,7 +1589,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void AddSharedFolder()
     {
-        if (IsSelectedSandboxOutdated || (IsSelectedSandboxTemporary && !CanEditTemporarySharesLive))
+        if (!CanEditLiveShares)
         {
             return;
         }
@@ -1550,7 +1622,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void RemoveSharedFolder(SharedFolderItemViewModel? item)
     {
-        if (item is null || IsSelectedSandboxOutdated || (IsSelectedSandboxTemporary && !CanEditTemporarySharesLive))
+        if (item is null || !CanEditLiveShares)
         {
             return;
         }
@@ -1580,7 +1652,10 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task LaunchSelectedAsync()
     {
-        if (SelectedSandboxItem is null || SelectedSandboxItem.IsBusy || SelectedSandboxItem.IsOutdated)
+        if (SelectedSandboxItem is null
+            || SelectedSandboxItem.IsBusy
+            || SelectedSandboxItem.IsOutdated
+            || SelectedSandboxItem.IsAgentUnresponsive)
         {
             return;
         }
@@ -2735,6 +2810,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsSelectedSandboxTemporary));
         OnPropertyChanged(nameof(IsSelectedSandboxOutdated));
         OnPropertyChanged(nameof(IsSelectedSandboxNotOutdated));
+        OnPropertyChanged(nameof(IsSelectedSandboxAgentUnresponsive));
         OnPropertyChanged(nameof(IsSelectedSandboxBusy));
         OnPropertyChanged(nameof(IsSelectedSandboxNotBusy));
         OnPropertyChanged(nameof(IsSelectedDotOn));
@@ -2743,8 +2819,11 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsSelectedDotBlue));
         OnPropertyChanged(nameof(SelectedNameOpacity));
         OnPropertyChanged(nameof(ShowSelectedStatusNormal));
-        OnPropertyChanged(nameof(ShowSelectedStatusOutdated));
+        OnPropertyChanged(nameof(ShowSelectedStatusWarn));
         OnPropertyChanged(nameof(ShowSelectedOutdatedBanner));
+        OnPropertyChanged(nameof(ShowSelectedAgentUnresponsiveBanner));
+        OnPropertyChanged(nameof(SelectedAgentUnresponsiveBannerDesc));
+        OnPropertyChanged(nameof(ShowAgentRestartButton));
         OnPropertyChanged(nameof(ShowDeleteButtonForSelected));
         OnPropertyChanged(nameof(OutdatedWorkspaceOpacity));
         OnPropertyChanged(nameof(SelectedBusyStatusText));
@@ -2756,6 +2835,12 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(CanDeleteSelected));
         OnPropertyChanged(nameof(CanRestartSelectedNow));
         OnPropertyChanged(nameof(CanEditSelectedTemplate));
+        OnPropertyChanged(nameof(CanToggleBehaviorMonitoring));
+        OnPropertyChanged(nameof(BehaviorMonitoringOpacity));
+        OnPropertyChanged(nameof(BehaviorMonitoringTooltip));
+        OnPropertyChanged(nameof(CanEditLiveShares));
+        OnPropertyChanged(nameof(SharedFoldersOpacity));
+        OnPropertyChanged(nameof(SharedFoldersTooltip));
         OnPropertyChanged(nameof(TemplateSelectorTooltip));
         OnPropertyChanged(nameof(LaunchTooltip));
         OnPropertyChanged(nameof(StopTooltip));
@@ -2781,8 +2866,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     private void SyncTemplateOptionsInPlace(IReadOnlyList<SoftwareTemplateRecord> templates)
     {
         List<TemplateOptionItem> desired = TemplateOptionItem.BuildDeduplicatedList(templates);
-        string? selectedId = EditSelectedTemplate?.TemplateId;
-        bool wasClean = EditSelectedTemplate?.IsCleanSystem == true;
+        string? selectedId = EditSelectedTemplate?.TemplateId ?? SelectedSandboxItem?.Profile.TemplateId;
 
         if (!TemplateOptionItem.ReconcileInPlace(TemplateOptions, desired))
         {
@@ -2793,15 +2877,9 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         _suppressAutoSave = true;
         try
         {
-            if (selectedId is not null)
-            {
-                EditSelectedTemplate = FindTemplateOption(selectedId);
-            }
-            else if (wasClean && TemplateOptions.Count > 0)
-            {
-                EditSelectedTemplate = TemplateOptions[0];
-            }
-
+            EditSelectedTemplate = TemplateOptions.Count > 0
+                ? FindTemplateOption(selectedId)
+                : null;
             _confirmedTemplateOption = EditSelectedTemplate;
         }
         finally

@@ -146,6 +146,7 @@ public sealed class GuestControlServer : IAsyncDisposable
     private readonly bool _applyGuestSessionHardening;
     private readonly GuestDiagnosticRingBuffer? _diagnosticRingBuffer;
     private readonly ILogger<GuestControlServer>? _logger;
+    private readonly string _agentInstanceId;
     private readonly DateTimeOffset _startedAtUtc = DateTimeOffset.UtcNow;
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly ConcurrentDictionary<long, Task> _activeClients = new();
@@ -186,7 +187,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         bool applyGuestSessionHardening = false,
         GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
         GuestVpnTunnelService? vpnTunnelService = null,
-        bool ownsVpnTunnelService = true)
+        bool ownsVpnTunnelService = true,
+        string? agentInstanceId = null)
     {
         _mountManager = mountManager ?? new Plan9MountManager();
         _ownsMountManager = mountManager is null || ownsMountManager;
@@ -199,6 +201,9 @@ public sealed class GuestControlServer : IAsyncDisposable
         _logger = logger;
         _applyGuestSessionHardening = applyGuestSessionHardening;
         _diagnosticRingBuffer = diagnosticRingBuffer;
+        _agentInstanceId = string.IsNullOrWhiteSpace(agentInstanceId)
+            ? Guid.NewGuid().ToString("N")
+            : agentInstanceId.Trim();
         _railTrackerPipeName = string.IsNullOrWhiteSpace(railTrackerPipeName)
             ? null
             : railTrackerPipeName.Trim();
@@ -217,7 +222,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         Action<string>? scheduleServiceRestartAction = null,
         GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
         GuestVpnTunnelService? vpnTunnelService = null,
-        bool ownsVpnTunnelService = true)
+        bool ownsVpnTunnelService = true,
+        string? agentInstanceId = null)
         : this(
             mountManager,
             ownsMountManager,
@@ -230,7 +236,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             applyGuestSessionHardening: false,
             diagnosticRingBuffer: diagnosticRingBuffer,
             vpnTunnelService: vpnTunnelService,
-            ownsVpnTunnelService: ownsVpnTunnelService)
+            ownsVpnTunnelService: ownsVpnTunnelService,
+            agentInstanceId: agentInstanceId)
     {
         ArgumentNullException.ThrowIfNull(tcpListener);
         _tcpListener = tcpListener;
@@ -250,7 +257,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         Action<string>? scheduleServiceRestartAction = null,
         GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
         GuestVpnTunnelService? vpnTunnelService = null,
-        bool ownsVpnTunnelService = true)
+        bool ownsVpnTunnelService = true,
+        string? agentInstanceId = null)
         : this(
             mountManager,
             ownsMountManager,
@@ -263,7 +271,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             applyGuestSessionHardening: false,
             diagnosticRingBuffer: diagnosticRingBuffer,
             vpnTunnelService: vpnTunnelService,
-            ownsVpnTunnelService: ownsVpnTunnelService)
+            ownsVpnTunnelService: ownsVpnTunnelService,
+            agentInstanceId: agentInstanceId)
     {
         ArgumentNullException.ThrowIfNull(acceptClientStreamAsync);
         _customAcceptAsync = acceptClientStreamAsync;
@@ -273,6 +282,8 @@ public sealed class GuestControlServer : IAsyncDisposable
     public static string AgentVersion { get; } = ResolveAgentVersion();
 
     public static string AgentSha256 { get; } = ComputeCurrentExecutableSha256BestEffort();
+
+    public string AgentInstanceId => _agentInstanceId;
 
     public Plan9MountManager MountManager => _mountManager;
 
@@ -303,7 +314,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         Action<string>? scheduleServiceRestartAction = null,
         GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
         GuestVpnTunnelService? vpnTunnelService = null,
-        bool ownsVpnTunnelService = true)
+        bool ownsVpnTunnelService = true,
+        string? agentInstanceId = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(listenPort);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(listenPort, ushort.MaxValue);
@@ -322,7 +334,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             scheduleServiceRestartAction: scheduleServiceRestartAction,
             diagnosticRingBuffer: diagnosticRingBuffer,
             vpnTunnelService: vpnTunnelService,
-            ownsVpnTunnelService: ownsVpnTunnelService);
+            ownsVpnTunnelService: ownsVpnTunnelService,
+            agentInstanceId: agentInstanceId);
     }
 
     internal static void ApplyGuestSessionHardeningBestEffort(ILogger? logger = null)
@@ -820,7 +833,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             ActiveProcessCount: activeCount,
             ProcessTreeExited: exited,
             GuestAgentVersion: AgentVersion,
-            AgentSha256: AgentSha256);
+            AgentSha256: AgentSha256,
+            AgentInstanceId: _agentInstanceId);
     }
 
     private async Task<GuestControlResponse> HandleMountPlan9ShareAsync(
@@ -1297,7 +1311,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             RequestId: requestId,
             Success: true,
             ActiveProcessCount: activeCount,
-            ProcessTreeExited: exited);
+            ProcessTreeExited: exited,
+            AgentInstanceId: _agentInstanceId);
     }
 
     private GuestControlResponse HandleGetTelemetry(GuestControlRequest request)
@@ -1317,11 +1332,12 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
 
         long afterSequence = Math.Max(0L, request.AfterSequence ?? 0L);
-        GuestTelemetryBatch batch = _telemetryCollector.DrainOrGetSince(afterSequence);
+        GuestTelemetryBatch batch = _telemetryCollector.DrainOrGetSince(afterSequence, _agentInstanceId);
         return new GuestControlResponse(
             RequestId: request.RequestId,
             Success: true,
-            Telemetry: batch);
+            Telemetry: batch,
+            AgentInstanceId: _agentInstanceId);
     }
 
     private GuestControlResponse HandleConfigureTelemetry(GuestControlRequest request)

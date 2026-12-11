@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO.Compression;
 using System.IO.Pipes;
 using System.Net;
@@ -11,6 +13,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.App.Services;
 using Sandvisor.Core.Interop;
@@ -227,17 +230,20 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         // 1. Seed a real dynamic base VHDX and register it in SandvisorConfigStore.
         BaseImageRecord baseImage = await SeedBaseImageAsync("base-win11-pro", "Windows 11 Pro Test Base", ct);
 
-        // 2. Create two templates derived from the base image.
-        SoftwareTemplateRecord unsealedTemplate = await CreateTemplateViaPipeAsync("Dev Tools Template", baseImage.Id, ct);
-        SoftwareTemplateRecord alternateDraft = await CreateTemplateViaPipeAsync("Clean Alt Template", baseImage.Id, ct);
+        // 2. Create two templates derived from the base image (auto-sealed read-only on completion).
+        SoftwareTemplateRecord template = await CreateTemplateViaPipeAsync("Dev Tools Template", baseImage.Id, ct);
+        SoftwareTemplateRecord alternateTemplate = await CreateTemplateViaPipeAsync("Clean Alt Template", baseImage.Id, ct);
 
-        Assert.True(File.Exists(unsealedTemplate.VhdxPath));
+        Assert.True(File.Exists(template.VhdxPath));
         Assert.Equal(
             Path.GetFullPath(baseImage.VhdxPath),
-            _vhdxManager.GetParentPath(unsealedTemplate.VhdxPath),
+            _vhdxManager.GetParentPath(template.VhdxPath),
             StringComparer.OrdinalIgnoreCase);
 
         // 2b. Creating a persistent sandbox against an unsealed draft template must be strictly rejected.
+        _vhdxManager.SetReadOnlyLock(template.VhdxPath, readOnly: false);
+        await _configStore.UpsertTemplateAsync(template with { IsSealedReadOnly = false }, ct);
+
         IpcResponse blockedUnsealedResp = await _client.SendAsync(
             new IpcRequest(
                 Guid.NewGuid().ToString("N"),
@@ -245,7 +251,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
                 Profile: new SandboxProfile(
                     Id: "sbx-unsealed-reject",
                     Name: "Rejected Sandbox",
-                    TemplateId: unsealedTemplate.Id,
+                    TemplateId: template.Id,
                     LifecycleMode: LifecycleMode.Persistent,
                     ActiveVhdxPath: string.Empty,
                     SavedStateFilePath: null,
@@ -264,9 +270,9 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.False(blockedUnsealedResp.Success);
         Assert.Contains("Finalize", blockedUnsealedResp.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
 
-        // Finalize both templates before creating sandboxes from them.
-        SoftwareTemplateRecord template = await SealTemplateViaPipeAsync(unsealedTemplate.Id, ct);
-        SoftwareTemplateRecord alternateTemplate = await SealTemplateViaPipeAsync(alternateDraft.Id, ct);
+        // Re-finalize the unsealed template before creating sandboxes from it.
+        template = await SealTemplateViaPipeAsync(template.Id, ct);
+        Assert.True(template.IsSealedReadOnly);
 
         // 3. DeleteBaseImage must refuse deletion while dependent templates exist.
         IpcResponse blockedDeleteBaseResp = await _client.SendAsync(
@@ -516,9 +522,9 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         await DisableWarmStandbyAsync(ct);
 
         BaseImageRecord baseImage = await SeedBaseImageAsync("base-live-01", "Win11 Live Test", ct);
-        SoftwareTemplateRecord template1 = await SealTemplateViaPipeAsync((await CreateTemplateViaPipeAsync("Primary Template", baseImage.Id, ct)).Id, ct);
-        SoftwareTemplateRecord template2 = await SealTemplateViaPipeAsync((await CreateTemplateViaPipeAsync("Secondary Template", baseImage.Id, ct)).Id, ct);
-        SoftwareTemplateRecord maintTemplate = await SealTemplateViaPipeAsync((await CreateTemplateViaPipeAsync("Maintenance Template", baseImage.Id, ct)).Id, ct);
+        SoftwareTemplateRecord template1 = await CreateTemplateViaPipeAsync("Primary Template", baseImage.Id, ct);
+        SoftwareTemplateRecord template2 = await CreateTemplateViaPipeAsync("Secondary Template", baseImage.Id, ct);
+        SoftwareTemplateRecord maintTemplate = await CreateTemplateViaPipeAsync("Maintenance Template", baseImage.Id, ct);
         SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync("sbx-live-01", "Live Workspace", template1.Id, ct);
 
         string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
@@ -1726,8 +1732,8 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             "Win11 Diagnostics Base",
             ct,
             protectedPasswordBase64: SeededSecretBlob);
-        SoftwareTemplateRecord draftTemplate = await CreateTemplateViaPipeAsync("Diag Template", baseImage.Id, ct);
-        SoftwareTemplateRecord sealedTemplate = await SealTemplateViaPipeAsync(draftTemplate.Id, ct);
+        SoftwareTemplateRecord createdTemplate = await CreateTemplateViaPipeAsync("Diag Template", baseImage.Id, ct);
+        SoftwareTemplateRecord sealedTemplate = await SealTemplateViaPipeAsync(createdTemplate.Id, ct);
 
         IpcResponse cloneResp = await _client.SendAsync(
             new IpcRequest(
@@ -1841,15 +1847,15 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.Contains("BaseImageCount: 1", environmentText, StringComparison.Ordinal);
         Assert.Contains("TemplateCount: 2", environmentText, StringComparison.Ordinal);
         Assert.Contains("WarmStandby:", environmentText, StringComparison.Ordinal);
-        Assert.NotNull(draftTemplate.ProtectedPasswordBase64);
-        Assert.False(string.IsNullOrWhiteSpace(draftTemplate.ProtectedPasswordBase64));
+        Assert.NotNull(createdTemplate.ProtectedPasswordBase64);
+        Assert.False(string.IsNullOrWhiteSpace(createdTemplate.ProtectedPasswordBase64));
         Assert.DoesNotContain(SeededSecretBlob, environmentText, StringComparison.Ordinal);
-        Assert.DoesNotContain(draftTemplate.ProtectedPasswordBase64, environmentText, StringComparison.Ordinal);
+        Assert.DoesNotContain(createdTemplate.ProtectedPasswordBase64, environmentText, StringComparison.Ordinal);
 
         string redactedStateJson = await ReadZipEntryTextAsync(archive, "state-redacted.json", ct);
         Assert.Contains("[REDACTED]", redactedStateJson, StringComparison.Ordinal);
         Assert.DoesNotContain(SeededSecretBlob, redactedStateJson, StringComparison.Ordinal);
-        Assert.DoesNotContain(draftTemplate.ProtectedPasswordBase64, redactedStateJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(createdTemplate.ProtectedPasswordBase64, redactedStateJson, StringComparison.Ordinal);
 
         SandvisorStateDocument? deserializedRedactedState = JsonSerializer.Deserialize(
             redactedStateJson,
@@ -2042,9 +2048,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
 
         // 4. Exercise SandboxTelemetryCoordinator merging live kernel telemetry + offline diff + ExtractArtifacts zip!
         BaseImageRecord baseImage = await SeedBaseImageAsync("base-tel-01", "Win11 Telemetry Base", ct);
-        SoftwareTemplateRecord template = await SealTemplateViaPipeAsync(
-            (await CreateTemplateViaPipeAsync("Telemetry Template", baseImage.Id, ct)).Id,
-            ct);
+        SoftwareTemplateRecord template = await CreateTemplateViaPipeAsync("Telemetry Template", baseImage.Id, ct);
         SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync(
             "sbx-tel-01",
             "Malware Analysis Box",
@@ -2437,7 +2441,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             NetworkIsolationMode.AirGapped,
             GpuMode.Default));
 
-        // 2c. BuildWatchLaunchPaths excludes explorer.exe, collects delivered files and extra mounts, and skips profile shares.
+        // 2c. BuildWatchLaunchPaths excludes explorer.exe, and collects delivered files, extra & profile mounts, and guestDropFolder.
         List<string> watchPaths = SandboxRuntimeCoordinator.BuildWatchLaunchPaths(
             new GuestLaunchDescriptor(
                 ExecutablePath: @"C:\Windows\explorer.exe",
@@ -2461,19 +2465,19 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
                     ReadOnly: true,
                     AddAtRuntime: false,
                     IsExtraShare: false),
-            ]);
+            ],
+            guestDropFolder: @"C:\Users\admin\Desktop");
         Assert.DoesNotContain(watchPaths, p => p.Contains("explorer.exe", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(@"C:\Users\admin\Desktop\sample.pdf", watchPaths);
         Assert.Contains(@"C:\Users\admin\Downloads\tool.exe", watchPaths);
         Assert.Contains(@"C:\Users\admin\Desktop\Incoming", watchPaths);
-        Assert.DoesNotContain(@"C:\Shared\ProfileDocs", watchPaths);
-        Assert.Equal(3, watchPaths.Count);
+        Assert.Contains(@"C:\Shared\ProfileDocs", watchPaths);
+        Assert.Contains(@"C:\Users\admin\Desktop", watchPaths);
+        Assert.Equal(5, watchPaths.Count);
 
         // 3. MergeGuestBatch deduplicates overlapping and replayed sequence numbers across Files, Registry, and Network.
         BaseImageRecord baseImage = await SeedBaseImageAsync("base-reg-01", "Win11 Regression Base", ct);
-        SoftwareTemplateRecord template = await SealTemplateViaPipeAsync(
-            (await CreateTemplateViaPipeAsync("Regression Template", baseImage.Id, ct)).Id,
-            ct);
+        SoftwareTemplateRecord template = await CreateTemplateViaPipeAsync("Regression Template", baseImage.Id, ct);
         SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync(
             "sbx-reg-01",
             "Regression Box",
@@ -2908,9 +2912,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         await DisableWarmStandbyAsync(ct);
 
         BaseImageRecord baseImage = await SeedBaseImageAsync("base-r3-sqlite", "Win11 R3 Base", ct);
-        SoftwareTemplateRecord template = await SealTemplateViaPipeAsync(
-            (await CreateTemplateViaPipeAsync("R3 Template", baseImage.Id, ct)).Id,
-            ct);
+        SoftwareTemplateRecord template = await CreateTemplateViaPipeAsync("R3 Template", baseImage.Id, ct);
         SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync(
             "sbx-r3-sqlite",
             "SQLite Telemetry Box",
@@ -3159,9 +3161,10 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        // 1. SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren scopes Mode C strictly to
-        //    folders, multi-target batches, and non-direct-executable documents/packages (.msix, .pdf).
-        Assert.False(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+        // 1. SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren enables Mode C for
+        //    empty interactive desktop/restart Explorer launches, folders, multi-target batches,
+        //    and non-direct-executable documents/packages (.msix, .pdf), while keeping direct executables scoped.
+        Assert.True(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
             targetPaths: [],
             new GuestLaunchDescriptor(ExecutablePath: @"C:\Windows\explorer.exe")));
         Assert.False(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
@@ -3527,7 +3530,6 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
 
         BaseImageRecord baseImage = await SeedBaseImageAsync("img-vmrs-edit", "Win11 Vmrs Base", ct);
         SoftwareTemplateRecord template = await CreateTemplateViaPipeAsync("Vmrs Edit Template", baseImage.Id, ct);
-        await SealTemplateViaPipeAsync(template.Id, ct);
 
         SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync("sbx-vmrs-edit", "Hibernated Lab", template.Id, ct);
         string vmrsPath = Path.Combine(Path.GetDirectoryName(sandbox.ActiveVhdxPath)!, "hibernated.vmrs");
@@ -4079,8 +4081,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             "Compatible Win11 v2 Base",
             ct,
             guestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
-        SoftwareTemplateRecord compatDraft = await CreateTemplateViaPipeAsync("Compatible v2 Template", compatBase.Id, ct);
-        SoftwareTemplateRecord compatTpl = await SealTemplateViaPipeAsync(compatDraft.Id, ct);
+        SoftwareTemplateRecord compatTpl = await CreateTemplateViaPipeAsync("Compatible v2 Template", compatBase.Id, ct);
         SandboxProfile compatSandbox = await CreatePersistentSandboxViaPipeAsync("sbx-compat-v2", "Compatible v2 Sandbox", compatTpl.Id, ct);
 
         // Point DefaultTemplateId at the outdated template to verify WarmStandbyPool skips it.
@@ -4750,19 +4751,17 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.True(telemetrySummaryResp.Success, telemetrySummaryResp.ErrorMessage);
         Assert.Equal(1, telemetrySummaryResp.TelemetrySummary?.ProcessCount);
 
-        // 4. Creating a brand-new v2 template on the SAME compatible v2 base image SUCCEEDS without re-importing the ISO!
-        SoftwareTemplateRecord freshV2Draft = await CreateTemplateViaPipeAsync("Fresh v2 Template", compatBase.Id, ct);
-        Assert.False(freshV2Draft.IsSealedReadOnly);
-        Assert.Equal(GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion, freshV2Draft.TemplateEnvironmentVersion);
+        // 4. Creating a brand-new v2 template on the SAME compatible v2 base image SUCCEEDS without re-importing the ISO
+        //    and auto-seals immediately so it is ready to launch.
+        SoftwareTemplateRecord freshV2Sealed = await CreateTemplateViaPipeAsync("Fresh v2 Template", compatBase.Id, ct);
+        Assert.True(freshV2Sealed.IsSealedReadOnly);
+        Assert.Equal(GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion, freshV2Sealed.TemplateEnvironmentVersion);
 
-        SandvisorStateDocument stateAfterNewDraft = await _configStore.GetStateAsync(ct);
-        Assert.True(GuestEnvironmentCompatibility.HasAnyCompatibleTemplate(stateAfterNewDraft));
-        Assert.False(GuestEnvironmentCompatibility.HasOutdatedTemplatesWithoutCompatible(stateAfterNewDraft));
-        Assert.False(GuestEnvironmentCompatibility.IsTemplateOutdated(stateAfterNewDraft, freshV2Draft));
-
-        SoftwareTemplateRecord freshV2Sealed = await SealTemplateViaPipeAsync(freshV2Draft.Id, ct);
         SandvisorStateDocument stateAfterNewSeal = await _configStore.GetStateAsync(ct);
+        Assert.True(GuestEnvironmentCompatibility.HasAnyCompatibleTemplate(stateAfterNewSeal));
         Assert.True(GuestEnvironmentCompatibility.HasAnyCompatibleSealedTemplate(stateAfterNewSeal));
+        Assert.False(GuestEnvironmentCompatibility.HasOutdatedTemplatesWithoutCompatible(stateAfterNewSeal));
+        Assert.False(GuestEnvironmentCompatibility.IsTemplateOutdated(stateAfterNewSeal, freshV2Sealed));
 
         // 5. One-click cascade DeleteTemplate removes the outdated v1 template + dependent sandbox + telemetry DB,
         //    while preserving the compatible v2 base image and newly created v2 template intact.
@@ -4934,34 +4933,32 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             Volatile.Write(ref _templateProvisioningHookOverride, null);
         }
 
-        // 2. Completed manual CreateTemplate finishes in Draft state with v2 TemplateEnvironmentVersion
+        // 2. Completed manual CreateTemplate auto-seals read-only with v2 TemplateEnvironmentVersion
         //    and populated randomized Guest* layout + DPAPI credentials.
-        SoftwareTemplateRecord draftTemplate = await CreateTemplateViaPipeAsync(
-            "Provisioned Draft Template",
+        SoftwareTemplateRecord sealedTemplate = await CreateTemplateViaPipeAsync(
+            "Provisioned Ready Template",
             baseImage.Id,
             ct);
 
-        Assert.False(draftTemplate.IsSealedReadOnly);
-        Assert.Equal(GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion, draftTemplate.TemplateEnvironmentVersion);
-        Assert.Equal(SandvisorConstants.DefaultGuestUsername, draftTemplate.GuestUsername);
-        Assert.NotNull(draftTemplate.ProtectedPasswordBase64);
-        Assert.False(string.IsNullOrWhiteSpace(draftTemplate.ProtectedPasswordBase64));
-        Assert.False(string.IsNullOrWhiteSpace(BaseImageBuilder.UnprotectPassword(draftTemplate.ProtectedPasswordBase64)));
-        Assert.False(string.IsNullOrWhiteSpace(draftTemplate.GuestAgentExecutablePath));
-        Assert.False(string.IsNullOrWhiteSpace(draftTemplate.GuestAgentServiceName));
-        Assert.False(string.IsNullOrWhiteSpace(draftTemplate.GuestRailTrackerPipeName));
-        Assert.False(string.IsNullOrWhiteSpace(draftTemplate.GuestEtwSessionName));
-        Assert.False(string.IsNullOrWhiteSpace(draftTemplate.GuestVpnDirectory));
-        Assert.False(string.IsNullOrWhiteSpace(draftTemplate.GuestVpnTunnelExecutablePath));
-        Assert.False(string.IsNullOrWhiteSpace(draftTemplate.GuestVpnAdapterName));
-        Assert.False(string.IsNullOrWhiteSpace(draftTemplate.GuestWinFspInstallDirectory));
-        Assert.False(string.IsNullOrWhiteSpace(draftTemplate.GuestComputerName));
-        Assert.True(File.Exists(draftTemplate.VhdxPath));
-
-        // 3. Finalize and CloneTemplate -> verify clone preserves TemplateEnvironmentVersion and all Guest* layout + credentials.
-        SoftwareTemplateRecord sealedTemplate = await SealTemplateViaPipeAsync(draftTemplate.Id, ct);
         Assert.True(sealedTemplate.IsSealedReadOnly);
+        Assert.Equal(GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion, sealedTemplate.TemplateEnvironmentVersion);
+        Assert.Equal(SandvisorConstants.DefaultGuestUsername, sealedTemplate.GuestUsername);
+        Assert.NotNull(sealedTemplate.ProtectedPasswordBase64);
+        Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.ProtectedPasswordBase64));
+        Assert.False(string.IsNullOrWhiteSpace(BaseImageBuilder.UnprotectPassword(sealedTemplate.ProtectedPasswordBase64)));
+        Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.GuestAgentExecutablePath));
+        Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.GuestAgentServiceName));
+        Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.GuestRailTrackerPipeName));
+        Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.GuestEtwSessionName));
+        Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.GuestVpnDirectory));
+        Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.GuestVpnTunnelExecutablePath));
+        Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.GuestVpnAdapterName));
+        Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.GuestWinFspInstallDirectory));
+        Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.GuestComputerName));
+        Assert.True(File.Exists(sealedTemplate.VhdxPath));
+        Assert.True((File.GetAttributes(sealedTemplate.VhdxPath) & FileAttributes.ReadOnly) != 0);
 
+        // 3. CloneTemplate -> verify clone preserves TemplateEnvironmentVersion and all Guest* layout + credentials.
         IpcResponse cloneResp = await _client.SendAsync(
             new IpcRequest(
                 Guid.NewGuid().ToString("N"),
@@ -5014,6 +5011,560 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         SandvisorStateDocument persistedState = await _configStore.ReloadAsync(ct);
         SoftwareTemplateRecord persistedSealed = Assert.Single(persistedState.Templates, t => t.Id == sealedTemplate.Id);
         Assert.Equal(sealedTemplate.ProtectedPasswordBase64, persistedSealed.ProtectedPasswordBase64);
+    }
+
+    [Fact]
+    public async Task GuestAgentUnresponsiveTransitionsHealthGuardsLiveOpsFastStopsAndAutoResyncsOnRestart()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        await DisableWarmStandbyAsync(ct);
+
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-agent-health", "Win11 Agent Health Base", ct);
+        SoftwareTemplateRecord template = await CreateTemplateViaPipeAsync("Agent Health Template", baseImage.Id, ct);
+        SandboxProfile sandboxA = await CreatePersistentSandboxViaPipeAsync("sbx-agent-health-a", "Health Crash Box", template.Id, ct);
+        SandboxProfile sandboxB = await CreatePersistentSandboxViaPipeAsync("sbx-agent-health-b", "Health Recover Box", template.Id, ct);
+
+        Guid vmIdA = Guid.NewGuid();
+        Guid vmIdB = Guid.NewGuid();
+        string ownerSid = PipeSecurityHelper.GetCurrentUserSid();
+        var caller = new CallerIdentityInfo(Environment.ProcessId, ownerSid);
+
+        var probeResponses = new ConcurrentDictionary<Guid, Func<GuestControlResponse?>>();
+        var vmExitSources = new ConcurrentDictionary<Guid, TaskCompletionSource<string?>>();
+        var activityLog = new ActivityLogStore();
+        var hcsComputeManager = new HcsComputeManager();
+        using var hcnNetworkManager = new HcnNetworkManager();
+        await using var warmStandbyPool = new WarmStandbyPool(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager);
+        var guestControlClient = new GuestControlClient();
+
+        var runtimeCoordinator = new SandboxRuntimeCoordinator(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager,
+            warmStandbyPool,
+            guestControlClient,
+            NullLogger.Instance,
+            processPollInterval: TimeSpan.FromMilliseconds(25),
+            probeActiveProcessesAsync: (vmId, _) =>
+            {
+                GuestControlResponse? response = probeResponses.TryGetValue(vmId, out Func<GuestControlResponse?>? provider)
+                    ? provider()
+                    : null;
+                return Task.FromResult(response);
+            },
+            activityLog: activityLog,
+            waitForVmExitAsync: (session, token) =>
+            {
+                TaskCompletionSource<string?> exitSource = vmExitSources.GetOrAdd(
+                    session.RuntimeVmId,
+                    static _ => new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously));
+                return exitSource.Task.WaitAsync(token);
+            },
+            agentUnresponsiveFailureThreshold: 3);
+
+        using var telemetryCoordinator = new SandboxTelemetryCoordinator(
+            _configStore,
+            guestControlClient,
+            runtimeCoordinator,
+            activityLog: activityLog);
+
+        string dbPathB = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, sandboxB.Id);
+        int stoppedHookInvocations = 0;
+        long? cursorRightAfterReset = null;
+        string? agentIdRightAfterReset = null;
+        var agentRestartedTcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int postRestartBatchIngested = 0;
+        DateTimeOffset t0 = new(2026, 12, 10, 10, 0, 0, TimeSpan.Zero);
+
+        runtimeCoordinator.AttachTelemetrySessionLifecycleHooks(
+            sandboxId =>
+            {
+                Interlocked.Increment(ref stoppedHookInvocations);
+                telemetryCoordinator.MarkSandboxStopped(sandboxId);
+            },
+            (sandboxId, newAgentInstanceId) =>
+            {
+                telemetryCoordinator.NotifyAgentRestarted(sandboxId, newAgentInstanceId);
+                if (string.Equals(sandboxId, sandboxB.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    (long? guestSeq, string? storedAgentId) = ReadTelemetryMetaCursor(dbPathB);
+                    cursorRightAfterReset = guestSeq;
+                    agentIdRightAfterReset = storedAgentId;
+                    agentRestartedTcs.TrySetResult(newAgentInstanceId);
+                }
+            });
+
+        runtimeCoordinator.AttachTelemetryPoller((activeSession, _) =>
+        {
+            if (activeSession.AgentHealth == GuestAgentHealth.Unresponsive)
+            {
+                return Task.CompletedTask;
+            }
+
+            if (string.Equals(activeSession.SandboxId, sandboxB.Id, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(activeSession.LastKnownAgentInstanceId, "inst-2", StringComparison.Ordinal)
+                && Interlocked.CompareExchange(ref postRestartBatchIngested, 1, 0) == 0)
+            {
+                var recoveredBatch = new GuestTelemetryBatch(
+                    LastSequence: 1,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(
+                            ProcessId: 5002,
+                            ParentProcessId: 400,
+                            ImageName: "recovered-app.exe",
+                            ImagePath: @"C:\Apps\recovered-app.exe",
+                            CommandLine: "recovered-app.exe",
+                            StartedAtUtc: t0.AddMinutes(2),
+                            ExitedAtUtc: null,
+                            ExitCode: null,
+                            IsAlive: true,
+                            IsTrackedRoot: true,
+                            Source: TelemetrySource.LiveKernel,
+                            ProcessStartKey: 50020UL),
+                    ],
+                    Files:
+                    [
+                        new TelemetryFileEvent(
+                            Sequence: 1,
+                            TimestampUtc: t0.AddMinutes(2).AddSeconds(1),
+                            Action: "Created",
+                            Path: @"C:\Users\admin\Desktop\after-restart.txt",
+                            ProcessName: "recovered-app.exe",
+                            ProcessId: 5002,
+                            SizeBytes: 42,
+                            Sha256: null,
+                            CanExtract: true),
+                    ],
+                    Registry: [],
+                    Network: [],
+                    AgentInstanceId: "inst-2");
+
+                telemetryCoordinator.MergeGuestBatch(
+                    activeSession.SandboxId,
+                    activeSession.Name,
+                    recoveredBatch,
+                    activeSession.RuntimeVmId);
+            }
+
+            return Task.CompletedTask;
+        });
+
+        // === Scenario A: Crash/Kill -> Unresponsive -> Guarded Live Ops -> Fast Force Stop ===
+        ActiveSandboxSession sessionA = CreateSyntheticRunningSession(
+            sandboxId: sandboxA.Id,
+            name: sandboxA.Name,
+            templateId: template.Id,
+            lifecycleMode: LifecycleMode.Persistent,
+            vhdxPath: sandboxA.ActiveVhdxPath,
+            network: sandboxA.Network,
+            borderAccentHex: sandboxA.BorderAccentHex,
+            ownerSid: ownerSid,
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false,
+            canSaveVmState: true,
+            runtimeVmId: vmIdA);
+
+        try
+        {
+            telemetryCoordinator.MergeGuestBatch(
+                sandboxA.Id,
+                sandboxA.Name,
+                new GuestTelemetryBatch(
+                    LastSequence: 2,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(
+                            ProcessId: 4001,
+                            ParentProcessId: 400,
+                            ImageName: "crash-target.exe",
+                            ImagePath: @"C:\Apps\crash-target.exe",
+                            CommandLine: "crash-target.exe",
+                            StartedAtUtc: t0,
+                            ExitedAtUtc: null,
+                            ExitCode: null,
+                            IsAlive: true,
+                            IsTrackedRoot: true,
+                            Source: TelemetrySource.LiveKernel,
+                            ProcessStartKey: 40010UL),
+                    ],
+                    Files: [],
+                    Registry: [],
+                    Network: [],
+                    AgentInstanceId: "inst-1"),
+                vmIdA);
+
+            probeResponses[vmIdA] = static () => new GuestControlResponse(
+                RequestId: "probe-a-ok",
+                Success: true,
+                ActiveProcessCount: 1,
+                ProcessTreeExited: false,
+                AgentInstanceId: "inst-1");
+
+            runtimeCoordinator.RegisterRunningSessionInternal(sessionA);
+            runtimeCoordinator.StartSessionWatcherInternal(sessionA);
+
+            await WaitForConditionAsync(
+                () => string.Equals(sessionA.LastKnownAgentInstanceId, "inst-1", StringComparison.Ordinal),
+                TimeSpan.FromSeconds(5),
+                ct);
+            Assert.Equal(GuestAgentHealth.Healthy, sessionA.AgentHealth);
+
+            // Switch probe delegate to fail -> 3 consecutive failures transition health to Unresponsive.
+            probeResponses[vmIdA] = static () => null;
+
+            await WaitForConditionAsync(
+                () => sessionA.AgentHealth == GuestAgentHealth.Unresponsive,
+                TimeSpan.FromSeconds(5),
+                ct);
+            Assert.True(sessionA.ConsecutiveProbeFailures >= 3);
+
+            RunningSandboxInfo unresponsiveRunningInfo = Assert.Single(
+                runtimeCoordinator.GetRunningSandboxesSnapshot(),
+                info => string.Equals(info.SandboxId, sandboxA.Id, StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(GuestAgentHealth.Unresponsive, unresponsiveRunningInfo.AgentHealth);
+
+            IpcResponse unresponsiveSummaryResp = await telemetryCoordinator.HandleGetSandboxTelemetrySummaryAsync(
+                Guid.NewGuid().ToString("N"),
+                sandboxA.Id,
+                caller,
+                ct);
+            Assert.True(unresponsiveSummaryResp.Success, unresponsiveSummaryResp.ErrorMessage);
+            Assert.Equal(GuestAgentHealth.Unresponsive, unresponsiveSummaryResp.TelemetrySummary?.AgentHealth);
+
+            ActivityLogEntry unresponsiveEntry = Assert.Single(
+                activityLog.GetSnapshot(),
+                e => string.Equals(e.TitleKey, "Activity.GuestAgentUnresponsive", StringComparison.Ordinal)
+                    && string.Equals(e.TargetId, sandboxA.Id, StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(ActivitySeverity.Warning, unresponsiveEntry.Severity);
+
+            // Guarded live operations must fail cleanly and promptly with ServiceErr.GuestAgentUnresponsive.
+            string expectedUnresponsiveError = SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", sandboxA.Name);
+
+            IpcResponse saveStateResp = await runtimeCoordinator
+                .HandleSaveSandboxStateAsync(Guid.NewGuid().ToString("N"), sandboxA.Id, caller, ct)
+                .WaitAsync(TimeSpan.FromSeconds(2), ct);
+            Assert.False(saveStateResp.Success);
+            Assert.Equal(expectedUnresponsiveError, saveStateResp.ErrorMessage);
+
+            InvalidOperationException launchInsideEx = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => runtimeCoordinator
+                    .HandleLaunchSandboxAsync(
+                        Guid.NewGuid().ToString("N"),
+                        new LaunchSandboxRequest(
+                            TargetPath: null,
+                            Arguments: null,
+                            LifecycleMode: LifecycleMode.Persistent,
+                            SandboxId: sandboxA.Id),
+                        caller,
+                        ct)
+                    .WaitAsync(TimeSpan.FromSeconds(2), ct));
+            Assert.Equal(expectedUnresponsiveError, launchInsideEx.Message);
+
+            InvalidOperationException toggleTelemetryEx = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => runtimeCoordinator
+                    .SetRunningSessionTelemetryEnabledAsync(sessionA, enabled: false, ct)
+                    .WaitAsync(TimeSpan.FromSeconds(2), ct));
+            Assert.Equal(expectedUnresponsiveError, toggleTelemetryEx.Message);
+
+            // Force stop must skip graceful guest shutdown & diagnostics when unresponsive, complete promptly,
+            // and invoke MarkSandboxStopped to mark alive SQLite processes exited.
+            IpcResponse stopAResp = await runtimeCoordinator
+                .HandleStopSandboxAsync(Guid.NewGuid().ToString("N"), sandboxA.Id, caller, ct)
+                .WaitAsync(TimeSpan.FromSeconds(3), ct);
+            Assert.True(stopAResp.Success, stopAResp.ErrorMessage);
+            Assert.False(runtimeCoordinator.IsRunning(sandboxA.Id));
+            Assert.Equal(SandboxInstanceState.Stopped, sessionA.State);
+            Assert.True(Volatile.Read(ref stoppedHookInvocations) >= 1);
+
+            IpcResponse postStopProcPage = await telemetryCoordinator.HandleQuerySandboxTelemetryPageAsync(
+                Guid.NewGuid().ToString("N"),
+                new TelemetryPageQueryRequest(sandboxA.Id, TelemetryPageTab.ProcessTree, Page: 1, PageSize: 20),
+                caller,
+                ct);
+            Assert.True(postStopProcPage.Success, postStopProcPage.ErrorMessage);
+            TelemetryProcessRecord stoppedProcess = Assert.Single(postStopProcPage.TelemetryPage!.Processes!);
+            Assert.Equal(4001, stoppedProcess.ProcessId);
+            Assert.False(stoppedProcess.IsAlive);
+        }
+        finally
+        {
+            if (runtimeCoordinator.IsRunning(sandboxA.Id))
+            {
+                _ = await runtimeCoordinator.HandleStopSandboxAsync(
+                    Guid.NewGuid().ToString("N"),
+                    sandboxA.Id,
+                    caller,
+                    CancellationToken.None);
+            }
+        }
+
+        // === Scenario B: Transient Crash + Windows SCM Auto-Restart Recovery ===
+        ActiveSandboxSession sessionB = CreateSyntheticRunningSession(
+            sandboxId: sandboxB.Id,
+            name: sandboxB.Name,
+            templateId: template.Id,
+            lifecycleMode: LifecycleMode.Persistent,
+            vhdxPath: sandboxB.ActiveVhdxPath,
+            network: sandboxB.Network,
+            borderAccentHex: sandboxB.BorderAccentHex,
+            ownerSid: ownerSid,
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false,
+            canSaveVmState: true,
+            runtimeVmId: vmIdB);
+
+        try
+        {
+            telemetryCoordinator.MergeGuestBatch(
+                sandboxB.Id,
+                sandboxB.Name,
+                new GuestTelemetryBatch(
+                    LastSequence: 5,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(
+                            ProcessId: 5001,
+                            ParentProcessId: 400,
+                            ImageName: "pre-crash-app.exe",
+                            ImagePath: @"C:\Apps\pre-crash-app.exe",
+                            CommandLine: "pre-crash-app.exe",
+                            StartedAtUtc: t0,
+                            ExitedAtUtc: null,
+                            ExitCode: null,
+                            IsAlive: true,
+                            IsTrackedRoot: true,
+                            Source: TelemetrySource.LiveKernel,
+                            ProcessStartKey: 50010UL),
+                    ],
+                    Files:
+                    [
+                        new TelemetryFileEvent(
+                            Sequence: 5,
+                            TimestampUtc: t0.AddSeconds(5),
+                            Action: "Created",
+                            Path: @"C:\Users\admin\Desktop\before-crash.txt",
+                            ProcessName: "pre-crash-app.exe",
+                            ProcessId: 5001,
+                            SizeBytes: 24,
+                            Sha256: null,
+                            CanExtract: true),
+                    ],
+                    Registry: [],
+                    Network: [],
+                    AgentInstanceId: "inst-1"),
+                vmIdB);
+
+            (long? initialGuestSeq, string? initialStoredAgentId) = ReadTelemetryMetaCursor(dbPathB);
+            Assert.Equal(5L, initialGuestSeq);
+            Assert.Equal("inst-1", initialStoredAgentId);
+
+            probeResponses[vmIdB] = static () => new GuestControlResponse(
+                RequestId: "probe-b-ok-1",
+                Success: true,
+                ActiveProcessCount: 1,
+                ProcessTreeExited: false,
+                AgentInstanceId: "inst-1");
+
+            runtimeCoordinator.RegisterRunningSessionInternal(sessionB);
+            runtimeCoordinator.StartSessionWatcherInternal(sessionB);
+
+            await WaitForConditionAsync(
+                () => string.Equals(sessionB.LastKnownAgentInstanceId, "inst-1", StringComparison.Ordinal),
+                TimeSpan.FromSeconds(5),
+                ct);
+            Assert.Equal(GuestAgentHealth.Healthy, sessionB.AgentHealth);
+
+            // Fail 3 ticks to enter Unresponsive, then recover with a new AgentInstanceId ("inst-2").
+            probeResponses[vmIdB] = static () => null;
+            await WaitForConditionAsync(
+                () => sessionB.AgentHealth == GuestAgentHealth.Unresponsive,
+                TimeSpan.FromSeconds(5),
+                ct);
+
+            probeResponses[vmIdB] = static () => new GuestControlResponse(
+                RequestId: "probe-b-ok-2",
+                Success: true,
+                ActiveProcessCount: 1,
+                ProcessTreeExited: false,
+                AgentInstanceId: "inst-2");
+
+            string? restartedAgentId = await agentRestartedTcs.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
+            Assert.Equal("inst-2", restartedAgentId);
+            Assert.Equal(0L, cursorRightAfterReset);
+            Assert.Equal("inst-2", agentIdRightAfterReset);
+
+            await WaitForConditionAsync(
+                () => sessionB.AgentHealth == GuestAgentHealth.Healthy
+                    && Volatile.Read(ref postRestartBatchIngested) == 1
+                    && activityLog.GetSnapshot().Any(e =>
+                        string.Equals(e.TitleKey, "Activity.GuestAgentRecovered", StringComparison.Ordinal)
+                        && string.Equals(e.TargetId, sandboxB.Id, StringComparison.OrdinalIgnoreCase)),
+                TimeSpan.FromSeconds(15),
+                ct);
+
+            Assert.Equal(GuestAgentHealth.Healthy, sessionB.AgentHealth);
+            Assert.Equal("inst-2", sessionB.LastKnownAgentInstanceId);
+
+            ActivityLogEntry recoveredEntry = Assert.Single(
+                activityLog.GetSnapshot(),
+                e => string.Equals(e.TitleKey, "Activity.GuestAgentRecovered", StringComparison.Ordinal)
+                    && string.Equals(e.TargetId, sandboxB.Id, StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(ActivitySeverity.Info, recoveredEntry.Severity);
+            Assert.Contains("restarted=True", recoveredEntry.DiagnosticTrace ?? string.Empty, StringComparison.Ordinal);
+            Assert.Contains("agentInstanceId=inst-2", recoveredEntry.DiagnosticTrace ?? string.Empty, StringComparison.Ordinal);
+
+            // Telemetry polling continued after recovery and accepted Sequence = 1 (< prior 5) from inst-2.
+            IpcResponse recoveredSummaryResp = await telemetryCoordinator.HandleGetSandboxTelemetrySummaryAsync(
+                Guid.NewGuid().ToString("N"),
+                sandboxB.Id,
+                caller,
+                ct);
+            Assert.True(recoveredSummaryResp.Success, recoveredSummaryResp.ErrorMessage);
+            Assert.NotNull(recoveredSummaryResp.TelemetrySummary);
+            Assert.Equal(GuestAgentHealth.Healthy, recoveredSummaryResp.TelemetrySummary.AgentHealth);
+            Assert.Equal(2, recoveredSummaryResp.TelemetrySummary.ProcessCount);
+            Assert.Equal(2, recoveredSummaryResp.TelemetrySummary.FileCount);
+
+            IpcResponse recoveredProcPage = await telemetryCoordinator.HandleQuerySandboxTelemetryPageAsync(
+                Guid.NewGuid().ToString("N"),
+                new TelemetryPageQueryRequest(sandboxB.Id, TelemetryPageTab.ProcessTree, Page: 1, PageSize: 20),
+                caller,
+                ct);
+            Assert.True(recoveredProcPage.Success, recoveredProcPage.ErrorMessage);
+            TelemetryProcessRecord preCrashProc = Assert.Single(recoveredProcPage.TelemetryPage!.Processes!, p => p.ProcessId == 5001);
+            TelemetryProcessRecord postRestartProc = Assert.Single(recoveredProcPage.TelemetryPage!.Processes!, p => p.ProcessId == 5002);
+            Assert.False(preCrashProc.IsAlive);
+            Assert.True(postRestartProc.IsAlive);
+
+            IpcResponse recoveredFilesPage = await telemetryCoordinator.HandleQuerySandboxTelemetryPageAsync(
+                Guid.NewGuid().ToString("N"),
+                new TelemetryPageQueryRequest(sandboxB.Id, TelemetryPageTab.Files, Page: 1, PageSize: 20),
+                caller,
+                ct);
+            Assert.True(recoveredFilesPage.Success, recoveredFilesPage.ErrorMessage);
+            Assert.Contains(
+                recoveredFilesPage.TelemetryPage!.Files!,
+                f => string.Equals(f.Path, @"C:\Users\admin\Desktop\before-crash.txt", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(
+                recoveredFilesPage.TelemetryPage!.Files!,
+                f => string.Equals(f.Path, @"C:\Users\admin\Desktop\after-restart.txt", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            if (runtimeCoordinator.IsRunning(sandboxB.Id))
+            {
+                sessionB.AgentHealth = GuestAgentHealth.Unresponsive;
+                _ = await runtimeCoordinator.HandleStopSandboxAsync(
+                    Guid.NewGuid().ToString("N"),
+                    sandboxB.Id,
+                    caller,
+                    CancellationToken.None);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task AsyncCreateTemplateAutoSealsSetsDefaultAndFiresStandbyHook()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-autoseal-01", "Win11 AutoSeal Base", ct);
+
+        SandvisorGlobalSettings initialSettings = await _configStore.GetSettingsAsync(ct);
+        await _configStore.UpdateSettingsAsync(initialSettings with { DefaultTemplateId = null }, ct);
+        Assert.Null((await _configStore.GetStateAsync(ct)).Settings.DefaultTemplateId);
+
+        var sealedCallbacks = new ConcurrentQueue<SoftwareTemplateRecord>();
+        TaskCompletionSource<SoftwareTemplateRecord> nextSealTcs =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var provisioningService = new TemplateProvisioningService(
+            _configStore,
+            _vhdxManager,
+            new BaseImageBuilder(_vhdxManager),
+            new HcsComputeManager(),
+            new GuestControlClient(),
+            NullLogger.Instance,
+            orchestratorToken: ct,
+            activityLog: new ActivityLogStore(),
+            provisioningHook: RunTestTemplateProvisioningHookAsync,
+            onTemplateSealed: sealedTemplate =>
+            {
+                sealedCallbacks.Enqueue(sealedTemplate);
+                Volatile.Read(ref nextSealTcs).TrySetResult(sealedTemplate);
+            });
+
+        async Task<SoftwareTemplateRecord> CreateAndAwaitTemplateAsync(string name)
+        {
+            IpcResponse startResp = await provisioningService.HandleCreateTemplateAsync(
+                Guid.NewGuid().ToString("N"),
+                new CreateTemplateRequest(name, "Auto-seal integration test", baseImage.Id),
+                ct);
+            Assert.True(startResp.Success, startResp.ErrorMessage);
+            Assert.NotNull(startResp.TemplateBuildProgress);
+            string operationId = startResp.TemplateBuildProgress.OperationId;
+
+            DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(15);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                IpcResponse progressResp = await provisioningService.HandleGetTemplateBuildProgressAsync(
+                    Guid.NewGuid().ToString("N"),
+                    ct);
+                Assert.True(progressResp.Success, progressResp.ErrorMessage);
+
+                BuildProgressInfo? progress = progressResp.TemplateBuildProgress;
+                if (progress is { IsCompleted: true }
+                    && string.Equals(progress.OperationId, operationId, StringComparison.Ordinal))
+                {
+                    Assert.True(
+                        string.IsNullOrWhiteSpace(progress.ErrorMessage),
+                        $"Async template build failed: {progress.ErrorMessage}");
+                    Assert.NotNull(progressResp.Template);
+                    return progressResp.Template;
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(20), ct);
+            }
+
+            Assert.Fail($"Timed out waiting for async template '{name}' build to complete.");
+            throw new UnreachableException();
+        }
+
+        // 1. First template auto-seals read-only, sets DefaultTemplateId from null, and invokes onTemplateSealed.
+        SoftwareTemplateRecord firstTemplate = await CreateAndAwaitTemplateAsync("Auto-Sealed First");
+        SoftwareTemplateRecord firstCallbackTemplate = await nextSealTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        Assert.True(firstTemplate.IsSealedReadOnly);
+        Assert.True(File.Exists(firstTemplate.VhdxPath));
+        Assert.True((File.GetAttributes(firstTemplate.VhdxPath) & FileAttributes.ReadOnly) != 0);
+        Assert.Equal(firstTemplate.Id, firstCallbackTemplate.Id);
+        Assert.True(firstCallbackTemplate.IsSealedReadOnly);
+
+        SandvisorStateDocument stateAfterFirst = await _configStore.ReloadAsync(ct);
+        Assert.Equal(firstTemplate.Id, stateAfterFirst.Settings.DefaultTemplateId);
+
+        // 2. Second template also auto-seals and fires onTemplateSealed, while keeping DefaultTemplateId pinned to first.
+        var secondSealTcs = new TaskCompletionSource<SoftwareTemplateRecord>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref nextSealTcs, secondSealTcs);
+
+        SoftwareTemplateRecord secondTemplate = await CreateAndAwaitTemplateAsync("Auto-Sealed Second");
+        SoftwareTemplateRecord secondCallbackTemplate = await secondSealTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        Assert.True(secondTemplate.IsSealedReadOnly);
+        Assert.True((File.GetAttributes(secondTemplate.VhdxPath) & FileAttributes.ReadOnly) != 0);
+        Assert.Equal(secondTemplate.Id, secondCallbackTemplate.Id);
+        Assert.Equal(2, sealedCallbacks.Count);
+
+        SandvisorStateDocument stateAfterSecond = await _configStore.ReloadAsync(ct);
+        Assert.Equal(firstTemplate.Id, stateAfterSecond.Settings.DefaultTemplateId);
     }
 
     public async ValueTask DisposeAsync()
@@ -5133,7 +5684,8 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
                     string.IsNullOrWhiteSpace(progress.ErrorMessage),
                     $"Async template creation failed: {progress.ErrorMessage}");
                 Assert.NotNull(progressResp.Template);
-                Assert.False(progressResp.Template.IsSealedReadOnly);
+                Assert.True(progressResp.Template.IsSealedReadOnly);
+                Assert.True((File.GetAttributes(progressResp.Template.VhdxPath) & FileAttributes.ReadOnly) != 0);
                 return progressResp.Template;
             }
 
@@ -5249,7 +5801,8 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         bool hasPlan9Device,
         bool? canSaveVmState = null,
         string? guestAgentExecutablePath = null,
-        string? guestRailTrackerPipeName = null)
+        string? guestRailTrackerPipeName = null,
+        Guid? runtimeVmId = null)
     {
         var tunnel = new LoopbackHvSocketTunnel(
             static _ => Task.FromResult<Stream>(new MemoryStream()),
@@ -5262,7 +5815,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         return new ActiveSandboxSession(
             sandboxId: sandboxId,
             computeSystemId: Guid.NewGuid().ToString("D"),
-            runtimeVmId: Guid.Empty,
+            runtimeVmId: runtimeVmId ?? Guid.Empty,
             name: name,
             templateId: templateId,
             lifecycleMode: lifecycleMode,
@@ -5286,6 +5839,61 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             startedAtUtc: DateTimeOffset.UtcNow,
             guestAgentExecutablePath: guestAgentExecutablePath,
             guestRailTrackerPipeName: guestRailTrackerPipeName);
+    }
+
+    private static async Task WaitForConditionAsync(
+        Func<bool> predicate,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.Add(timeout);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            if (predicate())
+            {
+                return;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(15), cancellationToken).ConfigureAwait(false);
+        }
+
+        Assert.True(predicate(), $"Condition was not satisfied within {timeout.TotalMilliseconds:0}ms.");
+    }
+
+    private static (long? LastGuestSequence, string? LastAgentInstanceId) ReadTelemetryMetaCursor(string dbPath)
+    {
+        var builder = new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false,
+        };
+
+        using var conn = new SqliteConnection(builder.ToString());
+        conn.Open();
+
+        long? lastGuestSequence = null;
+        string? lastAgentInstanceId = null;
+
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT key, value FROM meta WHERE key IN ('last_guest_sequence', 'last_agent_instance_id');";
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            string key = reader.GetString(0);
+            string value = reader.GetString(1);
+            if (string.Equals(key, "last_guest_sequence", StringComparison.Ordinal)
+                && long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedSeq))
+            {
+                lastGuestSequence = parsedSeq;
+            }
+            else if (string.Equals(key, "last_agent_instance_id", StringComparison.Ordinal))
+            {
+                lastAgentInstanceId = value;
+            }
+        }
+
+        return (lastGuestSequence, lastAgentInstanceId);
     }
 
     private static async Task<GuestControlResponse> SendGuestControlAsync(

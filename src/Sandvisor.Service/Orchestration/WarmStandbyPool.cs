@@ -36,7 +36,8 @@ public sealed class ActiveVmHandle
         bool hasGpuPv = false,
         int processorCount = 4,
         int memoryLimitMb = 4096,
-        bool vpnTunnelPrewarmed = false)
+        bool vpnTunnelPrewarmed = false,
+        IReadOnlyList<HcsPlan9Share>? gpuDriverStoreShares = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(computeSystemId);
         ArgumentNullException.ThrowIfNull(systemHandle);
@@ -68,6 +69,7 @@ public sealed class ActiveVmHandle
         ProcessorCount = processorCount;
         MemoryLimitMb = memoryLimitMb;
         VpnTunnelPrewarmed = vpnTunnelPrewarmed;
+        GpuDriverStoreShares = gpuDriverStoreShares is { Count: > 0 } ? [.. gpuDriverStoreShares] : [];
     }
 
     public string ComputeSystemId { get; }
@@ -111,6 +113,8 @@ public sealed class ActiveVmHandle
     public int MemoryLimitMb { get; }
 
     public bool VpnTunnelPrewarmed { get; }
+
+    public IReadOnlyList<HcsPlan9Share> GpuDriverStoreShares { get; }
 }
 
 public sealed partial class WarmStandbyPool : IAsyncDisposable
@@ -802,7 +806,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             }
 
             // Silently bring older template GuestAgents up to the expected version in the background before pausing standby.
-            bool agentUpToDate = await _guestControlClient
+            GuestAgentUpgradeResult upgradeResult = await _guestControlClient
                 .TryEnsureGuestAgentUpToDateAsync(
                     runtimeVmId,
                     template,
@@ -813,7 +817,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     cancellationToken)
                 .ConfigureAwait(false);
 
-            if (!agentUpToDate)
+            if (!upgradeResult.UpToDate)
             {
                 (bool stillAlive, _) = await _guestControlClient
                     .PingWithVersionAsync(runtimeVmId, cancellationToken)
@@ -935,7 +939,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 hasGpuPv: hasGpuPv,
                 processorCount: standbyProfile.Resources.ProcessorCount,
                 memoryLimitMb: standbyProfile.Resources.MemoryLimitMb,
-                vpnTunnelPrewarmed: vpnTunnelPrewarmed);
+                vpnTunnelPrewarmed: vpnTunnelPrewarmed,
+                gpuDriverStoreShares: hasGpuPv ? gpuDriverStoreShares : null);
 
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try

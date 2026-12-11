@@ -406,6 +406,7 @@ public sealed partial class MainWindow : Window
         if (_viewModel.IsOnboardingActive
             || !_viewModel.IsHomeSelected
             || _viewModel.IsHomeLaunching
+            || _viewModel.ShowHomeOutdatedComposerOverlay
             || _viewModel.HasActiveDialog
             || _viewModel.IsWizardOpen
             || _viewModel.IsCustomNetworkDialogOpen

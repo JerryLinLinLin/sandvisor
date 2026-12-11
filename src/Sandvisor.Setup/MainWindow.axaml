@@ -453,24 +453,40 @@
           <!-- ============================================================== -->
           <StackPanel VerticalAlignment="Center"
                       HorizontalAlignment="Center"
-                      Spacing="14"
+                      Spacing="16"
                       Margin="0,-10,0,0"
                       IsVisible="{Binding IsCompleteScreen}">
-            <Border Width="48"
-                    Height="48"
-                    CornerRadius="24"
-                    Background="{DynamicResource StatusSuccessSoft}"
-                    HorizontalAlignment="Center">
-              <Viewbox Width="22" Height="22">
+            <Panel Width="44"
+                   Height="44"
+                   HorizontalAlignment="Center">
+              <!-- Install / Upgrade / Repair complete: Apple Pro Blue Lucide CircleCheck -->
+              <Viewbox IsVisible="{Binding !IsUninstallComplete}">
                 <Canvas Width="24" Height="24">
-                  <Path Data="M5,13 L9.5,17.5 L19,7"
-                        Stroke="{DynamicResource StatusSuccess}"
-                        StrokeThickness="2.2"
+                  <Path Data="M12,2 A10,10 0 1,1 12,22 A10,10 0 1,1 12,2 Z"
+                        Stroke="{DynamicResource AccentText}"
+                        StrokeThickness="1.65" />
+                  <Path Data="M9,12 L11,14 L15,10"
+                        Stroke="{DynamicResource AccentText}"
+                        StrokeThickness="1.65"
                         StrokeLineCap="Round"
                         StrokeJoin="Round" />
                 </Canvas>
               </Viewbox>
-            </Border>
+
+              <!-- Uninstall complete: neutral slate Lucide CircleCheck -->
+              <Viewbox IsVisible="{Binding IsUninstallComplete}">
+                <Canvas Width="24" Height="24">
+                  <Path Data="M12,2 A10,10 0 1,1 12,22 A10,10 0 1,1 12,2 Z"
+                        Stroke="{DynamicResource TextSecondary}"
+                        StrokeThickness="1.65" />
+                  <Path Data="M9,12 L11,14 L15,10"
+                        Stroke="{DynamicResource TextSecondary}"
+                        StrokeThickness="1.65"
+                        StrokeLineCap="Round"
+                        StrokeJoin="Round" />
+                </Canvas>
+              </Viewbox>
+            </Panel>
 
             <TextBlock Text="{Binding CompleteHeadline}"
                        FontSize="19"
@@ -478,18 +494,10 @@
                        Foreground="{DynamicResource TextPrimary}"
                        HorizontalAlignment="Center" />
 
-            <TextBlock Text="{Binding CompleteSubtitle}"
-                       FontSize="12.5"
-                       Foreground="{DynamicResource TextSecondary}"
-                       TextWrapping="Wrap"
-                       TextAlignment="Center"
-                       MaxWidth="420"
-                       HorizontalAlignment="Center" />
-
             <StackPanel Orientation="Horizontal"
                         Spacing="10"
                         HorizontalAlignment="Center"
-                        Margin="0,12,0,0">
+                        Margin="0,8,0,0">
               <Button Classes="Secondary"
                       Content="{Binding Loc.ActionDone}"
                       IsVisible="{Binding ShowLaunchButton}"

@@ -3,9 +3,10 @@
     Builds and packages all Sandvisor Native AOT binaries into a single standalone Sandvisor-Setup-<version>-<runtime>.exe installer.
 
 .DESCRIPTION
-    Publishes Sandvisor.App, Sandvisor.Service, Sandvisor.GuestAgent, sandvisor-cli, and Sandvisor.ShellExt
+    Publishes Sandvisor.App, Sandvisor.Service, Sandvisor.GuestAgent, and sandvisor-cli
     as Native AOT binaries for the target RuntimeIdentifier (default: win-x64) with unified SemVer and PE
-    version metadata, stages and SHA-256 verifies bundled vendor runtimes (WinFsp MSI, HevSocks5Tunnel,
+    version metadata (Sandvisor.ShellExt is temporarily excluded until code-signing is available),
+    stages and SHA-256 verifies bundled vendor runtimes (WinFsp MSI, HevSocks5Tunnel,
     and Wintun) via a local cache under artifacts/vendor-cache, generates a SHA-256 verification manifest,
     compresses them into payload.zip, embeds payload.zip into Sandvisor.Setup, and produces a standalone
     Native AOT executable at artifacts/installer/Sandvisor-Setup-<version>-<runtime>.exe alongside
@@ -381,8 +382,7 @@ $payloadProjects = @(
     @{ Name = 'App';        Path = 'src\Sandvisor.App\Sandvisor.App.csproj';               Extra = @() },
     @{ Name = 'Service';    Path = 'src\Sandvisor.Service\Sandvisor.Service.csproj';       Extra = @() },
     @{ Name = 'GuestAgent'; Path = 'src\Sandvisor.GuestAgent\Sandvisor.GuestAgent.csproj'; Extra = @() },
-    @{ Name = 'Cli';        Path = 'src\Sandvisor.Cli\Sandvisor.Cli.csproj';               Extra = @() },
-    @{ Name = 'ShellExt';   Path = 'src\Sandvisor.ShellExt\Sandvisor.ShellExt.csproj';     Extra = @('-p:NativeLib=Shared') }
+    @{ Name = 'Cli';        Path = 'src\Sandvisor.Cli\Sandvisor.Cli.csproj';               Extra = @() }
 )
 
 $excludedExtensions = @('.pdb', '.lib', '.exp', '.xml', '.obj', '.map')
@@ -402,13 +402,12 @@ foreach ($proj in $payloadProjects) {
     }
 }
 
-# Verify all 5 core Sandvisor Native AOT binaries, SQLite native engine, and bundled vendor runtimes are present in the staged payload
+# Verify all 4 core Sandvisor Native AOT binaries, SQLite native engine, and bundled vendor runtimes are present in the staged payload
 $requiredBinaries = @(
     'Sandvisor.App.exe',
     'Sandvisor.Service.exe',
     'Sandvisor.GuestAgent.exe',
     'sandvisor-cli.exe',
-    'Sandvisor.ShellExt.dll',
     'e_sqlite3.dll',
     'winfsp-2.2.26323.msi',
     'hev-socks5-tunnel.exe',

@@ -158,22 +158,33 @@
                 </Border>
               </StackPanel>
 
-              <!-- Template Dropdown (Zero duplicate Clean System) -->
+              <!-- Template Dropdown (Real Compatible Templates Only) -->
               <StackPanel Spacing="6">
                 <TextBlock Text="{Binding HomePrefEnvironment, Source={x:Static loc:Loc.Instance}}"
                            FontSize="12.5"
                            FontWeight="Medium"
                            Foreground="{DynamicResource InkSecondaryBrush}" />
-                <ComboBox Classes="SelectField"
-                          HorizontalAlignment="Stretch"
-                          ItemsSource="{Binding TemplateOptions}"
-                          SelectedItem="{Binding SelectedTemplateOption}">
-                  <ComboBox.ItemTemplate>
-                    <DataTemplate x:DataType="vm:TemplateOptionItem">
-                      <TextBlock Text="{Binding DisplayName}" />
-                    </DataTemplate>
-                  </ComboBox.ItemTemplate>
-                </ComboBox>
+                <Panel>
+                  <ComboBox Classes="SelectField"
+                            HorizontalAlignment="Stretch"
+                            PlaceholderText="{Binding HomeNoTemplatesPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                            ItemsSource="{Binding TemplateOptions}"
+                            SelectedItem="{Binding SelectedTemplateOption}">
+                    <ComboBox.ItemTemplate>
+                      <DataTemplate x:DataType="vm:TemplateOptionItem">
+                        <TextBlock Text="{Binding DisplayName}" />
+                      </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                  </ComboBox>
+                  <TextBlock Text="{Binding HomeNoTemplatesPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13"
+                             Foreground="{DynamicResource InkMutedBrush}"
+                             Margin="11,0,28,0"
+                             VerticalAlignment="Center"
+                             TextTrimming="CharacterEllipsis"
+                             IsHitTestVisible="False"
+                             IsVisible="{Binding HasNoTemplateOptions}" />
+                </Panel>
               </StackPanel>
             </StackPanel>
 
@@ -217,7 +228,7 @@
         </Border>
       </Grid>
 
-        <!-- OUTDATED BASE IMAGES / TEMPLATES OVERLAY (Centered Card Over Disabled Composer) -->
+        <!-- LOCKED / UNAVAILABLE COMPOSER OVERLAY (Centered Card Over Disabled Composer) -->
         <Border x:Name="HomeOutdatedComposerOverlay"
                 CornerRadius="11"
                 Background="Transparent"
@@ -233,10 +244,73 @@
                   BoxShadow="{DynamicResource ToastShadow}"
                   Padding="24,20">
             <StackPanel Spacing="10" HorizontalAlignment="Center">
-              <controls:SvgIcon Kind="AlertTriangle"
-                                IconSize="26"
-                                Foreground="{DynamicResource DotWarnBrush}"
-                                HorizontalAlignment="Center" />
+              <Panel Width="40" Height="40" HorizontalAlignment="Center">
+                <!-- Outdated Base Images or Outdated Templates -->
+                <Border Width="40"
+                        Height="40"
+                        CornerRadius="20"
+                        Background="{DynamicResource WarnSoftBrush}"
+                        IsVisible="{Binding ShowHomeOverlayOutdatedIcon}">
+                  <controls:SvgIcon Kind="AlertTriangle"
+                                    IconSize="20"
+                                    Foreground="{DynamicResource DotWarnBrush}"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center" />
+                </Border>
+
+                <!-- No Base Images Installed -->
+                <Border Width="40"
+                        Height="40"
+                        CornerRadius="20"
+                        Background="{DynamicResource WarnSoftBrush}"
+                        IsVisible="{Binding ShowHomeOverlayNoBaseImageIcon}">
+                  <controls:SvgIcon Kind="Disc"
+                                    IconSize="20"
+                                    Foreground="{DynamicResource DotWarnBrush}"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center" />
+                </Border>
+
+                <!-- Building Software Template -->
+                <Border Width="40"
+                        Height="40"
+                        CornerRadius="20"
+                        Background="{DynamicResource AccentSoftBrush}"
+                        IsVisible="{Binding ShowHomeOverlayBuildingIcon}">
+                  <Panel Width="18"
+                         Height="18"
+                         HorizontalAlignment="Center"
+                         VerticalAlignment="Center">
+                    <Ellipse Width="18"
+                             Height="18"
+                             Stroke="{DynamicResource LineStrongBrush}"
+                             StrokeThickness="2" />
+                    <Arc Classes="OnboardingSpinner"
+                         Width="18"
+                         Height="18"
+                         StartAngle="0"
+                         SweepAngle="100"
+                         Stroke="{DynamicResource AccentTextBrush}"
+                         StrokeThickness="2"
+                         StrokeLineCap="Round" />
+                  </Panel>
+                </Border>
+
+                <!-- No Ready Templates Available -->
+                <Border Width="40"
+                        Height="40"
+                        CornerRadius="20"
+                        Background="{DynamicResource SubtleBgBrush}"
+                        BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="1"
+                        IsVisible="{Binding ShowHomeOverlayNoTemplateIcon}">
+                  <controls:SvgIcon Kind="Layers"
+                                    IconSize="19"
+                                    Foreground="{DynamicResource InkSecondaryBrush}"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center" />
+                </Border>
+              </Panel>
               <TextBlock Text="{Binding HomeOutdatedOverlayTitle}"
                          FontSize="15"
                          FontWeight="SemiBold"
@@ -441,6 +515,17 @@
                                           Foreground="{DynamicResource DotWarnBrush}" />
                       </Border>
 
+                      <!-- Guest Agent Unresponsive Outline Icon with Tooltip -->
+                      <Border Background="Transparent"
+                              Padding="2"
+                              IsVisible="{Binding ShowAgentOfflineIcon}"
+                              ToolTip.Tip="{Binding AgentUnresponsiveRowTooltip}">
+                        <controls:SvgIcon Kind="Unplug"
+                                          IconSize="14"
+                                          StrokeThickness="1.75"
+                                          Foreground="{DynamicResource DotWarnBrush}" />
+                      </Border>
+
                       <!-- Quiet Network Icon with Tooltip -->
                       <Border Background="Transparent"
                               Padding="2"
@@ -473,10 +558,12 @@
                         </Button>
 
                         <Button Classes="IconBtn"
+                                Classes.Danger="{Binding IsAgentUnresponsive}"
+                                Classes.Emphasized="{Binding IsAgentUnresponsive}"
                                 IsVisible="{Binding ShowStopButton}"
                                 Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).StopSandboxRowCommand}"
                                 CommandParameter="{Binding}"
-                                ToolTip.Tip="{Binding SandboxesStop, Source={x:Static loc:Loc.Instance}}">
+                                ToolTip.Tip="{Binding StopTooltip}">
                           <controls:SvgIcon Kind="Stop" IconSize="15" />
                         </Button>
 

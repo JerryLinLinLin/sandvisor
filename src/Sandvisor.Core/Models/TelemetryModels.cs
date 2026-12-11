@@ -101,7 +101,8 @@ public sealed record SandboxTelemetrySnapshot(
     IReadOnlyList<TelemetryArtifactRecord>? OfflineArtifacts = null,
     IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
     long DatabaseSizeBytes = 0,
-    bool IsMonitoringEnabled = true);
+    bool IsMonitoringEnabled = true,
+    GuestAgentHealth AgentHealth = GuestAgentHealth.Healthy);
 
 public sealed record TelemetrySummaryResponse(
     string SandboxId,
@@ -124,7 +125,8 @@ public sealed record TelemetrySummaryResponse(
     IReadOnlyList<TelemetryRegistryEvent> GraphRegistry,
     IReadOnlyList<TelemetryNetworkEvent> GraphNetwork,
     IReadOnlyDictionary<int, string>? GraphProcessImagePathsByPid = null,
-    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null);
+    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
+    GuestAgentHealth AgentHealth = GuestAgentHealth.Healthy);
 
 public sealed record TelemetryPageQueryRequest(
     string SandboxId,
@@ -163,7 +165,8 @@ public sealed record GuestTelemetryBatch(
     IReadOnlyList<TelemetryFileEvent> Files,
     IReadOnlyList<TelemetryRegistryEvent> Registry,
     IReadOnlyList<TelemetryNetworkEvent> Network,
-    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null);
+    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
+    string? AgentInstanceId = null);
 
 public sealed record ExtractArtifactsRequest(
     string SandboxId,

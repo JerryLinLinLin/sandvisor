@@ -55,46 +55,24 @@ public sealed partial class HomeLaunchStepItem : ObservableObject
 
 public sealed partial class TemplateOptionItem : ObservableObject
 {
-    public TemplateOptionItem(string? templateId, string name, bool isCleanSystem = false)
+    public TemplateOptionItem(string? templateId, string name)
     {
         TemplateId = templateId;
         Name = name;
-        IsCleanSystem = isCleanSystem;
     }
 
     public string? TemplateId { get; }
 
     public string Name { get; }
 
-    public bool IsCleanSystem { get; }
-
-    public string DisplayName => IsCleanSystem ? Loc.Instance.HomeEnvCleanSystem : Name;
+    public string DisplayName => Name;
 
     public static List<TemplateOptionItem> BuildDeduplicatedList(
         IReadOnlyList<SoftwareTemplateRecord> templates,
         bool sealedOnly = true)
     {
-        bool hasCleanTemplate = false;
-        for (int i = 0; i < templates.Count; i++)
-        {
-            if (sealedOnly && !templates[i].IsSealedReadOnly)
-            {
-                continue;
-            }
-
-            if (IsCleanSystemTemplate(templates[i]))
-            {
-                hasCleanTemplate = true;
-                break;
-            }
-        }
-
-        List<TemplateOptionItem> result = new(templates.Count + (hasCleanTemplate ? 0 : 1));
+        List<TemplateOptionItem> result = new(templates.Count);
         HashSet<string> seenIds = new(StringComparer.OrdinalIgnoreCase);
-        if (!hasCleanTemplate)
-        {
-            result.Add(new TemplateOptionItem(null, string.Empty, isCleanSystem: true));
-        }
 
         for (int i = 0; i < templates.Count; i++)
         {
@@ -109,8 +87,7 @@ public sealed partial class TemplateOptionItem : ObservableObject
                 continue;
             }
 
-            bool isClean = IsCleanSystemTemplate(template);
-            result.Add(new TemplateOptionItem(template.Id, template.Name, isCleanSystem: isClean));
+            result.Add(new TemplateOptionItem(template.Id, template.Name));
         }
 
         return result;
@@ -128,8 +105,7 @@ public sealed partial class TemplateOptionItem : ObservableObject
         for (int i = 0; i < current.Count; i++)
         {
             if (!string.Equals(current[i].TemplateId, desired[i].TemplateId, StringComparison.OrdinalIgnoreCase)
-                || !string.Equals(current[i].Name, desired[i].Name, StringComparison.Ordinal)
-                || current[i].IsCleanSystem != desired[i].IsCleanSystem)
+                || !string.Equals(current[i].Name, desired[i].Name, StringComparison.Ordinal))
             {
                 return false;
             }
@@ -150,7 +126,7 @@ public sealed partial class TemplateOptionItem : ObservableObject
         // Remove items whose key no longer exists in desired.
         for (int i = target.Count - 1; i >= 0; i--)
         {
-            if (FindIndexByKey(desired, target[i].TemplateId, target[i].IsCleanSystem) < 0)
+            if (FindIndexByKey(desired, target[i].TemplateId) < 0)
             {
                 target.RemoveAt(i);
             }
@@ -160,7 +136,7 @@ public sealed partial class TemplateOptionItem : ObservableObject
         for (int i = 0; i < desired.Count; i++)
         {
             TemplateOptionItem wanted = desired[i];
-            int existingIdx = FindIndexByKey(target, wanted.TemplateId, wanted.IsCleanSystem);
+            int existingIdx = FindIndexByKey(target, wanted.TemplateId);
             if (existingIdx < 0)
             {
                 target.Insert(i, wanted);
@@ -168,8 +144,7 @@ public sealed partial class TemplateOptionItem : ObservableObject
             else
             {
                 TemplateOptionItem existing = target[existingIdx];
-                if (!string.Equals(existing.Name, wanted.Name, StringComparison.Ordinal)
-                    || existing.IsCleanSystem != wanted.IsCleanSystem)
+                if (!string.Equals(existing.Name, wanted.Name, StringComparison.Ordinal))
                 {
                     target[existingIdx] = wanted;
                 }
@@ -184,19 +159,6 @@ public sealed partial class TemplateOptionItem : ObservableObject
         return true;
     }
 
-    public static bool IsCleanSystemTemplate(SoftwareTemplateRecord template)
-    {
-        string trimmed = template.Name.Trim();
-        return string.Equals(template.Id, "tpl-clean-system", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(trimmed, "Default Template", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(trimmed, "默认模板", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(trimmed, "Clean System", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(trimmed, "Clean Windows", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(trimmed, "纯净系统", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(trimmed, "干净的 Windows", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(trimmed, Loc.Instance.HomeEnvCleanSystem, StringComparison.OrdinalIgnoreCase);
-    }
-
     public void RefreshLocalizedText()
     {
         OnPropertyChanged(nameof(DisplayName));
@@ -209,18 +171,11 @@ public sealed partial class TemplateOptionItem : ObservableObject
 
     private static int FindIndexByKey(
         IReadOnlyList<TemplateOptionItem> list,
-        string? templateId,
-        bool isCleanSystem)
+        string? templateId)
     {
         for (int i = 0; i < list.Count; i++)
         {
-            if (templateId is null && list[i].TemplateId is null && list[i].IsCleanSystem == isCleanSystem)
-            {
-                return i;
-            }
-
-            if (templateId is not null
-                && string.Equals(list[i].TemplateId, templateId, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(list[i].TemplateId, templateId, StringComparison.OrdinalIgnoreCase))
             {
                 return i;
             }
@@ -241,7 +196,8 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         int activeWindowCount,
         long? diskSizeBytes,
         string borderAccentHex,
-        bool isOutdated = false)
+        bool isOutdated = false,
+        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy)
     {
         SandboxId = sandboxId;
         Name = name;
@@ -252,6 +208,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         DiskSizeBytes = diskSizeBytes;
         BorderAccentHex = string.IsNullOrWhiteSpace(borderAccentHex) ? "#0066CC" : borderAccentHex;
         IsOutdated = isOutdated;
+        AgentHealth = agentHealth;
     }
 
     public string SandboxId { get; }
@@ -269,10 +226,16 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNotRunning))]
+    [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
+    [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotOff))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
+    [NotifyPropertyChangedFor(nameof(CanOpenFile))]
     [NotifyPropertyChangedFor(nameof(ShowStopButton))]
     [NotifyPropertyChangedFor(nameof(ShowPlayButton))]
+    [NotifyPropertyChangedFor(nameof(OpenFileTooltip))]
+    [NotifyPropertyChangedFor(nameof(StopTooltip))]
     public partial bool IsRunning { get; set; }
 
     public bool IsNotRunning => !IsRunning;
@@ -282,6 +245,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsNotBusy))]
     [NotifyPropertyChangedFor(nameof(IsDimmed))]
     [NotifyPropertyChangedFor(nameof(IsPulsing))]
+    [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotOff))]
     [NotifyPropertyChangedFor(nameof(IsDotWarn))]
@@ -296,6 +260,8 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNotOutdated))]
+    [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
+    [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
     [NotifyPropertyChangedFor(nameof(NameOpacity))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotOff))]
@@ -306,9 +272,24 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(ShowPlayButton))]
     [NotifyPropertyChangedFor(nameof(OpenFileTooltip))]
     [NotifyPropertyChangedFor(nameof(PlayTooltip))]
+    [NotifyPropertyChangedFor(nameof(StopTooltip))]
     public partial bool IsOutdated { get; set; }
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
+    [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
+    [NotifyPropertyChangedFor(nameof(CanOpenFile))]
+    [NotifyPropertyChangedFor(nameof(OpenFileTooltip))]
+    [NotifyPropertyChangedFor(nameof(StopTooltip))]
+    public partial GuestAgentHealth AgentHealth { get; set; }
+
     public bool IsNotOutdated => !IsOutdated;
+
+    public bool IsAgentUnresponsive => IsRunning && !IsOutdated && AgentHealth == GuestAgentHealth.Unresponsive;
+
+    public bool ShowAgentOfflineIcon => !IsBusy && IsAgentUnresponsive;
 
     public double NameOpacity => IsOutdated ? 0.58 : 1.0;
 
@@ -320,15 +301,15 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
 
     public bool IsPulsing => IsBusy;
 
-    public bool IsDotOn => !IsBusy && !IsOutdated && IsRunning;
+    public bool IsDotOn => !IsBusy && !IsOutdated && IsRunning && !IsAgentUnresponsive;
 
     public bool IsDotOff => !IsBusy && !IsOutdated && !IsRunning;
 
-    public bool IsDotWarn => !IsBusy && IsOutdated;
+    public bool IsDotWarn => !IsBusy && (IsOutdated || IsAgentUnresponsive);
 
     public bool IsDotBlue => IsBusy;
 
-    public bool CanOpenFile => IsNotBusy && !IsOutdated;
+    public bool CanOpenFile => IsNotBusy && !IsOutdated && !IsAgentUnresponsive;
 
     public bool CanLaunch => IsNotBusy && !IsOutdated;
 
@@ -340,13 +321,21 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
 
     public string OutdatedRowTooltip => Loc.Instance.HomeOutdatedRowTooltip;
 
+    public string AgentUnresponsiveRowTooltip => Loc.Instance.AgentUnresponsiveRowTooltip;
+
     public string OpenFileTooltip => IsOutdated
         ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
-        : Loc.Instance.HomeOpenFileInSandboxTooltip;
+        : IsAgentUnresponsive
+            ? Loc.Instance.AgentUnavailableControlTooltip
+            : Loc.Instance.HomeOpenFileInSandboxTooltip;
 
     public string PlayTooltip => IsOutdated
         ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
         : Loc.Instance.SandboxesLaunch;
+
+    public string StopTooltip => IsAgentUnresponsive
+        ? Loc.Instance.AgentForceStopTooltip
+        : Loc.Instance.SandboxesStop;
 
     public string BusyStatusText => FormatSandboxBusyText(BusyAction, LifecycleMode);
 
@@ -374,7 +363,8 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         int activeWindowCount,
         long? diskSizeBytes,
         string borderAccentHex,
-        bool isOutdated = false)
+        bool isOutdated = false,
+        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy)
     {
         Name = name;
         LifecycleMode = lifecycleMode;
@@ -384,6 +374,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         DiskSizeBytes = diskSizeBytes;
         BorderAccentHex = string.IsNullOrWhiteSpace(borderAccentHex) ? "#0066CC" : borderAccentHex;
         IsOutdated = isOutdated;
+        AgentHealth = agentHealth;
     }
 
     public IconKind NetworkIcon => NetworkMode switch
@@ -419,8 +410,10 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         OnPropertyChanged(nameof(DiskSizeText));
         OnPropertyChanged(nameof(BusyStatusText));
         OnPropertyChanged(nameof(OutdatedRowTooltip));
+        OnPropertyChanged(nameof(AgentUnresponsiveRowTooltip));
         OnPropertyChanged(nameof(OpenFileTooltip));
         OnPropertyChanged(nameof(PlayTooltip));
+        OnPropertyChanged(nameof(StopTooltip));
     }
 
     internal static string FormatSandboxBusyText(SandboxBusyAction action, LifecycleMode lifecycle)
@@ -460,7 +453,8 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
         bool isTemporaryEphemeral = false,
         bool canSaveState = false,
         bool hasPlan9Device = false,
-        bool isOutdated = false)
+        bool isOutdated = false,
+        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy)
     {
         Profile = profile;
         IsRunning = isRunning;
@@ -468,6 +462,7 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
         CanSaveState = canSaveState;
         HasPlan9Device = hasPlan9Device;
         IsOutdated = isOutdated;
+        AgentHealth = agentHealth;
     }
 
     public bool IsTemporaryEphemeral { get; }
@@ -498,8 +493,11 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNotRunning))]
+    [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
+    [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotOff))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
     [NotifyPropertyChangedFor(nameof(ShowSavedStateBadge))]
     [NotifyPropertyChangedFor(nameof(StatusText))]
     [NotifyPropertyChangedFor(nameof(DotTooltip))]
@@ -512,6 +510,7 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsNotBusy))]
     [NotifyPropertyChangedFor(nameof(IsDimmed))]
     [NotifyPropertyChangedFor(nameof(IsPulsing))]
+    [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotOff))]
     [NotifyPropertyChangedFor(nameof(IsDotWarn))]
@@ -525,6 +524,8 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNotOutdated))]
+    [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
+    [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
     [NotifyPropertyChangedFor(nameof(NameOpacity))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotOff))]
@@ -536,6 +537,17 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(ListItemTooltip))]
     [NotifyPropertyChangedFor(nameof(SubtitleText))]
     public partial bool IsOutdated { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
+    [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
+    [NotifyPropertyChangedFor(nameof(StatusText))]
+    [NotifyPropertyChangedFor(nameof(DotTooltip))]
+    [NotifyPropertyChangedFor(nameof(ListItemTooltip))]
+    [NotifyPropertyChangedFor(nameof(SubtitleText))]
+    public partial GuestAgentHealth AgentHealth { get; set; }
 
     [ObservableProperty]
     public partial bool IsSelected { get; set; }
@@ -556,6 +568,10 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
 
     public bool IsNotOutdated => !IsOutdated;
 
+    public bool IsAgentUnresponsive => IsRunning && !IsOutdated && AgentHealth == GuestAgentHealth.Unresponsive;
+
+    public bool ShowAgentOfflineIcon => !IsBusy && IsAgentUnresponsive;
+
     public double NameOpacity => IsOutdated ? 0.58 : 1.0;
 
     public bool IsBusy => BusyAction != SandboxBusyAction.None;
@@ -566,11 +582,11 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
 
     public bool IsPulsing => IsBusy;
 
-    public bool IsDotOn => !IsBusy && !IsOutdated && IsRunning;
+    public bool IsDotOn => !IsBusy && !IsOutdated && IsRunning && !IsAgentUnresponsive;
 
     public bool IsDotOff => !IsBusy && !IsOutdated && !IsRunning;
 
-    public bool IsDotWarn => !IsBusy && IsOutdated;
+    public bool IsDotWarn => !IsBusy && (IsOutdated || IsAgentUnresponsive);
 
     public bool IsDotBlue => IsBusy;
 
@@ -583,6 +599,8 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
     public bool ShowSavedStateBadge => !IsOutdated && !IsRunning && HasSavedState;
 
     public string OutdatedIconTooltip => Loc.Instance.SandboxesOutdatedIconTooltip;
+
+    public string AgentOfflineIconTooltip => Loc.Instance.AgentUnresponsiveRowTooltip;
 
     public IconKind NetworkIcon => (Profile.Network?.Mode ?? NetworkIsolationMode.InternetOnly) switch
     {
@@ -612,19 +630,25 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
         ? BusyStatusText
         : IsOutdated
             ? Loc.Instance.SandboxesStatusOutdated
-            : IsRunning
-                ? Loc.Instance.SandboxesStatusRunning
-                : HasSavedState
-                    ? Loc.Instance.SandboxesStatusHibernated
-                    : Loc.Instance.SandboxesStatusSaved;
+            : IsAgentUnresponsive
+                ? Loc.Instance.AgentUnresponsiveStatusLabel
+                : IsRunning
+                    ? Loc.Instance.SandboxesStatusRunning
+                    : HasSavedState
+                        ? Loc.Instance.SandboxesStatusHibernated
+                        : Loc.Instance.SandboxesStatusSaved;
 
     public string DotTooltip => IsOutdated && !IsBusy
         ? Loc.Instance.SandboxesOutdatedIconTooltip
-        : StatusText;
+        : IsAgentUnresponsive && !IsBusy
+            ? Loc.Instance.AgentUnresponsiveRowTooltip
+            : StatusText;
 
     public string ListItemTooltip => IsOutdated && !IsBusy
         ? $"{Name} — {Loc.Instance.SandboxesOutdatedIconTooltip}"
-        : $"{Name} ({StatusText})";
+        : IsAgentUnresponsive && !IsBusy
+            ? $"{Name} — {Loc.Instance.AgentUnresponsiveShort}"
+            : $"{Name} ({StatusText})";
 
     public string SubtitleText => IsBusy
         ? BusyStatusText
@@ -640,6 +664,7 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
         OnPropertyChanged(nameof(TemporaryBadgeTooltip));
         OnPropertyChanged(nameof(SavedStateBadgeTooltip));
         OnPropertyChanged(nameof(OutdatedIconTooltip));
+        OnPropertyChanged(nameof(AgentOfflineIconTooltip));
         OnPropertyChanged(nameof(SubtitleText));
     }
 
@@ -1130,9 +1155,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
 
     public string Id => Record.Id;
 
-    public string Name => TemplateOptionItem.IsCleanSystemTemplate(Record)
-        ? Loc.Instance.HomeEnvCleanSystem
-        : Record.Name;
+    public string Name => Record.Name;
 
     public string Description => Record.Description;
 
