@@ -118,7 +118,7 @@
 
 ## 授權條款
 
-Sandvisor 依據 [Apache License 2.0](LICENSE) 授權條款釋出。著作權與歸屬聲明請參閱 [NOTICE](NOTICE)。
+Copyright © 2026 Hai Lin。Sandvisor 依據 [Apache License 2.0](LICENSE) 授權條款釋出。著作權與歸屬聲明請參閱 [NOTICE](NOTICE)。
 
 <!-- 儲存庫公開後移除下方註解即可顯示 Star History：
 ## Star History

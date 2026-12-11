@@ -118,7 +118,7 @@
 
 ## ライセンス
 
-Sandvisor は [Apache License 2.0](LICENSE) の下でライセンスされています。著作権および帰属表記の詳細は [NOTICE](NOTICE) をご覧ください。
+Copyright © 2026 Hai Lin. Sandvisor は [Apache License 2.0](LICENSE) の下でライセンスされています。著作権および帰属表記の詳細は [NOTICE](NOTICE) をご覧ください。
 
 <!-- リポジトリ公開後に以下のコメントを解除すると Star History が表示されます:
 ## Star History
