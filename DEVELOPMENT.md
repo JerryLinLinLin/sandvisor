@@ -77,6 +77,9 @@ Sandvisor loads UI translations from embedded JSON catalogs with automatic BCP-4
 4. Open a pull request against `main` and complete the PR template, including the required **AI Assistance Declaration** (agent harness/tool and model used).
 5. Ensure the required `ci-gate` workflow check passes before merging.
 
-## Release Tagging
+## Release Tagging & Code Signing
 
-Pushing a SemVer tag matching `v*` (such as `v1.0.1` or `v1.1.0-beta.1`) triggers the Release GitHub Actions workflow. If `ci-gate` has already passed for the tagged commit, the workflow skips redundant test runs, builds `Sandvisor-Setup-<version>-win-x64.exe` and `SHA256SUMS.txt`, and publishes a GitHub Release automatically.
+- **Local builds stay unsigned**: `Build-Installer.ps1` only produces unsigned local installers for development and testing (its `-StageOnly` and `-PackOnly` switches are used by CI to separate build steps from signing).
+- **Pre-release builds**: Pushing a SemVer pre-release tag such as `v1.3.0-rc.1` or `v1.3.0-beta.1` triggers `.github/workflows/release.yml`, signs host binaries (`Sandvisor.App.exe`, `Sandvisor.Service.exe`, `sandvisor-cli.exe`, `e_sqlite3.dll`) and the final installer via the protected `release-signing` GitHub Environment (leaving guest binaries unsigned and third-party vendor signatures intact), and publishes a GitHub **Pre-release** without replacing `Latest`.
+- **Stable releases**: Pushing a stable tag such as `v1.3.0` runs the same verified signing pipeline and publishes the release as `Latest`.
+- **Manual dispatch**: You can also run the Release workflow manually via `workflow_dispatch` on `main` to produce a signed test artifact (or an unsigned artifact with `sign=false`, which cannot be published as a GitHub Release). If `ci-gate` has already passed for the target commit, redundant regression test runs are skipped automatically.
