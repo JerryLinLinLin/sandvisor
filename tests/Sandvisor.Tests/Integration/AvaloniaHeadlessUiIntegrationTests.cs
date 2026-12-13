@@ -7387,7 +7387,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             window.MouseDown(startScreen, MouseButton.Left, RawInputModifiers.None);
             PumpUi(window);
-            Assert.Equal(nodeA.Id, graphCanvas.SelectedNodeId);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
 
             // Drag nodeA directly onto nodeB's original coordinates so elliptical collision physics pushes nodeB away!
             for (int step = 1; step <= 16; step++)
@@ -7402,6 +7402,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             }
 
             window.MouseUp(targetScreen, MouseButton.Left, RawInputModifiers.None);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
             for (int settle = 0; settle < 8; settle++)
             {
                 Thread.Sleep(20);
@@ -11565,6 +11566,346 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         }
     }
 
+    [AvaloniaFact]
+    public async Task BehaviorGraphDragDoesNotOpenDrawerAndLongSandboxTitlesTruncateResponsivelyWithoutOverflow()
+    {
+        const string UltraLongSandboxId = "sbx-ultra-long-title";
+        const string UltraLongSandboxName = "UltraLongEnterpriseInstaller_sublime_text_build_4215_x64_setup_production_candidate_2026.exe";
+
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        SandvisorStateDocument seed = CreateSeedState("en-US");
+        SandboxProfile templateBase = seed.Sandboxes[0];
+        var ultraLongSandbox = templateBase with
+        {
+            Id = UltraLongSandboxId,
+            Name = UltraLongSandboxName,
+            LifecycleMode = LifecycleMode.Persistent,
+            PinnedOnHome = true,
+            LastUsedAtUtc = now.AddSeconds(5),
+        };
+        SandvisorStateDocument stateWithLongTitle = seed with
+        {
+            Sandboxes = [ultraLongSandbox, .. seed.Sandboxes],
+        };
+
+        List<RunningSandboxInfo> running = CreateSeedRunning();
+        running.Insert(0, new RunningSandboxInfo(
+            UltraLongSandboxId,
+            "vm-ultra-long",
+            UltraLongSandboxName,
+            LifecycleMode.Persistent,
+            SandboxInstanceState.Running,
+            ActiveWindowCount: 3,
+            ActiveProcessCount: 5,
+            LocalRdpTunnelPort: 54099,
+            BorderAccentHex: "#0066CC",
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: null,
+            StartedAtUtc: now));
+
+        var backend = new RecordingBackendClient(stateWithLongTitle, running);
+        backend.SetTelemetry(
+            UltraLongSandboxId,
+            CreateRichTelemetrySnapshot(UltraLongSandboxId, UltraLongSandboxName, isRunning: true));
+        backend.SetTelemetry(
+            ReviewSandboxId,
+            CreateRichTelemetrySnapshot(ReviewSandboxId, "7-Zip Review Lab", isRunning: true));
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // =========================================================================
+            // 1. BehaviorGraphCanvas: Dragging a node MUST NOT open the detail drawer;
+            //    genuine click (<= 4px jitter) MUST open the detail drawer.
+            // =========================================================================
+            viewModel.NavigateInspectorCommand.Execute(null);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
+            PumpUi(window);
+
+            InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            BehaviorGraphCanvas? graphCanvas = inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl");
+            Assert.NotNull(graphCanvas);
+            Assert.NotNull(graphCanvas.Graph);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+            Assert.Null(viewModel.Inspector.SelectedDetail);
+            Assert.Null(graphCanvas.SelectedNodeId);
+
+            BehaviorGraphNode targetNode = graphCanvas.Graph.Nodes.First(
+                n => n.Kind == BehaviorGraphNodeKind.Process && n.IsRoot);
+            Point? canvasOrigin = graphCanvas.TranslatePoint(new Point(0, 0), window);
+            Assert.NotNull(canvasOrigin);
+
+            Point initialBase = targetNode.BasePosition;
+            Point dragStartScreen = canvasOrigin.Value + graphCanvas.WorldToScreen(targetNode.CurrentPosition);
+            Point dragEndScreen = dragStartScreen + new Point(32, 18);
+
+            // Real pointer drag: press -> move (+32, +18) -> release.
+            window.MouseDown(dragStartScreen, MouseButton.Left, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+            Assert.Null(viewModel.Inspector.SelectedDetail);
+            Assert.Null(graphCanvas.SelectedNodeId);
+
+            window.MouseMove(dragEndScreen, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.True(targetNode.HasUserPosition);
+            Assert.InRange(targetNode.BasePosition.X, initialBase.X + 25.0, initialBase.X + 39.0);
+            Assert.InRange(targetNode.BasePosition.Y, initialBase.Y + 11.0, initialBase.Y + 25.0);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+            Assert.Null(viewModel.Inspector.SelectedDetail);
+
+            window.MouseUp(dragEndScreen, MouseButton.Left, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+            Assert.Null(viewModel.Inspector.SelectedDetail);
+            Assert.Null(graphCanvas.SelectedNodeId);
+
+            // Genuine click with small hand jitter (+1, +1) inside the 4px drag threshold opens drawer on release.
+            Point clickStartScreen = canvasOrigin.Value + graphCanvas.WorldToScreen(targetNode.CurrentPosition);
+            Point clickReleaseScreen = clickStartScreen + new Point(1, 1);
+
+            window.MouseDown(clickStartScreen, MouseButton.Left, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+
+            window.MouseMove(clickReleaseScreen, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+
+            window.MouseUp(clickReleaseScreen, MouseButton.Left, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+            Assert.NotNull(viewModel.Inspector.SelectedDetail);
+            Assert.Equal(targetNode.Id, graphCanvas.SelectedNodeId);
+
+            // Dragging another node while the drawer is open leaves the drawer untouched on targetNode.
+            BehaviorGraphNode? secondaryNode = graphCanvas.Graph.Nodes.FirstOrDefault(
+                n => !ReferenceEquals(n, targetNode)
+                    && n.CurrentPosition.Y > 90.0
+                    && n.CurrentPosition.X > 40.0
+                    && n.CurrentPosition.X < graphCanvas.Bounds.Width - 60.0);
+            Assert.NotNull(secondaryNode);
+            Point secondaryInitialBase = secondaryNode.BasePosition;
+            Point secondaryStart = canvasOrigin.Value + graphCanvas.WorldToScreen(secondaryNode.CurrentPosition);
+            Point secondaryEnd = secondaryStart + new Point(26, 14);
+            window.MouseDown(secondaryStart, MouseButton.Left, RawInputModifiers.None);
+            window.MouseMove(secondaryEnd, RawInputModifiers.None);
+            window.MouseUp(secondaryEnd, MouseButton.Left, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.True(secondaryNode.HasUserPosition);
+            Assert.True(
+                Math.Abs(secondaryNode.BasePosition.X - secondaryInitialBase.X) > 10.0
+                || Math.Abs(secondaryNode.BasePosition.Y - secondaryInitialBase.Y) > 5.0,
+                $"Expected secondary node to move during drag (before={secondaryInitialBase}, after={secondaryNode.BasePosition}).");
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+            Assert.Equal(targetNode.Id, graphCanvas.SelectedNodeId);
+
+            // =========================================================================
+            // 2. Responsive Long-Title Truncation & Zero-Overflow Bounds Verification
+            // =========================================================================
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            SandboxListItemViewModel longItem = Assert.Single(
+                viewModel.Sandboxes.Sandboxes,
+                s => s.Id == UltraLongSandboxId);
+            SandboxListItemViewModel shortItem = Assert.Single(
+                viewModel.Sandboxes.Sandboxes,
+                s => s.Id == DevSandboxId);
+
+            viewModel.Sandboxes.SelectedSandboxItem = longItem;
+            PumpUi(window);
+
+            SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
+            TextBlock? headerTitle = sandboxesView.FindControl<TextBlock>("SelectedSandboxHeaderTitle");
+            Panel? headerStatusPanel = sandboxesView.FindControl<Panel>("SelectedSandboxHeaderStatusPanel");
+            TextBlock? headerStatusNormal = sandboxesView.FindControl<TextBlock>("SelectedSandboxHeaderStatusNormal");
+            StackPanel? headerActions = sandboxesView.FindControl<StackPanel>("SelectedSandboxHeaderActions");
+            Assert.NotNull(headerTitle);
+            Assert.NotNull(headerStatusPanel);
+            Assert.NotNull(headerStatusNormal);
+            Assert.NotNull(headerActions);
+            Assert.Equal(Avalonia.Media.TextTrimming.CharacterEllipsis, headerTitle.TextTrimming);
+            Assert.True(headerStatusNormal.IsVisible);
+
+            static void AssertSandboxesHeaderZeroOverflow(
+                SandboxesView view,
+                TextBlock title,
+                Panel statusPanel,
+                StackPanel actions,
+                double minTitleWidth,
+                string viewportLabel)
+            {
+                Point? titleRight = title.TranslatePoint(new Point(title.Bounds.Width, 0), view);
+                Point? statusLeft = statusPanel.TranslatePoint(new Point(0, 0), view);
+                Point? statusRight = statusPanel.TranslatePoint(new Point(statusPanel.Bounds.Width, 0), view);
+                Point? actionsLeft = actions.TranslatePoint(new Point(0, 0), view);
+                Point? actionsRight = actions.TranslatePoint(new Point(actions.Bounds.Width, 0), view);
+
+                Assert.NotNull(titleRight);
+                Assert.NotNull(statusLeft);
+                Assert.NotNull(statusRight);
+                Assert.NotNull(actionsLeft);
+                Assert.NotNull(actionsRight);
+
+                Assert.True(
+                    title.Bounds.Width >= minTitleWidth,
+                    $"[{viewportLabel}] Expected visible header title width >= {minTitleWidth}, got {title.Bounds.Width:F1} (titleRight={titleRight.Value.X:F1}, statusLeft={statusLeft.Value.X:F1}, statusRight={statusRight.Value.X:F1}, actionsLeft={actionsLeft.Value.X:F1}, actionsRight={actionsRight.Value.X:F1}, viewWidth={view.Bounds.Width:F1}).");
+                Assert.True(
+                    titleRight.Value.X <= statusLeft.Value.X + 0.5,
+                    $"[{viewportLabel}] Header title ({titleRight.Value.X:F1}) overlapped status panel ({statusLeft.Value.X:F1}).");
+                Assert.True(
+                    titleRight.Value.X <= actionsLeft.Value.X + 0.5,
+                    $"[{viewportLabel}] Header title ({titleRight.Value.X:F1}) overlapped actions ({actionsLeft.Value.X:F1}).");
+                Assert.True(
+                    statusRight.Value.X <= actionsLeft.Value.X + 0.5,
+                    $"[{viewportLabel}] Header status ({statusRight.Value.X:F1}) overlapped actions ({actionsLeft.Value.X:F1}).");
+                Assert.True(
+                    actionsRight.Value.X <= view.Bounds.Width + 0.5,
+                    $"[{viewportLabel}] Header actions ({actionsRight.Value.X:F1}) clipped past SandboxesView width ({view.Bounds.Width:F1}).");
+            }
+
+            // 2a. SandboxesView at 1160x700 with ultra-long title.
+            AssertSandboxesHeaderZeroOverflow(sandboxesView, headerTitle, headerStatusPanel, headerActions, minTitleWidth: 80.0, "1160x700");
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "ui-fix-sandboxes-long-title.png");
+
+            // 2b. Short title hugs status text tightly (does NOT push status to the far right edge).
+            viewModel.Sandboxes.SelectedSandboxItem = shortItem;
+            PumpUi(window);
+            Point? shortTitleRight = headerTitle.TranslatePoint(new Point(headerTitle.Bounds.Width, 0), sandboxesView);
+            Point? shortStatusLeft = headerStatusPanel.TranslatePoint(new Point(0, 0), sandboxesView);
+            Assert.NotNull(shortTitleRight);
+            Assert.NotNull(shortStatusLeft);
+            double shortGap = shortStatusLeft.Value.X - shortTitleRight.Value.X;
+            Assert.InRange(shortGap, 4.0, 18.0);
+
+            // 2c. SandboxesView at compact 820x560 with ultra-long title:
+            //     first verify zero overlap even with both rails expanded, then collapse the list rail
+            //     (the intended compact-width workspace mode) and verify crisp truncated title + zero clipping.
+            viewModel.Sandboxes.SelectedSandboxItem = longItem;
+            window.Width = 820;
+            window.Height = 560;
+            PumpUi(window);
+
+            AssertSandboxesHeaderZeroOverflow(sandboxesView, headerTitle, headerStatusPanel, headerActions, minTitleWidth: 0.0, "820x560-expanded-rails");
+
+            // Also verify wide status text ("Running, agent unresponsive") never overlaps action buttons at 820x560 or 920x600.
+            RunningSandboxInfo originalLongRunning = running[0];
+            backend.SetRunningSandboxes([originalLongRunning with { AgentHealth = GuestAgentHealth.Unresponsive }, .. running.Skip(1)]);
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            AssertSandboxesHeaderZeroOverflow(sandboxesView, headerTitle, headerStatusPanel, headerActions, minTitleWidth: 0.0, "820x560-unresponsive-status");
+
+            window.Width = 920;
+            window.Height = 600;
+            PumpUi(window);
+            AssertSandboxesHeaderZeroOverflow(sandboxesView, headerTitle, headerStatusPanel, headerActions, minTitleWidth: 0.0, "920x600-unresponsive-status");
+
+            backend.SetRunningSandboxes(running);
+            await viewModel.RefreshStateAsync();
+            window.Width = 820;
+            window.Height = 560;
+            PumpUi(window);
+
+            viewModel.Sandboxes.ToggleSandboxListCommand.Execute(null);
+            PumpUi(window);
+            Thread.Sleep(240);
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick(2);
+            PumpUi(window);
+
+            AssertSandboxesHeaderZeroOverflow(sandboxesView, headerTitle, headerStatusPanel, headerActions, minTitleWidth: 120.0, "820x560-compact");
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "ui-fix-sandboxes-compact-820.png", minWidth: 780, minHeight: 500);
+
+            viewModel.Sandboxes.ToggleSandboxListCommand.Execute(null);
+            PumpUi(window);
+            Thread.Sleep(240);
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick(2);
+            PumpUi(window);
+
+            // 2d. HomeView at 1160x700 with ultra-long sandbox row.
+            window.Width = 1160;
+            window.Height = 700;
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+
+            HomeView homeView = FindSingleDescendant<HomeView>(window);
+            Border longHomeRow = Assert.Single(
+                homeView.GetVisualDescendants().OfType<Border>(),
+                b => b.IsEffectivelyVisible
+                    && b.Classes.Contains("SandboxRow")
+                    && b.DataContext is HomeSandboxRowViewModel rowVm
+                    && string.Equals(rowVm.SandboxId, UltraLongSandboxId, StringComparison.Ordinal));
+
+            Grid rowGrid = Assert.IsType<Grid>(longHomeRow.Child);
+            TextBlock rowTitle = Assert.Single(
+                longHomeRow.GetVisualDescendants().OfType<TextBlock>(),
+                tb => tb.Classes.Contains("RowName"));
+            Panel rowRightPanel = Assert.Single(
+                rowGrid.Children.OfType<Panel>(),
+                p => Grid.GetColumn(p) == 1);
+
+            Assert.Equal(Avalonia.Media.TextTrimming.CharacterEllipsis, rowTitle.TextTrimming);
+
+            Point? rowTitleRight = rowTitle.TranslatePoint(new Point(rowTitle.Bounds.Width, 0), longHomeRow);
+            Point? rowRightLeft = rowRightPanel.TranslatePoint(new Point(0, 0), longHomeRow);
+            Point? rowRightEnd = rowRightPanel.TranslatePoint(new Point(rowRightPanel.Bounds.Width, 0), longHomeRow);
+            Assert.NotNull(rowTitleRight);
+            Assert.NotNull(rowRightLeft);
+            Assert.NotNull(rowRightEnd);
+
+            Assert.True(
+                rowTitle.Bounds.Width >= 100.0,
+                $"Expected HomeView row title width >= 100, got {rowTitle.Bounds.Width:F1}.");
+            Assert.True(
+                rowTitleRight.Value.X <= rowRightLeft.Value.X + 0.5,
+                $"HomeView row title ({rowTitleRight.Value.X:F1}) overlapped right actions panel ({rowRightLeft.Value.X:F1}).");
+            Assert.True(
+                rowRightEnd.Value.X <= longHomeRow.Bounds.Width + 0.5,
+                $"HomeView row actions ({rowRightEnd.Value.X:F1}) clipped past row width ({longHomeRow.Bounds.Width:F1}).");
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "ui-fix-home-long-title.png");
+
+            // 2e. HomeView at compact 820x560 forces active ellipsis truncation without overlapping right actions.
+            window.Width = 820;
+            window.Height = 560;
+            PumpUi(window);
+
+            Point? compactRowTitleRight = rowTitle.TranslatePoint(new Point(rowTitle.Bounds.Width, 0), longHomeRow);
+            Point? compactRowRightLeft = rowRightPanel.TranslatePoint(new Point(0, 0), longHomeRow);
+            Point? compactRowRightEnd = rowRightPanel.TranslatePoint(new Point(rowRightPanel.Bounds.Width, 0), longHomeRow);
+            Assert.NotNull(compactRowTitleRight);
+            Assert.NotNull(compactRowRightLeft);
+            Assert.NotNull(compactRowRightEnd);
+
+            Assert.True(
+                rowTitle.Bounds.Width >= 100.0 && rowTitle.Bounds.Width < 460.0,
+                $"Expected compact HomeView row title to actively truncate within [100, 460), got {rowTitle.Bounds.Width:F1}.");
+            Assert.True(
+                compactRowTitleRight.Value.X <= compactRowRightLeft.Value.X - 10.0,
+                $"Compact HomeView row title ({compactRowTitleRight.Value.X:F1}) did not leave breathing margin before right panel ({compactRowRightLeft.Value.X:F1}).");
+            Assert.True(
+                compactRowRightEnd.Value.X <= longHomeRow.Bounds.Width + 0.5,
+                $"Compact HomeView row actions ({compactRowRightEnd.Value.X:F1}) clipped past row width ({longHomeRow.Bounds.Width:F1}).");
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
     [Fact]
     public void EmbeddedAppAndCoreLocaleCatalogsHaveCompleteKeyParityBetweenEnglishAndChinese()
     {
@@ -11647,7 +11988,12 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         SandvisorLocalizer.SetLanguage(_originalLanguage);
     }
 
-    private static void CaptureIfRequested(Window window, string? outputDir, string fileName)
+    private static void CaptureIfRequested(
+        Window window,
+        string? outputDir,
+        string fileName,
+        int minWidth = 900,
+        int minHeight = 600)
     {
         PumpUi(window);
         if (!string.IsNullOrWhiteSpace(outputDir))
@@ -11660,7 +12006,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
         using WriteableBitmap? frame = window.CaptureRenderedFrame();
         Assert.NotNull(frame);
-        Assert.True(frame.PixelSize.Width >= 900 && frame.PixelSize.Height >= 600);
+        Assert.True(frame.PixelSize.Width >= minWidth && frame.PixelSize.Height >= minHeight);
 
         if (!string.IsNullOrWhiteSpace(outputDir))
         {

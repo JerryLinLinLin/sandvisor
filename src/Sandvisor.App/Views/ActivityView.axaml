@@ -149,25 +149,29 @@
                 BorderBrush="{DynamicResource LineBrush}"
                 BorderThickness="0,0,0,1">
           <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0"
-                        Orientation="Horizontal"
-                        Spacing="10"
-                        VerticalAlignment="Center">
-              <Border Classes="ActivityIconBox"
+            <Grid Grid.Column="0"
+                  ColumnDefinitions="Auto,*"
+                  Margin="0,0,10,0"
+                  VerticalAlignment="Center">
+              <Border Grid.Column="0"
+                      Classes="ActivityIconBox"
                       Classes.Active="{Binding SelectedEntry.IsIconActive, FallbackValue=False}"
                       Classes.Error="{Binding SelectedEntry.IsIconError, FallbackValue=False}"
                       Classes.Warn="{Binding SelectedEntry.IsIconWarn, FallbackValue=False}"
+                      Margin="0,0,10,0"
                       VerticalAlignment="Center">
                 <controls:SvgIcon Kind="{Binding SelectedEntry.CategoryIcon, FallbackValue=Info}"
                                   IconSize="14"
                                   HorizontalAlignment="Center"
                                   VerticalAlignment="Center" />
               </Border>
-              <TextBlock Text="{Binding ActivityDetailTitle, Source={x:Static loc:Loc.Instance}}"
+              <TextBlock Grid.Column="1"
+                         Text="{Binding ActivityDetailTitle, Source={x:Static loc:Loc.Instance}}"
                          FontSize="14.5"
                          FontWeight="SemiBold"
+                         TextTrimming="CharacterEllipsis"
                          VerticalAlignment="Center" />
-            </StackPanel>
+            </Grid>
 
             <StackPanel Grid.Column="1"
                         Orientation="Horizontal"

@@ -270,6 +270,8 @@
           <Grid ColumnDefinitions="*,Auto">
             <TextBlock Grid.Column="0"
                        Text="{Binding CurrentPageTitle}"
+                       Margin="0,0,12,0"
+                       TextTrimming="CharacterEllipsis"
                        FontSize="15"
                        FontWeight="SemiBold"
                        VerticalAlignment="Center" />
