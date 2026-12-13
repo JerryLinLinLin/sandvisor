@@ -673,6 +673,7 @@ internal sealed class InstallerEngine
             Report(progress, 90, SetupStep.ConfiguringSystem);
             RegisterUninstallEntry(installDir);
             RegisterAppPaths(installDir);
+            RegisterToastIdentity(installDir);
             RegisterAutoStartRunEntry(installDir, isExistingInstall: existingInstall.IsInstalled);
             UpdateMachinePath(installDir, previousInstallDir);
 
@@ -770,6 +771,7 @@ internal sealed class InstallerEngine
             Report(progress, 68, SetupStep.RemovingRegistry);
             RemoveFromMachinePath(installDir);
             UnregisterAutoStartRunEntry();
+            WindowsToastIdentity.UnregisterMachineAndLoadedUsers();
             UnregisterAppPaths();
             UnregisterUninstallEntry();
 
@@ -1688,6 +1690,14 @@ internal sealed class InstallerEngine
     {
         Registry.LocalMachine.DeleteSubKeyTree($@"{AppPathsBasePath}\sandvisor-cli.exe", throwOnMissingSubKey: false);
         Registry.LocalMachine.DeleteSubKeyTree($@"{AppPathsBasePath}\Sandvisor.App.exe", throwOnMissingSubKey: false);
+    }
+
+    private static void RegisterToastIdentity(string installDir)
+    {
+        string appExePath = Path.Combine(installDir, "Sandvisor.App.exe");
+        string? iconPath = WindowsToastIdentity.ResolveToastIconPath(appExePath);
+        WindowsToastIdentity.UnregisterLoadedUsers();
+        WindowsToastIdentity.Register(appExePath, iconPath, Registry.LocalMachine);
     }
 
     private static void RegisterAutoStartRunEntry(string installDir, bool isExistingInstall)

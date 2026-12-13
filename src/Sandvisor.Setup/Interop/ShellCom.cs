@@ -12,8 +12,24 @@ internal static partial class Ole32
     public const int S_FALSE = 1;
     public const int RPC_E_CHANGED_MODE = unchecked((int)0x80010106);
 
+    public const ushort VT_EMPTY = 0;
+    public const ushort VT_LPWSTR = 31;
+    public const ushort VT_CLSID = 72;
+
     public static readonly Guid CLSID_ShellLink = new("00021401-0000-0000-C000-000000000046");
     public static readonly Guid IID_IShellLinkW = new("000214F9-0000-0000-C000-000000000046");
+
+    public static readonly PropertyKey PKEY_AppUserModel_ID = new()
+    {
+        FormatId = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
+        PropertyId = 5,
+    };
+
+    public static readonly PropertyKey PKEY_AppUserModel_ToastActivatorCLSID = new()
+    {
+        FormatId = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
+        PropertyId = 26,
+    };
 
     [LibraryImport("ole32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -31,6 +47,48 @@ internal static partial class Ole32
         uint dwClsContext,
         in Guid riid,
         out nint ppv);
+
+    [LibraryImport("ole32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    public static partial int PropVariantClear(ref PropVariant pvar);
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct PropertyKey
+{
+    public Guid FormatId;
+    public uint PropertyId;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct PropVariant
+{
+    public ushort VariantType;
+    public ushort Reserved1;
+    public ushort Reserved2;
+    public ushort Reserved3;
+    public nint PointerValue;
+    public nint Padding;
+}
+
+[GeneratedComInterface]
+[Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+internal partial interface IPropertyStore
+{
+    [PreserveSig]
+    int GetCount(out uint cProps);
+
+    [PreserveSig]
+    int GetAt(uint iProp, out PropertyKey pkey);
+
+    [PreserveSig]
+    int GetValue(in PropertyKey key, out PropVariant pv);
+
+    [PreserveSig]
+    int SetValue(in PropertyKey key, in PropVariant propvar);
+
+    [PreserveSig]
+    int Commit();
 }
 
 [GeneratedComInterface]

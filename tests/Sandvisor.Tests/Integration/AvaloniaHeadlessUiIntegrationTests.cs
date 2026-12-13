@@ -28,6 +28,7 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Shell;
 using Sandvisor.GuestAgent.Services;
 using Xunit;
 
@@ -2063,21 +2064,101 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         string Title,
         string Message,
         NativeNotificationSeverity Severity,
-        string? SandboxIdToOpen);
+        string? SandboxIdToOpen,
+        string? Tag = null,
+        string? Group = null);
+
+    private sealed record RecordedProgressNotification(
+        string Tag,
+        string Group,
+        string Title,
+        string TargetLabel,
+        string StatusText,
+        double ProgressValue,
+        string? ValueStringOverride,
+        bool IsIndeterminate,
+        uint SequenceNumber,
+        bool IsInitial);
 
     private sealed class RecordingNativeNotificationService : INativeNotificationService
     {
-        public bool IsMainWindowVisibleToUser { get; set; }
+        public bool IsMainWindowFocused { get; set; }
+
+        public bool IsRailWindowFocused { get; set; }
 
         public List<RecordedNativeNotification> Notifications { get; } = [];
+
+        public List<RecordedProgressNotification> ProgressUpdates { get; } = [];
+
+        public List<(string Tag, string Group)> RemovedNotifications { get; } = [];
 
         public void Show(
             string title,
             string message,
             NativeNotificationSeverity severity = NativeNotificationSeverity.Info,
+            string? sandboxIdToOpen = null,
+            string? tag = null,
+            string? group = null)
+        {
+            Notifications.Add(new RecordedNativeNotification(title, message, severity, sandboxIdToOpen, tag, group));
+        }
+
+        public void ShowProgress(
+            string tag,
+            string group,
+            string title,
+            string targetLabel,
+            string statusText,
+            double progressValue,
+            string? valueStringOverride = null,
+            bool isIndeterminate = false,
             string? sandboxIdToOpen = null)
         {
-            Notifications.Add(new RecordedNativeNotification(title, message, severity, sandboxIdToOpen));
+            ProgressUpdates.Add(new RecordedProgressNotification(
+                tag,
+                group,
+                title,
+                targetLabel,
+                statusText,
+                progressValue,
+                valueStringOverride,
+                isIndeterminate,
+                SequenceNumber: 1,
+                IsInitial: true));
+        }
+
+        public void UpdateProgress(
+            string tag,
+            string group,
+            uint sequenceNumber,
+            string statusText,
+            double progressValue,
+            string? valueStringOverride = null,
+            bool isIndeterminate = false)
+        {
+            ProgressUpdates.Add(new RecordedProgressNotification(
+                tag,
+                group,
+                Title: string.Empty,
+                TargetLabel: string.Empty,
+                statusText,
+                progressValue,
+                valueStringOverride,
+                isIndeterminate,
+                sequenceNumber,
+                IsInitial: false));
+        }
+
+        public void Remove(string tag, string group)
+        {
+            RemovedNotifications.Add((tag, group));
+        }
+
+        public void ClearAll()
+        {
+            Notifications.Clear();
+            ProgressUpdates.Clear();
+            RemovedNotifications.Clear();
         }
     }
 
@@ -10259,11 +10340,13 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
     {
         SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
 
-        // 1. Silent-in-tray startup classification for background Explorer context-menu flags vs --choose.
+        // 1. Silent-in-tray startup classification for background Explorer context-menu flags vs --choose / --toast-activated.
         Assert.True(Sandvisor.App.App.ShouldStartSilentlyInTray(["--run-ephemeral", @"C:\temp\rufus.exe"]));
         Assert.True(Sandvisor.App.App.ShouldStartSilentlyInTray(["--run-ephemeral", @"C:\temp\rufus.exe", @"C:\temp\notes.pdf"]));
         Assert.True(Sandvisor.App.App.ShouldStartSilentlyInTray(["--run-persistent", @"C:\temp\rufus.exe"]));
         Assert.False(Sandvisor.App.App.ShouldStartSilentlyInTray(["--choose", @"C:\temp\rufus.exe"]));
+        Assert.False(Sandvisor.App.App.ShouldStartSilentlyInTray([WindowsToastIdentity.ToastActivatedArgument]));
+        Assert.False(Sandvisor.App.App.ShouldStartSilentlyInTray(["--tray", WindowsToastIdentity.ToastActivatedArgument]));
 
         string tempDir = Path.Combine(Path.GetTempPath(), $"SandvisorR10Notify_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
@@ -10278,7 +10361,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             using var rail = new RecordingRailSessionController();
             var nativeNotifications = new RecordingNativeNotificationService
             {
-                IsMainWindowVisibleToUser = false,
+                IsMainWindowFocused = false,
             };
 
             using var viewModel = new MainViewModel(backend, rail, nativeNotifications)
@@ -10292,7 +10375,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             await viewModel.RefreshStateAsync();
 
-            // 2. Multi-file --run-ephemeral sends ONE batched LaunchSandboxRequest and concise leaf-name Info notifications.
+            // 2. Multi-file --run-ephemeral sends ONE batched LaunchSandboxRequest, shows a live progress toast,
+            // advances in place with monotonic sequence numbers, and replaces the same tag/group upon completion.
             await viewModel.HandleStartupArgumentsAsync(["--run-ephemeral", file1, file2]);
 
             IpcRequest batchedLaunchReq = Assert.Single(
@@ -10306,41 +10390,56 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal(file2, additionalPath, StringComparer.OrdinalIgnoreCase);
 
             string expectedMultiLabel = Loc.FormatApp("Notify.MultiTargetFormat", "rufus.exe", 2);
-            Assert.Equal(2, nativeNotifications.Notifications.Count);
+            Assert.True(nativeNotifications.ProgressUpdates.Count >= 2);
 
-            RecordedNativeNotification startingNotif = nativeNotifications.Notifications[0];
-            Assert.Equal(NativeNotificationSeverity.Info, startingNotif.Severity);
-            Assert.Equal(Loc.Instance.NotifyStartingTitle, startingNotif.Title);
-            Assert.Equal(expectedMultiLabel, startingNotif.Message);
-            Assert.Contains("rufus.exe", startingNotif.Message, StringComparison.Ordinal);
-            Assert.DoesNotContain(tempDir, startingNotif.Message, StringComparison.OrdinalIgnoreCase);
+            RecordedProgressNotification initialProgress = nativeNotifications.ProgressUpdates[0];
+            Assert.True(initialProgress.IsInitial);
+            Assert.Equal(1u, initialProgress.SequenceNumber);
+            Assert.Equal(Loc.Instance.NotifyStartingTitle, initialProgress.Title);
+            Assert.Equal(expectedMultiLabel, initialProgress.TargetLabel);
+            Assert.Equal(Loc.Instance.HomeLaunchStepPreparing, initialProgress.StatusText);
+            Assert.Contains("rufus.exe", initialProgress.TargetLabel, StringComparison.Ordinal);
+            Assert.DoesNotContain(tempDir, initialProgress.TargetLabel, StringComparison.OrdinalIgnoreCase);
+            Assert.False(string.IsNullOrWhiteSpace(initialProgress.Tag));
+            Assert.False(string.IsNullOrWhiteSpace(initialProgress.Group));
 
-            RecordedNativeNotification startedNotif = nativeNotifications.Notifications[1];
+            RecordedProgressNotification lastProgress = nativeNotifications.ProgressUpdates[^1];
+            Assert.False(lastProgress.IsInitial);
+            Assert.Equal(initialProgress.Tag, lastProgress.Tag);
+            Assert.Equal(initialProgress.Group, lastProgress.Group);
+            Assert.True(lastProgress.SequenceNumber > initialProgress.SequenceNumber);
+            Assert.True(lastProgress.ProgressValue > initialProgress.ProgressValue);
+            Assert.Equal(Loc.Instance.HomeLaunchStepLaunching, lastProgress.StatusText);
+
+            RecordedNativeNotification startedNotif = Assert.Single(nativeNotifications.Notifications);
             Assert.Equal(NativeNotificationSeverity.Info, startedNotif.Severity);
             Assert.Equal(Loc.Instance.NotifyStartedTitle, startedNotif.Title);
             Assert.Equal(expectedMultiLabel, startedNotif.Message);
+            Assert.Equal(initialProgress.Tag, startedNotif.Tag);
+            Assert.Equal(initialProgress.Group, startedNotif.Group);
             Assert.False(string.IsNullOrWhiteSpace(startedNotif.SandboxIdToOpen));
 
-            // 3. Background launch returning a WarningMessage emits a merged Warning completion notification.
-            nativeNotifications.Notifications.Clear();
+            // 3. Background launch returning a WarningMessage replaces the progress toast with a merged Warning completion.
+            nativeNotifications.ClearAll();
             backend.LaunchWarningMessage = "VPN adapter offline; isolated in Air-Gapped mode.";
             await viewModel.HandleStartupArgumentsAsync(["--run-persistent", file1]);
             backend.LaunchWarningMessage = null;
 
-            Assert.Equal(2, nativeNotifications.Notifications.Count);
-            Assert.Equal(NativeNotificationSeverity.Info, nativeNotifications.Notifications[0].Severity);
-            Assert.Equal("rufus.exe", nativeNotifications.Notifications[0].Message);
+            Assert.True(nativeNotifications.ProgressUpdates.Count >= 2);
+            Assert.Equal("rufus.exe", nativeNotifications.ProgressUpdates[0].TargetLabel);
 
-            RecordedNativeNotification warningCompletion = nativeNotifications.Notifications[1];
+            RecordedNativeNotification warningCompletion = Assert.Single(nativeNotifications.Notifications);
             Assert.Equal(NativeNotificationSeverity.Warning, warningCompletion.Severity);
             Assert.Equal(Loc.Instance.NotifyStartedTitle, warningCompletion.Title);
+            Assert.Equal(nativeNotifications.ProgressUpdates[0].Tag, warningCompletion.Tag);
+            Assert.Equal(nativeNotifications.ProgressUpdates[0].Group, warningCompletion.Group);
             Assert.Contains("rufus.exe", warningCompletion.Message, StringComparison.Ordinal);
             Assert.Contains("VPN adapter offline; isolated in Air-Gapped mode.", warningCompletion.Message, StringComparison.Ordinal);
             Assert.DoesNotContain(tempDir, warningCompletion.Message, StringComparison.OrdinalIgnoreCase);
             Assert.False(string.IsNullOrWhiteSpace(warningCompletion.SandboxIdToOpen));
 
-            // 4. Failing background launch emits an Error native notification with NotifyFailedTitle.
-            nativeNotifications.Notifications.Clear();
+            // 4. Failing background launch replaces the progress toast in place with an Error notification.
+            nativeNotifications.ClearAll();
             backend.CustomHandler = (req, _) =>
             {
                 if (req.Command == IpcCommands.LaunchSandbox)
@@ -10356,21 +10455,84 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             await viewModel.HandleStartupArgumentsAsync(["--run-ephemeral", file1]);
 
-            Assert.Equal(2, nativeNotifications.Notifications.Count);
-            Assert.Equal(NativeNotificationSeverity.Info, nativeNotifications.Notifications[0].Severity);
-            RecordedNativeNotification failureNotif = nativeNotifications.Notifications[1];
+            RecordedProgressNotification failedLaunchProgress = Assert.Single(nativeNotifications.ProgressUpdates);
+            Assert.True(failedLaunchProgress.IsInitial);
+            RecordedNativeNotification failureNotif = Assert.Single(nativeNotifications.Notifications);
             Assert.Equal(NativeNotificationSeverity.Error, failureNotif.Severity);
             Assert.Equal(Loc.Instance.NotifyFailedTitle, failureNotif.Title);
             Assert.Equal("Guest compute system failed to start.", failureNotif.Message);
+            Assert.Equal(failedLaunchProgress.Tag, failureNotif.Tag);
+            Assert.Equal(failedLaunchProgress.Group, failureNotif.Group);
 
-            // 5. When main window is visible to the user, ZERO native notifications are emitted.
+            // 5. When main window is focused by the user, ZERO native notifications or progress toasts are emitted.
             backend.CustomHandler = null;
-            nativeNotifications.Notifications.Clear();
-            nativeNotifications.IsMainWindowVisibleToUser = true;
+            nativeNotifications.ClearAll();
+            nativeNotifications.IsMainWindowFocused = true;
 
             await viewModel.HandleStartupArgumentsAsync(["--run-ephemeral", file1]);
 
+            Assert.Empty(nativeNotifications.ProgressUpdates);
             Assert.Empty(nativeNotifications.Notifications);
+            Assert.Empty(nativeNotifications.RemovedNotifications);
+
+            // 6. If the user focuses the main window before a background launch finishes, the progress toast is removed cleanly.
+            nativeNotifications.ClearAll();
+            nativeNotifications.IsMainWindowFocused = false;
+            backend.CustomHandler = (req, _) =>
+            {
+                if (req.Command == IpcCommands.LaunchSandbox)
+                {
+                    nativeNotifications.IsMainWindowFocused = true;
+                }
+
+                return Task.FromResult<IpcResponse?>(null);
+            };
+
+            await viewModel.HandleStartupArgumentsAsync(["--run-ephemeral", file1]);
+
+            Assert.NotEmpty(nativeNotifications.ProgressUpdates);
+            Assert.Empty(nativeNotifications.Notifications);
+            (string removedTag, string removedGroup) = Assert.Single(nativeNotifications.RemovedNotifications);
+            Assert.Equal(nativeNotifications.ProgressUpdates[0].Tag, removedTag);
+            Assert.Equal(nativeNotifications.ProgressUpdates[0].Group, removedGroup);
+
+            // 7. Foreground launch where the newly spawned RAIL window takes foreground focus must NOT pop
+            // a redundant native completion toast and must still display the in-app completion + warning toasts.
+            backend.CustomHandler = null;
+            nativeNotifications.ClearAll();
+            viewModel.Notifications.Clear();
+            nativeNotifications.IsMainWindowFocused = true;
+            nativeNotifications.IsRailWindowFocused = false;
+            backend.LaunchWarningMessage = "VPN adapter offline; isolated in Air-Gapped mode.";
+
+            void OnRailWindowCreated(string _, int count)
+            {
+                if (count > 0)
+                {
+                    nativeNotifications.IsMainWindowFocused = false;
+                    nativeNotifications.IsRailWindowFocused = true;
+                }
+            }
+
+            rail.WindowCountChanged += OnRailWindowCreated;
+            try
+            {
+                await viewModel.HandleDroppedPathsAsync([file1]);
+            }
+            finally
+            {
+                rail.WindowCountChanged -= OnRailWindowCreated;
+                backend.LaunchWarningMessage = null;
+                nativeNotifications.IsRailWindowFocused = false;
+            }
+
+            Assert.Empty(nativeNotifications.ProgressUpdates);
+            Assert.Empty(nativeNotifications.Notifications);
+            Assert.Empty(nativeNotifications.RemovedNotifications);
+            Assert.Contains(
+                viewModel.Notifications,
+                static n => n.Severity == ToastSeverity.Warning
+                    && n.Body.Contains("VPN adapter offline; isolated in Air-Gapped mode.", StringComparison.Ordinal));
         }
         finally
         {
@@ -10491,7 +10653,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         using var rail = new RecordingRailSessionController();
         var nativeNotifications = new RecordingNativeNotificationService
         {
-            IsMainWindowVisibleToUser = false,
+            IsMainWindowFocused = false,
         };
         using var viewModel = new MainViewModel(backend, rail, nativeNotifications);
         var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);

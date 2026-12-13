@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.Marshalling;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -12,12 +13,13 @@ using System.Text.Json;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Shell;
 using Xunit;
 using CliProgram = Sandvisor.Cli.Program;
 
 namespace Sandvisor.Tests.Integration;
 
-public sealed class SetupAndCliSecurityIntegrationTests : IDisposable
+public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
 {
     private static readonly Lazy<Assembly> s_setupAssembly = new(LoadUpToDateSetupAssembly);
 
@@ -616,6 +618,108 @@ public sealed class SetupAndCliSecurityIntegrationTests : IDisposable
         }
     }
 
+    [Fact]
+    public unsafe void ShortcutHelperWritesAppUserModelIdAndToastActivatorClsidToLnkFile()
+    {
+        Assembly setupAssembly = s_setupAssembly.Value;
+        Type shortcutHelperType = setupAssembly.GetType("Sandvisor.Setup.Engine.ShortcutHelper", throwOnError: true)!;
+        MethodInfo createShortcutMethod = shortcutHelperType.GetMethod(
+            "CreateShortcut",
+            BindingFlags.Public | BindingFlags.Static)!;
+        Assert.NotNull(createShortcutMethod);
+
+        string shortcutDir = Path.Combine(_tempRoot, "ShortcutTest");
+        Directory.CreateDirectory(shortcutDir);
+        string fakeExePath = Path.Combine(shortcutDir, "Sandvisor.App.exe");
+        File.WriteAllText(fakeExePath, "stub");
+        string shortcutPath = Path.Combine(shortcutDir, "Sandvisor.lnk");
+
+        createShortcutMethod.Invoke(
+            null,
+            [
+                shortcutPath,
+                fakeExePath,
+                shortcutDir,
+                "Sandvisor",
+                fakeExePath,
+                0,
+                WindowsToastIdentity.DesktopAppUserModelId,
+                (Guid?)WindowsToastIdentity.ToastActivatorClsid,
+            ]);
+
+        Assert.True(File.Exists(shortcutPath));
+
+        int coHr = CoInitializeEx(nint.Zero, 0x2);
+        bool shouldUninit = coHr is 0 or 1;
+        nint shellLinkPtr = nint.Zero;
+        try
+        {
+            Guid clsidShellLink = new("00021401-0000-0000-C000-000000000046");
+            Guid iidShellLink = new("000214F9-0000-0000-C000-000000000046");
+            int createHr = CoCreateInstance(in clsidShellLink, nint.Zero, 1, in iidShellLink, out shellLinkPtr);
+            Assert.True(createHr >= 0 && shellLinkPtr != nint.Zero, $"CoCreateInstance failed: 0x{createHr:X8}");
+
+            var wrappers = new StrategyBasedComWrappers();
+            object comObj = wrappers.GetOrCreateObjectForComInstance(shellLinkPtr, CreateObjectFlags.UniqueInstance);
+            try
+            {
+                var persistFile = (IPersistFileTest)comObj;
+                Assert.True(persistFile.Load(shortcutPath, 0) >= 0);
+
+                var propertyStore = (IPropertyStoreTest)comObj;
+                var appIdKey = new PropertyKeyTest
+                {
+                    FormatId = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
+                    PropertyId = 5,
+                };
+                var activatorKey = new PropertyKeyTest
+                {
+                    FormatId = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
+                    PropertyId = 26,
+                };
+
+                Assert.True(propertyStore.GetValue(in appIdKey, out PropVariantTest appIdVar) >= 0);
+                try
+                {
+                    Assert.Equal((ushort)31, appIdVar.VariantType);
+                    Assert.Equal(WindowsToastIdentity.DesktopAppUserModelId, Marshal.PtrToStringUni(appIdVar.PointerValue));
+                }
+                finally
+                {
+                    _ = PropVariantClear(ref appIdVar);
+                }
+
+                Assert.True(propertyStore.GetValue(in activatorKey, out PropVariantTest activatorVar) >= 0);
+                try
+                {
+                    Assert.Equal((ushort)72, activatorVar.VariantType);
+                    Assert.NotEqual(nint.Zero, activatorVar.PointerValue);
+                    Assert.Equal(WindowsToastIdentity.ToastActivatorClsid, *(Guid*)activatorVar.PointerValue);
+                }
+                finally
+                {
+                    _ = PropVariantClear(ref activatorVar);
+                }
+            }
+            finally
+            {
+                (comObj as ComObject)?.FinalRelease();
+            }
+        }
+        finally
+        {
+            if (shellLinkPtr != nint.Zero)
+            {
+                Marshal.Release(shellLinkPtr);
+            }
+
+            if (shouldUninit)
+            {
+                CoUninitialize();
+            }
+        }
+    }
+
     public void Dispose()
     {
         for (int i = _junctionPaths.Count - 1; i >= 0; i--)
@@ -867,5 +971,92 @@ public sealed class SetupAndCliSecurityIntegrationTests : IDisposable
 
         throw new InvalidOperationException(
             $"Could not locate Sandvisor.slnx walking upward from '{AppContext.BaseDirectory}'.");
+    }
+
+    [LibraryImport("ole32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int CoInitializeEx(nint pvReserved, uint dwCoInit);
+
+    [LibraryImport("ole32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial void CoUninitialize();
+
+    [LibraryImport("ole32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int CoCreateInstance(
+        in Guid rclsid,
+        nint pUnkOuter,
+        uint dwClsContext,
+        in Guid riid,
+        out nint ppv);
+
+    [LibraryImport("ole32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int PropVariantClear(ref PropVariantTest pvar);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PropertyKeyTest
+    {
+        public Guid FormatId;
+        public uint PropertyId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PropVariantTest
+    {
+        public ushort VariantType;
+        public ushort Reserved1;
+        public ushort Reserved2;
+        public ushort Reserved3;
+        public nint PointerValue;
+        public nint Padding;
+    }
+
+    [GeneratedComInterface]
+    [Guid("0000010c-0000-0000-C000-000000000046")]
+    internal partial interface IPersistTest
+    {
+        [PreserveSig]
+        int GetClassID(out Guid pClassID);
+    }
+
+    [GeneratedComInterface(StringMarshalling = StringMarshalling.Utf16)]
+    [Guid("0000010b-0000-0000-C000-000000000046")]
+    internal partial interface IPersistFileTest : IPersistTest
+    {
+        [PreserveSig]
+        int IsDirty();
+
+        [PreserveSig]
+        int Load(string pszFileName, uint dwMode);
+
+        [PreserveSig]
+        int Save(string? pszFileName, int fRemember);
+
+        [PreserveSig]
+        int SaveCompleted(string pszFileName);
+
+        [PreserveSig]
+        int GetCurFile(out nint ppszFileName);
+    }
+
+    [GeneratedComInterface]
+    [Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+    internal partial interface IPropertyStoreTest
+    {
+        [PreserveSig]
+        int GetCount(out uint cProps);
+
+        [PreserveSig]
+        int GetAt(uint iProp, out PropertyKeyTest pkey);
+
+        [PreserveSig]
+        int GetValue(in PropertyKeyTest key, out PropVariantTest pv);
+
+        [PreserveSig]
+        int SetValue(in PropertyKeyTest key, in PropVariantTest propvar);
+
+        [PreserveSig]
+        int Commit();
     }
 }

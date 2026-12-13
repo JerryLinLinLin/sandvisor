@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using Sandvisor.Core.Shell;
 
 namespace Sandvisor.App.Rail;
 
@@ -9,7 +10,7 @@ namespace Sandvisor.App.Rail;
 /// </summary>
 public static partial class ProcessAppUserModelId
 {
-    public const string DesktopAppId = "Sandvisor.DesktopApp";
+    public const string DesktopAppId = WindowsToastIdentity.DesktopAppUserModelId;
     public const string RailWorkerIdPrefix = "Sandvisor.RailWorker.";
 
     private const int MaxAppUserModelIdLength = 128;

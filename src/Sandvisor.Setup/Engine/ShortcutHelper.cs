@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.Marshalling;
+using Sandvisor.Core.Shell;
 using Sandvisor.Setup.Interop;
 
 namespace Sandvisor.Setup.Engine;
@@ -30,7 +31,9 @@ internal static class ShortcutHelper
             workingDirectory: installDir,
             description: "Sandvisor",
             iconLocation: iconPath,
-            iconIndex: 0);
+            iconIndex: 0,
+            appUserModelId: WindowsToastIdentity.DesktopAppUserModelId,
+            toastActivatorClsid: WindowsToastIdentity.ToastActivatorClsid);
 
         string publicDesktop = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
         if (!string.IsNullOrWhiteSpace(publicDesktop) && Directory.Exists(publicDesktop))
@@ -41,7 +44,8 @@ internal static class ShortcutHelper
                 workingDirectory: installDir,
                 description: "Sandvisor",
                 iconLocation: iconPath,
-                iconIndex: 0);
+                iconIndex: 0,
+                appUserModelId: WindowsToastIdentity.DesktopAppUserModelId);
         }
     }
 
@@ -69,7 +73,9 @@ internal static class ShortcutHelper
         string workingDirectory,
         string description,
         string? iconLocation = null,
-        int iconIndex = 0)
+        int iconIndex = 0,
+        string? appUserModelId = null,
+        Guid? toastActivatorClsid = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(shortcutPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(targetPath);
@@ -88,6 +94,7 @@ internal static class ShortcutHelper
         }
 
         nint shellLinkPtr = nint.Zero;
+        ComObject? wrappedComObject = null;
         try
         {
             int createHr = Ole32.CoCreateInstance(
@@ -105,6 +112,7 @@ internal static class ShortcutHelper
             object comObject = s_comWrappers.GetOrCreateObjectForComInstance(
                 shellLinkPtr,
                 CreateObjectFlags.UniqueInstance);
+            wrappedComObject = comObject as ComObject;
 
             var shellLink = (IShellLinkW)comObject;
             ThrowIfFailed(shellLink.SetPath(targetPath));
@@ -124,11 +132,18 @@ internal static class ShortcutHelper
                 ThrowIfFailed(shellLink.SetIconLocation(iconLocation, iconIndex));
             }
 
+            if (!string.IsNullOrWhiteSpace(appUserModelId) || toastActivatorClsid.HasValue)
+            {
+                ApplyToastProperties((IPropertyStore)comObject, appUserModelId, toastActivatorClsid);
+            }
+
             var persistFile = (IPersistFile)comObject;
             ThrowIfFailed(persistFile.Save(shortcutPath, 1));
         }
         finally
         {
+            wrappedComObject?.FinalRelease();
+
             if (shellLinkPtr != nint.Zero)
             {
                 Marshal.Release(shellLinkPtr);
@@ -139,6 +154,38 @@ internal static class ShortcutHelper
                 Ole32.CoUninitialize();
             }
         }
+    }
+
+    private static unsafe void ApplyToastProperties(
+        IPropertyStore propertyStore,
+        string? appUserModelId,
+        Guid? toastActivatorClsid)
+    {
+        if (!string.IsNullOrWhiteSpace(appUserModelId))
+        {
+            fixed (char* appIdPtr = appUserModelId)
+            {
+                var appIdVariant = new PropVariant
+                {
+                    VariantType = Ole32.VT_LPWSTR,
+                    PointerValue = (nint)appIdPtr,
+                };
+                ThrowIfFailed(propertyStore.SetValue(in Ole32.PKEY_AppUserModel_ID, in appIdVariant));
+            }
+        }
+
+        if (toastActivatorClsid.HasValue)
+        {
+            Guid clsid = toastActivatorClsid.Value;
+            var clsidVariant = new PropVariant
+            {
+                VariantType = Ole32.VT_CLSID,
+                PointerValue = (nint)(&clsid),
+            };
+            ThrowIfFailed(propertyStore.SetValue(in Ole32.PKEY_AppUserModel_ToastActivatorCLSID, in clsidVariant));
+        }
+
+        ThrowIfFailed(propertyStore.Commit());
     }
 
     private static string GetStartMenuFolderPath()
