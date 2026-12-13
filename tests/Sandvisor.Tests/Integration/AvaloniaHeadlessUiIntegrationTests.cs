@@ -11195,6 +11195,376 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         Assert.Equal(expectedVisible, portForwardingVisible);
     }
 
+    private sealed class FakeModernContextMenuService : IModernContextMenuService
+    {
+        private readonly Lock _sync = new();
+
+        public FakeModernContextMenuService(bool canRegister, bool installed = false)
+        {
+            CanRegister = canRegister;
+            Installed = installed;
+        }
+
+        public bool CanRegister { get; set; }
+
+        public bool Installed { get; set; }
+
+        public ContextMenuOperationResult NextInstallResult { get; set; } = new(Success: true);
+
+        public ContextMenuOperationResult NextUninstallResult { get; set; } = new(Success: true);
+
+        public Action? OnInstallEntered { get; set; }
+
+        public int InstallCallCount { get; private set; }
+
+        public int UninstallCallCount { get; private set; }
+
+        public int LegacyCleanupCallCount { get; private set; }
+
+        public string? LastInstallDirectory { get; private set; }
+
+        public bool? LastUninstallAllUsers { get; private set; }
+
+        public int LastInstallThreadId { get; private set; }
+
+        public int LastUninstallThreadId { get; private set; }
+
+        public bool CanRegisterInDirectory(string installDirectory)
+        {
+            lock (_sync)
+            {
+                return CanRegister;
+            }
+        }
+
+        public bool IsInstalled()
+        {
+            lock (_sync)
+            {
+                return Installed;
+            }
+        }
+
+        public ContextMenuOperationResult Install(string installDirectory)
+        {
+            OnInstallEntered?.Invoke();
+
+            lock (_sync)
+            {
+                InstallCallCount++;
+                LastInstallDirectory = installDirectory;
+                LastInstallThreadId = Environment.CurrentManagedThreadId;
+                if (NextInstallResult.Success)
+                {
+                    Installed = true;
+                }
+
+                return NextInstallResult;
+            }
+        }
+
+        public ContextMenuOperationResult Uninstall(bool allUsers = false)
+        {
+            lock (_sync)
+            {
+                UninstallCallCount++;
+                LastUninstallAllUsers = allUsers;
+                LastUninstallThreadId = Environment.CurrentManagedThreadId;
+                if (NextUninstallResult.Success)
+                {
+                    Installed = false;
+                }
+
+                return NextUninstallResult;
+            }
+        }
+
+        public void RemoveLegacyClassicContextMenuKeys()
+        {
+            lock (_sync)
+            {
+                LegacyCleanupCallCount++;
+            }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SettingsExplorerContextMenuToggleReflectsAvailabilityPersistsModernSettingAndRevertsOnFailure()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        // 1. Unsigned local build: toggle is disabled with clear tooltip & subtitle across all 4 locales.
+        var unsignedBackend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.EnglishLanguageCode));
+        using var unsignedRail = new RecordingRailSessionController();
+        var unsignedService = new FakeModernContextMenuService(canRegister: false, installed: false);
+        using var unsignedVm = new MainViewModel(unsignedBackend, unsignedRail, contextMenuService: unsignedService);
+        var unsignedWindow = new MainWindow(unsignedVm, ownsViewModel: false, enableBackgroundPolling: false);
+        unsignedWindow.Show();
+        try
+        {
+            await unsignedVm.RefreshStateAsync();
+            await unsignedVm.WaitForStartupContextMenuCheckAsync();
+            unsignedVm.NavigateSettingsCommand.Execute(null);
+            PumpUi(unsignedWindow);
+
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(unsignedWindow);
+            ToggleButton? toggle = settingsView.FindControl<ToggleButton>("ExplorerContextMenuToggle");
+            TextBlock? subtitle = settingsView.FindControl<TextBlock>("ExplorerContextMenuSubtitle");
+
+            Assert.NotNull(toggle);
+            Assert.NotNull(subtitle);
+            Assert.False(unsignedVm.Settings.IsContextMenuAvailable);
+            Assert.False(unsignedVm.Settings.IsContextMenuInstalled);
+            Assert.False(toggle.IsEnabled);
+            Assert.Equal(false, toggle.IsChecked);
+            Assert.True(ToolTip.GetShowOnDisabled(toggle));
+            Assert.Equal("Requires a signed release build", ToolTip.GetTip(toggle));
+            Assert.Equal("Requires a signed release build", subtitle.Text);
+            Assert.Single(
+                settingsView.GetVisualDescendants().OfType<TextBlock>(),
+                static tb => string.Equals(tb.Text, "Explorer context menu", StringComparison.Ordinal));
+            Assert.Equal(1, unsignedService.LegacyCleanupCallCount);
+            Assert.Equal(0, unsignedService.InstallCallCount);
+
+            (string Code, string ExpectedTitle, string ExpectedUnavailable)[] expectedLocales =
+            [
+                (SandvisorLocalizer.EnglishLanguageCode, "Explorer context menu", "Requires a signed release build"),
+                (SandvisorLocalizer.SimplifiedChineseLanguageCode, "资源管理器右键菜单", "仅正式签名版支持注册 Win11 右键菜单"),
+                (SandvisorLocalizer.TraditionalChineseLanguageCode, "檔案總管右鍵選單", "僅正式簽名版支援註冊 Win11 右鍵選單"),
+                (SandvisorLocalizer.JapaneseLanguageCode, "エクスプローラーの右クリックメニュー", "署名済みリリースビルドでのみ利用できます"),
+            ];
+
+            foreach ((string code, string expectedTitle, string expectedUnavailable) in expectedLocales)
+            {
+                SandvisorLocalizer.SetLanguage(code);
+                PumpUi(unsignedWindow);
+
+                Assert.Equal(expectedTitle, Loc.Instance.SettingsExplorerMenuLabel);
+                Assert.Equal(expectedUnavailable, subtitle.Text);
+                Assert.Equal(expectedUnavailable, ToolTip.GetTip(toggle));
+                Assert.DoesNotContain('·', Loc.Instance.SettingsExplorerMenuLabel);
+                Assert.DoesNotContain('·', subtitle.Text ?? string.Empty);
+                Assert.DoesNotContain("Classic", Loc.Instance.SettingsExplorerMenuLabel, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("旧版", Loc.Instance.SettingsExplorerMenuLabel, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            unsignedWindow.AllowExit = true;
+            unsignedWindow.Close();
+        }
+
+        // 2. Signed release build: toggle runs Install/Uninstall off UI thread, persists ModernContextMenuInstalled,
+        //    and reverts cleanly with error dialog on failure.
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        SandvisorStateDocument signedSeed = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+        var signedBackend = new RecordingBackendClient(signedSeed with
+        {
+            Settings = signedSeed.Settings with { ModernContextMenuInstalled = false },
+        });
+        using var signedRail = new RecordingRailSessionController();
+        var signedService = new FakeModernContextMenuService(canRegister: true, installed: false);
+        using var signedVm = new MainViewModel(signedBackend, signedRail, contextMenuService: signedService);
+        var signedWindow = new MainWindow(signedVm, ownsViewModel: false, enableBackgroundPolling: false);
+        signedWindow.Show();
+        try
+        {
+            await signedVm.RefreshStateAsync();
+            await signedVm.WaitForStartupContextMenuCheckAsync();
+            signedVm.NavigateSettingsCommand.Execute(null);
+            PumpUi(signedWindow);
+
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(signedWindow);
+            ToggleButton toggle = Assert.IsType<ToggleButton>(settingsView.FindControl<ToggleButton>("ExplorerContextMenuToggle"));
+            TextBlock subtitle = Assert.IsType<TextBlock>(settingsView.FindControl<TextBlock>("ExplorerContextMenuSubtitle"));
+
+            Assert.True(signedVm.Settings.IsContextMenuAvailable);
+            Assert.True(toggle.IsEnabled);
+            Assert.Equal(false, toggle.IsChecked);
+            Assert.Null(ToolTip.GetTip(toggle));
+            Assert.Equal(Loc.Instance.SettingsContextMenuDisabledSub, subtitle.Text);
+
+            int uiThreadId = Environment.CurrentManagedThreadId;
+
+            // Enable via the bound ToggleButton.
+            toggle.IsChecked = true;
+            PumpUi(signedWindow);
+            await signedVm.Settings.WaitForPendingSaveAsync();
+            PumpUi(signedWindow);
+
+            Assert.Equal(1, signedService.InstallCallCount);
+            Assert.Equal(AppContext.BaseDirectory, signedService.LastInstallDirectory);
+            Assert.NotEqual(uiThreadId, signedService.LastInstallThreadId);
+            Assert.True(signedVm.Settings.IsContextMenuInstalled);
+            Assert.Equal(true, toggle.IsChecked);
+            Assert.True(toggle.IsEnabled);
+            Assert.Equal(Loc.Instance.SettingsContextMenuEnabledSub, subtitle.Text);
+            Assert.Contains(
+                signedVm.Notifications,
+                n => string.Equals(n.Body, Loc.Instance.SettingsContextMenuEnabledStatus, StringComparison.Ordinal));
+            SandvisorGlobalSettings persistedAfterEnable = signedBackend.SentRequests
+                .Last(static r => r.Command == IpcCommands.UpdateSettings)
+                .Settings!;
+            Assert.True(persistedAfterEnable.ModernContextMenuInstalled);
+
+            // Uninstall failure reverts toggle, shows clear error dialog, and does not persist false.
+            int updateCountBeforeFailure = signedBackend.SentRequests.Count(static r => r.Command == IpcCommands.UpdateSettings);
+            signedService.NextUninstallResult = new ContextMenuOperationResult(Success: false, ErrorMessage: "Package busy");
+            toggle.IsChecked = false;
+            PumpUi(signedWindow);
+            await signedVm.Settings.WaitForPendingContextMenuOperationAsync();
+            PumpUi(signedWindow);
+
+            Assert.Equal(1, signedService.UninstallCallCount);
+            Assert.Equal(false, signedService.LastUninstallAllUsers);
+            Assert.NotEqual(uiThreadId, signedService.LastUninstallThreadId);
+            Assert.True(signedVm.Settings.IsContextMenuInstalled);
+            Assert.Equal(true, toggle.IsChecked);
+            Assert.True(signedVm.HasActiveDialog);
+            Assert.Equal("Package busy", signedVm.ActiveDialog?.Message);
+            Assert.Equal(
+                updateCountBeforeFailure,
+                signedBackend.SentRequests.Count(static r => r.Command == IpcCommands.UpdateSettings));
+
+            signedVm.ActiveDialog!.ExecutePrimaryCommand.Execute(null);
+            PumpUi(signedWindow);
+            Assert.False(signedVm.HasActiveDialog);
+
+            // Successful disable persists ModernContextMenuInstalled = false.
+            signedService.NextUninstallResult = new ContextMenuOperationResult(Success: true);
+            toggle.IsChecked = false;
+            PumpUi(signedWindow);
+            await signedVm.Settings.WaitForPendingSaveAsync();
+            PumpUi(signedWindow);
+
+            Assert.Equal(2, signedService.UninstallCallCount);
+            Assert.Equal(false, signedService.LastUninstallAllUsers);
+            Assert.False(signedVm.Settings.IsContextMenuInstalled);
+            Assert.Equal(false, toggle.IsChecked);
+            Assert.Equal(Loc.Instance.SettingsContextMenuDisabledSub, subtitle.Text);
+            SandvisorGlobalSettings persistedAfterDisable = signedBackend.SentRequests
+                .Last(static r => r.Command == IpcCommands.UpdateSettings)
+                .Settings!;
+            Assert.False(persistedAfterDisable.ModernContextMenuInstalled);
+        }
+        finally
+        {
+            signedWindow.AllowExit = true;
+            signedWindow.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task StartupContextMenuSelfCheckRegistersForCurrentUserWhenEnabledAndSkipsWhenDisabledOrUnsigned()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        // 1. Signed build + ModernContextMenuInstalled == true + not yet installed -> auto-registers once & refreshes Settings.
+        SandvisorStateDocument seed = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+        SandvisorStateDocument enabledState = seed with
+        {
+            Settings = seed.Settings with { ModernContextMenuInstalled = true },
+        };
+        var autoBackend = new RecordingBackendClient(enabledState);
+        using var autoRail = new RecordingRailSessionController();
+        var autoService = new FakeModernContextMenuService(canRegister: true, installed: false);
+        using var autoVm = new MainViewModel(autoBackend, autoRail, contextMenuService: autoService);
+
+        Assert.True(autoVm.Settings.IsContextMenuAvailable);
+        Assert.False(autoVm.Settings.IsContextMenuInstalled);
+
+        await autoVm.RefreshStateAsync();
+        await autoVm.WaitForStartupContextMenuCheckAsync();
+
+        Assert.Equal(1, autoService.LegacyCleanupCallCount);
+        Assert.Equal(1, autoService.InstallCallCount);
+        Assert.Equal(AppContext.BaseDirectory, autoService.LastInstallDirectory);
+        Assert.True(autoVm.Settings.IsContextMenuInstalled);
+        Assert.Equal(Loc.Instance.SettingsContextMenuEnabledSub, autoVm.Settings.ContextMenuSubtitle);
+
+        // Subsequent poll ticks must NOT re-run the once-per-launch self-check.
+        await autoVm.RefreshStateAsync();
+        await autoVm.WaitForStartupContextMenuCheckAsync();
+        Assert.Equal(1, autoService.LegacyCleanupCallCount);
+        Assert.Equal(1, autoService.InstallCallCount);
+
+        // 2. Signed build + ModernContextMenuInstalled == false -> cleans legacy keys only, does NOT auto-install.
+        SandvisorStateDocument disabledState = seed with
+        {
+            Settings = seed.Settings with { ModernContextMenuInstalled = false },
+        };
+        var optOutBackend = new RecordingBackendClient(disabledState);
+        using var optOutRail = new RecordingRailSessionController();
+        var optOutService = new FakeModernContextMenuService(canRegister: true, installed: false);
+        using var optOutVm = new MainViewModel(optOutBackend, optOutRail, contextMenuService: optOutService);
+
+        await optOutVm.RefreshStateAsync();
+        await optOutVm.WaitForStartupContextMenuCheckAsync();
+
+        Assert.Equal(1, optOutService.LegacyCleanupCallCount);
+        Assert.Equal(0, optOutService.InstallCallCount);
+        Assert.False(optOutVm.Settings.IsContextMenuInstalled);
+
+        // 3. Unsigned local build + ModernContextMenuInstalled == true -> cleans legacy keys only, skips Install cleanly.
+        var unsignedBackend = new RecordingBackendClient(enabledState);
+        using var unsignedRail = new RecordingRailSessionController();
+        var unsignedService = new FakeModernContextMenuService(canRegister: false, installed: false);
+        using var unsignedVm = new MainViewModel(unsignedBackend, unsignedRail, contextMenuService: unsignedService);
+
+        await unsignedVm.RefreshStateAsync();
+        await unsignedVm.WaitForStartupContextMenuCheckAsync();
+
+        Assert.Equal(1, unsignedService.LegacyCleanupCallCount);
+        Assert.Equal(0, unsignedService.InstallCallCount);
+        Assert.False(unsignedVm.Settings.IsContextMenuAvailable);
+        Assert.False(unsignedVm.Settings.IsContextMenuInstalled);
+
+        // 4. WaitForPendingSaveAsync() on the UI thread completes cleanly without deadlocking while
+        //    RunStartupContextMenuSelfCheckAsync is actively executing Install off the UI thread.
+        using var installEntered = new ManualResetEventSlim(initialState: false);
+        using var releaseInstall = new ManualResetEventSlim(initialState: false);
+        var concurrentBackend = new RecordingBackendClient(enabledState);
+        using var concurrentRail = new RecordingRailSessionController();
+        var concurrentService = new FakeModernContextMenuService(canRegister: true, installed: false)
+        {
+            OnInstallEntered = () =>
+            {
+                installEntered.Set();
+                _ = releaseInstall.Wait(TimeSpan.FromSeconds(5));
+            },
+        };
+        using var concurrentVm = new MainViewModel(concurrentBackend, concurrentRail, contextMenuService: concurrentService);
+        var concurrentWindow = new MainWindow(concurrentVm, ownsViewModel: false, enableBackgroundPolling: false);
+        concurrentWindow.Show();
+        try
+        {
+            await concurrentVm.RefreshStateAsync();
+            Assert.True(installEntered.Wait(TimeSpan.FromSeconds(5)), "Expected startup self-check to enter Install.");
+
+            Task releaseTask = Task.Run(async () =>
+            {
+                await Task.Delay(50);
+                releaseInstall.Set();
+            });
+
+            Task waitTask = concurrentVm.Settings.WaitForPendingSaveAsync();
+            Task completed = await Task.WhenAny(waitTask, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.Same(waitTask, completed);
+            await waitTask;
+            await releaseTask;
+            PumpUi(concurrentWindow);
+
+            Assert.Equal(1, concurrentService.InstallCallCount);
+            Assert.True(concurrentVm.Settings.IsContextMenuInstalled);
+        }
+        finally
+        {
+            releaseInstall.Set();
+            concurrentWindow.AllowExit = true;
+            concurrentWindow.Close();
+        }
+    }
+
     [Fact]
     public void EmbeddedAppAndCoreLocaleCatalogsHaveCompleteKeyParityBetweenEnglishAndChinese()
     {

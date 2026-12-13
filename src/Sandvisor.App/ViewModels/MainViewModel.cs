@@ -22,6 +22,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly ISandvisorBackendClient _backend;
     private readonly IRailSessionController _railController;
     private readonly INativeNotificationService? _nativeNotifications;
+    private readonly IModernContextMenuService _contextMenuService;
     private readonly bool _ownsBackend;
     private readonly bool _ownsRailController;
 
@@ -39,6 +40,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private bool _isApplyingHomeSettingsFromState;
     private SandvisorGlobalSettings? _lastAppliedHomeSettings;
     private bool _onboardingDismissedThisSession;
+    private int _startupContextMenuCheckStarted;
+    private Task _startupContextMenuCheckTask = Task.CompletedTask;
     private int _busyDepth;
     private bool _disposed;
 
@@ -49,13 +52,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public MainViewModel(
         ISandvisorBackendClient? backend = null,
         IRailSessionController? railController = null,
-        INativeNotificationService? nativeNotifications = null)
+        INativeNotificationService? nativeNotifications = null,
+        IModernContextMenuService? contextMenuService = null)
     {
         _ownsBackend = backend is null;
         _ownsRailController = railController is null;
         _backend = backend ?? new NamedPipeBackendClient();
         _railController = railController ?? new OutOfProcessRailController();
         _nativeNotifications = nativeNotifications;
+        _contextMenuService = contextMenuService ?? new ModernContextMenuService();
 
         CurrentSection = NavigationSection.Home;
         IsSidebarExpanded = true;
@@ -115,7 +120,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _backend,
             () => RefreshStateAsync(),
             ShowToast,
-            ShowErrorDialog);
+            ShowErrorDialog,
+            _contextMenuService);
 
         Activity = new ActivityViewModel(
             _backend,
@@ -890,6 +896,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _railController.SetDebugLoggingEnabled(debugEnabled);
             Inspector.IsAnimationEnabled = Settings.EnableAnimations;
 
+            if (Interlocked.CompareExchange(ref _startupContextMenuCheckStarted, 1, 0) == 0)
+            {
+                _startupContextMenuCheckTask = Settings.RunStartupContextMenuSelfCheckAsync(
+                    state.Settings.ModernContextMenuInstalled);
+            }
+
             if (!IsOnboardingActive
                 && IsServiceConnected
                 && state.BaseImages.Count == 0
@@ -1364,6 +1376,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     internal Task WaitForPendingHomePreferencesSaveAsync()
     {
         return Settings.WaitForPendingSaveAsync();
+    }
+
+    internal Task WaitForStartupContextMenuCheckAsync()
+    {
+        return _startupContextMenuCheckTask;
     }
 
     partial void OnTargetModeChanged(HomeTargetMode value)

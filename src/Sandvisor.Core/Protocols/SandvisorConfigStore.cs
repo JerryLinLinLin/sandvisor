@@ -691,6 +691,7 @@ public sealed class SandvisorConfigStore : IDisposable
         }
 
         SandvisorStateDocument? loaded;
+        bool promoteLegacyClassicContextMenu = false;
         try
         {
             await using var stream = new FileStream(
@@ -705,6 +706,13 @@ public sealed class SandvisorConfigStore : IDisposable
                 stream,
                 SandvisorStateJsonContext.Default.SandvisorStateDocument,
                 cancellationToken).ConfigureAwait(false);
+
+            if (loaded?.Settings is { ModernContextMenuInstalled: false })
+            {
+                promoteLegacyClassicContextMenu = await ShouldPromoteLegacyClassicContextMenuSettingAsync(
+                    stream,
+                    cancellationToken).ConfigureAwait(false);
+            }
         }
         catch (JsonException)
         {
@@ -739,6 +747,15 @@ public sealed class SandvisorConfigStore : IDisposable
 
         SandvisorStateDocument normalized = NormalizeLoadedState(loaded);
 
+        if (promoteLegacyClassicContextMenu)
+        {
+            normalized = normalized with
+            {
+                Settings = normalized.Settings with { ModernContextMenuInstalled = true },
+            };
+            needsPersistMigration = true;
+        }
+
         if (needsPersistMigration)
         {
             await SaveUnlockedAsync(normalized, cancellationToken).ConfigureAwait(false);
@@ -747,6 +764,65 @@ public sealed class SandvisorConfigStore : IDisposable
 
         _cachedState = normalized;
         return normalized;
+    }
+
+    private static async Task<bool> ShouldPromoteLegacyClassicContextMenuSettingAsync(
+        Stream jsonStream,
+        CancellationToken cancellationToken)
+    {
+        jsonStream.Position = 0;
+        using JsonDocument doc = await JsonDocument.ParseAsync(jsonStream, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        if (!TryGetPropertyIgnoreCase(doc.RootElement, "settings", out JsonElement settingsElement)
+            || settingsElement.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        bool classicInstalled = TryGetPropertyIgnoreCase(
+                settingsElement,
+                "classicContextMenuInstalled",
+                out JsonElement classicElement)
+            && classicElement.ValueKind == JsonValueKind.True;
+
+        if (!classicInstalled)
+        {
+            return false;
+        }
+
+        return TryGetPropertyIgnoreCase(
+                settingsElement,
+                "modernContextMenuInstalled",
+                out JsonElement modernElement)
+            && modernElement.ValueKind == JsonValueKind.False;
+    }
+
+    private static bool TryGetPropertyIgnoreCase(
+        JsonElement obj,
+        string propertyName,
+        out JsonElement value)
+    {
+        if (obj.TryGetProperty(propertyName, out value))
+        {
+            return true;
+        }
+
+        foreach (JsonProperty property in obj.EnumerateObject())
+        {
+            if (string.Equals(property.Name, propertyName, StringComparison.OrdinalIgnoreCase))
+            {
+                value = property.Value;
+                return true;
+            }
+        }
+
+        value = default;
+        return false;
     }
 
     private static SandvisorStateDocument RunForwardMigrations(SandvisorStateDocument document)

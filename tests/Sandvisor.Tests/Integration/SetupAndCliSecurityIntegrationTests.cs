@@ -160,8 +160,9 @@ public sealed class SetupAndCliSecurityIntegrationTests : IDisposable
     }
 
     [Fact]
-    public void InstallerEngineResolvesCustomDataRootsFromStateFileAndServiceArgsIgnoringReparsePoints()
+    public async Task InstallerEngineResolvesCustomDataRootsFromStateFileAndServiceArgsIgnoringReparsePoints()
     {
+        CancellationToken ct = TestContext.Current.CancellationToken;
         Assembly setupAssembly = s_setupAssembly.Value;
         Type installerEngineType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstallerEngine", throwOnError: true)!;
         MethodInfo resolveRootsMethod = installerEngineType.GetMethod(
@@ -241,6 +242,52 @@ public sealed class SetupAndCliSecurityIntegrationTests : IDisposable
             ownsHandle: false);
         string? extractedCurrentSid = (string?)InvokeUnwrapping(extractSidMethod, [borrowedTokenHandle]);
         Assert.Equal(PipeSecurityHelper.GetCurrentUserSid(), extractedCurrentSid, StringComparer.OrdinalIgnoreCase);
+
+        // 6. Setup context-menu opt-out persists ModernContextMenuInstalled = false for both fresh and existing installs
+        //    without creating spurious state.json files in secondary VHDX storage roots.
+        MethodInfo persistOptOutMethod = installerEngineType.GetMethod(
+            "PersistContextMenuOptOutToDataRootsAsync",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.NotNull(persistOptOutMethod);
+
+        string freshOptOutRoot = Path.Combine(_tempRoot, "setup-optout-fresh");
+        Directory.CreateDirectory(freshOptOutRoot);
+        await (Task)InvokeUnwrapping(persistOptOutMethod, [new[] { freshOptOutRoot }, ct])!;
+        using (var freshStore = new SandvisorConfigStore(freshOptOutRoot))
+        {
+            Assert.True(File.Exists(freshStore.StateFilePath));
+            SandvisorGlobalSettings freshSettings = await freshStore.GetSettingsAsync(ct);
+            Assert.False(freshSettings.ModernContextMenuInstalled);
+        }
+
+        string upgradeConfigRoot = Path.Combine(_tempRoot, "setup-optout-upgrade-config");
+        string upgradeVhdxRoot = Path.Combine(_tempRoot, "setup-optout-upgrade-vhdx");
+        Directory.CreateDirectory(upgradeConfigRoot);
+        Directory.CreateDirectory(upgradeVhdxRoot);
+        using (var seedStore = new SandvisorConfigStore(upgradeConfigRoot))
+        {
+            await seedStore.SaveStateAsync(
+                new SandvisorStateDocument(
+                    SandvisorConfigStore.CurrentSchemaVersion,
+                    new SandvisorGlobalSettings(upgradeVhdxRoot, ModernContextMenuInstalled: true),
+                    [],
+                    [],
+                    []),
+                ct);
+        }
+
+        await (Task)InvokeUnwrapping(
+            persistOptOutMethod,
+            [new[] { upgradeConfigRoot, upgradeVhdxRoot }, ct])!;
+
+        using (var upgradedStore = new SandvisorConfigStore(upgradeConfigRoot))
+        {
+            SandvisorGlobalSettings upgradedSettings = await upgradedStore.GetSettingsAsync(ct);
+            Assert.False(upgradedSettings.ModernContextMenuInstalled);
+            Assert.Equal(upgradeVhdxRoot, upgradedSettings.DataRootPath, StringComparer.OrdinalIgnoreCase);
+        }
+
+        Assert.False(File.Exists(Path.Combine(upgradeVhdxRoot, SandvisorConfigStore.StateFileName)));
     }
 
     [Fact]

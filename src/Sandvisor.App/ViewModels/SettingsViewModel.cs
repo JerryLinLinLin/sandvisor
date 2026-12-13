@@ -1,5 +1,7 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Reflection;
+using System.Security;
 using Avalonia;
 using Avalonia.Styling;
 using Avalonia.Threading;
@@ -10,21 +12,24 @@ using Sandvisor.App.Services;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
-using Sandvisor.Core.Shell;
 
 namespace Sandvisor.App.ViewModels;
 
 public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 {
     private const int SliderDebounceDelayMs = 350;
+    private const string UnsignedLocalBuildErrorCode = "UnsignedLocalBuild";
 
     private readonly ISandvisorBackendClient _backend;
     private readonly Func<Task> _refreshStateAsync;
     private readonly Action<string, string> _showToast;
     private readonly Action<string> _showErrorDialog;
-    private readonly ClassicContextMenuRegistrar _contextMenuRegistrar = new();
+    private readonly IModernContextMenuService _contextMenuService;
+    private readonly string _installDirectory;
     private readonly SemaphoreSlim _saveLock = new(1, 1);
+    private readonly SemaphoreSlim _contextMenuLock = new(1, 1);
     private readonly object _autoSaveSync = new();
+    private readonly Lock _contextMenuSync = new();
     private readonly HashSet<string> _userEditedAdminFields = new(StringComparer.Ordinal);
 
     private SandvisorGlobalSettings _loadedSettings = new(SandvisorConstants.DefaultDataRoot);
@@ -34,23 +39,32 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private CancellationTokenSource? _debounceCts;
     private Task _debounceTask = Task.CompletedTask;
     private Task _saveLoopTask = Task.CompletedTask;
+    private Task _contextMenuOperationTask = Task.CompletedTask;
+    private int _contextMenuOpActiveCount;
+    private bool _contextMenuLockDisposed;
+    private bool _userToggledContextMenu;
+    private bool _isContextMenuAvailable;
+    private bool _isContextMenuUpdating;
     private bool _hasSyncedSettings;
     private bool _suppressAutoSave;
     private bool _suppressContextMenuSideEffects;
     private bool _saveLoopRunning;
     private bool _resaveRequested;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public SettingsViewModel(
         ISandvisorBackendClient backend,
         Func<Task> refreshStateAsync,
         Action<string, string> showToast,
-        Action<string> showErrorDialog)
+        Action<string> showErrorDialog,
+        IModernContextMenuService? contextMenuService = null)
     {
         _backend = backend;
         _refreshStateAsync = refreshStateAsync;
         _showToast = showToast;
         _showErrorDialog = showErrorDialog;
+        _contextMenuService = contextMenuService ?? new ModernContextMenuService();
+        _installDirectory = AppContext.BaseDirectory;
 
         var languageOptions = new List<LanguageOptionItem>(SandvisorLocalizer.SupportedLanguages.Count + 1)
         {
@@ -137,7 +151,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             IsServiceConnected = backend.IsServiceConnected;
             SelectedLanguageOption = FindLanguageOption(SandvisorLocalizer.ConfiguredLanguage);
 
-            RefreshClassicMenuStatus();
+            RefreshContextMenuStateCore();
         }
         finally
         {
@@ -386,8 +400,36 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ClassicMenuSubtitle))]
-    public partial bool IsClassicContextMenuInstalled { get; set; }
+    [NotifyPropertyChangedFor(nameof(ContextMenuSubtitle))]
+    public partial bool IsContextMenuInstalled { get; set; }
+
+    public bool IsContextMenuAvailable
+    {
+        get => _isContextMenuAvailable;
+        private set
+        {
+            if (SetProperty(ref _isContextMenuAvailable, value))
+            {
+                OnPropertyChanged(nameof(CanToggleContextMenu));
+                OnPropertyChanged(nameof(ContextMenuSubtitle));
+                OnPropertyChanged(nameof(ContextMenuDisabledTooltip));
+            }
+        }
+    }
+
+    public bool IsContextMenuUpdating
+    {
+        get => _isContextMenuUpdating;
+        private set
+        {
+            if (SetProperty(ref _isContextMenuUpdating, value))
+            {
+                OnPropertyChanged(nameof(CanToggleContextMenu));
+            }
+        }
+    }
+
+    public bool CanToggleContextMenu => IsContextMenuAvailable && !IsContextMenuUpdating;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsServiceDisconnected))]
@@ -400,11 +442,17 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         ? Loc.Instance.SettingsServiceConnected
         : Loc.Instance.SettingsServiceDisconnected;
 
-    public string ClassicMenuSubtitle => IsClassicContextMenuInstalled
-        ? Loc.Instance.SettingsClassicMenuInstalledSub
-        : Loc.Instance.SettingsClassicMenuNotInstalledSub;
+    public string ContextMenuSubtitle => !IsContextMenuAvailable
+        ? Loc.Instance.SettingsContextMenuUnavailableSub
+        : IsContextMenuInstalled
+            ? Loc.Instance.SettingsContextMenuEnabledSub
+            : Loc.Instance.SettingsContextMenuDisabledSub;
 
-    internal bool HasPendingSave => HasPendingAutoSave;
+    public string? ContextMenuDisabledTooltip => !IsContextMenuAvailable
+        ? Loc.Instance.SettingsContextMenuUnavailableSub
+        : null;
+
+    internal bool HasPendingSave => HasPendingAutoSave || HasPendingContextMenuOperation;
 
     private bool HasPendingAutoSave
     {
@@ -417,6 +465,17 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
     }
 
+    private bool HasPendingContextMenuOperation
+    {
+        get
+        {
+            lock (_contextMenuSync)
+            {
+                return _contextMenuOpActiveCount > 0 || !_contextMenuOperationTask.IsCompleted;
+            }
+        }
+    }
+
     public void UpdateFromState(SandvisorStateDocument state, bool isServiceConnected)
     {
         IsServiceConnected = isServiceConnected;
@@ -424,12 +483,16 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _suppressAutoSave = true;
         try
         {
-            RefreshClassicMenuStatus();
+            if (!HasPendingContextMenuOperation)
+            {
+                RefreshContextMenuStateCore();
+            }
+
             SyncTemplateOptions(state);
 
-            // Stale-poll protection: never overwrite active user edits while a debounce timer
-            // or UpdateSettings IPC is in flight.
-            if (HasPendingAutoSave)
+            // Stale-poll protection: never overwrite active user edits while a debounce timer,
+            // context menu registration, or UpdateSettings IPC is in flight.
+            if (HasPendingAutoSave || HasPendingContextMenuOperation)
             {
                 return;
             }
@@ -448,6 +511,27 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         {
             _suppressAutoSave = false;
         }
+    }
+
+    public void RefreshContextMenuState()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        bool available = TryCheckCanRegister();
+        bool installed = TryReadIsInstalled();
+
+        RunOnUiThread(() =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            ApplyContextMenuState(available, installed);
+        });
     }
 
     public void ApplyDefaultCustomNetwork(NetworkProfileConfig config)
@@ -593,7 +677,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             TemplateOptions[i].RefreshLocalizedText();
         }
 
-        OnPropertyChanged(nameof(ClassicMenuSubtitle));
+        OnPropertyChanged(nameof(ContextMenuSubtitle));
+        OnPropertyChanged(nameof(ContextMenuDisabledTooltip));
         OnPropertyChanged(nameof(GracePeriodDisplay));
         OnPropertyChanged(nameof(ServiceStatusText));
         OnPropertyChanged(nameof(DefaultCustomNetworkButtonLabel));
@@ -610,7 +695,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             _subscribedApp = null;
         }
 
-        bool disposeLockNow;
+        bool disposeSaveLockNow;
         lock (_autoSaveSync)
         {
             if (_disposed)
@@ -623,12 +708,27 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             _debounceCts?.Dispose();
             _debounceCts = null;
             _resaveRequested = false;
-            disposeLockNow = !_saveLoopRunning;
+            disposeSaveLockNow = !_saveLoopRunning;
         }
 
-        if (disposeLockNow)
+        if (disposeSaveLockNow)
         {
             _saveLock.Dispose();
+        }
+
+        bool disposeContextMenuLockNow = false;
+        lock (_contextMenuSync)
+        {
+            if (_contextMenuOpActiveCount == 0 && !_contextMenuLockDisposed)
+            {
+                _contextMenuLockDisposed = true;
+                disposeContextMenuLockNow = true;
+            }
+        }
+
+        if (disposeContextMenuLockNow)
+        {
+            _contextMenuLock.Dispose();
         }
     }
 
@@ -636,24 +736,159 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         while (true)
         {
+            Task contextMenuTask;
+            bool contextMenuActive;
+            lock (_contextMenuSync)
+            {
+                contextMenuTask = _contextMenuOperationTask;
+                contextMenuActive = _contextMenuOpActiveCount > 0;
+            }
+
             Task debounceTask;
             Task saveTask;
+            bool saveIdle;
             lock (_autoSaveSync)
             {
                 debounceTask = _debounceTask;
                 saveTask = _saveLoopTask;
-                if (debounceTask.IsCompleted
+                saveIdle = debounceTask.IsCompleted
                     && saveTask.IsCompleted
                     && !_saveLoopRunning
                     && !_resaveRequested
-                    && _debounceCts is null)
+                    && _debounceCts is null;
+            }
+
+            if (contextMenuTask.IsCompleted && !contextMenuActive && saveIdle)
+            {
+                return;
+            }
+
+            bool awaitedIncomplete = !contextMenuTask.IsCompleted
+                || !debounceTask.IsCompleted
+                || !saveTask.IsCompleted;
+
+            if (!contextMenuTask.IsCompleted)
+            {
+                await contextMenuTask;
+            }
+
+            await debounceTask;
+            await saveTask;
+
+            if (!awaitedIncomplete)
+            {
+                await Task.Yield();
+            }
+        }
+    }
+
+    internal async Task WaitForPendingContextMenuOperationAsync()
+    {
+        while (true)
+        {
+            Task contextMenuTask;
+            lock (_contextMenuSync)
+            {
+                contextMenuTask = _contextMenuOperationTask;
+                if (contextMenuTask.IsCompleted && _contextMenuOpActiveCount == 0)
                 {
                     return;
                 }
             }
 
-            await debounceTask;
-            await saveTask;
+            bool wasCompleted = contextMenuTask.IsCompleted;
+            await contextMenuTask;
+            if (wasCompleted)
+            {
+                await Task.Yield();
+            }
+        }
+    }
+
+    internal Task RunStartupContextMenuSelfCheckAsync(bool modernContextMenuEnabled)
+    {
+        Task task = RunStartupContextMenuSelfCheckCoreAsync(modernContextMenuEnabled);
+        TrackContextMenuTask(task);
+        return task;
+    }
+
+    private async Task RunStartupContextMenuSelfCheckCoreAsync(bool modernContextMenuEnabled)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        // Always best-effort clean up stale legacy classic HKCU entries on every launch.
+        await Task.Run(ExecuteLegacyClassicCleanupSafe).ConfigureAwait(false);
+
+        if (_disposed)
+        {
+            return;
+        }
+
+        bool canRegister = await Task.Run(TryCheckCanRegister).ConfigureAwait(false);
+        if (_disposed || !canRegister || !modernContextMenuEnabled || Volatile.Read(ref _userToggledContextMenu))
+        {
+            return;
+        }
+
+        bool alreadyInstalled = await Task.Run(TryReadIsInstalled).ConfigureAwait(false);
+        if (_disposed || alreadyInstalled || Volatile.Read(ref _userToggledContextMenu))
+        {
+            return;
+        }
+
+        if (!TryBeginContextMenuOperation())
+        {
+            return;
+        }
+
+        bool lockAcquired = false;
+        bool attemptedInstall = false;
+        try
+        {
+            await _contextMenuLock.WaitAsync().ConfigureAwait(false);
+            lockAcquired = true;
+
+            if (_disposed || Volatile.Read(ref _userToggledContextMenu))
+            {
+                return;
+            }
+
+            ContextMenuOperationResult result = await Task.Run(() =>
+            {
+                if (TryReadIsInstalled())
+                {
+                    return new ContextMenuOperationResult(Success: true);
+                }
+
+                attemptedInstall = true;
+                return ExecuteContextMenuOperation(install: true);
+            }).ConfigureAwait(false);
+
+            if (attemptedInstall)
+            {
+                if (result.Success)
+                {
+                    AppDiagnostics.Info("ContextMenu", "Automatically registered Windows 11 Explorer context menu for current user.");
+                }
+                else
+                {
+                    AppDiagnostics.Warning(
+                        "ContextMenu",
+                        $"Automatic Windows 11 Explorer context menu registration failed: {result.ErrorMessage}");
+                }
+            }
+        }
+        finally
+        {
+            EndContextMenuOperation(lockAcquired);
+        }
+
+        if (!_disposed)
+        {
+            await InvokeOnUiThreadAsync(RefreshContextMenuStateCore).ConfigureAwait(false);
         }
     }
 
@@ -954,49 +1189,22 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         TriggerAutoSave(debounce: true);
     }
 
-    partial void OnIsClassicContextMenuInstalledChanged(bool value)
+    partial void OnIsContextMenuInstalledChanged(bool value)
     {
-        if (_suppressAutoSave || _suppressContextMenuSideEffects)
+        if (_suppressAutoSave || _suppressContextMenuSideEffects || _disposed)
         {
             return;
         }
 
-        try
+        if (!IsContextMenuAvailable)
         {
-            if (value)
-            {
-                string appDir = AppContext.BaseDirectory;
-                string appExePath = Environment.ProcessPath ?? Path.Combine(appDir, "Sandvisor.App.exe");
-                string launcherPath = File.Exists(appExePath)
-                    ? appExePath
-                    : Path.Combine(appDir, "sandvisor-cli.exe");
-
-                _contextMenuRegistrar.Install(launcherPath, appExePath);
-                _showToast(Loc.Instance.SettingsExplorerMenuLabel, Loc.Instance.SettingsClassicMenuInstalledStatus);
-            }
-            else
-            {
-                _contextMenuRegistrar.Uninstall();
-                _showToast(Loc.Instance.SettingsExplorerMenuLabel, Loc.Instance.SettingsClassicMenuRemovedStatus);
-            }
-
-            TriggerAutoSave(debounce: false);
+            SetIsContextMenuInstalledWithoutSideEffects(!value);
+            _showErrorDialog(Loc.Instance.SettingsContextMenuUnavailableSub);
+            return;
         }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or ArgumentException)
-        {
-            AppDiagnostics.Warning("Settings", "Failed to toggle classic context menu registration.", ex);
-            _suppressContextMenuSideEffects = true;
-            try
-            {
-                IsClassicContextMenuInstalled = !value;
-            }
-            finally
-            {
-                _suppressContextMenuSideEffects = false;
-            }
 
-            _showErrorDialog(ex.Message);
-        }
+        Volatile.Write(ref _userToggledContextMenu, true);
+        TrackContextMenuTask(ApplyContextMenuToggleAsync(value));
     }
 
     [RelayCommand]
@@ -1564,7 +1772,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             DefaultLifecycleMode = DefaultLifecycleMode,
             DefaultNetworkMode = DefaultNetworkMode,
             DefaultBorderAccentHex = string.IsNullOrWhiteSpace(DefaultBorderAccentHex) ? "#0066CC" : DefaultBorderAccentHex,
-            ClassicContextMenuInstalled = IsClassicContextMenuInstalled,
+            ModernContextMenuInstalled = IsContextMenuAvailable
+                ? IsContextMenuInstalled
+                : _loadedSettings.ModernContextMenuInstalled,
             ProcessExitGracePeriodSeconds = Math.Clamp((int)Math.Round(ProcessExitGracePeriodSeconds), 10, 300),
             UiLanguage = uiLanguage,
             UiTheme = uiTheme,
@@ -1621,7 +1831,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             && left.DefaultLifecycleMode == right.DefaultLifecycleMode
             && left.DefaultNetworkMode == right.DefaultNetworkMode
             && string.Equals(left.DefaultBorderAccentHex, right.DefaultBorderAccentHex, StringComparison.OrdinalIgnoreCase)
-            && left.ClassicContextMenuInstalled == right.ClassicContextMenuInstalled
             && left.ModernContextMenuInstalled == right.ModernContextMenuInstalled
             && left.ProcessExitGracePeriodSeconds == right.ProcessExitGracePeriodSeconds
             && string.Equals(left.UiLanguage, right.UiLanguage, StringComparison.OrdinalIgnoreCase)
@@ -1658,6 +1867,17 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         {
             Dispatcher.UIThread.Post(action);
         }
+    }
+
+    private static Task InvokeOnUiThreadAsync(Action action)
+    {
+        if (Application.Current is null || Dispatcher.UIThread.CheckAccess())
+        {
+            action();
+            return Task.CompletedTask;
+        }
+
+        return Dispatcher.UIThread.InvokeAsync(action).GetTask();
     }
 
     private void ApplyBorderAccentSelection(string hex)
@@ -1791,21 +2011,232 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         return TemplateOptions.Count > 0 ? TemplateOptions[0] : null;
     }
 
-    private void RefreshClassicMenuStatus()
+    private void RefreshContextMenuStateCore()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        ApplyContextMenuState(TryCheckCanRegister(), TryReadIsInstalled());
+    }
+
+    private void ApplyContextMenuState(bool available, bool installed)
+    {
+        IsContextMenuAvailable = available;
+        SetIsContextMenuInstalledWithoutSideEffects(installed);
+    }
+
+    private void SetIsContextMenuInstalledWithoutSideEffects(bool value)
     {
         _suppressContextMenuSideEffects = true;
         try
         {
-            IsClassicContextMenuInstalled = _contextMenuRegistrar.IsInstalled();
-        }
-        catch (UnauthorizedAccessException)
-        {
-            IsClassicContextMenuInstalled = false;
+            IsContextMenuInstalled = value;
         }
         finally
         {
             _suppressContextMenuSideEffects = false;
         }
+    }
+
+    private bool TryCheckCanRegister()
+    {
+        try
+        {
+            return _contextMenuService.CanRegisterInDirectory(_installDirectory);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+        {
+            AppDiagnostics.Warning("Settings", "Failed to check Explorer context menu availability.", ex);
+            return false;
+        }
+    }
+
+    private bool TryReadIsInstalled()
+    {
+        try
+        {
+            return _contextMenuService.IsInstalled();
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+        {
+            AppDiagnostics.Warning("Settings", "Failed to query Explorer context menu registration state.", ex);
+            return false;
+        }
+    }
+
+    private void ExecuteLegacyClassicCleanupSafe()
+    {
+        try
+        {
+            _contextMenuService.RemoveLegacyClassicContextMenuKeys();
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+        {
+            AppDiagnostics.Warning("Settings", "Failed to remove legacy classic Explorer context menu entries.", ex);
+        }
+    }
+
+    private ContextMenuOperationResult ExecuteContextMenuOperation(bool install)
+    {
+        try
+        {
+            return install
+                ? _contextMenuService.Install(_installDirectory)
+                : _contextMenuService.Uninstall(allUsers: false);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException
+            or SecurityException
+            or IOException
+            or ArgumentException
+            or InvalidOperationException
+            or Win32Exception)
+        {
+            return new ContextMenuOperationResult(Success: false, ErrorMessage: ex.Message);
+        }
+    }
+
+    private async Task ApplyContextMenuToggleAsync(bool targetInstalled)
+    {
+        if (!TryBeginContextMenuOperation())
+        {
+            return;
+        }
+
+        bool succeeded = false;
+        string? errorMessage = null;
+        bool lockAcquired = false;
+        try
+        {
+            await _contextMenuLock.WaitAsync().ConfigureAwait(false);
+            lockAcquired = true;
+
+            if (_disposed)
+            {
+                return;
+            }
+
+            ContextMenuOperationResult result = await Task.Run(() => ExecuteContextMenuOperation(targetInstalled))
+                .ConfigureAwait(false);
+            succeeded = result.Success;
+            errorMessage = result.ErrorMessage;
+        }
+        finally
+        {
+            EndContextMenuOperation(lockAcquired);
+        }
+
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (succeeded)
+        {
+            await InvokeOnUiThreadAsync(() =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                string statusMessage = targetInstalled
+                    ? Loc.Instance.SettingsContextMenuEnabledStatus
+                    : Loc.Instance.SettingsContextMenuDisabledStatus;
+                _showToast(Loc.Instance.SettingsExplorerMenuLabel, statusMessage);
+                TriggerAutoSave(debounce: false);
+            }).ConfigureAwait(false);
+        }
+        else
+        {
+            AppDiagnostics.Warning(
+                "Settings",
+                $"Failed to {(targetInstalled ? "enable" : "disable")} Explorer context menu: {errorMessage}");
+
+            await InvokeOnUiThreadAsync(() =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                SetIsContextMenuInstalledWithoutSideEffects(!targetInstalled);
+                _showErrorDialog(FormatContextMenuErrorMessage(errorMessage));
+            }).ConfigureAwait(false);
+        }
+    }
+
+    private void TrackContextMenuTask(Task task)
+    {
+        lock (_contextMenuSync)
+        {
+            _contextMenuOperationTask = _contextMenuOperationTask.IsCompleted
+                ? task
+                : Task.WhenAll(_contextMenuOperationTask, task);
+        }
+    }
+
+    private bool TryBeginContextMenuOperation()
+    {
+        lock (_contextMenuSync)
+        {
+            if (_disposed || _contextMenuLockDisposed)
+            {
+                return false;
+            }
+
+            _contextMenuOpActiveCount++;
+        }
+
+        RunOnUiThread(() => IsContextMenuUpdating = true);
+        return true;
+    }
+
+    private void EndContextMenuOperation(bool releaseLock)
+    {
+        if (releaseLock)
+        {
+            _contextMenuLock.Release();
+        }
+
+        bool disposeLockNow = false;
+        bool stillUpdating;
+        lock (_contextMenuSync)
+        {
+            _contextMenuOpActiveCount = Math.Max(0, _contextMenuOpActiveCount - 1);
+            stillUpdating = _contextMenuOpActiveCount > 0;
+            if (!stillUpdating && _disposed && !_contextMenuLockDisposed)
+            {
+                _contextMenuLockDisposed = true;
+                disposeLockNow = true;
+            }
+        }
+
+        if (disposeLockNow)
+        {
+            _contextMenuLock.Dispose();
+        }
+
+        if (!stillUpdating && !_disposed)
+        {
+            RunOnUiThread(() => IsContextMenuUpdating = false);
+        }
+    }
+
+    private static string FormatContextMenuErrorMessage(string? errorMessage)
+    {
+        if (string.IsNullOrWhiteSpace(errorMessage))
+        {
+            return Loc.Instance.SettingsContextMenuUpdateFailed;
+        }
+
+        if (string.Equals(errorMessage, UnsignedLocalBuildErrorCode, StringComparison.OrdinalIgnoreCase))
+        {
+            return Loc.Instance.SettingsContextMenuUnavailableSub;
+        }
+
+        return errorMessage;
     }
 
     private LanguageOptionItem FindLanguageOption(string code)

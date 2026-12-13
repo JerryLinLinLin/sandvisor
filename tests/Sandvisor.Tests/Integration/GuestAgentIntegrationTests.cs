@@ -15,7 +15,6 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
-using Sandvisor.Core.Shell;
 using Sandvisor.Core.Storage;
 using Sandvisor.GuestAgent;
 using Sandvisor.GuestAgent.Services;
@@ -787,7 +786,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task RailLauncherLifecycleWindowFilterGracePropagationAndWinExeContextMenuWorkEndToEnd()
+    public async Task RailLauncherLifecycleWindowFilterAndGracePropagationWorkEndToEnd()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
@@ -939,51 +938,6 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         {
             Assert.NotEqual("RailErr.WorkerTimeout", SandvisorLocalizer.Get("RailErr.WorkerTimeout"));
             Assert.Contains("42", SandvisorLocalizer.Format("RailErr.LogonFailed", 42), StringComparison.Ordinal);
-        }
-
-        // 5. ClassicContextMenuRegistrar registers WinExe Sandvisor.App.exe verbs directly (zero CMD flash).
-        string testRegBase = $@"Software\SandvisorWinExeMenuTest_{Guid.NewGuid():N}";
-        string menuDir = Path.Combine(_tempRoot, "bin-winexe");
-        Directory.CreateDirectory(menuDir);
-        string appExePath = Path.Combine(menuDir, "Sandvisor.App.exe");
-        string cliExePath = Path.Combine(menuDir, "sandvisor-cli.exe");
-        await File.WriteAllBytesAsync(appExePath, [], ct);
-        await File.WriteAllBytesAsync(cliExePath, [], ct);
-
-        try
-        {
-            var registrar = new ClassicContextMenuRegistrar(Registry.CurrentUser, testRegBase);
-            registrar.Install(appExePath);
-            Assert.True(registrar.IsInstalled());
-
-            using (RegistryKey? ephemeralKey = Registry.CurrentUser.OpenSubKey($@"{testRegBase}\Sandvisor.ContextMenu\shell\01_RunEphemeral\command"))
-            {
-                Assert.Equal($"\"{appExePath}\" --run-ephemeral \"%1\"", ephemeralKey?.GetValue(string.Empty) as string);
-            }
-
-            using (RegistryKey? persistentBgKey = Registry.CurrentUser.OpenSubKey($@"{testRegBase}\Sandvisor.ContextMenu.Background\shell\02_RunPersistent\command"))
-            {
-                Assert.Equal($"\"{appExePath}\" --run-persistent \"%V\"", persistentBgKey?.GetValue(string.Empty) as string);
-            }
-
-            using (RegistryKey? chooseKey = Registry.CurrentUser.OpenSubKey($@"{testRegBase}\Sandvisor.ContextMenu\shell\03_ChooseProfile\command"))
-            {
-                Assert.Equal($"\"{appExePath}\" --choose \"%1\"", chooseKey?.GetValue(string.Empty) as string);
-            }
-
-            // Passing sandvisor-cli.exe alongside an existing sibling Sandvisor.App.exe promotes to Sandvisor.App.exe.
-            registrar.Install(cliExePath);
-            using (RegistryKey? promotedKey = Registry.CurrentUser.OpenSubKey($@"{testRegBase}\Sandvisor.ContextMenu\shell\01_RunEphemeral\command"))
-            {
-                Assert.Equal($"\"{appExePath}\" --run-ephemeral \"%1\"", promotedKey?.GetValue(string.Empty) as string);
-            }
-
-            registrar.Uninstall();
-            Assert.False(registrar.IsInstalled());
-        }
-        finally
-        {
-            Registry.CurrentUser.DeleteSubKeyTree(testRegBase, throwOnMissingSubKey: false);
         }
     }
 

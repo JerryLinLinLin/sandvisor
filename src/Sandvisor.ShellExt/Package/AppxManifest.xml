@@ -11,7 +11,7 @@
 
   <Identity
     Name="Sandvisor.ShellExt"
-    Publisher="CN=Sandvisor Dev"
+    Publisher="CN=Open Source Developer Hai Lin, O=Open Source Developer, L=Spring, S=Texas, C=US"
     Version="1.0.0.0"
     ProcessorArchitecture="neutral" />
 
@@ -23,15 +23,17 @@
   </Properties>
 
   <Resources>
-    <Resource Language="zh-cn" />
     <Resource Language="en-us" />
+    <Resource Language="zh-cn" />
+    <Resource Language="zh-tw" />
+    <Resource Language="ja-jp" />
   </Resources>
 
   <Dependencies>
     <TargetDeviceFamily
       Name="Windows.Desktop"
-      MinVersion="10.0.19041.0"
-      MaxVersionTested="10.0.26100.0" />
+      MinVersion="10.0.22000.0"
+      MaxVersionTested="10.0.26200.0" />
   </Dependencies>
 
   <Capabilities>
