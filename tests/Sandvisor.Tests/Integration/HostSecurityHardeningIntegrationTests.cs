@@ -1,0 +1,1563 @@
+using System.Diagnostics;
+using System.IO.Compression;
+using System.IO.Pipes;
+using System.Security.Principal;
+using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
+using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Storage;
+using Sandvisor.Core.Virtualization;
+using Sandvisor.Service.Ipc;
+using Sandvisor.Service.Orchestration;
+using Xunit;
+
+namespace Sandvisor.Tests.Integration;
+
+public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
+{
+    private const ulong TestVhdxVirtualSizeBytes = 16UL * 1024 * 1024;
+    private const uint TestVhdxBlockSizeBytes = 1 * 1024 * 1024;
+    private const string UserASid = "S-1-5-21-1000000001-2000000002-3000000003-1001";
+    private const string UserBSid = "S-1-5-21-1000000001-2000000002-3000000003-1002";
+    private const string AdminBSid = "S-1-5-21-1000000001-2000000002-3000000003-500";
+
+    private readonly string _tempRoot;
+    private readonly string _originalLanguage;
+    private readonly List<string> _junctionsToCleanup = [];
+
+    public HostSecurityHardeningIntegrationTests()
+    {
+        _originalLanguage = SandvisorLocalizer.ConfiguredLanguage;
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorSecurityTests_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    [Fact]
+    public async Task Gate1AuthenticodeAndSameDirectoryPolicyEnforcesSignedServiceAndBypassesUnsignedService()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. Verify AuthenticodeVerifier.TryGetSignerThumbprint against a real signed Windows binary vs unsigned temp file.
+        string signedSystemBinary = ResolveRealSignedBinaryPath();
+        string? realThumbprint = AuthenticodeVerifier.TryGetSignerThumbprint(signedSystemBinary);
+        Assert.False(string.IsNullOrWhiteSpace(realThumbprint), $"Expected signed PE '{signedSystemBinary}' to have a SHA-256 thumbprint.");
+        Assert.Equal(64, realThumbprint!.Length);
+
+        string unsignedTempExe = Path.Combine(_tempRoot, "Sandvisor.App.exe");
+        await File.WriteAllBytesAsync(unsignedTempExe, "MZ_UNSIGNED_STUB_BINARY"u8.ToArray(), ct);
+        Assert.Null(AuthenticodeVerifier.TryGetSignerThumbprint(unsignedTempExe));
+
+        var allowedClients = new HashSet<string>(
+            ["Sandvisor.App.exe", "sandvisor-cli.exe", "Sandvisor-Setup.exe"],
+            StringComparer.OrdinalIgnoreCase);
+
+        const string FakeInstallServicePath = @"C:\Program Files\Sandvisor\Sandvisor.Service.exe";
+
+        // 2. Unsigned service bypasses Gate 1 cleanly for local dev / dotnet test builds.
+        (bool bypassAllowed, string bypassReason) = AuthenticodeVerifier.EvaluateClientAccess(
+            clientImagePath: unsignedTempExe,
+            serviceImagePath: FakeInstallServicePath,
+            serviceSignerThumbprint: null,
+            allowedClientFileNames: allowedClients);
+        Assert.True(bypassAllowed);
+        Assert.Equal("UnsignedServiceBypass", bypassReason);
+
+        // 3. Real Win32 Authenticode verification (no mock resolver): same directory + allowed filename + matching real signer -> Verified!
+        string signedBinaryDir = Path.GetDirectoryName(signedSystemBinary)!;
+        string signedBinaryName = Path.GetFileName(signedSystemBinary);
+        var realBinaryAllowedNames = new HashSet<string>([signedBinaryName], StringComparer.OrdinalIgnoreCase);
+
+        (bool verifiedAllowed, string verifiedReason) = AuthenticodeVerifier.EvaluateClientAccess(
+            clientImagePath: signedSystemBinary,
+            serviceImagePath: Path.Combine(signedBinaryDir, "Sandvisor.Service.exe"),
+            serviceSignerThumbprint: realThumbprint,
+            allowedClientFileNames: realBinaryAllowedNames);
+        Assert.True(verifiedAllowed);
+        Assert.Equal("Verified", verifiedReason);
+
+        // 4. Foreign directory (real signed binary in a different directory than service) -> InstallDirectoryMismatch!
+        (bool foreignDirAllowed, string foreignDirReason) = AuthenticodeVerifier.EvaluateClientAccess(
+            clientImagePath: signedSystemBinary,
+            serviceImagePath: FakeInstallServicePath,
+            serviceSignerThumbprint: realThumbprint,
+            allowedClientFileNames: realBinaryAllowedNames);
+        Assert.False(foreignDirAllowed);
+        Assert.Equal("InstallDirectoryMismatch", foreignDirReason);
+
+        // 5. Same directory + matching real signer + disallowed executable name -> ExecutableNotAllowed!
+        (bool badNameAllowed, string badNameReason) = AuthenticodeVerifier.EvaluateClientAccess(
+            clientImagePath: signedSystemBinary,
+            serviceImagePath: Path.Combine(signedBinaryDir, "Sandvisor.Service.exe"),
+            serviceSignerThumbprint: realThumbprint,
+            allowedClientFileNames: allowedClients);
+        Assert.False(badNameAllowed);
+        Assert.Equal("ExecutableNotAllowed", badNameReason);
+
+        // 6. Same directory + allowed filename + unsigned binary (real WinVerifyTrust) -> SignerThumbprintMismatch!
+        (bool badSignerAllowed, string badSignerReason) = AuthenticodeVerifier.EvaluateClientAccess(
+            clientImagePath: unsignedTempExe,
+            serviceImagePath: Path.Combine(_tempRoot, "Sandvisor.Service.exe"),
+            serviceSignerThumbprint: realThumbprint,
+            allowedClientFileNames: allowedClients);
+        Assert.False(badSignerAllowed);
+        Assert.Equal("SignerThumbprintMismatch", badSignerReason);
+
+        // 7. End-to-end REAL NamedPipeIpcServer enforcement:
+        //    (a) Signed-service server rejects connecting test host with UnauthorizedClient without invoking handler.
+        string signedPipeName = $"Sandvisor.Gate1Signed.{Guid.NewGuid():N}";
+        int signedHandlerInvocations = 0;
+        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+
+        await using (var signedServer = new NamedPipeIpcServer(
+            requestHandler: (req, _, _) =>
+            {
+                Interlocked.Increment(ref signedHandlerInvocations);
+                return Task.FromResult(new IpcResponse(req.RequestId, Success: true));
+            },
+            pipeName: signedPipeName,
+            allowedUserSid: currentUserSid,
+            logger: NullLogger<NamedPipeIpcServer>.Instance,
+            serviceImagePath: FakeInstallServicePath,
+            serviceSignerThumbprint: realThumbprint,
+            useExplicitSignerThumbprint: true))
+        {
+            signedServer.Start();
+
+            IpcResponse rejectedResp = await SendSinglePipeRequestAsync(
+                signedPipeName,
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.GetStatus,
+                    ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+                ct);
+
+            Assert.False(rejectedResp.Success);
+            Assert.Equal(IpcErrorCodes.UnauthorizedClient, rejectedResp.ErrorCode);
+            Assert.False(string.IsNullOrWhiteSpace(rejectedResp.ErrorMessage));
+            Assert.Equal(0, Volatile.Read(ref signedHandlerInvocations));
+        }
+
+        //    (b) Unsigned-service server allows connecting test host via UnsignedServiceBypass.
+        string unsignedPipeName = $"Sandvisor.Gate1Unsigned.{Guid.NewGuid():N}";
+        int unsignedHandlerInvocations = 0;
+        await using (var unsignedServer = new NamedPipeIpcServer(
+            requestHandler: (req, _, _) =>
+            {
+                Interlocked.Increment(ref unsignedHandlerInvocations);
+                return Task.FromResult(new IpcResponse(req.RequestId, Success: true));
+            },
+            pipeName: unsignedPipeName,
+            allowedUserSid: currentUserSid,
+            logger: NullLogger<NamedPipeIpcServer>.Instance,
+            serviceImagePath: FakeInstallServicePath,
+            serviceSignerThumbprint: null,
+            useExplicitSignerThumbprint: true))
+        {
+            unsignedServer.Start();
+
+            IpcResponse allowedResp = await SendSinglePipeRequestAsync(
+                unsignedPipeName,
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+                ct);
+
+            Assert.True(allowedResp.Success, allowedResp.ErrorMessage);
+            Assert.Equal(1, Volatile.Read(ref unsignedHandlerInvocations));
+        }
+    }
+
+    [Fact]
+    public async Task Gate2TwoTierAuthorizationEnforcesIsolationAdminLeasePidReuseTtlAndRevoke()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string dataRoot = Path.Combine(_tempRoot, "gate2-data");
+        Directory.CreateDirectory(dataRoot);
+
+        const int UserAPid = 42001;
+        const long UserACreationTicks = 638_900_000_000_000_000L;
+        const long ReusedPidCreationTicks = 638_900_000_005_000_000L;
+        const int DisallowedCmdPid = 42099;
+
+        DateTimeOffset syntheticClock = new(2026, 12, 13, 12, 0, 0, TimeSpan.Zero);
+
+        var inspectedProcesses = new Dictionary<int, CallerIdentityInfo>
+        {
+            [UserAPid] = new CallerIdentityInfo(
+                ProcessId: UserAPid,
+                Sid: UserASid,
+                IsElevatedAdmin: false,
+                SessionId: 1,
+                ProcessCreationTimeUtcTicks: UserACreationTicks,
+                ProcessImagePath: @"C:\Program Files\Sandvisor\Sandvisor.App.exe"),
+            [DisallowedCmdPid] = new CallerIdentityInfo(
+                ProcessId: DisallowedCmdPid,
+                Sid: UserASid,
+                IsElevatedAdmin: false,
+                SessionId: 1,
+                ProcessCreationTimeUtcTicks: UserACreationTicks,
+                ProcessImagePath: @"C:\Windows\System32\cmd.exe"),
+        };
+
+        var leaseManager = new AdminSessionLeaseManager(
+            processInspector: (int pid, out CallerIdentityInfo? identity) =>
+                inspectedProcesses.TryGetValue(pid, out identity),
+            utcNowProvider: () => syntheticClock,
+            serviceImagePath: @"C:\Program Files\Sandvisor\Sandvisor.Service.exe",
+            serviceSignerThumbprint: null,
+            useExplicitSignerThumbprint: true);
+
+        await using TestOrchestratorHarness harness = await CreateOrchestratorHarnessAsync(dataRoot, leaseManager, ct);
+
+        var adminCaller = new CallerIdentityInfo(
+            ProcessId: 50001,
+            Sid: AdminBSid,
+            IsElevatedAdmin: true,
+            SessionId: 1,
+            ProcessCreationTimeUtcTicks: UserACreationTicks);
+
+        var userACaller = new CallerIdentityInfo(
+            ProcessId: UserAPid,
+            Sid: UserASid,
+            IsElevatedAdmin: false,
+            SessionId: 1,
+            ProcessCreationTimeUtcTicks: UserACreationTicks);
+
+        var userBCaller = new CallerIdentityInfo(
+            ProcessId: 42002,
+            Sid: UserBSid,
+            IsElevatedAdmin: false,
+            SessionId: 2,
+            ProcessCreationTimeUtcTicks: UserACreationTicks + 100);
+
+        // Seed BaseImage + Sealed Templates with real DPAPI secrets, plus User B's persisted & running sandboxes.
+        const string BaseSecretBlob = "DPAPI_BASE_IMAGE_SECRET_SHOULD_BE_REDACTED";
+        BaseImageRecord baseImage = await harness.SeedBaseImageAsync("base-sec-01", "Win11 Sec Base", BaseSecretBlob, ct);
+        SoftwareTemplateRecord sealedTemplate = await harness.CreateTemplateAsAdminAsync("Sec Template", baseImage.Id, adminCaller, ct);
+        SoftwareTemplateRecord secondTemplate = await harness.CreateTemplateAsAdminAsync("Sec Alt Template", baseImage.Id, adminCaller, ct);
+
+        IpcResponse createUserBSandboxResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpsertSandbox,
+                Profile: CreateProfileRequest("sbx-user-b", "User B Secret Box", sealedTemplate.Id)),
+            userBCaller,
+            ct);
+        Assert.True(createUserBSandboxResp.Success, createUserBSandboxResp.ErrorMessage);
+        Assert.Equal(UserBSid, createUserBSandboxResp.Sandbox?.OwnerSid);
+
+        ActiveSandboxSession userBRunningSession = CreateSyntheticSession(
+            sandboxId: "sbx-user-b",
+            name: "User B Secret Box",
+            templateId: sealedTemplate.Id,
+            vhdxPath: createUserBSandboxResp.Sandbox!.ActiveVhdxPath,
+            ownerSid: UserBSid,
+            protectedPasswordBase64: "USER_B_RDP_SECRET");
+        harness.Orchestrator.RegisterRunningSessionForTesting(userBRunningSession);
+
+        // Register a template maintenance session carrying User A's SID to verify IsTemplateMaintenance ALWAYS requires admin.
+        string maintSessionId = SandboxRuntimeCoordinator.GetMaintenanceSandboxId(secondTemplate.Id);
+        ActiveSandboxSession maintSession = CreateSyntheticSession(
+            sandboxId: maintSessionId,
+            name: $"{secondTemplate.Name} (Editor)",
+            templateId: secondTemplate.Id,
+            vhdxPath: secondTemplate.VhdxPath,
+            ownerSid: UserASid,
+            isTemplateMaintenance: true,
+            maintenanceTemplateId: secondTemplate.Id);
+        harness.Orchestrator.RegisterRunningSessionForTesting(maintSession);
+
+        // Record sandbox-scoped & user-tagged activity entries for User B / Admin B to verify GetActivityLog isolation.
+        harness.Orchestrator.ActivityLog.IsDebugEnabled = true;
+        harness.Orchestrator.ActivityLog.Record(
+            ActivityCategory.Sandbox,
+            ActivitySeverity.Info,
+            "User B private sandbox event",
+            targetId: "sbx-user-b",
+            ownerSid: UserBSid);
+
+        // Corrupt User B's telemetry DB so RecordTelemetryDatabaseQuarantined emits a tagged warning that must not leak to User A.
+        string userBCorruptDbPath = SandboxTelemetryDatabase.GetDatabasePath(dataRoot, "sbx-user-b");
+        Directory.CreateDirectory(Path.GetDirectoryName(userBCorruptDbPath)!);
+        await File.WriteAllBytesAsync(userBCorruptDbPath, "NOT_A_VALID_SQLITE_DATABASE_HEADER"u8.ToArray(), ct);
+        IpcResponse userBCorruptTelemetry = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetSandboxTelemetrySummary, SandboxId: "sbx-user-b"),
+            userBCaller,
+            ct);
+        Assert.True(userBCorruptTelemetry.Success, userBCorruptTelemetry.ErrorMessage);
+
+        // Export diagnostics as Admin B to emit a tagged "Diagnostic bundle exported" debug entry that must not leak to User A.
+        string adminDiagPath = Path.Combine(_tempRoot, "admin-b-diag.zip");
+        IpcResponse adminDiagResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics, Path: adminDiagPath),
+            adminCaller,
+            ct);
+        Assert.True(adminDiagResp.Success, adminDiagResp.ErrorMessage);
+
+        // 1. Non-elevated User A creates own sandbox, takes a real snapshot, and manages it WITHOUT UAC (spoofed OwnerSid is ignored!).
+        IpcResponse createUserAResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpsertSandbox,
+                Profile: CreateProfileRequest("sbx-user-a", "User A Box", sealedTemplate.Id) with { OwnerSid = UserBSid }),
+            userACaller,
+            ct);
+        Assert.True(createUserAResp.Success, createUserAResp.ErrorMessage);
+        Assert.NotNull(createUserAResp.Sandbox);
+        Assert.Equal(UserASid, createUserAResp.Sandbox.OwnerSid);
+
+        IpcResponse createSnapAResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.CreateSnapshot,
+                SandboxId: "sbx-user-a",
+                Name: "User A Snap 1"),
+            userACaller,
+            ct);
+        Assert.True(createSnapAResp.Success, createSnapAResp.ErrorMessage);
+        Assert.NotNull(createSnapAResp.Snapshot);
+
+        ActiveSandboxSession userARunningSession = CreateSyntheticSession(
+            sandboxId: "sbx-user-a",
+            name: "User A Box",
+            templateId: sealedTemplate.Id,
+            vhdxPath: createUserAResp.Sandbox.ActiveVhdxPath,
+            ownerSid: UserASid,
+            protectedPasswordBase64: "USER_A_RDP_SECRET");
+        harness.Orchestrator.RegisterRunningSessionForTesting(userARunningSession);
+
+        // Non-elevated User A can update harmless personal preferences AND DefaultTemplateId WITHOUT UAC!
+        SandvisorGlobalSettings baselineSettings = await harness.ConfigStore.GetSettingsAsync(ct);
+        IpcResponse personalSettingsResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: baselineSettings with
+                {
+                    UiTheme = "dark",
+                    UiLanguage = SandvisorLocalizer.EnglishLanguageCode,
+                    EnableAnimations = false,
+                    DefaultDropLocation = "downloads",
+                    DefaultTemplateId = secondTemplate.Id,
+                    HomeTargetMode = "existing",
+                    HomeSelectedSandboxId = "sbx-user-a",
+                }),
+            userACaller,
+            ct);
+        Assert.True(personalSettingsResp.Success, personalSettingsResp.ErrorMessage);
+        Assert.Equal("dark", personalSettingsResp.State?.Settings.UiTheme);
+        Assert.Equal(secondTemplate.Id, personalSettingsResp.State?.Settings.DefaultTemplateId);
+
+        // 2. Non-elevated User A gets ElevationRequired on ALL Admin-Only commands, ExportDiagnostics, maintenance sessions, AND User B's sandbox!
+        IpcResponse deniedExportDiag = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics),
+            userACaller,
+            ct);
+        Assert.False(deniedExportDiag.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, deniedExportDiag.ErrorCode);
+
+        IpcResponse deniedMaintStop = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.StopSandbox, SandboxId: maintSessionId),
+            userACaller,
+            ct);
+        Assert.False(deniedMaintStop.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, deniedMaintStop.ErrorCode);
+
+        IpcResponse deniedMaintTelemetry = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetSandboxTelemetrySummary, SandboxId: maintSessionId),
+            userACaller,
+            ct);
+        Assert.False(deniedMaintTelemetry.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, deniedMaintTelemetry.ErrorCode);
+        IpcResponse deniedCreateTpl = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.CreateTemplate,
+                CreateTemplate: new CreateTemplateRequest("Unauthorized Tpl", "", baseImage.Id)),
+            userACaller,
+            ct);
+        Assert.False(deniedCreateTpl.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, deniedCreateTpl.ErrorCode);
+
+        IpcResponse deniedDeleteBase = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.DeleteBaseImage, BaseImageId: baseImage.Id),
+            userACaller,
+            ct);
+        Assert.False(deniedDeleteBase.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, deniedDeleteBase.ErrorCode);
+
+        IpcResponse deniedDataRootChange = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: (await harness.ConfigStore.GetSettingsAsync(ct)) with
+                {
+                    DataRootPath = Path.Combine(_tempRoot, "hijacked-root"),
+                }),
+            userACaller,
+            ct);
+        Assert.False(deniedDataRootChange.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, deniedDataRootChange.ErrorCode);
+
+        IpcResponse deniedStandbyChange = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: (await harness.ConfigStore.GetSettingsAsync(ct)) with { EnableWarmStandby = false }),
+            userACaller,
+            ct);
+        Assert.False(deniedStandbyChange.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, deniedStandbyChange.ErrorCode);
+
+        IpcResponse deniedClearLog = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ClearActivityLog),
+            userACaller,
+            ct);
+        Assert.False(deniedClearLog.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, deniedClearLog.ErrorCode);
+
+        IpcResponse deniedUserBStop = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.StopSandbox, SandboxId: "sbx-user-b"),
+            userACaller,
+            ct);
+        Assert.False(deniedUserBStop.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, deniedUserBStop.ErrorCode);
+
+        IpcResponse deniedUserBDelete = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.DeleteSandbox, SandboxId: "sbx-user-b"),
+            userACaller,
+            ct);
+        Assert.False(deniedUserBDelete.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, deniedUserBDelete.ErrorCode);
+
+        IpcResponse deniedUserBTelemetry = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetSandboxTelemetrySummary, SandboxId: "sbx-user-b"),
+            userACaller,
+            ct);
+        Assert.False(deniedUserBTelemetry.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, deniedUserBTelemetry.ErrorCode);
+
+        // 3. Non-elevated User A's GetStatus hides User B's sandbox, hides maintenance sessions, populates FileSizeBytes
+        //    on templates/sandboxes/snapshots, sets HasOtherUsersResources=true, sets HasAdminAccess=false, strips
+        //    BaseImage & Template ProtectedPasswordBase64, and preserves RDP password on own running sandbox!
+        IpcResponse userAStatus = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            userACaller,
+            ct);
+        Assert.True(userAStatus.Success, userAStatus.ErrorMessage);
+        Assert.False(userAStatus.HasAdminAccess);
+        Assert.True(userAStatus.HasOtherUsersResources);
+        SandboxProfile userAProfileInStatus = Assert.Single(userAStatus.State!.Sandboxes, s => s.Id == "sbx-user-a");
+        Assert.DoesNotContain(userAStatus.State.Sandboxes, s => s.Id == "sbx-user-b");
+        RunningSandboxInfo userARunningInfo = Assert.Single(userAStatus.RunningSandboxes!);
+        Assert.Equal("sbx-user-a", userARunningInfo.SandboxId);
+        Assert.Equal("USER_A_RDP_SECRET", userARunningInfo.ProtectedPasswordBase64);
+        Assert.All(userAStatus.State.BaseImages, b => Assert.True(string.IsNullOrEmpty(b.ProtectedPasswordBase64)));
+        Assert.All(userAStatus.State.Templates, t => Assert.True(string.IsNullOrEmpty(t.ProtectedPasswordBase64)));
+
+        // Verify service-populated FileSizeBytes on templates, sandboxes, and snapshots for Medium-IL UI clients.
+        SoftwareTemplateRecord templateInStatus = Assert.Single(userAStatus.State.Templates, t => t.Id == sealedTemplate.Id);
+        Assert.Equal(new FileInfo(sealedTemplate.VhdxPath).Length, templateInStatus.FileSizeBytes);
+        Assert.Equal(new FileInfo(createUserAResp.Sandbox.ActiveVhdxPath).Length, userAProfileInStatus.FileSizeBytes);
+        SnapshotRecord snapInStatus = Assert.Single(userAProfileInStatus.Snapshots);
+        Assert.Equal(new FileInfo(createSnapAResp.Snapshot.FrozenVhdxPath).Length, snapInStatus.FileSizeBytes);
+
+        // Non-elevated User A's GetActivityLog excludes User B's private entries, quarantined DB warnings,
+        // and Admin B's diagnostic export entries, while keeping system entries and letting Admins see all.
+        IpcResponse userALogResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetActivityLog),
+            userACaller,
+            ct);
+        Assert.True(userALogResp.Success, userALogResp.ErrorMessage);
+        Assert.DoesNotContain(userALogResp.ActivityEntries!, e => e.Title == "User B private sandbox event");
+        Assert.DoesNotContain(userALogResp.ActivityEntries!, e => e.Title.Contains("Reset unreadable telemetry database", StringComparison.Ordinal));
+        Assert.DoesNotContain(userALogResp.ActivityEntries!, e => e.Title == "Diagnostic bundle exported");
+        Assert.Contains(userALogResp.ActivityEntries!, e => e.TitleKey == "Activity.ServiceReady");
+
+        IpcResponse adminLogResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetActivityLog),
+            adminCaller,
+            ct);
+        Assert.True(adminLogResp.Success, adminLogResp.ErrorMessage);
+        Assert.Contains(adminLogResp.ActivityEntries!, e => e.Title == "User B private sandbox event");
+        Assert.Contains(adminLogResp.ActivityEntries!, e => e.Title.Contains("Reset unreadable telemetry database", StringComparison.Ordinal));
+        Assert.Contains(adminLogResp.ActivityEntries!, e => e.Title == "Diagnostic bundle exported");
+
+        // 4. GrantAdminSession guards: non-elevated caller rejected; disallowed target binary rejected; elevated Admin B succeeds (Over-The-Shoulder UAC!).
+        IpcResponse selfGrantDenied = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GrantAdminSession, TargetProcessId: UserAPid),
+            userACaller,
+            ct);
+        Assert.False(selfGrantDenied.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, selfGrantDenied.ErrorCode);
+
+        IpcResponse cmdGrantDenied = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GrantAdminSession, TargetProcessId: DisallowedCmdPid),
+            adminCaller,
+            ct);
+        Assert.False(cmdGrantDenied.Success);
+        Assert.Equal(IpcErrorCodes.UnauthorizedClient, cmdGrantDenied.ErrorCode);
+
+        IpcResponse grantResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GrantAdminSession, TargetProcessId: UserAPid),
+            adminCaller,
+            ct);
+        Assert.True(grantResp.Success, grantResp.ErrorMessage);
+        Assert.True(grantResp.HasAdminAccess);
+
+        // User A now has effective Admin access via PID-bound lease (and sees maintenance + User B sessions)!
+        IpcResponse leasedStatus = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            userACaller,
+            ct);
+        Assert.True(leasedStatus.Success, leasedStatus.ErrorMessage);
+        Assert.True(leasedStatus.HasAdminAccess);
+        Assert.False(leasedStatus.HasOtherUsersResources);
+        Assert.Equal(2, leasedStatus.State!.Sandboxes.Count);
+        Assert.Equal(3, leasedStatus.RunningSandboxes!.Count);
+        Assert.Contains(leasedStatus.RunningSandboxes, r => r.SandboxId == maintSessionId);
+
+        // Medium-IL leased admin omitting Path on ExportDiagnostics NEVER writes under admin-only DataRoot\diagnostics.
+        CallerIdentityInfo leasedImpersonatedCaller = userACaller with { RunImpersonated = static action => action() };
+        IpcResponse leasedDefaultExportResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics),
+            leasedImpersonatedCaller,
+            ct);
+        Assert.False(leasedDefaultExportResp.Success);
+        Assert.Equal(IpcErrorCodes.AccessDenied, leasedDefaultExportResp.ErrorCode);
+        Assert.False(Directory.Exists(Path.Combine(dataRoot, "diagnostics")));
+
+        IpcResponse leasedStandbyUpdate = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: leasedStatus.State.Settings with { EnableWarmStandby = false }),
+            userACaller,
+            ct);
+        Assert.True(leasedStandbyUpdate.Success, leasedStandbyUpdate.ErrorMessage);
+        Assert.False(leasedStandbyUpdate.State!.Settings.EnableWarmStandby);
+
+        SoftwareTemplateRecord leasedTemplate = await harness.CreateTemplateAsAdminAsync(
+            "Leased Admin Template",
+            baseImage.Id,
+            userACaller,
+            ct);
+        Assert.True(leasedTemplate.IsSealedReadOnly);
+
+        // 5. Simulated PID reuse (same PID, different ProcessCreationTimeUtcTicks) MUST NOT inherit the lease!
+        var recycledPidCaller = userACaller with { ProcessCreationTimeUtcTicks = ReusedPidCreationTicks };
+        IpcResponse recycledStatus = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            recycledPidCaller,
+            ct);
+        Assert.True(recycledStatus.Success, recycledStatus.ErrorMessage);
+        Assert.False(recycledStatus.HasAdminAccess);
+        Assert.DoesNotContain(recycledStatus.State!.Sandboxes, s => s.Id == "sbx-user-b");
+
+        // Re-grant lease for User A and verify passive polls (GetStatus, GetActivityLog, GetSandboxTelemetrySummary)
+        // NEVER extend the 30-minute idle TTL, whereas active mutating commands DO extend it.
+        IpcResponse regrantResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GrantAdminSession, TargetProcessId: UserAPid),
+            adminCaller,
+            ct);
+        Assert.True(regrantResp.Success, regrantResp.ErrorMessage);
+
+        syntheticClock = syntheticClock.AddMinutes(20);
+        IpcResponse passivePollStatus = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            userACaller,
+            ct);
+        Assert.True(passivePollStatus.Success, passivePollStatus.ErrorMessage);
+        Assert.True(passivePollStatus.HasAdminAccess);
+
+        IpcResponse passiveTelemetryPoll = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetSandboxTelemetrySummary, SandboxId: "sbx-user-b"),
+            userACaller,
+            ct);
+        Assert.True(passiveTelemetryPoll.Success, passiveTelemetryPoll.ErrorMessage);
+
+        // Advance another 11 minutes (31m since grant, only 11m since passive polls) -> lease MUST expire!
+        syntheticClock = syntheticClock.AddMinutes(11);
+        IpcResponse expiredStatus = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            userACaller,
+            ct);
+        Assert.True(expiredStatus.Success, expiredStatus.ErrorMessage);
+        Assert.False(expiredStatus.HasAdminAccess);
+
+        // Re-grant lease, advance 20m, perform an active command (UpdateSettings), advance 20m -> still active!
+        IpcResponse regrantForTouch = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GrantAdminSession, TargetProcessId: UserAPid),
+            adminCaller,
+            ct);
+        Assert.True(regrantForTouch.Success, regrantForTouch.ErrorMessage);
+
+        syntheticClock = syntheticClock.AddMinutes(20);
+        IpcResponse activeTouchResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: (await harness.ConfigStore.GetSettingsAsync(ct)) with { UiTheme = "light" }),
+            userACaller,
+            ct);
+        Assert.True(activeTouchResp.Success, activeTouchResp.ErrorMessage);
+
+        syntheticClock = syntheticClock.AddMinutes(20);
+        IpcResponse stillActiveStatus = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            userACaller,
+            ct);
+        Assert.True(stillActiveStatus.Success, stillActiveStatus.ErrorMessage);
+        Assert.True(stillActiveStatus.HasAdminAccess);
+
+        // 6. Re-grant lease, then call RevokeAdminSession -> immediately drops User A back to non-admin!
+        IpcResponse regrantForRevoke = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GrantAdminSession, TargetProcessId: UserAPid),
+            adminCaller,
+            ct);
+        Assert.True(regrantForRevoke.Success, regrantForRevoke.ErrorMessage);
+
+        IpcResponse revokeResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.RevokeAdminSession),
+            userACaller,
+            ct);
+        Assert.True(revokeResp.Success, revokeResp.ErrorMessage);
+        Assert.False(revokeResp.HasAdminAccess);
+
+        IpcResponse postRevokeStatus = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            userACaller,
+            ct);
+        Assert.True(postRevokeStatus.Success, postRevokeStatus.ErrorMessage);
+        Assert.False(postRevokeStatus.HasAdminAccess);
+        Assert.True(postRevokeStatus.HasOtherUsersResources);
+        Assert.DoesNotContain(postRevokeStatus.State!.Sandboxes, s => s.Id == "sbx-user-b");
+
+        IpcResponse postRevokeCreateTpl = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.CreateTemplate,
+                CreateTemplate: new CreateTemplateRequest("Post-Revoke Tpl", "", baseImage.Id)),
+            userACaller,
+            ct);
+        Assert.False(postRevokeCreateTpl.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, postRevokeCreateTpl.ErrorCode);
+    }
+
+    [Fact]
+    public async Task PathTraversalAndClientSuppliedManagedPathsAreRejectedOrReplacedServerSide()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string dataRoot = Path.Combine(_tempRoot, "path-traversal-data");
+        Directory.CreateDirectory(dataRoot);
+
+        await using TestOrchestratorHarness harness = await CreateOrchestratorHarnessAsync(dataRoot, leaseManager: null, ct);
+
+        var adminCaller = new CallerIdentityInfo(
+            ProcessId: Environment.ProcessId,
+            Sid: UserASid,
+            IsElevatedAdmin: true);
+
+        BaseImageRecord baseImage = await harness.SeedBaseImageAsync("base-path-01", "Win11 Path Base", "", ct);
+        SoftwareTemplateRecord sealedTemplate = await harness.CreateTemplateAsAdminAsync("Path Template", baseImage.Id, adminCaller, ct);
+
+        // 1. Invalid / traversal resource IDs are rejected cleanly across commands.
+        string[] maliciousIds = ["../escape", @"foo\bar", "foo/bar", "bad:id", new string('x', 65)];
+        foreach (string badId in maliciousIds)
+        {
+            IpcResponse upsertBad = await harness.Orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.UpsertSandbox,
+                    Profile: CreateProfileRequest(badId, "Malicious Box", sealedTemplate.Id),
+                    ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+                adminCaller,
+                ct);
+            Assert.False(upsertBad.Success, $"Expected UpsertSandbox to reject invalid ID '{badId}'.");
+            Assert.Contains("invalid", upsertBad.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+            IpcResponse deleteBad = await harness.Orchestrator.HandleRequestAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.DeleteSandbox, SandboxId: badId),
+                adminCaller,
+                ct);
+            Assert.False(deleteBad.Success);
+
+            IpcResponse telemetryBad = await harness.Orchestrator.HandleRequestAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetSandboxTelemetrySummary, SandboxId: badId),
+                adminCaller,
+                ct);
+            Assert.False(telemetryBad.Success);
+        }
+
+        // 1b. Reserved internal prefixes ("maint-" and "eph-") are rejected by UpsertSandbox (case-insensitive).
+        foreach (string reservedId in new[] { "maint-foo", "MAINT-tpl-01", "eph-bar", "EPH-1234" })
+        {
+            IpcResponse upsertReserved = await harness.Orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.UpsertSandbox,
+                    Profile: CreateProfileRequest(reservedId, "Reserved Prefix Box", sealedTemplate.Id),
+                    ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
+                adminCaller,
+                ct);
+            Assert.False(upsertReserved.Success, $"Expected UpsertSandbox to reject reserved ID '{reservedId}'.");
+            Assert.Equal(IpcErrorCodes.AccessDenied, upsertReserved.ErrorCode);
+            Assert.Contains("invalid", upsertReserved.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 1c. Cold-boot CreateComputeSystemDocument NEVER embeds user profile.SharedFolders (attached at runtime only),
+        //     and AddUserPlan9ShareWithCallerLockAsync fails closed when caller primary token cannot be verified.
+        string validHostShareDir = Path.Combine(_tempRoot, "valid-share-dir");
+        Directory.CreateDirectory(validHostShareDir);
+        SandboxProfile profileWithUserShare = CreateProfileRequest("sbx-doc-share", "Doc Share Box", sealedTemplate.Id) with
+        {
+            SharedFolders =
+            [
+                new SharedFolderRule("sf-1", validHostShareDir, @"C:\Shared\Work", ReadOnly: true, UseSingleCopy: false),
+            ],
+        };
+        Assert.False(HcsComputeManager.CanSaveVmState(profileWithUserShare));
+        HcsComputeSystemDocument coldBootDoc = harness.HcsComputeManager.CreateComputeSystemDocument(
+            profileWithUserShare,
+            vhdxPath: Path.Combine(harness.ConfigStore.SandboxesDirectory, "sbx-doc-share", "active.vhdx"));
+        Assert.Null(coldBootDoc.VirtualMachine.Devices.Plan9);
+
+        var unverifiableTokenCaller = new CallerIdentityInfo(
+            ProcessId: 0,
+            Sid: UserASid,
+            IsElevatedAdmin: false,
+            RunImpersonated: null);
+        var runtimeForTokenCheck = new SandboxRuntimeCoordinator(
+            harness.ConfigStore,
+            harness.HcsComputeManager,
+            harness.HcnNetworkManager,
+            harness.VhdxManager,
+            harness.WarmStandbyPool,
+            new GuestControlClient(),
+            NullLogger.Instance);
+        using var dummyHandle = new SafeHcsSystemHandle();
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            runtimeForTokenCheck.AddUserPlan9ShareWithCallerLockAsync(
+                dummyHandle,
+                "vm-token-check",
+                HcsComputeManager.CreatePlan9Share(profileWithUserShare.SharedFolders[0], SandvisorConstants.Plan9Port),
+                unverifiableTokenCaller,
+                ct));
+
+        // 2. Crafted ActiveVhdxPath, SavedStateFilePath, and Snapshots pointing outside DataRoot are IGNORED
+        //    and replaced with canonical server-generated paths inside DataRoot\sandboxes\<id>\active.vhdx.
+        string externalCanaryFile = Path.Combine(_tempRoot, "do-not-touch-canary.txt");
+        await File.WriteAllTextAsync(externalCanaryFile, "CANARY_INTACT", ct);
+
+        SandboxProfile craftedProfile = CreateProfileRequest("sbx-canonical-01", "Canonical Path Box", sealedTemplate.Id) with
+        {
+            ActiveVhdxPath = @"C:\Windows\win.ini",
+            SavedStateFilePath = externalCanaryFile,
+            Snapshots =
+            [
+                new SnapshotRecord("snap-evil", "Evil Snap", externalCanaryFile, DateTimeOffset.UtcNow),
+            ],
+            OwnerSid = UserBSid,
+        };
+
+        IpcResponse upsertCanonical = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.UpsertSandbox, Profile: craftedProfile),
+            adminCaller,
+            ct);
+        Assert.True(upsertCanonical.Success, upsertCanonical.ErrorMessage);
+        Assert.NotNull(upsertCanonical.Sandbox);
+
+        string expectedActivePath = Path.Combine(harness.ConfigStore.SandboxesDirectory, "sbx-canonical-01", "active.vhdx");
+        Assert.Equal(expectedActivePath, upsertCanonical.Sandbox.ActiveVhdxPath, StringComparer.OrdinalIgnoreCase);
+        Assert.True(ResourceIdValidator.IsPathWithinDirectory(upsertCanonical.Sandbox.ActiveVhdxPath, harness.ConfigStore.DataRootPath));
+        Assert.True(File.Exists(expectedActivePath));
+        Assert.Null(upsertCanonical.Sandbox.SavedStateFilePath);
+        Assert.Empty(upsertCanonical.Sandbox.Snapshots);
+        Assert.Equal(UserASid, upsertCanonical.Sandbox.OwnerSid);
+
+        // Deleting the sandbox must NEVER touch the external canary file.
+        IpcResponse deleteCanonical = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.DeleteSandbox, SandboxId: "sbx-canonical-01"),
+            adminCaller,
+            ct);
+        Assert.True(deleteCanonical.Success, deleteCanonical.ErrorMessage);
+        Assert.True(File.Exists(externalCanaryFile));
+        Assert.Equal("CANARY_INTACT", await File.ReadAllTextAsync(externalCanaryFile, ct));
+
+        // 3. UNC and Win32 device paths in SharedFolders are rejected cleanly.
+        foreach (string unsafeSharePath in new[] { @"\\evil-server\share\docs", @"\\.\PhysicalDrive0", @"relative\path" })
+        {
+            IpcResponse badShareResp = await harness.Orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.UpsertSandbox,
+                    Profile: CreateProfileRequest("sbx-bad-share", "Bad Share Box", sealedTemplate.Id) with
+                    {
+                        SharedFolders = [new SharedFolderRule("sf-bad", unsafeSharePath, @"C:\Shared\Bad", ReadOnly: true)],
+                    }),
+                adminCaller,
+                ct);
+            Assert.False(badShareResp.Success, $"Expected UpsertSandbox to reject SharedFolder path '{unsafeSharePath}'.");
+            Assert.Equal(IpcErrorCodes.AccessDenied, badShareResp.ErrorCode);
+        }
+    }
+
+    [Fact]
+    public async Task CallerImpersonatedFileIoRejectsUncDeviceAndUnauthorizedPathsWhileAllowingCallerOwnedWrites()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string dataRoot = Path.Combine(_tempRoot, "caller-io-data");
+        Directory.CreateDirectory(dataRoot);
+
+        await using TestOrchestratorHarness harness = await CreateOrchestratorHarnessAsync(dataRoot, leaseManager: null, ct);
+
+        int impersonationInvocations = 0;
+        var impersonatedUser = new CallerIdentityInfo(
+            ProcessId: Environment.ProcessId,
+            Sid: UserASid,
+            IsElevatedAdmin: false,
+            SessionId: 1,
+            ProcessCreationTimeUtcTicks: 100,
+            RunImpersonated: action =>
+            {
+                Interlocked.Increment(ref impersonationInvocations);
+                action();
+            });
+
+        var deniedImpersonationUser = new CallerIdentityInfo(
+            ProcessId: Environment.ProcessId,
+            Sid: UserASid,
+            IsElevatedAdmin: false,
+            SessionId: 1,
+            ProcessCreationTimeUtcTicks: 100,
+            RunImpersonated: _ => throw new UnauthorizedAccessException("Simulated caller ACL denial."));
+
+        var adminCaller = new CallerIdentityInfo(
+            ProcessId: Environment.ProcessId,
+            Sid: AdminBSid,
+            IsElevatedAdmin: true);
+
+        BaseImageRecord baseImage = await harness.SeedBaseImageAsync("base-io-01", "Win11 IO Base", "", ct);
+        SoftwareTemplateRecord sealedTemplate = await harness.CreateTemplateAsAdminAsync("IO Template", baseImage.Id, adminCaller, ct);
+
+        // Create a sandbox owned by User A + synthetic running session for DumpProcessMemory validation.
+        IpcResponse createResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpsertSandbox,
+                Profile: CreateProfileRequest("sbx-io-01", "Caller IO Box", sealedTemplate.Id)),
+            impersonatedUser,
+            ct);
+        Assert.True(createResp.Success, createResp.ErrorMessage);
+
+        // 1. ExportDiagnostics requires admin (non-admin receives ElevationRequired); for admins it rejects UNC,
+        //    Win32 device, relative, and ACL-denied paths, and Medium-IL leased admins omitting Path never write to DataRoot.
+        IpcResponse nonAdminDiagResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics),
+            impersonatedUser,
+            ct);
+        Assert.False(nonAdminDiagResp.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, nonAdminDiagResp.ErrorCode);
+
+        CallerIdentityInfo impersonatedAdmin = impersonatedUser with { IsElevatedAdmin = true };
+        CallerIdentityInfo deniedImpersonationAdmin = deniedImpersonationUser with { IsElevatedAdmin = true };
+
+        foreach (string rejectedPath in new[] { @"\\fileserver\share\diag.zip", @"\\.\PhysicalDrive0", @"..\escape.zip" })
+        {
+            IpcResponse badDiagResp = await harness.Orchestrator.HandleRequestAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics, Path: rejectedPath),
+                impersonatedAdmin,
+                ct);
+            Assert.False(badDiagResp.Success, $"Expected ExportDiagnostics to reject '{rejectedPath}'.");
+            Assert.Equal(IpcErrorCodes.AccessDenied, badDiagResp.ErrorCode);
+        }
+
+        string blockedByAclPath = Path.Combine(_tempRoot, "acl-blocked", "diag.zip");
+        IpcResponse aclDeniedDiag = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics, Path: blockedByAclPath),
+            deniedImpersonationAdmin,
+            ct);
+        Assert.False(aclDeniedDiag.Success);
+        Assert.Equal(IpcErrorCodes.AccessDenied, aclDeniedDiag.ErrorCode);
+        Assert.False(File.Exists(blockedByAclPath));
+
+        // 2. ExportDiagnostics succeeds on a legitimate caller-owned path using caller impersonation and produces a valid ZIP!
+        int beforeImpersonationCount = Volatile.Read(ref impersonationInvocations);
+        string validDiagZip = Path.Combine(_tempRoot, "caller-exports", "valid-diag.zip");
+        IpcResponse validDiagResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics, Path: validDiagZip),
+            impersonatedAdmin,
+            ct);
+        Assert.True(validDiagResp.Success, validDiagResp.ErrorMessage);
+        Assert.Equal(Path.GetFullPath(validDiagZip), validDiagResp.DiagnosticBundlePath, StringComparer.OrdinalIgnoreCase);
+        Assert.True(File.Exists(validDiagZip));
+        Assert.True(Volatile.Read(ref impersonationInvocations) > beforeImpersonationCount);
+
+        using (ZipArchive diagArchive = ZipFile.OpenRead(validDiagZip))
+        {
+            Assert.NotNull(diagArchive.GetEntry("environment.txt"));
+            Assert.NotNull(diagArchive.GetEntry("state-redacted.json"));
+        }
+
+        // 3. ExtractArtifacts rejects UNC/device paths and succeeds with caller impersonation on valid host path.
+        string offlineVolumeRoot = Path.Combine(_tempRoot, "offline-vol");
+        string artifactSourceFile = Path.Combine(offlineVolumeRoot, "Users", "admin", "Desktop", "sample.bin");
+        Directory.CreateDirectory(Path.GetDirectoryName(artifactSourceFile)!);
+        await File.WriteAllTextAsync(artifactSourceFile, "ARTIFACT_PAYLOAD", ct);
+
+        using var telemetryCoordinator = new SandboxTelemetryCoordinator(
+            harness.ConfigStore,
+            new GuestControlClient(),
+            new SandboxRuntimeCoordinator(
+                harness.ConfigStore,
+                harness.HcsComputeManager,
+                harness.HcnNetworkManager,
+                harness.VhdxManager,
+                harness.WarmStandbyPool,
+                new GuestControlClient(),
+                NullLogger.Instance),
+            new VhdxOfflineDiffer(),
+            openOfflineVolumeAsync: (_, _) => Task.FromResult<IOfflineVolumeMount>(new TestDirectoryVolumeMount(offlineVolumeRoot)),
+            isEffectiveAdmin: c => harness.Orchestrator.AdminLeases.IsEffectiveAdmin(c, touchLease: false));
+
+        IpcResponse uncExtractResp = await telemetryCoordinator.HandleExtractArtifactsAsync(
+            Guid.NewGuid().ToString("N"),
+            new ExtractArtifactsRequest(
+                SandboxId: "sbx-io-01",
+                GuestPaths: [@"C:\Users\admin\Desktop\sample.bin"],
+                OutputZipPath: @"\\server\share\artifacts.zip"),
+            impersonatedUser,
+            ct);
+        Assert.False(uncExtractResp.Success);
+        Assert.Equal(IpcErrorCodes.AccessDenied, uncExtractResp.ErrorCode);
+
+        string validArtifactsZip = Path.Combine(_tempRoot, "caller-exports", "artifacts.zip");
+        IpcResponse validExtractResp = await telemetryCoordinator.HandleExtractArtifactsAsync(
+            Guid.NewGuid().ToString("N"),
+            new ExtractArtifactsRequest(
+                SandboxId: "sbx-io-01",
+                GuestPaths: [@"C:\Users\admin\Desktop\sample.bin"],
+                OutputZipPath: validArtifactsZip),
+            impersonatedUser,
+            ct);
+        Assert.True(validExtractResp.Success, validExtractResp.ErrorMessage);
+        Assert.True(File.Exists(validArtifactsZip));
+        using (ZipArchive artArchive = ZipFile.OpenRead(validArtifactsZip))
+        {
+            Assert.NotNull(artArchive.GetEntry("manifest.txt"));
+        }
+
+        // 4. DumpProcessMemory rejects UNC, Win32 device, and caller-ACL-denied paths before touching HvSocket.
+        ActiveSandboxSession runningIoSession = CreateSyntheticSession(
+            sandboxId: "sbx-io-01",
+            name: "Caller IO Box",
+            templateId: sealedTemplate.Id,
+            vhdxPath: createResp.Sandbox!.ActiveVhdxPath,
+            ownerSid: UserASid);
+        harness.Orchestrator.RegisterRunningSessionForTesting(runningIoSession);
+
+        foreach (string badDumpPath in new[] { @"\\server\share\proc.dmp", @"\\.\PhysicalDrive0" })
+        {
+            IpcResponse badDumpResp = await harness.Orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.DumpProcessMemory,
+                    DumpProcessMemory: new DumpProcessMemoryRequest("sbx-io-01", ProcessId: 1234, OutputFilePath: badDumpPath)),
+                impersonatedUser,
+                ct);
+            Assert.False(badDumpResp.Success, $"Expected DumpProcessMemory to reject '{badDumpPath}'.");
+            Assert.Equal(IpcErrorCodes.AccessDenied, badDumpResp.ErrorCode);
+        }
+
+        IpcResponse aclDeniedDump = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.DumpProcessMemory,
+                DumpProcessMemory: new DumpProcessMemoryRequest(
+                    "sbx-io-01",
+                    ProcessId: 1234,
+                    OutputFilePath: Path.Combine(_tempRoot, "acl-blocked", "proc.dmp"))),
+            deniedImpersonationUser,
+            ct);
+        Assert.False(aclDeniedDump.Success);
+        Assert.Equal(IpcErrorCodes.AccessDenied, aclDeniedDump.ErrorCode);
+
+        // 5. InspectIso rejects UNC and Win32 device paths even for Admin callers.
+        IpcResponse uncIsoResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.InspectIso, Path: @"\\server\isos\win11.iso"),
+            adminCaller,
+            ct);
+        Assert.False(uncIsoResp.Success);
+        Assert.Equal(IpcErrorCodes.AccessDenied, uncIsoResp.ErrorCode);
+    }
+
+    [Fact]
+    public async Task StartupOwnerBackfillNtfsJunctionDetectionAndLocaleParityWorkCleanly()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string dataRoot = Path.Combine(_tempRoot, "backfill-data");
+        Directory.CreateDirectory(dataRoot);
+
+        // 1. Seed a legacy sandbox with OwnerSid == null and another sandbox with an explicit OwnerSid.
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        using (var seedStore = new SandvisorConfigStore(dataRoot))
+        {
+            await seedStore.UpsertSandboxAsync(
+                new SandboxProfile(
+                    Id: "sbx-legacy-unowned",
+                    Name: "Legacy Unowned Box",
+                    TemplateId: "tpl-legacy",
+                    LifecycleMode: LifecycleMode.Persistent,
+                    ActiveVhdxPath: Path.Combine(seedStore.SandboxesDirectory, "sbx-legacy-unowned", "active.vhdx"),
+                    SavedStateFilePath: null,
+                    Resources: new ResourceQuotaSettings(),
+                    Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+                    Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                    Redirection: new DeviceRedirectionSettings(),
+                    SharedFolders: [],
+                    Snapshots: [],
+                    BorderAccentHex: "#0066CC",
+                    PinnedOnHome: false,
+                    CreatedAtUtc: now,
+                    LastUsedAtUtc: now,
+                    OwnerSid: null),
+                ct);
+
+            await seedStore.UpsertSandboxAsync(
+                new SandboxProfile(
+                    Id: "sbx-owned-b",
+                    Name: "Already Owned B",
+                    TemplateId: "tpl-legacy",
+                    LifecycleMode: LifecycleMode.Persistent,
+                    ActiveVhdxPath: Path.Combine(seedStore.SandboxesDirectory, "sbx-owned-b", "active.vhdx"),
+                    SavedStateFilePath: null,
+                    Resources: new ResourceQuotaSettings(),
+                    Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+                    Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                    Redirection: new DeviceRedirectionSettings(),
+                    SharedFolders: [],
+                    Snapshots: [],
+                    BorderAccentHex: "#0066CC",
+                    PinnedOnHome: false,
+                    CreatedAtUtc: now,
+                    LastUsedAtUtc: now,
+                    OwnerSid: UserBSid),
+                ct);
+        }
+
+        // Write install-owner.sid inside DataRoot and initialize SandboxOrchestrator -> verifies automatic startup backfill!
+        string installOwnerSidPath = Path.Combine(dataRoot, SandvisorConstants.InstallOwnerSidFileName);
+        await File.WriteAllTextAsync(installOwnerSidPath, UserASid, ct);
+
+        await using TestOrchestratorHarness harness = await CreateOrchestratorHarnessAsync(dataRoot, leaseManager: null, ct);
+
+        // Startup backfill must delete install-owner.sid once processed cleanly.
+        Assert.False(File.Exists(installOwnerSidPath));
+
+        SandvisorStateDocument reloaded = await harness.ConfigStore.ReloadAsync(ct);
+        SandboxProfile backfilled = Assert.Single(reloaded.Sandboxes, s => s.Id == "sbx-legacy-unowned");
+        SandboxProfile preserved = Assert.Single(reloaded.Sandboxes, s => s.Id == "sbx-owned-b");
+        Assert.Equal(UserASid, backfilled.OwnerSid);
+        Assert.Equal(UserBSid, preserved.OwnerSid);
+
+        // User A now sees the backfilled sandbox and still does NOT see User B's sandbox.
+        var userACaller = new CallerIdentityInfo(ProcessId: 42050, Sid: UserASid, IsElevatedAdmin: false);
+        IpcResponse statusA = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            userACaller,
+            ct);
+        Assert.True(statusA.Success, statusA.ErrorMessage);
+        Assert.Single(statusA.State!.Sandboxes, s => s.Id == "sbx-legacy-unowned");
+        Assert.True(statusA.HasOtherUsersResources);
+
+        // 1b. Upgrade fallback when install-owner.sid is absent: GrantAdminSession backfills legacy OwnerSid==null
+        //     sandboxes once, and admin UpsertSandbox assigns caller.Sid if an unowned sandbox is edited.
+        string fallbackDataRoot = Path.Combine(_tempRoot, "backfill-fallback-data");
+        Directory.CreateDirectory(fallbackDataRoot);
+        const int DesktopUserPid = 43010;
+        const long DesktopCreationTicks = 638_900_000_000_000_001L;
+        var fallbackProcesses = new Dictionary<int, CallerIdentityInfo>
+        {
+            [DesktopUserPid] = new CallerIdentityInfo(
+                ProcessId: DesktopUserPid,
+                Sid: UserASid,
+                IsElevatedAdmin: false,
+                SessionId: 1,
+                ProcessCreationTimeUtcTicks: DesktopCreationTicks,
+                ProcessImagePath: @"C:\Program Files\Sandvisor\Sandvisor.App.exe"),
+        };
+        var fallbackLeaseManager = new AdminSessionLeaseManager(
+            processInspector: (int pid, out CallerIdentityInfo? identity) =>
+                fallbackProcesses.TryGetValue(pid, out identity),
+            serviceImagePath: @"C:\Program Files\Sandvisor\Sandvisor.Service.exe",
+            serviceSignerThumbprint: null,
+            useExplicitSignerThumbprint: true);
+
+        await using TestOrchestratorHarness fallbackHarness = await CreateOrchestratorHarnessAsync(
+            fallbackDataRoot,
+            fallbackLeaseManager,
+            ct);
+
+        var fallbackAdmin = new CallerIdentityInfo(ProcessId: 50010, Sid: AdminBSid, IsElevatedAdmin: true, SessionId: 1);
+        BaseImageRecord fallbackBase = await fallbackHarness.SeedBaseImageAsync("base-fb-01", "FB Base", "", ct);
+        SoftwareTemplateRecord fallbackTpl = await fallbackHarness.CreateTemplateAsAdminAsync("FB Tpl", fallbackBase.Id, fallbackAdmin, ct);
+
+        await fallbackHarness.ConfigStore.UpsertSandboxAsync(
+            CreateProfileRequest("sbx-fb-lease", "Legacy Lease Box", fallbackTpl.Id) with
+            {
+                ActiveVhdxPath = Path.Combine(fallbackHarness.ConfigStore.SandboxesDirectory, "sbx-fb-lease", "active.vhdx"),
+                OwnerSid = null,
+            },
+            ct);
+
+        IpcResponse leaseGrantResp = await fallbackHarness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GrantAdminSession, TargetProcessId: DesktopUserPid),
+            fallbackAdmin,
+            ct);
+        Assert.True(leaseGrantResp.Success, leaseGrantResp.ErrorMessage);
+        SandboxProfile? leaseBackfilled = await fallbackHarness.ConfigStore.GetSandboxAsync("sbx-fb-lease", ct);
+        Assert.NotNull(leaseBackfilled);
+        Assert.Equal(UserASid, leaseBackfilled.OwnerSid);
+
+        // Admin UpsertSandbox on a legacy unowned sandbox assigns caller.Sid instead of leaving OwnerSid null.
+        await fallbackHarness.ConfigStore.UpsertSandboxAsync(
+            CreateProfileRequest("sbx-fb-upsert", "Legacy Upsert Box", fallbackTpl.Id) with
+            {
+                ActiveVhdxPath = Path.Combine(fallbackHarness.ConfigStore.SandboxesDirectory, "sbx-fb-upsert", "active.vhdx"),
+                OwnerSid = null,
+            },
+            ct);
+        IpcResponse adminUpsertUnowned = await fallbackHarness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpsertSandbox,
+                Profile: CreateProfileRequest("sbx-fb-upsert", "Legacy Upsert Box Edited", fallbackTpl.Id)),
+            fallbackAdmin,
+            ct);
+        Assert.True(adminUpsertUnowned.Success, adminUpsertUnowned.ErrorMessage);
+        Assert.Equal(AdminBSid, adminUpsertUnowned.Sandbox?.OwnerSid);
+
+        // 2. Real NTFS junction detection via DirectoryAclHelper.IsDirectoryReparsePoint.
+        string realTargetDir = Path.Combine(_tempRoot, "real-target-dir");
+        string junctionDir = Path.Combine(_tempRoot, "junction-dir");
+        Directory.CreateDirectory(realTargetDir);
+        CreateNtfsJunction(junctionDir, realTargetDir);
+        _junctionsToCleanup.Add(junctionDir);
+
+        Assert.False(DirectoryAclHelper.IsDirectoryReparsePoint(realTargetDir));
+        Assert.True(DirectoryAclHelper.IsDirectoryReparsePoint(junctionDir));
+
+        // 2b. ActivePlan9Mount.ConfiguredHostPath preserves user-configured path (e.g., junction/SUBST) while
+        //     Share.Path holds canonical finalPath, preventing spurious SharedFolders diffs on live updates.
+        var junctionRule = new SharedFolderRule("sf-junc", junctionDir, @"C:\Shared\Junc", ReadOnly: true);
+        HcsPlan9Share canonicalShare = HcsComputeManager.CreatePlan9Share(
+            junctionRule with { HostPath = realTargetDir },
+            SandvisorConstants.Plan9Port);
+        ActiveSandboxSession junctionSession = CreateSyntheticSession(
+            sandboxId: "sbx-fb-upsert",
+            name: "Legacy Upsert Box Edited",
+            templateId: fallbackTpl.Id,
+            vhdxPath: adminUpsertUnowned.Sandbox!.ActiveVhdxPath,
+            ownerSid: AdminBSid);
+        junctionSession.AddProfilePlan9Mount(new ActivePlan9Mount(
+            RuleId: junctionRule.Id,
+            HostPath: canonicalShare.Path,
+            GuestMountPoint: junctionRule.GuestMountPath,
+            ReadOnly: junctionRule.ReadOnly,
+            Share: canonicalShare,
+            ConfiguredHostPath: junctionRule.HostPath));
+        fallbackHarness.Orchestrator.RegisterRunningSessionForTesting(junctionSession);
+
+        SharedFolderRule reportedFolder = Assert.Single(junctionSession.ToRunningInfo().ActiveSharedFolders!);
+        Assert.Equal(junctionDir, reportedFolder.HostPath);
+
+        IpcResponse noSpuriousDiffResp = await fallbackHarness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpsertSandbox,
+                Profile: adminUpsertUnowned.Sandbox with
+                {
+                    SharedFolders = [junctionRule],
+                    BorderAccentHex = "#10B981",
+                }),
+            fallbackAdmin,
+            ct);
+        Assert.True(noSpuriousDiffResp.Success, noSpuriousDiffResp.ErrorMessage);
+        Assert.False(noSpuriousDiffResp.RequiresRestart);
+        Assert.NotNull(noSpuriousDiffResp.LiveAppliedChanges);
+        Assert.Contains("BorderAccent", noSpuriousDiffResp.LiveAppliedChanges);
+        Assert.DoesNotContain("SharedFolders", noSpuriousDiffResp.LiveAppliedChanges);
+
+        // 3. Verify 100% localization key parity across all built-in locales for new security error strings.
+        string[] requiredSecurityKeys =
+        [
+            "ServiceErr.ElevationRequired",
+            "ServiceErr.AccessDenied",
+            "ServiceErr.InvalidResourceId",
+            "ServiceErr.UnauthorizedClient",
+        ];
+
+        string[] locales = ["en-US", "zh-CN", "zh-TW", "ja-JP"];
+        foreach (string locale in locales)
+        {
+            using IDisposable scope = SandvisorLocalizer.BeginScope(locale);
+            foreach (string key in requiredSecurityKeys)
+            {
+                string localized = SandvisorLocalizer.Get(key);
+                Assert.False(string.IsNullOrWhiteSpace(localized), $"Key '{key}' missing in locale '{locale}'.");
+                Assert.NotEqual(key, localized);
+            }
+        }
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        try
+        {
+            for (int i = _junctionsToCleanup.Count - 1; i >= 0; i--)
+            {
+                TryDeleteJunction(_junctionsToCleanup[i]);
+            }
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(_originalLanguage);
+            CleanupDirectory(_tempRoot);
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    private static string ResolveRealSignedBinaryPath()
+    {
+        string[] candidates =
+        [
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet", "dotnet.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "dotnet", "dotnet.exe"),
+            Environment.ProcessPath ?? string.Empty,
+        ];
+
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            string candidate = candidates[i];
+            if (!string.IsNullOrWhiteSpace(candidate)
+                && File.Exists(candidate)
+                && !string.IsNullOrEmpty(AuthenticodeVerifier.TryGetSignerThumbprint(candidate)))
+            {
+                return candidate;
+            }
+        }
+
+        string? dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT");
+        if (!string.IsNullOrWhiteSpace(dotnetRoot))
+        {
+            string envDotnet = Path.Combine(dotnetRoot, "dotnet.exe");
+            if (File.Exists(envDotnet) && !string.IsNullOrEmpty(AuthenticodeVerifier.TryGetSignerThumbprint(envDotnet)))
+            {
+                return envDotnet;
+            }
+        }
+
+        return candidates[0];
+    }
+
+    private static async Task<IpcResponse> SendSinglePipeRequestAsync(
+        string pipeName,
+        IpcRequest request,
+        CancellationToken cancellationToken)
+    {
+        await using var client = new NamedPipeClientStream(
+            ".",
+            pipeName,
+            PipeDirection.InOut,
+            PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Impersonation);
+
+        await client.ConnectAsync(5000, cancellationToken).ConfigureAwait(false);
+        await IpcFraming.SendAsync(
+            client,
+            request,
+            SandvisorIpcJsonContext.Default.IpcRequest,
+            cancellationToken).ConfigureAwait(false);
+
+        IpcResponse? response = await IpcFraming.ReceiveAsync(
+            client,
+            SandvisorIpcJsonContext.Default.IpcResponse,
+            cancellationToken).ConfigureAwait(false);
+
+        Assert.NotNull(response);
+        return response;
+    }
+
+    private static SandboxProfile CreateProfileRequest(string id, string name, string templateId)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        return new SandboxProfile(
+            Id: id,
+            Name: name,
+            TemplateId: templateId,
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: string.Empty,
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 2048),
+            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#0066CC",
+            PinnedOnHome: false,
+            CreatedAtUtc: now,
+            LastUsedAtUtc: now);
+    }
+
+    private static ActiveSandboxSession CreateSyntheticSession(
+        string sandboxId,
+        string name,
+        string templateId,
+        string vhdxPath,
+        string ownerSid,
+        string protectedPasswordBase64 = "",
+        bool isTemplateMaintenance = false,
+        string? maintenanceTemplateId = null)
+    {
+        var tunnel = new LoopbackHvSocketTunnel(
+            static _ => Task.FromResult<Stream>(new MemoryStream()),
+            authorizedUserSid: ownerSid);
+        _ = tunnel.Start();
+
+        return new ActiveSandboxSession(
+            sandboxId: sandboxId,
+            computeSystemId: Guid.NewGuid().ToString("D"),
+            runtimeVmId: Guid.Empty,
+            name: name,
+            templateId: templateId,
+            lifecycleMode: LifecycleMode.Persistent,
+            vhdxPath: vhdxPath,
+            vmgsPath: Path.ChangeExtension(vhdxPath, ".vmgs"),
+            systemHandle: new SafeHcsSystemHandle(),
+            rdpTunnel: tunnel,
+            networkEndpoint: null,
+            effectiveNetwork: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            borderAccentHex: "#0066CC",
+            guestUsername: SandvisorConstants.DefaultGuestUsername,
+            protectedPasswordBase64: protectedPasswordBase64,
+            ownerSid: ownerSid,
+            isTemplateMaintenance: isTemplateMaintenance,
+            maintenanceTemplateId: maintenanceTemplateId,
+            hasPlan9Device: false,
+            canSaveVmState: !isTemplateMaintenance,
+            initialProfileMounts: null,
+            initialExtraShares: null,
+            initialState: isTemplateMaintenance ? SandboxInstanceState.Maintenance : SandboxInstanceState.Running,
+            startedAtUtc: DateTimeOffset.UtcNow);
+    }
+
+    private static async Task<TestOrchestratorHarness> CreateOrchestratorHarnessAsync(
+        string dataRoot,
+        AdminSessionLeaseManager? leaseManager,
+        CancellationToken cancellationToken)
+    {
+        var configStore = new SandvisorConfigStore(dataRoot);
+        var vhdxManager = new VhdxManager();
+        var baseImageBuilder = new BaseImageBuilder(vhdxManager);
+        var hcsComputeManager = new HcsComputeManager();
+        var hcnNetworkManager = new HcnNetworkManager();
+        var warmStandbyPool = new WarmStandbyPool(configStore, hcsComputeManager, hcnNetworkManager, vhdxManager);
+
+        var orchestrator = new SandboxOrchestrator(
+            configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            vhdxManager,
+            baseImageBuilder,
+            warmStandbyPool,
+            templateProvisioningHook: static (_, _, reportStep, ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                reportStep("TemplateStep.StagingGuestDone", 60, null, true);
+                GuestEnvironmentLayout layout = GuestEnvironmentLayoutGenerator.Generate();
+                string protectedPwd = BaseImageBuilder.ProtectPassword($"SecPass!{Guid.NewGuid():N}"[..20]);
+                return Task.FromResult(new StagedTemplateGuestEnvironment(
+                    layout,
+                    SandvisorConstants.DefaultGuestUsername,
+                    protectedPwd));
+            },
+            logger: NullLogger<SandboxOrchestrator>.Instance,
+            ownsDependencies: true,
+            adminSessionLeaseManager: leaseManager);
+
+        await orchestrator.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        return new TestOrchestratorHarness(configStore, vhdxManager, hcsComputeManager, hcnNetworkManager, warmStandbyPool, orchestrator);
+    }
+
+    private static void CreateNtfsJunction(string junctionPath, string targetDirectory)
+    {
+        using Process? process = Process.Start(new ProcessStartInfo
+        {
+            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            Arguments = $"/c mklink /J \"{junctionPath}\" \"{targetDirectory}\"",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        });
+        Assert.NotNull(process);
+        process.WaitForExit(10_000);
+        Assert.Equal(0, process.ExitCode);
+    }
+
+    private static void TryDeleteJunction(string junctionPath)
+    {
+        try
+        {
+            if (Directory.Exists(junctionPath))
+            {
+                Directory.Delete(junctionPath, recursive: false);
+            }
+        }
+        catch (IOException)
+        {
+            // Best-effort cleanup.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort cleanup.
+        }
+    }
+
+    private static void CleanupDirectory(string directoryPath)
+    {
+        if (!Directory.Exists(directoryPath))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(directoryPath, "*", SearchOption.AllDirectories))
+            {
+                FileAttributes attributes = File.GetAttributes(file);
+                if ((attributes & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(file, attributes & ~FileAttributes.ReadOnly);
+                }
+            }
+
+            Directory.Delete(directoryPath, recursive: true);
+        }
+        catch (IOException)
+        {
+            // Best-effort cleanup.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort cleanup.
+        }
+    }
+
+    private sealed class TestDirectoryVolumeMount(string volumeRootPath) : IOfflineVolumeMount
+    {
+        public string VolumeRootPath { get; } = volumeRootPath;
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private sealed class TestOrchestratorHarness(
+        SandvisorConfigStore configStore,
+        VhdxManager vhdxManager,
+        HcsComputeManager hcsComputeManager,
+        HcnNetworkManager hcnNetworkManager,
+        WarmStandbyPool warmStandbyPool,
+        SandboxOrchestrator orchestrator) : IAsyncDisposable
+    {
+        public SandvisorConfigStore ConfigStore { get; } = configStore;
+
+        public VhdxManager VhdxManager { get; } = vhdxManager;
+
+        public HcsComputeManager HcsComputeManager { get; } = hcsComputeManager;
+
+        public HcnNetworkManager HcnNetworkManager { get; } = hcnNetworkManager;
+
+        public WarmStandbyPool WarmStandbyPool { get; } = warmStandbyPool;
+
+        public SandboxOrchestrator Orchestrator { get; } = orchestrator;
+
+        public async Task<BaseImageRecord> SeedBaseImageAsync(
+            string id,
+            string name,
+            string protectedPasswordBase64,
+            CancellationToken cancellationToken)
+        {
+            string baseVhdxPath = Path.Combine(ConfigStore.BaseImagesDirectory, $"{id}.vhdx");
+            VhdxManager.CreateDynamicBaseVhdx(baseVhdxPath, TestVhdxVirtualSizeBytes, TestVhdxBlockSizeBytes);
+
+            var baseImage = new BaseImageRecord(
+                Id: id,
+                Name: name,
+                EditionName: "Windows 11 Pro",
+                VhdxPath: baseVhdxPath,
+                VirtualSizeBytes: (long)TestVhdxVirtualSizeBytes,
+                FileSizeBytes: new FileInfo(baseVhdxPath).Length,
+                GuestUsername: string.Empty,
+                ProtectedPasswordBase64: protectedPasswordBase64,
+                CreatedAtUtc: DateTimeOffset.UtcNow,
+                GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion,
+                Architecture: "amd64",
+                ImageLanguage: "en-US");
+
+            await ConfigStore.UpsertBaseImageAsync(baseImage, cancellationToken).ConfigureAwait(false);
+            return baseImage;
+        }
+
+        public async Task<SoftwareTemplateRecord> CreateTemplateAsAdminAsync(
+            string name,
+            string baseImageId,
+            CallerIdentityInfo adminCaller,
+            CancellationToken cancellationToken)
+        {
+            IpcResponse startResp = await Orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.CreateTemplate,
+                    CreateTemplate: new CreateTemplateRequest(name, "Security test template", baseImageId)),
+                adminCaller,
+                cancellationToken).ConfigureAwait(false);
+            Assert.True(startResp.Success, startResp.ErrorMessage);
+            Assert.NotNull(startResp.TemplateBuildProgress);
+
+            string operationId = startResp.TemplateBuildProgress.OperationId;
+            DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(15);
+
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                IpcResponse progressResp = await Orchestrator.HandleRequestAsync(
+                    new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetTemplateBuildProgress),
+                    adminCaller,
+                    cancellationToken).ConfigureAwait(false);
+                Assert.True(progressResp.Success, progressResp.ErrorMessage);
+
+                if (progressResp.TemplateBuildProgress is { IsCompleted: true } progress
+                    && string.Equals(progress.OperationId, operationId, StringComparison.Ordinal))
+                {
+                    Assert.True(string.IsNullOrWhiteSpace(progress.ErrorMessage), progress.ErrorMessage);
+                    Assert.NotNull(progressResp.Template);
+                    return progressResp.Template;
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(20), cancellationToken).ConfigureAwait(false);
+            }
+
+            Assert.Fail($"Timed out waiting for template '{name}' build.");
+            throw new UnreachableException();
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            return Orchestrator.DisposeAsync();
+        }
+    }
+}

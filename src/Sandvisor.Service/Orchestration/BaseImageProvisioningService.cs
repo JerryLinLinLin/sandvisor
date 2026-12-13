@@ -1,5 +1,7 @@
 using System.Globalization;
 using Microsoft.Extensions.Logging;
+using Microsoft.Win32.SafeHandles;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
@@ -68,8 +70,11 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
     public async Task<IpcResponse> HandleInspectIsoAsync(
         string requestId,
         string? isoPath,
+        CallerIdentityInfo caller,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(caller);
+
         if (string.IsNullOrWhiteSpace(isoPath))
         {
             return new IpcResponse(
@@ -90,19 +95,56 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             }
         }
 
-        IReadOnlyList<IsoEditionInfo> editions = await _baseImageBuilder
-            .InspectIsoEditionsAsync(isoPath, cancellationToken)
-            .ConfigureAwait(false);
+        SafeFileHandle isoHandle;
+        string finalIsoPath;
+        try
+        {
+            (isoHandle, finalIsoPath) = PipeSecurityHelper.OpenPathHandleLockedForReadAsCaller(
+                caller,
+                isoPath,
+                isDirectory: false);
+        }
+        catch (FileNotFoundException)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.IsoNotFound", isoPath));
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.IsoNotFound", isoPath));
+        }
+        catch (Exception ex) when (ex is ArgumentException or UnauthorizedAccessException)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: ex.Message,
+                ErrorCode: IpcErrorCodes.AccessDenied);
+        }
 
-        LogIsoInspected(_logger, isoPath, editions.Count);
-        return new IpcResponse(requestId, Success: true, IsoEditions: editions);
+        using (isoHandle)
+        {
+            IReadOnlyList<IsoEditionInfo> editions = await _baseImageBuilder
+                .InspectIsoEditionsAsync(finalIsoPath, cancellationToken)
+                .ConfigureAwait(false);
+
+            LogIsoInspected(_logger, finalIsoPath, editions.Count);
+            return new IpcResponse(requestId, Success: true, IsoEditions: editions);
+        }
     }
 
     public Task<IpcResponse> HandleBuildBaseImageAsync(
         string requestId,
         BuildBaseImageRequest? buildRequest,
+        CallerIdentityInfo caller,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(caller);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -114,12 +156,12 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
                 ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload")));
         }
 
-        if (string.IsNullOrWhiteSpace(buildRequest.IsoPath) || !File.Exists(buildRequest.IsoPath))
+        if (string.IsNullOrWhiteSpace(buildRequest.IsoPath))
         {
             return Task.FromResult(new IpcResponse(
                 requestId,
                 Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.IsoNotFound", buildRequest.IsoPath ?? string.Empty)));
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.IsoNotFound", string.Empty)));
         }
 
         if (string.IsNullOrWhiteSpace(buildRequest.Name))
@@ -138,88 +180,126 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
                 ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload")));
         }
 
-        BuildBaseImageRequest effectiveRequest = buildRequest;
-        if (buildRequest.CreateDefaultTemplate)
+        SafeFileHandle isoHandle;
+        string finalIsoPath;
+        try
+        {
+            (isoHandle, finalIsoPath) = PipeSecurityHelper.OpenPathHandleLockedForReadAsCaller(
+                caller,
+                buildRequest.IsoPath,
+                isDirectory: false);
+        }
+        catch (FileNotFoundException)
+        {
+            return Task.FromResult(new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.IsoNotFound", buildRequest.IsoPath)));
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return Task.FromResult(new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.IsoNotFound", buildRequest.IsoPath)));
+        }
+        catch (Exception ex) when (ex is ArgumentException or UnauthorizedAccessException)
+        {
+            return Task.FromResult(new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: ex.Message,
+                ErrorCode: IpcErrorCodes.AccessDenied));
+        }
+
+        bool handoffToBackground = false;
+        try
         {
             string? resolvedGuestAgentPath = null;
-            if (!_templateProvisioningService.HasCustomProvisioningHook)
+            string? resolvedWinFspPath = null;
+            if (buildRequest.CreateDefaultTemplate)
             {
-                resolvedGuestAgentPath = TemplateProvisioningService.ResolveGuestAgentPath(
-                    buildRequest.GuestAgentBinaryPath);
-                if (string.IsNullOrWhiteSpace(resolvedGuestAgentPath) || !File.Exists(resolvedGuestAgentPath))
+                if (!_templateProvisioningService.HasCustomProvisioningHook)
+                {
+                    resolvedGuestAgentPath = TemplateProvisioningService.ResolveGuestAgentPath(requestedPath: null);
+                    if (string.IsNullOrWhiteSpace(resolvedGuestAgentPath) || !File.Exists(resolvedGuestAgentPath))
+                    {
+                        return Task.FromResult(new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: "Sandvisor.GuestAgent.exe was not found. Deploy Sandvisor.GuestAgent.exe alongside Sandvisor.Service.exe."));
+                    }
+                }
+
+                resolvedWinFspPath = _templateProvisioningService.ResolveExistingWinFspPath(requestedPath: null);
+            }
+
+            BuildBaseImageRequest effectiveRequest = buildRequest with { IsoPath = finalIsoPath };
+
+            string operationId = Guid.NewGuid().ToString("N");
+            var initialProgress = new BuildProgressInfo(
+                OperationId: operationId,
+                Stage: SandvisorLocalizer.Get("BuildStep.Preparing"),
+                PercentComplete: 0,
+                IsCompleted: false,
+                ErrorMessage: null,
+                StageKey: "BuildStep.Preparing",
+                StageArgs: null,
+                CompletedSteps: []);
+
+            lock (_buildStateLock)
+            {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+                if (_activeBuildTask is not null && !_activeBuildTask.IsCompleted)
                 {
                     return Task.FromResult(new IpcResponse(
                         requestId,
                         Success: false,
-                        ErrorMessage: "Sandvisor.GuestAgent.exe was not found. Deploy Sandvisor.GuestAgent.exe alongside Sandvisor.Service.exe or provide GuestAgentBinaryPath."));
+                        ErrorMessage: SandvisorLocalizer.Get("ServiceErr.IsoBuildAlreadyRunning"),
+                        BuildProgress: _latestBuildProgress));
                 }
+
+                if (effectiveRequest.CreateDefaultTemplate
+                    && !_templateProvisioningService.TryReserveInlineProvisioning(operationId))
+                {
+                    return Task.FromResult(new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Get("ServiceErr.TemplateBuildAlreadyRunning"),
+                        TemplateBuildProgress: _templateProvisioningService.GetLatestProgress()));
+                }
+
+                _activeBuildCts?.Dispose();
+                _activeBuildCts = CancellationTokenSource.CreateLinkedTokenSource(_orchestratorToken);
+                _latestBuildProgress = initialProgress;
+                _lastBuiltBaseImage = null;
+
+                CancellationToken buildToken = _activeBuildCts.Token;
+                _activeBuildTask = Task.Run(
+                    () => RunBuildBaseImageBackgroundAsync(
+                        operationId,
+                        effectiveRequest,
+                        isoHandle,
+                        resolvedGuestAgentPath,
+                        resolvedWinFspPath,
+                        buildToken),
+                    CancellationToken.None);
+                handoffToBackground = true;
             }
 
-            if (!string.IsNullOrWhiteSpace(buildRequest.WinFspMsiPath)
-                && !File.Exists(buildRequest.WinFspMsiPath))
-            {
-                return Task.FromResult(new IpcResponse(
-                    requestId,
-                    Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TargetNotFound", buildRequest.WinFspMsiPath)));
-            }
-
-            effectiveRequest = buildRequest with
-            {
-                GuestAgentBinaryPath = resolvedGuestAgentPath,
-                WinFspMsiPath = _templateProvisioningService.ResolveExistingWinFspPath(buildRequest.WinFspMsiPath),
-            };
+            return Task.FromResult(new IpcResponse(
+                RequestId: requestId,
+                Success: true,
+                BuildProgress: initialProgress));
         }
-
-        string operationId = Guid.NewGuid().ToString("N");
-        var initialProgress = new BuildProgressInfo(
-            OperationId: operationId,
-            Stage: SandvisorLocalizer.Get("BuildStep.Preparing"),
-            PercentComplete: 0,
-            IsCompleted: false,
-            ErrorMessage: null,
-            StageKey: "BuildStep.Preparing",
-            StageArgs: null,
-            CompletedSteps: []);
-
-        lock (_buildStateLock)
+        finally
         {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-            if (_activeBuildTask is not null && !_activeBuildTask.IsCompleted)
+            if (!handoffToBackground)
             {
-                return Task.FromResult(new IpcResponse(
-                    requestId,
-                    Success: false,
-                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.IsoBuildAlreadyRunning"),
-                    BuildProgress: _latestBuildProgress));
+                isoHandle.Dispose();
             }
-
-            if (effectiveRequest.CreateDefaultTemplate
-                && !_templateProvisioningService.TryReserveInlineProvisioning(operationId))
-            {
-                return Task.FromResult(new IpcResponse(
-                    requestId,
-                    Success: false,
-                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.TemplateBuildAlreadyRunning"),
-                    TemplateBuildProgress: _templateProvisioningService.GetLatestProgress()));
-            }
-
-            _activeBuildCts?.Dispose();
-            _activeBuildCts = CancellationTokenSource.CreateLinkedTokenSource(_orchestratorToken);
-            _latestBuildProgress = initialProgress;
-            _lastBuiltBaseImage = null;
-
-            CancellationToken buildToken = _activeBuildCts.Token;
-            _activeBuildTask = Task.Run(
-                () => RunBuildBaseImageBackgroundAsync(operationId, effectiveRequest, buildToken),
-                CancellationToken.None);
         }
-
-        return Task.FromResult(new IpcResponse(
-            RequestId: requestId,
-            Success: true,
-            BuildProgress: initialProgress));
     }
 
     public async Task<IpcResponse> HandleGetBuildProgressAsync(
@@ -304,8 +384,12 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
     private async Task RunBuildBaseImageBackgroundAsync(
         string operationId,
         BuildBaseImageRequest buildRequest,
+        SafeFileHandle lockedIsoHandle,
+        string? resolvedGuestAgentPath,
+        string? resolvedWinFspPath,
         CancellationToken cancellationToken)
     {
+        using SafeFileHandle isoHandle = lockedIsoHandle;
         string shortId = operationId[..12];
         string outputVhdxPath = Path.Combine(_configStore.BaseImagesDirectory, $"base-{shortId}.vhdx");
         string workDir = Path.Combine(_configStore.CacheDirectory, $"build-{shortId}");
@@ -484,8 +568,8 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
                 SoftwareTemplateRecord defaultTemplate = await _templateProvisioningService
                     .ProvisionTemplateInlineAsync(
                         baseImage,
-                        buildRequest.GuestAgentBinaryPath,
-                        buildRequest.WinFspMsiPath,
+                        resolvedGuestAgentPath,
+                        resolvedWinFspPath,
                         (stageKey, templatePercent, stageArgs, isDone) =>
                         {
                             if (isDone)

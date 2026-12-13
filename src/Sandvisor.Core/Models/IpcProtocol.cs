@@ -24,6 +24,7 @@ public static class SandvisorConstants
     public static readonly Guid Plan9ServiceId = new("0000C351-FACB-11E6-BD58-64006A7986D3");
 
     public const string DefaultDataRoot = @"C:\ProgramData\Sandvisor";
+    public const string InstallOwnerSidFileName = "install-owner.sid";
     public const string DefaultGuestUsername = "admin";
     public const string WinFspDownloadUrl = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi";
     public const string WinFspInstallerFileName = "winfsp-2.2.26323.msi";
@@ -84,6 +85,15 @@ public static class IpcCommandNames
     public const string RunOfflineDiskScan = "RunOfflineDiskScan";
     public const string ExtractArtifacts = "ExtractArtifacts";
     public const string DumpProcessMemory = "DumpProcessMemory";
+    public const string GrantAdminSession = "GrantAdminSession";
+    public const string RevokeAdminSession = "RevokeAdminSession";
+}
+
+public static class IpcErrorCodes
+{
+    public const string ElevationRequired = "ElevationRequired";
+    public const string UnauthorizedClient = "UnauthorizedClient";
+    public const string AccessDenied = "AccessDenied";
 }
 
 public static class GuestControlCommands
@@ -129,7 +139,8 @@ public sealed record IpcRequest(
     long? AfterSequence = null,
     ExtractArtifactsRequest? ExtractArtifacts = null,
     DumpProcessMemoryRequest? DumpProcessMemory = null,
-    TelemetryPageQueryRequest? TelemetryPageQuery = null);
+    TelemetryPageQueryRequest? TelemetryPageQuery = null,
+    int? TargetProcessId = null);
 
 public sealed record LaunchSandboxRequest(
     string? TargetPath,
@@ -146,8 +157,6 @@ public sealed record BuildBaseImageRequest(
     string IsoPath,
     int ImageIndex,
     string Name,
-    string? GuestAgentBinaryPath = null,
-    string? WinFspMsiPath = null,
     bool CreateDefaultTemplate = false);
 
 public sealed record CreateTemplateRequest(
@@ -188,7 +197,10 @@ public sealed record IpcResponse(
     string? MemoryDumpPath = null,
     string? ActiveLaunchPhase = null,
     TelemetrySummaryResponse? TelemetrySummary = null,
-    TelemetryPageResponse? TelemetryPage = null);
+    TelemetryPageResponse? TelemetryPage = null,
+    string? ErrorCode = null,
+    bool HasAdminAccess = false,
+    bool HasOtherUsersResources = false);
 
 public sealed record BuildProgressInfo(
     string OperationId,

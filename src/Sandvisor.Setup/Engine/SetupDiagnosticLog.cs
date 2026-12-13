@@ -1,12 +1,15 @@
 using System.Globalization;
 using System.Text;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Models;
 
 namespace Sandvisor.Setup.Engine;
 
 /// <summary>
 /// Self-contained rolling diagnostic log for <c>Sandvisor.Setup</c>.
-/// Writes strictly under <c>C:\ProgramData\Sandvisor\logs\setup.log</c> (2 MB cap)
-/// and closes handles immediately after each write so uninstall data-purge never hits file locks.
+/// Writes strictly under <c>C:\ProgramData\Sandvisor\logs\setup.log</c> (2 MB cap),
+/// refuses to follow reparse points/junctions, and closes handles immediately after
+/// each write so uninstall data-purge never hits file locks.
 /// </summary>
 internal static class SetupDiagnosticLog
 {
@@ -17,7 +20,8 @@ internal static class SetupDiagnosticLog
 
     private static readonly Lock s_writeLock = new();
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
-    private static readonly string s_logsDirectory = Path.Combine(InstallerEngine.DefaultDataRoot, LogsDirectoryName);
+    private static readonly string s_dataRoot = SandvisorConstants.DefaultDataRoot;
+    private static readonly string s_logsDirectory = Path.Combine(s_dataRoot, LogsDirectoryName);
     private static readonly string s_activeLogPath = Path.Combine(s_logsDirectory, $"{FilePrefix}.log");
 
     public static void Info(string message)
@@ -49,8 +53,34 @@ internal static class SetupDiagnosticLog
         {
             try
             {
+                if (!IsLogPathSafeLocked())
+                {
+                    return;
+                }
+
+                if (!Directory.Exists(s_dataRoot)
+                    && PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+                {
+                    _ = DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
+                        s_dataRoot,
+                        quarantineUntrustedExisting: false,
+                        takeOwnershipIfExistingRealDirectory: false);
+                }
+
                 Directory.CreateDirectory(s_logsDirectory);
+
+                if (DirectoryAclHelper.IsDirectoryReparsePoint(s_logsDirectory)
+                    || IsFileReparsePoint(s_activeLogPath))
+                {
+                    return;
+                }
+
                 RotateIfNeededLocked(entryBytes.Length);
+
+                if (IsFileReparsePoint(s_activeLogPath))
+                {
+                    return;
+                }
 
                 using var stream = new FileStream(
                     s_activeLogPath,
@@ -66,6 +96,42 @@ internal static class SetupDiagnosticLog
             {
                 // Swallow I/O errors cleanly when running unprivileged or before ProgramData\Sandvisor exists.
             }
+        }
+    }
+
+    private static bool IsLogPathSafeLocked()
+    {
+        if (DirectoryAclHelper.IsDirectoryReparsePoint(s_dataRoot)
+            || DirectoryAclHelper.IsDirectoryReparsePoint(s_logsDirectory)
+            || IsFileReparsePoint(s_activeLogPath))
+        {
+            return false;
+        }
+
+        if (Directory.Exists(s_dataRoot)
+            && PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
+            && !DirectoryAclHelper.IsOwnedByAdminOrSystem(s_dataRoot))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsFileReparsePoint(string path)
+    {
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true;
         }
     }
 

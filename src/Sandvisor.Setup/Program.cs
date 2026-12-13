@@ -1,5 +1,6 @@
 using System.Globalization;
 using Avalonia;
+using Sandvisor.Core.Interop;
 using Sandvisor.Setup.Engine;
 using Sandvisor.Setup.Interop;
 
@@ -10,6 +11,8 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        ProcessHardening.HardenDllSearchOrder();
+
         SetupOptions options;
         try
         {
@@ -58,7 +61,7 @@ public static class Program
             }
 
             // Self-removing uninstall handoff: when invoked with --uninstall from inside InstallDir,
-            // copy to %TEMP%\Sandvisor-Uninstall-{guid}\ and relaunch so InstallDir can be deleted completely.
+            // copy to a secure random admin-only temp directory and relaunch so InstallDir can be deleted completely.
             if (options.Uninstall && !options.IsUninstallWorker)
             {
                 InstalledVersionInfo existing = InstallerEngine.DetectExistingInstallation();
@@ -116,6 +119,7 @@ public static class Program
         }
         finally
         {
+            RuntimeBootstrap.CleanupRuntimeDirectory();
             AppDomain.CurrentDomain.UnhandledException -= unhandledExceptionHandler;
             TaskScheduler.UnobservedTaskException -= unobservedTaskHandler;
         }

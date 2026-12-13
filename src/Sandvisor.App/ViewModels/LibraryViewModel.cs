@@ -886,6 +886,13 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
         if (!response.Success)
         {
+            if (IsElevationRequired(response))
+            {
+                AppDiagnostics.Info("Library", $"CreateTemplate elevation prompt was cancelled for '{name}'.");
+                ShowToast(Loc.Instance.LibraryTabTemplates, Loc.Instance.CommonElevationCancelled);
+                return;
+            }
+
             AppDiagnostics.Warning("Library", $"CreateTemplate failed for '{name}': {response.ErrorMessage}");
             _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
             return;
@@ -951,8 +958,15 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
-                AppDiagnostics.Warning("Library", $"CancelTemplateBuild failed for op='{operationId}': {response.ErrorMessage}");
                 IsCancelingTemplateBuild = false;
+                if (IsElevationRequired(response))
+                {
+                    AppDiagnostics.Info("Library", $"CancelTemplateBuild elevation prompt was cancelled for op='{operationId}'.");
+                    ShowToast(Loc.Instance.LibraryTabTemplates, Loc.Instance.CommonElevationCancelled);
+                    return;
+                }
+
+                AppDiagnostics.Warning("Library", $"CancelTemplateBuild failed for op='{operationId}': {response.ErrorMessage}");
                 ShowToast(
                     Loc.Instance.LibraryTabTemplates,
                     response.ErrorMessage ?? Loc.Instance.CommonError,
@@ -1011,6 +1025,13 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                if (IsElevationRequired(response))
+                {
+                    AppDiagnostics.Info("Library", $"StartTemplateMaintenance elevation prompt was cancelled for '{template.Id}'.");
+                    ShowToast(template.Name, Loc.Instance.CommonElevationCancelled);
+                    return;
+                }
+
                 AppDiagnostics.Warning("Library", $"StartTemplateMaintenance failed for '{template.Id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
@@ -1064,6 +1085,13 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                if (IsElevationRequired(response))
+                {
+                    AppDiagnostics.Info("Library", $"CloneTemplate elevation prompt was cancelled for '{template.Id}'.");
+                    ShowToast(template.Name, Loc.Instance.CommonElevationCancelled);
+                    return;
+                }
+
                 AppDiagnostics.Warning("Library", $"CloneTemplate failed for '{template.Id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
@@ -1097,6 +1125,16 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
         if (!response.Success)
         {
+            if (IsElevationRequired(response))
+            {
+                AppDiagnostics.Info("Library", $"SealTemplate elevation prompt was cancelled for '{templateId}'.");
+                string cancelledTitle = string.IsNullOrWhiteSpace(fallbackName)
+                    ? Loc.Instance.LibraryTabTemplates
+                    : fallbackName;
+                ShowToast(cancelledTitle, Loc.Instance.CommonElevationCancelled);
+                return;
+            }
+
             AppDiagnostics.Warning("Library", $"SealTemplate failed for '{templateId}': {response.ErrorMessage}");
             _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
             return;
@@ -1127,6 +1165,13 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                if (IsElevationRequired(response))
+                {
+                    AppDiagnostics.Info("Library", $"SealTemplate elevation prompt was cancelled for '{template.Id}'.");
+                    ShowToast(template.Name, Loc.Instance.CommonElevationCancelled);
+                    return;
+                }
+
                 AppDiagnostics.Warning("Library", $"SealTemplate failed for '{template.Id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
@@ -1216,6 +1261,13 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                if (IsElevationRequired(response))
+                {
+                    AppDiagnostics.Info("Library", $"InspectIso elevation prompt was cancelled for '{path}'.");
+                    ShowToast(Loc.Instance.LibraryTabBaseImages, Loc.Instance.CommonElevationCancelled);
+                    return;
+                }
+
                 AppDiagnostics.Warning("Library", $"InspectIso failed for '{path}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
@@ -1296,10 +1348,17 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
         if (!response.Success)
         {
-            AppDiagnostics.Warning("Library", $"BuildBaseImage failed for '{name}': {response.ErrorMessage}");
             IsBuilding = false;
             BuildProgressStage = string.Empty;
             ActivityStatusChanged?.Invoke();
+            if (IsElevationRequired(response))
+            {
+                AppDiagnostics.Info("Library", $"BuildBaseImage elevation prompt was cancelled for '{name}'.");
+                ShowToast(Loc.Instance.LibraryTabBaseImages, Loc.Instance.CommonElevationCancelled);
+                return;
+            }
+
+            AppDiagnostics.Warning("Library", $"BuildBaseImage failed for '{name}': {response.ErrorMessage}");
             _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
             return;
         }
@@ -1403,6 +1462,13 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                if (IsElevationRequired(response))
+                {
+                    AppDiagnostics.Info("Library", $"DeleteTemplate elevation prompt was cancelled for '{template.Id}'.");
+                    ShowToast(template.Name, Loc.Instance.CommonElevationCancelled);
+                    return;
+                }
+
                 AppDiagnostics.Warning("Library", $"DeleteTemplate failed for '{template.Id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
@@ -1432,6 +1498,13 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                if (IsElevationRequired(response))
+                {
+                    AppDiagnostics.Info("Library", $"DeleteBaseImage elevation prompt was cancelled for '{image.Id}'.");
+                    ShowToast(image.Name, Loc.Instance.CommonElevationCancelled);
+                    return;
+                }
+
                 AppDiagnostics.Warning("Library", $"DeleteBaseImage failed for '{image.Id}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
@@ -1761,6 +1834,11 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     private void ShowToast(string title, string body, ToastSeverity severity = ToastSeverity.Info)
     {
         _showToast(title, body, severity);
+    }
+
+    private static bool IsElevationRequired(IpcResponse response)
+    {
+        return string.Equals(response.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase);
     }
 
     private int FindBaseImageIndex(string id)

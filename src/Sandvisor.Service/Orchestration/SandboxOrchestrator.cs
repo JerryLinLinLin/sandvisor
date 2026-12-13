@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
@@ -36,6 +37,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly WarmStandbyPool _warmStandbyPool;
     private readonly GuestControlClient _guestControlClient;
     private readonly ActivityLogStore _activityLog = new();
+    private readonly AdminSessionLeaseManager _adminLeases;
     private readonly TemplateProvisioningService _templateProvisioningService;
     private readonly BaseImageProvisioningService _provisioningService;
     private readonly SandboxRuntimeCoordinator _runtimeCoordinator;
@@ -71,7 +73,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             logger,
             ownsDependencies,
             onDebugLogLevelChanged,
-            templateProvisioningHook: null)
+            templateProvisioningHook: null,
+            adminSessionLeaseManager: null)
     {
     }
 
@@ -82,10 +85,11 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         VhdxManager vhdxManager,
         BaseImageBuilder baseImageBuilder,
         WarmStandbyPool warmStandbyPool,
-        TemplateProvisioningHook templateProvisioningHook,
+        TemplateProvisioningHook? templateProvisioningHook,
         ILogger<SandboxOrchestrator>? logger = null,
         bool ownsDependencies = false,
-        Action<bool>? onDebugLogLevelChanged = null)
+        Action<bool>? onDebugLogLevelChanged = null,
+        AdminSessionLeaseManager? adminSessionLeaseManager = null)
         : this(
             configStore,
             hcsComputeManager,
@@ -96,7 +100,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             logger,
             ownsDependencies,
             onDebugLogLevelChanged,
-            templateProvisioningHook ?? throw new ArgumentNullException(nameof(templateProvisioningHook)))
+            templateProvisioningHook,
+            adminSessionLeaseManager)
     {
     }
 
@@ -110,7 +115,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         ILogger<SandboxOrchestrator>? logger,
         bool ownsDependencies,
         Action<bool>? onDebugLogLevelChanged,
-        TemplateProvisioningHook? templateProvisioningHook)
+        TemplateProvisioningHook? templateProvisioningHook,
+        AdminSessionLeaseManager? adminSessionLeaseManager)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(hcsComputeManager);
@@ -127,6 +133,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _logger = logger ?? NullLogger<SandboxOrchestrator>.Instance;
         _onDebugLogLevelChanged = onDebugLogLevelChanged;
         _ownsDependencies = ownsDependencies;
+        _adminLeases = adminSessionLeaseManager ?? new AdminSessionLeaseManager();
 
         _guestControlClient = new GuestControlClient(_logger);
         _warmStandbyPool.AttachActivityLog(_activityLog);
@@ -158,7 +165,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _warmStandbyPool,
             _guestControlClient,
             _logger,
-            activityLog: _activityLog);
+            activityLog: _activityLog,
+            isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false));
         _storageCoordinator = new SandboxStorageCoordinator(
             _configStore,
             _vhdxManager,
@@ -169,14 +177,16 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _runtimeCoordinator,
             _templateProvisioningService,
             _activityLog,
-            _logger);
+            _logger,
+            isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false));
         _telemetryCoordinator = new SandboxTelemetryCoordinator(
             _configStore,
             _guestControlClient,
             _runtimeCoordinator,
             new VhdxOfflineDiffer(),
             _activityLog,
-            logger: _logger);
+            logger: _logger,
+            isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false));
         _runtimeCoordinator.AttachTelemetryPoller(_telemetryCoordinator.PollRunningSessionAsync);
         _runtimeCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
         _runtimeCoordinator.AttachTelemetrySessionLifecycleHooks(
@@ -189,11 +199,19 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
 
     internal SandboxTelemetryCoordinator TelemetryCoordinator => _telemetryCoordinator;
 
+    internal AdminSessionLeaseManager AdminLeases => _adminLeases;
+
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
+        _ = DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
+            _configStore.DataRootPath,
+            quarantineUntrustedExisting: false,
+            takeOwnershipIfExistingRealDirectory: false);
         _configStore.EnsureDirectoryStructure();
+        await TryBackfillInstallOwnerSidAsync(cancellationToken).ConfigureAwait(false);
+
         SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
         SandvisorLocalizer.SetLanguage(state.Settings.UiLanguage);
         bool isDebug = DiagnosticLogPaths.IsDebugLogLevel(state.Settings.LogLevel);
@@ -262,34 +280,61 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         using IDisposable langScope = SandvisorLocalizer.BeginScope(request.ClientLanguage);
         try
         {
-            return command.ToUpperInvariant() switch
+            string normalizedCommand = command.ToUpperInvariant();
+            if (string.Equals(normalizedCommand, "GRANTADMINSESSION", StringComparison.Ordinal))
+            {
+                return await HandleGrantAdminSessionAsync(
+                    requestId,
+                    caller,
+                    request.TargetProcessId,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            if (string.Equals(normalizedCommand, "REVOKEADMINSESSION", StringComparison.Ordinal))
+            {
+                return HandleRevokeAdminSession(requestId, caller, request.TargetProcessId);
+            }
+
+            bool isPassivePollCommand = IsPassiveReadOnlyCommand(request.Command);
+            bool isAdmin = _adminLeases.IsEffectiveAdmin(caller, touchLease: !isPassivePollCommand);
+
+            IpcResponse response = normalizedCommand switch
             {
                 "GETSTATUS" or "GETSTATE" =>
-                    await HandleGetStatusAsync(requestId, cancellationToken).ConfigureAwait(false),
+                    await HandleGetStatusAsync(requestId, caller, isAdmin, cancellationToken).ConfigureAwait(false),
                 "UPDATESETTINGS" =>
-                    await HandleUpdateSettingsAsync(requestId, request.Settings, cancellationToken).ConfigureAwait(false),
-                "INSPECTISO" =>
-                    await _provisioningService.HandleInspectIsoAsync(requestId, request.Path, cancellationToken).ConfigureAwait(false),
-                "BUILDBASEIMAGE" =>
-                    await _provisioningService.HandleBuildBaseImageAsync(requestId, request.BuildBaseImage, cancellationToken).ConfigureAwait(false),
+                    await HandleUpdateSettingsAsync(requestId, request.Settings, isAdmin, cancellationToken).ConfigureAwait(false),
+                "INSPECTISO" => isAdmin
+                    ? await _provisioningService.HandleInspectIsoAsync(requestId, request.Path, caller, cancellationToken).ConfigureAwait(false)
+                    : ElevationRequiredResponse(requestId),
+                "BUILDBASEIMAGE" => isAdmin
+                    ? await _provisioningService.HandleBuildBaseImageAsync(requestId, request.BuildBaseImage, caller, cancellationToken).ConfigureAwait(false)
+                    : ElevationRequiredResponse(requestId),
                 "GETBUILDPROGRESS" =>
                     await _provisioningService.HandleGetBuildProgressAsync(requestId, cancellationToken).ConfigureAwait(false),
-                "DELETEBASEIMAGE" =>
-                    await _storageCoordinator.HandleDeleteBaseImageAsync(requestId, request.BaseImageId, cancellationToken).ConfigureAwait(false),
-                "CREATETEMPLATE" =>
-                    await _templateProvisioningService.HandleCreateTemplateAsync(requestId, request.CreateTemplate, cancellationToken).ConfigureAwait(false),
+                "DELETEBASEIMAGE" => isAdmin
+                    ? await _storageCoordinator.HandleDeleteBaseImageAsync(requestId, request.BaseImageId, cancellationToken).ConfigureAwait(false)
+                    : ElevationRequiredResponse(requestId),
+                "CREATETEMPLATE" => isAdmin
+                    ? await _templateProvisioningService.HandleCreateTemplateAsync(requestId, request.CreateTemplate, cancellationToken).ConfigureAwait(false)
+                    : ElevationRequiredResponse(requestId),
                 "GETTEMPLATEBUILDPROGRESS" =>
                     await _templateProvisioningService.HandleGetTemplateBuildProgressAsync(requestId, cancellationToken).ConfigureAwait(false),
-                "CANCELTEMPLATEBUILD" =>
-                    await _templateProvisioningService.HandleCancelTemplateBuildAsync(requestId, cancellationToken).ConfigureAwait(false),
-                "CLONETEMPLATE" =>
-                    await _storageCoordinator.HandleCloneTemplateAsync(requestId, request.TemplateId, request.Name, cancellationToken).ConfigureAwait(false),
-                "STARTTEMPLATEMAINTENANCE" =>
-                    await _runtimeCoordinator.HandleStartTemplateMaintenanceAsync(requestId, request.TemplateId, request.Path, caller, cancellationToken).ConfigureAwait(false),
-                "SEALTEMPLATE" =>
-                    await _storageCoordinator.HandleSealTemplateAsync(requestId, request.TemplateId, caller, cancellationToken).ConfigureAwait(false),
-                "DELETETEMPLATE" =>
-                    await _storageCoordinator.HandleDeleteTemplateAsync(requestId, request.TemplateId, caller, cancellationToken).ConfigureAwait(false),
+                "CANCELTEMPLATEBUILD" => isAdmin
+                    ? await _templateProvisioningService.HandleCancelTemplateBuildAsync(requestId, cancellationToken).ConfigureAwait(false)
+                    : ElevationRequiredResponse(requestId),
+                "CLONETEMPLATE" => isAdmin
+                    ? await _storageCoordinator.HandleCloneTemplateAsync(requestId, request.TemplateId, request.Name, cancellationToken).ConfigureAwait(false)
+                    : ElevationRequiredResponse(requestId),
+                "STARTTEMPLATEMAINTENANCE" => isAdmin
+                    ? await _runtimeCoordinator.HandleStartTemplateMaintenanceAsync(requestId, request.TemplateId, request.Path, caller, cancellationToken).ConfigureAwait(false)
+                    : ElevationRequiredResponse(requestId),
+                "SEALTEMPLATE" => isAdmin
+                    ? await _storageCoordinator.HandleSealTemplateAsync(requestId, request.TemplateId, caller, cancellationToken).ConfigureAwait(false)
+                    : ElevationRequiredResponse(requestId),
+                "DELETETEMPLATE" => isAdmin
+                    ? await _storageCoordinator.HandleDeleteTemplateAsync(requestId, request.TemplateId, caller, cancellationToken).ConfigureAwait(false)
+                    : ElevationRequiredResponse(requestId),
                 "UPSERTSANDBOX" =>
                     await _storageCoordinator.HandleUpsertSandboxAsync(requestId, request.Profile, caller, cancellationToken).ConfigureAwait(false),
                 "DELETESANDBOX" =>
@@ -303,13 +348,13 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 "SAVESANDBOXSTATE" =>
                     await _runtimeCoordinator.HandleSaveSandboxStateAsync(requestId, request.SandboxId, caller, cancellationToken).ConfigureAwait(false),
                 "CREATESNAPSHOT" =>
-                    await _storageCoordinator.HandleCreateSnapshotAsync(requestId, request.SandboxId, request.Name, cancellationToken).ConfigureAwait(false),
+                    await _storageCoordinator.HandleCreateSnapshotAsync(requestId, request.SandboxId, request.Name, caller, cancellationToken).ConfigureAwait(false),
                 "ROLLBACKSNAPSHOT" =>
-                    await _storageCoordinator.HandleRollbackSnapshotAsync(requestId, request.SandboxId, request.SnapshotId, cancellationToken).ConfigureAwait(false),
+                    await _storageCoordinator.HandleRollbackSnapshotAsync(requestId, request.SandboxId, request.SnapshotId, caller, cancellationToken).ConfigureAwait(false),
                 "DELETESNAPSHOT" =>
-                    await _storageCoordinator.HandleDeleteSnapshotAsync(requestId, request.SandboxId, request.SnapshotId, cancellationToken).ConfigureAwait(false),
+                    await _storageCoordinator.HandleDeleteSnapshotAsync(requestId, request.SandboxId, request.SnapshotId, caller, cancellationToken).ConfigureAwait(false),
                 "COMPACTSANDBOXDISK" =>
-                    await _storageCoordinator.HandleCompactSandboxDiskAsync(requestId, request.SandboxId, cancellationToken).ConfigureAwait(false),
+                    await _storageCoordinator.HandleCompactSandboxDiskAsync(requestId, request.SandboxId, caller, cancellationToken).ConfigureAwait(false),
                 "UPDATENETWORKACL" =>
                     await _storageCoordinator.HandleUpdateNetworkAclAsync(requestId, request.UpdateNetworkAcl, caller, cancellationToken).ConfigureAwait(false),
                 "ENUMERATEHOSTADAPTERS" =>
@@ -320,11 +365,15 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     new IpcResponse(
                         RequestId: requestId,
                         Success: true,
-                        ActivityEntries: _activityLog.GetSnapshot(request.AfterActivityId)),
-                "CLEARACTIVITYLOG" =>
-                    HandleClearActivityLog(requestId),
-                "EXPORTDIAGNOSTICS" =>
-                    await HandleExportDiagnosticsAsync(requestId, request.Path, cancellationToken).ConfigureAwait(false),
+                        ActivityEntries: _activityLog.GetSnapshot(
+                            request.AfterActivityId,
+                            filterCallerSid: isAdmin ? null : caller.Sid)),
+                "CLEARACTIVITYLOG" => isAdmin
+                    ? HandleClearActivityLog(requestId)
+                    : ElevationRequiredResponse(requestId),
+                "EXPORTDIAGNOSTICS" => isAdmin
+                    ? await HandleExportDiagnosticsAsync(requestId, request.Path, caller, cancellationToken).ConfigureAwait(false)
+                    : ElevationRequiredResponse(requestId),
                 "GETSANDBOXTELEMETRY" =>
                     await _telemetryCoordinator.HandleGetSandboxTelemetryAsync(requestId, request.SandboxId, request.AfterSequence, caller, cancellationToken).ConfigureAwait(false),
                 "GETSANDBOXTELEMETRYSUMMARY" =>
@@ -332,7 +381,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 "QUERYSANDBOXTELEMETRYPAGE" =>
                     await _telemetryCoordinator.HandleQuerySandboxTelemetryPageAsync(requestId, request.TelemetryPageQuery, caller, cancellationToken).ConfigureAwait(false),
                 "RUNOFFLINEDISKSCAN" =>
-                    await _telemetryCoordinator.HandleRunOfflineDiskScanAsync(requestId, request.SandboxId, cancellationToken).ConfigureAwait(false),
+                    await _telemetryCoordinator.HandleRunOfflineDiskScanAsync(requestId, request.SandboxId, caller, cancellationToken).ConfigureAwait(false),
                 "EXTRACTARTIFACTS" =>
                     await _telemetryCoordinator.HandleExtractArtifactsAsync(requestId, request.ExtractArtifacts, caller, cancellationToken).ConfigureAwait(false),
                 "DUMPPROCESSMEMORY" =>
@@ -342,10 +391,21 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     Success: false,
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.UnsupportedCommand", request.Command ?? string.Empty)),
             };
+
+            return SanitizeResponseForCaller(response, caller, isAdmin);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            LogRequestFailed(_logger, command, requestId, ex);
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: ex.Message,
+                ErrorCode: IpcErrorCodes.AccessDenied);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -357,7 +417,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 ex.Message,
                 titleKey: "Activity.CommandFailed",
                 titleArgs: [command],
-                diagnosticTrace: $"cmd={command}\nrequestId={requestId}\nerror={ex.GetType().Name}: {ex.Message}");
+                diagnosticTrace: $"cmd={command}\nrequestId={requestId}\nerror={ex.GetType().Name}: {ex.Message}",
+                ownerSid: caller.Sid);
             return new IpcResponse(requestId, Success: false, ErrorMessage: ex.Message);
         }
     }
@@ -422,6 +483,79 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             CancellationToken.None);
     }
 
+    private async Task<IpcResponse> HandleGrantAdminSessionAsync(
+        string requestId,
+        CallerIdentityInfo caller,
+        int? targetProcessId,
+        CancellationToken cancellationToken)
+    {
+        AdminLeaseGrantResult result = _adminLeases.GrantLease(caller, targetProcessId ?? 0);
+        if (!result.Success)
+        {
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: false,
+                ErrorMessage: result.ErrorMessage ?? SandvisorLocalizer.Get("ServiceErr.AccessDenied"),
+                ErrorCode: result.ErrorCode ?? IpcErrorCodes.AccessDenied);
+        }
+
+        if (!string.IsNullOrWhiteSpace(result.TargetUserSid))
+        {
+            await TryBackfillLegacySandboxesOnLeaseGrantAsync(result.TargetUserSid, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            HasAdminAccess: true);
+    }
+
+    private async Task TryBackfillLegacySandboxesOnLeaseGrantAsync(
+        string targetUserSid,
+        CancellationToken cancellationToken)
+    {
+        SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+        bool hasUnownedSandbox = false;
+        for (int i = 0; i < state.Sandboxes.Count; i++)
+        {
+            if (string.IsNullOrWhiteSpace(state.Sandboxes[i].OwnerSid))
+            {
+                hasUnownedSandbox = true;
+                break;
+            }
+        }
+
+        if (!hasUnownedSandbox)
+        {
+            return;
+        }
+
+        int backfilledCount = await _configStore
+            .BackfillMissingSandboxOwnersAsync(targetUserSid, cancellationToken)
+            .ConfigureAwait(false);
+        if (backfilledCount > 0)
+        {
+            LogInstallOwnerBackfilled(_logger, targetUserSid, backfilledCount);
+        }
+    }
+
+    private IpcResponse HandleRevokeAdminSession(
+        string requestId,
+        CallerIdentityInfo caller,
+        int? targetProcessId)
+    {
+        if (!_adminLeases.RevokeLease(caller, targetProcessId))
+        {
+            return ElevationRequiredResponse(requestId);
+        }
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            HasAdminAccess: _adminLeases.IsEffectiveAdmin(caller, touchLease: false));
+    }
+
     private IpcResponse HandleClearActivityLog(string requestId)
     {
         _activityLog.ClearCompleted();
@@ -431,10 +565,32 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             ActivityEntries: _activityLog.GetSnapshot());
     }
 
-    private async Task<IpcResponse> HandleGetStatusAsync(string requestId, CancellationToken cancellationToken)
+    private async Task<IpcResponse> HandleGetStatusAsync(
+        string requestId,
+        CallerIdentityInfo caller,
+        bool isAdmin,
+        CancellationToken cancellationToken)
     {
         SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-        IReadOnlyList<RunningSandboxInfo> running = _runtimeCoordinator.GetRunningSandboxesSnapshot();
+        IReadOnlyList<RunningSandboxInfo> running = _runtimeCoordinator.GetRunningSandboxesSnapshotForCaller(
+            caller,
+            isAdmin,
+            out bool hasOtherUsersRunning);
+
+        bool hasOtherUsersPersisted = false;
+        if (!isAdmin)
+        {
+            for (int i = 0; i < state.Sandboxes.Count; i++)
+            {
+                if (!HostEnvironmentService.IsOwnedByCaller(state.Sandboxes[i].OwnerSid, caller.Sid))
+                {
+                    hasOtherUsersPersisted = true;
+                    break;
+                }
+            }
+        }
+
+        bool hasOtherUsersResources = !isAdmin && (hasOtherUsersPersisted || hasOtherUsersRunning);
         WarmStandbyStatus standby = await _warmStandbyPool.GetStatusAsync(cancellationToken).ConfigureAwait(false);
         IReadOnlyList<HostGpuDeviceInfo> hostGpus = GetCachedHostGpus();
         BuildProgressInfo? buildProgress = _provisioningService.GetLatestProgress();
@@ -449,7 +605,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             HostGpus: hostGpus,
             BuildProgress: buildProgress,
             TemplateBuildProgress: templateBuildProgress,
-            ActiveLaunchPhase: _runtimeCoordinator.CurrentLaunchPhase);
+            ActiveLaunchPhase: _runtimeCoordinator.CurrentLaunchPhase,
+            HasAdminAccess: isAdmin,
+            HasOtherUsersResources: hasOtherUsersResources);
     }
 
     private IReadOnlyList<HostGpuDeviceInfo> GetCachedHostGpus()
@@ -476,6 +634,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private async Task<IpcResponse> HandleUpdateSettingsAsync(
         string requestId,
         SandvisorGlobalSettings? settings,
+        bool isAdmin,
         CancellationToken cancellationToken)
     {
         if (settings is null)
@@ -486,8 +645,34 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
         }
 
+        SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+        SandvisorGlobalSettings effectiveSettings = settings;
+
+        if (!isAdmin)
+        {
+            if (HasAdminSettingChanged(currentState.Settings, settings))
+            {
+                return ElevationRequiredResponse(requestId);
+            }
+
+            effectiveSettings = settings with
+            {
+                DataRootPath = currentState.Settings.DataRootPath,
+                EnableWarmStandby = currentState.Settings.EnableWarmStandby,
+                LogLevel = currentState.Settings.LogLevel,
+                MaxTelemetryStorageMb = currentState.Settings.MaxTelemetryStorageMb,
+                EnableBehaviorMonitoring = currentState.Settings.EnableBehaviorMonitoring,
+                TemplateProcessorCount = currentState.Settings.TemplateProcessorCount,
+                TemplateMemoryLimitMb = currentState.Settings.TemplateMemoryLimitMb,
+                TemplateGpuMode = currentState.Settings.TemplateGpuMode,
+                TemplateNetworkMode = currentState.Settings.TemplateNetworkMode,
+                TemplateClipboardMode = currentState.Settings.TemplateClipboardMode,
+                TemplateCustomNetworkProfile = currentState.Settings.TemplateCustomNetworkProfile,
+            };
+        }
+
         SandvisorGlobalSettings updated = await _configStore
-            .UpdateSettingsAsync(settings, cancellationToken)
+            .UpdateSettingsAsync(effectiveSettings, cancellationToken)
             .ConfigureAwait(false);
 
         SandvisorLocalizer.SetLanguage(updated.UiLanguage);
@@ -535,19 +720,34 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private async Task<IpcResponse> HandleExportDiagnosticsAsync(
         string requestId,
         string? requestedPath,
+        CallerIdentityInfo caller,
         CancellationToken cancellationToken)
     {
-        string outputZipPath = ResolveDiagnosticsOutputPath(_configStore.DataRootPath, requestedPath);
-        string? parentDirectory = Path.GetDirectoryName(outputZipPath);
-        if (!string.IsNullOrWhiteSpace(parentDirectory))
+        string outputZipPath;
+        bool writeAsCaller;
+        try
         {
-            Directory.CreateDirectory(parentDirectory);
+            (outputZipPath, writeAsCaller) = ResolveDiagnosticsOutputPath(
+                _configStore.DataRootPath,
+                requestedPath,
+                caller);
+        }
+        catch (Exception ex) when (ex is ArgumentException or UnauthorizedAccessException)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: ex.Message,
+                ErrorCode: IpcErrorCodes.AccessDenied);
         }
 
         SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-        IReadOnlyList<RunningSandboxInfo> runningSandboxes = _runtimeCoordinator.GetRunningSandboxesSnapshot();
+        IReadOnlyList<RunningSandboxInfo> runningSandboxes = _runtimeCoordinator.GetRunningSandboxesSnapshotForCaller(
+            caller,
+            isAdmin: true,
+            out _);
         WarmStandbyStatus standbyStatus = await _warmStandbyPool.GetStatusAsync(cancellationToken).ConfigureAwait(false);
-        IReadOnlyList<ActivityLogEntry> activityEntries = _activityLog.GetSnapshot();
+        IReadOnlyList<ActivityLogEntry> activityEntries = _activityLog.GetSnapshot(filterCallerSid: null);
         SandvisorStateDocument redactedState = CreateRedactedStateDocument(state);
 
         // Best-effort snapshot of live GuestAgent diagnostics for every running sandbox before zipping logs/.
@@ -556,11 +756,12 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             .ConfigureAwait(false);
 
         int exportedLogFiles = 0;
-        string tempZipPath = outputZipPath + string.Create(CultureInfo.InvariantCulture, $".{Guid.NewGuid():N}.tmp");
+        string stagingDir = DirectoryAclHelper.CreateSecureAdminTempDirectory("sandvisor-diag");
+        string stagedZipPath = Path.Combine(stagingDir, "diagnostics.zip");
         try
         {
             await using (var zipFileStream = new FileStream(
-                tempZipPath,
+                stagedZipPath,
                 FileMode.CreateNew,
                 FileAccess.Write,
                 FileShare.None,
@@ -606,12 +807,56 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 exportedLogFiles = await AppendRecentLogFilesAsync(archive, cancellationToken).ConfigureAwait(false);
             }
 
-            File.Move(tempZipPath, outputZipPath, overwrite: true);
+            try
+            {
+                if (writeAsCaller)
+                {
+                    await using FileStream destinationStream = PipeSecurityHelper.OpenFileStreamAsCaller(
+                        caller,
+                        outputZipPath,
+                        FileMode.Create,
+                        FileAccess.Write,
+                        FileShare.None,
+                        bufferSize: DiagnosticCopyBufferSizeBytes,
+                        options: FileOptions.Asynchronous,
+                        createParentDirectory: true);
+
+                    await using var stagedReadStream = new FileStream(
+                        stagedZipPath,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.Read,
+                        bufferSize: DiagnosticCopyBufferSizeBytes,
+                        FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+                    await stagedReadStream
+                        .CopyToAsync(destinationStream, DiagnosticCopyBufferSizeBytes, cancellationToken)
+                        .ConfigureAwait(false);
+                    await destinationStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    string? parentDirectory = Path.GetDirectoryName(outputZipPath);
+                    if (!string.IsNullOrWhiteSpace(parentDirectory))
+                    {
+                        Directory.CreateDirectory(parentDirectory);
+                    }
+
+                    File.Move(stagedZipPath, outputZipPath, overwrite: true);
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException or UnauthorizedAccessException)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: ex.Message,
+                    ErrorCode: IpcErrorCodes.AccessDenied);
+            }
         }
-        catch
+        finally
         {
-            HostEnvironmentService.TryDeleteFileBestEffort(tempZipPath, _logger);
-            throw;
+            HostEnvironmentService.TryDeleteDirectoryBestEffort(stagingDir, _logger);
         }
 
         LogDiagnosticsExported(_logger, outputZipPath, exportedLogFiles, runningSandboxes.Count);
@@ -622,7 +867,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             Path.GetFileName(outputZipPath),
             diagnosticTrace: string.Create(
                 CultureInfo.InvariantCulture,
-                $"bundlePath={outputZipPath}\nbundleSize={HostEnvironmentService.FormatFileSizeForTrace(outputZipPath)}\nactivityEntries={activityEntries.Count}\nrunningSandboxes={runningSandboxes.Count}"));
+                $"bundlePath={outputZipPath}\nbundleSize={HostEnvironmentService.FormatFileSizeForTrace(outputZipPath)}\nactivityEntries={activityEntries.Count}\nrunningSandboxes={runningSandboxes.Count}"),
+            ownerSid: caller.Sid);
 
         return new IpcResponse(
             RequestId: requestId,
@@ -814,7 +1060,10 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         return copiedFiles;
     }
 
-    private static string ResolveDiagnosticsOutputPath(string dataRootPath, string? requestedPath)
+    private static (string OutputPath, bool WriteAsCaller) ResolveDiagnosticsOutputPath(
+        string dataRootPath,
+        string? requestedPath,
+        CallerIdentityInfo caller)
     {
         string defaultFileName = string.Create(
             CultureInfo.InvariantCulture,
@@ -822,29 +1071,317 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
 
         if (string.IsNullOrWhiteSpace(requestedPath))
         {
-            return Path.Combine(dataRootPath, DiagnosticsDirectoryName, defaultFileName);
+            if (caller.IsElevatedAdmin)
+            {
+                return (Path.Combine(dataRootPath, DiagnosticsDirectoryName, defaultFileName), WriteAsCaller: false);
+            }
+
+            string callerDir = HostEnvironmentService.ResolveCallerDefaultExportDirectory(caller);
+            return (Path.Combine(callerDir, defaultFileName), WriteAsCaller: true);
         }
 
         string cleaned = requestedPath.Trim().Trim('"');
         if (string.IsNullOrWhiteSpace(cleaned))
         {
-            return Path.Combine(dataRootPath, DiagnosticsDirectoryName, defaultFileName);
+            if (caller.IsElevatedAdmin)
+            {
+                return (Path.Combine(dataRootPath, DiagnosticsDirectoryName, defaultFileName), WriteAsCaller: false);
+            }
+
+            string callerDir = HostEnvironmentService.ResolveCallerDefaultExportDirectory(caller);
+            return (Path.Combine(callerDir, defaultFileName), WriteAsCaller: true);
         }
 
-        string fullPath = Path.GetFullPath(cleaned);
+        string fullPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(cleaned);
         bool endsWithSeparator = cleaned.EndsWith(Path.DirectorySeparatorChar)
             || cleaned.EndsWith(Path.AltDirectorySeparatorChar);
         bool lacksZipExtension = !string.Equals(
             Path.GetExtension(fullPath),
             ".zip",
             StringComparison.OrdinalIgnoreCase);
+        bool isExistingDirectory = PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(fullPath));
 
-        if (Directory.Exists(fullPath) || endsWithSeparator || lacksZipExtension)
+        string resolvedPath = isExistingDirectory || endsWithSeparator || lacksZipExtension
+            ? Path.Combine(fullPath, defaultFileName)
+            : fullPath;
+
+        return (resolvedPath, WriteAsCaller: true);
+    }
+
+    private static bool IsPassiveReadOnlyCommand(string? command)
+    {
+        if (string.IsNullOrWhiteSpace(command))
         {
-            return Path.Combine(fullPath, defaultFileName);
+            return false;
         }
 
-        return fullPath;
+        return command.Trim().ToUpperInvariant() switch
+        {
+            "GETSTATUS"
+            or "GETSTATE"
+            or "GETACTIVITYLOG"
+            or "GETBUILDPROGRESS"
+            or "GETTEMPLATEBUILDPROGRESS"
+            or "GETSANDBOXTELEMETRY"
+            or "GETSANDBOXTELEMETRYSUMMARY"
+            or "QUERYSANDBOXTELEMETRYPAGE"
+            or "ENUMERATEHOSTADAPTERS"
+            or "ENUMERATEHOSTVPNADAPTERS" => true,
+            _ => false,
+        };
+    }
+
+    private async Task TryBackfillInstallOwnerSidAsync(CancellationToken cancellationToken)
+    {
+        string sidFilePath = Path.Combine(_configStore.DataRootPath, SandvisorConstants.InstallOwnerSidFileName);
+        if (!File.Exists(sidFilePath))
+        {
+            return;
+        }
+
+        try
+        {
+            string rawSid = (await File.ReadAllTextAsync(sidFilePath, cancellationToken).ConfigureAwait(false)).Trim();
+            if (string.IsNullOrWhiteSpace(rawSid))
+            {
+                HostEnvironmentService.TryDeleteFileBestEffort(sidFilePath, _logger);
+                return;
+            }
+
+            var parsedSid = new SecurityIdentifier(rawSid);
+            int backfilledCount = await _configStore
+                .BackfillMissingSandboxOwnersAsync(parsedSid.Value, cancellationToken)
+                .ConfigureAwait(false);
+            if (backfilledCount > 0)
+            {
+                LogInstallOwnerBackfilled(_logger, parsedSid.Value, backfilledCount);
+            }
+
+            HostEnvironmentService.TryDeleteFileBestEffort(sidFilePath, _logger);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            LogInstallOwnerBackfillWarning(_logger, sidFilePath, ex);
+        }
+    }
+
+    internal static bool HasAdminSettingChanged(
+        SandvisorGlobalSettings current,
+        SandvisorGlobalSettings incoming)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+        ArgumentNullException.ThrowIfNull(incoming);
+
+        if (!string.Equals(
+            NormalizeDirectoryForCompare(current.DataRootPath),
+            NormalizeDirectoryForCompare(incoming.DataRootPath),
+            StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return current.EnableWarmStandby != incoming.EnableWarmStandby
+            || !string.Equals(
+                current.LogLevel?.Trim() ?? string.Empty,
+                incoming.LogLevel?.Trim() ?? string.Empty,
+                StringComparison.OrdinalIgnoreCase)
+            || current.MaxTelemetryStorageMb != incoming.MaxTelemetryStorageMb
+            || current.EnableBehaviorMonitoring != incoming.EnableBehaviorMonitoring
+            || current.TemplateProcessorCount != incoming.TemplateProcessorCount
+            || current.TemplateMemoryLimitMb != incoming.TemplateMemoryLimitMb
+            || current.TemplateGpuMode != incoming.TemplateGpuMode
+            || current.TemplateNetworkMode != incoming.TemplateNetworkMode
+            || current.TemplateClipboardMode != incoming.TemplateClipboardMode
+            || !SandboxStorageCoordinator.AreNetworkConfigsEqual(
+                current.TemplateCustomNetworkProfile,
+                incoming.TemplateCustomNetworkProfile);
+    }
+
+    private static string NormalizeDirectoryForCompare(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = path.Trim();
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(trimmed));
+        }
+        catch (ArgumentException)
+        {
+            return trimmed;
+        }
+        catch (NotSupportedException)
+        {
+            return trimmed;
+        }
+        catch (PathTooLongException)
+        {
+            return trimmed;
+        }
+    }
+
+    private static IpcResponse ElevationRequiredResponse(string requestId)
+    {
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: false,
+            ErrorMessage: SandvisorLocalizer.Get("ServiceErr.ElevationRequired"),
+            ErrorCode: IpcErrorCodes.ElevationRequired);
+    }
+
+    private static IpcResponse SanitizeResponseForCaller(
+        IpcResponse response,
+        CallerIdentityInfo caller,
+        bool isAdmin)
+    {
+        SandvisorStateDocument? sanitizedState = response.State is not null
+            ? FilterAndSanitizeStateForCaller(response.State, caller, isAdmin)
+            : null;
+        BaseImageRecord? sanitizedBaseImage = response.BaseImage is not null && !string.IsNullOrEmpty(response.BaseImage.ProtectedPasswordBase64)
+            ? response.BaseImage with { ProtectedPasswordBase64 = string.Empty }
+            : response.BaseImage;
+        SoftwareTemplateRecord? sanitizedTemplate = response.Template is not null
+            ? SanitizeTemplateForCaller(response.Template)
+            : null;
+        SandboxProfile? sanitizedSandbox = response.Sandbox is not null
+            ? PopulateSandboxDiskSizes(response.Sandbox)
+            : null;
+        SnapshotRecord? sanitizedSnapshot = response.Snapshot is not null
+            ? PopulateSnapshotDiskSize(response.Snapshot)
+            : null;
+
+        if (ReferenceEquals(sanitizedState, response.State)
+            && ReferenceEquals(sanitizedBaseImage, response.BaseImage)
+            && ReferenceEquals(sanitizedTemplate, response.Template)
+            && ReferenceEquals(sanitizedSandbox, response.Sandbox)
+            && ReferenceEquals(sanitizedSnapshot, response.Snapshot))
+        {
+            return response;
+        }
+
+        return response with
+        {
+            State = sanitizedState,
+            BaseImage = sanitizedBaseImage,
+            Template = sanitizedTemplate,
+            Sandbox = sanitizedSandbox,
+            Snapshot = sanitizedSnapshot,
+        };
+    }
+
+    private static SandvisorStateDocument FilterAndSanitizeStateForCaller(
+        SandvisorStateDocument state,
+        CallerIdentityInfo caller,
+        bool isAdmin)
+    {
+        List<BaseImageRecord> sanitizedBaseImages = new(state.BaseImages.Count);
+        for (int i = 0; i < state.BaseImages.Count; i++)
+        {
+            BaseImageRecord image = state.BaseImages[i];
+            sanitizedBaseImages.Add(string.IsNullOrEmpty(image.ProtectedPasswordBase64)
+                ? image
+                : image with { ProtectedPasswordBase64 = string.Empty });
+        }
+
+        List<SoftwareTemplateRecord> sanitizedTemplates = new(state.Templates.Count);
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            sanitizedTemplates.Add(SanitizeTemplateForCaller(state.Templates[i]));
+        }
+
+        IReadOnlyList<SandboxProfile> rawVisibleSandboxes = isAdmin
+            ? state.Sandboxes
+            : FilterSandboxesListForCaller(state.Sandboxes, caller);
+
+        List<SandboxProfile> sizedSandboxes = new(rawVisibleSandboxes.Count);
+        for (int i = 0; i < rawVisibleSandboxes.Count; i++)
+        {
+            sizedSandboxes.Add(PopulateSandboxDiskSizes(rawVisibleSandboxes[i]));
+        }
+
+        return state with
+        {
+            BaseImages = sanitizedBaseImages,
+            Templates = sanitizedTemplates,
+            Sandboxes = sizedSandboxes,
+        };
+    }
+
+    private static SoftwareTemplateRecord SanitizeTemplateForCaller(SoftwareTemplateRecord template)
+    {
+        long? fileSizeBytes = TryReadFileSizeBestEffort(template.VhdxPath);
+        if (string.IsNullOrEmpty(template.ProtectedPasswordBase64)
+            && template.FileSizeBytes == fileSizeBytes)
+        {
+            return template;
+        }
+
+        return template with
+        {
+            ProtectedPasswordBase64 = null,
+            FileSizeBytes = fileSizeBytes,
+        };
+    }
+
+    private static SandboxProfile PopulateSandboxDiskSizes(SandboxProfile sandbox)
+    {
+        long? activeFileSizeBytes = TryReadFileSizeBestEffort(sandbox.ActiveVhdxPath);
+        IReadOnlyList<SnapshotRecord> snapshots = sandbox.Snapshots;
+        List<SnapshotRecord>? updatedSnapshots = null;
+
+        for (int i = 0; i < snapshots.Count; i++)
+        {
+            SnapshotRecord sizedSnap = PopulateSnapshotDiskSize(snapshots[i]);
+            if (!ReferenceEquals(sizedSnap, snapshots[i]))
+            {
+                updatedSnapshots ??= [.. snapshots];
+                updatedSnapshots[i] = sizedSnap;
+            }
+        }
+
+        if (sandbox.FileSizeBytes == activeFileSizeBytes && updatedSnapshots is null)
+        {
+            return sandbox;
+        }
+
+        return sandbox with
+        {
+            FileSizeBytes = activeFileSizeBytes,
+            Snapshots = updatedSnapshots ?? snapshots,
+        };
+    }
+
+    private static SnapshotRecord PopulateSnapshotDiskSize(SnapshotRecord snapshot)
+    {
+        long? fileSizeBytes = TryReadFileSizeBestEffort(snapshot.FrozenVhdxPath);
+        return snapshot.FileSizeBytes == fileSizeBytes
+            ? snapshot
+            : snapshot with { FileSizeBytes = fileSizeBytes };
+    }
+
+    private static long? TryReadFileSizeBestEffort(string? filePath)
+    {
+        long bytes = HostEnvironmentService.TryGetFileSizeBytes(filePath);
+        return bytes >= 0 ? bytes : null;
+    }
+
+    private static List<SandboxProfile> FilterSandboxesListForCaller(
+        IReadOnlyList<SandboxProfile> sandboxes,
+        CallerIdentityInfo caller)
+    {
+        List<SandboxProfile> owned = [];
+        for (int i = 0; i < sandboxes.Count; i++)
+        {
+            if (HostEnvironmentService.IsOwnedByCaller(sandboxes[i].OwnerSid, caller.Sid))
+            {
+                owned.Add(sandboxes[i]);
+            }
+        }
+
+        return owned;
     }
 
     private static SandvisorStateDocument CreateRedactedStateDocument(SandvisorStateDocument state)
@@ -1011,5 +1548,23 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private static partial void LogTemplateSealedReconcileWarning(
         ILogger logger,
         string templateId,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2045,
+        Level = LogLevel.Information,
+        Message = "Backfilled missing sandbox owner SID '{OwnerSid}' on {Count} legacy sandbox profile(s).")]
+    private static partial void LogInstallOwnerBackfilled(
+        ILogger logger,
+        string ownerSid,
+        int count);
+
+    [LoggerMessage(
+        EventId = 2046,
+        Level = LogLevel.Warning,
+        Message = "Failed to process install owner SID file '{SidFilePath}' during startup backfill.")]
+    private static partial void LogInstallOwnerBackfillWarning(
+        ILogger logger,
+        string sidFilePath,
         Exception exception);
 }

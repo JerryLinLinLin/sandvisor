@@ -137,7 +137,8 @@ public sealed record ActivityLogEntry(
     IReadOnlyList<string>? TitleArgs = null,
     string? DetailKey = null,
     IReadOnlyList<string>? DetailArgs = null,
-    string? DiagnosticTrace = null);
+    string? DiagnosticTrace = null,
+    string? OwnerSid = null);
 
 public sealed record BuildStepProgress(
     string StepKey,
@@ -253,13 +254,15 @@ public sealed record SoftwareTemplateRecord(
     string? GuestVpnTunnelExecutablePath = null,
     string? GuestVpnAdapterName = null,
     string? GuestWinFspInstallDirectory = null,
-    string? GuestComputerName = null);
+    string? GuestComputerName = null,
+    long? FileSizeBytes = null);
 
 public sealed record SnapshotRecord(
     string Id,
     string Name,
     string FrozenVhdxPath,
-    DateTimeOffset CreatedAtUtc);
+    DateTimeOffset CreatedAtUtc,
+    long? FileSizeBytes = null);
 
 public sealed record SandboxProfile(
     string Id,
@@ -278,7 +281,9 @@ public sealed record SandboxProfile(
     bool PinnedOnHome,
     DateTimeOffset CreatedAtUtc,
     DateTimeOffset LastUsedAtUtc,
-    bool? EnableBehaviorMonitoring = null);
+    bool? EnableBehaviorMonitoring = null,
+    string? OwnerSid = null,
+    long? FileSizeBytes = null);
 
 public sealed record GuestLaunchDescriptor(
     string? ExecutablePath = null,

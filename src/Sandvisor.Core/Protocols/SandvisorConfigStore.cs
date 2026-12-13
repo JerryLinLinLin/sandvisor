@@ -1,12 +1,13 @@
 using System.Globalization;
 using System.Text.Json;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 
 namespace Sandvisor.Core.Protocols;
 
 public sealed class SandvisorConfigStore : IDisposable
 {
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
     public const string StateFileName = "state.json";
     public const string BaseImagesDirectoryName = "base-images";
     public const string TemplatesDirectoryName = "templates";
@@ -49,17 +50,30 @@ public sealed class SandvisorConfigStore : IDisposable
 
     public string CacheDirectory { get; }
 
-    public void EnsureDirectoryStructure()
+    public void EnsureDirectoryStructure(bool takeOwnershipIfExistingRealDirectory = false)
     {
-        EnsureDirectoryStructure(DataRootPath);
+        EnsureDirectoryStructure(DataRootPath, takeOwnershipIfExistingRealDirectory);
     }
 
-    public static void EnsureDirectoryStructure(string dataRootPath)
+    public static void EnsureDirectoryStructure(
+        string dataRootPath,
+        bool takeOwnershipIfExistingRealDirectory = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(dataRootPath);
 
         string fullRoot = Path.GetFullPath(dataRootPath);
-        Directory.CreateDirectory(fullRoot);
+        if (PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+        {
+            _ = DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
+                fullRoot,
+                quarantineUntrustedExisting: false,
+                takeOwnershipIfExistingRealDirectory: takeOwnershipIfExistingRealDirectory);
+        }
+        else
+        {
+            Directory.CreateDirectory(fullRoot);
+        }
+
         Directory.CreateDirectory(Path.Combine(fullRoot, BaseImagesDirectoryName));
         Directory.CreateDirectory(Path.Combine(fullRoot, TemplatesDirectoryName));
         Directory.CreateDirectory(Path.Combine(fullRoot, SandboxesDirectoryName));
@@ -140,7 +154,14 @@ public sealed class SandvisorConfigStore : IDisposable
                 DataRootPath = Path.GetFullPath(settings.DataRootPath),
             };
 
-            EnsureDirectoryStructure(normalized.DataRootPath);
+            bool dataRootChanged = !string.Equals(
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(state.Settings.DataRootPath)),
+                Path.TrimEndingDirectorySeparator(normalized.DataRootPath),
+                StringComparison.OrdinalIgnoreCase);
+
+            EnsureDirectoryStructure(
+                normalized.DataRootPath,
+                takeOwnershipIfExistingRealDirectory: dataRootChanged);
 
             SandvisorStateDocument updated = state with { Settings = normalized };
             await SaveUnlockedAsync(updated, cancellationToken).ConfigureAwait(false);
@@ -460,6 +481,47 @@ public sealed class SandvisorConfigStore : IDisposable
             SandvisorStateDocument updated = state with { Sandboxes = sandboxes };
             await SaveUnlockedAsync(updated, cancellationToken).ConfigureAwait(false);
             return true;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<int> BackfillMissingSandboxOwnersAsync(
+        string defaultOwnerSid,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(defaultOwnerSid);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        string normalizedSid = defaultOwnerSid.Trim();
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            SandvisorStateDocument state = await GetOrLoadUnlockedAsync(cancellationToken).ConfigureAwait(false);
+            int updatedCount = 0;
+            List<SandboxProfile>? updatedSandboxes = null;
+
+            for (int i = 0; i < state.Sandboxes.Count; i++)
+            {
+                SandboxProfile sandbox = state.Sandboxes[i];
+                if (string.IsNullOrWhiteSpace(sandbox.OwnerSid))
+                {
+                    updatedSandboxes ??= [.. state.Sandboxes];
+                    updatedSandboxes[i] = sandbox with { OwnerSid = normalizedSid };
+                    updatedCount++;
+                }
+            }
+
+            if (updatedCount > 0 && updatedSandboxes is not null)
+            {
+                SandvisorStateDocument updated = state with { Sandboxes = updatedSandboxes };
+                await SaveUnlockedAsync(updated, cancellationToken).ConfigureAwait(false);
+            }
+
+            return updatedCount;
         }
         finally
         {
@@ -924,7 +986,10 @@ public sealed class SandvisorConfigStore : IDisposable
                 || profile.Snapshots is null
                 || string.IsNullOrWhiteSpace(profile.BorderAccentHex)
                 || ContainsNullElement(profile.SharedFolders)
-                || ContainsNullElement(profile.Snapshots))
+                || ContainsNullElement(profile.Snapshots)
+                || (profile.OwnerSid is not null
+                    && (string.IsNullOrWhiteSpace(profile.OwnerSid)
+                        || !string.Equals(profile.OwnerSid, profile.OwnerSid.Trim(), StringComparison.Ordinal))))
             {
                 changed = true;
                 break;
@@ -947,6 +1012,9 @@ public sealed class SandvisorConfigStore : IDisposable
 
             IReadOnlyList<SharedFolderRule> normalizedShares = RemoveNullElements(profile.SharedFolders);
             IReadOnlyList<SnapshotRecord> normalizedSnapshots = RemoveNullElements(profile.Snapshots);
+            string? normalizedOwnerSid = string.IsNullOrWhiteSpace(profile.OwnerSid)
+                ? null
+                : profile.OwnerSid.Trim();
 
             cleaned.Add(profile with
             {
@@ -959,6 +1027,7 @@ public sealed class SandvisorConfigStore : IDisposable
                 BorderAccentHex = string.IsNullOrWhiteSpace(profile.BorderAccentHex)
                     ? settings.DefaultBorderAccentHex
                     : profile.BorderAccentHex,
+                OwnerSid = normalizedOwnerSid,
             });
         }
 

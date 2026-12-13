@@ -2,6 +2,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Console;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
@@ -87,6 +88,7 @@ internal static partial class Program
 
     public static async Task<int> Main(string[] args)
     {
+        ProcessHardening.HardenDllSearchOrder();
         SQLitePCL.Batteries_V2.Init();
 
         ServiceHostOptions options;
@@ -106,6 +108,11 @@ internal static partial class Program
             PrintUsage();
             return 0;
         }
+
+        _ = DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
+            options.DataRootPath,
+            quarantineUntrustedExisting: false,
+            takeOwnershipIfExistingRealDirectory: false);
 
         using var fileLoggerProvider = new RollingFileLoggerProvider(options.DataRootPath);
 

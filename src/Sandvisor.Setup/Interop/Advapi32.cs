@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
+using Sandvisor.Core.Interop;
 
 [assembly: DisableRuntimeMarshalling]
 
@@ -78,8 +79,24 @@ internal static partial class Advapi32
 
     public const int SecurityImpersonation = 2;
     public const int TokenPrimary = 1;
+    public const uint TokenUser = 1;
 
     public const string SE_INCREASE_QUOTA_NAME = "SeIncreaseQuotaPrivilege";
+    public const string SE_DEBUG_NAME = "SeDebugPrivilege";
+    public const string SE_TCB_NAME = "SeTcbPrivilege";
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SID_AND_ATTRIBUTES
+    {
+        public nint Sid;
+        public uint Attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct TOKEN_USER
+    {
+        public SID_AND_ATTRIBUTES User;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct LUID
@@ -204,12 +221,14 @@ internal static partial class Advapi32
     }
 
     [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static partial nint OpenSCManagerW(
         string? lpMachineName,
         string? lpDatabaseName,
         uint dwDesiredAccess);
 
     [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static partial nint CreateServiceW(
         nint hSCManager,
         string lpServiceName,
@@ -226,12 +245,14 @@ internal static partial class Advapi32
         string? lpPassword);
 
     [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static partial nint OpenServiceW(
         nint hSCManager,
         string lpServiceName,
         uint dwDesiredAccess);
 
     [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static partial int ChangeServiceConfigW(
         nint hService,
         uint dwServiceType,
@@ -246,18 +267,21 @@ internal static partial class Advapi32
         string? lpDisplayName);
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static partial int ChangeServiceConfig2W(
         nint hService,
         uint dwInfoLevel,
         nint lpInfo);
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static partial int StartServiceW(
         nint hService,
         uint dwNumServiceArgs,
         nint lpServiceArgVectors);
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static partial int ControlService(
         nint hService,
         uint dwControl,
@@ -281,9 +305,11 @@ internal static partial class Advapi32
         out uint pcbBytesNeeded);
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static partial int DeleteService(nint hService);
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static partial int CloseServiceHandle(nint hSCObject);
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
@@ -332,4 +358,19 @@ internal static partial class Advapi32
         string? lpCurrentDirectory,
         ref STARTUPINFOW lpStartupInfo,
         out PROCESS_INFORMATION lpProcessInformation);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    public static unsafe partial int GetTokenInformation(
+        SafeKernelHandle tokenHandle,
+        uint tokenInformationClass,
+        void* tokenInformation,
+        uint tokenInformationLength,
+        out uint returnLength);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    public static partial int ConvertSidToStringSidW(
+        nint sid,
+        out nint stringSid);
 }

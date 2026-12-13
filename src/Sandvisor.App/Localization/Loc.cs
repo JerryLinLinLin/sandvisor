@@ -426,7 +426,6 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SettingsServiceStatusLabel => GetApp("Settings.ServiceStatusLabel");
     public string SettingsServiceConnected => GetApp("Settings.ServiceConnected");
     public string SettingsServiceDisconnected => GetApp("Settings.ServiceDisconnected");
-    public string SettingsOpenDataFolderTooltip => GetApp("Settings.OpenDataFolderTooltip");
 
     public string DialogMaintenanceClosedTitle => GetApp("Dialog.MaintenanceClosedTitle");
     public string DialogMaintenanceSealNow => GetApp("Dialog.MaintenanceSealNow");
@@ -809,6 +808,9 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string AgentUnavailableControlTooltip => GetApp("Agent.UnavailableControlTooltip");
     public string AgentInspectorBanner => GetApp("Agent.InspectorBanner");
     public string AgentInspectorOpenSandbox => GetApp("Agent.InspectorOpenSandbox");
+
+    public string SandboxesAdminViewTooltip => GetApp("Sandboxes.AdminViewTooltip");
+    public string CommonElevationCancelled => GetApp("Common.ElevationCancelled");
 
     public static bool HasAppKey(string? key)
     {

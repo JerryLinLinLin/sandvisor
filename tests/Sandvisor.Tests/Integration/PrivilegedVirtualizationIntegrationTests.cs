@@ -393,6 +393,9 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         Assert.Equal("HostDriverStore/nv_dispi.inf_amd64_test", singleDriverShare.AccessName);
         Assert.NotEqual(0, singleDriverShare.Flags & (int)HcsPlan9ShareFlags.ReadOnly);
 
+        // User-configured profile.SharedFolders are intentionally excluded from initial CreateComputeSystemDocument
+        // (they are attached at runtime with a verified caller identity token), while CanSaveVmState remains false
+        // and explicit plan9Shares still deduplicate colliding AccessNames.
         SandboxProfile dupShareProfile = plainProfile with
         {
             SharedFolders =
@@ -401,11 +404,22 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 new SharedFolderRule("folder-b", @"C:\Temp\b", @"Z:\shared", ReadOnly: false, UseSingleCopy: false),
             ],
         };
-        HcsComputeSystemDocument dupDoc = manager.CreateComputeSystemDocument(
+        Assert.False(HcsComputeManager.CanSaveVmState(dupShareProfile));
+        HcsComputeSystemDocument userShareDoc = manager.CreateComputeSystemDocument(
             dupShareProfile,
             vhdxPath: @"C:\ProgramData\Sandvisor\Instances\dup-test.vhdx");
-        Assert.NotNull(dupDoc.VirtualMachine.Devices.Plan9?.Shares);
-        Assert.Single(dupDoc.VirtualMachine.Devices.Plan9.Shares);
+        Assert.Null(userShareDoc.VirtualMachine.Devices.Plan9);
+
+        HcsComputeSystemDocument explicitDupDoc = manager.CreateComputeSystemDocument(
+            plainProfile,
+            vhdxPath: @"C:\ProgramData\Sandvisor\Instances\dup-test.vhdx",
+            plan9Shares:
+            [
+                new HcsPlan9Share("seed-a", "LocalSeed", @"C:\ProgramData\Sandvisor\cache\plan9-seed", SandvisorConstants.Plan9Port, (int)HcsPlan9ShareFlags.ReadOnly),
+                new HcsPlan9Share("seed-b", "localseed", @"C:\ProgramData\Sandvisor\cache\plan9-seed", SandvisorConstants.Plan9Port, (int)HcsPlan9ShareFlags.ReadOnly),
+            ]);
+        Assert.NotNull(explicitDupDoc.VirtualMachine.Devices.Plan9?.Shares);
+        Assert.Single(explicitDupDoc.VirtualMachine.Devices.Plan9.Shares);
 
         // Live computecore.dll enumeration query.
         IReadOnlyList<HcsComputeSystemSummary> runningVms = await manager.EnumerateSandvisorVmsAsync(ct);

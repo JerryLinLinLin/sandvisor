@@ -534,16 +534,11 @@
               </StackPanel>
               <TextBlock Classes="PropSub" Text="{Binding DataRootPath}" />
             </StackPanel>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-              <Button Classes="IconBtn Bordered"
-                      Command="{Binding OpenDataFolderCommand}"
-                      ToolTip.Tip="{Binding SettingsOpenDataFolderTooltip, Source={x:Static loc:Loc.Instance}}">
-                <controls:SvgIcon Kind="Folder" IconSize="15" />
-              </Button>
-              <Button Classes="BtnSecondary"
-                      Click="OnBrowseDataRootClick"
-                      Content="{Binding SettingsChangeFolderTooltip, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
+            <Button Grid.Column="1"
+                    Classes="BtnSecondary"
+                    VerticalAlignment="Center"
+                    Click="OnBrowseDataRootClick"
+                    Content="{Binding SettingsChangeFolderTooltip, Source={x:Static loc:Loc.Instance}}" />
           </Grid>
         </Border>
 

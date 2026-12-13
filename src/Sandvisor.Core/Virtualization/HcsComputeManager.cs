@@ -621,21 +621,26 @@ public sealed class HcsComputeManager
         SafeHcsSystemHandle computeSystem,
         HcsPlan9Share share,
         string? computeSystemId = null,
+        nint identityToken = 0,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(computeSystem);
         ArgumentNullException.ThrowIfNull(share);
 
+        HcsPlan9Share effectiveShare = identityToken != nint.Zero
+            ? share with { Flags = share.Flags | (int)HcsPlan9ShareFlags.UseShareRootIdentity }
+            : share;
+
         var request = new HcsModifyPlan9Request(
             ResourcePath: Plan9SharesResourcePath,
             RequestType: "Add",
-            Settings: share);
+            Settings: effectiveShare);
 
         string requestJson = JsonSerializer.Serialize(request, HcsJsonContext.Default.HcsModifyPlan9Request);
         await ComputeCore.ModifyComputeSystemAsync(
             computeSystem,
             requestJson,
-            identityToken: nint.Zero,
+            identityToken: identityToken,
             cancellationToken).ConfigureAwait(false);
 
         if (!string.IsNullOrWhiteSpace(computeSystemId)
@@ -909,19 +914,8 @@ public sealed class HcsComputeManager
             shares.Add(share);
         }
 
-        if (profile.SharedFolders is { Count: > 0 })
-        {
-            foreach (SharedFolderRule folder in profile.SharedFolders)
-            {
-                if (folder.UseSingleCopy || string.IsNullOrWhiteSpace(folder.HostPath))
-                {
-                    continue;
-                }
-
-                TryAddShare(CreatePlan9Share(folder, SandvisorConstants.Plan9Port));
-            }
-        }
-
+        // User-configured profile.SharedFolders must never be embedded in the initial HCS document;
+        // they are attached at runtime via AddPlan9ShareRuntimeAsync using a verified caller identity token.
         if (explicitShares is { Count: > 0 })
         {
             foreach (HcsPlan9Share share in explicitShares)

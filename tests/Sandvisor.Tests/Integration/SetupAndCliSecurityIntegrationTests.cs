@@ -1,0 +1,824 @@
+using System.Diagnostics;
+using System.IO.Compression;
+using System.IO.Pipes;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
+using Xunit;
+using CliProgram = Sandvisor.Cli.Program;
+
+namespace Sandvisor.Tests.Integration;
+
+public sealed class SetupAndCliSecurityIntegrationTests : IDisposable
+{
+    private static readonly Lazy<Assembly> s_setupAssembly = new(LoadUpToDateSetupAssembly);
+
+    private readonly string _tempRoot;
+    private readonly List<string> _junctionPaths = [];
+    private readonly List<string> _hardenedDirectories = [];
+
+    public SetupAndCliSecurityIntegrationTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorSecurityTests_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    [Fact]
+    public void RuntimeBootstrapSha256HelperAcceptsValidBytesAndRejectsTamperedFile()
+    {
+        Assembly setupAssembly = s_setupAssembly.Value;
+        Type runtimeBootstrapType = setupAssembly.GetType("Sandvisor.Setup.Engine.RuntimeBootstrap", throwOnError: true)!;
+        MethodInfo extractMethod = runtimeBootstrapType.GetMethod(
+            "ExtractStreamWithSha256",
+            BindingFlags.Public | BindingFlags.Static)!;
+        MethodInfo verifyMethod = runtimeBootstrapType.GetMethod(
+            "VerifyFileSha256",
+            BindingFlags.Public | BindingFlags.Static)!;
+
+        Assert.NotNull(extractMethod);
+        Assert.NotNull(verifyMethod);
+
+        byte[] payloadBytes = new byte[128 * 1024];
+        for (int i = 0; i < payloadBytes.Length; i++)
+        {
+            payloadBytes[i] = (byte)((i * 31 + 17) & 0xFF);
+        }
+
+        string extractedPath = Path.Combine(_tempRoot, "libSkiaSharp.test.dll");
+        byte[] expectedSha256;
+        using (var sourceStream = new MemoryStream(payloadBytes, writable: false))
+        {
+            expectedSha256 = (byte[])InvokeUnwrapping(extractMethod, [sourceStream, extractedPath])!;
+        }
+
+        Assert.Equal(32, expectedSha256.Length);
+        Assert.True(File.Exists(extractedPath));
+        Assert.Equal(payloadBytes, File.ReadAllBytes(extractedPath));
+
+        // Valid untouched extracted bytes must pass SHA-256 verification cleanly.
+        _ = InvokeUnwrapping(verifyMethod, [extractedPath, expectedSha256]);
+
+        // Flip a single byte on disk to simulate post-extraction tampering.
+        using (var tamperStream = new FileStream(extractedPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            tamperStream.Seek(4096, SeekOrigin.Begin);
+            int originalByte = tamperStream.ReadByte();
+            tamperStream.Seek(4096, SeekOrigin.Begin);
+            tamperStream.WriteByte((byte)(originalByte ^ 0xFF));
+        }
+
+        Assert.Throws<InvalidDataException>(() => InvokeUnwrapping(verifyMethod, [extractedPath, expectedSha256]));
+    }
+
+    [Fact]
+    public void RuntimeBootstrapPrefersEmbeddedPayloadOverAdjacentDecoyDlls()
+    {
+        Assembly setupAssembly = s_setupAssembly.Value;
+        Type runtimeBootstrapType = setupAssembly.GetType("Sandvisor.Setup.Engine.RuntimeBootstrap", throwOnError: true)!;
+        PropertyInfo libraryNamesProperty = runtimeBootstrapType.GetProperty(
+            "AvaloniaNativeLibraryNames",
+            BindingFlags.Public | BindingFlags.Static)!;
+        MethodInfo shouldUseAdjacentMethod = runtimeBootstrapType.GetMethod(
+            "ShouldUseAdjacentLibraries",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        MethodInfo bootstrapMethod = runtimeBootstrapType.GetMethod(
+            "BootstrapAvaloniaNativeLibraries",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        Assert.NotNull(libraryNamesProperty);
+        Assert.NotNull(shouldUseAdjacentMethod);
+        Assert.NotNull(bootstrapMethod);
+
+        // Policy matrix: embedded payload ALWAYS wins over adjacent DLLs (e.g. Downloads\ decoy files).
+        Assert.False((bool)InvokeUnwrapping(shouldUseAdjacentMethod, [true, true])!);
+        Assert.False((bool)InvokeUnwrapping(shouldUseAdjacentMethod, [true, false])!);
+        Assert.True((bool)InvokeUnwrapping(shouldUseAdjacentMethod, [false, true])!);
+        Assert.False((bool)InvokeUnwrapping(shouldUseAdjacentMethod, [false, false])!);
+
+        IReadOnlyList<string> nativeDllNames = (IReadOnlyList<string>)libraryNamesProperty.GetValue(null)!;
+        Assert.NotEmpty(nativeDllNames);
+
+        // Populate an adjacent directory (simulating Downloads\) with attacker-planted decoy DLLs.
+        string decoyAdjacentDir = Path.Combine(_tempRoot, "adjacent-downloads-decoys");
+        string tempExtractBaseDir = Path.Combine(_tempRoot, "isolated-runtime-base");
+        Directory.CreateDirectory(decoyAdjacentDir);
+        Directory.CreateDirectory(tempExtractBaseDir);
+
+        var expectedPayloadByDll = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        using var payloadZipStream = new MemoryStream();
+        using (var archive = new ZipArchive(payloadZipStream, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            for (int i = 0; i < nativeDllNames.Count; i++)
+            {
+                string dllName = nativeDllNames[i];
+                byte[] decoyBytes = Encoding.UTF8.GetBytes($"DECOY-ADJACENT-{dllName}");
+                File.WriteAllBytes(Path.Combine(decoyAdjacentDir, dllName), decoyBytes);
+
+                byte[] trustedPayloadBytes = Encoding.UTF8.GetBytes($"TRUSTED-EMBEDDED-PAYLOAD-{dllName}-{Guid.NewGuid():N}");
+                expectedPayloadByDll[dllName] = trustedPayloadBytes;
+
+                ZipArchiveEntry entry = archive.CreateEntry(dllName);
+                using Stream entryStream = entry.Open();
+                entryStream.Write(trustedPayloadBytes, 0, trustedPayloadBytes.Length);
+            }
+        }
+
+        payloadZipStream.Position = 0;
+
+        string? extractedRuntimeDir = (string?)InvokeUnwrapping(
+            bootstrapMethod,
+            [payloadZipStream, decoyAdjacentDir, tempExtractBaseDir, false]);
+
+        Assert.False(string.IsNullOrWhiteSpace(extractedRuntimeDir));
+        _hardenedDirectories.Add(extractedRuntimeDir);
+
+        string normalizedTempBase = Path.GetFullPath(tempExtractBaseDir) + Path.DirectorySeparatorChar;
+        string normalizedExtracted = Path.GetFullPath(extractedRuntimeDir);
+        Assert.StartsWith(normalizedTempBase, normalizedExtracted, StringComparison.OrdinalIgnoreCase);
+        Assert.NotEqual(Path.GetFullPath(decoyAdjacentDir), normalizedExtracted, StringComparer.OrdinalIgnoreCase);
+
+        foreach (KeyValuePair<string, byte[]> pair in expectedPayloadByDll)
+        {
+            string extractedDllPath = Path.Combine(extractedRuntimeDir, pair.Key);
+            Assert.True(File.Exists(extractedDllPath), $"Expected embedded DLL '{pair.Key}' to be extracted.");
+            Assert.Equal(pair.Value, File.ReadAllBytes(extractedDllPath));
+        }
+
+        // Unbundled dev build (no embedded payload): adjacent libraries are permitted and no temp dir is created.
+        string? devBuildRuntimeDir = (string?)InvokeUnwrapping(
+            bootstrapMethod,
+            [null, decoyAdjacentDir, tempExtractBaseDir, false]);
+        Assert.Null(devBuildRuntimeDir);
+    }
+
+    [Fact]
+    public void InstallerEngineResolvesCustomDataRootsFromStateFileAndServiceArgsIgnoringReparsePoints()
+    {
+        Assembly setupAssembly = s_setupAssembly.Value;
+        Type installerEngineType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstallerEngine", throwOnError: true)!;
+        MethodInfo resolveRootsMethod = installerEngineType.GetMethod(
+            "ResolveEffectiveDataRoots",
+            BindingFlags.NonPublic | BindingFlags.Static,
+            [typeof(string), typeof(string)])!;
+
+        Assert.NotNull(resolveRootsMethod);
+
+        string defaultRoot = Path.Combine(_tempRoot, "default-data-root");
+        string stateCustomRoot = Path.Combine(_tempRoot, "custom state root");
+        string serviceCustomRoot = Path.Combine(_tempRoot, "custom service root");
+        Directory.CreateDirectory(defaultRoot);
+        Directory.CreateDirectory(stateCustomRoot);
+        Directory.CreateDirectory(serviceCustomRoot);
+
+        string stateJson = JsonSerializer.Serialize(new
+        {
+            schemaVersion = 3,
+            settings = new { dataRootPath = stateCustomRoot + "\\" },
+        });
+        File.WriteAllText(Path.Combine(defaultRoot, "state.json"), stateJson);
+
+        // 1. Discovers both SCM --data-root (quoted path with spaces) and state.json DataRootPath.
+        string serviceBinPath = $"\"C:\\Program Files\\Sandvisor\\Sandvisor.Service.exe\" --data-root \"{serviceCustomRoot}\"";
+        var resolved = (IReadOnlyList<string>)InvokeUnwrapping(resolveRootsMethod, [defaultRoot, serviceBinPath])!;
+
+        Assert.Equal(3, resolved.Count);
+        Assert.Contains(defaultRoot, resolved, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains(serviceCustomRoot, resolved, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains(stateCustomRoot, resolved, StringComparer.OrdinalIgnoreCase);
+
+        // 2. Deduplicates --data-root= when it matches state.json DataRootPath.
+        string equalsBinPath = $"\"C:\\Program Files\\Sandvisor\\Sandvisor.Service.exe\" --data-root=\"{stateCustomRoot}\"";
+        var deduplicated = (IReadOnlyList<string>)InvokeUnwrapping(resolveRootsMethod, [defaultRoot, equalsBinPath])!;
+        Assert.Equal(2, deduplicated.Count);
+
+        // 3. Rejects protected OS directories and drive roots from state.json or service args.
+        string unsafeStateRoot = Path.Combine(_tempRoot, "unsafe-state-root");
+        Directory.CreateDirectory(unsafeStateRoot);
+        File.WriteAllText(
+            Path.Combine(unsafeStateRoot, "state.json"),
+            JsonSerializer.Serialize(new { settings = new { dataRootPath = Environment.GetFolderPath(Environment.SpecialFolder.Windows) } }));
+        string unsafeServiceArgs = "\"C:\\Program Files\\Sandvisor\\Sandvisor.Service.exe\" --data-root C:\\";
+        var filtered = (IReadOnlyList<string>)InvokeUnwrapping(resolveRootsMethod, [unsafeStateRoot, unsafeServiceArgs])!;
+        Assert.Single(filtered);
+        Assert.Equal(unsafeStateRoot, filtered[0], StringComparer.OrdinalIgnoreCase);
+
+        // 4. Refuses to follow a reparse-point directory when reading state.json.
+        string junctionRoot = Path.Combine(_tempRoot, "junction-data-root");
+        CreateNtfsJunction(junctionRoot, defaultRoot);
+        _junctionPaths.Add(junctionRoot);
+
+        var fromJunction = (IReadOnlyList<string>)InvokeUnwrapping(resolveRootsMethod, [junctionRoot, null])!;
+        Assert.Single(fromJunction);
+        Assert.Equal(junctionRoot, fromJunction[0], StringComparer.OrdinalIgnoreCase);
+
+        // 5. Exercise Session 0 WTS fallback and TokenUser SID extraction P/Invokes cleanly at runtime.
+        MethodInfo wtsFallbackMethod = installerEngineType.GetMethod(
+            "TryGetActiveConsoleSessionUserSid",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        MethodInfo extractSidMethod = installerEngineType.GetMethod(
+            "TryExtractUserSidFromToken",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.NotNull(wtsFallbackMethod);
+        Assert.NotNull(extractSidMethod);
+
+        string? wtsSid = (string?)InvokeUnwrapping(wtsFallbackMethod, []);
+        if (wtsSid is not null)
+        {
+            _ = new SecurityIdentifier(wtsSid);
+        }
+
+        using WindowsIdentity currentIdentity = WindowsIdentity.GetCurrent();
+        using var borrowedTokenHandle = new SafeKernelHandle(
+            currentIdentity.AccessToken.DangerousGetHandle(),
+            ownsHandle: false);
+        string? extractedCurrentSid = (string?)InvokeUnwrapping(extractSidMethod, [borrowedTokenHandle]);
+        Assert.Equal(PipeSecurityHelper.GetCurrentUserSid(), extractedCurrentSid, StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void DirectoryAclHelperQuarantinesPreExistingNtfsJunctionAndFileAtomically()
+    {
+        // 1. Pre-existing NTFS junction pointing to an attacker-controlled target directory.
+        string junctionTarget = Path.Combine(_tempRoot, "junction-target");
+        Directory.CreateDirectory(junctionTarget);
+        string sentinelFile = Path.Combine(junctionTarget, "sentinel.txt");
+        File.WriteAllText(sentinelFile, "do-not-follow");
+
+        string plantedJunctionPath = Path.Combine(_tempRoot, "data-root-junction");
+        CreateNtfsJunction(plantedJunctionPath, junctionTarget);
+        _junctionPaths.Add(plantedJunctionPath);
+
+        Assert.True(DirectoryAclHelper.IsDirectoryReparsePoint(plantedJunctionPath));
+
+        string? quarantinedJunction = DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
+            plantedJunctionPath,
+            quarantineUntrustedExisting: true,
+            enforceWhenNonElevated: true);
+        _hardenedDirectories.Add(plantedJunctionPath);
+
+        Assert.False(string.IsNullOrWhiteSpace(quarantinedJunction));
+        _junctionPaths.Add(quarantinedJunction);
+
+        Assert.True(Directory.Exists(quarantinedJunction));
+        Assert.True(DirectoryAclHelper.IsDirectoryReparsePoint(quarantinedJunction));
+        Assert.True(Directory.Exists(plantedJunctionPath));
+        Assert.False(DirectoryAclHelper.IsDirectoryReparsePoint(plantedJunctionPath));
+        Assert.True(File.Exists(sentinelFile));
+        Assert.False(File.Exists(Path.Combine(plantedJunctionPath, "sentinel.txt")));
+
+        // 2. When quarantine is disabled, an untrusted pre-existing junction must throw UnauthorizedAccessException.
+        string strictJunctionPath = Path.Combine(_tempRoot, "strict-data-root-junction");
+        CreateNtfsJunction(strictJunctionPath, junctionTarget);
+        _junctionPaths.Add(strictJunctionPath);
+
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
+                strictJunctionPath,
+                quarantineUntrustedExisting: false,
+                enforceWhenNonElevated: true));
+
+        // 3. Pre-existing regular file planted at the data root path must be quarantined and replaced by a real directory.
+        string plantedFilePath = Path.Combine(_tempRoot, "data-root-file");
+        File.WriteAllText(plantedFilePath, "planted-file-content");
+
+        string? quarantinedFile = DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
+            plantedFilePath,
+            quarantineUntrustedExisting: true,
+            enforceWhenNonElevated: true);
+        _hardenedDirectories.Add(plantedFilePath);
+
+        Assert.False(string.IsNullOrWhiteSpace(quarantinedFile));
+        Assert.True(File.Exists(quarantinedFile));
+        Assert.Equal("planted-file-content", File.ReadAllText(quarantinedFile));
+        Assert.True(Directory.Exists(plantedFilePath));
+        Assert.False(DirectoryAclHelper.IsDirectoryReparsePoint(plantedFilePath));
+    }
+
+    [Fact]
+    public void DirectoryAclHelperRejectsAndQuarantinesParentContainingChildNtfsJunctionAndBuildsValidEmptyInheritableAcl()
+    {
+        // 1. Verify the empty inheritable RawAcl binary form is non-null, valid, and has 0 explicit ACEs (never a NULL DACL).
+        byte[] emptyAclBytes = DirectoryAclHelper.CreateEmptyInheritableAclBinaryForm();
+        Assert.NotNull(emptyAclBytes);
+        Assert.True(emptyAclBytes.Length >= 8, "Empty Win32 ACL header must be at least 8 bytes.");
+
+        var parsedEmptyAcl = new RawAcl(emptyAclBytes, 0);
+        Assert.Equal(GenericAcl.AclRevision, parsedEmptyAcl.Revision);
+        Assert.Equal(0, parsedEmptyAcl.Count);
+        Assert.Equal(emptyAclBytes.Length, parsedEmptyAcl.BinaryLength);
+
+        // 2. Real parent directory containing a planted child NTFS junction (<dir>\logs -> <target>) must be quarantined
+        //    even when takeOwnershipIfExistingRealDirectory: true (upgrade/repair adoption path).
+        string junctionTarget = Path.Combine(_tempRoot, "child-junction-target");
+        Directory.CreateDirectory(junctionTarget);
+        string targetSentinel = Path.Combine(junctionTarget, "sentinel.txt");
+        File.WriteAllText(targetSentinel, "do-not-follow-child-junction");
+
+        string parentWithChildJunction = Path.Combine(_tempRoot, "parent-with-child-junction");
+        Directory.CreateDirectory(parentWithChildJunction);
+        File.WriteAllText(Path.Combine(parentWithChildJunction, "state.json"), "{\"poisoned\":true}");
+        string plantedChildLogsJunction = Path.Combine(parentWithChildJunction, "logs");
+        CreateNtfsJunction(plantedChildLogsJunction, junctionTarget);
+        _junctionPaths.Add(plantedChildLogsJunction);
+
+        Assert.False(DirectoryAclHelper.IsDirectoryReparsePoint(parentWithChildJunction));
+        Assert.True(DirectoryAclHelper.IsDirectoryReparsePoint(plantedChildLogsJunction));
+
+        string? quarantinedParent = DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
+            parentWithChildJunction,
+            quarantineUntrustedExisting: true,
+            enforceWhenNonElevated: true,
+            takeOwnershipIfExistingRealDirectory: true);
+        _hardenedDirectories.Add(parentWithChildJunction);
+
+        Assert.False(string.IsNullOrWhiteSpace(quarantinedParent));
+        string quarantinedLogsJunction = Path.Combine(quarantinedParent, "logs");
+        _junctionPaths.Add(quarantinedLogsJunction);
+
+        Assert.True(Directory.Exists(quarantinedParent));
+        Assert.True(DirectoryAclHelper.IsDirectoryReparsePoint(quarantinedLogsJunction));
+        Assert.True(Directory.Exists(parentWithChildJunction));
+        Assert.False(DirectoryAclHelper.IsDirectoryReparsePoint(parentWithChildJunction));
+        Assert.False(Directory.Exists(Path.Combine(parentWithChildJunction, "logs")));
+        Assert.False(File.Exists(Path.Combine(parentWithChildJunction, "state.json")));
+        Assert.True(File.Exists(targetSentinel));
+        Assert.Equal("do-not-follow-child-junction", File.ReadAllText(targetSentinel));
+
+        // 3. With quarantine disabled, a deeply nested child junction must throw UnauthorizedAccessException even when
+        //    takeOwnershipIfExistingRealDirectory: true.
+        string strictParent = Path.Combine(_tempRoot, "strict-parent-with-nested-junction");
+        string strictNested = Path.Combine(strictParent, "nested");
+        Directory.CreateDirectory(strictNested);
+        string nestedChildJunction = Path.Combine(strictNested, "cache");
+        CreateNtfsJunction(nestedChildJunction, junctionTarget);
+        _junctionPaths.Add(nestedChildJunction);
+
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
+                strictParent,
+                quarantineUntrustedExisting: false,
+                enforceWhenNonElevated: true,
+                takeOwnershipIfExistingRealDirectory: true));
+
+        Assert.True(File.Exists(targetSentinel));
+        Assert.Equal("do-not-follow-child-junction", File.ReadAllText(targetSentinel));
+    }
+
+    [Fact]
+    public async Task CliHandlesElevationRequiredWithExitCode5AndDispatchesGrantAdminSessionOverNamedPipe()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string currentUserSidString = PipeSecurityHelper.GetCurrentUserSid();
+        var currentUserSid = new SecurityIdentifier(currentUserSidString);
+
+        // 1. ElevationRequired -> exit code 5 + actionable stderr message + Impersonation level negotiated.
+        string elevationPipeName = $"Sandvisor.CliTest.Elevation.{Guid.NewGuid():N}";
+        TokenImpersonationLevel? observedImpersonationLevel = null;
+        IpcRequest? observedStopRequest = null;
+
+        Task elevationServerTask = RunSingleRequestMockPipeServerAsync(
+            elevationPipeName,
+            currentUserSid,
+            (request, impersonationLevel) =>
+            {
+                observedStopRequest = request;
+                observedImpersonationLevel = impersonationLevel;
+                return new IpcResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: "Stopping another user's sandbox requires elevation.",
+                    ErrorCode: IpcErrorCodes.ElevationRequired);
+            },
+            ct);
+
+        using var stopStdout = new StringWriter();
+        using var stopStderr = new StringWriter();
+        int stopExitCode = await CliProgram.RunAsync(
+            ["stop", "sb-elevated"],
+            pipeName: elevationPipeName,
+            outputWriter: stopStdout,
+            errorWriter: stopStderr);
+        await elevationServerTask;
+
+        Assert.Equal(5, stopExitCode);
+        Assert.NotNull(observedStopRequest);
+        Assert.Equal(IpcCommandNames.StopSandbox, observedStopRequest.Command);
+        Assert.Equal("sb-elevated", observedStopRequest.SandboxId);
+        Assert.Equal(TokenImpersonationLevel.Impersonation, observedImpersonationLevel);
+        Assert.Contains("Administrator privileges required", stopStderr.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        // 2. UnauthorizedClient and AccessDenied also return exit code 5.
+        foreach (string deniedCode in new[] { IpcErrorCodes.UnauthorizedClient, IpcErrorCodes.AccessDenied })
+        {
+            string deniedPipeName = $"Sandvisor.CliTest.Denied.{Guid.NewGuid():N}";
+            Task deniedServerTask = RunSingleRequestMockPipeServerAsync(
+                deniedPipeName,
+                currentUserSid,
+                (request, _) => new IpcResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: "Rejected by policy.",
+                    ErrorCode: deniedCode),
+                ct);
+
+            using var statusStdout = new StringWriter();
+            using var statusStderr = new StringWriter();
+            int deniedExitCode = await CliProgram.RunAsync(
+                ["status"],
+                pipeName: deniedPipeName,
+                outputWriter: statusStdout,
+                errorWriter: statusStderr);
+            await deniedServerTask;
+
+            Assert.Equal(5, deniedExitCode);
+            Assert.False(string.IsNullOrWhiteSpace(statusStderr.ToString()));
+        }
+
+        // 3. --grant-admin-session <pid> sends IpcCommandNames.GrantAdminSession with TargetProcessId.
+        const int TargetAppPid = 42424;
+        string grantPipeName = $"Sandvisor.CliTest.Grant.{Guid.NewGuid():N}";
+        IpcRequest? observedGrantRequest = null;
+
+        Task grantServerTask = RunSingleRequestMockPipeServerAsync(
+            grantPipeName,
+            currentUserSid,
+            (request, _) =>
+            {
+                observedGrantRequest = request;
+                return new IpcResponse(request.RequestId, Success: true, HasAdminAccess: true);
+            },
+            ct);
+
+        using var grantStdout = new StringWriter();
+        using var grantStderr = new StringWriter();
+        int grantExitCode = await CliProgram.RunAsync(
+            ["--grant-admin-session", TargetAppPid.ToString(System.Globalization.CultureInfo.InvariantCulture)],
+            pipeName: grantPipeName,
+            outputWriter: grantStdout,
+            errorWriter: grantStderr);
+        await grantServerTask;
+
+        Assert.Equal(0, grantExitCode);
+        Assert.NotNull(observedGrantRequest);
+        Assert.Equal(IpcCommandNames.GrantAdminSession, observedGrantRequest.Command);
+        Assert.Equal(TargetAppPid, observedGrantRequest.TargetProcessId);
+        Assert.True(string.IsNullOrEmpty(grantStderr.ToString()));
+
+        // 4. --grant-admin-session failure returns exit code 5 and writes to stderr.
+        string grantFailPipeName = $"Sandvisor.CliTest.GrantFail.{Guid.NewGuid():N}";
+        Task grantFailServerTask = RunSingleRequestMockPipeServerAsync(
+            grantFailPipeName,
+            currentUserSid,
+            (request, _) => new IpcResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "Caller is not an elevated administrator.",
+                ErrorCode: IpcErrorCodes.ElevationRequired),
+            ct);
+
+        using var grantFailStderr = new StringWriter();
+        int grantFailExitCode = await CliProgram.RunAsync(
+            ["--grant-admin-session", TargetAppPid.ToString(System.Globalization.CultureInfo.InvariantCulture)],
+            pipeName: grantFailPipeName,
+            outputWriter: new StringWriter(),
+            errorWriter: grantFailStderr);
+        await grantFailServerTask;
+
+        Assert.Equal(5, grantFailExitCode);
+        Assert.False(string.IsNullOrWhiteSpace(grantFailStderr.ToString()));
+
+        // 5. Invalid PID returns exit code 2 without contacting the service; --help does not expose internal flag.
+        using var invalidPidStderr = new StringWriter();
+        int invalidPidExitCode = await CliProgram.RunAsync(
+            ["--grant-admin-session", "0"],
+            pipeName: grantPipeName,
+            outputWriter: new StringWriter(),
+            errorWriter: invalidPidStderr);
+        Assert.Equal(2, invalidPidExitCode);
+
+        using var helpStdout = new StringWriter();
+        int helpExitCode = await CliProgram.RunAsync(
+            ["--help"],
+            pipeName: grantPipeName,
+            outputWriter: helpStdout,
+            errorWriter: new StringWriter());
+        Assert.Equal(0, helpExitCode);
+        Assert.DoesNotContain("--grant-admin-session", helpStdout.ToString(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ProcessHardeningAllowsNativeLibraryLoadFromTryAddDllDirectory()
+    {
+        string sourceDll = ResolveProbeNativeDllPath();
+        string customDllDir = Path.Combine(_tempRoot, "custom-dll-dir");
+        Directory.CreateDirectory(customDllDir);
+
+        string uniqueDllName = $"sandvisor_probe_{Guid.NewGuid():N}.dll";
+        string copiedDllPath = Path.Combine(customDllDir, uniqueDllName);
+        File.Copy(sourceDll, copiedDllPath, overwrite: false);
+
+        ProcessHardening.HardenDllSearchOrder();
+
+        // Before adding customDllDir, SafeDirectories bare-name resolution must fail.
+        Assert.False(NativeLibrary.TryLoad(
+            uniqueDllName,
+            typeof(SetupAndCliSecurityIntegrationTests).Assembly,
+            DllImportSearchPath.SafeDirectories,
+            out _));
+
+        nint directoryCookie = ProcessHardening.TryAddDllDirectory(customDllDir);
+        Assert.NotEqual(nint.Zero, directoryCookie);
+
+        nint safeSearchHandle = nint.Zero;
+        nint fullPathHandle = nint.Zero;
+        try
+        {
+            bool loadedBySafeDirectories = NativeLibrary.TryLoad(
+                uniqueDllName,
+                typeof(SetupAndCliSecurityIntegrationTests).Assembly,
+                DllImportSearchPath.SafeDirectories,
+                out safeSearchHandle);
+            Assert.True(
+                loadedBySafeDirectories && safeSearchHandle != nint.Zero,
+                $"Expected NativeLibrary.TryLoad('{uniqueDllName}', SafeDirectories) to resolve from directory added via TryAddDllDirectory.");
+
+            bool loadedByFullPath = NativeLibrary.TryLoad(copiedDllPath, out fullPathHandle);
+            Assert.True(
+                loadedByFullPath && fullPathHandle != nint.Zero,
+                $"Expected NativeLibrary.TryLoad('{copiedDllPath}') to succeed after HardenDllSearchOrder.");
+        }
+        finally
+        {
+            if (fullPathHandle != nint.Zero)
+            {
+                NativeLibrary.Free(fullPathHandle);
+            }
+
+            if (safeSearchHandle != nint.Zero)
+            {
+                NativeLibrary.Free(safeSearchHandle);
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        for (int i = _junctionPaths.Count - 1; i >= 0; i--)
+        {
+            string junctionPath = _junctionPaths[i];
+            if (Directory.Exists(junctionPath) && DirectoryAclHelper.IsDirectoryReparsePoint(junctionPath))
+            {
+                try
+                {
+                    Directory.Delete(junctionPath, recursive: false);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Best-effort junction cleanup.
+                }
+            }
+        }
+
+        SecurityIdentifier? currentUserSid = WindowsIdentity.GetCurrent().User;
+        for (int i = 0; i < _hardenedDirectories.Count; i++)
+        {
+            string dirPath = _hardenedDirectories[i];
+            if (Directory.Exists(dirPath) && currentUserSid is not null)
+            {
+                try
+                {
+                    var restoreSecurity = new DirectorySecurity();
+                    restoreSecurity.AddAccessRule(new FileSystemAccessRule(
+                        currentUserSid,
+                        FileSystemRights.FullControl,
+                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                        PropagationFlags.None,
+                        AccessControlType.Allow));
+                    new DirectoryInfo(dirPath).SetAccessControl(restoreSecurity);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Best-effort ACL restore before deleting test directory.
+                }
+            }
+        }
+
+        if (Directory.Exists(_tempRoot))
+        {
+            try
+            {
+                Directory.Delete(_tempRoot, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Best-effort temp root cleanup.
+            }
+        }
+    }
+
+    private static async Task RunSingleRequestMockPipeServerAsync(
+        string pipeName,
+        SecurityIdentifier allowedUserSid,
+        Func<IpcRequest, TokenImpersonationLevel, IpcResponse> handler,
+        CancellationToken cancellationToken)
+    {
+        await using NamedPipeServerStream serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+            pipeName,
+            allowedUserSid: allowedUserSid,
+            maxNumberOfServerInstances: 1);
+
+        await serverPipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
+
+        CallerIdentityInfo caller = PipeSecurityHelper.VerifyClientCaller(serverPipe, expectedUserSid: allowedUserSid);
+        Assert.Equal(Environment.ProcessId, caller.ProcessId);
+
+        TokenImpersonationLevel impersonationLevel = TokenImpersonationLevel.None;
+        serverPipe.RunAsClient(() =>
+        {
+            using WindowsIdentity? impersonated = WindowsIdentity.GetCurrent(ifImpersonating: true);
+            if (impersonated is not null)
+            {
+                impersonationLevel = impersonated.ImpersonationLevel;
+            }
+        });
+
+        IpcRequest? request = await IpcFraming.ReceiveAsync(
+            serverPipe,
+            SandvisorIpcJsonContext.Default.IpcRequest,
+            cancellationToken).ConfigureAwait(false);
+        Assert.NotNull(request);
+
+        IpcResponse response = handler(request, impersonationLevel);
+        await IpcFraming.SendAsync(
+            serverPipe,
+            response,
+            SandvisorIpcJsonContext.Default.IpcResponse,
+            cancellationToken).ConfigureAwait(false);
+        await serverPipe.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static void CreateNtfsJunction(string junctionPath, string targetPath)
+    {
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = cmdPath,
+            Arguments = $"/c mklink /J \"{junctionPath}\" \"{targetPath}\"",
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+
+        using Process process = Process.Start(startInfo)
+            ?? throw new InvalidOperationException("Failed to start cmd.exe to create NTFS junction.");
+        string stdOut = process.StandardOutput.ReadToEnd();
+        string stdErr = process.StandardError.ReadToEnd();
+        Assert.True(process.WaitForExit(5000), "Timed out waiting for mklink /J.");
+        Assert.True(
+            process.ExitCode == 0,
+            $"mklink /J failed with exit code {process.ExitCode}. stdout='{stdOut}', stderr='{stdErr}'.");
+    }
+
+    private static string ResolveProbeNativeDllPath()
+    {
+        string[] appBaseCandidates =
+        [
+            "e_sqlite3.dll",
+            "libSkiaSharp.dll",
+            "libHarfBuzzSharp.dll",
+            "av_libglesv2.dll",
+        ];
+
+        for (int i = 0; i < appBaseCandidates.Length; i++)
+        {
+            string candidate = Path.Combine(AppContext.BaseDirectory, appBaseCandidates[i]);
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        string systemFallback = Path.Combine(Environment.SystemDirectory, "version.dll");
+        Assert.True(File.Exists(systemFallback), $"Unable to locate a native probe DLL (checked '{systemFallback}').");
+        return systemFallback;
+    }
+
+    private static object? InvokeUnwrapping(MethodInfo method, object?[] parameters)
+    {
+        try
+        {
+            return method.Invoke(null, parameters);
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException is not null)
+        {
+            ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+            throw;
+        }
+    }
+
+    private static Assembly LoadUpToDateSetupAssembly()
+    {
+        string repoRoot = FindRepositoryRoot();
+        string setupProjectPath = Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Sandvisor.Setup.csproj");
+        string[] trackedSources =
+        [
+            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Program.cs"),
+            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "RuntimeBootstrap.cs"),
+            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "InstallerEngine.cs"),
+            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "ServiceControlManager.cs"),
+            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "SetupDiagnosticLog.cs"),
+        ];
+
+        DateTime sourceWriteTimeUtc = DateTime.MinValue;
+        for (int i = 0; i < trackedSources.Length; i++)
+        {
+            DateTime writeTime = File.GetLastWriteTimeUtc(trackedSources[i]);
+            if (writeTime > sourceWriteTimeUtc)
+            {
+                sourceWriteTimeUtc = writeTime;
+            }
+        }
+
+        string[] candidates =
+        [
+            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "bin", "Release", "net10.0-windows", "Sandvisor.Setup.dll"),
+            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "bin", "Debug", "net10.0-windows", "Sandvisor.Setup.dll"),
+        ];
+
+        string? freshestUpToDate = null;
+        DateTime freshestTimeUtc = DateTime.MinValue;
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            if (File.Exists(candidates[i]))
+            {
+                DateTime dllTimeUtc = File.GetLastWriteTimeUtc(candidates[i]);
+                if (dllTimeUtc >= sourceWriteTimeUtc && dllTimeUtc > freshestTimeUtc)
+                {
+                    freshestUpToDate = candidates[i];
+                    freshestTimeUtc = dllTimeUtc;
+                }
+            }
+        }
+
+        if (freshestUpToDate is null)
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = "dotnet",
+                Arguments = $"build \"{setupProjectPath}\" -c Release --nologo",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+            };
+
+            using Process process = Process.Start(startInfo)
+                ?? throw new InvalidOperationException("Failed to invoke dotnet build for Sandvisor.Setup.");
+            string buildOutput = process.StandardOutput.ReadToEnd();
+            string buildError = process.StandardError.ReadToEnd();
+            Assert.True(process.WaitForExit(120_000), "Timed out building Sandvisor.Setup for integration test.");
+            Assert.True(
+                process.ExitCode == 0,
+                $"Building Sandvisor.Setup failed (exit {process.ExitCode}): {buildOutput}\n{buildError}");
+
+            freshestUpToDate = candidates[0];
+        }
+
+        Assert.True(File.Exists(freshestUpToDate), $"Compiled Sandvisor.Setup.dll not found at '{freshestUpToDate}'.");
+        return Assembly.LoadFrom(freshestUpToDate);
+    }
+
+    private static string FindRepositoryRoot([CallerFilePath] string callerFilePath = "")
+    {
+        string? callerDirectory = Path.GetDirectoryName(callerFilePath);
+        string[] roots = string.IsNullOrWhiteSpace(callerDirectory)
+            ? [AppContext.BaseDirectory]
+            : [AppContext.BaseDirectory, callerDirectory];
+
+        for (int i = 0; i < roots.Length; i++)
+        {
+            DirectoryInfo? current = new DirectoryInfo(roots[i]);
+            while (current is not null)
+            {
+                if (File.Exists(Path.Combine(current.FullName, "Sandvisor.slnx")))
+                {
+                    return current.FullName;
+                }
+
+                current = current.Parent;
+            }
+        }
+
+        throw new InvalidOperationException(
+            $"Could not locate Sandvisor.slnx walking upward from '{AppContext.BaseDirectory}'.");
+    }
+}

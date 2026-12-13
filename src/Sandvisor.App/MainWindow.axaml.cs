@@ -188,6 +188,10 @@ public sealed partial class MainWindow : Window
         }
 
         Activate();
+        if (_initialized && !_cleanedUp)
+        {
+            _ = RefreshStateSafeAsync();
+        }
     }
 
     internal void CleanupOnShutdown()
@@ -236,6 +240,22 @@ public sealed partial class MainWindow : Window
             RecordNormalBoundsIfApplicable();
             e.Cancel = true;
             Hide();
+            _ = _viewModel.OnHiddenToTrayAsync();
+        }
+    }
+
+    private async Task RefreshStateSafeAsync()
+    {
+        try
+        {
+            await _viewModel.RefreshStateAsync();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Tray", "Failed to refresh state after restoring from tray.", ex);
         }
     }
 

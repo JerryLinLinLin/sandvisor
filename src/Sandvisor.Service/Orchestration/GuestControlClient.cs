@@ -956,17 +956,22 @@ internal sealed partial class GuestControlClient
         string hostFilePath,
         string guestDestinationPath,
         bool grantUserAccess = true,
+        CallerIdentityInfo? caller = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hostFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(guestDestinationPath);
 
-        long startedAt = Stopwatch.GetTimestamp();
-        long totalLength = 0;
-
-        try
-        {
-            await using var fileStream = new FileStream(
+        await using FileStream fileStream = caller is not null
+            ? PipeSecurityHelper.OpenFileStreamAsCaller(
+                caller,
+                hostFilePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: FileTransferChunkBytes,
+                options: FileOptions.Asynchronous | FileOptions.SequentialScan)
+            : new FileStream(
                 hostFilePath,
                 FileMode.Open,
                 FileAccess.Read,
@@ -974,6 +979,29 @@ internal sealed partial class GuestControlClient
                 bufferSize: FileTransferChunkBytes,
                 FileOptions.Asynchronous | FileOptions.SequentialScan);
 
+        await SendFileFromStreamAsync(
+            runtimeVmId,
+            fileStream,
+            guestDestinationPath,
+            grantUserAccess,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task SendFileFromStreamAsync(
+        Guid runtimeVmId,
+        Stream sourceStream,
+        string guestDestinationPath,
+        bool grantUserAccess = true,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(sourceStream);
+        ArgumentException.ThrowIfNullOrWhiteSpace(guestDestinationPath);
+
+        long startedAt = Stopwatch.GetTimestamp();
+        long totalLength = 0;
+
+        try
+        {
             // Stream all chunks over ONE persistent HvSocket connection to avoid per-chunk handshakes.
             await using HvSocketStream stream = await HvSocketClient.ConnectAsync(
                 runtimeVmId,
@@ -981,13 +1009,13 @@ internal sealed partial class GuestControlClient
                 s_connectTimeout,
                 cancellationToken).ConfigureAwait(false);
 
-            totalLength = fileStream.Length;
+            totalLength = sourceStream.Length;
             byte[] buffer = new byte[Math.Min(FileTransferChunkBytes, (int)Math.Max(1L, totalLength))];
             long offset = 0;
 
             do
             {
-                int bytesRead = await fileStream
+                int bytesRead = await sourceStream
                     .ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)
                     .ConfigureAwait(false);
 
@@ -1060,6 +1088,44 @@ internal sealed partial class GuestControlClient
         }
 
         string tempPath = fullDestinationPath + $".{Guid.NewGuid():N}.tmp";
+
+        try
+        {
+            await using (var fileStream = new FileStream(
+                tempPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: FileTransferChunkBytes,
+                FileOptions.Asynchronous))
+            {
+                await ReadFileToStreamAsync(
+                    runtimeVmId,
+                    guestFilePath,
+                    fileStream,
+                    deleteAfterRead,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            File.Move(tempPath, fullDestinationPath, overwrite: true);
+        }
+        catch
+        {
+            HostEnvironmentService.TryDeleteFileBestEffort(tempPath);
+            throw;
+        }
+    }
+
+    public async Task ReadFileToStreamAsync(
+        Guid runtimeVmId,
+        string guestFilePath,
+        Stream destinationStream,
+        bool deleteAfterRead = false,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(guestFilePath);
+        ArgumentNullException.ThrowIfNull(destinationStream);
+
         long startedAt = Stopwatch.GetTimestamp();
         long totalReadBytes = 0;
 
@@ -1071,69 +1137,59 @@ internal sealed partial class GuestControlClient
                 s_connectTimeout,
                 cancellationToken).ConfigureAwait(false);
 
-            await using (var fileStream = new FileStream(
-                tempPath,
-                FileMode.CreateNew,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: FileTransferChunkBytes,
-                FileOptions.Asynchronous))
+            long offset = 0;
+
+            while (true)
             {
-                long offset = 0;
+                var chunkRequest = new GuestControlRequest(
+                    RequestId: Guid.NewGuid().ToString("N"),
+                    Command: GuestControlCommands.ReadFile,
+                    FilePath: guestFilePath,
+                    FileOffset: offset,
+                    MaxChunkBytes: FileTransferChunkBytes,
+                    DeleteAfterRead: deleteAfterRead);
 
-                while (true)
+                using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                chunkTimeoutCts.CancelAfter(s_defaultRequestTimeout);
+
+                await IpcFraming.SendAsync(
+                    stream,
+                    chunkRequest,
+                    SandvisorIpcJsonContext.Default.GuestControlRequest,
+                    chunkTimeoutCts.Token).ConfigureAwait(false);
+
+                GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+                    stream,
+                    SandvisorIpcJsonContext.Default.GuestControlResponse,
+                    chunkTimeoutCts.Token).ConfigureAwait(false);
+
+                if (response is null || !response.Success)
                 {
-                    var chunkRequest = new GuestControlRequest(
-                        RequestId: Guid.NewGuid().ToString("N"),
-                        Command: GuestControlCommands.ReadFile,
-                        FilePath: guestFilePath,
-                        FileOffset: offset,
-                        MaxChunkBytes: FileTransferChunkBytes,
-                        DeleteAfterRead: deleteAfterRead);
-
-                    using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    chunkTimeoutCts.CancelAfter(s_defaultRequestTimeout);
-
-                    await IpcFraming.SendAsync(
-                        stream,
-                        chunkRequest,
-                        SandvisorIpcJsonContext.Default.GuestControlRequest,
-                        chunkTimeoutCts.Token).ConfigureAwait(false);
-
-                    GuestControlResponse? response = await IpcFraming.ReceiveAsync(
-                        stream,
-                        SandvisorIpcJsonContext.Default.GuestControlResponse,
-                        chunkTimeoutCts.Token).ConfigureAwait(false);
-
-                    if (response is null || !response.Success)
-                    {
-                        throw new IOException(
-                            $"GuestAgent failed to read guest file '{guestFilePath}' at offset {offset}: {response?.ErrorMessage ?? "Connection closed."}");
-                    }
-
-                    byte[] chunk = string.IsNullOrEmpty(response.ContentBase64)
-                        ? []
-                        : Convert.FromBase64String(response.ContentBase64);
-
-                    if (chunk.Length > 0)
-                    {
-                        await fileStream.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
-                        offset += chunk.Length;
-                    }
-
-                    if (response.IsEndOfFile == true
-                        || chunk.Length == 0
-                        || (response.TotalFileBytes.HasValue && offset >= response.TotalFileBytes.Value))
-                    {
-                        break;
-                    }
+                    throw new IOException(
+                        $"GuestAgent failed to read guest file '{guestFilePath}' at offset {offset}: {response?.ErrorMessage ?? "Connection closed."}");
                 }
 
-                totalReadBytes = offset;
-                await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                byte[] chunk = string.IsNullOrEmpty(response.ContentBase64)
+                    ? []
+                    : Convert.FromBase64String(response.ContentBase64);
+
+                if (chunk.Length > 0)
+                {
+                    await destinationStream.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
+                    offset += chunk.Length;
+                }
+
+                if (response.IsEndOfFile == true
+                    || chunk.Length == 0
+                    || (response.TotalFileBytes.HasValue && offset >= response.TotalFileBytes.Value))
+                {
+                    break;
+                }
             }
 
-            File.Move(tempPath, fullDestinationPath, overwrite: true);
+            totalReadBytes = offset;
+            await destinationStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+
             if (_logger.IsEnabled(LogLevel.Debug))
             {
                 double elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
@@ -1142,7 +1198,6 @@ internal sealed partial class GuestControlClient
         }
         catch (Exception ex)
         {
-            HostEnvironmentService.TryDeleteFileBestEffort(tempPath);
             if (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
             {
                 LogReadFileFailed(_logger, runtimeVmId, guestFilePath, ex);

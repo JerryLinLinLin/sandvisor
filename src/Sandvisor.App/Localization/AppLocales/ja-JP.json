@@ -330,7 +330,6 @@
   "Settings.ServiceStatusLabel": "バックグラウンドサービス",
   "Settings.ServiceConnected": "接続済み",
   "Settings.ServiceDisconnected": "オフライン",
-  "Settings.OpenDataFolderTooltip": "エクスプローラーでフォルダーを開く",
   "Dialog.MaintenanceClosedTitle": "テンプレートエディターを閉じました",
   "Dialog.MaintenanceClosedMessage": "変更内容を新しいサンドボックスやクイック起動で使用できるよう、テンプレート「{0}」を今すぐ確定してロックしますか？",
   "Dialog.MaintenanceSealNow": "今すぐ確定",
@@ -714,5 +713,7 @@
   "Agent.BannerTemporaryDesc": "一時サンドボックス内のエージェントが応答を停止しました。動作監視、シームレスウィンドウ、自動消去が一時停止しています。終了するには強制停止してください。",
   "Agent.UnavailableControlTooltip": "エージェント無応答中は操作できません",
   "Agent.InspectorBanner": "ゲストエージェントが切断されたため、リアルタイム記録が一時停止しています。過去に記録された履歴は引き続き閲覧できます。",
-  "Agent.InspectorOpenSandbox": "サンドボックスを開く"
+  "Agent.InspectorOpenSandbox": "サンドボックスを開く",
+  "Sandboxes.AdminViewTooltip": "すべてのユーザーのサンドボックスを表示（管理者の承認が必要）",
+  "Common.ElevationCancelled": "管理者の承認がキャンセルされました。変更は適用されませんでした。"
 }

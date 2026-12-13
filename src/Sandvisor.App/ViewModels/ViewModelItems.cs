@@ -737,7 +737,7 @@ public sealed partial class SnapshotItemViewModel : ObservableObject
     public SnapshotItemViewModel(SnapshotRecord record)
     {
         Record = record;
-        FileSizeBytes = FileSizeHelper.TryReadFileSizeBytes(record.FrozenVhdxPath);
+        FileSizeBytes = record.FileSizeBytes ?? FileSizeHelper.TryReadFileSizeBytes(record.FrozenVhdxPath);
     }
 
     public SnapshotRecord Record { get; }
@@ -1128,7 +1128,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
         DependentSandboxCount = dependentSandboxCount;
         IsMaintenanceOpen = isMaintenanceOpen;
         IsOutdated = isOutdated;
-        DiskSizeBytes = FileSizeHelper.TryReadFileSizeBytes(record.VhdxPath);
+        DiskSizeBytes = record.FileSizeBytes ?? FileSizeHelper.TryReadFileSizeBytes(record.VhdxPath);
     }
 
     [ObservableProperty]
@@ -1348,7 +1348,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
         DependentSandboxCount = dependentSandboxCount;
         IsMaintenanceOpen = isMaintenanceOpen;
         IsOutdated = isOutdated;
-        DiskSizeBytes = FileSizeHelper.TryReadFileSizeBytes(record.VhdxPath);
+        DiskSizeBytes = record.FileSizeBytes ?? FileSizeHelper.TryReadFileSizeBytes(record.VhdxPath);
     }
 
     public string SubtitleText => IsMaintenanceOpen

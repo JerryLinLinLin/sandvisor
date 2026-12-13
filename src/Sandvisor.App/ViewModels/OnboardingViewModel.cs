@@ -68,6 +68,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     private readonly Func<bool, Task> _onExitOnboardingAsync;
     private readonly Action _toggleTheme;
     private readonly Func<bool> _isDarkTheme;
+    private readonly Action<string, string> _showToast;
     private readonly Action<string> _showErrorDialog;
 
     private CancellationTokenSource? _buildPollCts;
@@ -97,6 +98,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         Func<bool, Task> onExitOnboardingAsync,
         Action toggleTheme,
         Func<bool> isDarkTheme,
+        Action<string, string> showToast,
         Action<string> showErrorDialog)
     {
         _backend = backend;
@@ -104,6 +106,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         _onExitOnboardingAsync = onExitOnboardingAsync;
         _toggleTheme = toggleTheme;
         _isDarkTheme = isDarkTheme;
+        _showToast = showToast;
         _showErrorDialog = showErrorDialog;
 
         CurrentStep = OnboardingStep.SelectIso;
@@ -456,6 +459,13 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                if (IsElevationRequired(response))
+                {
+                    AppDiagnostics.Info("Onboarding", $"InspectIso elevation prompt was cancelled for '{path}'.");
+                    _showToast(Loc.Instance.LibraryTabBaseImages, Loc.Instance.CommonElevationCancelled);
+                    return;
+                }
+
                 AppDiagnostics.Warning("Onboarding", $"InspectIso failed for '{path}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
@@ -582,9 +592,16 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 
         if (!response.Success)
         {
-            AppDiagnostics.Warning("Onboarding", $"BuildBaseImage failed for '{name}': {response.ErrorMessage}");
             IsBuilding = false;
             CurrentStep = OnboardingStep.PickEdition;
+            if (IsElevationRequired(response))
+            {
+                AppDiagnostics.Info("Onboarding", $"BuildBaseImage elevation prompt was cancelled for '{name}'.");
+                _showToast(Loc.Instance.LibraryTabBaseImages, Loc.Instance.CommonElevationCancelled);
+                return;
+            }
+
+            AppDiagnostics.Warning("Onboarding", $"BuildBaseImage failed for '{name}': {response.ErrorMessage}");
             _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
             return;
         }
@@ -668,6 +685,13 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                if (IsElevationRequired(response))
+                {
+                    AppDiagnostics.Info("Onboarding", $"CreateTemplate elevation prompt was cancelled for '{templateName}'.");
+                    _showToast(Loc.Instance.LibraryTabTemplates, Loc.Instance.CommonElevationCancelled);
+                    return;
+                }
+
                 AppDiagnostics.Warning("Onboarding", $"CreateTemplate failed for '{templateName}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
@@ -1047,5 +1071,10 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasTemplateBuildSteps));
         OnPropertyChanged(nameof(ShowTemplateBuildProgress));
         OnPropertyChanged(nameof(TemplateBuildProgressTitle));
+    }
+
+    private static bool IsElevationRequired(IpcResponse response)
+    {
+        return string.Equals(response.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase);
     }
 }

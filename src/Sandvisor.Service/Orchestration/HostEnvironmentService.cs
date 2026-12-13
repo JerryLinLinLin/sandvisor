@@ -1,8 +1,8 @@
 using System.Globalization;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using Microsoft.Extensions.Logging;
+using Microsoft.Win32;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
@@ -14,11 +14,6 @@ namespace Sandvisor.Service.Orchestration;
 
 internal static partial class HostEnvironmentService
 {
-    private const uint ProcessQueryLimitedInformation = 0x1000u;
-    private const uint TokenQuery = 0x0008u;
-
-    private static readonly byte[] s_builtinAdministratorsSidBytes = CreateBuiltinAdministratorsSidBytes();
-
     public static bool IsRunningElevated()
     {
         using WindowsIdentity identity = WindowsIdentity.GetCurrent();
@@ -68,40 +63,134 @@ internal static partial class HostEnvironmentService
         return Sandvisor.Core.Networking.HcnNetworkManager.EnumerateHostNetworkAdapters();
     }
 
-    public static bool IsCallerAuthorizedForSession(CallerIdentityInfo caller, string sessionOwnerSid)
+    public static bool IsOwnedByCaller(string? resourceOwnerSid, string? callerSid)
+    {
+        return !string.IsNullOrWhiteSpace(resourceOwnerSid)
+            && !string.IsNullOrWhiteSpace(callerSid)
+            && string.Equals(resourceOwnerSid.Trim(), callerSid.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsCallerAuthorizedForResource(
+        CallerIdentityInfo caller,
+        string? resourceOwnerSid,
+        bool isEffectiveAdmin)
     {
         ArgumentNullException.ThrowIfNull(caller);
 
-        if (string.IsNullOrWhiteSpace(sessionOwnerSid))
+        if (isEffectiveAdmin || caller.IsElevatedAdmin)
         {
             return true;
         }
 
-        if (string.Equals(sessionOwnerSid, caller.Sid, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        if (TryParseSecurityIdentifier(caller.Sid, out SecurityIdentifier? callerSid)
-            && callerSid is not null
-            && (callerSid.IsWellKnown(WellKnownSidType.LocalSystemSid)
-                || callerSid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)))
-        {
-            return true;
-        }
-
-        return caller.ProcessId > 0 && IsProcessTokenAdministrator(caller.ProcessId);
+        return IsOwnedByCaller(resourceOwnerSid, caller.Sid);
     }
 
-    public static void EnforceCallerAuthorizedForSession(CallerIdentityInfo caller, ActiveSandboxSession session)
+    public static bool IsCallerAuthorizedForSession(
+        CallerIdentityInfo caller,
+        ActiveSandboxSession session,
+        bool isEffectiveAdmin = false)
     {
         ArgumentNullException.ThrowIfNull(caller);
         ArgumentNullException.ThrowIfNull(session);
 
-        if (!IsCallerAuthorizedForSession(caller, session.OwnerSid))
+        if (session.IsTemplateMaintenance)
+        {
+            return isEffectiveAdmin || caller.IsElevatedAdmin;
+        }
+
+        return IsCallerAuthorizedForResource(caller, session.OwnerSid, isEffectiveAdmin);
+    }
+
+    public static void EnforceCallerAuthorizedForSession(
+        CallerIdentityInfo caller,
+        ActiveSandboxSession session,
+        bool isEffectiveAdmin = false)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+        ArgumentNullException.ThrowIfNull(session);
+
+        if (!IsCallerAuthorizedForSession(caller, session, isEffectiveAdmin))
         {
             throw new UnauthorizedAccessException(
-                $"Sandbox '{session.SandboxId}' is owned by a different user SID.");
+                session.IsTemplateMaintenance
+                    ? $"Template maintenance session '{session.SandboxId}' requires administrator privileges."
+                    : $"Sandbox '{session.SandboxId}' is owned by a different user SID.");
+        }
+    }
+
+    public static string ResolveCallerDefaultExportDirectory(CallerIdentityInfo caller)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+
+        string? desktop = PipeSecurityHelper.TryResolveCallerDesktopDirectory(caller);
+        if (!string.IsNullOrWhiteSpace(desktop)
+            && PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(desktop)))
+        {
+            return desktop;
+        }
+
+        string? profileDirectory = TryResolveCallerProfileDirectory(caller.Sid);
+        if (!string.IsNullOrWhiteSpace(profileDirectory))
+        {
+            string profileDesktop = Path.Combine(profileDirectory, "Desktop");
+            if (PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(profileDesktop)))
+            {
+                return profileDesktop;
+            }
+
+            string profileTemp = Path.Combine(profileDirectory, "AppData", "Local", "Temp");
+            if (PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(profileTemp)))
+            {
+                return profileTemp;
+            }
+        }
+
+        throw new ArgumentException(
+            "Unable to resolve a default export directory for the calling user. Specify an explicit output path.");
+    }
+
+    private static string? TryResolveCallerProfileDirectory(string? callerSid)
+    {
+        if (string.IsNullOrWhiteSpace(callerSid))
+        {
+            return null;
+        }
+
+        string normalizedSid;
+        try
+        {
+            normalizedSid = new SecurityIdentifier(callerSid.Trim()).Value;
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+
+        try
+        {
+            using RegistryKey? profileKey = Registry.LocalMachine.OpenSubKey(
+                $@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{normalizedSid}",
+                writable: false);
+            if (profileKey?.GetValue("ProfileImagePath") is not string rawProfilePath
+                || string.IsNullOrWhiteSpace(rawProfilePath))
+            {
+                return null;
+            }
+
+            string expanded = Environment.ExpandEnvironmentVariables(rawProfilePath.Trim());
+            return PipeSecurityHelper.ValidateCallerHostPathSyntax(expanded);
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
         }
     }
 
@@ -403,6 +492,14 @@ internal static partial class HostEnvironmentService
         {
             return -1;
         }
+        catch (ArgumentException)
+        {
+            return -1;
+        }
+        catch (NotSupportedException)
+        {
+            return -1;
+        }
     }
 
     public static string FormatFileSizeForTrace(string? filePath)
@@ -433,87 +530,6 @@ internal static partial class HostEnvironmentService
 
         return string.Create(CultureInfo.InvariantCulture, $"{bytes} B");
     }
-
-    private static bool TryParseSecurityIdentifier(string? rawSid, out SecurityIdentifier? sid)
-    {
-        if (string.IsNullOrWhiteSpace(rawSid))
-        {
-            sid = null;
-            return false;
-        }
-
-        try
-        {
-            sid = new SecurityIdentifier(rawSid.Trim());
-            return true;
-        }
-        catch (ArgumentException)
-        {
-            sid = null;
-            return false;
-        }
-    }
-
-    private static unsafe bool IsProcessTokenAdministrator(int processId)
-    {
-        using SafeKernelHandle processHandle = OpenProcess(
-            ProcessQueryLimitedInformation,
-            false,
-            (uint)processId);
-        if (processHandle.IsInvalid)
-        {
-            return false;
-        }
-
-        if (!OpenProcessToken(processHandle, TokenQuery, out SafeKernelHandle tokenHandle))
-        {
-            return false;
-        }
-
-        using (tokenHandle)
-        {
-            if (tokenHandle.IsInvalid)
-            {
-                return false;
-            }
-
-            fixed (byte* sidPtr = s_builtinAdministratorsSidBytes)
-            {
-                return CheckTokenMembership(tokenHandle, (nint)sidPtr, out bool isMember) && isMember;
-            }
-        }
-    }
-
-    private static byte[] CreateBuiltinAdministratorsSidBytes()
-    {
-        var adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-        byte[] bytes = new byte[adminSid.BinaryLength];
-        adminSid.GetBinaryForm(bytes, 0);
-        return bytes;
-    }
-
-    [LibraryImport("kernel32.dll", EntryPoint = "OpenProcess", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial SafeKernelHandle OpenProcess(
-        uint dwDesiredAccess,
-        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
-        uint dwProcessId);
-
-    [LibraryImport("advapi32.dll", EntryPoint = "OpenProcessToken", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool OpenProcessToken(
-        SafeKernelHandle processHandle,
-        uint desiredAccess,
-        out SafeKernelHandle tokenHandle);
-
-    [LibraryImport("advapi32.dll", EntryPoint = "CheckTokenMembership", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool CheckTokenMembership(
-        SafeKernelHandle tokenHandle,
-        nint sidToCheck,
-        [MarshalAs(UnmanagedType.Bool)] out bool isMember);
 
     [LoggerMessage(
         EventId = 2003,

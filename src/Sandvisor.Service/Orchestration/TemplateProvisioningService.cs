@@ -416,6 +416,15 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         }
 
         string trimmedBaseImageId = createRequest.BaseImageId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedBaseImageId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.InvalidResourceId", trimmedBaseImageId),
+                ErrorCode: IpcErrorCodes.AccessDenied);
+        }
+
         string trimmedName = createRequest.Name.Trim();
         string trimmedDescription = createRequest.Description?.Trim() ?? string.Empty;
 
@@ -704,7 +713,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                 if (string.IsNullOrWhiteSpace(resolvedGuestAgentPath) || !File.Exists(resolvedGuestAgentPath))
                 {
                     throw new FileNotFoundException(
-                        "Sandvisor.GuestAgent.exe was not found. Deploy Sandvisor.GuestAgent.exe alongside Sandvisor.Service.exe or provide GuestAgentBinaryPath.",
+                        "Sandvisor.GuestAgent.exe was not found. Deploy Sandvisor.GuestAgent.exe alongside Sandvisor.Service.exe.",
                         resolvedGuestAgentPath);
                 }
 

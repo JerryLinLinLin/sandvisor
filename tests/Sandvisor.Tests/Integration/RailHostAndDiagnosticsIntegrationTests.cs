@@ -255,7 +255,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         serviceLogger.LogWarning("standard-mode-service-warning-marker");
         serviceLogger.LogDebug("standard-mode-service-debug-hidden");
 
-        var caller = new CallerIdentityInfo(Environment.ProcessId, "S-1-5-21-0-0-0-1001");
+        var caller = new CallerIdentityInfo(Environment.ProcessId, "S-1-5-21-0-0-0-1001", IsElevatedAdmin: true);
         IpcResponse statusResp = await orchestrator.HandleRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
             caller,
