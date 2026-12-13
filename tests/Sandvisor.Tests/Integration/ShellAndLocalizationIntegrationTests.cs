@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Reflection;
+using System.Runtime.Loader;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -19,7 +20,9 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
     [JsonSerializable(typeof(Dictionary<string, string>))]
     private sealed partial class TestLocaleJsonContext : JsonSerializerContext;
 
-    private const int ExpectedSeparatorBeforeFlag = 0x20;
+    private const string ExpectedShellExtClsid = "53414E44-5348-454C-4C00-000000000001";
+    private const string ExpectedCertumPublisherSubject =
+        "CN=Open Source Developer Hai Lin, O=Open Source Developer, L=Spring, S=Texas, C=US";
 
     private static readonly string[] s_expectedLocaleCodes =
     [
@@ -67,32 +70,186 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
     }
 
     [Fact]
-    public void ClassicContextMenuRegistrarInstallsAllVerbsAndUninstallsCleanly()
+    public void ModernContextMenuRegistrarDetectsInstallationCleansLegacyKeysAndRejectsUnsignedDirectories()
     {
-        var registrar = new ClassicContextMenuRegistrar(Registry.CurrentUser, _testRegistryBasePath);
-        string fakeCliPath = Path.Combine(_tempRoot, "sandvisor-cli.exe");
+        // 1. IsInstalled() matches Sandvisor.ShellExt_* subkeys under an isolated HKCU test packages path.
+        string testPackagesPath = $@"{_testRegistryBasePath}\AppModelPackages";
+        var registrar = new ModernContextMenuRegistrar(Registry.CurrentUser, testPackagesPath);
 
         Assert.False(registrar.IsInstalled());
 
-        registrar.Install(fakeCliPath);
+        using (RegistryKey packagesKey = Registry.CurrentUser.CreateSubKey(testPackagesPath, writable: true)!)
+        {
+            using (packagesKey.CreateSubKey("Contoso.OtherApp_1.0.0.0_neutral__1234567890abc", writable: true))
+            {
+            }
 
-        Assert.True(registrar.IsInstalled());
+            Assert.False(registrar.IsInstalled());
 
-        VerifyRootEntry(@"*\shell\Sandvisor", "Sandvisor.ContextMenu");
-        VerifyRootEntry(@"Directory\shell\Sandvisor", "Sandvisor.ContextMenu");
-        VerifyRootEntry(@"Directory\Background\shell\Sandvisor", "Sandvisor.ContextMenu.Background");
+            const string TestPackageFullName = "Sandvisor.ShellExt_1.3.0.0_neutral__8wekyb3d8bbwe";
+            using (packagesKey.CreateSubKey(TestPackageFullName, writable: true))
+            {
+            }
 
-        VerifySubCommandStore("Sandvisor.ContextMenu", fakeCliPath, "%1");
-        VerifySubCommandStore("Sandvisor.ContextMenu.Background", fakeCliPath, "%V");
+            Assert.True(registrar.IsInstalled());
 
-        registrar.Uninstall();
+            packagesKey.DeleteSubKeyTree(TestPackageFullName, throwOnMissingSubKey: false);
+            Assert.False(registrar.IsInstalled());
+        }
 
-        Assert.False(registrar.IsInstalled());
-        AssertSubKeyMissing(@"*\shell\Sandvisor");
-        AssertSubKeyMissing(@"Directory\shell\Sandvisor");
-        AssertSubKeyMissing(@"Directory\Background\shell\Sandvisor");
-        AssertSubKeyMissing("Sandvisor.ContextMenu");
-        AssertSubKeyMissing("Sandvisor.ContextMenu.Background");
+        // 2. RemoveLegacyClassicContextMenuKeys deletes only the 5 legacy Sandvisor keys and preserves unrelated siblings.
+        string legacyClassesBasePath = $@"{_testRegistryBasePath}\LegacyClasses";
+        string[] legacySandvisorPaths =
+        [
+            @"*\shell\Sandvisor",
+            @"Directory\shell\Sandvisor",
+            @"Directory\Background\shell\Sandvisor",
+            "Sandvisor.ContextMenu",
+            "Sandvisor.ContextMenu.Background",
+        ];
+        string[] unrelatedSiblingPaths =
+        [
+            @"*\shell\UnrelatedTool",
+            @"Directory\shell\UnrelatedFolderTool",
+            "OtherVendor.ContextMenu",
+        ];
+
+        for (int i = 0; i < legacySandvisorPaths.Length; i++)
+        {
+            string fullPath = $@"{legacyClassesBasePath}\{legacySandvisorPaths[i]}\shell\01_RunEphemeral\command";
+            using RegistryKey created = Registry.CurrentUser.CreateSubKey(fullPath, writable: true)!;
+            created.SetValue(string.Empty, "\"Sandvisor.App.exe\" --run-ephemeral \"%1\"", RegistryValueKind.String);
+        }
+
+        for (int i = 0; i < unrelatedSiblingPaths.Length; i++)
+        {
+            string fullPath = $@"{legacyClassesBasePath}\{unrelatedSiblingPaths[i]}";
+            using RegistryKey sibling = Registry.CurrentUser.CreateSubKey(fullPath, writable: true)!;
+            sibling.SetValue("PreserveMe", "yes", RegistryValueKind.String);
+        }
+
+        ModernContextMenuRegistrar.RemoveLegacyClassicContextMenuKeys(Registry.CurrentUser, legacyClassesBasePath);
+
+        for (int i = 0; i < legacySandvisorPaths.Length; i++)
+        {
+            using RegistryKey? deleted = Registry.CurrentUser.OpenSubKey(
+                $@"{legacyClassesBasePath}\{legacySandvisorPaths[i]}",
+                writable: false);
+            Assert.Null(deleted);
+        }
+
+        for (int i = 0; i < unrelatedSiblingPaths.Length; i++)
+        {
+            using RegistryKey? preserved = Registry.CurrentUser.OpenSubKey(
+                $@"{legacyClassesBasePath}\{unrelatedSiblingPaths[i]}",
+                writable: false);
+            Assert.NotNull(preserved);
+            Assert.Equal("yes", preserved.GetValue("PreserveMe") as string);
+        }
+
+        // 3. CanRegisterInDirectory rejects missing, incomplete, and unsigned local build directories.
+        Assert.False(ModernContextMenuRegistrar.CanRegisterInDirectory(string.Empty));
+        Assert.False(ModernContextMenuRegistrar.CanRegisterInDirectory(Path.Combine(_tempRoot, "does-not-exist")));
+
+        string unsignedInstallDir = Path.Combine(_tempRoot, "unsigned-install");
+        Directory.CreateDirectory(unsignedInstallDir);
+        Assert.False(ModernContextMenuRegistrar.CanRegisterInDirectory(unsignedInstallDir));
+
+        File.WriteAllBytes(Path.Combine(unsignedInstallDir, ModernContextMenuRegistrar.ShellExtDllFileName), [0x4D, 0x5A]);
+        Assert.False(ModernContextMenuRegistrar.CanRegisterInDirectory(unsignedInstallDir));
+
+        File.WriteAllBytes(Path.Combine(unsignedInstallDir, ModernContextMenuRegistrar.MsixFileName), [0x50, 0x4B, 0x03, 0x04]);
+        Assert.False(ModernContextMenuRegistrar.CanRegisterInDirectory(unsignedInstallDir));
+    }
+
+    [Fact]
+    public async Task ShellExtBatchCommandLineAppxManifestAndCliUsageMeetWin11SparsePackageContract()
+    {
+        // 1. LauncherHelper.BuildBatchCommandLine formats multi-file command lines with Windows quote/backslash escaping.
+        string appExe = @"C:\Program Files\Sandvisor\Sandvisor.App.exe";
+        string batchCommandLine = InvokeShellExtBuildBatchCommandLine(
+            appExe,
+            "--run-ephemeral",
+            [
+                @"C:\Users\Alice\Downloads\first sample.exe",
+                @"C:\Folder With Trailing Backslash\",
+                @"C:\Quoted ""File""\run.bat",
+                "   ",
+            ]);
+
+        Assert.Equal(
+            "\"C:\\Program Files\\Sandvisor\\Sandvisor.App.exe\" --run-ephemeral "
+            + "\"C:\\Users\\Alice\\Downloads\\first sample.exe\" "
+            + "\"C:\\Folder With Trailing Backslash\\\\\" "
+            + "\"C:\\Quoted \\\"File\\\"\\run.bat\"",
+            batchCommandLine);
+
+        string chooseBatchLine = InvokeShellExtBuildBatchCommandLine(
+            appExe,
+            "--choose",
+            [@"C:\path1.exe", @"C:\path2.exe"]);
+        Assert.Equal(
+            "\"C:\\Program Files\\Sandvisor\\Sandvisor.App.exe\" --choose \"C:\\path1.exe\" \"C:\\path2.exe\"",
+            chooseBatchLine);
+
+        // 2. AppxManifest.xml declares CLSID, AllowExternalContent, Certum Publisher, 4 locales, and Explorer verbs.
+        string repoRoot = FindRepositoryRoot();
+        string manifestPath = Path.Combine(repoRoot, "src", "Sandvisor.ShellExt", "Package", "AppxManifest.xml");
+        Assert.True(File.Exists(manifestPath), $"AppxManifest.xml not found: '{manifestPath}'.");
+
+        XDocument manifestDoc = XDocument.Load(manifestPath);
+        XNamespace foundation = "http://schemas.microsoft.com/appx/manifest/foundation/windows10";
+        XNamespace uap10 = "http://schemas.microsoft.com/appx/manifest/uap/windows10/10";
+        XNamespace com = "http://schemas.microsoft.com/appx/manifest/com/windows10";
+        XNamespace desktop5 = "http://schemas.microsoft.com/appx/manifest/desktop/windows10/5";
+
+        XElement identity = Assert.Single(manifestDoc.Descendants(foundation + "Identity"));
+        Assert.Equal(ModernContextMenuRegistrar.PackageName, identity.Attribute("Name")?.Value);
+        Assert.Equal(ExpectedCertumPublisherSubject, identity.Attribute("Publisher")?.Value);
+        Assert.Equal("neutral", identity.Attribute("ProcessorArchitecture")?.Value);
+
+        XElement allowExternalContent = Assert.Single(manifestDoc.Descendants(uap10 + "AllowExternalContent"));
+        Assert.Equal("true", allowExternalContent.Value.Trim(), ignoreCase: true);
+
+        string[] manifestLocales = manifestDoc.Descendants(foundation + "Resource")
+            .Select(static e => e.Attribute("Language")?.Value ?? string.Empty)
+            .OrderBy(static l => l, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        string[] expectedManifestLocales = ["en-us", "ja-jp", "zh-cn", "zh-tw"];
+        Assert.Equal(expectedManifestLocales, manifestLocales, StringComparer.OrdinalIgnoreCase);
+
+        XElement comClass = Assert.Single(manifestDoc.Descendants(com + "Class"));
+        Assert.Equal(ExpectedShellExtClsid, comClass.Attribute("Id")?.Value);
+        Assert.Equal(ModernContextMenuRegistrar.ShellExtDllFileName, comClass.Attribute("Path")?.Value);
+        Assert.Equal("STA", comClass.Attribute("ThreadingModel")?.Value);
+
+        Dictionary<string, string> verbsByItemType = manifestDoc.Descendants(desktop5 + "ItemType")
+            .ToDictionary(
+                static e => e.Attribute("Type")?.Value ?? string.Empty,
+                e => Assert.Single(e.Elements(desktop5 + "Verb")).Attribute("Clsid")?.Value ?? string.Empty,
+                StringComparer.Ordinal);
+        Assert.Equal(ExpectedShellExtClsid, verbsByItemType["*"]);
+        Assert.Equal(ExpectedShellExtClsid, verbsByItemType["Directory"]);
+        Assert.Equal(ExpectedShellExtClsid, verbsByItemType[@"Directory\Background"]);
+
+        // 3. Sandvisor.Cli --help reflects modern install-menu / uninstall-menu commands and rejects bad flags cleanly.
+        using var helpOut = new StringWriter();
+        using var helpErr = new StringWriter();
+        int helpExitCode = await Sandvisor.Cli.Program.RunAsync(["--help"], outputWriter: helpOut, errorWriter: helpErr);
+        Assert.Equal(0, helpExitCode);
+        string helpText = helpOut.ToString();
+        Assert.Contains("sandvisor-cli install-menu", helpText, StringComparison.Ordinal);
+        Assert.DoesNotContain("[icon-path]", helpText, StringComparison.Ordinal);
+        Assert.Contains("sandvisor-cli uninstall-menu", helpText, StringComparison.Ordinal);
+
+        using var badFlagOut = new StringWriter();
+        using var badFlagErr = new StringWriter();
+        int badFlagExitCode = await Sandvisor.Cli.Program.RunAsync(
+            ["uninstall-menu", "--invalid-flag"],
+            outputWriter: badFlagOut,
+            errorWriter: badFlagErr);
+        Assert.Equal(2, badFlagExitCode);
+        Assert.Contains("--invalid-flag", badFlagErr.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -414,7 +571,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
     }
 
     [Fact]
-    public void SetupCompleteScreenIsMinimalAndInstallerExcludesUnsignedShellExt()
+    public void SetupCompleteScreenIsMinimalAndInstallerStagesShellExtPayload()
     {
         string repoRoot = FindRepositoryRoot();
 
@@ -444,13 +601,16 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         Assert.Contains("M12,2 A10,10 0 1,1 12,22 A10,10 0 1,1 12,2 Z", completePathData);
         Assert.Contains("M9,12 L11,14 L15,10", completePathData);
 
-        // 2. Installer build script excludes unsigned Sandvisor.ShellExt.dll / .csproj while keeping core binaries.
+        // 2. Installer build script stages Sandvisor.ShellExt.dll and sparse MSIX assets alongside core binaries.
         string buildInstallerPath = Path.Combine(repoRoot, "scripts", "Build-Installer.ps1");
         Assert.True(File.Exists(buildInstallerPath), $"Build-Installer.ps1 not found: '{buildInstallerPath}'.");
 
         string installerScript = File.ReadAllText(buildInstallerPath);
-        Assert.DoesNotContain("Sandvisor.ShellExt.dll", installerScript, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("Sandvisor.ShellExt.csproj", installerScript, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Sandvisor.ShellExt.csproj", installerScript, StringComparison.Ordinal);
+        Assert.Contains("Sandvisor.ShellExt.dll", installerScript, StringComparison.Ordinal);
+        Assert.Contains(@"Assets\StoreLogo.png", installerScript, StringComparison.Ordinal);
+        Assert.Contains(@"Assets\Square150x150Logo.png", installerScript, StringComparison.Ordinal);
+        Assert.Contains(@"Assets\Square44x44Logo.png", installerScript, StringComparison.Ordinal);
 
         Assert.Contains("Sandvisor.App.exe", installerScript, StringComparison.Ordinal);
         Assert.Contains("Sandvisor.Service.exe", installerScript, StringComparison.Ordinal);
@@ -476,69 +636,70 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         }
     }
 
-    private void VerifyRootEntry(string relativePath, string expectedStoreKey)
+    private static string InvokeShellExtBuildBatchCommandLine(
+        string executablePath,
+        string flagPrefix,
+        IReadOnlyList<string> targetPaths)
     {
-        using RegistryKey? key = Registry.CurrentUser.OpenSubKey($@"{_testRegistryBasePath}\{relativePath}", writable: false);
-        Assert.NotNull(key);
-        Assert.Equal(expectedStoreKey, key.GetValue("ExtendedSubCommandsKey") as string);
-        Assert.False(string.IsNullOrWhiteSpace(key.GetValue("MUIVerb") as string));
-        Assert.False(string.IsNullOrWhiteSpace(key.GetValue("Icon") as string));
-    }
-
-    private void VerifySubCommandStore(string storeKeyName, string expectedCliPath, string expectedPlaceholder)
-    {
-        string normalizedCli = Path.GetFullPath(expectedCliPath);
-
-        VerifyVerb(
-            storeKeyName,
-            "01_RunEphemeral",
-            $"\"{normalizedCli}\" run --mode ephemeral \"{expectedPlaceholder}\"",
-            expectedCommandFlags: null);
-
-        VerifyVerb(
-            storeKeyName,
-            "02_RunPersistent",
-            $"\"{normalizedCli}\" run --mode persistent \"{expectedPlaceholder}\"",
-            expectedCommandFlags: null);
-
-        VerifyVerb(
-            storeKeyName,
-            "03_ChooseProfile",
-            $"\"{normalizedCli}\" choose \"{expectedPlaceholder}\"",
-            expectedCommandFlags: ExpectedSeparatorBeforeFlag);
-    }
-
-    private void VerifyVerb(
-        string storeKeyName,
-        string verbKeyName,
-        string expectedCommandLine,
-        int? expectedCommandFlags)
-    {
-        string verbPath = $@"{_testRegistryBasePath}\{storeKeyName}\shell\{verbKeyName}";
-        using RegistryKey? verbKey = Registry.CurrentUser.OpenSubKey(verbPath, writable: false);
-        Assert.NotNull(verbKey);
-        Assert.False(string.IsNullOrWhiteSpace(verbKey.GetValue("MUIVerb") as string));
-        Assert.False(string.IsNullOrWhiteSpace(verbKey.GetValue("Icon") as string));
-
-        object? actualFlags = verbKey.GetValue("CommandFlags");
-        if (expectedCommandFlags.HasValue)
+        string shellExtAssemblyPath = ResolveManagedShellExtAssemblyPath();
+        byte[] assemblyBytes = File.ReadAllBytes(shellExtAssemblyPath);
+        var loadContext = new AssemblyLoadContext("SandvisorShellExtTest", isCollectible: true);
+        try
         {
-            Assert.Equal(expectedCommandFlags.Value, actualFlags);
+            using var assemblyStream = new MemoryStream(assemblyBytes, writable: false);
+            Assembly shellExtAssembly = loadContext.LoadFromStream(assemblyStream);
+            Type? launcherHelperType = shellExtAssembly.GetType("Sandvisor.ShellExt.LauncherHelper", throwOnError: false);
+            Assert.NotNull(launcherHelperType);
+
+            MethodInfo? buildMethod = launcherHelperType.GetMethod(
+                "BuildBatchCommandLine",
+                BindingFlags.Public | BindingFlags.Static,
+                binder: null,
+                types: [typeof(string), typeof(string), typeof(IReadOnlyList<string>)],
+                modifiers: null);
+            Assert.NotNull(buildMethod);
+
+            object? formatted = buildMethod.Invoke(null, [executablePath, flagPrefix, targetPaths]);
+            return Assert.IsType<string>(formatted);
         }
-        else
+        finally
         {
-            Assert.Null(actualFlags);
+            loadContext.Unload();
+        }
+    }
+
+    private static string ResolveManagedShellExtAssemblyPath()
+    {
+        string localCopy = Path.Combine(AppContext.BaseDirectory, ModernContextMenuRegistrar.ShellExtDllFileName);
+        if (File.Exists(localCopy))
+        {
+            return localCopy;
         }
 
-        using RegistryKey? commandKey = verbKey.OpenSubKey("command", writable: false);
-        Assert.NotNull(commandKey);
-        Assert.Equal(expectedCommandLine, commandKey.GetValue(string.Empty) as string);
-    }
+        string repoRoot = FindRepositoryRoot();
+        bool isReleaseBuild = AppContext.BaseDirectory.Contains(
+            $"{Path.DirectorySeparatorChar}Release{Path.DirectorySeparatorChar}",
+            StringComparison.OrdinalIgnoreCase);
 
-    private void AssertSubKeyMissing(string relativePath)
-    {
-        using RegistryKey? key = Registry.CurrentUser.OpenSubKey($@"{_testRegistryBasePath}\{relativePath}", writable: false);
-        Assert.Null(key);
+        string[] candidateConfigurations = isReleaseBuild ? ["Release", "Debug"] : ["Debug", "Release"];
+        for (int i = 0; i < candidateConfigurations.Length; i++)
+        {
+            string candidate = Path.Combine(
+                repoRoot,
+                "src",
+                "Sandvisor.ShellExt",
+                "bin",
+                candidateConfigurations[i],
+                "net10.0-windows",
+                ModernContextMenuRegistrar.ShellExtDllFileName);
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        throw new FileNotFoundException(
+            $"Compiled managed '{ModernContextMenuRegistrar.ShellExtDllFileName}' was not found under src/Sandvisor.ShellExt/bin. Build Sandvisor.slnx or Sandvisor.ShellExt.csproj first.");
     }
 
     private static void AssertCatalogSetParity(

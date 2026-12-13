@@ -25,16 +25,19 @@ public sealed partial class SandvisorRootExplorerCommand : IExplorerCommand, IOb
             new SandvisorSubCommand(
                 s_ephemeralCommandId,
                 "ContextMenu.RunEphemeral",
+                "--run-ephemeral",
                 "run --mode ephemeral",
                 EXPCMDFLAGS.ECF_DEFAULT),
             new SandvisorSubCommand(
                 s_persistentCommandId,
                 "ContextMenu.RunPersistent",
+                "--run-persistent",
                 "run --mode persistent",
                 EXPCMDFLAGS.ECF_DEFAULT),
             new SandvisorSubCommand(
                 s_chooseCommandId,
                 "ContextMenu.ChooseProfile",
+                "--choose",
                 "choose",
                 EXPCMDFLAGS.ECF_SEPARATORBEFORE),
         ];
@@ -117,6 +120,7 @@ public sealed partial class SandvisorSubCommand : IExplorerCommand, IObjectWithS
 {
     private readonly Guid _canonicalName;
     private readonly string _titleKey;
+    private readonly string _appFlag;
     private readonly string _cliArgumentsPrefix;
     private readonly EXPCMDFLAGS _flags;
     private nint _site;
@@ -124,11 +128,13 @@ public sealed partial class SandvisorSubCommand : IExplorerCommand, IObjectWithS
     public SandvisorSubCommand(
         Guid canonicalName,
         string titleKey,
+        string appFlag,
         string cliArgumentsPrefix,
         EXPCMDFLAGS flags)
     {
         _canonicalName = canonicalName;
         _titleKey = titleKey;
+        _appFlag = appFlag;
         _cliArgumentsPrefix = cliArgumentsPrefix;
         _flags = flags;
     }
@@ -171,7 +177,7 @@ public sealed partial class SandvisorSubCommand : IExplorerCommand, IObjectWithS
             return HResult.InvalidArg;
         }
 
-        return LauncherHelper.LaunchCli(_cliArgumentsPrefix, selectedPaths);
+        return LauncherHelper.LaunchTarget(_appFlag, _cliArgumentsPrefix, selectedPaths);
     }
 
     public int GetFlags(out EXPCMDFLAGS pFlags)
@@ -436,6 +442,17 @@ public static unsafe class LauncherHelper
         return $"{appPath},0";
     }
 
+    public static string? ResolveAppPath()
+    {
+        string? moduleDirectory = GetModuleDirectory();
+        if (string.IsNullOrEmpty(moduleDirectory))
+        {
+            return null;
+        }
+
+        return Path.Combine(moduleDirectory, AppExecutableName);
+    }
+
     public static string? ResolveCliPath()
     {
         string? moduleDirectory = GetModuleDirectory();
@@ -653,6 +670,27 @@ public static unsafe class LauncherHelper
         return length > 0 ? new string(pathBuffer, 0, length) : null;
     }
 
+    public static int LaunchTarget(
+        string appFlag,
+        string cliFallbackPrefix,
+        IReadOnlyList<string> selectedPaths)
+    {
+        if (selectedPaths.Count == 0)
+        {
+            return HResult.InvalidArg;
+        }
+
+        string? appPath = ResolveAppPath();
+        if (!string.IsNullOrEmpty(appPath) && File.Exists(appPath))
+        {
+            string? workingDirectory = Path.GetDirectoryName(appPath);
+            string commandLine = BuildBatchCommandLine(appPath, appFlag, selectedPaths);
+            return LaunchProcessSilent(appPath, commandLine, workingDirectory);
+        }
+
+        return LaunchCli(cliFallbackPrefix, selectedPaths);
+    }
+
     public static int LaunchCli(string commandPrefix, IReadOnlyList<string> selectedPaths)
     {
         string? cliPath = ResolveCliPath();
@@ -682,6 +720,35 @@ public static unsafe class LauncherHelper
         string quotedExe = QuoteArgument(executablePath);
         string quotedTarget = QuoteArgument(targetPath);
         return $"{quotedExe} {commandPrefix} {quotedTarget}";
+    }
+
+    public static string BuildBatchCommandLine(
+        string executablePath,
+        string flagPrefix,
+        IReadOnlyList<string> targetPaths)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(executablePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(flagPrefix);
+        ArgumentNullException.ThrowIfNull(targetPaths);
+
+        var builder = new StringBuilder();
+        builder.Append(QuoteArgument(executablePath));
+        builder.Append(' ');
+        builder.Append(flagPrefix.Trim());
+
+        for (int i = 0; i < targetPaths.Count; i++)
+        {
+            string targetPath = targetPaths[i];
+            if (string.IsNullOrWhiteSpace(targetPath))
+            {
+                continue;
+            }
+
+            builder.Append(' ');
+            builder.Append(QuoteArgument(targetPath));
+        }
+
+        return builder.ToString();
     }
 
     public static string QuoteArgument(string argument)
@@ -816,18 +883,21 @@ internal static unsafe partial class Kernel32
     internal const uint CREATE_NO_WINDOW = 0x08000000;
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial int GetModuleHandleExW(
         uint dwFlags,
         nint lpModuleName,
         out nint phModule);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial uint GetModuleFileNameW(
         nint hModule,
         char* lpFilename,
         uint nSize);
 
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial int CreateProcessW(
         string? lpApplicationName,
         char* lpCommandLine,
@@ -841,6 +911,7 @@ internal static unsafe partial class Kernel32
         PROCESS_INFORMATION* lpProcessInformation);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial int CloseHandle(nint hObject);
 }
 

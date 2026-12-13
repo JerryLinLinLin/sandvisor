@@ -325,15 +325,12 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SettingsStorageLocationLabel => GetApp("Settings.StorageLocationLabel");
     public string SettingsChangeFolderTooltip => GetApp("Settings.ChangeFolderTooltip");
     public string SettingsExplorerMenuLabel => GetApp("Settings.ExplorerMenuLabel");
-    public string SettingsClassicMenuInstalledSub => GetApp("Settings.ClassicMenuInstalledSub");
-    public string SettingsClassicMenuNotInstalledSub => GetApp("Settings.ClassicMenuNotInstalledSub");
-    public string SettingsClassicButton => GetApp("Settings.ClassicButton");
-    public string SettingsModernButton => GetApp("Settings.ModernButton");
-    public string SettingsUninstallMenuTooltip => GetApp("Settings.UninstallMenuTooltip");
-    public string SettingsClassicMenuInstalledStatus => GetApp("Settings.ClassicMenuInstalledStatus");
-    public string SettingsClassicMenuRemovedStatus => GetApp("Settings.ClassicMenuRemovedStatus");
-    public string SettingsModernMenuLaunchedStatus => GetApp("Settings.ModernMenuLaunchedStatus");
-    public string SettingsModernMenuScriptNotFound => GetApp("Settings.ModernMenuScriptNotFound");
+    public string SettingsContextMenuEnabledSub => GetApp("Settings.ContextMenuEnabledSub");
+    public string SettingsContextMenuDisabledSub => GetApp("Settings.ContextMenuDisabledSub");
+    public string SettingsContextMenuUnavailableSub => GetApp("Settings.ContextMenuUnavailableSub");
+    public string SettingsContextMenuEnabledStatus => GetApp("Settings.ContextMenuEnabledStatus");
+    public string SettingsContextMenuDisabledStatus => GetApp("Settings.ContextMenuDisabledStatus");
+    public string SettingsContextMenuUpdateFailed => GetApp("Settings.ContextMenuUpdateFailed");
     public string SettingsSavedStatus => GetApp("Settings.SavedStatus");
 
     public string WizardTitle => GetApp("Wizard.Title");
@@ -431,7 +428,6 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string DialogMaintenanceSealNow => GetApp("Dialog.MaintenanceSealNow");
     public string DialogMaintenanceKeepRunning => GetApp("Dialog.MaintenanceKeepRunning");
 
-    public string SettingsModernMenuRegisteredStatus => GetApp("Settings.ModernMenuRegisteredStatus");
     public string LibraryIsoFileTypeFilter => GetApp("Library.IsoFileTypeFilter");
     public string LibraryDefaultBaseImageName => GetApp("Library.DefaultBaseImageName");
     public string NetworkProtocolAny => GetApp("Network.ProtocolAny");

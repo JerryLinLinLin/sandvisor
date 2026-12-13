@@ -56,8 +56,8 @@ internal static class Program
             {
                 "run" => await HandleRunAsync(args[1..], pipeName, logger, stderr).ConfigureAwait(false),
                 "choose" => await HandleChooseAsync(args[1..], logger, stderr).ConfigureAwait(false),
-                "install-menu" => HandleInstallMenu(args[1..], logger, stdout),
-                "uninstall-menu" => HandleUninstallMenu(logger, stdout),
+                "install-menu" => HandleInstallMenu(logger, stdout, stderr),
+                "uninstall-menu" => HandleUninstallMenu(args[1..], logger, stdout, stderr),
                 "status" => await HandleStatusAsync(pipeName, logger, stdout, stderr).ConfigureAwait(false),
                 "stop" => await HandleStopAsync(args[1..], pipeName, logger, stdout, stderr).ConfigureAwait(false),
                 "save-state" => await HandleSaveStateAsync(args[1..], pipeName, logger, stdout, stderr).ConfigureAwait(false),
@@ -224,29 +224,76 @@ internal static class Program
     }
 
     private static int HandleInstallMenu(
-        string[] args,
         RollingDiagnosticLogger logger,
-        TextWriter stdout)
+        TextWriter stdout,
+        TextWriter stderr)
     {
-        string? appPath = FindSiblingDesktopAppPath();
-        string launcherPath = appPath
-            ?? Environment.ProcessPath
-            ?? Path.Combine(AppContext.BaseDirectory, "sandvisor-cli.exe");
-        string? iconPath = args.Length > 0 ? args[0] : appPath;
+        string installDir = AppContext.BaseDirectory;
+        ModernContextMenuRegistrar.RemoveLegacyClassicContextMenuKeys();
 
-        var registrar = new ClassicContextMenuRegistrar();
-        registrar.Install(launcherPath, iconPath);
-        logger.Debug(CliLogCategory, $"Installed classic context menu (launcher='{launcherPath}').");
-        stdout.WriteLine("Classic Sandvisor context menu installed under HKCU\\Software\\Classes.");
+        if (!ModernContextMenuRegistrar.CanRegisterInDirectory(installDir))
+        {
+            const string SkipMessage =
+                "Skipping Windows 11 modern context menu registration (unsigned local build or Sandvisor.ShellExt.msix not present).";
+            logger.Info(CliLogCategory, $"{SkipMessage} (dir='{installDir}').");
+            stdout.WriteLine(SkipMessage);
+            return 0;
+        }
+
+        var registrar = new ModernContextMenuRegistrar();
+        (bool success, string? errorMessage) = registrar.Install(installDir);
+        if (!success)
+        {
+            string detail = string.IsNullOrWhiteSpace(errorMessage)
+                ? "Failed to register Windows 11 modern context menu package."
+                : errorMessage;
+            logger.Warning(CliLogCategory, $"Modern context menu installation failed (dir='{installDir}'): {detail}");
+            stderr.WriteLine($"Failed to install Windows 11 modern context menu: {detail}");
+            return 1;
+        }
+
+        logger.Info(CliLogCategory, $"Installed Windows 11 modern context menu package from '{installDir}'.");
+        stdout.WriteLine("Windows 11 modern Sandvisor context menu installed.");
         return 0;
     }
 
-    private static int HandleUninstallMenu(RollingDiagnosticLogger logger, TextWriter stdout)
+    private static int HandleUninstallMenu(
+        string[] args,
+        RollingDiagnosticLogger logger,
+        TextWriter stdout,
+        TextWriter stderr)
     {
-        var registrar = new ClassicContextMenuRegistrar();
-        registrar.Uninstall();
-        logger.Debug(CliLogCategory, "Uninstalled classic context menu.");
-        stdout.WriteLine("Classic Sandvisor context menu removed.");
+        bool allUsers = false;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (string.Equals(args[i], "--all-users", StringComparison.OrdinalIgnoreCase))
+            {
+                allUsers = true;
+            }
+            else
+            {
+                logger.Warning(CliLogCategory, $"CLI 'uninstall-menu' invoked with unrecognized argument '{args[i]}'.");
+                stderr.WriteLine($"Unrecognized argument '{args[i]}'. Usage: sandvisor-cli uninstall-menu [--all-users]");
+                return 2;
+            }
+        }
+
+        var registrar = new ModernContextMenuRegistrar();
+        (bool success, string? errorMessage) = registrar.Uninstall(allUsers);
+        if (!success)
+        {
+            string detail = string.IsNullOrWhiteSpace(errorMessage)
+                ? "Failed to remove Windows 11 modern context menu package."
+                : errorMessage;
+            logger.Warning(CliLogCategory, $"Modern context menu uninstallation failed (allUsers={allUsers}): {detail}");
+            stderr.WriteLine($"Failed to uninstall Windows 11 modern context menu: {detail}");
+            return 1;
+        }
+
+        logger.Info(CliLogCategory, $"Uninstalled Windows 11 modern context menu package (allUsers={allUsers}).");
+        stdout.WriteLine(allUsers
+            ? "Windows 11 modern Sandvisor context menu removed for all users."
+            : "Windows 11 modern Sandvisor context menu removed.");
         return 0;
     }
 
@@ -693,8 +740,8 @@ internal static class Program
         stdout.WriteLine("Usage:");
         stdout.WriteLine("  sandvisor-cli run --mode ephemeral|persistent [--template <id>] [--sandbox <id>] [--network AirGapped|InternetOnly|StandardNat|Transparent|VpnTunnel] [--vpn-adapter <name-or-id>] [--args <str>] [--force] <path>");
         stdout.WriteLine("  sandvisor-cli choose <path>");
-        stdout.WriteLine("  sandvisor-cli install-menu [icon-path]");
-        stdout.WriteLine("  sandvisor-cli uninstall-menu");
+        stdout.WriteLine("  sandvisor-cli install-menu");
+        stdout.WriteLine("  sandvisor-cli uninstall-menu [--all-users]");
         stdout.WriteLine("  sandvisor-cli status");
         stdout.WriteLine("  sandvisor-cli stop <sandbox-id>");
         stdout.WriteLine("  sandvisor-cli save-state <sandbox-id>");

@@ -109,11 +109,17 @@
               <TextBlock Classes="PropKey"
                          Text="{Binding SettingsExplorerMenuLabel, Source={x:Static loc:Loc.Instance}}"
                          VerticalAlignment="Center" />
-              <TextBlock Classes="PropSub" Text="{Binding ClassicMenuSubtitle}" />
+              <TextBlock x:Name="ExplorerContextMenuSubtitle"
+                         Classes="PropSub"
+                         Text="{Binding ContextMenuSubtitle}" />
             </StackPanel>
-            <ToggleButton Grid.Column="1"
+            <ToggleButton x:Name="ExplorerContextMenuToggle"
+                          Grid.Column="1"
                           Classes="FlatToggle"
-                          IsChecked="{Binding IsClassicContextMenuInstalled}" />
+                          IsEnabled="{Binding CanToggleContextMenu}"
+                          ToolTip.Tip="{Binding ContextMenuDisabledTooltip}"
+                          ToolTip.ShowOnDisabled="True"
+                          IsChecked="{Binding IsContextMenuInstalled}" />
           </Grid>
         </Border>
       </StackPanel>

@@ -3,14 +3,13 @@
     Builds and packages all Sandvisor Native AOT binaries into a single standalone Sandvisor-Setup-<version>-<runtime>.exe installer.
 
 .DESCRIPTION
-    Publishes Sandvisor.App, Sandvisor.Service, Sandvisor.GuestAgent, and sandvisor-cli
+    Publishes Sandvisor.App, Sandvisor.Service, Sandvisor.GuestAgent, sandvisor-cli, and Sandvisor.ShellExt
     as Native AOT binaries for the target RuntimeIdentifier (default: win-x64) with unified SemVer and PE
-    version metadata (Sandvisor.ShellExt is temporarily excluded until code-signing is available),
-    stages and SHA-256 verifies bundled vendor runtimes (WinFsp MSI, HevSocks5Tunnel,
-    and Wintun) via a local cache under artifacts/vendor-cache, generates a SHA-256 verification manifest,
-    compresses them into payload.zip, embeds payload.zip into Sandvisor.Setup, and produces a standalone
-    Native AOT executable at artifacts/installer/Sandvisor-Setup-<version>-<runtime>.exe alongside
-    artifacts/installer/SHA256SUMS.txt.
+    version metadata, stages sparse MSIX visual assets and SHA-256 verifies bundled vendor runtimes
+    (WinFsp MSI, HevSocks5Tunnel, and Wintun) via a local cache under artifacts/vendor-cache, generates a
+    SHA-256 verification manifest, compresses them into payload.zip, embeds payload.zip into Sandvisor.Setup,
+    and produces a standalone Native AOT executable at artifacts/installer/Sandvisor-Setup-<version>-<runtime>.exe
+    alongside artifacts/installer/SHA256SUMS.txt.
 
 .PARAMETER Configuration
     MSBuild configuration (default: Release).
@@ -414,7 +413,8 @@ if (-not $PackOnly) {
         @{ Name = 'App';        Path = 'src\Sandvisor.App\Sandvisor.App.csproj';               Extra = @() },
         @{ Name = 'Service';    Path = 'src\Sandvisor.Service\Sandvisor.Service.csproj';       Extra = @() },
         @{ Name = 'GuestAgent'; Path = 'src\Sandvisor.GuestAgent\Sandvisor.GuestAgent.csproj'; Extra = @() },
-        @{ Name = 'Cli';        Path = 'src\Sandvisor.Cli\Sandvisor.Cli.csproj';               Extra = @() }
+        @{ Name = 'Cli';        Path = 'src\Sandvisor.Cli\Sandvisor.Cli.csproj';               Extra = @() },
+        @{ Name = 'ShellExt';   Path = 'src\Sandvisor.ShellExt\Sandvisor.ShellExt.csproj';     Extra = @('-p:NativeLib=Shared') }
     )
 
     $excludedExtensions = @('.pdb', '.lib', '.exp', '.xml', '.obj', '.map')
@@ -433,14 +433,32 @@ if (-not $PackOnly) {
             Copy-Item -LiteralPath $_.FullName -Destination $destFile -Force
         }
     }
+
+    # Stage Windows 11 sparse MSIX visual assets alongside Sandvisor.ShellExt.dll
+    $shellExtAssetsSourceDir = Join-Path -Path $repoRoot -ChildPath 'src\Sandvisor.ShellExt\Package\Assets'
+    $shellExtAssetsDestDir = Join-Path -Path $payloadDir -ChildPath 'Assets'
+    New-Item -ItemType Directory -Path $shellExtAssetsDestDir -Force | Out-Null
+
+    foreach ($assetFile in @('StoreLogo.png', 'Square150x150Logo.png', 'Square44x44Logo.png')) {
+        $sourceAssetPath = Join-Path -Path $shellExtAssetsSourceDir -ChildPath $assetFile
+        if (-not (Test-Path -LiteralPath $sourceAssetPath -PathType Leaf)) {
+            throw "Required ShellExt MSIX visual asset '$assetFile' not found at '$sourceAssetPath'."
+        }
+
+        Copy-Item -LiteralPath $sourceAssetPath -Destination (Join-Path -Path $shellExtAssetsDestDir -ChildPath $assetFile) -Force
+    }
 }
 
-# Verify all 4 core Sandvisor Native AOT binaries, SQLite native engine, and bundled vendor runtimes are present in the staged payload
+# Verify all Sandvisor Native AOT binaries, SQLite native engine, sparse MSIX assets, and bundled vendor runtimes are present in the staged payload
 $requiredBinaries = @(
     'Sandvisor.App.exe',
     'Sandvisor.Service.exe',
     'Sandvisor.GuestAgent.exe',
     'sandvisor-cli.exe',
+    'Sandvisor.ShellExt.dll',
+    'Assets\StoreLogo.png',
+    'Assets\Square150x150Logo.png',
+    'Assets\Square44x44Logo.png',
     'e_sqlite3.dll',
     'winfsp-2.2.26323.msi',
     'hev-socks5-tunnel.exe',

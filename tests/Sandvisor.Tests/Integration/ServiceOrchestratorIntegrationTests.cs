@@ -3827,6 +3827,70 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             SandvisorStateDocument reloadedNormalized = await homeStore.ReloadAsync(ct);
             Assert.Equal("new", reloadedNormalized.Settings.HomeTargetMode);
             Assert.Null(reloadedNormalized.Settings.HomeSelectedSandboxId);
+            Assert.True(reloadedNormalized.Settings.ModernContextMenuInstalled);
+        }
+
+        // (e) Pre-PR-B state.json with classicContextMenuInstalled: true and modernContextMenuInstalled: false
+        //     promotes ModernContextMenuInstalled to true and persists the migrated state cleanly; explicit opt-out
+        //     (classic: false, modern: false) stays false.
+        string classicUpgradeDir = Path.Combine(_tempRoot, "state-classic-menu-upgrade");
+        Directory.CreateDirectory(classicUpgradeDir);
+        const string ClassicEnabledJson = """
+            {
+              "schemaVersion": 3,
+              "settings": {
+                "dataRootPath": "C:\\SandvisorClassicUpgrade",
+                "classicContextMenuInstalled": true,
+                "modernContextMenuInstalled": false
+              },
+              "baseImages": [],
+              "templates": [],
+              "sandboxes": []
+            }
+            """;
+        string classicUpgradePath = Path.Combine(classicUpgradeDir, SandvisorConfigStore.StateFileName);
+        await File.WriteAllTextAsync(classicUpgradePath, ClassicEnabledJson, ct);
+
+        using (var classicUpgradeStore = new SandvisorConfigStore(classicUpgradeDir))
+        {
+            SandvisorStateDocument promoted = await classicUpgradeStore.GetStateAsync(ct);
+            Assert.True(promoted.Settings.ModernContextMenuInstalled);
+
+            string persistedJson = await File.ReadAllTextAsync(classicUpgradePath, ct);
+            Assert.DoesNotContain("classicContextMenuInstalled", persistedJson, StringComparison.OrdinalIgnoreCase);
+
+            // Disabling after migration must stick across reloads.
+            await classicUpgradeStore.SaveStateAsync(
+                promoted with { Settings = promoted.Settings with { ModernContextMenuInstalled = false } },
+                ct);
+            SandvisorStateDocument afterDisable = await classicUpgradeStore.ReloadAsync(ct);
+            Assert.False(afterDisable.Settings.ModernContextMenuInstalled);
+        }
+
+        string classicOptOutDir = Path.Combine(_tempRoot, "state-classic-menu-optout");
+        Directory.CreateDirectory(classicOptOutDir);
+        const string ClassicDisabledJson = """
+            {
+              "schemaVersion": 3,
+              "settings": {
+                "dataRootPath": "C:\\SandvisorClassicOptOut",
+                "classicContextMenuInstalled": false,
+                "modernContextMenuInstalled": false
+              },
+              "baseImages": [],
+              "templates": [],
+              "sandboxes": []
+            }
+            """;
+        await File.WriteAllTextAsync(
+            Path.Combine(classicOptOutDir, SandvisorConfigStore.StateFileName),
+            ClassicDisabledJson,
+            ct);
+
+        using (var classicOptOutStore = new SandvisorConfigStore(classicOptOutDir))
+        {
+            SandvisorStateDocument optOut = await classicOptOutStore.GetStateAsync(ct);
+            Assert.False(optOut.Settings.ModernContextMenuInstalled);
         }
     }
 

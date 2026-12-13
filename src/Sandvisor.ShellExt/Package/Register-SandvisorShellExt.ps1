@@ -177,13 +177,79 @@ function Invoke-BuildAndSignMsix {
         }
     }
 
+    $resolvedPfx = $null
+    $devCert = $null
+    $resolvedPublisher = $PublisherSubject
+
+    if (-not [string]::IsNullOrWhiteSpace($PfxPath)) {
+        $resolvedPfx = (Resolve-Path -LiteralPath $PfxPath).Path
+        $pfxCerts = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
+        try {
+            $keyFlags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::DefaultKeySet
+            if ($null -ne $PfxPassword) {
+                $bstr = [IntPtr]::Zero
+                try {
+                    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($PfxPassword)
+                    $plainPassword = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+                    $pfxCerts.Import($resolvedPfx, $plainPassword, $keyFlags)
+                }
+                finally {
+                    if ($bstr -ne [IntPtr]::Zero) {
+                        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+                    }
+                }
+            }
+            else {
+                $pfxCerts.Import($resolvedPfx, [string]$null, $keyFlags)
+            }
+
+            $signerCert = $pfxCerts |
+                Where-Object { $_.HasPrivateKey } |
+                Select-Object -First 1
+            if ($null -eq $signerCert -and $pfxCerts.Count -gt 0) {
+                $signerCert = $pfxCerts[0]
+            }
+
+            if ($null -eq $signerCert -or [string]::IsNullOrWhiteSpace($signerCert.Subject)) {
+                throw "Unable to read signer certificate Subject from PFX '$resolvedPfx'."
+            }
+
+            $resolvedPublisher = $signerCert.Subject
+        }
+        finally {
+            foreach ($importedCert in $pfxCerts) {
+                $importedCert.Dispose()
+            }
+        }
+    }
+    else {
+        $devCert = Get-OrCreateDevCertificate
+        $resolvedPublisher = $PublisherSubject
+    }
+
     try {
-        Copy-Item -LiteralPath $ManifestPath -Destination (Join-Path -Path $stagingDir -ChildPath 'AppxManifest.xml') -Force
-        Copy-Item -LiteralPath $assetsSourceDir -Destination (Join-Path -Path $stagingDir -ChildPath 'Assets') -Recurse -Force
+        $stagedManifestPath = Join-Path -Path $stagingDir -ChildPath 'AppxManifest.xml'
+        [xml]$manifestXml = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8
+        $manifestXml.Package.Identity.SetAttribute('Publisher', $resolvedPublisher)
+
+        $xmlSettings = New-Object System.Xml.XmlWriterSettings
+        $xmlSettings.Encoding = New-Object System.Text.UTF8Encoding($false)
+        $xmlSettings.Indent = $true
+        $xmlWriter = [System.Xml.XmlWriter]::Create($stagedManifestPath, $xmlSettings)
+        try {
+            $manifestXml.Save($xmlWriter)
+        }
+        finally {
+            $xmlWriter.Dispose()
+        }
+
+        $stagedAssetsDir = Join-Path -Path $stagingDir -ChildPath 'Assets'
+        New-Item -ItemType Directory -Path $stagedAssetsDir -Force | Out-Null
+        Copy-Item -Path (Join-Path -Path $assetsSourceDir -ChildPath '*.png') -Destination $stagedAssetsDir -Force
 
         # Sparse identity packages declare uap10:AllowExternalContent=true and intentionally leave
         # Sandvisor.App.exe and Sandvisor.ShellExt.dll in ExternalLocation rather than inside the MSIX.
-        Write-Host "Packing sparse MSIX with makeappx.exe -> $fullOutputPath"
+        Write-Host "Packing sparse MSIX (Publisher=$resolvedPublisher) with makeappx.exe -> $fullOutputPath"
         & $makeAppx pack /o /nv /d $stagingDir /p $fullOutputPath
         if ($LASTEXITCODE -ne 0) {
             throw "makeappx.exe failed with exit code $LASTEXITCODE."
@@ -195,8 +261,7 @@ function Invoke-BuildAndSignMsix {
         }
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($PfxPath)) {
-        $resolvedPfx = (Resolve-Path -LiteralPath $PfxPath).Path
+    if (-not [string]::IsNullOrWhiteSpace($resolvedPfx)) {
         $signArgs = @('sign', '/fd', 'SHA256', '/f', $resolvedPfx)
         $bstr = [IntPtr]::Zero
 
@@ -221,7 +286,6 @@ function Invoke-BuildAndSignMsix {
         }
     }
     else {
-        $devCert = Get-OrCreateDevCertificate
         Write-Host "Signing MSIX with local dev certificate $($devCert.Thumbprint)..."
         & $signTool sign /fd SHA256 /sha1 $devCert.Thumbprint $fullOutputPath
         if ($LASTEXITCODE -ne 0) {
@@ -290,7 +354,8 @@ switch ($PSCmdlet.ParameterSetName) {
 
         $assetsSourceDir = Join-Path -Path $PSScriptRoot -ChildPath 'Assets'
         $externalAssetsDir = Join-Path -Path $resolvedBinDir -ChildPath 'Assets'
-        Copy-Item -LiteralPath $assetsSourceDir -Destination $externalAssetsDir -Recurse -Force
+        New-Item -ItemType Directory -Path $externalAssetsDir -Force | Out-Null
+        Copy-Item -Path (Join-Path -Path $assetsSourceDir -ChildPath '*.png') -Destination $externalAssetsDir -Force
 
         Invoke-UnregisterPackage
 

@@ -13,6 +13,7 @@ using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Shell;
 using Sandvisor.Setup.Interop;
 
 namespace Sandvisor.Setup.Engine;
@@ -186,15 +187,6 @@ internal sealed class InstallerEngine
     private const string TempUninstallDirectoryPrefix = $"{TempUninstallPrefix}-";
 
     private static readonly TimeSpan s_serviceStopTimeout = TimeSpan.FromSeconds(45);
-
-    private static readonly string[] s_classicContextMenuSubKeys =
-    [
-        @"Software\Classes\*\shell\Sandvisor",
-        @"Software\Classes\Directory\shell\Sandvisor",
-        @"Software\Classes\Directory\Background\shell\Sandvisor",
-        @"Software\Classes\Sandvisor.ContextMenu",
-        @"Software\Classes\Sandvisor.ContextMenu.Background",
-    ];
 
     private static string ResolveCurrentVersion()
     {
@@ -626,6 +618,7 @@ internal sealed class InstallerEngine
             Report(progress, 42, SetupStep.StoppingProcesses);
             await StopRunningSandvisorProcessesAsync(installDir, previousInstallDir, cancellationToken)
                 .ConfigureAwait(false);
+            ReleaseShellExtensionLocks(installDir, previousInstallDir);
 
             if (ServiceControlManager.IsServiceActive())
             {
@@ -655,6 +648,11 @@ internal sealed class InstallerEngine
 
             DirectoryAclHelper.HardenInstallDirectoryAcl(installDir);
             WriteInstallOwnerSidToDataRoots(effectiveDataRoots);
+            if (!request.InstallContextMenu)
+            {
+                await PersistContextMenuOptOutToDataRootsAsync(effectiveDataRoots, cancellationToken)
+                    .ConfigureAwait(false);
+            }
 
             if (request.InstallService)
             {
@@ -755,7 +753,16 @@ internal sealed class InstallerEngine
 
             Report(progress, 42, SetupStep.RemovingContextMenu);
             await RunContextMenuCommandAsync(installDir, install: false, cancellationToken).ConfigureAwait(false);
-            RemoveClassicContextMenuFallbackKeys();
+            (bool allUsersRemoved, string? allUsersError) = await Task.Run(
+                static () => new ModernContextMenuRegistrar().Uninstall(allUsers: true),
+                cancellationToken).ConfigureAwait(false);
+            if (!allUsersRemoved)
+            {
+                SetupDiagnosticLog.Warning(
+                    $"Machine-wide removal of {ModernContextMenuRegistrar.PackageName} sparse package reported an error: {allUsersError ?? "unknown error"}.");
+            }
+
+            ModernContextMenuRegistrar.RemoveLegacyClassicContextMenuKeys();
 
             Report(progress, 55, SetupStep.RemovingShortcuts);
             ShortcutHelper.RemoveShortcuts();
@@ -767,6 +774,7 @@ internal sealed class InstallerEngine
             UnregisterUninstallEntry();
 
             Report(progress, 82, SetupStep.RemovingFiles);
+            ReleaseShellExtensionLocks(installDir, previousInstallDir: null);
             await DeleteDirectoryWithRetryAsync(installDir, allowRebootFallback: true, cancellationToken).ConfigureAwait(false);
 
             if (request.PurgeData && Directory.Exists(DefaultDataRoot))
@@ -1822,29 +1830,12 @@ internal sealed class InstallerEngine
             return;
         }
 
-        var arguments = new List<string>(2);
-        if (install)
-        {
-            arguments.Add("install-menu");
-            string appExe = Path.Combine(installDir, "Sandvisor.App.exe");
-            string iconExe = File.Exists(appExe)
-                ? appExe
-                : Path.Combine(installDir, InstalledSetupFileName);
-            if (File.Exists(iconExe))
-            {
-                arguments.Add($"{iconExe},0");
-            }
-        }
-        else
-        {
-            arguments.Add("uninstall-menu");
-        }
+        string formattedArguments = install ? "install-menu" : "uninstall-menu";
+        TimeSpan timeout = TimeSpan.FromSeconds(35);
 
-        TimeSpan timeout = TimeSpan.FromSeconds(10);
-
-        // Launch strictly de-elevated under the interactive desktop shell token so HKCU
-        // context menu entries target the desktop user and never execute elevated as an OTS admin.
-        string formattedArguments = FormatCommandLineArguments(arguments);
+        // Launch strictly de-elevated under the interactive desktop shell token so per-user
+        // sparse package registration and HKCU cleanup target the active desktop user and never
+        // execute elevated as an OTS admin.
         if (TryLaunchDeElevatedProcess(
                 cliExe,
                 formattedArguments,
@@ -1904,76 +1895,6 @@ internal sealed class InstallerEngine
         }
     }
 
-    private static string FormatCommandLineArguments(List<string> arguments)
-    {
-        var builder = new StringBuilder();
-        for (int i = 0; i < arguments.Count; i++)
-        {
-            if (i > 0)
-            {
-                builder.Append(' ');
-            }
-
-            AppendQuotedCommandLineArgument(builder, arguments[i]);
-        }
-
-        return builder.ToString();
-    }
-
-    private static void AppendQuotedCommandLineArgument(StringBuilder builder, string argument)
-    {
-        bool needsQuotes = argument.Length == 0;
-        for (int i = 0; i < argument.Length && !needsQuotes; i++)
-        {
-            char ch = argument[i];
-            if (char.IsWhiteSpace(ch) || ch == '"')
-            {
-                needsQuotes = true;
-            }
-        }
-
-        if (!needsQuotes)
-        {
-            builder.Append(argument);
-            return;
-        }
-
-        builder.Append('"');
-        int backslashCount = 0;
-        for (int i = 0; i < argument.Length; i++)
-        {
-            char ch = argument[i];
-            if (ch == '\\')
-            {
-                backslashCount++;
-                continue;
-            }
-
-            if (ch == '"')
-            {
-                builder.Append('\\', (backslashCount * 2) + 1);
-                builder.Append('"');
-                backslashCount = 0;
-                continue;
-            }
-
-            if (backslashCount > 0)
-            {
-                builder.Append('\\', backslashCount);
-                backslashCount = 0;
-            }
-
-            builder.Append(ch);
-        }
-
-        if (backslashCount > 0)
-        {
-            builder.Append('\\', backslashCount * 2);
-        }
-
-        builder.Append('"');
-    }
-
     private static string? ResolveDifferentInstallLocation(string? existingLocation, string newInstallDir)
     {
         if (string.IsNullOrWhiteSpace(existingLocation))
@@ -1997,11 +1918,16 @@ internal sealed class InstallerEngine
         }
     }
 
-    private static void RemoveClassicContextMenuFallbackKeys()
+    private static void ReleaseShellExtensionLocks(string installDir, string? previousInstallDir)
     {
-        for (int i = 0; i < s_classicContextMenuSubKeys.Length; i++)
+        ShellExtensionLockReleaser.ReleaseDllHostLocksBestEffort(
+            Path.Combine(installDir, ModernContextMenuRegistrar.ShellExtDllFileName));
+
+        if (!string.IsNullOrWhiteSpace(previousInstallDir)
+            && !string.Equals(previousInstallDir, installDir, StringComparison.OrdinalIgnoreCase))
         {
-            Registry.CurrentUser.DeleteSubKeyTree(s_classicContextMenuSubKeys[i], throwOnMissingSubKey: false);
+            ShellExtensionLockReleaser.ReleaseDllHostLocksBestEffort(
+                Path.Combine(previousInstallDir, ModernContextMenuRegistrar.ShellExtDllFileName));
         }
     }
 
@@ -2040,7 +1966,7 @@ internal sealed class InstallerEngine
             return;
         }
 
-        // Best-effort per-file cleanup + schedule stubborn locked files for deletion on reboot
+        // Best-effort per-file cleanup + schedule stubborn locked files and subdirectories for deletion on reboot
         foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
         {
             try
@@ -2054,9 +1980,15 @@ internal sealed class InstallerEngine
             }
         }
 
+        DeleteOrScheduleSubdirectoriesForReboot(path);
+
         try
         {
-            Directory.Delete(path, recursive: true);
+            Directory.Delete(path, recursive: false);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            // Already removed.
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -2171,14 +2103,58 @@ internal sealed class InstallerEngine
             {
                 foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
                 {
-                    _ = Kernel32.MoveFileExW(file, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+                    try
+                    {
+                        File.SetAttributes(file, FileAttributes.Normal);
+                        File.Delete(file);
+                    }
+                    catch (Exception fileEx) when (fileEx is IOException or UnauthorizedAccessException)
+                    {
+                        _ = Kernel32.MoveFileExW(file, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+                    }
                 }
 
-                _ = Kernel32.MoveFileExW(path, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+                DeleteOrScheduleSubdirectoriesForReboot(path);
+
+                try
+                {
+                    Directory.Delete(path, recursive: false);
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    // Already removed.
+                }
+                catch (Exception dirEx) when (dirEx is IOException or UnauthorizedAccessException)
+                {
+                    _ = Kernel32.MoveFileExW(path, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+                }
             }
-            catch (IOException)
+            catch (Exception cleanupEx) when (cleanupEx is IOException or UnauthorizedAccessException)
             {
                 // Best-effort cleanup.
+            }
+        }
+    }
+
+    private static void DeleteOrScheduleSubdirectoriesForReboot(string rootPath)
+    {
+        var subdirectories = new List<string>(Directory.EnumerateDirectories(rootPath, "*", SearchOption.AllDirectories));
+        subdirectories.Sort(static (left, right) => right.Length.CompareTo(left.Length));
+
+        for (int i = 0; i < subdirectories.Count; i++)
+        {
+            string dir = subdirectories[i];
+            try
+            {
+                Directory.Delete(dir, recursive: false);
+            }
+            catch (DirectoryNotFoundException)
+            {
+                // Already removed.
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _ = Kernel32.MoveFileExW(dir, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
             }
         }
     }
@@ -2235,6 +2211,77 @@ internal sealed class InstallerEngine
         for (int i = 0; i < dataRoots.Count; i++)
         {
             _ = TryWriteInstallOwnerSid(dataRoots[i], ownerSid);
+        }
+    }
+
+    internal static async Task PersistContextMenuOptOutToDataRootsAsync(
+        IReadOnlyList<string> dataRoots,
+        CancellationToken cancellationToken)
+    {
+        if (dataRoots.Count == 0)
+        {
+            return;
+        }
+
+        bool updatedAnyExistingState = false;
+        for (int i = 0; i < dataRoots.Count; i++)
+        {
+            string dataRoot = dataRoots[i];
+            if (string.IsNullOrWhiteSpace(dataRoot) || DirectoryAclHelper.IsDirectoryReparsePoint(dataRoot))
+            {
+                continue;
+            }
+
+            string stateFilePath = Path.Combine(dataRoot, SandvisorConfigStore.StateFileName);
+            if (!File.Exists(stateFilePath))
+            {
+                continue;
+            }
+
+            if ((File.GetAttributes(stateFilePath) & FileAttributes.ReparsePoint) != 0)
+            {
+                SetupDiagnosticLog.Warning(
+                    $"Skipping context menu opt-out persistence for '{stateFilePath}' because it is a reparse point.");
+                continue;
+            }
+
+            await PersistModernContextMenuDisabledAsync(dataRoot, cancellationToken).ConfigureAwait(false);
+            updatedAnyExistingState = true;
+        }
+
+        if (!updatedAnyExistingState)
+        {
+            string primaryRoot = dataRoots[0];
+            if (!string.IsNullOrWhiteSpace(primaryRoot) && !DirectoryAclHelper.IsDirectoryReparsePoint(primaryRoot))
+            {
+                await PersistModernContextMenuDisabledAsync(primaryRoot, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static async Task PersistModernContextMenuDisabledAsync(
+        string dataRoot,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var configStore = new SandvisorConfigStore(dataRoot);
+            SandvisorStateDocument state = await configStore.GetStateAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (state.Settings.ModernContextMenuInstalled || !File.Exists(configStore.StateFilePath))
+            {
+                SandvisorStateDocument updated = state with
+                {
+                    Settings = state.Settings with { ModernContextMenuInstalled = false },
+                };
+                await configStore.SaveStateAsync(updated, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            SetupDiagnosticLog.Warning(
+                $"Failed to persist Explorer context menu opt-out setting in '{dataRoot}'.",
+                ex);
         }
     }
 

@@ -287,6 +287,7 @@ jobs:
       - name: Sign & Audit Staged Host Binaries (Certum SimplySign)
         shell: pwsh
         env:
+          RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
           CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
           CERTUM_OTP_SEED: ${{ secrets.CERTUM_OTP_SEED }}
           CERTUM_CARD_NUMBER: ${{ vars.CERTUM_CARD_NUMBER }}
@@ -326,6 +327,7 @@ jobs:
             'Sandvisor.App.exe',
             'Sandvisor.Service.exe',
             'sandvisor-cli.exe',
+            'Sandvisor.ShellExt.dll',
             'e_sqlite3.dll'
           )
           $guestExcluded = @(
@@ -438,6 +440,132 @@ jobs:
             }
             Write-Host "  [3P-KEPT]  $leaf | Signer=$($sig.SignerCertificate.Subject)"
           }
+
+          # Pack, sign, and audit sparse MSIX identity package for Windows 11 modern context menu
+          $appSig = Get-AuthenticodeSignature -FilePath (Join-Path -Path $payloadDir -ChildPath 'Sandvisor.App.exe')
+          $certSubject = $appSig.SignerCertificate.Subject
+          $expectedThumbprint = $appSig.SignerCertificate.Thumbprint
+          if ([string]::IsNullOrWhiteSpace($certSubject) -or [string]::IsNullOrWhiteSpace($expectedThumbprint)) {
+            throw 'Failed to read signer Subject or Thumbprint from signed Sandvisor.App.exe.'
+          }
+
+          $verRaw = ($env:RELEASE_VERSION ?? '').Trim() -replace '^[vV]', ''
+          $semverPattern = '^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)(?:\.(?<revision>\d+))?(?:-(?<prerelease>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+(?<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$'
+          if ($verRaw -notmatch $semverPattern) {
+            throw "Invalid RELEASE_VERSION '$verRaw' for sparse MSIX version computation."
+          }
+          $msixRevision = if ($Matches.ContainsKey('revision') -and -not [string]::IsNullOrEmpty($Matches['revision'])) {
+            [int]$Matches['revision']
+          } else {
+            0
+          }
+          $msixVersion = "$([int]$Matches['major']).$([int]$Matches['minor']).$([int]$Matches['patch']).$msixRevision"
+
+          $msixStage = Join-Path -Path $env:RUNNER_TEMP -ChildPath ("sandvisor-msix-" + [Guid]::NewGuid().ToString('N'))
+          $msixPath = Join-Path -Path $payloadDir -ChildPath 'Sandvisor.ShellExt.msix'
+          New-Item -ItemType Directory -Path $msixStage -Force | Out-Null
+          try {
+            $manifestSrc = (Resolve-Path -LiteralPath 'src\Sandvisor.ShellExt\Package\AppxManifest.xml').Path
+            $assetsSrc = (Resolve-Path -LiteralPath 'src\Sandvisor.ShellExt\Package\Assets').Path
+            $msixAssetsDir = Join-Path -Path $msixStage -ChildPath 'Assets'
+            New-Item -ItemType Directory -Path $msixAssetsDir -Force | Out-Null
+            Copy-Item -Path (Join-Path -Path $assetsSrc -ChildPath '*.png') -Destination $msixAssetsDir -Force
+
+            [xml]$manifestXml = Get-Content -LiteralPath $manifestSrc -Raw -Encoding UTF8
+            $manifestXml.Package.Identity.SetAttribute('Publisher', $certSubject)
+            $manifestXml.Package.Identity.SetAttribute('Version', $msixVersion)
+
+            $xmlSettings = New-Object System.Xml.XmlWriterSettings
+            $xmlSettings.Encoding = New-Object System.Text.UTF8Encoding($false)
+            $xmlSettings.Indent = $true
+            $xmlWriter = [System.Xml.XmlWriter]::Create((Join-Path -Path $msixStage -ChildPath 'AppxManifest.xml'), $xmlSettings)
+            try {
+              $manifestXml.Save($xmlWriter)
+            } finally {
+              $xmlWriter.Dispose()
+            }
+
+            $makeAppxCmd = Get-Command -Name 'makeappx.exe' -ErrorAction SilentlyContinue
+            $makeAppx = if ($null -ne $makeAppxCmd) { $makeAppxCmd.Source } else { $null }
+            if ([string]::IsNullOrWhiteSpace($makeAppx)) {
+              $sdkBinRoots = @(
+                (Join-Path -Path ${env:ProgramFiles(x86)} -ChildPath 'Windows Kits\10\bin'),
+                (Join-Path -Path $env:ProgramFiles -ChildPath 'Windows Kits\10\bin')
+              ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+              foreach ($root in $sdkBinRoots) {
+                $versionDirs = Get-ChildItem -LiteralPath $root -Directory |
+                  Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+                  Sort-Object -Property { [version]$_.Name } -Descending
+                foreach ($versionDir in $versionDirs) {
+                  foreach ($arch in @('x64', 'arm64', 'x86')) {
+                    $candidate = Join-Path -Path $versionDir.FullName -ChildPath (Join-Path -Path $arch -ChildPath 'makeappx.exe')
+                    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                      $makeAppx = $candidate
+                      break
+                    }
+                  }
+                  if (-not [string]::IsNullOrWhiteSpace($makeAppx)) { break }
+                }
+                if (-not [string]::IsNullOrWhiteSpace($makeAppx)) { break }
+              }
+            }
+            if ([string]::IsNullOrWhiteSpace($makeAppx)) {
+              throw 'Unable to locate Windows SDK makeappx.exe on runner.'
+            }
+
+            Write-Host "Packing sparse MSIX (Version=$msixVersion, Publisher=$certSubject) -> $msixPath"
+            & $makeAppx pack /o /nv /d $msixStage /p $msixPath
+            if ($LASTEXITCODE -ne 0) {
+              throw "makeappx.exe failed with exit code $LASTEXITCODE."
+            }
+          } finally {
+            if (Test-Path -LiteralPath $msixStage) {
+              Remove-Item -LiteralPath $msixStage -Recurse -Force
+            }
+          }
+
+          $env:CERTUM_STOREPASS = $storePass
+          try {
+            $msixJavaArgs = @(
+              "-Djsign.cachedir=$tokenCacheDir",
+              '-jar', $jarPath,
+              '--storetype', 'CERTUMCLOUD',
+              '--storepass', 'env:CERTUM_STOREPASS',
+              '--alg', 'SHA-256',
+              '--tsaurl', 'http://time.certum.pl,http://timestamp.digicert.com',
+              '--tsmode', 'RFC3161',
+              '--tsretries', '3',
+              '--tsretrywait', '5',
+              '--name', 'Sandvisor Shell Extension',
+              '--url', 'https://github.com/JerryLinLinLin/sandvisor'
+            )
+            if (-not [string]::IsNullOrWhiteSpace($env:CERTUM_CARD_NUMBER)) {
+              $msixJavaArgs += @('--keystore', $env:CERTUM_CARD_NUMBER.Trim())
+            }
+            if (-not [string]::IsNullOrWhiteSpace($env:CERTUM_CERT_ALIAS)) {
+              $msixJavaArgs += @('--alias', $env:CERTUM_CERT_ALIAS.Trim())
+            }
+            $msixJavaArgs += $msixPath
+
+            & java @msixJavaArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "Jsign failed while signing Sandvisor.ShellExt.msix (exit code $LASTEXITCODE)."
+            }
+          } finally {
+            Remove-Item -Path Env:\CERTUM_STOREPASS -ErrorAction SilentlyContinue
+          }
+
+          $msixSig = Get-AuthenticodeSignature -FilePath $msixPath
+          if ($msixSig.Status -ne 'Valid' -or $null -eq $msixSig.SignerCertificate) {
+            throw "Authenticode verification failed for 'Sandvisor.ShellExt.msix': Status=$($msixSig.Status), Message=$($msixSig.StatusMessage)"
+          }
+          if ($msixSig.SignerCertificate.Thumbprint -ne $expectedThumbprint) {
+            throw "Signer thumbprint mismatch for 'Sandvisor.ShellExt.msix': expected '$expectedThumbprint', got '$($msixSig.SignerCertificate.Thumbprint)'."
+          }
+          if ($null -eq $msixSig.TimeStamperCertificate) {
+            throw "Missing RFC 3161 timestamp counter-signature on 'Sandvisor.ShellExt.msix'."
+          }
+          Write-Host "  [SIGNED]   Sandvisor.ShellExt.msix | Version=$msixVersion | Signer=$($msixSig.SignerCertificate.Subject) | TSA=$($msixSig.TimeStamperCertificate.Subject)"
 
       - name: Pack Signed Payload & Build Setup Installer
         shell: pwsh

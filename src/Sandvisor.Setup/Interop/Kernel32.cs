@@ -8,10 +8,23 @@ internal static partial class Kernel32
     public const uint MOVEFILE_DELAY_UNTIL_REBOOT = 0x00000004;
     public const uint ATTACH_PARENT_PROCESS = 0xFFFFFFFF;
     public const uint INVALID_SESSION_ID = 0xFFFFFFFF;
+    public const uint PROCESS_TERMINATE = 0x0001;
     public const uint PROCESS_QUERY_INFORMATION = 0x0400;
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    public const uint SYNCHRONIZE = 0x00100000;
+
+    public const int ERROR_INVALID_PARAMETER = 87;
+    public const int ERROR_INSUFFICIENT_BUFFER = 122;
 
     public const uint PF_SECOND_LEVEL_ADDRESS_TRANSLATION = 20;
     public const uint PF_VIRT_FIRMWARE_ENABLED = 21;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FILETIME
+    {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct MEMORYSTATUSEX
@@ -48,6 +61,35 @@ internal static partial class Kernel32
         uint dwDesiredAccess,
         int bInheritHandle,
         uint dwProcessId);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    public static partial int TerminateProcess(
+        nint hProcess,
+        uint uExitCode);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    public static partial uint WaitForSingleObject(
+        nint hHandle,
+        uint dwMilliseconds);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    public static unsafe partial int QueryFullProcessImageNameW(
+        nint hProcess,
+        uint dwFlags,
+        char* lpExeName,
+        ref uint lpdwSize);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    public static partial int GetProcessTimes(
+        nint hProcess,
+        out FILETIME lpCreationTime,
+        out FILETIME lpExitTime,
+        out FILETIME lpKernelTime,
+        out FILETIME lpUserTime);
 
     [LibraryImport("kernel32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
