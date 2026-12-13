@@ -40,8 +40,10 @@ public sealed partial class App : Application, IDisposable
     private MainWindow? _mainWindow;
     private Win32TrayIcon? _trayIcon;
     private TrayMenuWindow? _trayMenuWindow;
-    private string? _lastNotificationSandboxId;
+    private WinRtToastNotificationService? _nativeNotificationService;
+    private nint _mainWindowHwnd;
     private volatile bool _isMainWindowVisible;
+    private volatile bool _isMainWindowFocused;
     private bool _activationHandlerAttached;
     private bool _languageHandlerAttached;
 
@@ -170,8 +172,12 @@ public sealed partial class App : Application, IDisposable
                 rail = ownedRailController;
             }
 
-            var nativeNotificationService = new TrayNativeNotificationService(this);
-            var mainViewModel = new MainViewModel(backend, rail, nativeNotificationService);
+            OutOfProcessRailController? activeRailProcessTracker = rail as OutOfProcessRailController;
+            _nativeNotificationService = new WinRtToastNotificationService(
+                IsMainWindowCurrentlyFocused,
+                OnNativeNotificationActivated,
+                isRailWindowFocusedProvider: () => IsRailWorkerWindowCurrentlyFocused(activeRailProcessTracker));
+            var mainViewModel = new MainViewModel(backend, rail, _nativeNotificationService);
             CurrentMainViewModel = mainViewModel;
             mainViewModel.RequestRestoreWindow += OnRequestRestoreWindow;
 
@@ -185,7 +191,10 @@ public sealed partial class App : Application, IDisposable
                 HideToTrayOnClose = true,
             };
             _mainWindow.PropertyChanged += OnMainWindowPropertyChanged;
-            UpdateCachedMainWindowVisibility();
+            _mainWindow.Opened += OnMainWindowOpened;
+            _mainWindow.Activated += OnMainWindowActivated;
+            _mainWindow.Deactivated += OnMainWindowDeactivated;
+            UpdateCachedMainWindowFocusState();
 
             InitializeTrayIcon();
 
@@ -220,10 +229,15 @@ public sealed partial class App : Application, IDisposable
                     s_activationServer.DetachHandler(OnExternalActivationReceived);
                 }
 
+                DisposeNativeNotifications();
                 DisposeTrayIcon();
                 if (_mainWindow is not null)
                 {
                     _mainWindow.PropertyChanged -= OnMainWindowPropertyChanged;
+                    _mainWindow.Opened -= OnMainWindowOpened;
+                    _mainWindow.Activated -= OnMainWindowActivated;
+                    _mainWindow.Deactivated -= OnMainWindowDeactivated;
+                    Volatile.Write(ref _mainWindowHwnd, nint.Zero);
                     _mainWindow.CleanupOnShutdown();
                 }
 
@@ -250,6 +264,7 @@ public sealed partial class App : Application, IDisposable
             SandvisorLocalizer.LanguageChanged -= OnLocalizerLanguageChanged;
         }
 
+        DisposeNativeNotifications();
         DisposeTrayIcon();
     }
 
@@ -275,6 +290,7 @@ public sealed partial class App : Application, IDisposable
             }
             else if (string.Equals(arg, "--choose", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(arg, "--attach", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--toast-activated", StringComparison.OrdinalIgnoreCase)
                 || arg.StartsWith("--run-", StringComparison.OrdinalIgnoreCase))
             {
                 return false;
@@ -322,7 +338,12 @@ public sealed partial class App : Application, IDisposable
             () => AssetLoader.Open(new Uri("avares://Sandvisor.App/Assets/sandvisor.ico")));
         _trayIcon.LeftClicked += OnTrayIconLeftClicked;
         _trayIcon.RightClicked += OnTrayIconRightClicked;
-        _trayIcon.NotificationClicked += OnTrayNotificationClicked;
+    }
+
+    private void DisposeNativeNotifications()
+    {
+        _nativeNotificationService?.Dispose();
+        _nativeNotificationService = null;
     }
 
     private void DisposeTrayIcon()
@@ -331,7 +352,6 @@ public sealed partial class App : Application, IDisposable
         {
             _trayIcon.LeftClicked -= OnTrayIconLeftClicked;
             _trayIcon.RightClicked -= OnTrayIconRightClicked;
-            _trayIcon.NotificationClicked -= OnTrayNotificationClicked;
             _trayIcon.Dispose();
             _trayIcon = null;
         }
@@ -395,39 +415,109 @@ public sealed partial class App : Application, IDisposable
         }
     }
 
-    private void OnTrayNotificationClicked()
+    private void OnNativeNotificationActivated(string? sandboxId)
     {
-        void HandleClick()
-        {
-            RestoreMainWindow();
-            string? sandboxId = Interlocked.Exchange(ref _lastNotificationSandboxId, null);
-            if (!string.IsNullOrWhiteSpace(sandboxId) && _mainWindow is not null)
-            {
-                _mainWindow.ViewModel.OpenSandboxById(sandboxId);
-            }
-        }
+        Dispatcher.UIThread.Post(() => _ = HandleNativeNotificationActivatedAsync(sandboxId));
+    }
 
-        if (Dispatcher.UIThread.CheckAccess())
+    private async Task HandleNativeNotificationActivatedAsync(string? sandboxId)
+    {
+        RestoreMainWindow();
+        if (!string.IsNullOrWhiteSpace(sandboxId) && _mainWindow is not null)
         {
-            HandleClick();
+            await _mainWindow.WaitForStateReadyAsync();
+            _mainWindow.ViewModel.OpenSandboxById(sandboxId);
         }
-        else
-        {
-            Dispatcher.UIThread.Post(HandleClick);
-        }
+    }
+
+    private void OnMainWindowOpened(object? sender, EventArgs e)
+    {
+        CaptureMainWindowHandle();
+        UpdateCachedMainWindowFocusState();
+    }
+
+    private void OnMainWindowActivated(object? sender, EventArgs e)
+    {
+        CaptureMainWindowHandle();
+        UpdateCachedMainWindowFocusState(activeOverride: true);
+    }
+
+    private void OnMainWindowDeactivated(object? sender, EventArgs e)
+    {
+        UpdateCachedMainWindowFocusState(activeOverride: false);
     }
 
     private void OnMainWindowPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
     {
         if (e.Property == Visual.IsVisibleProperty || e.Property == Window.WindowStateProperty)
         {
-            UpdateCachedMainWindowVisibility();
+            UpdateCachedMainWindowFocusState();
         }
     }
 
-    private void UpdateCachedMainWindowVisibility()
+    private void CaptureMainWindowHandle()
     {
-        _isMainWindowVisible = _mainWindow is { IsVisible: true, WindowState: not WindowState.Minimized };
+        if (_mainWindow is null)
+        {
+            return;
+        }
+
+        nint handle = _mainWindow.TryGetPlatformHandle()?.Handle ?? nint.Zero;
+        if (handle != nint.Zero)
+        {
+            Volatile.Write(ref _mainWindowHwnd, handle);
+        }
+    }
+
+    private void UpdateCachedMainWindowFocusState(bool? activeOverride = null)
+    {
+        bool visible = _mainWindow is { IsVisible: true, WindowState: not WindowState.Minimized };
+        _isMainWindowVisible = visible;
+        _isMainWindowFocused = visible && (activeOverride ?? (_mainWindow?.IsActive == true));
+    }
+
+    private bool IsMainWindowCurrentlyFocused()
+    {
+        bool visible = Dispatcher.UIThread.CheckAccess()
+            ? _mainWindow is { IsVisible: true, WindowState: not WindowState.Minimized }
+            : _isMainWindowVisible;
+        if (!visible)
+        {
+            return false;
+        }
+
+        nint hwnd = Volatile.Read(ref _mainWindowHwnd);
+        if (hwnd == nint.Zero && Dispatcher.UIThread.CheckAccess())
+        {
+            CaptureMainWindowHandle();
+            hwnd = Volatile.Read(ref _mainWindowHwnd);
+        }
+
+        if (hwnd != nint.Zero)
+        {
+            return WinRtNotificationInterop.GetForegroundWindow() == hwnd;
+        }
+
+        return Dispatcher.UIThread.CheckAccess()
+            ? _mainWindow?.IsActive == true
+            : _isMainWindowFocused;
+    }
+
+    private static bool IsRailWorkerWindowCurrentlyFocused(OutOfProcessRailController? railController)
+    {
+        if (railController is null)
+        {
+            return false;
+        }
+
+        nint foregroundHwnd = WinRtNotificationInterop.GetForegroundWindow();
+        if (foregroundHwnd == nint.Zero)
+        {
+            return false;
+        }
+
+        _ = WinRtNotificationInterop.GetWindowThreadProcessId(foregroundHwnd, out uint processId);
+        return processId > 0 && railController.IsWorkerProcess(unchecked((int)processId));
     }
 
     private void OnTrayIconRightClicked(int screenX, int screenY)
@@ -500,25 +590,6 @@ public sealed partial class App : Application, IDisposable
         {
             await _mainWindow.WaitForStateReadyAsync();
             await _mainWindow.ViewModel.HandleStartupArgumentsAsync(args);
-        }
-    }
-
-    private sealed class TrayNativeNotificationService(App app) : INativeNotificationService
-    {
-        public bool IsMainWindowVisibleToUser => Dispatcher.UIThread.CheckAccess()
-            ? app._mainWindow is { IsVisible: true, WindowState: not WindowState.Minimized }
-            : app._isMainWindowVisible;
-
-        public void Show(
-            string title,
-            string message,
-            NativeNotificationSeverity severity = NativeNotificationSeverity.Info,
-            string? sandboxIdToOpen = null)
-        {
-            Volatile.Write(
-                ref app._lastNotificationSandboxId,
-                string.IsNullOrWhiteSpace(sandboxIdToOpen) ? null : sandboxIdToOpen);
-            app._trayIcon?.ShowNotification(title, message, severity);
         }
     }
 }

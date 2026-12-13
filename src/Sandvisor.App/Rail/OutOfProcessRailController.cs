@@ -50,6 +50,24 @@ public sealed class OutOfProcessRailController : IRailSessionController
         return $"{WorkerPipePrefix}{Guid.NewGuid():N}";
     }
 
+    public bool IsWorkerProcess(int processId)
+    {
+        if (processId <= 0)
+        {
+            return false;
+        }
+
+        foreach (KeyValuePair<string, WorkerSession> entry in _workers)
+        {
+            if (entry.Value.ProcessId == processId)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public Task ConnectAndLaunchAsync(
         RunningSandboxInfo sandbox,
         DeviceRedirectionSettings redirection,
