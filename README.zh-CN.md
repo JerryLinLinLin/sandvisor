@@ -106,7 +106,7 @@
 
 ## 参与贡献
 
-欢迎提交问题反馈、功能建议与 Pull Request。开始开发前请阅读 [开发与构建指南](DEVELOPMENT.zh-CN.md)；提交 Pull Request 时请按 [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md) 如实填写各项说明，包括必填的 AI 工具与模型使用声明。
+欢迎提交问题反馈、功能建议、界面翻译与 Pull Request。开始开发前请阅读 [贡献指南](CONTRIBUTING.md) 与 [开发与构建指南](DEVELOPMENT.zh-CN.md)。
 
 ## 行为准则
 

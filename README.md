@@ -106,7 +106,7 @@
 
 ## Contributing
 
-Bug reports, feature proposals, and pull requests are welcome. Read the [Development & Build Guide](DEVELOPMENT.md) before making changes, and fill out [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md) when opening a pull request, including the required declaration of any AI tools and models used.
+Bug reports, feature proposals, translations, and pull requests are welcome. Read the [Contributing Guide](CONTRIBUTING.md) and [Development & Build Guide](DEVELOPMENT.md) before making changes.
 
 ## Code of Conduct
 
