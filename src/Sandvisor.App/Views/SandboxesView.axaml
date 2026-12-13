@@ -274,11 +274,17 @@
       <StackPanel IsVisible="{Binding HasSelectedSandbox}" Spacing="0">
         <!-- DETAIL HEADER -->
         <Grid Margin="0,0,0,16" ColumnDefinitions="*,Auto">
-          <StackPanel Grid.Column="0"
-                      Orientation="Horizontal"
-                      Spacing="8"
-                      VerticalAlignment="Center">
-            <Panel Width="15" Height="15" VerticalAlignment="Center">
+          <DockPanel Grid.Column="0"
+                     HorizontalAlignment="Left"
+                     ClipToBounds="True"
+                     Margin="0,0,14,0"
+                     VerticalAlignment="Center"
+                     LastChildFill="True">
+            <Panel DockPanel.Dock="Left"
+                   Width="15"
+                   Height="15"
+                   Margin="0,0,8,0"
+                   VerticalAlignment="Center">
               <Ellipse Classes="StatusPulseRing"
                        IsVisible="{Binding IsSelectedSandboxBusy}" />
               <Ellipse Classes="StatusDot"
@@ -287,28 +293,40 @@
                        Classes.Blue="{Binding IsSelectedDotBlue}"
                        Classes.Off="{Binding IsSelectedDotOff}" />
             </Panel>
-            <TextBlock Text="{Binding SelectedSandboxItem.Name}"
+            <Panel x:Name="SelectedSandboxHeaderStatusPanel"
+                   DockPanel.Dock="Right"
+                   Margin="8,2,0,0"
+                   VerticalAlignment="Center">
+              <TextBlock x:Name="SelectedSandboxHeaderStatusNormal"
+                         Text="{Binding SelectedStatusText}"
+                         ToolTip.Tip="{Binding SelectedStatusText}"
+                         TextTrimming="CharacterEllipsis"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkMutedBrush}"
+                         VerticalAlignment="Center"
+                         IsVisible="{Binding ShowSelectedStatusNormal}" />
+              <TextBlock x:Name="SelectedSandboxHeaderStatusWarn"
+                         Text="{Binding SelectedStatusText}"
+                         ToolTip.Tip="{Binding SelectedStatusText}"
+                         TextTrimming="CharacterEllipsis"
+                         FontSize="12.5"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource DotWarnBrush}"
+                         VerticalAlignment="Center"
+                         IsVisible="{Binding ShowSelectedStatusWarn}" />
+            </Panel>
+            <TextBlock x:Name="SelectedSandboxHeaderTitle"
+                       Text="{Binding SelectedSandboxItem.Name}"
+                       ToolTip.Tip="{Binding SelectedSandboxItem.Name}"
                        Opacity="{Binding SelectedNameOpacity}"
                        FontSize="20"
                        FontWeight="SemiBold"
                        VerticalAlignment="Center"
                        TextTrimming="CharacterEllipsis" />
-            <TextBlock Text="{Binding SelectedStatusText}"
-                       FontSize="12.5"
-                       Foreground="{DynamicResource InkMutedBrush}"
-                       VerticalAlignment="Center"
-                       Margin="2,2,0,0"
-                       IsVisible="{Binding ShowSelectedStatusNormal}" />
-            <TextBlock Text="{Binding SelectedStatusText}"
-                       FontSize="12.5"
-                       FontWeight="Medium"
-                       Foreground="{DynamicResource DotWarnBrush}"
-                       VerticalAlignment="Center"
-                       Margin="2,2,0,0"
-                       IsVisible="{Binding ShowSelectedStatusWarn}" />
-          </StackPanel>
+          </DockPanel>
 
-          <StackPanel Grid.Column="1"
+          <StackPanel x:Name="SelectedSandboxHeaderActions"
+                      Grid.Column="1"
                       Orientation="Horizontal"
                       Spacing="6"
                       VerticalAlignment="Center">
@@ -407,17 +425,20 @@
                 Classes="RestartBanner"
                 IsVisible="{Binding HasPendingRestartNotice}">
           <Grid ColumnDefinitions="*,12,Auto">
-            <StackPanel Grid.Column="0"
-                        Orientation="Horizontal"
-                        Spacing="9"
-                        VerticalAlignment="Center">
-              <Ellipse Classes="StatusDot Warn" VerticalAlignment="Center" />
-              <TextBlock Text="{Binding PendingRestartMessage}"
+            <Grid Grid.Column="0"
+                  ColumnDefinitions="Auto,*"
+                  VerticalAlignment="Center">
+              <Ellipse Grid.Column="0"
+                       Classes="StatusDot Warn"
+                       Margin="0,4,9,0"
+                       VerticalAlignment="Top" />
+              <TextBlock Grid.Column="1"
+                         Text="{Binding PendingRestartMessage}"
                          FontSize="12.5"
                          Foreground="{DynamicResource InkBrush}"
                          TextWrapping="Wrap"
                          VerticalAlignment="Center" />
-            </StackPanel>
+            </Grid>
             <Button Grid.Column="2"
                     Classes="BtnSecondary"
                     Height="28"
@@ -1230,9 +1251,17 @@
                 <DataTemplate x:DataType="vm:SnapshotItemViewModel">
                   <Border Classes="PropRow">
                     <Grid ColumnDefinitions="*,Auto">
-                      <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-                        <TextBlock Classes="PropKey" Text="{Binding Name}" />
-                        <TextBlock Classes="PropSub" Text="{Binding SubtitleText}" />
+                      <StackPanel Grid.Column="0"
+                                  Spacing="2"
+                                  Margin="0,0,12,0"
+                                  VerticalAlignment="Center">
+                        <TextBlock Classes="PropKey"
+                                   Text="{Binding Name}"
+                                   ToolTip.Tip="{Binding Name}"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Classes="PropSub"
+                                   Text="{Binding SubtitleText}"
+                                   TextTrimming="CharacterEllipsis" />
                       </StackPanel>
                       <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
                         <Button Classes="IconBtn"

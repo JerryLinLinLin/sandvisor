@@ -98,6 +98,7 @@ public sealed class BehaviorGraphCanvas : Control
     public const double MinZoom = 0.35;
     public const double MaxZoom = 2.2;
     private const double DotGridWorldPitch = 28.0;
+    private const double NodeDragThresholdPixels = 4.0;
 
     // VT-Graph real-time collision push-away physics constants.
     private const double CollisionRx = 104.0;
@@ -133,6 +134,8 @@ public sealed class BehaviorGraphCanvas : Control
     private readonly Dictionary<string, BehaviorGraphNode> _nodeLookup = new(StringComparer.Ordinal);
     private DispatcherTimer? _floatTimer;
     private BehaviorGraphNode? _draggedNode;
+    private Point _nodePressStartScreen;
+    private bool _didDragNode;
     private Vector _dragOffsetWorld;
     private Vector _panOffset;
     private double _zoomScale = 1.0;
@@ -243,6 +246,7 @@ public sealed class BehaviorGraphCanvas : Control
         _zoomScale = 1.0;
         _isPanning = false;
         _draggedNode = null;
+        _didDragNode = false;
         Cursor = s_arrowCursor;
 
         if (zoomChanged)
@@ -312,13 +316,10 @@ public sealed class BehaviorGraphCanvas : Control
         {
             Point worldPos = ScreenToWorld(pos);
             _draggedNode = hit;
-            _draggedNode.VelX = 0;
-            _draggedNode.VelY = 0;
+            _nodePressStartScreen = pos;
+            _didDragNode = false;
             _dragOffsetWorld = hit.CurrentPosition - worldPos;
             e.Pointer.Capture(this);
-            SelectedNodeId = hit.Id;
-            NodeSelected?.Invoke(hit);
-            InvalidateVisual();
             e.Handled = true;
             return;
         }
@@ -340,6 +341,21 @@ public sealed class BehaviorGraphCanvas : Control
         Point pos = e.GetPosition(this);
         if (_draggedNode is not null)
         {
+            Vector screenDelta = pos - _nodePressStartScreen;
+            if (!_didDragNode)
+            {
+                if (Math.Abs(screenDelta.X) <= NodeDragThresholdPixels
+                    && Math.Abs(screenDelta.Y) <= NodeDragThresholdPixels)
+                {
+                    e.Handled = true;
+                    return;
+                }
+
+                _didDragNode = true;
+                _draggedNode.VelX = 0;
+                _draggedNode.VelY = 0;
+            }
+
             Point nextWorld = ScreenToWorld(pos) + _dragOffsetWorld;
             _draggedNode.BasePosition = nextWorld;
             _draggedNode.CurrentPosition = nextWorld;
@@ -386,10 +402,19 @@ public sealed class BehaviorGraphCanvas : Control
         base.OnPointerReleased(e);
         if (_draggedNode is not null)
         {
+            BehaviorGraphNode releasedNode = _draggedNode;
+            bool wasClick = !_didDragNode;
             _draggedNode = null;
+            _didDragNode = false;
             if (Equals(e.Pointer.Captured, this))
             {
                 e.Pointer.Capture(null);
+            }
+
+            if (wasClick)
+            {
+                SelectedNodeId = releasedNode.Id;
+                NodeSelected?.Invoke(releasedNode);
             }
 
             if (_hasActivePhysics)
@@ -398,6 +423,7 @@ public sealed class BehaviorGraphCanvas : Control
             }
 
             UpdateAnimationTimerState();
+            InvalidateVisual();
             e.Handled = true;
             return;
         }
@@ -450,6 +476,7 @@ public sealed class BehaviorGraphCanvas : Control
     {
         base.OnPointerCaptureLost(e);
         _draggedNode = null;
+        _didDragNode = false;
         _isPanning = false;
         _panInitiatedByLeftButton = false;
         _didPanMove = false;
@@ -531,7 +558,7 @@ public sealed class BehaviorGraphCanvas : Control
         if (_isAttached
             && IsEffectivelyVisible
             && _floatTimer is null
-            && (EnableAnimations || _draggedNode is not null || _hasActivePhysics))
+            && (EnableAnimations || (_draggedNode is not null && _didDragNode) || _hasActivePhysics))
         {
             UpdateAnimationTimerState();
         }
@@ -737,7 +764,7 @@ public sealed class BehaviorGraphCanvas : Control
 
         if (previousDraggedId is not null && _nodeLookup.TryGetValue(previousDraggedId, out BehaviorGraphNode? rebound))
         {
-            if (!rebound.HasUserPosition && previousDragged is not null)
+            if (_didDragNode && !rebound.HasUserPosition && previousDragged is not null)
             {
                 rebound.BasePosition = previousDragged.BasePosition;
                 rebound.CurrentPosition = previousDragged.CurrentPosition;
@@ -749,6 +776,7 @@ public sealed class BehaviorGraphCanvas : Control
         else
         {
             _draggedNode = null;
+            _didDragNode = false;
         }
 
         if (previousHoveredId is not null && _nodeLookup.ContainsKey(previousHoveredId))
@@ -786,7 +814,7 @@ public sealed class BehaviorGraphCanvas : Control
     private void UpdateAnimationTimerState()
     {
         bool hasGraph = _isAttached && IsEffectivelyVisible && Graph is { Nodes.Count: > 0 };
-        bool needsPhysics = hasGraph && (_draggedNode is not null || _hasActivePhysics);
+        bool needsPhysics = hasGraph && ((_draggedNode is not null && _didDragNode) || _hasActivePhysics);
         bool needsAmbient = hasGraph && EnableAnimations;
 
         if (needsPhysics || needsAmbient)
@@ -853,7 +881,7 @@ public sealed class BehaviorGraphCanvas : Control
             return;
         }
 
-        bool physicsActive = _draggedNode is not null || _hasActivePhysics;
+        bool physicsActive = (_draggedNode is not null && _didDragNode) || _hasActivePhysics;
         if (physicsActive)
         {
             StepCollisionPhysics(savePreservedPositions: true);
@@ -918,12 +946,12 @@ public sealed class BehaviorGraphCanvas : Control
             for (int i = 0; i < count; i++)
             {
                 BehaviorGraphNode a = nodes[i];
-                bool aPinned = ReferenceEquals(a, _draggedNode);
+                bool aPinned = _didDragNode && ReferenceEquals(a, _draggedNode);
 
                 for (int j = i + 1; j < count; j++)
                 {
                     BehaviorGraphNode b = nodes[j];
-                    bool bPinned = ReferenceEquals(b, _draggedNode);
+                    bool bPinned = _didDragNode && ReferenceEquals(b, _draggedNode);
 
                     double dx = b.BasePosition.X - a.BasePosition.X;
                     double dy = b.BasePosition.Y - a.BasePosition.Y;
@@ -998,7 +1026,7 @@ public sealed class BehaviorGraphCanvas : Control
         for (int i = 0; i < count; i++)
         {
             BehaviorGraphNode node = nodes[i];
-            if (ReferenceEquals(node, _draggedNode))
+            if (_didDragNode && ReferenceEquals(node, _draggedNode))
             {
                 node.VelX = 0;
                 node.VelY = 0;
@@ -1037,7 +1065,7 @@ public sealed class BehaviorGraphCanvas : Control
             node.CurrentPosition = ComputeAnimatedPosition(node);
         }
 
-        if (_draggedNode is null)
+        if (!_didDragNode || _draggedNode is null)
         {
             _physicsSettleSteps--;
             if (!anyMoving || _physicsSettleSteps <= 0)

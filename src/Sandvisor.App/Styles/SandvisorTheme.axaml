@@ -1274,7 +1274,7 @@
   <Style Selector="Border.EditionRowHost.Selected:pointerover">
     <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
   </Style>
-  <Style Selector="Border.EditionRowHost.Disabled StackPanel.EditionContent">
+  <Style Selector="Border.EditionRowHost.Disabled Grid.EditionContent">
     <Setter Property="Opacity" Value="0.48" />
   </Style>
 

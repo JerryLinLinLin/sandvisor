@@ -202,7 +202,8 @@
                           SelectedItem="{Binding SelectedExistingSandbox}">
                   <ComboBox.ItemTemplate>
                     <DataTemplate x:DataType="vm:SandboxListItemViewModel">
-                      <TextBlock Text="{Binding Name}" />
+                      <TextBlock Text="{Binding Name}"
+                                 TextTrimming="CharacterEllipsis" />
                     </DataTemplate>
                   </ComboBox.ItemTemplate>
                 </ComboBox>
@@ -442,11 +443,15 @@
                       PointerPressed="OnSandboxRowPointerPressed">
                 <Grid ColumnDefinitions="*,Auto">
                   <!-- Left: Tiny 7px Status Dot (with Pulse Halo When Busy) + Name -->
-                  <StackPanel Grid.Column="0"
-                              Orientation="Horizontal"
-                              Spacing="8"
-                              VerticalAlignment="Center">
-                    <Panel Width="15" Height="15" VerticalAlignment="Center">
+                  <Grid Grid.Column="0"
+                        ColumnDefinitions="Auto,*"
+                        Margin="0,0,12,0"
+                        VerticalAlignment="Center">
+                    <Panel Grid.Column="0"
+                           Width="15"
+                           Height="15"
+                           Margin="0,0,8,0"
+                           VerticalAlignment="Center">
                       <Ellipse Classes="StatusPulseRing"
                                IsVisible="{Binding IsPulsing}" />
                       <Ellipse Classes="StatusDot"
@@ -455,11 +460,14 @@
                                Classes.Blue="{Binding IsDotBlue}"
                                Classes.Off="{Binding IsDotOff}" />
                     </Panel>
-                    <TextBlock Classes="RowName"
+                    <TextBlock Grid.Column="1"
+                               Classes="RowName"
                                Opacity="{Binding NameOpacity}"
                                Text="{Binding Name}"
+                               ToolTip.Tip="{Binding Name}"
+                               TextTrimming="CharacterEllipsis"
                                VerticalAlignment="Center" />
-                  </StackPanel>
+                  </Grid>
 
                   <!-- Right: Drag-Over Hint OR Live Busy Indicator OR Normal Quiet Meta + Icon Actions -->
                   <Panel Grid.Column="1" VerticalAlignment="Center">
@@ -473,6 +481,8 @@
                       <TextBlock Text="{Binding Name}"
                                  FontSize="12"
                                  FontWeight="Medium"
+                                 MaxWidth="220"
+                                 TextTrimming="CharacterEllipsis"
                                  Foreground="{DynamicResource AccentTextBrush}" />
                     </StackPanel>
 

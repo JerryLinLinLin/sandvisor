@@ -246,14 +246,15 @@
                             Classes.Disabled="{Binding IsUnsupportedForRail}"
                             PointerPressed="OnEditionRowPointerPressed">
                       <Grid ColumnDefinitions="*,Auto">
-                        <StackPanel Grid.Column="0"
-                                    Classes="EditionContent"
-                                    Orientation="Horizontal"
-                                    Spacing="11"
-                                    VerticalAlignment="Center"
-                                    IsEnabled="{Binding IsSupportedForRail}">
-                          <Border Classes="RadioDot"
+                        <Grid Grid.Column="0"
+                              Classes="EditionContent"
+                              ColumnDefinitions="Auto,*"
+                              VerticalAlignment="Center"
+                              IsEnabled="{Binding IsSupportedForRail}">
+                          <Border Grid.Column="0"
+                                  Classes="RadioDot"
                                   Classes.Selected="{Binding IsSelected}"
+                                  Margin="0,0,11,0"
                                   VerticalAlignment="Center">
                             <Ellipse Width="8"
                                      Height="8"
@@ -262,11 +263,16 @@
                                      VerticalAlignment="Center"
                                      IsVisible="{Binding IsSelected}" />
                           </Border>
-                          <StackPanel Spacing="2" VerticalAlignment="Center">
-                            <TextBlock Classes="RowName" Text="{Binding ImageName}" />
-                            <TextBlock Classes="PropSub" Text="{Binding OnboardingSubtitleText}" />
+                          <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                            <TextBlock Classes="RowName"
+                                       Text="{Binding ImageName}"
+                                       ToolTip.Tip="{Binding ImageName}"
+                                       TextTrimming="CharacterEllipsis" />
+                            <TextBlock Classes="PropSub"
+                                       Text="{Binding OnboardingSubtitleText}"
+                                       TextTrimming="CharacterEllipsis" />
                           </StackPanel>
-                        </StackPanel>
+                        </Grid>
 
                         <controls:InfoTip Grid.Column="1"
                                           Margin="8,0,0,0"
