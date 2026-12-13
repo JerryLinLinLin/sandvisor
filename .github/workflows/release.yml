@@ -227,7 +227,7 @@ jobs:
 
             Push-Location -LiteralPath $srcDir
             try {
-              mvn -B -pl jsign -am package -DskipTests -Dmaven.javadoc.skip=true
+              mvn -B -pl jsign -am package '-DskipTests' '-Dmaven.javadoc.skip=true'
               if ($LASTEXITCODE -ne 0) {
                 throw "Maven build for ebourg/jsign failed with exit code $LASTEXITCODE."
               }
