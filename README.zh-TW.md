@@ -106,7 +106,7 @@
 
 ## 參與貢獻
 
-歡迎回報問題、提出功能建議與提交 Pull Request。開始修改前請先參閱開發與建置指南（[簡體中文](DEVELOPMENT.zh-CN.md) | [English](DEVELOPMENT.md)）；提交 Pull Request 時請完整填寫 [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md)，包含必填的 AI 工具與模型使用聲明。
+歡迎回報問題、提出功能建議、協助翻譯與提交 Pull Request。開始修改前請參閱 [貢獻指南](CONTRIBUTING.md) 與開發與建置指南（[簡體中文](DEVELOPMENT.zh-CN.md) | [English](DEVELOPMENT.md)）。
 
 ## 行為準則
 

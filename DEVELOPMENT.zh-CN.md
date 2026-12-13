@@ -71,11 +71,7 @@ Sandvisor 采用内嵌 JSON 语言包，并支持标准 BCP-47 匹配与 `en-US`
 
 ## 提交 Pull Request 流程
 
-1. 基于 `main` 创建功能分支或独立 Git worktree。
-2. 完成聚焦改动并在本地通过 Release 编译与常规回归测试。
-3. 日常开发中代码与文档允许暂时异步；一旦涉及文档或 README 更新，需同步核对并更新所有受影响的文档与多语言版本。
-4. 向 `main` 发起 PR，按模板填写改动说明、验证方式以及必填的 **AI 辅助开发声明**（所使用的工具/Harness 与具体模型）。
-5. 确认必检项 `ci-gate` 通过后再合并。
+Pull Request 规范、测试要求、文档同步原则以及必填的 AI 辅助开发声明请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 发布版本与代码签名
 

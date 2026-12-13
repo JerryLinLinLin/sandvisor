@@ -71,11 +71,7 @@ Sandvisor loads UI translations from embedded JSON catalogs with automatic BCP-4
 
 ## Pull Request Workflow
 
-1. Create a feature branch (or Git worktree) from `main`.
-2. Make focused changes and verify the Release build and non-privileged test suite pass locally.
-3. Keep `docs/` and `README*.md` synchronized across languages whenever updating documentation or user-facing behavior before release.
-4. Open a pull request against `main` and complete the PR template, including the required **AI Assistance Declaration** (agent harness/tool and model used).
-5. Ensure the required `ci-gate` workflow check passes before merging.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for pull request rules, testing expectations, documentation synchronization guidelines, and the required AI Assistance Declaration.
 
 ## Release Tagging & Code Signing
 
