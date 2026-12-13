@@ -51,7 +51,7 @@ dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj -c Release --filter "Ca
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version 1.0.0
 ```
 
-`Build-Installer.ps1` 会自动获取、进行 SHA-256 校验并缓存（`artifacts/vendor-cache/`）内置的 WinFsp MSI 与 VPN 隧道运行时组件（`wintun.dll`、`hev-socks5-tunnel.exe`）。
+`Build-Installer.ps1` 会发布全部本机 Native AOT 二进制文件（包含 `Sandvisor.ShellExt.dll` 与 `Assets/`）及沙盒代理，并自动获取、进行 SHA-256 校验与缓存（`artifacts/vendor-cache/`）内置的 WinFsp MSI 和 VPN 隧道运行时组件（`wintun.dll`、`hev-socks5-tunnel.exe`）。本地构建始终保持完全未签名。如需使用本地自签名开发证书测试 Windows 11 资源管理器右键菜单，请运行 `src/Sandvisor.ShellExt/Package/Register-SandvisorShellExt.ps1`。
 
 产物输出至 `artifacts/installer/`：
 
@@ -66,7 +66,7 @@ Sandvisor 采用内嵌 JSON 语言包，并支持标准 BCP-47 匹配与 `en-US`
    - `src/Sandvisor.Core/Localization/Locales/`（`Sandvisor.ShellExt` 会自动链接嵌入该目录中的全部语言包）
    - `src/Sandvisor.App/Localization/AppLocales/`
    - `src/Sandvisor.Setup/Localization/Locales/`
-2. 在 `src/Sandvisor.Core/Localization/SandvisorLocalizer.cs` 的 `s_knownLanguageDescriptors` 中注册该语言的标识、本地显示名与区域前缀；若需区分书写脚本（如 `zh-Hant`），同时在 `SetupLoc.s_knownRules` 与 `ShellExtLocalizer.s_knownRules` 中补充前缀规则。
+2. 在 `src/Sandvisor.Core/Localization/SandvisorLocalizer.cs` 的 `s_knownLanguageDescriptors` 中注册该语言的标识、本地显示名与区域前缀；若需区分书写脚本（如 `zh-Hant`），同时在 `SetupLoc.s_knownRules` 与 `ShellExtLocalizer.s_knownRules` 中补充前缀规则；并在 `src/Sandvisor.ShellExt/Package/AppxManifest.xml` 的 `<Resources>` 下新增 `<Resource Language="<bcp47>" />`。
 3. 运行常规测试套件，本地化一致性测试会自动校验所有语言包的键名完整性与格式化占位符匹配情况。
 
 ## 提交 Pull Request 流程
@@ -76,6 +76,6 @@ Pull Request 规范、测试要求、文档同步原则以及必填的 AI 辅助
 ## 发布版本与代码签名
 
 - **本地构建保持未签名**：`Build-Installer.ps1` 仅用于本地构建未签名开发安装包（其 `-StageOnly` 与 `-PackOnly` 开关供 CI 将编译与签名步骤隔离）。
-- **预发布版本（Pre-release）**：推送带连字符后缀的 SemVer 标签（如 `v1.3.0-rc.1`、`v1.3.0-beta.1`）会触发 `.github/workflows/release.yml`，通过受保护的 `release-signing` GitHub Environment 对主机侧二进制（`Sandvisor.App.exe`、`Sandvisor.Service.exe`、`sandvisor-cli.exe`、`e_sqlite3.dll`）与外层安装包进行签名（保持 Guest 侧组件未签名及第三方原有签名不变），并自动发布为 GitHub **Pre-release**，不会覆盖 `Latest` 稳定版。
+- **预发布版本（Pre-release）**：推送带连字符后缀的 SemVer 标签（如 `v1.3.0-rc.1`、`v1.3.0-beta.1`）会触发 `.github/workflows/release.yml`，通过受保护的 `release-signing` GitHub Environment 对主机侧二进制（`Sandvisor.App.exe`、`Sandvisor.Service.exe`、`sandvisor-cli.exe`、`Sandvisor.ShellExt.dll`、`e_sqlite3.dll`）进行签名，动态打包并签名 `Sandvisor.ShellExt.msix`，再对最终安装器进行签名（保持 Guest 侧组件未签名及第三方原有签名不变），随后自动发布为 GitHub **Pre-release**，不会覆盖 `Latest` 稳定版。
 - **正式版本**：推送不带后缀的正式标签（如 `v1.3.0`）会执行相同的校验与签名流程，并自动更新为 `Latest` 正式版。
 - **手动触发测试包**：也可以在 `main` 分支通过 `workflow_dispatch` 手动触发构建，仅上传签名测试产物供下载（或关闭 `sign` 生成未签名测试产物；未签名构建不允许发布为 GitHub Release）。若目标提交已通过 `ci-gate`，工作流会自动跳过重复的回归测试。
