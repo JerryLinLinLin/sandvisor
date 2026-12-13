@@ -112,6 +112,10 @@
 
 参与本项目请遵守 [行为准则](CODE_OF_CONDUCT.md)。
 
+## 安全策略
+
+如需私密报告安全漏洞，请参阅 [安全策略](SECURITY.md)。
+
 ## 第三方开源许可
 
 本项目使用的第三方开源组件及其许可声明详见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。

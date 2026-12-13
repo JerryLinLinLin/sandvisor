@@ -112,6 +112,10 @@ Bug reports, feature proposals, and pull requests are welcome. Read the [Develop
 
 Participation in this project is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
 
+## Security
+
+To report a security vulnerability privately, see the [Security Policy](SECURITY.md).
+
 ## Third-Party Licenses
 
 Third-party open-source components and their license notices are listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
