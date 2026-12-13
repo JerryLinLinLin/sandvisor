@@ -16,13 +16,27 @@ namespace Sandvisor.Cli;
 internal static class Program
 {
     private const int AppActivationConnectTimeoutMs = 1500;
+    private const int ExitCodeAccessDenied = 5;
     private const string CliLogCategory = "Sandvisor.Cli";
 
     public static async Task<int> Main(string[] args)
     {
+        ProcessHardening.HardenDllSearchOrder();
+        return await RunAsync(args).ConfigureAwait(false);
+    }
+
+    internal static async Task<int> RunAsync(
+        string[] args,
+        string pipeName = SandvisorConstants.PipeName,
+        TextWriter? outputWriter = null,
+        TextWriter? errorWriter = null)
+    {
+        TextWriter stdout = outputWriter ?? Console.Out;
+        TextWriter stderr = errorWriter ?? Console.Error;
+
         if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
         {
-            PrintUsage();
+            PrintUsage(stdout);
             return 0;
         }
 
@@ -40,15 +54,16 @@ internal static class Program
         {
             int exitCode = command switch
             {
-                "run" => await HandleRunAsync(args[1..], logger).ConfigureAwait(false),
-                "choose" => await HandleChooseAsync(args[1..], logger).ConfigureAwait(false),
-                "install-menu" => HandleInstallMenu(args[1..], logger),
-                "uninstall-menu" => HandleUninstallMenu(logger),
-                "status" => await HandleStatusAsync(logger).ConfigureAwait(false),
-                "stop" => await HandleStopAsync(args[1..], logger).ConfigureAwait(false),
-                "save-state" => await HandleSaveStateAsync(args[1..], logger).ConfigureAwait(false),
-                "restart" => await HandleRestartAsync(args[1..], logger).ConfigureAwait(false),
-                _ => InvalidCommand(command, logger),
+                "run" => await HandleRunAsync(args[1..], pipeName, logger, stderr).ConfigureAwait(false),
+                "choose" => await HandleChooseAsync(args[1..], logger, stderr).ConfigureAwait(false),
+                "install-menu" => HandleInstallMenu(args[1..], logger, stdout),
+                "uninstall-menu" => HandleUninstallMenu(logger, stdout),
+                "status" => await HandleStatusAsync(pipeName, logger, stdout, stderr).ConfigureAwait(false),
+                "stop" => await HandleStopAsync(args[1..], pipeName, logger, stdout, stderr).ConfigureAwait(false),
+                "save-state" => await HandleSaveStateAsync(args[1..], pipeName, logger, stdout, stderr).ConfigureAwait(false),
+                "restart" => await HandleRestartAsync(args[1..], pipeName, logger, stdout, stderr).ConfigureAwait(false),
+                "--grant-admin-session" => await HandleGrantAdminSessionAsync(args[1..], pipeName, logger, stderr).ConfigureAwait(false),
+                _ => InvalidCommand(command, logger, stdout, stderr),
             };
 
             logger.Debug(
@@ -56,15 +71,25 @@ internal static class Program
                 string.Create(CultureInfo.InvariantCulture, $"CLI command '{command}' completed with exit code {exitCode}."));
             return exitCode;
         }
+        catch (UnauthorizedAccessException ex)
+        {
+            logger.Warning(CliLogCategory, $"CLI command '{command}' denied access.", ex);
+            await stderr.WriteLineAsync($"Access denied: {ex.Message}").ConfigureAwait(false);
+            return ExitCodeAccessDenied;
+        }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             logger.Error(CliLogCategory, $"CLI command '{command}' failed with unhandled exception.", ex);
-            await Console.Error.WriteLineAsync($"Sandvisor CLI error: {ex.Message}").ConfigureAwait(false);
+            await stderr.WriteLineAsync($"Sandvisor CLI error: {ex.Message}").ConfigureAwait(false);
             return 1;
         }
     }
 
-    private static async Task<int> HandleRunAsync(string[] args, RollingDiagnosticLogger logger)
+    private static async Task<int> HandleRunAsync(
+        string[] args,
+        string pipeName,
+        RollingDiagnosticLogger logger,
+        TextWriter stderr)
     {
         LifecycleMode mode = LifecycleMode.Ephemeral;
         string? templateId = null;
@@ -93,7 +118,7 @@ internal static class Program
                     if (!TryParseNetworkMode(rawNetwork, out NetworkIsolationMode parsedNetwork))
                     {
                         logger.Warning(CliLogCategory, $"CLI 'run' invoked with invalid --network '{rawNetwork}'.");
-                        await Console.Error.WriteLineAsync(
+                        await stderr.WriteLineAsync(
                             $"Invalid network mode '{rawNetwork}'. Valid modes: AirGapped, InternetOnly, StandardNat, Transparent, VpnTunnel.")
                             .ConfigureAwait(false);
                         return 2;
@@ -141,7 +166,7 @@ internal static class Program
         if (string.IsNullOrWhiteSpace(targetPath))
         {
             logger.Warning(CliLogCategory, "CLI 'run' invoked without a target file or folder path.");
-            await Console.Error.WriteLineAsync("Missing target file or folder path.").ConfigureAwait(false);
+            await stderr.WriteLineAsync("Missing target file or folder path.").ConfigureAwait(false);
             return 2;
         }
 
@@ -153,7 +178,7 @@ internal static class Program
             if (analysis.RequiresHostInstallWarning)
             {
                 logger.Debug(CliLogCategory, $"Target '{fullPath}' requires host-install confirmation; handing off to desktop UI.");
-                return await LaunchOrActivateDesktopUiAsync(["--choose", fullPath], logger).ConfigureAwait(false);
+                return await LaunchOrActivateDesktopUiAsync(["--choose", fullPath], logger, stderr).ConfigureAwait(false);
             }
         }
 
@@ -169,30 +194,39 @@ internal static class Program
 
         IpcResponse response = await SendPipeRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.LaunchSandbox, Launch: launchRequest),
+            pipeName,
             logger)
             .ConfigureAwait(false);
 
         if (!response.Success || response.LaunchedSandbox is null)
         {
-            string errorMessage = response.ErrorMessage ?? "Failed to launch sandbox.";
-            logger.Warning(CliLogCategory, $"LaunchSandbox failed for '{fullPath}': {errorMessage}");
-            await Console.Error.WriteLineAsync(errorMessage).ConfigureAwait(false);
-            return 1;
+            return await WriteIpcFailureAsync(
+                response,
+                "Failed to launch sandbox.",
+                $"LaunchSandbox for '{fullPath}'",
+                logger,
+                stderr).ConfigureAwait(false);
         }
 
         // Forward --attach to an existing Sandvisor.App instance first to avoid spawning duplicate RAIL hosts.
-        return await LaunchOrActivateDesktopUiAsync(["--attach", response.LaunchedSandbox.SandboxId], logger)
+        return await LaunchOrActivateDesktopUiAsync(["--attach", response.LaunchedSandbox.SandboxId], logger, stderr)
             .ConfigureAwait(false);
     }
 
-    private static async Task<int> HandleChooseAsync(string[] args, RollingDiagnosticLogger logger)
+    private static async Task<int> HandleChooseAsync(
+        string[] args,
+        RollingDiagnosticLogger logger,
+        TextWriter stderr)
     {
         string targetPath = args.Length > 0 ? Path.GetFullPath(args[0].Trim().Trim('"')) : string.Empty;
         string[] appArgs = string.IsNullOrEmpty(targetPath) ? [] : ["--choose", targetPath];
-        return await LaunchOrActivateDesktopUiAsync(appArgs, logger).ConfigureAwait(false);
+        return await LaunchOrActivateDesktopUiAsync(appArgs, logger, stderr).ConfigureAwait(false);
     }
 
-    private static int HandleInstallMenu(string[] args, RollingDiagnosticLogger logger)
+    private static int HandleInstallMenu(
+        string[] args,
+        RollingDiagnosticLogger logger,
+        TextWriter stdout)
     {
         string? appPath = FindSiblingDesktopAppPath();
         string launcherPath = appPath
@@ -203,146 +237,266 @@ internal static class Program
         var registrar = new ClassicContextMenuRegistrar();
         registrar.Install(launcherPath, iconPath);
         logger.Debug(CliLogCategory, $"Installed classic context menu (launcher='{launcherPath}').");
-        Console.WriteLine("Classic Sandvisor context menu installed under HKCU\\Software\\Classes.");
+        stdout.WriteLine("Classic Sandvisor context menu installed under HKCU\\Software\\Classes.");
         return 0;
     }
 
-    private static int HandleUninstallMenu(RollingDiagnosticLogger logger)
+    private static int HandleUninstallMenu(RollingDiagnosticLogger logger, TextWriter stdout)
     {
         var registrar = new ClassicContextMenuRegistrar();
         registrar.Uninstall();
         logger.Debug(CliLogCategory, "Uninstalled classic context menu.");
-        Console.WriteLine("Classic Sandvisor context menu removed.");
+        stdout.WriteLine("Classic Sandvisor context menu removed.");
         return 0;
     }
 
-    private static async Task<int> HandleStatusAsync(RollingDiagnosticLogger logger)
+    private static async Task<int> HandleStatusAsync(
+        string pipeName,
+        RollingDiagnosticLogger logger,
+        TextWriter stdout,
+        TextWriter stderr)
     {
         IpcResponse response = await SendPipeRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            pipeName,
             logger).ConfigureAwait(false);
 
         if (!response.Success)
         {
-            string errorMessage = response.ErrorMessage ?? "Unable to query Sandvisor service.";
-            logger.Warning(CliLogCategory, $"GetStatus failed: {errorMessage}");
-            await Console.Error.WriteLineAsync(errorMessage).ConfigureAwait(false);
-            return 1;
+            return await WriteIpcFailureAsync(
+                response,
+                "Unable to query Sandvisor service.",
+                "GetStatus",
+                logger,
+                stderr).ConfigureAwait(false);
         }
 
         int runningCount = response.RunningSandboxes?.Count ?? 0;
         bool standbyReady = response.StandbyStatus is { Ready: true };
-        Console.WriteLine($"Running sandboxes: {runningCount}");
-        Console.WriteLine($"Warm standby ready: {standbyReady}");
+        await stdout.WriteLineAsync($"Running sandboxes: {runningCount}").ConfigureAwait(false);
+        await stdout.WriteLineAsync($"Warm standby ready: {standbyReady}").ConfigureAwait(false);
         if (response.RunningSandboxes is not null)
         {
             foreach (RunningSandboxInfo item in response.RunningSandboxes)
             {
-                Console.WriteLine($"  [{item.State}] {item.Name} ({item.SandboxId}) Port={item.LocalRdpTunnelPort}");
+                await stdout.WriteLineAsync(
+                    $"  [{item.State}] {item.Name} ({item.SandboxId}) Port={item.LocalRdpTunnelPort}")
+                    .ConfigureAwait(false);
             }
         }
 
         return 0;
     }
 
-    private static async Task<int> HandleStopAsync(string[] args, RollingDiagnosticLogger logger)
+    private static async Task<int> HandleStopAsync(
+        string[] args,
+        string pipeName,
+        RollingDiagnosticLogger logger,
+        TextWriter stdout,
+        TextWriter stderr)
     {
         if (args.Length == 0 || string.IsNullOrWhiteSpace(args[0]))
         {
             logger.Warning(CliLogCategory, "CLI 'stop' invoked without a sandbox ID.");
-            await Console.Error.WriteLineAsync("Usage: sandvisor-cli stop <sandbox-id>").ConfigureAwait(false);
+            await stderr.WriteLineAsync("Usage: sandvisor-cli stop <sandbox-id>").ConfigureAwait(false);
             return 2;
         }
 
         string sandboxId = args[0].Trim();
         IpcResponse response = await SendPipeRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.StopSandbox, SandboxId: sandboxId),
+            pipeName,
             logger)
             .ConfigureAwait(false);
 
         if (!response.Success)
         {
-            string errorMessage = response.ErrorMessage ?? "Failed to stop sandbox.";
-            logger.Warning(CliLogCategory, $"StopSandbox failed for '{sandboxId}': {errorMessage}");
-            await Console.Error.WriteLineAsync(errorMessage).ConfigureAwait(false);
-            return 1;
+            return await WriteIpcFailureAsync(
+                response,
+                "Failed to stop sandbox.",
+                $"StopSandbox for '{sandboxId}'",
+                logger,
+                stderr).ConfigureAwait(false);
         }
 
-        Console.WriteLine($"Sandbox {sandboxId} stopped.");
+        await stdout.WriteLineAsync($"Sandbox {sandboxId} stopped.").ConfigureAwait(false);
         return 0;
     }
 
-    private static async Task<int> HandleSaveStateAsync(string[] args, RollingDiagnosticLogger logger)
+    private static async Task<int> HandleSaveStateAsync(
+        string[] args,
+        string pipeName,
+        RollingDiagnosticLogger logger,
+        TextWriter stdout,
+        TextWriter stderr)
     {
         if (args.Length == 0 || string.IsNullOrWhiteSpace(args[0]))
         {
             logger.Warning(CliLogCategory, "CLI 'save-state' invoked without a sandbox ID.");
-            await Console.Error.WriteLineAsync("Usage: sandvisor-cli save-state <sandbox-id>").ConfigureAwait(false);
+            await stderr.WriteLineAsync("Usage: sandvisor-cli save-state <sandbox-id>").ConfigureAwait(false);
             return 2;
         }
 
         string sandboxId = args[0].Trim();
         IpcResponse response = await SendPipeRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.SaveSandboxState, SandboxId: sandboxId),
+            pipeName,
             logger)
             .ConfigureAwait(false);
 
         if (!response.Success)
         {
-            string errorMessage = response.ErrorMessage ?? "Failed to save sandbox state.";
-            logger.Warning(CliLogCategory, $"SaveSandboxState failed for '{sandboxId}': {errorMessage}");
-            await Console.Error.WriteLineAsync(errorMessage).ConfigureAwait(false);
-            return 1;
+            return await WriteIpcFailureAsync(
+                response,
+                "Failed to save sandbox state.",
+                $"SaveSandboxState for '{sandboxId}'",
+                logger,
+                stderr).ConfigureAwait(false);
         }
 
-        Console.WriteLine($"Sandbox {sandboxId} memory state saved.");
+        await stdout.WriteLineAsync($"Sandbox {sandboxId} memory state saved.").ConfigureAwait(false);
         return 0;
     }
 
-    private static async Task<int> HandleRestartAsync(string[] args, RollingDiagnosticLogger logger)
+    private static async Task<int> HandleRestartAsync(
+        string[] args,
+        string pipeName,
+        RollingDiagnosticLogger logger,
+        TextWriter stdout,
+        TextWriter stderr)
     {
         if (args.Length == 0 || string.IsNullOrWhiteSpace(args[0]))
         {
             logger.Warning(CliLogCategory, "CLI 'restart' invoked without a sandbox ID.");
-            await Console.Error.WriteLineAsync("Usage: sandvisor-cli restart <sandbox-id>").ConfigureAwait(false);
+            await stderr.WriteLineAsync("Usage: sandvisor-cli restart <sandbox-id>").ConfigureAwait(false);
             return 2;
         }
 
         string sandboxId = args[0].Trim();
         IpcResponse response = await SendPipeRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.RestartSandbox, SandboxId: sandboxId),
+            pipeName,
             logger)
             .ConfigureAwait(false);
 
         if (!response.Success)
         {
-            string errorMessage = response.ErrorMessage ?? "Failed to restart sandbox.";
-            logger.Warning(CliLogCategory, $"RestartSandbox failed for '{sandboxId}': {errorMessage}");
-            await Console.Error.WriteLineAsync(errorMessage).ConfigureAwait(false);
-            return 1;
+            return await WriteIpcFailureAsync(
+                response,
+                "Failed to restart sandbox.",
+                $"RestartSandbox for '{sandboxId}'",
+                logger,
+                stderr).ConfigureAwait(false);
         }
 
-        Console.WriteLine($"Sandbox {sandboxId} restarted.");
+        await stdout.WriteLineAsync($"Sandbox {sandboxId} restarted.").ConfigureAwait(false);
 
         if (response.LaunchedSandbox is not null)
         {
-            return await LaunchOrActivateDesktopUiAsync(["--attach", response.LaunchedSandbox.SandboxId], logger)
+            return await LaunchOrActivateDesktopUiAsync(["--attach", response.LaunchedSandbox.SandboxId], logger, stderr)
                 .ConfigureAwait(false);
         }
 
         return 0;
     }
 
-    private static async Task<IpcResponse> SendPipeRequestAsync(IpcRequest request, RollingDiagnosticLogger logger)
+    private static async Task<int> HandleGrantAdminSessionAsync(
+        string[] args,
+        string pipeName,
+        RollingDiagnosticLogger logger,
+        TextWriter stderr)
+    {
+        if (args.Length != 1
+            || !int.TryParse(args[0].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int targetPid)
+            || targetPid <= 0)
+        {
+            logger.Warning(CliLogCategory, "CLI '--grant-admin-session' invoked with invalid target process ID.");
+            await stderr.WriteLineAsync("Invalid target process ID for --grant-admin-session.").ConfigureAwait(false);
+            return 2;
+        }
+
+        IpcResponse response = await SendPipeRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.GrantAdminSession,
+                TargetProcessId: targetPid),
+            pipeName,
+            logger).ConfigureAwait(false);
+
+        if (!response.Success)
+        {
+            return await WriteIpcFailureAsync(
+                response,
+                "Failed to grant administrator session.",
+                $"GrantAdminSession for PID {targetPid}",
+                logger,
+                stderr,
+                alwaysReturnAccessDenied: true).ConfigureAwait(false);
+        }
+
+        return 0;
+    }
+
+    private static async Task<int> WriteIpcFailureAsync(
+        IpcResponse response,
+        string fallbackMessage,
+        string logContext,
+        RollingDiagnosticLogger logger,
+        TextWriter stderr,
+        bool alwaysReturnAccessDenied = false)
+    {
+        string errorMessage;
+        int exitCode;
+
+        if (string.Equals(response.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase))
+        {
+            errorMessage = string.IsNullOrWhiteSpace(response.ErrorMessage)
+                ? "Administrator privileges required. Re-run this command from an elevated terminal (Run as Administrator)."
+                : $"Administrator privileges required. Re-run this command from an elevated terminal (Run as Administrator). ({response.ErrorMessage})";
+            exitCode = ExitCodeAccessDenied;
+        }
+        else if (string.Equals(response.ErrorCode, IpcErrorCodes.UnauthorizedClient, StringComparison.OrdinalIgnoreCase))
+        {
+            errorMessage = string.IsNullOrWhiteSpace(response.ErrorMessage)
+                ? "Unauthorized client. Access to Sandvisor service was denied."
+                : $"Unauthorized client: {response.ErrorMessage}";
+            exitCode = ExitCodeAccessDenied;
+        }
+        else if (string.Equals(response.ErrorCode, IpcErrorCodes.AccessDenied, StringComparison.OrdinalIgnoreCase))
+        {
+            errorMessage = string.IsNullOrWhiteSpace(response.ErrorMessage)
+                ? "Access denied. You do not have permission to perform this operation."
+                : $"Access denied: {response.ErrorMessage}";
+            exitCode = ExitCodeAccessDenied;
+        }
+        else
+        {
+            errorMessage = string.IsNullOrWhiteSpace(response.ErrorMessage)
+                ? fallbackMessage
+                : response.ErrorMessage;
+            exitCode = alwaysReturnAccessDenied ? ExitCodeAccessDenied : 1;
+        }
+
+        logger.Warning(
+            CliLogCategory,
+            $"{logContext} failed (errorCode={response.ErrorCode ?? "none"}): {errorMessage}");
+        await stderr.WriteLineAsync(errorMessage).ConfigureAwait(false);
+        return exitCode;
+    }
+
+    private static async Task<IpcResponse> SendPipeRequestAsync(
+        IpcRequest request,
+        string pipeName,
+        RollingDiagnosticLogger logger)
     {
         long startedAt = Stopwatch.GetTimestamp();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         await using var pipe = new NamedPipeClientStream(
             ".",
-            SandvisorConstants.PipeName,
+            pipeName,
             PipeDirection.InOut,
             PipeOptions.Asynchronous,
-            TokenImpersonationLevel.Identification);
+            TokenImpersonationLevel.Impersonation);
 
         try
         {
@@ -375,7 +529,10 @@ internal static class Program
         }
     }
 
-    private static async Task<int> LaunchOrActivateDesktopUiAsync(string[] arguments, RollingDiagnosticLogger logger)
+    private static async Task<int> LaunchOrActivateDesktopUiAsync(
+        string[] arguments,
+        RollingDiagnosticLogger logger,
+        TextWriter stderr)
     {
         if (await TryForwardToRunningAppAsync(arguments, logger).ConfigureAwait(false))
         {
@@ -387,7 +544,7 @@ internal static class Program
         if (appPath is null)
         {
             logger.Warning(CliLogCategory, $"Sandvisor.App.exe not found next to sandvisor-cli.exe (dir='{AppContext.BaseDirectory}').");
-            await Console.Error.WriteLineAsync("Sandvisor.App.exe not found next to sandvisor-cli.exe.").ConfigureAwait(false);
+            await stderr.WriteLineAsync("Sandvisor.App.exe not found next to sandvisor-cli.exe.").ConfigureAwait(false);
             return 1;
         }
 
@@ -463,13 +620,14 @@ internal static class Program
     private static bool TryReadDebugEnabledFromConfig()
     {
         string statePath = Path.Combine(SandvisorConstants.DefaultDataRoot, SandvisorConfigStore.StateFileName);
-        if (!File.Exists(statePath))
-        {
-            return false;
-        }
 
         try
         {
+            if (!File.Exists(statePath))
+            {
+                return false;
+            }
+
             using var stream = new FileStream(
                 statePath,
                 FileMode.Open,
@@ -487,6 +645,7 @@ internal static class Program
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
+            // state.json is locked to SYSTEM + Administrators; non-elevated CLI silently defaults to standard logging.
         }
 
         return false;
@@ -498,11 +657,15 @@ internal static class Program
         return File.Exists(candidate) ? candidate : null;
     }
 
-    private static int InvalidCommand(string command, RollingDiagnosticLogger logger)
+    private static int InvalidCommand(
+        string command,
+        RollingDiagnosticLogger logger,
+        TextWriter stdout,
+        TextWriter stderr)
     {
         logger.Warning(CliLogCategory, $"Unknown CLI command '{command}'.");
-        Console.Error.WriteLine($"Unknown command '{command}'.");
-        PrintUsage();
+        stderr.WriteLine($"Unknown command '{command}'.");
+        PrintUsage(stdout);
         return 2;
     }
 
@@ -525,16 +688,16 @@ internal static class Program
         return Enum.TryParse(trimmed, ignoreCase: true, out mode) && Enum.IsDefined(mode);
     }
 
-    private static void PrintUsage()
+    private static void PrintUsage(TextWriter stdout)
     {
-        Console.WriteLine("Usage:");
-        Console.WriteLine("  sandvisor-cli run --mode ephemeral|persistent [--template <id>] [--sandbox <id>] [--network AirGapped|InternetOnly|StandardNat|Transparent|VpnTunnel] [--vpn-adapter <name-or-id>] [--args <str>] [--force] <path>");
-        Console.WriteLine("  sandvisor-cli choose <path>");
-        Console.WriteLine("  sandvisor-cli install-menu [icon-path]");
-        Console.WriteLine("  sandvisor-cli uninstall-menu");
-        Console.WriteLine("  sandvisor-cli status");
-        Console.WriteLine("  sandvisor-cli stop <sandbox-id>");
-        Console.WriteLine("  sandvisor-cli save-state <sandbox-id>");
-        Console.WriteLine("  sandvisor-cli restart <sandbox-id>");
+        stdout.WriteLine("Usage:");
+        stdout.WriteLine("  sandvisor-cli run --mode ephemeral|persistent [--template <id>] [--sandbox <id>] [--network AirGapped|InternetOnly|StandardNat|Transparent|VpnTunnel] [--vpn-adapter <name-or-id>] [--args <str>] [--force] <path>");
+        stdout.WriteLine("  sandvisor-cli choose <path>");
+        stdout.WriteLine("  sandvisor-cli install-menu [icon-path]");
+        stdout.WriteLine("  sandvisor-cli uninstall-menu");
+        stdout.WriteLine("  sandvisor-cli status");
+        stdout.WriteLine("  sandvisor-cli stop <sandbox-id>");
+        stdout.WriteLine("  sandvisor-cli save-state <sandbox-id>");
+        stdout.WriteLine("  sandvisor-cli restart <sandbox-id>");
     }
 }

@@ -16,12 +16,15 @@ internal static partial class Ole32
     public static readonly Guid IID_IShellLinkW = new("000214F9-0000-0000-C000-000000000046");
 
     [LibraryImport("ole32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static partial int CoInitializeEx(nint pvReserved, uint dwCoInit);
 
     [LibraryImport("ole32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static partial void CoUninitialize();
 
     [LibraryImport("ole32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static partial int CoCreateInstance(
         in Guid rclsid,
         nint pUnkOuter,

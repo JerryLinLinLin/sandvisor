@@ -330,7 +330,6 @@
   "Settings.ServiceStatusLabel": "Background service",
   "Settings.ServiceConnected": "Connected",
   "Settings.ServiceDisconnected": "Offline",
-  "Settings.OpenDataFolderTooltip": "Open folder in Explorer",
   "Dialog.MaintenanceClosedTitle": "Template editor closed",
   "Dialog.MaintenanceClosedMessage": "Finalize template \"{0}\" now so new sandboxes and quick launch can use your changes?",
   "Dialog.MaintenanceSealNow": "Finalize now",
@@ -714,5 +713,7 @@
   "Agent.BannerTemporaryDesc": "The in-sandbox agent has stopped responding. Behavior monitoring, seamless windows, and auto-cleanup are paused; force stop to terminate this sandbox.",
   "Agent.UnavailableControlTooltip": "Unavailable while the guest agent is unresponsive",
   "Agent.InspectorBanner": "Guest agent disconnected — live behavior capture is paused. Previously recorded history remains viewable.",
-  "Agent.InspectorOpenSandbox": "Open Sandbox"
+  "Agent.InspectorOpenSandbox": "Open Sandbox",
+  "Sandboxes.AdminViewTooltip": "View sandboxes from all users (requires administrator approval)",
+  "Common.ElevationCancelled": "Administrator approval was canceled. No changes were made."
 }

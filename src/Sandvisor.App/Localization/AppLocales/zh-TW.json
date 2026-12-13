@@ -330,7 +330,6 @@
   "Settings.ServiceStatusLabel": "背景服務",
   "Settings.ServiceConnected": "已連線",
   "Settings.ServiceDisconnected": "未連線",
-  "Settings.OpenDataFolderTooltip": "在檔案總管中開啟",
   "Dialog.MaintenanceClosedTitle": "範本編輯視窗已關閉",
   "Dialog.MaintenanceClosedMessage": "是否立即完成並鎖定範本「{0}」，讓新沙盒與快速啟動使用本次變更？",
   "Dialog.MaintenanceSealNow": "立即鎖定",
@@ -714,5 +713,7 @@
   "Agent.BannerTemporaryDesc": "暫時沙盒內代理處理程序已終止或無回應。行為監視、無縫視窗與自動清除已暫停，可手動強制停止並清除。",
   "Agent.UnavailableControlTooltip": "代理無回應時無法操作",
   "Agent.InspectorBanner": "沙盒內代理服務已中斷連線，即時行為紀錄已暫停。先前已寫入磁碟的歷史資料仍可正常檢視。",
-  "Agent.InspectorOpenSandbox": "前往沙盒"
+  "Agent.InspectorOpenSandbox": "前往沙盒",
+  "Sandboxes.AdminViewTooltip": "檢視所有使用者的沙盒（需要系統管理員確認）",
+  "Common.ElevationCancelled": "已取消系統管理員確認，未套用變更。"
 }

@@ -39,4 +39,6 @@ public static class IpcCommands
     public const string RunOfflineDiskScan = IpcCommandNames.RunOfflineDiskScan;
     public const string ExtractArtifacts = IpcCommandNames.ExtractArtifacts;
     public const string DumpProcessMemory = IpcCommandNames.DumpProcessMemory;
+    public const string GrantAdminSession = IpcCommandNames.GrantAdminSession;
+    public const string RevokeAdminSession = IpcCommandNames.RevokeAdminSession;
 }

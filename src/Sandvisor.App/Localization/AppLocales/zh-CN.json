@@ -330,7 +330,6 @@
   "Settings.ServiceStatusLabel": "后台服务",
   "Settings.ServiceConnected": "运行中",
   "Settings.ServiceDisconnected": "未连接",
-  "Settings.OpenDataFolderTooltip": "在资源管理器中打开",
   "Dialog.MaintenanceClosedTitle": "模板编辑窗口已关闭",
   "Dialog.MaintenanceClosedMessage": "是否立即完成并锁定模板“{0}”，让新沙盒和快速启动使用本次修改？",
   "Dialog.MaintenanceSealNow": "立即锁定",
@@ -714,5 +713,7 @@
   "Agent.BannerTemporaryDesc": "临时沙盒内代理进程已终止或无响应。行为监视、无缝窗口与自动退出清理已暂停，可手动强制停止并销毁。",
   "Agent.UnavailableControlTooltip": "代理无响应时无法操作",
   "Agent.InspectorBanner": "沙盒内代理服务已断开，实时行为记录已暂停。此前已落盘的历史数据仍可正常查看。",
-  "Agent.InspectorOpenSandbox": "前往沙盒"
+  "Agent.InspectorOpenSandbox": "前往沙盒",
+  "Sandboxes.AdminViewTooltip": "查看所有用户的沙盒（需要管理员确认）",
+  "Common.ElevationCancelled": "已取消管理员确认，未应用更改。"
 }

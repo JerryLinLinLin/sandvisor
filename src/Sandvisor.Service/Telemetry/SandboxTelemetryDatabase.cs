@@ -48,6 +48,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private const string MetaKeyGlobalSequence = "global_sequence";
     private const string MetaKeyHasOfflineScan = "has_offline_scan";
     private const string MetaKeyLastOfflineScanUtc = "last_offline_scan_utc";
+    private const string MetaKeyOwnerSid = "owner_sid";
 
     private static readonly TimeSpan s_quotaCheckInterval = TimeSpan.FromSeconds(30);
     private static readonly Lock s_sqliteInitLock = new();
@@ -58,6 +59,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private readonly ILogger _logger;
 
     private string _sandboxName;
+    private string? _ownerSid;
     private Guid _lastRuntimeVmId;
     private string _lastAgentInstanceId = string.Empty;
     private long _lastGuestSequence;
@@ -126,6 +128,17 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             lock (_syncLock)
             {
                 return _sandboxName;
+            }
+        }
+    }
+
+    public string? OwnerSid
+    {
+        get
+        {
+            lock (_syncLock)
+            {
+                return _ownerSid;
             }
         }
     }
@@ -335,7 +348,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
     }
 
-    public long PreparePollCursor(string? sandboxName, Guid runtimeVmId, string? agentInstanceId = null)
+    public long PreparePollCursor(
+        string? sandboxName,
+        Guid runtimeVmId,
+        string? agentInstanceId = null,
+        string? ownerSid = null)
     {
         lock (_syncLock)
         {
@@ -344,6 +361,9 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             string normalizedAgentId = string.IsNullOrWhiteSpace(agentInstanceId)
                 ? string.Empty
                 : agentInstanceId.Trim();
+            string? normalizedOwnerSid = string.IsNullOrWhiteSpace(ownerSid)
+                ? null
+                : ownerSid.Trim();
 
             bool metaChanged = false;
             bool shouldMarkProcessesExited = false;
@@ -352,6 +372,13 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 && !string.Equals(_sandboxName, sandboxName.Trim(), StringComparison.Ordinal))
             {
                 _sandboxName = sandboxName.Trim();
+                metaChanged = true;
+            }
+
+            if (normalizedOwnerSid is not null
+                && !string.Equals(_ownerSid, normalizedOwnerSid, StringComparison.OrdinalIgnoreCase))
+            {
+                _ownerSid = normalizedOwnerSid;
                 metaChanged = true;
             }
 
@@ -392,6 +419,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, _lastAgentInstanceId);
                 UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
                 UpsertMetaLocked(tx, MetaKeyGlobalSequence, _globalSequence.ToString(CultureInfo.InvariantCulture));
+                if (!string.IsNullOrWhiteSpace(_ownerSid))
+                {
+                    UpsertMetaLocked(tx, MetaKeyOwnerSid, _ownerSid);
+                }
+
                 tx.Commit();
             }
 
@@ -403,7 +435,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         string? sandboxName,
         GuestTelemetryBatch batch,
         Guid? runtimeVmId = null,
-        long maxStorageBytes = DefaultMaxStorageBytes)
+        long maxStorageBytes = DefaultMaxStorageBytes,
+        string? ownerSid = null)
     {
         ArgumentNullException.ThrowIfNull(batch);
 
@@ -414,6 +447,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             if (!string.IsNullOrWhiteSpace(sandboxName))
             {
                 _sandboxName = sandboxName.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(ownerSid))
+            {
+                _ownerSid = ownerSid.Trim();
             }
 
             string normalizedBatchAgentId = string.IsNullOrWhiteSpace(batch.AgentInstanceId)
@@ -502,6 +540,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, _lastAgentInstanceId);
                 UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
                 UpsertMetaLocked(tx, MetaKeyGlobalSequence, _globalSequence.ToString(CultureInfo.InvariantCulture));
+                if (!string.IsNullOrWhiteSpace(_ownerSid))
+                {
+                    UpsertMetaLocked(tx, MetaKeyOwnerSid, _ownerSid);
+                }
 
                 tx.Commit();
             }
@@ -518,7 +560,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     public void MergeOfflineArtifacts(
         string? sandboxName,
         OfflineDiffResult diff,
-        DateTimeOffset? scannedAtUtc = null)
+        DateTimeOffset? scannedAtUtc = null,
+        string? ownerSid = null)
     {
         ArgumentNullException.ThrowIfNull(diff);
 
@@ -529,6 +572,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             if (!string.IsNullOrWhiteSpace(sandboxName))
             {
                 _sandboxName = sandboxName.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(ownerSid))
+            {
+                _ownerSid = ownerSid.Trim();
             }
 
             using SqliteTransaction tx = _connection.BeginTransaction();
@@ -563,6 +611,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             UpsertMetaLocked(tx, MetaKeyGlobalSequence, _globalSequence.ToString(CultureInfo.InvariantCulture));
             UpsertMetaLocked(tx, MetaKeyHasOfflineScan, "1");
             UpsertMetaLocked(tx, MetaKeyLastOfflineScanUtc, FormatUtc(_lastOfflineScanUtc.Value));
+            if (!string.IsNullOrWhiteSpace(_ownerSid))
+            {
+                UpsertMetaLocked(tx, MetaKeyOwnerSid, _ownerSid);
+            }
 
             tx.Commit();
         }
@@ -1119,6 +1171,12 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             && DateTimeOffset.TryParse(storedScanUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset parsedScanUtc))
         {
             _lastOfflineScanUtc = parsedScanUtc;
+        }
+
+        if (meta.TryGetValue(MetaKeyOwnerSid, out string? storedOwnerSid)
+            && !string.IsNullOrWhiteSpace(storedOwnerSid))
+        {
+            _ownerSid = storedOwnerSid.Trim();
         }
 
         int existingSchemaVersion = 0;

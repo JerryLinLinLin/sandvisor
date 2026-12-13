@@ -7,7 +7,14 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Sandvisor.Core.Interop;
 
-public sealed record CallerIdentityInfo(int ProcessId, string Sid)
+public sealed record CallerIdentityInfo(
+    int ProcessId,
+    string Sid,
+    bool IsElevatedAdmin = false,
+    int SessionId = -1,
+    long ProcessCreationTimeUtcTicks = 0,
+    string? ProcessImagePath = null,
+    Action<Action>? RunImpersonated = null)
 {
     public SecurityIdentifier ToSecurityIdentifier()
     {
@@ -18,6 +25,11 @@ public sealed record CallerIdentityInfo(int ProcessId, string Sid)
 public static class PipeSecurityHelper
 {
     private const int DefaultBufferSize = 65536;
+    private const string LocalSystemSidValue = "S-1-5-18";
+
+    private static readonly byte[] s_builtinAdministratorsSidBytes = CreateWellKnownSidBinaryForm(
+        WellKnownSidType.BuiltinAdministratorsSid);
+    private static readonly Guid s_folderIdDesktop = new("B4BFCC3A-DB2C-424C-B029-7FE99A87C641");
 
     public static PipeSecurity CreateRestrictedPipeSecurity(SecurityIdentifier? allowedUserSid = null)
     {
@@ -103,16 +115,252 @@ public static class PipeSecurityHelper
             throw new Win32Exception(error, $"GetNamedPipeClientProcessId failed with Win32 error {error}.");
         }
 
-        string clientSid = GetProcessUserSid(checked((int)clientProcessId));
+        CallerIdentityInfo identity = InspectProcessIdentity(
+            checked((int)clientProcessId),
+            action => pipe.RunAsClient(() => action()));
 
         if (expectedUserSid is not null &&
-            !string.Equals(clientSid, expectedUserSid.Value, StringComparison.OrdinalIgnoreCase))
+            !string.Equals(identity.Sid, expectedUserSid.Value, StringComparison.OrdinalIgnoreCase))
         {
             throw new UnauthorizedAccessException(
-                $"Named pipe client PID {clientProcessId} has SID '{clientSid}', which does not match authorized SID '{expectedUserSid.Value}'.");
+                $"Named pipe client PID {clientProcessId} has SID '{identity.Sid}', which does not match authorized SID '{expectedUserSid.Value}'.");
         }
 
-        return new CallerIdentityInfo(checked((int)clientProcessId), clientSid);
+        return identity;
+    }
+
+    public static bool IsCurrentProcessElevatedAdmin()
+    {
+        nint currentProcess = PipeSecurityNative.GetCurrentProcess();
+
+        bool tokenOpened = PipeSecurityNative.OpenProcessTokenRaw(
+            currentProcess,
+            PipeSecurityNative.TokenQuery,
+            out SafeKernelHandle tokenHandle);
+
+        int tokenError = tokenOpened ? 0 : Marshal.GetLastPInvokeError();
+
+        using (tokenHandle)
+        {
+            if (!tokenOpened || tokenHandle.IsInvalid)
+            {
+                throw new Win32Exception(
+                    tokenError,
+                    $"OpenProcessToken failed for current process with Win32 error {tokenError}.");
+            }
+
+            string userSid = ExtractUserSidFromToken(tokenHandle);
+            return IsTokenElevatedAdmin(tokenHandle, userSid);
+        }
+    }
+
+    public static bool TryOpenVerifiedCallerPrimaryToken(
+        CallerIdentityInfo caller,
+        out SafeKernelHandle tokenHandle)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+
+        tokenHandle = new SafeKernelHandle(nint.Zero, ownsHandle: false);
+        if (string.IsNullOrWhiteSpace(caller.Sid))
+        {
+            return false;
+        }
+
+        if (caller.RunImpersonated is not null
+            && TryDuplicateImpersonatedCallerPrimaryToken(caller, out SafeKernelHandle impersonatedPrimary))
+        {
+            tokenHandle = impersonatedPrimary;
+            return true;
+        }
+
+        if (caller.ProcessId <= 0)
+        {
+            return false;
+        }
+
+        using SafeKernelHandle processHandle = PipeSecurityNative.OpenProcess(
+            PipeSecurityNative.ProcessQueryLimitedInformation,
+            false,
+            (uint)caller.ProcessId);
+        if (processHandle.IsInvalid)
+        {
+            return false;
+        }
+
+        if (caller.ProcessCreationTimeUtcTicks > 0)
+        {
+            long observedCreationTicks = TryGetProcessCreationTimeUtcTicks(processHandle);
+            if (observedCreationTicks != caller.ProcessCreationTimeUtcTicks)
+            {
+                return false;
+            }
+        }
+
+        if (!PipeSecurityNative.OpenProcessToken(
+                processHandle,
+                PipeSecurityNative.CallerPrimaryTokenAccess,
+                out SafeKernelHandle opened)
+            || opened.IsInvalid)
+        {
+            opened.Dispose();
+            return false;
+        }
+
+        try
+        {
+            string observedSid = ExtractUserSidFromToken(opened);
+            if (!string.Equals(observedSid, caller.Sid, StringComparison.OrdinalIgnoreCase))
+            {
+                opened.Dispose();
+                return false;
+            }
+
+            tokenHandle = opened;
+            return true;
+        }
+        catch (Win32Exception)
+        {
+            opened.Dispose();
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            opened.Dispose();
+            return false;
+        }
+    }
+
+    public static string? TryResolveCallerDesktopDirectory(CallerIdentityInfo caller)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+
+        if (TryOpenVerifiedCallerPrimaryToken(caller, out SafeKernelHandle tokenHandle))
+        {
+            using (tokenHandle)
+            {
+                nint pathPtr = nint.Zero;
+                try
+                {
+                    Guid desktopFolderId = s_folderIdDesktop;
+                    int hr = PipeSecurityNative.SHGetKnownFolderPath(
+                        ref desktopFolderId,
+                        dwFlags: 0u,
+                        tokenHandle,
+                        out pathPtr);
+
+                    if (hr >= 0 && pathPtr != nint.Zero)
+                    {
+                        string? desktopPath = Marshal.PtrToStringUni(pathPtr);
+                        if (!string.IsNullOrWhiteSpace(desktopPath))
+                        {
+                            return desktopPath;
+                        }
+                    }
+                }
+                finally
+                {
+                    if (pathPtr != nint.Zero)
+                    {
+                        Marshal.FreeCoTaskMem(pathPtr);
+                    }
+                }
+            }
+        }
+
+        if (caller.RunImpersonated is null)
+        {
+            string fallbackDesktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            return string.IsNullOrWhiteSpace(fallbackDesktop) ? null : fallbackDesktop;
+        }
+
+        return null;
+    }
+
+    public static CallerIdentityInfo InspectProcessIdentity(
+        int processId,
+        Action<Action>? runImpersonated = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(processId);
+
+        using SafeKernelHandle processHandle = PipeSecurityNative.OpenProcess(
+            PipeSecurityNative.ProcessQueryLimitedInformation,
+            false,
+            (uint)processId);
+
+        if (processHandle.IsInvalid)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(
+                error,
+                $"OpenProcess failed for PID {processId} with Win32 error {error}.");
+        }
+
+        bool tokenOpened = PipeSecurityNative.OpenProcessToken(
+            processHandle,
+            PipeSecurityNative.TokenQuery,
+            out SafeKernelHandle tokenHandle);
+
+        int tokenError = tokenOpened ? 0 : Marshal.GetLastPInvokeError();
+
+        using (tokenHandle)
+        {
+            if (!tokenOpened || tokenHandle.IsInvalid)
+            {
+                throw new Win32Exception(
+                    tokenError,
+                    $"OpenProcessToken failed for PID {processId} with Win32 error {tokenError}.");
+            }
+
+            string userSid = ExtractUserSidFromToken(tokenHandle);
+            bool isElevatedAdmin = IsTokenElevatedAdmin(tokenHandle, userSid);
+            int sessionId = ExtractSessionIdFromToken(tokenHandle);
+            long creationTimeUtcTicks = TryGetProcessCreationTimeUtcTicks(processHandle);
+            string? imagePath = TryGetProcessImagePath(processHandle);
+
+            return new CallerIdentityInfo(
+                ProcessId: processId,
+                Sid: userSid,
+                IsElevatedAdmin: isElevatedAdmin,
+                SessionId: sessionId,
+                ProcessCreationTimeUtcTicks: creationTimeUtcTicks,
+                ProcessImagePath: imagePath,
+                RunImpersonated: runImpersonated);
+        }
+    }
+
+    public static bool TryInspectProcessIdentity(int processId, out CallerIdentityInfo? identity)
+    {
+        if (processId <= 0)
+        {
+            identity = null;
+            return false;
+        }
+
+        try
+        {
+            identity = InspectProcessIdentity(processId);
+            return true;
+        }
+        catch (Win32Exception)
+        {
+            identity = null;
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            identity = null;
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            identity = null;
+            return false;
+        }
+        catch (ArgumentException)
+        {
+            identity = null;
+            return false;
+        }
     }
 
     public static string GetProcessUserSid(int processId)
@@ -174,6 +422,532 @@ public static class PipeSecurityHelper
 
             return ExtractUserSidFromToken(tokenHandle);
         }
+    }
+
+    public static string ValidateCallerHostPathSyntax(string rawPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(rawPath);
+
+        string trimmed = rawPath.Trim();
+        if (trimmed.Contains('\0', StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Host path contains an embedded null character.", nameof(rawPath));
+        }
+
+        if (trimmed.StartsWith(@"\\", StringComparison.Ordinal)
+            || trimmed.StartsWith("//", StringComparison.Ordinal)
+            || trimmed.StartsWith(@"\??\", StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                $"Host path '{rawPath}' must be a local drive path; UNC and Win32 device paths are not permitted.",
+                nameof(rawPath));
+        }
+
+        if (trimmed.Length < 3
+            || !char.IsAsciiLetter(trimmed[0])
+            || trimmed[1] != ':'
+            || (trimmed[2] != '\\' && trimmed[2] != '/'))
+        {
+            throw new ArgumentException(
+                $"Host path '{rawPath}' must be an absolute local drive-letter path (for example, C:\\Folder\\File).",
+                nameof(rawPath));
+        }
+
+        string fullPath = Path.GetFullPath(trimmed);
+        if (fullPath.Length < 3
+            || !char.IsAsciiLetter(fullPath[0])
+            || fullPath[1] != ':'
+            || fullPath[2] != '\\')
+        {
+            throw new ArgumentException(
+                $"Host path '{rawPath}' did not normalize to an absolute local drive path.",
+                nameof(rawPath));
+        }
+
+        return fullPath;
+    }
+
+    public static T RunAsCaller<T>(CallerIdentityInfo caller, Func<T> action)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+        ArgumentNullException.ThrowIfNull(action);
+
+        if (caller.RunImpersonated is null)
+        {
+            return action();
+        }
+
+        T result = default!;
+        caller.RunImpersonated(() =>
+        {
+            result = action();
+        });
+
+        return result;
+    }
+
+    public static void RunAsCaller(CallerIdentityInfo caller, Action action)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+        ArgumentNullException.ThrowIfNull(action);
+
+        if (caller.RunImpersonated is null)
+        {
+            action();
+            return;
+        }
+
+        caller.RunImpersonated(action);
+    }
+
+    public static FileStream OpenFileStreamAsCaller(
+        CallerIdentityInfo caller,
+        string hostPath,
+        FileMode mode,
+        FileAccess access,
+        FileShare share,
+        int bufferSize = DefaultBufferSize,
+        FileOptions options = FileOptions.Asynchronous,
+        bool createParentDirectory = false)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bufferSize);
+
+        string fullPath = ValidateCallerHostPathSyntax(hostPath);
+
+        SafeFileHandle handle = RunAsCaller(caller, () =>
+        {
+            if (createParentDirectory)
+            {
+                string? parentDirectory = Path.GetDirectoryName(fullPath);
+                if (!string.IsNullOrEmpty(parentDirectory))
+                {
+                    Directory.CreateDirectory(parentDirectory);
+                }
+            }
+
+            return File.OpenHandle(fullPath, mode, access, share, options);
+        });
+
+        try
+        {
+            return new FileStream(
+                handle,
+                access,
+                bufferSize,
+                isAsync: (options & FileOptions.Asynchronous) != 0);
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    public static (SafeFileHandle Handle, string FinalPath) OpenPathHandleLockedForReadAsCaller(
+        CallerIdentityInfo caller,
+        string hostPath,
+        bool isDirectory)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+
+        string fullPath = ValidateCallerHostPathSyntax(hostPath);
+
+        return RunAsCaller(caller, () =>
+        {
+            uint flagsAndAttributes = isDirectory
+                ? PipeSecurityNative.FileFlagBackupSemantics
+                : PipeSecurityNative.FileAttributeNormal;
+
+            SafeFileHandle handle = PipeSecurityNative.CreateFileW(
+                fullPath,
+                PipeSecurityNative.GenericRead,
+                PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite,
+                nint.Zero,
+                PipeSecurityNative.OpenExisting,
+                flagsAndAttributes,
+                nint.Zero);
+
+            if (handle.IsInvalid)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                handle.Dispose();
+                throw CreateOpenPathException(fullPath, isDirectory, error);
+            }
+
+            try
+            {
+                if (!PipeSecurityNative.GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION fileInfo))
+                {
+                    int error = Marshal.GetLastPInvokeError();
+                    throw new Win32Exception(
+                        error,
+                        $"GetFileInformationByHandle failed for '{fullPath}' with Win32 error {error}.");
+                }
+
+                bool handleIsDirectory = (fileInfo.dwFileAttributes & PipeSecurityNative.FileAttributeDirectory) != 0;
+                if (isDirectory && !handleIsDirectory)
+                {
+                    throw new DirectoryNotFoundException($"Host path '{fullPath}' is not a directory.");
+                }
+
+                if (!isDirectory && handleIsDirectory)
+                {
+                    throw new FileNotFoundException($"Host path '{fullPath}' is a directory, not a file.", fullPath);
+                }
+
+                string finalPath = ResolveFinalPathByHandle(handle);
+                return (handle, finalPath);
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        });
+    }
+
+    private static bool TryDuplicateImpersonatedCallerPrimaryToken(
+        CallerIdentityInfo caller,
+        out SafeKernelHandle primaryToken)
+    {
+        primaryToken = new SafeKernelHandle(nint.Zero, ownsHandle: false);
+        SafeKernelHandle? duplicated = null;
+
+        try
+        {
+            caller.RunImpersonated!(() =>
+            {
+                nint currentThread = PipeSecurityNative.GetCurrentThread();
+                if (!PipeSecurityNative.OpenThreadToken(
+                        currentThread,
+                        PipeSecurityNative.TokenDuplicate | PipeSecurityNative.TokenQuery,
+                        openAsSelf: true,
+                        out SafeKernelHandle impToken)
+                    || impToken.IsInvalid)
+                {
+                    impToken.Dispose();
+                    return;
+                }
+
+                using (impToken)
+                {
+                    if (!PipeSecurityNative.DuplicateTokenEx(
+                            impToken,
+                            PipeSecurityNative.CallerPrimaryTokenAccess,
+                            nint.Zero,
+                            SecurityImpersonationLevel.SecurityImpersonation,
+                            TokenType.TokenPrimary,
+                            out SafeKernelHandle candidate)
+                        || candidate.IsInvalid)
+                    {
+                        candidate.Dispose();
+                        return;
+                    }
+
+                    duplicated = candidate;
+                }
+            });
+
+            if (duplicated is null || duplicated.IsInvalid)
+            {
+                duplicated?.Dispose();
+                return false;
+            }
+
+            string observedSid = ExtractUserSidFromToken(duplicated);
+            if (!string.Equals(observedSid, caller.Sid, StringComparison.OrdinalIgnoreCase))
+            {
+                duplicated.Dispose();
+                return false;
+            }
+
+            primaryToken = duplicated;
+            return true;
+        }
+        catch (Win32Exception)
+        {
+            duplicated?.Dispose();
+            return false;
+        }
+        catch (IOException)
+        {
+            duplicated?.Dispose();
+            return false;
+        }
+        catch (ObjectDisposedException)
+        {
+            duplicated?.Dispose();
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            duplicated?.Dispose();
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            duplicated?.Dispose();
+            return false;
+        }
+    }
+
+    private static byte[] CreateWellKnownSidBinaryForm(WellKnownSidType sidType)
+    {
+        var sid = new SecurityIdentifier(sidType, null);
+        byte[] bytes = new byte[sid.BinaryLength];
+        sid.GetBinaryForm(bytes, 0);
+        return bytes;
+    }
+
+    private static Exception CreateOpenPathException(string fullPath, bool isDirectory, int win32Error)
+    {
+        return win32Error switch
+        {
+            PipeSecurityNative.ErrorFileNotFound => isDirectory
+                ? new DirectoryNotFoundException($"Host directory '{fullPath}' was not found.")
+                : new FileNotFoundException($"Host file '{fullPath}' was not found.", fullPath),
+            PipeSecurityNative.ErrorPathNotFound => new DirectoryNotFoundException(
+                $"Host path '{fullPath}' was not found."),
+            PipeSecurityNative.ErrorAccessDenied => new UnauthorizedAccessException(
+                $"Access to host path '{fullPath}' was denied for the calling user."),
+            _ => new Win32Exception(
+                win32Error,
+                $"CreateFileW failed for '{fullPath}' with Win32 error {win32Error}."),
+        };
+    }
+
+    private static unsafe string ResolveFinalPathByHandle(SafeFileHandle handle)
+    {
+        uint capacity = 512;
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            char[] buffer = new char[capacity];
+            fixed (char* bufferPtr = buffer)
+            {
+                uint result = PipeSecurityNative.GetFinalPathNameByHandleW(
+                    handle,
+                    bufferPtr,
+                    capacity,
+                    PipeSecurityNative.VolumeNameDos);
+
+                if (result == 0)
+                {
+                    int error = Marshal.GetLastPInvokeError();
+                    throw new Win32Exception(
+                        error,
+                        $"GetFinalPathNameByHandleW failed with Win32 error {error}.");
+                }
+
+                if (result < capacity)
+                {
+                    return NormalizeFinalDosPath(new string(buffer, 0, (int)result));
+                }
+
+                if (result > 32768)
+                {
+                    throw new PathTooLongException(
+                        $"Resolved final path length ({result} characters) exceeded maximum supported length.");
+                }
+
+                capacity = result + 1;
+            }
+        }
+
+        throw new IOException("GetFinalPathNameByHandleW did not stabilize within retry limit.");
+    }
+
+    private static string NormalizeFinalDosPath(string rawFinalPath)
+    {
+        const string ExtendedPrefix = @"\\?\";
+        const string ExtendedUncPrefix = @"\\?\UNC\";
+
+        if (rawFinalPath.StartsWith(ExtendedUncPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new UnauthorizedAccessException(
+                "Host path resolved to a UNC network location, which is not permitted.");
+        }
+
+        if (rawFinalPath.StartsWith(ExtendedPrefix, StringComparison.Ordinal)
+            && rawFinalPath.Length >= ExtendedPrefix.Length + 3
+            && char.IsAsciiLetter(rawFinalPath[ExtendedPrefix.Length])
+            && rawFinalPath[ExtendedPrefix.Length + 1] == ':'
+            && rawFinalPath[ExtendedPrefix.Length + 2] == '\\')
+        {
+            return rawFinalPath[ExtendedPrefix.Length..];
+        }
+
+        return rawFinalPath;
+    }
+
+    private static unsafe bool IsTokenElevatedAdmin(SafeKernelHandle tokenHandle, string userSid)
+    {
+        if (string.Equals(userSid, LocalSystemSidValue, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        TOKEN_ELEVATION elevation = default;
+        if (!PipeSecurityNative.GetTokenInformation(
+                tokenHandle,
+                TokenInformationClass.TokenElevation,
+                &elevation,
+                (uint)sizeof(TOKEN_ELEVATION),
+                out _))
+        {
+            return false;
+        }
+
+        if (elevation.TokenIsElevated == 0)
+        {
+            return false;
+        }
+
+        return TokenContainsEnabledAdministratorsGroup(tokenHandle);
+    }
+
+    private static unsafe bool TokenContainsEnabledAdministratorsGroup(SafeKernelHandle tokenHandle)
+    {
+        bool sizeQuerySucceeded = PipeSecurityNative.GetTokenInformation(
+            tokenHandle,
+            TokenInformationClass.TokenGroups,
+            null,
+            0,
+            out uint requiredLength);
+
+        if (!sizeQuerySucceeded)
+        {
+            int sizeError = Marshal.GetLastPInvokeError();
+            if (sizeError != PipeSecurityNative.ErrorInsufficientBuffer || requiredLength == 0)
+            {
+                return false;
+            }
+        }
+
+        if (requiredLength < (uint)sizeof(uint))
+        {
+            return false;
+        }
+
+        byte[] buffer = new byte[requiredLength];
+        fixed (byte* bufferPtr = buffer)
+        fixed (byte* adminSidPtr = s_builtinAdministratorsSidBytes)
+        {
+            if (!PipeSecurityNative.GetTokenInformation(
+                    tokenHandle,
+                    TokenInformationClass.TokenGroups,
+                    bufferPtr,
+                    requiredLength,
+                    out uint returnedLength)
+                || returnedLength < (uint)sizeof(uint))
+            {
+                return false;
+            }
+
+            TOKEN_GROUPS_HEADER* groupsHeader = (TOKEN_GROUPS_HEADER*)bufferPtr;
+            uint groupCount = groupsHeader->GroupCount;
+            if (groupCount == 0)
+            {
+                return false;
+            }
+
+            nuint headerOffset = (nuint)((byte*)&groupsHeader->FirstGroup - bufferPtr);
+            nuint requiredGroupBytes = headerOffset + ((nuint)groupCount * (nuint)sizeof(SID_AND_ATTRIBUTES));
+            if (requiredGroupBytes > returnedLength)
+            {
+                return false;
+            }
+
+            SID_AND_ATTRIBUTES* groups = &groupsHeader->FirstGroup;
+            for (uint i = 0; i < groupCount; i++)
+            {
+                uint attributes = groups[i].Attributes;
+                if ((attributes & PipeSecurityNative.SeGroupEnabled) == 0
+                    || (attributes & PipeSecurityNative.SeGroupUseForDenyOnly) != 0)
+                {
+                    continue;
+                }
+
+                if (groups[i].Sid != nint.Zero
+                    && PipeSecurityNative.EqualSid(groups[i].Sid, (nint)adminSidPtr))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static unsafe int ExtractSessionIdFromToken(SafeKernelHandle tokenHandle)
+    {
+        uint sessionId = 0;
+        if (!PipeSecurityNative.GetTokenInformation(
+                tokenHandle,
+                TokenInformationClass.TokenSessionId,
+                &sessionId,
+                sizeof(uint),
+                out _))
+        {
+            return -1;
+        }
+
+        return unchecked((int)sessionId);
+    }
+
+    private static long TryGetProcessCreationTimeUtcTicks(SafeKernelHandle processHandle)
+    {
+        if (!PipeSecurityNative.GetProcessTimes(
+                processHandle,
+                out FILETIME creationTime,
+                out _,
+                out _,
+                out _))
+        {
+            return 0;
+        }
+
+        long rawFileTime = ((long)creationTime.dwHighDateTime << 32) | creationTime.dwLowDateTime;
+        if (rawFileTime <= 0)
+        {
+            return 0;
+        }
+
+        try
+        {
+            return DateTime.FromFileTimeUtc(rawFileTime).Ticks;
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return 0;
+        }
+    }
+
+    private static unsafe string? TryGetProcessImagePath(SafeKernelHandle processHandle)
+    {
+        uint capacity = 1024;
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            char[] buffer = new char[capacity];
+            uint length = capacity;
+            fixed (char* bufferPtr = buffer)
+            {
+                if (PipeSecurityNative.QueryFullProcessImageNameW(processHandle, 0, bufferPtr, ref length))
+                {
+                    return length > 0 ? new string(buffer, 0, (int)length) : null;
+                }
+            }
+
+            int error = Marshal.GetLastPInvokeError();
+            if (error != PipeSecurityNative.ErrorInsufficientBuffer || capacity >= 32768)
+            {
+                return null;
+            }
+
+            capacity = Math.Min(32768u, capacity * 2);
+        }
+
+        return null;
     }
 
     private static unsafe string ExtractUserSidFromToken(SafeKernelHandle tokenHandle)
@@ -251,6 +1025,23 @@ public static class PipeSecurityHelper
 internal enum TokenInformationClass
 {
     TokenUser = 1,
+    TokenGroups = 2,
+    TokenSessionId = 12,
+    TokenElevation = 20,
+}
+
+internal enum SecurityImpersonationLevel
+{
+    SecurityAnonymous = 0,
+    SecurityIdentification = 1,
+    SecurityImpersonation = 2,
+    SecurityDelegation = 3,
+}
+
+internal enum TokenType
+{
+    TokenPrimary = 1,
+    TokenImpersonation = 2,
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -266,14 +1057,69 @@ internal struct TOKEN_USER
     public SID_AND_ATTRIBUTES User;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal struct TOKEN_GROUPS_HEADER
+{
+    public uint GroupCount;
+    public SID_AND_ATTRIBUTES FirstGroup;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct TOKEN_ELEVATION
+{
+    public uint TokenIsElevated;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct FILETIME
+{
+    public uint dwLowDateTime;
+    public uint dwHighDateTime;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct BY_HANDLE_FILE_INFORMATION
+{
+    public uint dwFileAttributes;
+    public FILETIME ftCreationTime;
+    public FILETIME ftLastAccessTime;
+    public FILETIME ftLastWriteTime;
+    public uint dwVolumeSerialNumber;
+    public uint nFileSizeHigh;
+    public uint nFileSizeLow;
+    public uint nNumberOfLinks;
+    public uint nFileIndexHigh;
+    public uint nFileIndexLow;
+}
+
 internal static partial class PipeSecurityNative
 {
-    internal const uint ProcessQueryLimitedInformation = 0x1000;
-    internal const uint TokenQuery = 0x0008;
+    internal const uint ProcessQueryLimitedInformation = 0x1000u;
+    internal const uint TokenAssignPrimary = 0x0001u;
+    internal const uint TokenDuplicate = 0x0002u;
+    internal const uint TokenImpersonate = 0x0004u;
+    internal const uint TokenQuery = 0x0008u;
+    internal const uint CallerPrimaryTokenAccess = TokenAssignPrimary | TokenDuplicate | TokenImpersonate | TokenQuery;
+    internal const uint SeGroupEnabled = 0x00000004u;
+    internal const uint SeGroupUseForDenyOnly = 0x00000010u;
+
+    internal const uint GenericRead = 0x80000000u;
+    internal const uint FileShareRead = 0x00000001u;
+    internal const uint FileShareWrite = 0x00000002u;
+    internal const uint OpenExisting = 3u;
+    internal const uint FileAttributeDirectory = 0x00000010u;
+    internal const uint FileAttributeNormal = 0x00000080u;
+    internal const uint FileFlagBackupSemantics = 0x02000000u;
+    internal const uint VolumeNameDos = 0x00000000u;
+
+    internal const int ErrorFileNotFound = 2;
+    internal const int ErrorPathNotFound = 3;
+    internal const int ErrorAccessDenied = 5;
     internal const int ErrorInsufficientBuffer = 122;
 
     private const string Kernel32Dll = "kernel32.dll";
     private const string Advapi32Dll = "advapi32.dll";
+    private const string Shell32Dll = "shell32.dll";
 
     [LibraryImport(Kernel32Dll, EntryPoint = "GetNamedPipeClientProcessId", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -293,9 +1139,58 @@ internal static partial class PipeSecurityNative
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial nint GetCurrentProcess();
 
+    [LibraryImport(Kernel32Dll, EntryPoint = "GetCurrentThread")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial nint GetCurrentThread();
+
     [LibraryImport(Kernel32Dll, EntryPoint = "LocalFree", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial nint LocalFree(nint hMem);
+
+    [LibraryImport(Kernel32Dll, EntryPoint = "GetProcessTimes", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetProcessTimes(
+        SafeKernelHandle hProcess,
+        out FILETIME lpCreationTime,
+        out FILETIME lpExitTime,
+        out FILETIME lpKernelTime,
+        out FILETIME lpUserTime);
+
+    [LibraryImport(Kernel32Dll, EntryPoint = "QueryFullProcessImageNameW", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static unsafe partial bool QueryFullProcessImageNameW(
+        SafeKernelHandle hProcess,
+        uint dwFlags,
+        char* lpExeName,
+        ref uint lpdwSize);
+
+    [LibraryImport(Kernel32Dll, EntryPoint = "CreateFileW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        nint lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        nint hTemplateFile);
+
+    [LibraryImport(Kernel32Dll, EntryPoint = "GetFileInformationByHandle", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetFileInformationByHandle(
+        SafeFileHandle hFile,
+        out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    [LibraryImport(Kernel32Dll, EntryPoint = "GetFinalPathNameByHandleW", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static unsafe partial uint GetFinalPathNameByHandleW(
+        SafeFileHandle hFile,
+        char* lpszFilePath,
+        uint cchFilePath,
+        uint dwFlags);
 
     [LibraryImport(Advapi32Dll, EntryPoint = "OpenProcessToken", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -329,4 +1224,39 @@ internal static partial class PipeSecurityNative
     internal static partial bool ConvertSidToStringSidW(
         nint sid,
         out nint stringSid);
+
+    [LibraryImport(Advapi32Dll, EntryPoint = "EqualSid", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool EqualSid(
+        nint pSid1,
+        nint pSid2);
+
+    [LibraryImport(Advapi32Dll, EntryPoint = "OpenThreadToken", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool OpenThreadToken(
+        nint threadHandle,
+        uint desiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool openAsSelf,
+        out SafeKernelHandle tokenHandle);
+
+    [LibraryImport(Advapi32Dll, EntryPoint = "DuplicateTokenEx", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool DuplicateTokenEx(
+        SafeKernelHandle existingToken,
+        uint desiredAccess,
+        nint tokenAttributes,
+        SecurityImpersonationLevel impersonationLevel,
+        TokenType tokenType,
+        out SafeKernelHandle newToken);
+
+    [LibraryImport(Shell32Dll, EntryPoint = "SHGetKnownFolderPath")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial int SHGetKnownFolderPath(
+        ref Guid rfid,
+        uint dwFlags,
+        SafeKernelHandle hToken,
+        out nint ppszPath);
 }

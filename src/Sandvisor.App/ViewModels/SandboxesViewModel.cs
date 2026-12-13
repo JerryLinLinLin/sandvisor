@@ -80,6 +80,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     private readonly Action _closeDialog;
     private readonly Action _openNewSandboxWizard;
     private readonly Action<string> _openInInspector;
+    private readonly Func<Task>? _requestAdminViewAsync;
     private readonly SemaphoreSlim _saveLock = new(1, 1);
     private readonly object _autoSaveSync = new();
 
@@ -118,7 +119,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         Action<ModalDialogViewModel> showDialog,
         Action closeDialog,
         Action openNewSandboxWizard,
-        Action<string> openInInspector)
+        Action<string> openInInspector,
+        Func<Task>? requestAdminViewAsync = null)
     {
         _backend = backend;
         _railController = railController;
@@ -130,6 +132,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         _closeDialog = closeDialog;
         _openNewSandboxWizard = openNewSandboxWizard;
         _openInInspector = openInInspector;
+        _requestAdminViewAsync = requestAdminViewAsync;
 
         NetworkEditor = new NetworkConfigEditorViewModel(
             includeBasicModes: true,
@@ -291,6 +294,9 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(NewSandboxButtonTooltip))]
     [NotifyPropertyChangedFor(nameof(NewSandboxButtonDisabledTooltip))]
     public partial bool HasCompatibleSealedTemplates { get; set; }
+
+    [ObservableProperty]
+    public partial bool ShowAdminViewButton { get; set; }
 
     public bool CanCreateNewSandbox => HasCompatibleSealedTemplates;
 
@@ -1385,6 +1391,15 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         }
 
         _openNewSandboxWizard();
+    }
+
+    [RelayCommand]
+    private async Task RequestAdminViewAsync()
+    {
+        if (_requestAdminViewAsync is not null)
+        {
+            await _requestAdminViewAsync();
+        }
     }
 
     [RelayCommand]

@@ -56,7 +56,8 @@ public sealed class ActivityLogStore
         IReadOnlyList<string>? titleArgs = null,
         string? detailKey = null,
         IReadOnlyList<string>? detailArgs = null,
-        string? diagnosticTrace = null)
+        string? diagnosticTrace = null,
+        string? ownerSid = null)
     {
         if (string.IsNullOrWhiteSpace(title))
         {
@@ -79,7 +80,8 @@ public sealed class ActivityLogStore
                 TitleArgs: titleArgs is { Count: > 0 } ? [.. titleArgs] : null,
                 DetailKey: NormalizeOptional(detailKey),
                 DetailArgs: detailArgs is { Count: > 0 } ? [.. detailArgs] : null,
-                DiagnosticTrace: NormalizeOptional(diagnosticTrace)));
+                DiagnosticTrace: NormalizeOptional(diagnosticTrace),
+                OwnerSid: NormalizeOptional(ownerSid)));
 
             TrimExcessLocked();
             return id;
@@ -96,7 +98,8 @@ public sealed class ActivityLogStore
         string? titleKey = null,
         IReadOnlyList<string>? titleArgs = null,
         string? detailKey = null,
-        IReadOnlyList<string>? detailArgs = null)
+        IReadOnlyList<string>? detailArgs = null,
+        string? ownerSid = null)
     {
         if (!_isDebugEnabled)
         {
@@ -114,7 +117,8 @@ public sealed class ActivityLogStore
             titleArgs: titleArgs,
             detailKey: detailKey,
             detailArgs: detailArgs,
-            diagnosticTrace: diagnosticTrace);
+            diagnosticTrace: diagnosticTrace,
+            ownerSid: ownerSid);
     }
 
     public long StartOperation(
@@ -126,7 +130,8 @@ public sealed class ActivityLogStore
         IReadOnlyList<string>? titleArgs = null,
         string? detailKey = null,
         IReadOnlyList<string>? detailArgs = null,
-        string? diagnosticTrace = null)
+        string? diagnosticTrace = null,
+        string? ownerSid = null)
     {
         return Record(
             category,
@@ -139,7 +144,8 @@ public sealed class ActivityLogStore
             titleArgs: titleArgs,
             detailKey: detailKey,
             detailArgs: detailArgs,
-            diagnosticTrace: diagnosticTrace);
+            diagnosticTrace: diagnosticTrace,
+            ownerSid: ownerSid);
     }
 
     public void CompleteOperation(
@@ -227,11 +233,13 @@ public sealed class ActivityLogStore
         }
     }
 
-    public IReadOnlyList<ActivityLogEntry> GetSnapshot(long? afterId = null)
+    public IReadOnlyList<ActivityLogEntry> GetSnapshot(long? afterId = null, string? filterCallerSid = null)
     {
+        string? normalizedCallerSid = NormalizeOptional(filterCallerSid);
+
         lock (_lock)
         {
-            if (afterId is null or <= 0)
+            if (afterId is null or <= 0 && normalizedCallerSid is null)
             {
                 return [.. _entries];
             }
@@ -239,10 +247,20 @@ public sealed class ActivityLogStore
             List<ActivityLogEntry> result = [];
             for (int i = 0; i < _entries.Count; i++)
             {
-                if (_entries[i].Id > afterId.Value)
+                ActivityLogEntry entry = _entries[i];
+                if (afterId is > 0 && entry.Id <= afterId.Value)
                 {
-                    result.Add(_entries[i]);
+                    continue;
                 }
+
+                if (normalizedCallerSid is not null
+                    && !string.IsNullOrWhiteSpace(entry.OwnerSid)
+                    && !string.Equals(entry.OwnerSid, normalizedCallerSid, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                result.Add(entry);
             }
 
             return result;

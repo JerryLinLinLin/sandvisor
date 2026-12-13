@@ -1,32 +1,29 @@
-using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
-using System.Net.NetworkInformation;
 using System.Security.Principal;
 using Sandvisor.App.Localization;
-using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
-using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 
 namespace Sandvisor.App.Services;
 
 /// <summary>
 /// Communicates with <c>Sandvisor.Service</c> over the SID-authenticated Named Pipe
-/// using <see cref="IpcFraming"/> and source-generated <see cref="SandvisorIpcJsonContext"/>.
-/// When the Windows Service is offline, allows read preview of persisted configuration and
-/// global settings updates via <see cref="SandvisorConfigStore"/> while strictly rejecting all
-/// VM, sandbox create/delete, disk, and build operations so offline actions never orphan VHDXs
-/// or corrupt <c>config.json</c>.
+/// using <see cref="TokenImpersonationLevel.Impersonation"/>, <see cref="IpcFraming"/>,
+/// and source-generated <see cref="SandvisorIpcJsonContext"/>. Transparently coordinates
+/// serialized UAC administrator session leases when an operation returns
+/// <see cref="IpcErrorCodes.ElevationRequired"/>.
 /// </summary>
 public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposable
 {
     private const int PipeConnectTimeoutMs = 1200;
 
     private readonly string _pipeName;
-    private readonly SandvisorConfigStore _localStore;
+    private readonly Func<CancellationToken, Task<bool>> _requestAdminElevationAsync;
+    private readonly SemaphoreSlim _elevationGate = new(1, 1);
+    private long _elevationEpoch;
     private volatile bool _isServiceConnected;
     private int _offlineWarningLogged;
     private bool _disposed;
@@ -35,12 +32,12 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
 
     public NamedPipeBackendClient(
         string pipeName = SandvisorConstants.PipeName,
-        string? localDataRootPath = null)
+        Func<CancellationToken, Task<bool>>? requestAdminElevationAsync = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
 
         _pipeName = pipeName;
-        _localStore = new SandvisorConfigStore(localDataRootPath ?? SandvisorConstants.DefaultDataRoot);
+        _requestAdminElevationAsync = requestAdminElevationAsync ?? AdminElevationHelper.TryRequestAdminSessionAsync;
     }
 
     public bool IsServiceConnected => _isServiceConnected;
@@ -54,6 +51,123 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
             ? request with { ClientLanguage = SandvisorLocalizer.EffectiveLanguage }
             : request;
 
+        long elevationEpochBeforeSend = Volatile.Read(ref _elevationEpoch);
+        IpcResponse response = await SendCoreAsync(localizedRequest, cancellationToken);
+
+        if (!response.Success
+            && string.Equals(response.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(localizedRequest.Command, IpcCommands.GrantAdminSession, StringComparison.Ordinal)
+            && !string.Equals(localizedRequest.Command, IpcCommands.RevokeAdminSession, StringComparison.Ordinal))
+        {
+            bool elevated = await EnsureAdminSessionForRetryAsync(elevationEpochBeforeSend, cancellationToken);
+            if (elevated)
+            {
+                response = await SendCoreAsync(localizedRequest, cancellationToken);
+            }
+        }
+
+        return response;
+    }
+
+    public async Task<IReadOnlyList<HostVpnAdapterInfo>> EnumerateHostVpnAdaptersAsync(
+        CancellationToken cancellationToken = default)
+    {
+        IpcResponse response = await SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.EnumerateHostVpnAdapters),
+            cancellationToken);
+        return response.Success && response.HostVpnAdapters is not null
+            ? response.HostVpnAdapters
+            : [];
+    }
+
+    public async Task<bool> RequestAdminSessionAsync(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        await _elevationGate.WaitAsync(cancellationToken);
+        try
+        {
+            bool granted = await _requestAdminElevationAsync(cancellationToken);
+            if (granted)
+            {
+                Interlocked.Increment(ref _elevationEpoch);
+            }
+
+            return granted;
+        }
+        finally
+        {
+            _elevationGate.Release();
+        }
+    }
+
+    public async Task RevokeAdminSessionAsync(CancellationToken cancellationToken = default)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            _ = await SendCoreAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.RevokeAdminSession,
+                    ClientLanguage: SandvisorLocalizer.EffectiveLanguage),
+                cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("IPC", "Best-effort RevokeAdminSession IPC failed.", ex);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _elevationGate.Dispose();
+    }
+
+    private async Task<bool> EnsureAdminSessionForRetryAsync(
+        long observedEpoch,
+        CancellationToken cancellationToken)
+    {
+        await _elevationGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (Volatile.Read(ref _elevationEpoch) != observedEpoch)
+            {
+                return true;
+            }
+
+            bool granted = await _requestAdminElevationAsync(cancellationToken);
+            if (granted)
+            {
+                Interlocked.Increment(ref _elevationEpoch);
+            }
+
+            return granted;
+        }
+        finally
+        {
+            _elevationGate.Release();
+        }
+    }
+
+    private async Task<IpcResponse> SendCoreAsync(IpcRequest localizedRequest, CancellationToken cancellationToken)
+    {
         long startTimestamp = Stopwatch.GetTimestamp();
         try
         {
@@ -62,7 +176,7 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
                 _pipeName,
                 PipeDirection.InOut,
                 PipeOptions.Asynchronous,
-                TokenImpersonationLevel.Identification);
+                TokenImpersonationLevel.Impersonation);
 
             await pipe.ConnectAsync(PipeConnectTimeoutMs, cancellationToken);
             await IpcFraming.SendAsync(pipe, localizedRequest, SandvisorIpcJsonContext.Default.IpcRequest, cancellationToken);
@@ -120,7 +234,7 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
                     "IPC",
                     string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Command '{localizedRequest.Command}' fell back to offline mode after {elapsedMs:F1}ms: {ex.GetType().Name}: {ex.Message}"));
+                        $"Command '{localizedRequest.Command}' failed while service is offline after {elapsedMs:F1}ms: {ex.GetType().Name}: {ex.Message}"));
             }
             else
             {
@@ -128,11 +242,14 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
                     "IPC",
                     string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Command '{localizedRequest.Command}' failed after {elapsedMs:F1}ms; using offline handler."),
+                        $"Command '{localizedRequest.Command}' failed after {elapsedMs:F1}ms because the service pipe is unreachable."),
                     ex);
             }
 
-            return await HandleOfflinePreviewAsync(localizedRequest, cancellationToken);
+            return new IpcResponse(
+                localizedRequest.RequestId,
+                Success: false,
+                ErrorMessage: Loc.Instance.ServiceOfflineOperationBlocked);
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
         {
@@ -145,28 +262,6 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
                 ex);
             throw;
         }
-    }
-
-    public async Task<IReadOnlyList<HostVpnAdapterInfo>> EnumerateHostVpnAdaptersAsync(
-        CancellationToken cancellationToken = default)
-    {
-        IpcResponse response = await SendAsync(
-            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.EnumerateHostVpnAdapters),
-            cancellationToken);
-        return response.Success && response.HostVpnAdapters is not null
-            ? response.HostVpnAdapters
-            : [];
-    }
-
-    public void Dispose()
-    {
-        if (_disposed)
-        {
-            return;
-        }
-
-        _disposed = true;
-        _localStore.Dispose();
     }
 
     private void SetConnectionState(bool connected)
@@ -184,133 +279,5 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
         _isServiceConnected = connected;
         AppDiagnostics.Info("IPC", $"Sandvisor.Service connection state changed: connected={connected}.");
         ConnectionStateChanged?.Invoke(connected);
-    }
-
-    private async Task<IpcResponse> HandleOfflinePreviewAsync(
-        IpcRequest request,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            return request.Command switch
-            {
-                IpcCommands.GetStatus => await HandleOfflineGetStatusAsync(request.RequestId, cancellationToken),
-                IpcCommands.UpdateSettings => await HandleOfflineUpdateSettingsAsync(request, cancellationToken),
-                IpcCommands.UpdateNetworkAcl => await HandleOfflineUpdateNetworkAclAsync(request, cancellationToken),
-                IpcCommands.EnumerateHostAdapters => new IpcResponse(
-                    request.RequestId,
-                    Success: true,
-                    HostNetworkAdapters: []),
-                IpcCommands.EnumerateHostVpnAdapters => new IpcResponse(
-                    request.RequestId,
-                    Success: true,
-                    HostVpnAdapters: EnumerateHostVpnAdaptersSafe()),
-                _ => new IpcResponse(
-                    request.RequestId,
-                    Success: false,
-                    ErrorMessage: Loc.Instance.ServiceOfflineOperationBlocked),
-            };
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or KeyNotFoundException)
-        {
-            AppDiagnostics.Error("IPC", $"Offline handler failed for command '{request.Command}'.", ex);
-            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: ex.Message);
-        }
-    }
-
-    private async Task<IpcResponse> HandleOfflineGetStatusAsync(
-        string requestId,
-        CancellationToken cancellationToken)
-    {
-        SandvisorStateDocument state = await LoadStateReadSafeAsync(cancellationToken);
-        IReadOnlyList<HostGpuDeviceInfo> hostGpus = EnumerateHostGpusSafe();
-        var standby = new WarmStandbyStatus(
-            Enabled: state.Settings.EnableWarmStandby,
-            Ready: false,
-            TemplateId: state.Settings.DefaultTemplateId,
-            TemplateName: null,
-            ComputeSystemId: null,
-            EstimatedMemoryMb: 0);
-
-        return new IpcResponse(
-            requestId,
-            Success: true,
-            State: state,
-            RunningSandboxes: [],
-            StandbyStatus: standby,
-            HostGpus: hostGpus);
-    }
-
-    private async Task<IpcResponse> HandleOfflineUpdateSettingsAsync(
-        IpcRequest request,
-        CancellationToken cancellationToken)
-    {
-        if (request.Settings is null)
-        {
-            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: Loc.Instance.ServiceMissingSettingsPayload);
-        }
-
-        await _localStore.UpdateSettingsAsync(request.Settings, cancellationToken);
-        SandvisorStateDocument state = await _localStore.GetStateAsync(cancellationToken);
-        return new IpcResponse(request.RequestId, Success: true, State: state);
-    }
-
-    private async Task<IpcResponse> HandleOfflineUpdateNetworkAclAsync(
-        IpcRequest request,
-        CancellationToken cancellationToken)
-    {
-        if (request.UpdateNetworkAcl is null)
-        {
-            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: Loc.Instance.ServiceMissingNetworkAclPayload);
-        }
-
-        SandboxProfile updated = await _localStore.UpdateSandboxAsync(
-            request.UpdateNetworkAcl.SandboxId,
-            existing => existing with { Network = request.UpdateNetworkAcl.Network },
-            cancellationToken);
-
-        SandvisorStateDocument state = await _localStore.GetStateAsync(cancellationToken);
-        return new IpcResponse(request.RequestId, Success: true, State: state, Sandbox: updated);
-    }
-
-    private async Task<SandvisorStateDocument> LoadStateReadSafeAsync(CancellationToken cancellationToken)
-    {
-        try
-        {
-            return await _localStore.ReloadAsync(cancellationToken);
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return new SandvisorStateDocument(
-                SchemaVersion: SandvisorConfigStore.CurrentSchemaVersion,
-                Settings: new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot),
-                BaseImages: [],
-                Templates: [],
-                Sandboxes: []);
-        }
-    }
-
-    private static IReadOnlyList<HostGpuDeviceInfo> EnumerateHostGpusSafe()
-    {
-        try
-        {
-            return GpuDiscovery.EnumeratePartitionableGpus();
-        }
-        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or InvalidOperationException)
-        {
-            return [];
-        }
-    }
-
-    private static IReadOnlyList<HostVpnAdapterInfo> EnumerateHostVpnAdaptersSafe()
-    {
-        try
-        {
-            return HostVpnAdapterDiscovery.EnumerateHostVpnAdapters();
-        }
-        catch (Exception ex) when (ex is NetworkInformationException or Win32Exception or DllNotFoundException or EntryPointNotFoundException or InvalidOperationException)
-        {
-            return [];
-        }
     }
 }

@@ -20,4 +20,8 @@ public interface ISandvisorBackendClient
             ? response.HostVpnAdapters
             : [];
     }
+
+    Task<bool> RequestAdminSessionAsync(CancellationToken cancellationToken = default);
+
+    Task RevokeAdminSessionAsync(CancellationToken cancellationToken = default);
 }

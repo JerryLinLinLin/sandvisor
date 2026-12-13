@@ -408,11 +408,27 @@ public sealed partial class ActivityViewModel : ObservableObject
     [RelayCommand]
     private async Task ClearAsync()
     {
-        _clientEntries.RemoveAll(static e => !e.IsInProgress);
-
         IpcResponse response = await _backend.SendAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.ClearActivityLog));
-        if (response.Success && response.ActivityEntries is not null)
+
+        if (!response.Success)
+        {
+            if (string.Equals(response.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase))
+            {
+                AppDiagnostics.Info("Activity", "ClearActivityLog elevation prompt was cancelled.");
+                _showToast(Loc.Instance.ActivityTitle, Loc.Instance.CommonElevationCancelled);
+            }
+            else
+            {
+                AppDiagnostics.Warning("Activity", $"ClearActivityLog failed: {response.ErrorMessage}");
+                _showToast(Loc.Instance.ActivityTitle, response.ErrorMessage ?? Loc.Instance.CommonError);
+            }
+
+            return;
+        }
+
+        _clientEntries.RemoveAll(static e => !e.IsInProgress);
+        if (response.ActivityEntries is not null)
         {
             _serviceEntries.Clear();
             _serviceEntries.AddRange(response.ActivityEntries);

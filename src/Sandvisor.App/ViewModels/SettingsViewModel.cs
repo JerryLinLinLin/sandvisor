@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Diagnostics;
 using System.Reflection;
 using Avalonia;
 using Avalonia.Styling;
@@ -26,6 +25,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private readonly ClassicContextMenuRegistrar _contextMenuRegistrar = new();
     private readonly SemaphoreSlim _saveLock = new(1, 1);
     private readonly object _autoSaveSync = new();
+    private readonly HashSet<string> _userEditedAdminFields = new(StringComparer.Ordinal);
 
     private SandvisorGlobalSettings _loadedSettings = new(SandvisorConstants.DefaultDataRoot);
     private string _homeTargetMode = "new";
@@ -492,6 +492,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             _suppressAutoSave = prevSuppress;
         }
 
+        if (!_suppressAutoSave)
+        {
+            MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.TemplateCustomNetworkProfile));
+            MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.TemplateNetworkMode));
+        }
+
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonTooltip));
         TriggerAutoSave(debounce: false);
@@ -504,7 +510,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         string? templateId,
         string homeTargetMode,
         string? homeSelectedSandboxId,
-        bool persistToBackend)
+        bool persistToBackend,
+        bool templateEdited = false)
     {
         if (_disposed)
         {
@@ -528,6 +535,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         finally
         {
             _suppressAutoSave = prevSuppress;
+        }
+
+        if (!_suppressAutoSave && templateEdited)
+        {
+            MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.DefaultTemplateId));
         }
 
         OnPropertyChanged(nameof(DefaultCustomNetworkButtonLabel));
@@ -696,11 +708,23 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         bool debugEnabled = DiagnosticLogPaths.IsDebugLogLevel(value);
         AppDiagnostics.SetDebugEnabled(debugEnabled);
         DebugLoggingChanged?.Invoke(debugEnabled);
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.LogLevel));
         TriggerAutoSave(debounce: false);
     }
 
     partial void OnEnableWarmStandbyChanged(bool value)
     {
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.EnableWarmStandby));
         TriggerAutoSave(debounce: false);
     }
 
@@ -726,16 +750,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     partial void OnDefaultTemplateOptionChanged(TemplateOptionItem? value)
     {
-        if (value is null)
+        if (_suppressAutoSave || value is null)
         {
             return;
         }
 
-        if (!_suppressAutoSave)
-        {
-            SandboxDefaultsChanged?.Invoke();
-        }
-
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.DefaultTemplateId));
+        SandboxDefaultsChanged?.Invoke();
         TriggerAutoSave(debounce: false);
     }
 
@@ -837,6 +858,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             return;
         }
 
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.TemplateProcessorCount));
         TriggerAutoSave(debounce: false);
     }
 
@@ -847,26 +869,50 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             return;
         }
 
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.TemplateMemoryLimitMb));
         TriggerAutoSave(debounce: false);
     }
 
     partial void OnTemplateGpuEnabledChanged(bool value)
     {
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.TemplateGpuMode));
         TriggerAutoSave(debounce: false);
     }
 
     partial void OnTemplateNetworkModeChanged(NetworkIsolationMode value)
     {
-        TriggerAutoSave(debounce: false);
-    }
-
-    partial void OnSelectedTemplateClipboardChanged(ClipboardOptionItem? value)
-    {
-        if (value is null)
+        if (_suppressAutoSave)
         {
             return;
         }
 
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.TemplateNetworkMode));
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnTemplateCustomNetworkProfileChanged(NetworkProfileConfig? value)
+    {
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.TemplateCustomNetworkProfile));
+    }
+
+    partial void OnSelectedTemplateClipboardChanged(ClipboardOptionItem? value)
+    {
+        if (_suppressAutoSave || value is null)
+        {
+            return;
+        }
+
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.TemplateClipboardMode));
         TriggerAutoSave(debounce: false);
     }
 
@@ -877,6 +923,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             return;
         }
 
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.EnableBehaviorMonitoring));
         TriggerAutoSave(debounce: false);
     }
 
@@ -887,11 +934,18 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             return;
         }
 
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.MaxTelemetryStorageMb));
         TriggerAutoSave(debounce: false);
     }
 
     partial void OnDataRootPathChanged(string value)
     {
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.DataRootPath));
         TriggerAutoSave(debounce: false);
     }
 
@@ -1075,6 +1129,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
+                if (string.Equals(response.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase))
+                {
+                    AppDiagnostics.Info("DiagnosticsExport", "Diagnostic export elevation prompt was cancelled.");
+                    _showToast(Loc.Instance.SettingsExportDiagnosticsTitle, Loc.Instance.CommonElevationCancelled);
+                    return;
+                }
+
                 AppDiagnostics.Warning("DiagnosticsExport", $"Backend diagnostic export failed: {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
@@ -1110,27 +1171,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private void OpenLicensesDialog()
     {
         RequestOpenLicensesDialog?.Invoke();
-    }
-
-    [RelayCommand]
-    private void OpenDataFolder()
-    {
-        string target = string.IsNullOrWhiteSpace(DataRootPath) ? SandvisorConstants.DefaultDataRoot : DataRootPath.Trim();
-        try
-        {
-            Directory.CreateDirectory(target);
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = "explorer.exe",
-                Arguments = $"\"{target}\"",
-                UseShellExecute = true,
-            });
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-        {
-            AppDiagnostics.Warning("Settings", $"Failed to open data folder '{target}'.", ex);
-            _showErrorDialog(ex.Message);
-        }
     }
 
     internal static AppThemeMode ParseThemeMode(string? value)
@@ -1339,6 +1379,14 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         SandvisorGlobalSettings snapshot = BuildSettingsSnapshot();
         if (AreSettingsEquivalent(snapshot, _loadedSettings))
         {
+            lock (_autoSaveSync)
+            {
+                if (!_resaveRequested && _debounceCts is null)
+                {
+                    _userEditedAdminFields.Clear();
+                }
+            }
+
             return;
         }
 
@@ -1347,6 +1395,14 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
         if (!response.Success)
         {
+            if (string.Equals(response.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase))
+            {
+                AppDiagnostics.Info("Settings", "UpdateSettings elevation prompt was cancelled; reverting settings.");
+                RunOnUiThread(RevertToLoadedSettings);
+                _showToast(Loc.Instance.SettingsTitle, Loc.Instance.CommonElevationCancelled);
+                return;
+            }
+
             AppDiagnostics.Warning("Settings", $"UpdateSettings IPC failed; reverting settings: {response.ErrorMessage}");
             RunOnUiThread(RevertToLoadedSettings);
             _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
@@ -1362,6 +1418,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         lock (_autoSaveSync)
         {
             morePending = _resaveRequested || _debounceCts is not null || _disposed;
+            if (!morePending)
+            {
+                _userEditedAdminFields.Clear();
+            }
         }
 
         if (!morePending)
@@ -1392,6 +1452,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     private void ApplyLoadedSettingsToProperties(SandvisorGlobalSettings settings)
     {
+        ClearUserEditedAdminFields();
+
         DataRootPath = string.IsNullOrWhiteSpace(settings.DataRootPath)
             ? SandvisorConstants.DefaultDataRoot
             : settings.DataRootPath;
@@ -1453,11 +1515,35 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         SelectedLanguageOption = FindLanguageOption(SandvisorLocalizer.ConfiguredLanguage);
     }
 
+    private void MarkAdminFieldEdited(string fieldName)
+    {
+        lock (_autoSaveSync)
+        {
+            _userEditedAdminFields.Add(fieldName);
+        }
+    }
+
+    private void ClearUserEditedAdminFields()
+    {
+        lock (_autoSaveSync)
+        {
+            _userEditedAdminFields.Clear();
+        }
+    }
+
     private SandvisorGlobalSettings BuildSettingsSnapshot()
     {
-        string dataRoot = string.IsNullOrWhiteSpace(DataRootPath)
-            ? SandvisorConstants.DefaultDataRoot
-            : DataRootPath.Trim();
+        HashSet<string> editedFields;
+        lock (_autoSaveSync)
+        {
+            editedFields = new HashSet<string>(_userEditedAdminFields, StringComparer.Ordinal);
+        }
+
+        string dataRoot = editedFields.Contains(nameof(SandvisorGlobalSettings.DataRootPath))
+            ? (string.IsNullOrWhiteSpace(DataRootPath)
+                ? SandvisorConstants.DefaultDataRoot
+                : DataRootPath.Trim())
+            : _loadedSettings.DataRootPath;
 
         string uiLanguage = SelectedLanguageOption?.Code ?? SandvisorLocalizer.AutoLanguageCode;
         string uiTheme = SerializeThemeMode(SelectedThemeMode);
@@ -1469,8 +1555,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         return _loadedSettings with
         {
             DataRootPath = dataRoot,
-            EnableWarmStandby = EnableWarmStandby,
-            DefaultTemplateId = DefaultTemplateOption?.TemplateId,
+            EnableWarmStandby = editedFields.Contains(nameof(SandvisorGlobalSettings.EnableWarmStandby))
+                ? EnableWarmStandby
+                : _loadedSettings.EnableWarmStandby,
+            DefaultTemplateId = editedFields.Contains(nameof(SandvisorGlobalSettings.DefaultTemplateId))
+                ? DefaultTemplateOption?.TemplateId
+                : _loadedSettings.DefaultTemplateId,
             DefaultLifecycleMode = DefaultLifecycleMode,
             DefaultNetworkMode = DefaultNetworkMode,
             DefaultBorderAccentHex = string.IsNullOrWhiteSpace(DefaultBorderAccentHex) ? "#0066CC" : DefaultBorderAccentHex,
@@ -1485,16 +1575,34 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             DefaultDropLocation = NormalizeDropLocation(DefaultDropLocation),
             DefaultCustomNetworkProfile = DefaultCustomNetworkProfile,
             ToastPosition = SelectedToastPosition,
-            LogLevel = NormalizeLogLevel(SelectedLogLevel),
+            LogLevel = editedFields.Contains(nameof(SandvisorGlobalSettings.LogLevel))
+                ? NormalizeLogLevel(SelectedLogLevel)
+                : _loadedSettings.LogLevel,
             EnableAnimations = EnableAnimations,
-            TemplateProcessorCount = Math.Clamp(templateCpuCores, 1, Environment.ProcessorCount),
-            TemplateMemoryLimitMb = Math.Clamp(templateMemoryGb, 2, 64) * 1024,
-            TemplateGpuMode = TemplateGpuEnabled ? GpuMode.Default : GpuMode.Disabled,
-            TemplateNetworkMode = TemplateNetworkMode,
-            TemplateCustomNetworkProfile = TemplateCustomNetworkProfile,
-            TemplateClipboardMode = SelectedTemplateClipboard?.Value ?? ClipboardMode.Bidirectional,
-            EnableBehaviorMonitoring = EnableBehaviorMonitoring,
-            MaxTelemetryStorageMb = SelectedMaxTelemetryStorage?.ValueMb ?? 1024,
+            TemplateProcessorCount = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateProcessorCount))
+                ? Math.Clamp(templateCpuCores, 1, Environment.ProcessorCount)
+                : _loadedSettings.TemplateProcessorCount,
+            TemplateMemoryLimitMb = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateMemoryLimitMb))
+                ? Math.Clamp(templateMemoryGb, 2, 64) * 1024
+                : _loadedSettings.TemplateMemoryLimitMb,
+            TemplateGpuMode = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateGpuMode))
+                ? (TemplateGpuEnabled ? GpuMode.Default : GpuMode.Disabled)
+                : _loadedSettings.TemplateGpuMode,
+            TemplateNetworkMode = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateNetworkMode))
+                ? TemplateNetworkMode
+                : _loadedSettings.TemplateNetworkMode,
+            TemplateCustomNetworkProfile = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateCustomNetworkProfile))
+                ? TemplateCustomNetworkProfile
+                : _loadedSettings.TemplateCustomNetworkProfile,
+            TemplateClipboardMode = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateClipboardMode))
+                ? (SelectedTemplateClipboard?.Value ?? ClipboardMode.Bidirectional)
+                : _loadedSettings.TemplateClipboardMode,
+            EnableBehaviorMonitoring = editedFields.Contains(nameof(SandvisorGlobalSettings.EnableBehaviorMonitoring))
+                ? EnableBehaviorMonitoring
+                : _loadedSettings.EnableBehaviorMonitoring,
+            MaxTelemetryStorageMb = editedFields.Contains(nameof(SandvisorGlobalSettings.MaxTelemetryStorageMb))
+                ? (SelectedMaxTelemetryStorage?.ValueMb ?? 1024)
+                : _loadedSettings.MaxTelemetryStorageMb,
             HomeTargetMode = _homeTargetMode,
             HomeSelectedSandboxId = _homeSelectedSandboxId,
         };

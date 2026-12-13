@@ -101,6 +101,33 @@ internal static class ServiceControlManager
         return TryQueryServiceConfig(serviceHandle.DangerousGetHandle(), out startType, out _);
     }
 
+    public static bool TryQueryExistingServiceConfig(
+        out uint startType,
+        out string? binaryPathName,
+        string serviceName = SandvisorServiceName)
+    {
+        startType = 0;
+        binaryPathName = null;
+
+        using SafeServiceHandle? scmHandle = TryOpenReadOnlyScManager();
+        if (scmHandle is null)
+        {
+            return false;
+        }
+
+        nint serviceRaw = Advapi32.OpenServiceW(
+            scmHandle.DangerousGetHandle(),
+            serviceName,
+            Advapi32.SERVICE_QUERY_CONFIG);
+        if (serviceRaw == nint.Zero)
+        {
+            return false;
+        }
+
+        using var serviceHandle = new SafeServiceHandle(serviceRaw);
+        return TryQueryServiceConfig(serviceHandle.DangerousGetHandle(), out startType, out binaryPathName);
+    }
+
     internal static string ExtractServiceArguments(string? existingBinaryPathName)
     {
         if (string.IsNullOrWhiteSpace(existingBinaryPathName))

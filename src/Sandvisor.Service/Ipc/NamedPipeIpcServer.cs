@@ -7,6 +7,7 @@ using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.Core.Interop;
+using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Service.Orchestration;
@@ -15,9 +16,18 @@ namespace Sandvisor.Service.Ipc;
 
 public sealed partial class NamedPipeIpcServer : IAsyncDisposable
 {
+    private static readonly TimeSpan s_rejectedClientReadTimeout = TimeSpan.FromSeconds(2);
+    private static readonly HashSet<string> s_allowedClientExecutables = new(
+        ["Sandvisor.App.exe", "sandvisor-cli.exe", "Sandvisor-Setup.exe"],
+        StringComparer.OrdinalIgnoreCase);
+
     private readonly Func<IpcRequest, CallerIdentityInfo, CancellationToken, Task<IpcResponse>> _requestHandler;
     private readonly SecurityIdentifier? _allowedUserSid;
     private readonly ILogger<NamedPipeIpcServer> _logger;
+    private readonly string? _serviceImagePath;
+    private readonly string? _serviceSignerThumbprint;
+    private readonly Func<string, string?>? _signerResolver;
+    private readonly IReadOnlySet<string> _allowedClientExecutables;
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly ConcurrentDictionary<long, Task> _activeClients = new();
 
@@ -47,6 +57,29 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         string pipeName = SandvisorConstants.PipeName,
         SecurityIdentifier? allowedUserSid = null,
         ILogger<NamedPipeIpcServer>? logger = null)
+        : this(
+            requestHandler,
+            pipeName,
+            allowedUserSid,
+            logger,
+            serviceImagePath: null,
+            serviceSignerThumbprint: null,
+            useExplicitSignerThumbprint: false,
+            signerResolver: null,
+            allowedClientExecutables: null)
+    {
+    }
+
+    internal NamedPipeIpcServer(
+        Func<IpcRequest, CallerIdentityInfo, CancellationToken, Task<IpcResponse>> requestHandler,
+        string pipeName,
+        SecurityIdentifier? allowedUserSid,
+        ILogger<NamedPipeIpcServer>? logger,
+        string? serviceImagePath,
+        string? serviceSignerThumbprint,
+        bool useExplicitSignerThumbprint = true,
+        Func<string, string?>? signerResolver = null,
+        IReadOnlySet<string>? allowedClientExecutables = null)
     {
         ArgumentNullException.ThrowIfNull(requestHandler);
         ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
@@ -55,6 +88,24 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         PipeName = pipeName.Trim();
         _allowedUserSid = allowedUserSid;
         _logger = logger ?? NullLogger<NamedPipeIpcServer>.Instance;
+        _serviceImagePath = string.IsNullOrWhiteSpace(serviceImagePath)
+            ? Environment.ProcessPath
+            : serviceImagePath;
+        _signerResolver = signerResolver;
+        _allowedClientExecutables = allowedClientExecutables ?? s_allowedClientExecutables;
+
+        if (useExplicitSignerThumbprint)
+        {
+            _serviceSignerThumbprint = serviceSignerThumbprint;
+        }
+        else
+        {
+            Func<string, string?> resolver = signerResolver ?? AuthenticodeVerifier.TryGetSignerThumbprint;
+            _serviceSignerThumbprint = !string.IsNullOrWhiteSpace(_serviceImagePath)
+                && AdminSessionLeaseManager.IsSandvisorServiceBinary(_serviceImagePath)
+                ? resolver(_serviceImagePath)
+                : null;
+        }
     }
 
     public string PipeName { get; }
@@ -232,6 +283,25 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                     return;
                 }
 
+                (bool gateAllowed, string gateReason) = AuthenticodeVerifier.EvaluateClientAccess(
+                    caller.ProcessImagePath,
+                    _serviceImagePath,
+                    _serviceSignerThumbprint,
+                    _allowedClientExecutables,
+                    _signerResolver);
+
+                if (!gateAllowed)
+                {
+                    LogClientGateRejected(
+                        _logger,
+                        caller.ProcessId,
+                        caller.Sid,
+                        caller.ProcessImagePath ?? "(unknown)",
+                        gateReason);
+                    await TrySendUnauthorizedClientResponseAsync(pipe, cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+
                 LogClientConnected(_logger, clientId, caller.ProcessId, caller.Sid);
 
                 while (!cancellationToken.IsCancellationRequested && pipe.IsConnected)
@@ -337,6 +407,80 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
             _activeClients.TryRemove(clientId, out _);
         }
     }
+
+    private static async Task TrySendUnauthorizedClientResponseAsync(
+        NamedPipeServerStream pipe,
+        CancellationToken cancellationToken)
+    {
+        if (!pipe.IsConnected)
+        {
+            return;
+        }
+
+        try
+        {
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            readCts.CancelAfter(s_rejectedClientReadTimeout);
+
+            IpcRequest? request = await IpcFraming.ReceiveAsync(
+                pipe,
+                SandvisorIpcJsonContext.Default.IpcRequest,
+                readCts.Token).ConfigureAwait(false);
+
+            if (request is null)
+            {
+                return;
+            }
+
+            string requestId = string.IsNullOrWhiteSpace(request.RequestId)
+                ? Guid.NewGuid().ToString("N")
+                : request.RequestId;
+
+            using IDisposable langScope = SandvisorLocalizer.BeginScope(request.ClientLanguage);
+            var rejectedResponse = new IpcResponse(
+                RequestId: requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.UnauthorizedClient"),
+                ErrorCode: IpcErrorCodes.UnauthorizedClient);
+
+            await IpcFraming.SendAsync(
+                pipe,
+                rejectedResponse,
+                SandvisorIpcJsonContext.Default.IpcResponse,
+                readCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Client disconnected or timed out while being rejected.
+        }
+        catch (EndOfStreamException)
+        {
+            // Client closed the pipe without sending a frame.
+        }
+        catch (IOException)
+        {
+            // Pipe closed before rejection frame could be sent.
+        }
+        catch (InvalidDataException)
+        {
+            // Malformed frame from rejected client.
+        }
+        catch (JsonException)
+        {
+            // Malformed JSON from rejected client.
+        }
+    }
+
+    [LoggerMessage(
+        EventId = 3012,
+        Level = LogLevel.Warning,
+        Message = "ClientGateRejected: rejected IPC client PID {ProcessId} (sid={UserSid}, image='{ImagePath}', reason={Reason}).")]
+    private static partial void LogClientGateRejected(
+        ILogger logger,
+        int processId,
+        string userSid,
+        string imagePath,
+        string reason);
 
     [LoggerMessage(
         EventId = 3001,

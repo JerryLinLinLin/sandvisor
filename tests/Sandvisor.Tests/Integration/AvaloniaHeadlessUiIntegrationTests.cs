@@ -95,6 +95,18 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
         public Func<IpcRequest, CancellationToken, Task<IpcResponse?>>? CustomHandler { get; set; }
 
+        public bool HasAdminAccess { get; set; }
+
+        public bool HasOtherUsersResources { get; set; }
+
+        public bool ApproveAdminElevation { get; set; } = true;
+
+        public int AdminSessionRequestCount { get; private set; }
+
+        public int AdminSessionRevokeCount { get; private set; }
+
+        public Func<CancellationToken, Task<bool>>? AdminSessionRequestHandler { get; set; }
+
         public void UpdateState(Func<SandvisorStateDocument, SandvisorStateDocument> updater)
         {
             _state = updater(_state);
@@ -104,6 +116,29 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         {
             _running.Clear();
             _running.AddRange(running);
+        }
+
+        public async Task<bool> RequestAdminSessionAsync(CancellationToken cancellationToken = default)
+        {
+            AdminSessionRequestCount++;
+            bool granted = AdminSessionRequestHandler is not null
+                ? await AdminSessionRequestHandler(cancellationToken)
+                : ApproveAdminElevation;
+            if (granted)
+            {
+                HasAdminAccess = true;
+            }
+
+            return granted;
+        }
+
+        public async Task RevokeAdminSessionAsync(CancellationToken cancellationToken = default)
+        {
+            AdminSessionRevokeCount++;
+            HasAdminAccess = false;
+            _ = await SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.RevokeAdminSession),
+                cancellationToken);
         }
 
         public async Task<IReadOnlyList<HostVpnAdapterInfo>> EnumerateHostVpnAdaptersAsync(
@@ -250,10 +285,22 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
                 IpcCommands.UpdateSettings when request.Settings is not null => HandleUpdateSettings(request),
 
+                IpcCommands.RevokeAdminSession => HandleRevokeAdminSession(request),
+
                 _ => new IpcResponse(request.RequestId, Success: true, State: _state),
             };
 
             return response;
+        }
+
+        private IpcResponse HandleRevokeAdminSession(IpcRequest request)
+        {
+            HasAdminAccess = false;
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                HasAdminAccess: false,
+                HasOtherUsersResources: HasOtherUsersResources);
         }
 
         private IpcResponse HandleGetStatus(IpcRequest request)
@@ -276,7 +323,9 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 HostGpus:
                 [
                     new HostGpuDeviceInfo("NVIDIA GeForce RTX 4080", @"\\?\PCI#VEN_10DE", null),
-                ]);
+                ],
+                HasAdminAccess: HasAdminAccess,
+                HasOtherUsersResources: HasOtherUsersResources);
         }
 
         private IpcResponse HandleSaveSandbox(IpcRequest request)
@@ -5636,52 +5685,53 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
-        string tempRoot = Path.Combine(Path.GetTempPath(), $"sv-offline-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tempRoot);
-        try
-        {
-            using var client = new NamedPipeBackendClient(
-                pipeName: $"SandvisorNonExistentPipe_{Guid.NewGuid():N}",
-                localDataRootPath: tempRoot);
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            var profile = new SandboxProfile(
-                Id: "sbx-offline-test",
-                Name: "Offline Test",
-                TemplateId: string.Empty,
-                LifecycleMode: LifecycleMode.Persistent,
-                ActiveVhdxPath: string.Empty,
-                SavedStateFilePath: null,
-                Resources: new ResourceQuotaSettings(),
-                Gpu: new GpuSettings(GpuMode.Disabled),
-                Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
-                Redirection: new DeviceRedirectionSettings(),
-                SharedFolders: [],
-                Snapshots: [],
-                BorderAccentHex: "#0066CC",
-                PinnedOnHome: false,
-                CreatedAtUtc: now,
-                LastUsedAtUtc: now);
+        using var client = new NamedPipeBackendClient(
+            pipeName: $"SandvisorNonExistentPipe_{Guid.NewGuid():N}");
 
-            IpcResponse saveResp = await client.SendAsync(
-                new IpcRequest("req-save", IpcCommands.SaveSandbox, Profile: profile),
-                ct);
-            Assert.False(saveResp.Success);
-            Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, saveResp.ErrorMessage);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var profile = new SandboxProfile(
+            Id: "sbx-offline-test",
+            Name: "Offline Test",
+            TemplateId: string.Empty,
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: string.Empty,
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(),
+            Gpu: new GpuSettings(GpuMode.Disabled),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#0066CC",
+            PinnedOnHome: false,
+            CreatedAtUtc: now,
+            LastUsedAtUtc: now);
 
-            IpcResponse deleteResp = await client.SendAsync(
-                new IpcRequest("req-del", IpcCommands.DeleteSandbox, SandboxId: profile.Id),
-                ct);
-            Assert.False(deleteResp.Success);
-            Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, deleteResp.ErrorMessage);
-        }
-        finally
-        {
-            if (Directory.Exists(tempRoot))
-            {
-                Directory.Delete(tempRoot, recursive: true);
-            }
-        }
+        IpcResponse statusResp = await client.SendAsync(
+            new IpcRequest("req-status", IpcCommands.GetStatus),
+            ct);
+        Assert.False(statusResp.Success);
+        Assert.False(client.IsServiceConnected);
+        Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, statusResp.ErrorMessage);
+
+        IpcResponse settingsResp = await client.SendAsync(
+            new IpcRequest("req-settings", IpcCommands.UpdateSettings, Settings: new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot)),
+            ct);
+        Assert.False(settingsResp.Success);
+        Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, settingsResp.ErrorMessage);
+
+        IpcResponse saveResp = await client.SendAsync(
+            new IpcRequest("req-save", IpcCommands.SaveSandbox, Profile: profile),
+            ct);
+        Assert.False(saveResp.Success);
+        Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, saveResp.ErrorMessage);
+
+        IpcResponse deleteResp = await client.SendAsync(
+            new IpcRequest("req-del", IpcCommands.DeleteSandbox, SandboxId: profile.Id),
+            ct);
+        Assert.False(deleteResp.Success);
+        Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, deleteResp.ErrorMessage);
     }
 
     [Fact]
@@ -10587,6 +10637,532 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(viewModel.Inspector.CanDumpSelectedProcess);
             Assert.Equal(2, viewModel.Inspector.PagedProcesses.Count);
             Assert.Contains(viewModel.Inspector.PagedProcesses, static p => p.ProcessId == 2048);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task HostSecurityUacLeaseRetryTrayRevokeAndMultiUserAdminViewWorkCleanly()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        // 1. Real NamedPipeBackendClient transparent UAC lease retry, cancel handling, concurrent serialization, and revoke.
+        string pipeName = $"Sandvisor.SecurityRetry.{Guid.NewGuid():N}";
+        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        using var serverCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        bool adminLeaseGranted = false;
+        List<IpcRequest> pipeRequests = [];
+        object pipeSync = new();
+        TaskCompletionSource<bool>? bothConcurrentReceived = null;
+
+        Task pipeServerTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                using NamedPipeServerStream serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+                    pipeName,
+                    allowedUserSid: currentUserSid);
+                try
+                {
+                    await serverPipe.WaitForConnectionAsync(serverCts.Token);
+
+                    IpcRequest? req = await IpcFraming.ReceiveAsync(
+                        serverPipe,
+                        SandvisorIpcJsonContext.Default.IpcRequest,
+                        serverCts.Token);
+                    if (req is null)
+                    {
+                        continue;
+                    }
+
+                    // Verify client connected with Impersonation level so service-side RunAsClient works
+                    // (Windows requires at least one read before ImpersonateNamedPipeClient).
+                    bool impersonationSucceeded = false;
+                    serverPipe.RunAsClient(() => impersonationSucceeded = true);
+                    Assert.True(impersonationSucceeded);
+
+                    IpcResponse resp;
+                    lock (pipeSync)
+                    {
+                        pipeRequests.Add(req);
+                        if (string.Equals(req.Command, IpcCommands.RevokeAdminSession, StringComparison.Ordinal))
+                        {
+                            adminLeaseGranted = false;
+                            resp = new IpcResponse(req.RequestId, Success: true, HasAdminAccess: false);
+                        }
+                        else if (!adminLeaseGranted)
+                        {
+                            resp = new IpcResponse(
+                                req.RequestId,
+                                Success: false,
+                                ErrorMessage: "Administrator elevation required.",
+                                ErrorCode: IpcErrorCodes.ElevationRequired,
+                                HasAdminAccess: false);
+                        }
+                        else
+                        {
+                            resp = new IpcResponse(req.RequestId, Success: true, HasAdminAccess: true);
+                        }
+
+                        if (bothConcurrentReceived is not null
+                            && pipeRequests.Any(static r => r.RequestId == "req-concurrent-a")
+                            && pipeRequests.Any(static r => r.RequestId == "req-concurrent-b"))
+                        {
+                            bothConcurrentReceived.TrySetResult(true);
+                        }
+                    }
+
+                    await IpcFraming.SendAsync(serverPipe, resp, SandvisorIpcJsonContext.Default.IpcResponse, serverCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+        }, ct);
+
+        try
+        {
+            int elevationCalls = 0;
+            bool approveNextElevation = false;
+            TaskCompletionSource<bool>? elevationGateRelease = null;
+
+            using var pipeClient = new NamedPipeBackendClient(
+                pipeName,
+                requestAdminElevationAsync: async token =>
+                {
+                    Interlocked.Increment(ref elevationCalls);
+                    TaskCompletionSource<bool>? gate = elevationGateRelease;
+                    if (gate is not null)
+                    {
+                        await gate.Task.WaitAsync(token);
+                    }
+
+                    bool approved = approveNextElevation;
+                    if (approved)
+                    {
+                        lock (pipeSync)
+                        {
+                            adminLeaseGranted = true;
+                        }
+                    }
+
+                    return approved;
+                });
+
+            SandvisorGlobalSettings toggledSettings = new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot) with
+            {
+                EnableWarmStandby = false,
+            };
+
+            // 1a. Cancelled UAC returns ElevationRequired cleanly without retrying.
+            IpcResponse cancelledResp = await pipeClient.SendAsync(
+                new IpcRequest("req-uac-cancel", IpcCommands.UpdateSettings, Settings: toggledSettings),
+                ct);
+            Assert.False(cancelledResp.Success);
+            Assert.Equal(IpcErrorCodes.ElevationRequired, cancelledResp.ErrorCode);
+            Assert.Equal(1, Volatile.Read(ref elevationCalls));
+            lock (pipeSync)
+            {
+                Assert.Single(pipeRequests, static r => r.RequestId == "req-uac-cancel");
+            }
+
+            // 1b. Approved UAC retries the EXACT same request once and succeeds.
+            approveNextElevation = true;
+            IpcResponse retriedResp = await pipeClient.SendAsync(
+                new IpcRequest("req-uac-retry", IpcCommands.UpdateSettings, Settings: toggledSettings),
+                ct);
+            Assert.True(retriedResp.Success);
+            Assert.True(retriedResp.HasAdminAccess);
+            Assert.Equal(2, Volatile.Read(ref elevationCalls));
+            lock (pipeSync)
+            {
+                List<IpcRequest> matching = pipeRequests.Where(static r => r.RequestId == "req-uac-retry").ToList();
+                Assert.Equal(2, matching.Count);
+                Assert.All(matching, static r =>
+                {
+                    Assert.Equal(IpcCommands.UpdateSettings, r.Command);
+                    Assert.NotNull(r.Settings);
+                    Assert.False(r.Settings.EnableWarmStandby);
+                });
+            }
+
+            // 1c. RevokeAdminSession clears server lease.
+            await pipeClient.RevokeAdminSessionAsync(ct);
+            lock (pipeSync)
+            {
+                Assert.False(adminLeaseGranted);
+                Assert.Contains(pipeRequests, static r => r.Command == IpcCommands.RevokeAdminSession);
+            }
+
+            // 1d. Concurrent ElevationRequired calls serialize behind _elevationGate so only ONE UAC prompt fires.
+            int elevationBeforeConcurrent = Volatile.Read(ref elevationCalls);
+            bothConcurrentReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            elevationGateRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task<IpcResponse> concurrentA = pipeClient.SendAsync(
+                new IpcRequest("req-concurrent-a", IpcCommands.UpdateSettings, Settings: toggledSettings),
+                ct);
+            Task<IpcResponse> concurrentB = pipeClient.SendAsync(
+                new IpcRequest("req-concurrent-b", IpcCommands.UpdateSettings, Settings: toggledSettings),
+                ct);
+            await bothConcurrentReceived.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            elevationGateRelease.TrySetResult(true);
+            IpcResponse[] concurrentResults = await Task.WhenAll(concurrentA, concurrentB);
+            elevationGateRelease = null;
+            bothConcurrentReceived = null;
+
+            Assert.All(concurrentResults, static r => Assert.True(r.Success));
+            Assert.Equal(elevationBeforeConcurrent + 1, Volatile.Read(ref elevationCalls));
+        }
+        finally
+        {
+            await serverCts.CancelAsync();
+            try
+            {
+                await pipeServerTask;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        // 2-4. Headless UI verification for graceful UAC cancel revert, Settings OpenDataFolder removal,
+        //      Multi-user Admin View shield button, and Hide-to-Tray admin lease revocation.
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        SandvisorStateDocument seedState = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+        var otherUserSandbox = new SandboxProfile(
+            Id: "sbx-other-user",
+            Name: "Colleague Sandbox",
+            TemplateId: "tpl-clean",
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: @"C:\ProgramData\Sandvisor\Sandboxes\sbx-other-user\disk.vhdx",
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(),
+            Gpu: new GpuSettings(GpuMode.Disabled),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#10B981",
+            PinnedOnHome: false,
+            CreatedAtUtc: now,
+            LastUsedAtUtc: now,
+            OwnerSid: "S-1-5-21-9999-8888-7777-1002");
+
+        var backend = new RecordingBackendClient(seedState)
+        {
+            HasAdminAccess = false,
+            HasOtherUsersResources = false,
+        };
+        backend.AdminSessionRequestHandler = _ =>
+        {
+            backend.UpdateState(s => s.Sandboxes.Any(x => x.Id == otherUserSandbox.Id)
+                ? s
+                : s with { Sandboxes = [.. s.Sandboxes, otherUserSandbox] });
+            return Task.FromResult(true);
+        };
+
+        var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false)
+        {
+            HideToTrayOnClose = true,
+        };
+
+        try
+        {
+            window.Show();
+            await window.InitializeAsync();
+            PumpUi(window);
+
+            // 2. UAC cancel on EnableWarmStandby reverts cleanly with calm toast and NO error modal dialog.
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.Settings.EnableWarmStandby);
+            backend.CustomHandler = (req, _) =>
+            {
+                if (req.Command == IpcCommands.UpdateSettings)
+                {
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        req.RequestId,
+                        Success: false,
+                        ErrorMessage: "Administrator elevation required.",
+                        ErrorCode: IpcErrorCodes.ElevationRequired));
+                }
+
+                return Task.FromResult<IpcResponse?>(null);
+            };
+
+            viewModel.Settings.EnableWarmStandby = false;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            Assert.True(viewModel.Settings.EnableWarmStandby);
+            Assert.False(viewModel.HasActiveDialog);
+            Assert.Contains(
+                viewModel.Notifications,
+                static t => !t.IsError && string.Equals(t.Body, Loc.Instance.CommonElevationCancelled, StringComparison.Ordinal));
+            backend.CustomHandler = null;
+
+            // 4. OpenDataFolder command & button are removed from SettingsView while ExportDiagnostics remains intact.
+            Assert.Null(typeof(SettingsViewModel).GetProperty("OpenDataFolderCommand"));
+            SettingsView settingsView = Assert.Single(window.GetVisualDescendants().OfType<SettingsView>());
+            List<Button> settingsButtons = settingsView.GetVisualDescendants().OfType<Button>().ToList();
+
+            Assert.DoesNotContain(
+                settingsButtons,
+                static b => b.GetVisualDescendants().OfType<SvgIcon>().Any(static icon => icon.Kind == IconKind.Folder));
+
+            Button exportDiagnosticsBtn = Assert.Single(
+                settingsButtons,
+                b => ReferenceEquals(b.Command, viewModel.Settings.ExportDiagnosticsCommand));
+            Assert.True(exportDiagnosticsBtn.IsEffectivelyVisible);
+            Assert.True(exportDiagnosticsBtn.IsEnabled);
+
+            Button changeFolderBtn = Assert.Single(
+                settingsButtons,
+                static b => string.Equals(b.Content as string, Loc.Instance.SettingsChangeFolderTooltip, StringComparison.Ordinal));
+            Assert.True(changeFolderBtn.IsEffectivelyVisible);
+
+            // 3. Multi-user Admin View shield button visibility, elevation acquisition, and Hide-to-Tray lease revocation.
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            PumpUi(window);
+
+            SandboxesView sandboxesView = Assert.Single(window.GetVisualDescendants().OfType<SandboxesView>());
+            Button? adminViewBtn = sandboxesView.FindControl<Button>("AdminViewButton");
+            Assert.NotNull(adminViewBtn);
+
+            // Single-user machine (HasOtherUsersResources == false): shield button is hidden.
+            Assert.False(viewModel.ShowAdminViewButton);
+            Assert.False(viewModel.Sandboxes.ShowAdminViewButton);
+            Assert.False(adminViewBtn.IsEffectivelyVisible);
+
+            // Multi-user machine without admin lease: shield button appears with localized tooltip.
+            backend.HasOtherUsersResources = true;
+            backend.HasAdminAccess = false;
+            await viewModel.RefreshStateAsync(ct);
+            PumpUi(window);
+
+            Assert.True(viewModel.ShowAdminViewButton);
+            Assert.True(viewModel.Sandboxes.ShowAdminViewButton);
+            Assert.True(adminViewBtn.IsEffectivelyVisible);
+            Assert.Equal(Loc.Instance.SandboxesAdminViewTooltip, ToolTip.GetTip(adminViewBtn));
+
+            // Clicking shield acquires Admin lease, reveals other users' sandboxes, and hides shield button.
+            await viewModel.Sandboxes.RequestAdminViewCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.Equal(1, backend.AdminSessionRequestCount);
+            Assert.True(viewModel.HasAdminAccess);
+            Assert.False(viewModel.ShowAdminViewButton);
+            Assert.False(viewModel.Sandboxes.ShowAdminViewButton);
+            Assert.False(adminViewBtn.IsEffectivelyVisible);
+            Assert.Contains(viewModel.Sandboxes.Sandboxes, s => s.Id == otherUserSandbox.Id);
+
+            // Direct OnHiddenToTrayAsync revokes Admin lease and resets HasAdminAccess = false.
+            await viewModel.OnHiddenToTrayAsync();
+            PumpUi(window);
+
+            Assert.Equal(1, backend.AdminSessionRevokeCount);
+            Assert.Contains(backend.SentRequests, static r => r.Command == IpcCommands.RevokeAdminSession);
+            Assert.False(viewModel.HasAdminAccess);
+            Assert.True(viewModel.ShowAdminViewButton);
+            Assert.True(adminViewBtn.IsEffectivelyVisible);
+
+            // Window hide-to-tray (Close with HideToTrayOnClose=true) also revokes Admin lease, and RestoreFromTray refreshes state.
+            await viewModel.RequestAdminViewCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(viewModel.HasAdminAccess);
+
+            int statusCallsBeforeHide = backend.SentRequests.Count(static r => r.Command == IpcCommands.GetStatus);
+            window.Close();
+            PumpUi(window);
+
+            Assert.False(window.IsVisible);
+            Assert.Equal(2, backend.AdminSessionRevokeCount);
+            Assert.False(viewModel.HasAdminAccess);
+
+            window.RestoreFromTray();
+            PumpUi(window);
+
+            Assert.True(window.IsVisible);
+            Assert.True(backend.SentRequests.Count(static r => r.Command == IpcCommands.GetStatus) > statusCallsBeforeHide);
+            Assert.False(viewModel.HasAdminAccess);
+            Assert.True(adminViewBtn.IsEffectivelyVisible);
+
+            // 5. Server-populated FileSizeBytes renders exact formatted disk sizes across Home, Templates, and Snapshots
+            //    even when local VHDX paths are unreadable/non-existent (Admin-only ProgramData).
+            const long templateBytes = 3L * 1024 * 1024 * 1024;
+            const long sandboxBytes = 1536L * 1024 * 1024;
+            const long snapshotBytes = 512L * 1024 * 1024;
+            var adminOnlySnapshot = new SnapshotRecord(
+                Id: "snap-admin-only",
+                Name: "Clean Checkpoint",
+                FrozenVhdxPath: @"Z:\NonExistentAdminOnly\snapshots\snap-admin-only.vhdx",
+                CreatedAtUtc: now,
+                FileSizeBytes: snapshotBytes);
+
+            backend.UpdateState(s => s with
+            {
+                Templates = s.Templates
+                    .Select(t => string.Equals(t.Id, CleanTemplateId, StringComparison.OrdinalIgnoreCase)
+                        ? t with
+                        {
+                            VhdxPath = @"Z:\NonExistentAdminOnly\templates\clean.vhdx",
+                            FileSizeBytes = templateBytes,
+                        }
+                        : t)
+                    .ToList(),
+                Sandboxes = s.Sandboxes
+                    .Select(sb => string.Equals(sb.Id, ReviewSandboxId, StringComparison.OrdinalIgnoreCase)
+                        ? sb with
+                        {
+                            ActiveVhdxPath = @"Z:\NonExistentAdminOnly\sandboxes\review.vhdx",
+                            FileSizeBytes = sandboxBytes,
+                            Snapshots = [adminOnlySnapshot],
+                        }
+                        : sb)
+                    .ToList(),
+            });
+
+            await viewModel.RefreshStateAsync(ct);
+            PumpUi(window);
+
+            string expectedTemplateSize = HomeSandboxRowViewModel.FormatDiskBytes(templateBytes);
+            string expectedSandboxSize = HomeSandboxRowViewModel.FormatDiskBytes(sandboxBytes);
+            string expectedSnapshotSize = HomeSandboxRowViewModel.FormatDiskBytes(snapshotBytes);
+
+            viewModel.NavigateTemplatesCommand.Execute(null);
+            PumpUi(window);
+            TemplateItemViewModel cleanTemplateRow = Assert.Single(
+                viewModel.Library.Templates,
+                static t => string.Equals(t.Id, CleanTemplateId, StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(templateBytes, cleanTemplateRow.DiskSizeBytes);
+            Assert.Equal(expectedTemplateSize, cleanTemplateRow.DiskSizeText);
+            Assert.NotEqual("—", cleanTemplateRow.DiskSizeText);
+            TemplatesView templatesView = Assert.Single(window.GetVisualDescendants().OfType<TemplatesView>());
+            Assert.Contains(
+                templatesView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, expectedTemplateSize, StringComparison.Ordinal));
+
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+            HomeSandboxRowViewModel reviewHomeRow = Assert.Single(
+                viewModel.HomeSandboxes,
+                static r => string.Equals(r.SandboxId, ReviewSandboxId, StringComparison.OrdinalIgnoreCase));
+            Assert.True(reviewHomeRow.HasDiskSize);
+            Assert.Equal(sandboxBytes, reviewHomeRow.DiskSizeBytes);
+            Assert.Equal(expectedSandboxSize, reviewHomeRow.DiskSizeText);
+            HomeView homeView = Assert.Single(window.GetVisualDescendants().OfType<HomeView>());
+            Assert.Contains(
+                homeView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, expectedSandboxSize, StringComparison.Ordinal));
+
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
+            viewModel.Sandboxes.SelectTabSnapshotsCommand.Execute(null);
+            PumpUi(window);
+            SnapshotItemViewModel renderedSnapshot = Assert.Single(
+                viewModel.Sandboxes.EditSnapshots,
+                static s => string.Equals(s.Id, "snap-admin-only", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(snapshotBytes, renderedSnapshot.FileSizeBytes);
+            Assert.Contains(expectedSnapshotSize, renderedSnapshot.SubtitleText, StringComparison.Ordinal);
+            Assert.Contains(
+                sandboxesView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, renderedSnapshot.SubtitleText, StringComparison.Ordinal));
+
+            // 6. UAC cancel on ActivityViewModel.ClearAsync, LibraryViewModel, and OnboardingViewModel
+            //    keeps existing state intact and shows calm info toast without a modal error dialog.
+            await viewModel.Activity.RefreshFromServiceAsync(ct);
+            viewModel.Activity.RecordClientEvent(ActivityCategory.Sandbox, ActivitySeverity.Info, "Local client entry");
+            int entryCountBeforeClear = viewModel.Activity.VisibleEntries.Count;
+            Assert.True(entryCountBeforeClear >= 3);
+
+            viewModel.Notifications.Clear();
+            backend.CustomHandler = (req, _) =>
+            {
+                if (req.Command is IpcCommands.ClearActivityLog or IpcCommands.InspectIso)
+                {
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        req.RequestId,
+                        Success: false,
+                        ErrorMessage: "Administrator elevation required.",
+                        ErrorCode: IpcErrorCodes.ElevationRequired));
+                }
+
+                return Task.FromResult<IpcResponse?>(null);
+            };
+
+            await viewModel.Activity.ClearCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.Equal(entryCountBeforeClear, viewModel.Activity.VisibleEntries.Count);
+            Assert.Contains(
+                viewModel.Activity.VisibleEntries,
+                static e => string.Equals(e.Title, "Local client entry", StringComparison.Ordinal));
+            Assert.False(viewModel.HasActiveDialog);
+            Assert.Contains(
+                viewModel.Notifications,
+                static t => !t.IsError && string.Equals(t.Body, Loc.Instance.CommonElevationCancelled, StringComparison.Ordinal));
+
+            viewModel.Notifications.Clear();
+            viewModel.Library.IsoPath = @"C:\temp\win11-test.iso";
+            await viewModel.Library.InspectIsoCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.False(viewModel.Library.IsInspecting);
+            Assert.False(viewModel.HasActiveDialog);
+            Assert.Contains(
+                viewModel.Notifications,
+                static t => !t.IsError && string.Equals(t.Body, Loc.Instance.CommonElevationCancelled, StringComparison.Ordinal));
+
+            viewModel.Notifications.Clear();
+            await viewModel.Onboarding.InspectIsoAsync(@"C:\temp\win11-test.iso", ct);
+            PumpUi(window);
+
+            Assert.False(viewModel.Onboarding.IsInspecting);
+            Assert.False(viewModel.HasActiveDialog);
+            Assert.Contains(
+                viewModel.Notifications,
+                static t => !t.IsError && string.Equals(t.Body, Loc.Instance.CommonElevationCancelled, StringComparison.Ordinal));
+            backend.CustomHandler = null;
+
+            // 7. Non-admin setting edit preserves non-preset admin fields (e.g. TemplateProcessorCount == 12)
+            //    and null DefaultTemplateId untouched in UpdateSettings without phantom admin diffs.
+            backend.UpdateState(s => s with
+            {
+                Settings = s.Settings with
+                {
+                    TemplateProcessorCount = 12,
+                    TemplateMemoryLimitMb = 12288,
+                    MaxTelemetryStorageMb = 1500,
+                    DefaultTemplateId = null,
+                    EnableAnimations = true,
+                },
+            });
+
+            await viewModel.RefreshStateAsync(ct);
+            PumpUi(window);
+
+            viewModel.Settings.EnableAnimations = false;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            SandvisorGlobalSettings persistedNonAdmin = backend.SentRequests
+                .Last(static r => r.Command == IpcCommands.UpdateSettings)
+                .Settings!;
+            Assert.False(persistedNonAdmin.EnableAnimations);
+            Assert.Equal(12, persistedNonAdmin.TemplateProcessorCount);
+            Assert.Equal(12288, persistedNonAdmin.TemplateMemoryLimitMb);
+            Assert.Equal(1500, persistedNonAdmin.MaxTelemetryStorageMb);
+            Assert.Null(persistedNonAdmin.DefaultTemplateId);
         }
         finally
         {

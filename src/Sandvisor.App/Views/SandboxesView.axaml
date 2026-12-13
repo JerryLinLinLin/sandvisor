@@ -39,14 +39,25 @@
                          Text="{Binding SandboxesAllTitle, Source={x:Static loc:Loc.Instance}}"
                          TextTrimming="CharacterEllipsis"
                          VerticalAlignment="Center" />
-              <Button Grid.Column="1"
-                      Classes="IconBtn"
-                      IsEnabled="{Binding CanCreateNewSandbox}"
-                      Command="{Binding OpenNewSandboxWizardCommand}"
-                      ToolTip.Tip="{Binding NewSandboxButtonTooltip}"
-                      ToolTip.ShowOnDisabled="True">
-                <controls:SvgIcon Kind="Plus" IconSize="16" />
-              </Button>
+              <StackPanel Grid.Column="1"
+                          Orientation="Horizontal"
+                          Spacing="2"
+                          VerticalAlignment="Center">
+                <Button x:Name="AdminViewButton"
+                        Classes="IconBtn"
+                        IsVisible="{Binding ShowAdminViewButton}"
+                        Command="{Binding RequestAdminViewCommand}"
+                        ToolTip.Tip="{Binding SandboxesAdminViewTooltip, Source={x:Static loc:Loc.Instance}}">
+                  <controls:SvgIcon Kind="Shield" IconSize="15" />
+                </Button>
+                <Button Classes="IconBtn"
+                        IsEnabled="{Binding CanCreateNewSandbox}"
+                        Command="{Binding OpenNewSandboxWizardCommand}"
+                        ToolTip.Tip="{Binding NewSandboxButtonTooltip}"
+                        ToolTip.ShowOnDisabled="True">
+                  <controls:SvgIcon Kind="Plus" IconSize="16" />
+                </Button>
+              </StackPanel>
             </Grid>
 
             <Button Classes="IconBtn"

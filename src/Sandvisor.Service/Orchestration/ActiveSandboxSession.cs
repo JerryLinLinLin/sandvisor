@@ -11,7 +11,8 @@ internal sealed record ActivePlan9Mount(
     string HostPath,
     string GuestMountPoint,
     bool ReadOnly,
-    HcsPlan9Share Share);
+    HcsPlan9Share Share,
+    string? ConfiguredHostPath = null);
 
 internal sealed class ActiveSandboxSession
 {
@@ -619,7 +620,7 @@ internal sealed class ActiveSandboxSession
                 ActivePlan9Mount mount = _profilePlan9Mounts[i];
                 activeSharedFolders.Add(new SharedFolderRule(
                     Id: mount.RuleId,
-                    HostPath: mount.HostPath,
+                    HostPath: mount.ConfiguredHostPath ?? mount.HostPath,
                     GuestMountPath: mount.GuestMountPoint,
                     ReadOnly: mount.ReadOnly,
                     UseSingleCopy: false));

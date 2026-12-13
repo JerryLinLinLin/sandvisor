@@ -5,9 +5,14 @@ using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
 using Sandvisor.Setup.Interop;
 
 namespace Sandvisor.Setup.Engine;
@@ -168,7 +173,7 @@ internal sealed class InstallerEngine
     public const string PublisherName = "Sandvisor";
     public static string CurrentVersion { get; } = ResolveCurrentVersion();
     public const string DefaultInstallDirectory = @"C:\Program Files\Sandvisor";
-    public const string DefaultDataRoot = @"C:\ProgramData\Sandvisor";
+    public const string DefaultDataRoot = SandvisorConstants.DefaultDataRoot;
     public const string EmbeddedPayloadResourceName = "Sandvisor.Setup.payload.zip";
     public const string InstalledSetupFileName = "Sandvisor-Setup.exe";
 
@@ -177,7 +182,8 @@ internal sealed class InstallerEngine
     private const string AppPathsBasePath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths";
     private const string AutoStartRunRegistryPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     private const string MachineEnvironmentRegistryPath = @"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
-    private const string TempUninstallPrefix = "Sandvisor-Uninstall-";
+    private const string TempUninstallPrefix = "Sandvisor-Uninstall";
+    private const string TempUninstallDirectoryPrefix = $"{TempUninstallPrefix}-";
 
     private static readonly TimeSpan s_serviceStopTimeout = TimeSpan.FromSeconds(45);
 
@@ -388,8 +394,7 @@ internal sealed class InstallerEngine
         string currentExe = Environment.ProcessPath
             ?? throw new InvalidOperationException("Unable to determine current executable path for uninstall handoff.");
 
-        string tempDir = Path.Combine(Path.GetTempPath(), $"{TempUninstallPrefix}{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tempDir);
+        string tempDir = DirectoryAclHelper.CreateSecureAdminTempDirectory(TempUninstallPrefix);
 
         string tempExe = Path.Combine(tempDir, InstalledSetupFileName);
         File.Copy(currentExe, tempExe, overwrite: true);
@@ -490,12 +495,17 @@ internal sealed class InstallerEngine
             return;
         }
 
-        string normalizedTempRoot = EnsureTrailingSeparator(Path.GetFullPath(Path.GetTempPath()));
+        string normalizedUserTempRoot = EnsureTrailingSeparator(Path.GetFullPath(Path.GetTempPath()));
+        string normalizedWindowsTempRoot = EnsureTrailingSeparator(
+            Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp")));
         string normalizedWorkerDir = Path.GetFullPath(tempDir);
         string dirName = Path.GetFileName(normalizedWorkerDir.TrimEnd('\\', '/'));
 
-        if (!normalizedWorkerDir.StartsWith(normalizedTempRoot, StringComparison.OrdinalIgnoreCase)
-            || !dirName.StartsWith(TempUninstallPrefix, StringComparison.OrdinalIgnoreCase))
+        bool isUnderTempRoot = normalizedWorkerDir.StartsWith(normalizedWindowsTempRoot, StringComparison.OrdinalIgnoreCase)
+            || normalizedWorkerDir.StartsWith(normalizedUserTempRoot, StringComparison.OrdinalIgnoreCase);
+
+        if (!isUnderTempRoot
+            || !dirName.StartsWith(TempUninstallDirectoryPrefix, StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
@@ -570,6 +580,13 @@ internal sealed class InstallerEngine
         ArgumentNullException.ThrowIfNull(request);
 
         string installDir = ValidateInstallDirectory(request.InstallDirectory);
+
+        if (DirectoryAclHelper.IsDirectoryReparsePoint(installDir))
+        {
+            throw new UnauthorizedAccessException(
+                $"Install directory '{installDir}' cannot be a reparse point or symbolic link.");
+        }
+
         InstalledVersionInfo existingInstall = DetectExistingInstallation();
         string? previousInstallDir = existingInstall.IsInstalled
             ? ResolveDifferentInstallLocation(existingInstall.InstallLocation, installDir)
@@ -582,6 +599,7 @@ internal sealed class InstallerEngine
 
         // Stage and verify payload BEFORE touching any running service or existing install
         Directory.CreateDirectory(installDir);
+        DirectoryAclHelper.HardenInstallDirectoryAcl(installDir);
         string stagingDir = Path.Combine(installDir, $".staging-{Guid.NewGuid():N}");
         string rollbackDir = Path.Combine(installDir, $".rollback-{Guid.NewGuid():N}");
 
@@ -621,6 +639,8 @@ internal sealed class InstallerEngine
             await ServiceControlManager.StopServiceAsync(s_serviceStopTimeout, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
 
+            IReadOnlyList<string> effectiveDataRoots = HardenEffectiveDataRoots(isUpgrade: existingInstall.IsInstalled);
+
             Report(progress, 60, SetupStep.BackingUpPrevious);
             Directory.CreateDirectory(rollbackDir);
             startedMutatingInstallDir = true;
@@ -632,6 +652,9 @@ internal sealed class InstallerEngine
             {
                 deployedRelativePaths.Add(InstalledSetupFileName);
             }
+
+            DirectoryAclHelper.HardenInstallDirectoryAcl(installDir);
+            WriteInstallOwnerSidToDataRoots(effectiveDataRoots);
 
             if (request.InstallService)
             {
@@ -791,15 +814,216 @@ internal sealed class InstallerEngine
                 arguments: null,
                 resolvedWorkingDir,
                 hideWindow: false,
-                throwOnWin32Failure: true,
-                out ProcessWaitHandle? launchedProcess))
+                out ProcessWaitHandle? launchedProcess,
+                out string? failureReason))
         {
             launchedProcess?.Dispose();
             return;
         }
 
-        // Fall back to direct Process.Start ONLY if no desktop shell window exists (e.g. headless session).
-        LaunchProcessDirect(exePath, resolvedWorkingDir);
+        // Security invariant: never fall back to launching the desktop UI elevated as Administrator.
+        SetupDiagnosticLog.Warning(
+            $"Skipping launch of '{exePath}' because de-elevation via the interactive desktop shell token failed ({failureReason}). Refusing to launch elevated as Administrator.");
+    }
+
+    internal static IReadOnlyList<string> ResolveEffectiveDataRoots()
+    {
+        string? existingServiceBinaryPathName = ServiceControlManager.TryQueryExistingServiceConfig(
+            out _,
+            out string? binaryPathName)
+            ? binaryPathName
+            : null;
+
+        return ResolveEffectiveDataRoots(DefaultDataRoot, existingServiceBinaryPathName);
+    }
+
+    internal static IReadOnlyList<string> ResolveEffectiveDataRoots(
+        string defaultDataRoot,
+        string? existingServiceBinaryPathName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(defaultDataRoot);
+
+        string normalizedDefault = Path.TrimEndingDirectorySeparator(Path.GetFullPath(defaultDataRoot.Trim().Trim('"')));
+        var roots = new List<string>(3) { normalizedDefault };
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { normalizedDefault };
+
+        string? serviceDataRoot = ExtractDataRootFromServiceBinaryPath(existingServiceBinaryPathName);
+        if (TryNormalizeCandidateDataRoot(serviceDataRoot, out string normalizedServiceRoot)
+            && seen.Add(normalizedServiceRoot))
+        {
+            roots.Add(normalizedServiceRoot);
+        }
+
+        // Inspect state.json in the default root and any SCM-configured custom root (skipping reparse points).
+        int initialRootCount = roots.Count;
+        for (int i = 0; i < initialRootCount; i++)
+        {
+            string? stateDataRoot = TryReadDataRootPathFromStateFile(roots[i]);
+            if (TryNormalizeCandidateDataRoot(stateDataRoot, out string normalizedStateRoot)
+                && seen.Add(normalizedStateRoot))
+            {
+                roots.Add(normalizedStateRoot);
+            }
+        }
+
+        return roots;
+    }
+
+    internal static string? TryGetInteractiveDesktopUserSid()
+    {
+        nint shellHwnd = User32.GetShellWindow();
+        if (shellHwnd != nint.Zero)
+        {
+            _ = User32.GetWindowThreadProcessId(shellHwnd, out uint shellPid);
+            if (shellPid > 0)
+            {
+                TryEnableCurrentProcessPrivilege(Advapi32.SE_DEBUG_NAME);
+                try
+                {
+                    string shellSid = PipeSecurityHelper.GetProcessUserSid(checked((int)shellPid));
+                    if (IsStandardUserSid(shellSid))
+                    {
+                        return shellSid;
+                    }
+                }
+                catch (Exception ex) when (ex is Win32Exception or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+                {
+                    SetupDiagnosticLog.Warning(
+                        $"Failed to query interactive desktop shell user SID from PID {shellPid}.",
+                        ex);
+                }
+            }
+
+            return null;
+        }
+
+        // Session 0 fallback (e.g. silent upgrade via winget/Intune/Task Scheduler running as SYSTEM):
+        // query the active physical console user token via WTS APIs.
+        string? consoleUserSid = TryGetActiveConsoleSessionUserSid();
+        if (!string.IsNullOrEmpty(consoleUserSid))
+        {
+            return consoleUserSid;
+        }
+
+        // Only when no interactive desktop shell window or active console WTS token is available
+        // (e.g. headless/silent admin session), record the current non-system user SID.
+        try
+        {
+            string currentSid = PipeSecurityHelper.GetCurrentUserSid();
+            if (IsStandardUserSid(currentSid))
+            {
+                return currentSid;
+            }
+        }
+        catch (Exception ex) when (ex is Win32Exception or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+        {
+            SetupDiagnosticLog.Warning("Failed to query current process user SID for install-owner backfill.", ex);
+        }
+
+        return null;
+    }
+
+    internal static string? TryGetActiveConsoleSessionUserSid()
+    {
+        uint sessionId = Kernel32.WTSGetActiveConsoleSessionId();
+        if (sessionId == Kernel32.INVALID_SESSION_ID)
+        {
+            return null;
+        }
+
+        TryEnableCurrentProcessPrivilege(Advapi32.SE_TCB_NAME);
+
+        bool queried;
+        SafeKernelHandle userToken;
+        try
+        {
+            queried = Wtsapi32.WTSQueryUserToken(sessionId, out userToken);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return null;
+        }
+
+        using (userToken)
+        {
+            if (!queried || userToken.IsInvalid)
+            {
+                return null;
+            }
+
+            try
+            {
+                string? sid = TryExtractUserSidFromToken(userToken);
+                return IsStandardUserSid(sid) ? sid : null;
+            }
+            catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or ArgumentException)
+            {
+                SetupDiagnosticLog.Warning(
+                    $"Failed to extract user SID from active console session {sessionId} token.",
+                    ex);
+                return null;
+            }
+        }
+    }
+
+    internal static bool TryWriteInstallOwnerSid(string dataRoot, string? explicitOwnerSid = null)
+    {
+        if (string.IsNullOrWhiteSpace(dataRoot))
+        {
+            return false;
+        }
+
+        if (DirectoryAclHelper.IsDirectoryReparsePoint(dataRoot))
+        {
+            SetupDiagnosticLog.Warning(
+                $"Refusing to write '{SandvisorConstants.InstallOwnerSidFileName}' because data root '{dataRoot}' is a reparse point.");
+            return false;
+        }
+
+        string? ownerSid = string.IsNullOrWhiteSpace(explicitOwnerSid)
+            ? TryGetInteractiveDesktopUserSid()
+            : explicitOwnerSid.Trim();
+
+        if (!IsStandardUserSid(ownerSid))
+        {
+            SetupDiagnosticLog.Warning(
+                "Skipping install-owner.sid creation because no non-system interactive desktop user SID could be determined.");
+            return false;
+        }
+
+        string destinationPath = Path.Combine(dataRoot, SandvisorConstants.InstallOwnerSidFileName);
+        if (File.Exists(destinationPath) && (File.GetAttributes(destinationPath) & FileAttributes.ReparsePoint) != 0)
+        {
+            SetupDiagnosticLog.Warning($"Refusing to overwrite '{destinationPath}' because it is a reparse point.");
+            return false;
+        }
+
+        string tempPath = $"{destinationPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            byte[] sidBytes = Encoding.UTF8.GetBytes(ownerSid!);
+            using (var stream = new FileStream(
+                tempPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 256,
+                FileOptions.WriteThrough))
+            {
+                stream.Write(sidBytes, 0, sidBytes.Length);
+                stream.Flush(flushToDisk: true);
+            }
+
+            File.Move(tempPath, destinationPath, overwrite: true);
+            SetupDiagnosticLog.Info($"Recorded installing desktop user SID in '{destinationPath}'.");
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            SetupDiagnosticLog.Warning($"Failed to write '{destinationPath}' for OwnerSid upgrade backfill.", ex);
+            TryDeleteFileBestEffort(tempPath);
+            return false;
+        }
     }
 
     private static unsafe bool TryLaunchDeElevatedProcess(
@@ -807,58 +1031,50 @@ internal sealed class InstallerEngine
         string? arguments,
         string resolvedWorkingDir,
         bool hideWindow,
-        bool throwOnWin32Failure,
-        out ProcessWaitHandle? launchedProcess)
+        out ProcessWaitHandle? launchedProcess,
+        out string? failureReason)
     {
         launchedProcess = null;
+        failureReason = null;
 
         nint shellHwnd = User32.GetShellWindow();
         if (shellHwnd == nint.Zero)
         {
+            failureReason = "no interactive desktop shell window found";
             return false;
         }
 
         _ = User32.GetWindowThreadProcessId(shellHwnd, out uint shellPid);
         if (shellPid == 0)
         {
+            failureReason = "desktop shell window returned PID 0";
             return false;
         }
 
         TryEnableCurrentProcessPrivilege(Advapi32.SE_INCREASE_QUOTA_NAME);
+        TryEnableCurrentProcessPrivilege(Advapi32.SE_DEBUG_NAME);
 
         nint rawShellProcess = Kernel32.OpenProcess(Kernel32.PROCESS_QUERY_INFORMATION, 0, shellPid);
         if (rawShellProcess == nint.Zero)
         {
-            if (throwOnWin32Failure)
-            {
-                int error = Marshal.GetLastPInvokeError();
-                throw new Win32Exception(
-                    error,
-                    $"OpenProcess failed for desktop shell PID {shellPid} with Win32 error {error}.");
-            }
-
+            int error = Marshal.GetLastPInvokeError();
+            failureReason = $"OpenProcess failed for desktop shell PID {shellPid} with Win32 error {error}";
             return false;
         }
 
-        using var shellProcess = new SafeKernelHandle(rawShellProcess);
+        using var shellProcess = new SafeKernelHandle(rawShellProcess, ownsHandle: true);
 
         if (Advapi32.OpenProcessToken(
                 shellProcess.DangerousGetHandle(),
                 Advapi32.TOKEN_DUPLICATE,
                 out nint rawShellToken) == 0)
         {
-            if (throwOnWin32Failure)
-            {
-                int error = Marshal.GetLastPInvokeError();
-                throw new Win32Exception(
-                    error,
-                    $"OpenProcessToken failed for desktop shell PID {shellPid} with Win32 error {error}.");
-            }
-
+            int error = Marshal.GetLastPInvokeError();
+            failureReason = $"OpenProcessToken failed for desktop shell PID {shellPid} with Win32 error {error}";
             return false;
         }
 
-        using var shellToken = new SafeKernelHandle(rawShellToken);
+        using var shellToken = new SafeKernelHandle(rawShellToken, ownsHandle: true);
 
         const uint PrimaryTokenAccess = Advapi32.TOKEN_QUERY
             | Advapi32.TOKEN_ASSIGN_PRIMARY
@@ -874,16 +1090,12 @@ internal sealed class InstallerEngine
                 Advapi32.TokenPrimary,
                 out nint rawPrimaryToken) == 0)
         {
-            if (throwOnWin32Failure)
-            {
-                int error = Marshal.GetLastPInvokeError();
-                throw new Win32Exception(error, $"DuplicateTokenEx failed with Win32 error {error}.");
-            }
-
+            int error = Marshal.GetLastPInvokeError();
+            failureReason = $"DuplicateTokenEx failed with Win32 error {error}";
             return false;
         }
 
-        using var primaryToken = new SafeKernelHandle(rawPrimaryToken);
+        using var primaryToken = new SafeKernelHandle(rawPrimaryToken, ownsHandle: true);
 
         string commandLine = string.IsNullOrWhiteSpace(arguments)
             ? $"\"{exePath}\""
@@ -914,19 +1126,13 @@ internal sealed class InstallerEngine
                     ref startupInfo,
                     out processInfo) == 0)
             {
-                if (throwOnWin32Failure)
-                {
-                    int error = Marshal.GetLastPInvokeError();
-                    throw new Win32Exception(
-                        error,
-                        $"CreateProcessWithTokenW failed for '{exePath}' with Win32 error {error}.");
-                }
-
+                int error = Marshal.GetLastPInvokeError();
+                failureReason = $"CreateProcessWithTokenW failed for '{exePath}' with Win32 error {error}";
                 return false;
             }
         }
 
-        using var launchedThread = new SafeKernelHandle(processInfo.hThread);
+        using var launchedThread = new SafeKernelHandle(processInfo.hThread, ownsHandle: true);
         launchedProcess = new ProcessWaitHandle(processInfo.hProcess);
         return true;
     }
@@ -1636,16 +1842,16 @@ internal sealed class InstallerEngine
 
         TimeSpan timeout = TimeSpan.FromSeconds(10);
 
-        // Prefer launching de-elevated under the interactive desktop shell token so HKCU
-        // context menu entries target the desktop user rather than a separate UAC admin account.
+        // Launch strictly de-elevated under the interactive desktop shell token so HKCU
+        // context menu entries target the desktop user and never execute elevated as an OTS admin.
         string formattedArguments = FormatCommandLineArguments(arguments);
         if (TryLaunchDeElevatedProcess(
                 cliExe,
                 formattedArguments,
                 installDir,
                 hideWindow: true,
-                throwOnWin32Failure: false,
-                out ProcessWaitHandle? deElevatedProcess))
+                out ProcessWaitHandle? deElevatedProcess,
+                out string? failureReason))
         {
             using (deElevatedProcess)
             {
@@ -1653,43 +1859,14 @@ internal sealed class InstallerEngine
                 {
                     await WaitForProcessHandleAsync(deElevatedProcess, timeout, cancellationToken)
                         .ConfigureAwait(false);
-                    return;
                 }
             }
+
+            return;
         }
 
-        var psi = new ProcessStartInfo
-        {
-            FileName = cliExe,
-            WorkingDirectory = installDir,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WindowStyle = ProcessWindowStyle.Hidden,
-        };
-
-        for (int i = 0; i < arguments.Count; i++)
-        {
-            psi.ArgumentList.Add(arguments[i]);
-        }
-
-        try
-        {
-            using Process? process = Process.Start(psi);
-            if (process is not null)
-            {
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeoutCts.CancelAfter(timeout);
-                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
-            }
-        }
-        catch (Win32Exception)
-        {
-            // Do not fail setup if optional CLI menu registration cannot run.
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            // Ignore timeout on optional context menu helper.
-        }
+        SetupDiagnosticLog.Warning(
+            $"Skipping context menu {(install ? "registration" : "removal")} via '{cliExe}' because de-elevation via the interactive desktop shell token failed ({failureReason}). Refusing to run elevated.");
     }
 
     private static async Task WaitForProcessHandleAsync(
@@ -2006,14 +2183,449 @@ internal sealed class InstallerEngine
         }
     }
 
-    private static void LaunchProcessDirect(string exePath, string workingDirectory)
+    private static IReadOnlyList<string> HardenEffectiveDataRoots(bool isUpgrade)
     {
-        _ = Process.Start(new ProcessStartInfo
+        string normalizedDefault = Path.TrimEndingDirectorySeparator(Path.GetFullPath(DefaultDataRoot));
+        string? quarantinedDefaultRoot = DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
+            normalizedDefault,
+            quarantineUntrustedExisting: true,
+            takeOwnershipIfExistingRealDirectory: isUpgrade);
+        if (!string.IsNullOrEmpty(quarantinedDefaultRoot))
         {
-            FileName = exePath,
-            WorkingDirectory = workingDirectory,
-            UseShellExecute = true,
-        });
+            SetupDiagnosticLog.Warning(
+                $"Quarantined untrusted pre-existing data root to '{quarantinedDefaultRoot}' during install.");
+        }
+
+        IReadOnlyList<string> effectiveDataRoots = ResolveEffectiveDataRoots();
+        for (int i = 0; i < effectiveDataRoots.Count; i++)
+        {
+            string dataRoot = effectiveDataRoots[i];
+            if (string.Equals(
+                Path.TrimEndingDirectorySeparator(dataRoot),
+                normalizedDefault,
+                StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string? quarantinedCustomRoot = DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
+                dataRoot,
+                quarantineUntrustedExisting: true,
+                takeOwnershipIfExistingRealDirectory: isUpgrade);
+            if (!string.IsNullOrEmpty(quarantinedCustomRoot))
+            {
+                SetupDiagnosticLog.Warning(
+                    $"Quarantined untrusted pre-existing custom data root to '{quarantinedCustomRoot}' during install.");
+            }
+        }
+
+        return effectiveDataRoots;
+    }
+
+    private static void WriteInstallOwnerSidToDataRoots(IReadOnlyList<string> dataRoots)
+    {
+        string? ownerSid = TryGetInteractiveDesktopUserSid();
+        if (!IsStandardUserSid(ownerSid))
+        {
+            SetupDiagnosticLog.Warning(
+                "Skipping install-owner.sid creation because no non-system interactive desktop user SID could be determined.");
+            return;
+        }
+
+        for (int i = 0; i < dataRoots.Count; i++)
+        {
+            _ = TryWriteInstallOwnerSid(dataRoots[i], ownerSid);
+        }
+    }
+
+    private static string? ExtractDataRootFromServiceBinaryPath(string? serviceBinaryPathName)
+    {
+        string serviceArgs = ServiceControlManager.ExtractServiceArguments(serviceBinaryPathName);
+        if (string.IsNullOrWhiteSpace(serviceArgs))
+        {
+            return null;
+        }
+
+        List<string> tokens = TokenizeCommandLineArguments(serviceArgs);
+        string? discovered = null;
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            string token = tokens[i];
+            if (string.Equals(token, "--data-root", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 < tokens.Count && !string.IsNullOrWhiteSpace(tokens[i + 1]))
+                {
+                    discovered = tokens[++i].Trim().Trim('"');
+                }
+
+                continue;
+            }
+
+            if (token.StartsWith("--data-root=", StringComparison.OrdinalIgnoreCase))
+            {
+                string value = token["--data-root=".Length..].Trim().Trim('"');
+                if (!string.IsNullOrWhiteSpace(value))
+                {
+                    discovered = value;
+                }
+            }
+        }
+
+        return discovered;
+    }
+
+    private static List<string> TokenizeCommandLineArguments(string arguments)
+    {
+        var tokens = new List<string>();
+        if (string.IsNullOrWhiteSpace(arguments))
+        {
+            return tokens;
+        }
+
+        var current = new StringBuilder();
+        int i = 0;
+        while (i < arguments.Length)
+        {
+            while (i < arguments.Length && char.IsWhiteSpace(arguments[i]))
+            {
+                i++;
+            }
+
+            if (i >= arguments.Length)
+            {
+                break;
+            }
+
+            current.Clear();
+            bool inQuotes = false;
+            while (i < arguments.Length)
+            {
+                char ch = arguments[i];
+                if (!inQuotes && char.IsWhiteSpace(ch))
+                {
+                    break;
+                }
+
+                if (ch == '\\')
+                {
+                    int backslashCount = 0;
+                    while (i < arguments.Length && arguments[i] == '\\')
+                    {
+                        backslashCount++;
+                        i++;
+                    }
+
+                    if (i < arguments.Length && arguments[i] == '"')
+                    {
+                        current.Append('\\', backslashCount / 2);
+                        if ((backslashCount & 1) == 1)
+                        {
+                            current.Append('"');
+                        }
+                        else
+                        {
+                            inQuotes = !inQuotes;
+                        }
+
+                        i++;
+                    }
+                    else
+                    {
+                        current.Append('\\', backslashCount);
+                    }
+
+                    continue;
+                }
+
+                if (ch == '"')
+                {
+                    if (inQuotes && i + 1 < arguments.Length && arguments[i + 1] == '"')
+                    {
+                        current.Append('"');
+                        i += 2;
+                    }
+                    else
+                    {
+                        inQuotes = !inQuotes;
+                        i++;
+                    }
+
+                    continue;
+                }
+
+                current.Append(ch);
+                i++;
+            }
+
+            tokens.Add(current.ToString());
+        }
+
+        return tokens;
+    }
+
+    private static string? TryReadDataRootPathFromStateFile(string dataRoot)
+    {
+        if (string.IsNullOrWhiteSpace(dataRoot)
+            || !Directory.Exists(dataRoot)
+            || DirectoryAclHelper.IsDirectoryReparsePoint(dataRoot))
+        {
+            return null;
+        }
+
+        string stateFilePath = Path.Combine(dataRoot, SandvisorConfigStore.StateFileName);
+        if (!File.Exists(stateFilePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            if ((File.GetAttributes(stateFilePath) & FileAttributes.ReparsePoint) != 0)
+            {
+                SetupDiagnosticLog.Warning(
+                    $"Skipping state file '{stateFilePath}' during data root discovery because it is a reparse point.");
+                return null;
+            }
+
+            using var stream = new FileStream(
+                stateFilePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            using JsonDocument document = JsonDocument.Parse(stream);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            if (!TryGetPropertyIgnoreCase(document.RootElement, "settings", out JsonElement settingsElement)
+                || settingsElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            if (!TryGetPropertyIgnoreCase(settingsElement, "dataRootPath", out JsonElement dataRootElement)
+                || dataRootElement.ValueKind != JsonValueKind.String)
+            {
+                return null;
+            }
+
+            return dataRootElement.GetString();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            SetupDiagnosticLog.Warning(
+                $"Unable to inspect '{stateFilePath}' while resolving effective data roots.",
+                ex);
+            return null;
+        }
+    }
+
+    private static bool TryGetPropertyIgnoreCase(
+        JsonElement obj,
+        string propertyName,
+        out JsonElement value)
+    {
+        if (obj.TryGetProperty(propertyName, out value))
+        {
+            return true;
+        }
+
+        foreach (JsonProperty property in obj.EnumerateObject())
+        {
+            if (string.Equals(property.Name, propertyName, StringComparison.OrdinalIgnoreCase))
+            {
+                value = property.Value;
+                return true;
+            }
+        }
+
+        value = default;
+        return false;
+    }
+
+    private static bool TryNormalizeCandidateDataRoot(string? rawPath, out string normalizedPath)
+    {
+        normalizedPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return false;
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(rawPath.Trim().Trim('"'));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+
+        string? root = Path.GetPathRoot(fullPath);
+        string candidate = Path.TrimEndingDirectorySeparator(fullPath);
+        if (string.IsNullOrWhiteSpace(root)
+            || string.Equals(candidate, Path.TrimEndingDirectorySeparator(root), StringComparison.OrdinalIgnoreCase)
+            || !Directory.Exists(root)
+            || IsProtectedSystemDirectory(candidate))
+        {
+            return false;
+        }
+
+        normalizedPath = candidate;
+        return true;
+    }
+
+    private static bool IsProtectedSystemDirectory(string normalizedPath)
+    {
+        Environment.SpecialFolder[] protectedFolders =
+        [
+            Environment.SpecialFolder.Windows,
+            Environment.SpecialFolder.System,
+            Environment.SpecialFolder.SystemX86,
+            Environment.SpecialFolder.ProgramFiles,
+            Environment.SpecialFolder.ProgramFilesX86,
+            Environment.SpecialFolder.CommonApplicationData,
+            Environment.SpecialFolder.UserProfile,
+        ];
+
+        for (int i = 0; i < protectedFolders.Length; i++)
+        {
+            string rawFolder = Environment.GetFolderPath(protectedFolders[i]);
+            if (string.IsNullOrWhiteSpace(rawFolder))
+            {
+                continue;
+            }
+
+            string folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rawFolder));
+            if (string.Equals(normalizedPath, folder, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (protectedFolders[i] is Environment.SpecialFolder.System or Environment.SpecialFolder.SystemX86
+                && normalizedPath.StartsWith(EnsureTrailingSeparator(folder), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (protectedFolders[i] == Environment.SpecialFolder.UserProfile)
+            {
+                string? usersRoot = Path.GetDirectoryName(folder);
+                if (!string.IsNullOrWhiteSpace(usersRoot)
+                    && string.Equals(
+                        normalizedPath,
+                        Path.TrimEndingDirectorySeparator(usersRoot),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static unsafe string? TryExtractUserSidFromToken(SafeKernelHandle tokenHandle)
+    {
+        if (tokenHandle.IsInvalid)
+        {
+            return null;
+        }
+
+        int sizeResult = Advapi32.GetTokenInformation(
+            tokenHandle,
+            Advapi32.TokenUser,
+            tokenInformation: null,
+            tokenInformationLength: 0,
+            out uint requiredLength);
+
+        if (sizeResult == 0)
+        {
+            int sizeError = Marshal.GetLastPInvokeError();
+            if (sizeError != Advapi32.ERROR_INSUFFICIENT_BUFFER || requiredLength == 0)
+            {
+                return null;
+            }
+        }
+
+        if (requiredLength < (uint)sizeof(Advapi32.TOKEN_USER))
+        {
+            return null;
+        }
+
+        byte[] buffer = new byte[requiredLength];
+        fixed (byte* bufferPtr = buffer)
+        {
+            if (Advapi32.GetTokenInformation(
+                    tokenHandle,
+                    Advapi32.TokenUser,
+                    bufferPtr,
+                    requiredLength,
+                    out uint returnedLength) == 0
+                || returnedLength < (uint)sizeof(Advapi32.TOKEN_USER))
+            {
+                return null;
+            }
+
+            Advapi32.TOKEN_USER* tokenUser = (Advapi32.TOKEN_USER*)bufferPtr;
+            nint sidPointer = tokenUser->User.Sid;
+            if (sidPointer == nint.Zero)
+            {
+                return null;
+            }
+
+            if (Advapi32.ConvertSidToStringSidW(sidPointer, out nint stringSidPtr) == 0
+                || stringSidPtr == nint.Zero)
+            {
+                return null;
+            }
+
+            try
+            {
+                return Marshal.PtrToStringUni(stringSidPtr);
+            }
+            finally
+            {
+                _ = Kernel32.LocalFree(stringSidPtr);
+            }
+        }
+    }
+
+    private static bool IsStandardUserSid(string? sid)
+    {
+        if (string.IsNullOrWhiteSpace(sid))
+        {
+            return false;
+        }
+
+        try
+        {
+            var identifier = new SecurityIdentifier(sid.Trim());
+            return !identifier.IsWellKnown(WellKnownSidType.LocalSystemSid)
+                && !identifier.IsWellKnown(WellKnownSidType.LocalServiceSid)
+                && !identifier.IsWellKnown(WellKnownSidType.NetworkServiceSid)
+                && !identifier.IsWellKnown(WellKnownSidType.AnonymousSid);
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    private static void TryDeleteFileBestEffort(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best-effort temp file cleanup.
+        }
     }
 
     private static unsafe void TryEnableCurrentProcessPrivilege(string privilegeName)
@@ -2026,7 +2638,7 @@ internal sealed class InstallerEngine
             return;
         }
 
-        using var currentToken = new SafeKernelHandle(rawCurrentToken);
+        using var currentToken = new SafeKernelHandle(rawCurrentToken, ownsHandle: true);
 
         if (Advapi32.LookupPrivilegeValueW(null, privilegeName, out Advapi32.LUID luid) == 0)
         {

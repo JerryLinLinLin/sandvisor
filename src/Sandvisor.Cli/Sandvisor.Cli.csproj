@@ -9,5 +9,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Sandvisor.Core\Sandvisor.Core.csproj" />
+    <InternalsVisibleTo Include="Sandvisor.Tests" />
   </ItemGroup>
 </Project>

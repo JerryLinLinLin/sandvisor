@@ -12,6 +12,8 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        ProcessHardening.HardenDllSearchOrder();
+
         if (RailWorkerHost.IsWorkerCommandLine(args))
         {
             return RailWorkerHost.Run(args);

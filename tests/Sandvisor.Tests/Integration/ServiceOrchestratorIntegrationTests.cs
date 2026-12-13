@@ -49,7 +49,6 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
 
     private readonly string _tempRoot;
     private readonly string _dataRoot;
-    private readonly string _clientOfflineRoot;
     private readonly string _pipeName;
     private readonly string _originalLanguage;
 
@@ -65,11 +64,9 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         _originalLanguage = SandvisorLocalizer.ConfiguredLanguage;
         _tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorServiceTests_{Guid.NewGuid():N}");
         _dataRoot = Path.Combine(_tempRoot, "data-root");
-        _clientOfflineRoot = Path.Combine(_tempRoot, "client-offline");
         _pipeName = $"Sandvisor.Test.{Guid.NewGuid():N}";
 
         Directory.CreateDirectory(_dataRoot);
-        Directory.CreateDirectory(_clientOfflineRoot);
 
         _configStore = new SandvisorConfigStore(_dataRoot);
         _vhdxManager = new VhdxManager();
@@ -94,7 +91,9 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
 
         var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
         _ipcServer = new NamedPipeIpcServer(_orchestrator, _pipeName, allowedUserSid: currentUserSid);
-        _client = new NamedPipeBackendClient(_pipeName, _clientOfflineRoot);
+        _client = new NamedPipeBackendClient(
+            _pipeName,
+            requestAdminElevationAsync: static _ => Task.FromResult(false));
     }
 
     [Fact]
@@ -726,7 +725,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.False(launchDuringMaintResp.Success);
         Assert.Contains("editor", launchDuringMaintResp.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
 
-        // 7. Caller SID enforcement: a different non-admin caller SID must be rejected on running sandbox operations.
+        // 7. Caller SID enforcement: a different non-admin caller SID must be rejected with ElevationRequired on running sandbox operations.
         var foreignCaller = new CallerIdentityInfo(ProcessId: 0, Sid: "S-1-5-21-1111111111-2222222222-3333333333-1099");
 
         IpcResponse unauthorizedStop = await _orchestrator.HandleRequestAsync(
@@ -734,24 +733,24 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             foreignCaller,
             ct);
         Assert.False(unauthorizedStop.Success);
-        Assert.Contains("different user SID", unauthorizedStop.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, unauthorizedStop.ErrorCode);
 
         IpcResponse unauthorizedRestart = await _orchestrator.HandleRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.RestartSandbox, SandboxId: sandbox.Id),
             foreignCaller,
             ct);
         Assert.False(unauthorizedRestart.Success);
-        Assert.Contains("different user SID", unauthorizedRestart.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, unauthorizedRestart.ErrorCode);
 
         IpcResponse unauthorizedSave = await _orchestrator.HandleRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.SaveSandboxState, SandboxId: sandbox.Id),
             foreignCaller,
             ct);
         Assert.False(unauthorizedSave.Success);
-        Assert.Contains("different user SID", unauthorizedSave.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, unauthorizedSave.ErrorCode);
 
-        // 7b. StartTemplateMaintenance re-attaches cleanly to an already-running maintenance session for the
-        //     owning caller SID, while still rejecting a foreign caller SID.
+        // 7b. StartTemplateMaintenance re-attaches cleanly to an already-running maintenance session for an
+        //     authorized admin caller, while still rejecting a non-admin foreign caller SID.
         IpcResponse reattachMaintResp = await _client.SendAsync(
             new IpcRequest(
                 Guid.NewGuid().ToString("N"),
@@ -777,7 +776,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             foreignCaller,
             ct);
         Assert.False(unauthorizedMaintReattach.Success);
-        Assert.Contains("different user SID", unauthorizedMaintReattach.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, unauthorizedMaintReattach.ErrorCode);
 
         // 7c. Changing a running persistent sandbox's persisted LifecycleMode to Ephemeral and requesting RestartSandbox
         //     must reject with SandboxPersistentOnly WITHOUT stopping the running session.
@@ -1805,9 +1804,26 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             ct);
         await File.WriteAllBytesAsync(Path.Combine(logsDirectory, "ignored.bin"), [0x01, 0x02, 0x03], ct);
 
-        // 5. Export diagnostics with default path (Path: null) and verify bundle path & redacted contents.
-        IpcResponse defaultExportResp = await _client.SendAsync(
+        // 5. Export diagnostics with default path (Path: null) as an elevated admin caller (writes under DataRoot\diagnostics)
+        //    and verify non-admin callers receive ElevationRequired.
+        var nonAdminCaller = new CallerIdentityInfo(
+            ProcessId: 0,
+            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            IsElevatedAdmin: false);
+        IpcResponse deniedExportResp = await _orchestrator.HandleRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics),
+            nonAdminCaller,
+            ct);
+        Assert.False(deniedExportResp.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, deniedExportResp.ErrorCode);
+
+        var elevatedAdminCaller = new CallerIdentityInfo(
+            ProcessId: Environment.ProcessId,
+            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            IsElevatedAdmin: true);
+        IpcResponse defaultExportResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics),
+            elevatedAdminCaller,
             ct);
         Assert.True(defaultExportResp.Success, defaultExportResp.ErrorMessage);
         Assert.False(string.IsNullOrWhiteSpace(defaultExportResp.DiagnosticBundlePath));
@@ -1847,15 +1863,17 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.Contains("BaseImageCount: 1", environmentText, StringComparison.Ordinal);
         Assert.Contains("TemplateCount: 2", environmentText, StringComparison.Ordinal);
         Assert.Contains("WarmStandby:", environmentText, StringComparison.Ordinal);
-        Assert.NotNull(createdTemplate.ProtectedPasswordBase64);
-        Assert.False(string.IsNullOrWhiteSpace(createdTemplate.ProtectedPasswordBase64));
+        Assert.Null(createdTemplate.ProtectedPasswordBase64);
+        SoftwareTemplateRecord? persistedCreatedTemplate = await _configStore.GetTemplateAsync(createdTemplate.Id, ct);
+        Assert.NotNull(persistedCreatedTemplate);
+        Assert.False(string.IsNullOrWhiteSpace(persistedCreatedTemplate.ProtectedPasswordBase64));
         Assert.DoesNotContain(SeededSecretBlob, environmentText, StringComparison.Ordinal);
-        Assert.DoesNotContain(createdTemplate.ProtectedPasswordBase64, environmentText, StringComparison.Ordinal);
+        Assert.DoesNotContain(persistedCreatedTemplate.ProtectedPasswordBase64, environmentText, StringComparison.Ordinal);
 
         string redactedStateJson = await ReadZipEntryTextAsync(archive, "state-redacted.json", ct);
         Assert.Contains("[REDACTED]", redactedStateJson, StringComparison.Ordinal);
         Assert.DoesNotContain(SeededSecretBlob, redactedStateJson, StringComparison.Ordinal);
-        Assert.DoesNotContain(createdTemplate.ProtectedPasswordBase64, redactedStateJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(persistedCreatedTemplate.ProtectedPasswordBase64, redactedStateJson, StringComparison.Ordinal);
 
         SandvisorStateDocument? deserializedRedactedState = JsonSerializer.Deserialize(
             redactedStateJson,
@@ -3887,7 +3905,6 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.True(File.Exists(v1BackupPath), "Expected state.json.bak-v1 backup before v1 -> v2 migration.");
         Assert.Equal(LegacyV1Json, await File.ReadAllTextAsync(v1BackupPath, ct));
 
-        Assert.Equal(2, migrated.SchemaVersion);
         Assert.Equal(SandvisorConfigStore.CurrentSchemaVersion, migrated.SchemaVersion);
 
         BaseImageRecord legacyBase = Assert.Single(migrated.BaseImages);
@@ -3907,7 +3924,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.False(GuestEnvironmentCompatibility.HasOutdatedTemplatesWithoutCompatible(migrated));
 
         SandvisorStateDocument reloaded = await store.ReloadAsync(ct);
-        Assert.Equal(2, reloaded.SchemaVersion);
+        Assert.Equal(SandvisorConfigStore.CurrentSchemaVersion, reloaded.SchemaVersion);
         Assert.Equal(
             GuestEnvironmentCompatibility.LegacyBaseImageFormatVersion,
             Assert.Single(reloaded.BaseImages).GuestEnvironmentVersion);
@@ -4943,9 +4960,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.True(sealedTemplate.IsSealedReadOnly);
         Assert.Equal(GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion, sealedTemplate.TemplateEnvironmentVersion);
         Assert.Equal(SandvisorConstants.DefaultGuestUsername, sealedTemplate.GuestUsername);
-        Assert.NotNull(sealedTemplate.ProtectedPasswordBase64);
-        Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.ProtectedPasswordBase64));
-        Assert.False(string.IsNullOrWhiteSpace(BaseImageBuilder.UnprotectPassword(sealedTemplate.ProtectedPasswordBase64)));
+        Assert.Null(sealedTemplate.ProtectedPasswordBase64);
         Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.GuestAgentExecutablePath));
         Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.GuestAgentServiceName));
         Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.GuestRailTrackerPipeName));
@@ -4958,7 +4973,13 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.True(File.Exists(sealedTemplate.VhdxPath));
         Assert.True((File.GetAttributes(sealedTemplate.VhdxPath) & FileAttributes.ReadOnly) != 0);
 
-        // 3. CloneTemplate -> verify clone preserves TemplateEnvironmentVersion and all Guest* layout + credentials.
+        SoftwareTemplateRecord? storedSealed = await _configStore.GetTemplateAsync(sealedTemplate.Id, ct);
+        Assert.NotNull(storedSealed);
+        Assert.False(string.IsNullOrWhiteSpace(storedSealed.ProtectedPasswordBase64));
+        Assert.False(string.IsNullOrWhiteSpace(BaseImageBuilder.UnprotectPassword(storedSealed.ProtectedPasswordBase64)));
+
+        // 3. CloneTemplate -> verify clone preserves TemplateEnvironmentVersion and all Guest* layout + credentials on disk
+        //    while redacting ProtectedPasswordBase64 over IPC.
         IpcResponse cloneResp = await _client.SendAsync(
             new IpcRequest(
                 Guid.NewGuid().ToString("N"),
@@ -4973,7 +4994,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.False(clonedTemplate.IsSealedReadOnly);
         Assert.Equal(sealedTemplate.TemplateEnvironmentVersion, clonedTemplate.TemplateEnvironmentVersion);
         Assert.Equal(sealedTemplate.GuestUsername, clonedTemplate.GuestUsername);
-        Assert.Equal(sealedTemplate.ProtectedPasswordBase64, clonedTemplate.ProtectedPasswordBase64);
+        Assert.Null(clonedTemplate.ProtectedPasswordBase64);
         Assert.Equal(sealedTemplate.GuestAgentExecutablePath, clonedTemplate.GuestAgentExecutablePath);
         Assert.Equal(sealedTemplate.GuestAgentServiceName, clonedTemplate.GuestAgentServiceName);
         Assert.Equal(sealedTemplate.GuestRailTrackerPipeName, clonedTemplate.GuestRailTrackerPipeName);
@@ -4984,20 +5005,24 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.Equal(sealedTemplate.GuestWinFspInstallDirectory, clonedTemplate.GuestWinFspInstallDirectory);
         Assert.Equal(sealedTemplate.GuestComputerName, clonedTemplate.GuestComputerName);
 
+        SoftwareTemplateRecord? storedCloned = await _configStore.GetTemplateAsync(clonedTemplate.Id, ct);
+        Assert.NotNull(storedCloned);
+        Assert.Equal(storedSealed.ProtectedPasswordBase64, storedCloned.ProtectedPasswordBase64);
+
         // 4. ExportDiagnostics redacts ProtectedPasswordBase64 on SoftwareTemplateRecord as well as BaseImageRecord
         //    without mutating persisted state.json.
+        string redactedExportPath = Path.Combine(_tempRoot, "template-redacted-diag.zip");
         IpcResponse exportResp = await _client.SendAsync(
-            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics),
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics, Path: redactedExportPath),
             ct);
         Assert.True(exportResp.Success, exportResp.ErrorMessage);
         Assert.NotNull(exportResp.DiagnosticBundlePath);
         Assert.False(string.IsNullOrWhiteSpace(exportResp.DiagnosticBundlePath));
-        Assert.NotNull(sealedTemplate.ProtectedPasswordBase64);
 
         using (ZipArchive archive = ZipFile.OpenRead(exportResp.DiagnosticBundlePath))
         {
             string redactedStateJson = await ReadZipEntryTextAsync(archive, "state-redacted.json", ct);
-            Assert.DoesNotContain(sealedTemplate.ProtectedPasswordBase64, redactedStateJson, StringComparison.Ordinal);
+            Assert.DoesNotContain(storedSealed.ProtectedPasswordBase64, redactedStateJson, StringComparison.Ordinal);
 
             SandvisorStateDocument? redactedState = JsonSerializer.Deserialize(
                 redactedStateJson,
@@ -5010,7 +5035,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
 
         SandvisorStateDocument persistedState = await _configStore.ReloadAsync(ct);
         SoftwareTemplateRecord persistedSealed = Assert.Single(persistedState.Templates, t => t.Id == sealedTemplate.Id);
-        Assert.Equal(sealedTemplate.ProtectedPasswordBase64, persistedSealed.ProtectedPasswordBase64);
+        Assert.Equal(storedSealed.ProtectedPasswordBase64, persistedSealed.ProtectedPasswordBase64);
     }
 
     [Fact]
@@ -5587,6 +5612,21 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         await _orchestrator.InitializeAsync(cancellationToken).ConfigureAwait(false);
         _ipcServer.Start();
         Assert.True(_ipcServer.IsRunning);
+
+        // Grant an admin session lease to the current test host process so admin-tier IPC tests
+        // run deterministically even when dotnet test is executed from a non-elevated shell.
+        var elevatedGrantor = new CallerIdentityInfo(
+            ProcessId: Environment.ProcessId,
+            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            IsElevatedAdmin: true);
+        IpcResponse grantResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.GrantAdminSession,
+                TargetProcessId: Environment.ProcessId),
+            elevatedGrantor,
+            cancellationToken).ConfigureAwait(false);
+        Assert.True(grantResp.Success, grantResp.ErrorMessage);
     }
 
     private async Task DisableWarmStandbyAsync(CancellationToken cancellationToken)

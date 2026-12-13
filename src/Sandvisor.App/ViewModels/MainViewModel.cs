@@ -90,7 +90,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             ShowDialog,
             CloseDialog,
             OpenNewSandboxWizard,
-            OpenSandboxInInspector);
+            OpenSandboxInInspector,
+            RequestAdminViewAsync);
 
         Inspector = new InspectorViewModel(
             _backend,
@@ -138,6 +139,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             CompleteOnboardingAsync,
             () => Settings.ToggleLightDarkTheme(),
             () => IsDarkTheme,
+            ShowToast,
             ShowErrorDialog);
 
         _backend.ConnectionStateChanged += OnBackendConnectionStateChanged;
@@ -762,7 +764,58 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     public partial bool IsBusy { get; set; }
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowAdminViewButton))]
+    public partial bool HasAdminAccess { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowAdminViewButton))]
+    public partial bool HasOtherUsersResources { get; set; }
+
+    public bool ShowAdminViewButton => !HasAdminAccess && HasOtherUsersResources;
+
+    partial void OnHasAdminAccessChanged(bool value)
+    {
+        Sandboxes.ShowAdminViewButton = ShowAdminViewButton;
+    }
+
+    partial void OnHasOtherUsersResourcesChanged(bool value)
+    {
+        Sandboxes.ShowAdminViewButton = ShowAdminViewButton;
+    }
+
     // ---------- Public Operations ----------
+
+    public async Task OnHiddenToTrayAsync()
+    {
+        if (_disposed || !HasAdminAccess)
+        {
+            return;
+        }
+
+        RunOnUiThread(() => HasAdminAccess = false);
+        try
+        {
+            await _backend.RevokeAdminSessionAsync();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Security", "Failed to revoke administrator session on hide to tray.", ex);
+        }
+    }
+
+    [RelayCommand]
+    private async Task RequestAdminViewAsync()
+    {
+        bool granted = await _backend.RequestAdminSessionAsync();
+        if (granted)
+        {
+            await RefreshStateAsync();
+        }
+    }
 
     public async Task RefreshStateAsync(CancellationToken cancellationToken = default)
     {
@@ -770,15 +823,32 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
             cancellationToken);
 
+        bool wasConnected = IsServiceConnected;
         IsServiceConnected = _backend.IsServiceConnected;
         Settings.UpdateServiceConnection(IsServiceConnected);
 
         if (!response.Success)
         {
-            AppDiagnostics.Warning("StateRefresh", $"GetStatus failed: {response.ErrorMessage}");
-            ShowToast(Loc.Instance.CommonError, response.ErrorMessage ?? Loc.Instance.CommonError, isError: true);
+            if (IsServiceConnected || wasConnected)
+            {
+                AppDiagnostics.Warning("StateRefresh", $"GetStatus failed: {response.ErrorMessage}");
+                ShowToast(Loc.Instance.CommonError, response.ErrorMessage ?? Loc.Instance.CommonError, isError: true);
+            }
+
+            if (!IsServiceConnected)
+            {
+                HasAdminAccess = false;
+                HasOtherUsersResources = false;
+                Sandboxes.ShowAdminViewButton = ShowAdminViewButton;
+            }
+
+            NotifySidebarStatusChanged();
             return;
         }
+
+        HasAdminAccess = response.HasAdminAccess;
+        HasOtherUsersResources = response.HasOtherUsersResources;
+        Sandboxes.ShowAdminViewButton = ShowAdminViewButton;
 
         if (response.StandbyStatus is not null)
         {
@@ -1332,7 +1402,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (!_isApplyingHomeSettingsFromState && value is not null)
         {
-            PersistHomePreferencesFromUserEdit();
+            PersistHomePreferencesFromUserEdit(templateEdited: true);
         }
     }
 
@@ -2904,7 +2974,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         return NetworkIsolationMode.InternetOnly;
     }
 
-    private void PersistHomePreferencesFromUserEdit()
+    private void PersistHomePreferencesFromUserEdit(bool templateEdited = false)
     {
         if (_disposed || _isApplyingHomeSettingsFromState)
         {
@@ -2921,7 +2991,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             SelectedTemplateId,
             homeTargetMode,
             homeSelectedSandboxId,
-            persistToBackend: _lastState is not null);
+            persistToBackend: _lastState is not null,
+            templateEdited: templateEdited);
     }
 
     private void SyncHomeSettingsFromState(SandvisorStateDocument state)
@@ -3384,7 +3455,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             profilesById.TryGetValue(running.SandboxId, out SandboxProfile? profile);
             NetworkIsolationMode netMode = profile?.Network?.Mode ?? running.NetworkMode;
-            long? diskSize = FileSizeHelper.TryReadFileSizeBytes(profile?.ActiveVhdxPath);
+            long? diskSize = profile?.FileSizeBytes ?? FileSizeHelper.TryReadFileSizeBytes(profile?.ActiveVhdxPath);
             int trackedWindows = _railController.GetTrackedWindowCount(running.SandboxId);
             int windowCount = Math.Max(running.ActiveWindowCount, trackedWindows);
             bool isOutdated = profile is not null
@@ -3421,7 +3492,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 continue;
             }
 
-            long? diskSize = FileSizeHelper.TryReadFileSizeBytes(profile.ActiveVhdxPath);
+            long? diskSize = profile.FileSizeBytes ?? FileSizeHelper.TryReadFileSizeBytes(profile.ActiveVhdxPath);
             bool isOutdated = GuestEnvironmentCompatibility.IsSandboxOutdated(state, profile);
             desiredHome.Add((
                 profile.Id,

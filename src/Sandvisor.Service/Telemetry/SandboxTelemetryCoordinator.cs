@@ -61,6 +61,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     private readonly ActivityLogStore? _activityLog;
     private readonly ILogger _logger;
     private readonly Func<string, CancellationToken, Task<IOfflineVolumeMount>> _openOfflineVolumeAsync;
+    private readonly Func<CallerIdentityInfo, bool>? _isEffectiveAdmin;
     private readonly Lock _dbMapLock = new();
     private readonly Dictionary<string, SandboxDbSlot> _dbSlots =
         new(StringComparer.OrdinalIgnoreCase);
@@ -77,7 +78,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         VhdxOfflineDiffer? offlineDiffer = null,
         ActivityLogStore? activityLog = null,
         Func<string, CancellationToken, Task<IOfflineVolumeMount>>? openOfflineVolumeAsync = null,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        Func<CallerIdentityInfo, bool>? isEffectiveAdmin = null)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(guestControlClient);
@@ -90,6 +92,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         _activityLog = activityLog;
         _logger = logger ?? NullLogger.Instance;
         _openOfflineVolumeAsync = openOfflineVolumeAsync ?? AttachVhdxReadOnlyAsync;
+        _isEffectiveAdmin = isEffectiveAdmin;
     }
 
     public void SetMaxTelemetryStorageMb(int mb)
@@ -223,8 +226,13 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 session.Name,
                 createIfMissing: true,
                 preOpenGuard: IsSessionStillActive,
-                db => db.PreparePollCursor(session.Name, session.RuntimeVmId, session.LastKnownAgentInstanceId),
-                out long afterGuestSequence))
+                db => db.PreparePollCursor(
+                    session.Name,
+                    session.RuntimeVmId,
+                    session.LastKnownAgentInstanceId,
+                    session.OwnerSid),
+                out long afterGuestSequence,
+                ownerSid: session.OwnerSid))
             {
                 return;
             }
@@ -246,10 +254,12 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                             session.Name,
                             batch,
                             session.RuntimeVmId,
-                            Volatile.Read(ref _maxStorageBytes));
+                            Volatile.Read(ref _maxStorageBytes),
+                            session.OwnerSid);
                         return true;
                     },
-                    out _);
+                    out _,
+                    ownerSid: session.OwnerSid);
             }
         }
         finally
@@ -262,7 +272,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         string sandboxId,
         string sandboxName,
         GuestTelemetryBatch batch,
-        Guid? runtimeVmId = null)
+        Guid? runtimeVmId = null,
+        string? ownerSid = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
         ArgumentNullException.ThrowIfNull(batch);
@@ -275,10 +286,16 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             preOpenGuard: null,
             db =>
             {
-                db.MergeGuestBatch(sandboxName, batch, runtimeVmId, Volatile.Read(ref _maxStorageBytes));
+                db.MergeGuestBatch(
+                    sandboxName,
+                    batch,
+                    runtimeVmId,
+                    Volatile.Read(ref _maxStorageBytes),
+                    ownerSid);
                 return true;
             },
-            out _);
+            out _,
+            ownerSid: ownerSid);
 
         ObjectDisposedException.ThrowIf(!merged && Volatile.Read(ref _disposed) != 0, this);
     }
@@ -287,7 +304,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         string sandboxId,
         string sandboxName,
         OfflineDiffResult diff,
-        DateTimeOffset? scannedAtUtc = null)
+        DateTimeOffset? scannedAtUtc = null,
+        string? ownerSid = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
         ArgumentNullException.ThrowIfNull(diff);
@@ -300,10 +318,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             preOpenGuard: null,
             db =>
             {
-                db.MergeOfflineArtifacts(sandboxName, diff, scannedAtUtc);
+                db.MergeOfflineArtifacts(sandboxName, diff, scannedAtUtc, ownerSid);
                 return true;
             },
-            out _);
+            out _,
+            ownerSid: ownerSid);
 
         ObjectDisposedException.ThrowIf(!merged && Volatile.Read(ref _disposed) != 0, this);
     }
@@ -324,19 +343,42 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         }
 
         string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
         bool isRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
             && runningSession is not null;
+        SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
 
         if (isRunning)
         {
-            HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession!);
-            if (runningSession!.IsTelemetryEnabled)
+            if (!IsAuthorizedForSession(caller, runningSession!))
             {
-                await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
+                return ElevationRequiredResponse(requestId);
+            }
+        }
+        else if (profile is not null)
+        {
+            if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
+            {
+                return ElevationRequiredResponse(requestId);
+            }
+        }
+        else if (TryGetDatabaseOwnerSid(trimmedId, out string? dbOwnerSid))
+        {
+            if (!IsAuthorizedForSandbox(caller, dbOwnerSid))
+            {
+                return ElevationRequiredResponse(requestId);
             }
         }
 
-        SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+        if (isRunning && runningSession!.IsTelemetryEnabled)
+        {
+            await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
+        }
+
         bool canOfflineScan = !isRunning
             && !string.IsNullOrWhiteSpace(profile?.ActiveVhdxPath)
             && File.Exists(profile.ActiveVhdxPath);
@@ -359,7 +401,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 canOfflineScan,
                 afterSequence,
                 agentHealth),
-            out SandboxTelemetrySnapshot snapshot);
+            out SandboxTelemetrySnapshot snapshot,
+            ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
 
         if (!isRunning && profile is null && !hasDb)
         {
@@ -411,19 +454,42 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         }
 
         string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
         bool isRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
             && runningSession is not null;
+        SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
 
         if (isRunning)
         {
-            HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession!);
-            if (runningSession!.IsTelemetryEnabled)
+            if (!IsAuthorizedForSession(caller, runningSession!))
             {
-                await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
+                return ElevationRequiredResponse(requestId);
+            }
+        }
+        else if (profile is not null)
+        {
+            if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
+            {
+                return ElevationRequiredResponse(requestId);
+            }
+        }
+        else if (TryGetDatabaseOwnerSid(trimmedId, out string? dbOwnerSid))
+        {
+            if (!IsAuthorizedForSandbox(caller, dbOwnerSid))
+            {
+                return ElevationRequiredResponse(requestId);
             }
         }
 
-        SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+        if (isRunning && runningSession!.IsTelemetryEnabled)
+        {
+            await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
+        }
+
         bool canOfflineScan = !isRunning
             && !string.IsNullOrWhiteSpace(profile?.ActiveVhdxPath)
             && File.Exists(profile.ActiveVhdxPath);
@@ -445,7 +511,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 isMonitoringEnabled,
                 canOfflineScan,
                 agentHealth),
-            out TelemetrySummaryResponse summary);
+            out TelemetrySummaryResponse summary,
+            ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
 
         if (!isRunning && profile is null && !hasDb)
         {
@@ -501,19 +568,42 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         }
 
         string trimmedId = queryRequest.SandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
         bool isRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
             && runningSession is not null;
+        SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
 
         if (isRunning)
         {
-            HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession!);
-            if (runningSession!.IsTelemetryEnabled)
+            if (!IsAuthorizedForSession(caller, runningSession!))
             {
-                await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
+                return ElevationRequiredResponse(requestId);
+            }
+        }
+        else if (profile is not null)
+        {
+            if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
+            {
+                return ElevationRequiredResponse(requestId);
+            }
+        }
+        else if (TryGetDatabaseOwnerSid(trimmedId, out string? dbOwnerSid))
+        {
+            if (!IsAuthorizedForSandbox(caller, dbOwnerSid))
+            {
+                return ElevationRequiredResponse(requestId);
             }
         }
 
-        SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+        if (isRunning && runningSession!.IsTelemetryEnabled)
+        {
+            await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
+        }
+
         long queryStartedAt = Stopwatch.GetTimestamp();
         bool hasDb = TryExecuteWithDatabase(
             trimmedId,
@@ -521,7 +611,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             createIfMissing: false,
             preOpenGuard: null,
             db => db.QueryPage(queryRequest),
-            out TelemetryPageResponse pageResponse);
+            out TelemetryPageResponse pageResponse,
+            ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
         if (hasDb && _logger.IsEnabled(LogLevel.Debug))
         {
             double elapsedMs = Stopwatch.GetElapsedTime(queryStartedAt).TotalMilliseconds;
@@ -570,6 +661,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     public async Task<IpcResponse> HandleRunOfflineDiskScanAsync(
         string requestId,
         string? sandboxId,
+        CallerIdentityInfo? caller,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(sandboxId))
@@ -581,6 +673,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         }
 
         string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
         SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedId);
         await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -588,6 +685,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             if (_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
                 && runningSession is not null)
             {
+                if (caller is not null && !IsAuthorizedForSession(caller, runningSession))
+                {
+                    return ElevationRequiredResponse(requestId);
+                }
+
                 return new IpcResponse(
                     requestId,
                     Success: false,
@@ -604,7 +706,14 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
             }
 
-            if (string.IsNullOrWhiteSpace(profile.ActiveVhdxPath) || !File.Exists(profile.ActiveVhdxPath))
+            if (caller is not null && !IsAuthorizedForSandbox(caller, profile.OwnerSid))
+            {
+                return ElevationRequiredResponse(requestId);
+            }
+
+            if (string.IsNullOrWhiteSpace(profile.ActiveVhdxPath)
+                || !ResourceIdValidator.IsPathWithinDirectory(profile.ActiveVhdxPath, _configStore.DataRootPath)
+                || !File.Exists(profile.ActiveVhdxPath))
             {
                 return new IpcResponse(
                     requestId,
@@ -613,6 +722,16 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             }
 
             SoftwareTemplateRecord? template = FindTemplate(stateDoc, profile.TemplateId);
+            if (template is not null
+                && !string.IsNullOrWhiteSpace(template.VhdxPath)
+                && !ResourceIdValidator.IsPathWithinDirectory(template.VhdxPath, _configStore.DataRootPath))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateDiskMissing", template.VhdxPath));
+            }
+
             BaseImageRecord? baseImage = template is not null
                 ? FindBaseImage(stateDoc, template.BaseImageId)
                 : null;
@@ -626,7 +745,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 exclusionPrefixes,
                 cancellationToken).ConfigureAwait(false);
 
-            MergeOfflineArtifacts(profile.Id, profile.Name, diff);
+            MergeOfflineArtifacts(profile.Id, profile.Name, diff, ownerSid: profile.OwnerSid);
             LogOfflineDiskScanCompleted(_logger, profile.Id, profile.ActiveVhdxPath, diff.Files.Count);
 
             bool isMonitoringEnabled = profile.EnableBehaviorMonitoring ?? stateDoc.Settings.EnableBehaviorMonitoring;
@@ -647,7 +766,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         isRunning: false,
                         isMonitoringEnabled: isMonitoringEnabled,
                         canOfflineScan: true)),
-                out (SandboxTelemetrySnapshot Snapshot, TelemetrySummaryResponse Summary) postScan);
+                out (SandboxTelemetrySnapshot Snapshot, TelemetrySummaryResponse Summary) postScan,
+                ownerSid: profile.OwnerSid);
 
             SandboxTelemetrySnapshot snapshot = hasDb
                 ? postScan.Snapshot
@@ -703,7 +823,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 titleArgs: [profile.Name],
                 diagnosticTrace: string.Create(
                     CultureInfo.InvariantCulture,
-                    $"sandboxId={profile.Id}\nvhdx={profile.ActiveVhdxPath}\nfileArtifacts={diff.Files.Count}"));
+                    $"sandboxId={profile.Id}\nvhdx={profile.ActiveVhdxPath}\nfileArtifacts={diff.Files.Count}"),
+                ownerSid: profile.OwnerSid);
 
             return new IpcResponse(
                 RequestId: requestId,
@@ -732,17 +853,27 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         }
 
         string trimmedId = extractRequest.SandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
         SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedId);
         await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             bool isRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
                 && runningSession is not null;
+            SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
 
-            if (isRunning)
+            if (runningSession is not null)
             {
-                HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession!);
-                if (runningSession!.AgentHealth == GuestAgentHealth.Unresponsive)
+                if (!IsAuthorizedForSession(caller, runningSession))
+                {
+                    return ElevationRequiredResponse(requestId);
+                }
+
+                if (runningSession.AgentHealth == GuestAgentHealth.Unresponsive)
                 {
                     return new IpcResponse(
                         requestId,
@@ -750,8 +881,21 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         ErrorMessage: SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", runningSession.Name));
                 }
             }
+            else if (profile is not null)
+            {
+                if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
+                {
+                    return ElevationRequiredResponse(requestId);
+                }
+            }
+            else if (TryGetDatabaseOwnerSid(trimmedId, out string? dbOwnerSid))
+            {
+                if (!IsAuthorizedForSandbox(caller, dbOwnerSid))
+                {
+                    return ElevationRequiredResponse(requestId);
+                }
+            }
 
-            SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
             string? knownName = runningSession?.Name ?? profile?.Name;
             bool hasDb = TryExecuteWithDatabase(
                 trimmedId,
@@ -761,7 +905,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 db => (
                     SandboxName: db.SandboxName,
                     Paths: ResolveArtifactGuestPaths(extractRequest.GuestPaths, db)),
-                out (string SandboxName, List<string> Paths) dbArtifactInfo);
+                out (string SandboxName, List<string> Paths) dbArtifactInfo,
+                ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
 
             if (!isRunning && profile is null && !hasDb)
             {
@@ -786,13 +931,26 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoExtractableArtifacts"));
             }
 
-            string outputZipPath = ResolveArtifactZipOutputPath(
-                _configStore.DataRootPath,
-                sandboxName,
-                extractRequest.OutputZipPath);
+            string outputZipPath;
+            bool writeAsCaller;
+            try
+            {
+                (outputZipPath, writeAsCaller) = ResolveArtifactZipOutputPath(
+                    _configStore.DataRootPath,
+                    sandboxName,
+                    extractRequest.OutputZipPath,
+                    caller);
+            }
+            catch (Exception ex) when (ex is ArgumentException or UnauthorizedAccessException)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: ex.Message,
+                    ErrorCode: IpcErrorCodes.AccessDenied);
+            }
 
-            string stagingDir = Path.Combine(Path.GetTempPath(), $"sandvisor-artifacts-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(stagingDir);
+            string stagingDir = DirectoryAclHelper.CreateSecureAdminTempDirectory("sandvisor-artifacts");
 
             List<StagedArtifact> stagedArtifacts = [];
             List<string> skippedEntries = [];
@@ -838,7 +996,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 else
                 {
                     string activeVhdxPath = profile?.ActiveVhdxPath ?? string.Empty;
-                    if (string.IsNullOrWhiteSpace(activeVhdxPath))
+                    if (string.IsNullOrWhiteSpace(activeVhdxPath)
+                        || !ResourceIdValidator.IsPathWithinDirectory(activeVhdxPath, _configStore.DataRootPath))
                     {
                         return new IpcResponse(
                             requestId,
@@ -911,13 +1070,61 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoExtractableArtifacts"));
                 }
 
+                string stagedZipPath = Path.Combine(stagingDir, "artifacts.zip");
                 await PackageArtifactsZipAsync(
-                    outputZipPath,
+                    stagedZipPath,
                     trimmedId,
                     sandboxName,
                     stagedArtifacts,
                     skippedEntries,
                     cancellationToken).ConfigureAwait(false);
+
+                try
+                {
+                    if (writeAsCaller)
+                    {
+                        await using FileStream destinationStream = PipeSecurityHelper.OpenFileStreamAsCaller(
+                            caller,
+                            outputZipPath,
+                            FileMode.Create,
+                            FileAccess.Write,
+                            FileShare.None,
+                            bufferSize: CopyBufferSizeBytes,
+                            options: FileOptions.Asynchronous,
+                            createParentDirectory: true);
+
+                        await using var stagedReadStream = new FileStream(
+                            stagedZipPath,
+                            FileMode.Open,
+                            FileAccess.Read,
+                            FileShare.Read,
+                            bufferSize: CopyBufferSizeBytes,
+                            FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+                        await stagedReadStream
+                            .CopyToAsync(destinationStream, CopyBufferSizeBytes, cancellationToken)
+                            .ConfigureAwait(false);
+                        await destinationStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        string? parentDir = Path.GetDirectoryName(outputZipPath);
+                        if (!string.IsNullOrWhiteSpace(parentDir))
+                        {
+                            Directory.CreateDirectory(parentDir);
+                        }
+
+                        File.Move(stagedZipPath, outputZipPath, overwrite: true);
+                    }
+                }
+                catch (Exception ex) when (ex is ArgumentException or UnauthorizedAccessException)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: ex.Message,
+                        ErrorCode: IpcErrorCodes.AccessDenied);
+                }
             }
             finally
             {
@@ -934,7 +1141,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 titleArgs: [sandboxName],
                 diagnosticTrace: string.Create(
                     CultureInfo.InvariantCulture,
-                    $"sandboxId={trimmedId}\nzipPath={outputZipPath}\nartifactCount={stagedArtifacts.Count}\nskippedCount={skippedEntries.Count}"));
+                    $"sandboxId={trimmedId}\nzipPath={outputZipPath}\nartifactCount={stagedArtifacts.Count}\nskippedCount={skippedEntries.Count}"),
+                ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
 
             LogArtifactsExtracted(_logger, trimmedId, stagedArtifacts.Count, skippedEntries.Count, outputZipPath);
             return new IpcResponse(
@@ -965,6 +1173,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         }
 
         string trimmedId = dumpRequest.SandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
         if (!_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
             || runningSession is null)
         {
@@ -974,7 +1187,10 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", trimmedId));
         }
 
-        HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession);
+        if (!IsAuthorizedForSession(caller, runningSession))
+        {
+            return ElevationRequiredResponse(requestId);
+        }
 
         if (runningSession.AgentHealth == GuestAgentHealth.Unresponsive)
         {
@@ -984,24 +1200,95 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 ErrorMessage: SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", runningSession.Name));
         }
 
-        string outputPath = ResolveMemoryDumpOutputPath(
-            _configStore.DataRootPath,
-            runningSession.Name,
-            dumpRequest.ProcessId,
-            dumpRequest.OutputFilePath);
+        string outputPath;
+        bool writeAsCaller;
+        try
+        {
+            (outputPath, writeAsCaller) = ResolveMemoryDumpOutputPath(
+                _configStore.DataRootPath,
+                runningSession.Name,
+                dumpRequest.ProcessId,
+                dumpRequest.OutputFilePath,
+                caller);
+        }
+        catch (Exception ex) when (ex is ArgumentException or UnauthorizedAccessException)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: ex.Message,
+                ErrorCode: IpcErrorCodes.AccessDenied);
+        }
 
-        string guestDumpPath = await _guestControlClient
-            .DumpProcessMemoryAsync(runningSession.RuntimeVmId, dumpRequest.ProcessId, cancellationToken)
-            .ConfigureAwait(false);
+        string guestDumpPath;
+        if (writeAsCaller)
+        {
+            FileStream destinationStream;
+            try
+            {
+                destinationStream = PipeSecurityHelper.OpenFileStreamAsCaller(
+                    caller,
+                    outputPath,
+                    FileMode.Create,
+                    FileAccess.Write,
+                    FileShare.None,
+                    bufferSize: CopyBufferSizeBytes,
+                    options: FileOptions.Asynchronous,
+                    createParentDirectory: true);
+            }
+            catch (Exception ex) when (ex is ArgumentException or UnauthorizedAccessException)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: ex.Message,
+                    ErrorCode: IpcErrorCodes.AccessDenied);
+            }
 
-        await _guestControlClient
-            .ReadFileAsync(
-                runningSession.RuntimeVmId,
-                guestDumpPath,
-                outputPath,
-                deleteAfterRead: true,
-                cancellationToken: cancellationToken)
-            .ConfigureAwait(false);
+            bool dumpCompleted = false;
+            try
+            {
+                await using (destinationStream.ConfigureAwait(false))
+                {
+                    guestDumpPath = await _guestControlClient
+                        .DumpProcessMemoryAsync(runningSession.RuntimeVmId, dumpRequest.ProcessId, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    await _guestControlClient
+                        .ReadFileToStreamAsync(
+                            runningSession.RuntimeVmId,
+                            guestDumpPath,
+                            destinationStream,
+                            deleteAfterRead: true,
+                            cancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+
+                    dumpCompleted = true;
+                }
+            }
+            finally
+            {
+                if (!dumpCompleted)
+                {
+                    TryDeleteCallerFileBestEffort(caller, outputPath);
+                }
+            }
+        }
+        else
+        {
+            guestDumpPath = await _guestControlClient
+                .DumpProcessMemoryAsync(runningSession.RuntimeVmId, dumpRequest.ProcessId, cancellationToken)
+                .ConfigureAwait(false);
+
+            await _guestControlClient
+                .ReadFileAsync(
+                    runningSession.RuntimeVmId,
+                    guestDumpPath,
+                    outputPath,
+                    deleteAfterRead: true,
+                    cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         string pidText = dumpRequest.ProcessId.ToString(CultureInfo.InvariantCulture);
         _activityLog?.Record(
@@ -1014,7 +1301,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             titleArgs: [pidText],
             diagnosticTrace: string.Create(
                 CultureInfo.InvariantCulture,
-                $"sandboxId={trimmedId}\npid={dumpRequest.ProcessId}\nguestDumpPath={guestDumpPath}\nhostDumpPath={outputPath}\nsize={HostEnvironmentService.FormatFileSizeForTrace(outputPath)}"));
+                $"sandboxId={trimmedId}\npid={dumpRequest.ProcessId}\nguestDumpPath={guestDumpPath}\nhostDumpPath={outputPath}\nsize={HostEnvironmentService.FormatFileSizeForTrace(outputPath)}"),
+            ownerSid: runningSession.OwnerSid);
 
         LogMemoryDumpExtracted(_logger, trimmedId, dumpRequest.ProcessId, outputPath);
         return new IpcResponse(
@@ -1060,7 +1348,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         bool createIfMissing,
         Func<bool>? preOpenGuard,
         Func<SandboxTelemetryDatabase, T> action,
-        out T result)
+        out T result,
+        string? ownerSid = null)
     {
         string trimmedId = sandboxId.Trim();
         while (true)
@@ -1117,7 +1406,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         return false;
                     }
 
-                    slot.Database = OpenOrRecoverDatabaseLocked(trimmedId, fallbackName ?? trimmedId, dbPath);
+                    slot.Database = OpenOrRecoverDatabaseLocked(trimmedId, fallbackName ?? trimmedId, dbPath, ownerSid);
                 }
 
                 try
@@ -1128,11 +1417,12 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 catch (SqliteException ex)
                 {
                     string dbPath = slot.Database.DbPath;
+                    string? knownOwnerSid = !string.IsNullOrWhiteSpace(ownerSid) ? ownerSid : slot.Database.OwnerSid;
                     slot.Database.Dispose();
                     slot.Database = null;
 
                     string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
-                    RecordTelemetryDatabaseQuarantined(trimmedId, fallbackName ?? trimmedId, dbPath, quarantinedPath, ex);
+                    RecordTelemetryDatabaseQuarantined(trimmedId, fallbackName ?? trimmedId, dbPath, quarantinedPath, ex, knownOwnerSid);
 
                     slot.Database = new SandboxTelemetryDatabase(trimmedId, fallbackName ?? trimmedId, dbPath, _logger);
                     result = action(slot.Database);
@@ -1145,7 +1435,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     private SandboxTelemetryDatabase OpenOrRecoverDatabaseLocked(
         string sandboxId,
         string sandboxName,
-        string dbPath)
+        string dbPath,
+        string? ownerSid)
     {
         try
         {
@@ -1154,7 +1445,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         catch (SqliteException ex)
         {
             string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
-            RecordTelemetryDatabaseQuarantined(sandboxId, sandboxName, dbPath, quarantinedPath, ex);
+            RecordTelemetryDatabaseQuarantined(sandboxId, sandboxName, dbPath, quarantinedPath, ex, ownerSid);
             return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger);
         }
     }
@@ -1164,8 +1455,19 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         string sandboxName,
         string dbPath,
         string quarantinedPath,
-        SqliteException exception)
+        SqliteException exception,
+        string? ownerSid)
     {
+        const string BuiltinAdministratorsSidValue = "S-1-5-32-544";
+
+        string effectiveOwnerSid = !string.IsNullOrWhiteSpace(ownerSid)
+            ? ownerSid.Trim()
+            : (_runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? running)
+                && running is not null
+                && !string.IsNullOrWhiteSpace(running.OwnerSid)
+                    ? running.OwnerSid
+                    : BuiltinAdministratorsSidValue);
+
         LogTelemetryDatabaseQuarantined(_logger, sandboxId, dbPath, quarantinedPath, exception.SqliteErrorCode, exception);
         _activityLog?.Record(
             ActivityCategory.System,
@@ -1175,7 +1477,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             sandboxId,
             diagnosticTrace: string.Create(
                 CultureInfo.InvariantCulture,
-                $"sandboxId={sandboxId}\ndbPath={dbPath}\nquarantinedPath={quarantinedPath}\nsqliteErrorCode={exception.SqliteErrorCode}\nerror={exception.Message}"));
+                $"sandboxId={sandboxId}\ndbPath={dbPath}\nquarantinedPath={quarantinedPath}\nsqliteErrorCode={exception.SqliteErrorCode}\nerror={exception.Message}"),
+            ownerSid: effectiveOwnerSid);
     }
 
     private void RetireEmptySlotLocked(string trimmedId, SandboxDbSlot slot)
@@ -1446,10 +1749,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         return new ReadOnlyVhdxVolumeAdapter(mount);
     }
 
-    private static string ResolveArtifactZipOutputPath(
+    private static (string OutputPath, bool WriteAsCaller) ResolveArtifactZipOutputPath(
         string dataRootPath,
         string sandboxName,
-        string? requestedPath)
+        string? requestedPath,
+        CallerIdentityInfo caller)
     {
         string safeName = SanitizeFileName(sandboxName);
         string defaultFileName = string.Create(
@@ -1458,36 +1762,49 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
         if (string.IsNullOrWhiteSpace(requestedPath))
         {
-            return Path.Combine(dataRootPath, ArtifactsDirectoryName, defaultFileName);
+            if (caller.IsElevatedAdmin)
+            {
+                return (Path.Combine(dataRootPath, ArtifactsDirectoryName, defaultFileName), WriteAsCaller: false);
+            }
+
+            string callerDir = HostEnvironmentService.ResolveCallerDefaultExportDirectory(caller);
+            return (Path.Combine(callerDir, defaultFileName), WriteAsCaller: true);
         }
 
         string cleaned = requestedPath.Trim().Trim('"');
         if (string.IsNullOrWhiteSpace(cleaned))
         {
-            return Path.Combine(dataRootPath, ArtifactsDirectoryName, defaultFileName);
+            if (caller.IsElevatedAdmin)
+            {
+                return (Path.Combine(dataRootPath, ArtifactsDirectoryName, defaultFileName), WriteAsCaller: false);
+            }
+
+            string callerDir = HostEnvironmentService.ResolveCallerDefaultExportDirectory(caller);
+            return (Path.Combine(callerDir, defaultFileName), WriteAsCaller: true);
         }
 
-        string fullPath = Path.GetFullPath(cleaned);
+        string fullPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(cleaned);
         bool endsWithSeparator = cleaned.EndsWith(Path.DirectorySeparatorChar)
             || cleaned.EndsWith(Path.AltDirectorySeparatorChar);
         bool lacksZipExtension = !string.Equals(
             Path.GetExtension(fullPath),
             ".zip",
             StringComparison.OrdinalIgnoreCase);
+        bool isExistingDirectory = PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(fullPath));
 
-        if (Directory.Exists(fullPath) || endsWithSeparator || lacksZipExtension)
-        {
-            return Path.Combine(fullPath, defaultFileName);
-        }
+        string resolvedPath = isExistingDirectory || endsWithSeparator || lacksZipExtension
+            ? Path.Combine(fullPath, defaultFileName)
+            : fullPath;
 
-        return fullPath;
+        return (resolvedPath, WriteAsCaller: true);
     }
 
-    private static string ResolveMemoryDumpOutputPath(
+    private static (string OutputPath, bool WriteAsCaller) ResolveMemoryDumpOutputPath(
         string dataRootPath,
         string sandboxName,
         int processId,
-        string? requestedPath)
+        string? requestedPath,
+        CallerIdentityInfo caller)
     {
         string safeName = SanitizeFileName(sandboxName);
         string defaultFileName = string.Create(
@@ -1496,29 +1813,122 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
         if (string.IsNullOrWhiteSpace(requestedPath))
         {
-            return Path.Combine(dataRootPath, DumpsDirectoryName, defaultFileName);
+            if (caller.IsElevatedAdmin)
+            {
+                return (Path.Combine(dataRootPath, DumpsDirectoryName, defaultFileName), WriteAsCaller: false);
+            }
+
+            string callerDir = HostEnvironmentService.ResolveCallerDefaultExportDirectory(caller);
+            return (Path.Combine(callerDir, defaultFileName), WriteAsCaller: true);
         }
 
         string cleaned = requestedPath.Trim().Trim('"');
         if (string.IsNullOrWhiteSpace(cleaned))
         {
-            return Path.Combine(dataRootPath, DumpsDirectoryName, defaultFileName);
+            if (caller.IsElevatedAdmin)
+            {
+                return (Path.Combine(dataRootPath, DumpsDirectoryName, defaultFileName), WriteAsCaller: false);
+            }
+
+            string callerDir = HostEnvironmentService.ResolveCallerDefaultExportDirectory(caller);
+            return (Path.Combine(callerDir, defaultFileName), WriteAsCaller: true);
         }
 
-        string fullPath = Path.GetFullPath(cleaned);
+        string fullPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(cleaned);
         bool endsWithSeparator = cleaned.EndsWith(Path.DirectorySeparatorChar)
             || cleaned.EndsWith(Path.AltDirectorySeparatorChar);
         bool lacksDumpExtension = !string.Equals(
             Path.GetExtension(fullPath),
             ".dmp",
             StringComparison.OrdinalIgnoreCase);
+        bool isExistingDirectory = PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(fullPath));
 
-        if (Directory.Exists(fullPath) || endsWithSeparator || lacksDumpExtension)
+        string resolvedPath = isExistingDirectory || endsWithSeparator || lacksDumpExtension
+            ? Path.Combine(fullPath, defaultFileName)
+            : fullPath;
+
+        return (resolvedPath, WriteAsCaller: true);
+    }
+
+    private static void TryDeleteCallerFileBestEffort(CallerIdentityInfo caller, string filePath)
+    {
+        try
         {
-            return Path.Combine(fullPath, defaultFileName);
+            PipeSecurityHelper.RunAsCaller(caller, () =>
+            {
+                if (File.Exists(filePath))
+                {
+                    File.Delete(filePath);
+                }
+            });
+        }
+        catch (IOException)
+        {
+            // Best-effort cleanup.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort cleanup.
+        }
+    }
+
+    private bool CheckIsAdmin(CallerIdentityInfo caller)
+    {
+        return caller.IsElevatedAdmin || (_isEffectiveAdmin is not null && _isEffectiveAdmin(caller));
+    }
+
+    private bool IsAuthorizedForSandbox(CallerIdentityInfo caller, string? ownerSid)
+    {
+        if (CheckIsAdmin(caller))
+        {
+            return true;
         }
 
-        return fullPath;
+        if (_isEffectiveAdmin is null && string.IsNullOrWhiteSpace(ownerSid))
+        {
+            return true;
+        }
+
+        return HostEnvironmentService.IsOwnedByCaller(ownerSid, caller.Sid);
+    }
+
+    private bool IsAuthorizedForSession(CallerIdentityInfo caller, ActiveSandboxSession session)
+    {
+        if (session.IsTemplateMaintenance)
+        {
+            return CheckIsAdmin(caller);
+        }
+
+        return IsAuthorizedForSandbox(caller, session.OwnerSid);
+    }
+
+    private bool TryGetDatabaseOwnerSid(string sandboxId, out string? ownerSid)
+    {
+        return TryExecuteWithDatabase(
+            sandboxId,
+            fallbackName: null,
+            createIfMissing: false,
+            preOpenGuard: null,
+            db => db.OwnerSid,
+            out ownerSid);
+    }
+
+    private static IpcResponse ElevationRequiredResponse(string requestId)
+    {
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: false,
+            ErrorMessage: SandvisorLocalizer.Get("ServiceErr.ElevationRequired"),
+            ErrorCode: IpcErrorCodes.ElevationRequired);
+    }
+
+    private static IpcResponse InvalidResourceIdResponse(string requestId, string id)
+    {
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: false,
+            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.InvalidResourceId", id),
+            ErrorCode: IpcErrorCodes.AccessDenied);
     }
 
     private static string SanitizeFileName(string rawName)

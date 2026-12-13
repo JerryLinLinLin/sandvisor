@@ -27,6 +27,7 @@ internal sealed partial class SandboxStorageCoordinator
     private readonly TemplateProvisioningService _templateProvisioningService;
     private readonly ActivityLogStore? _activityLog;
     private readonly ILogger _logger;
+    private readonly Func<CallerIdentityInfo, bool>? _isEffectiveAdmin;
     private Action<string>? _deleteSandboxTelemetry;
 
     public SandboxStorageCoordinator(
@@ -39,7 +40,8 @@ internal sealed partial class SandboxStorageCoordinator
         SandboxRuntimeCoordinator runtime,
         TemplateProvisioningService templateProvisioningService,
         ActivityLogStore? activityLog = null,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        Func<CallerIdentityInfo, bool>? isEffectiveAdmin = null)
     {
         _configStore = configStore;
         _vhdxManager = vhdxManager;
@@ -51,6 +53,7 @@ internal sealed partial class SandboxStorageCoordinator
         _templateProvisioningService = templateProvisioningService;
         _activityLog = activityLog;
         _logger = logger ?? NullLogger.Instance;
+        _isEffectiveAdmin = isEffectiveAdmin;
     }
 
     public void AttachTelemetryCleanup(Action<string> deleteSandboxTelemetry)
@@ -73,6 +76,11 @@ internal sealed partial class SandboxStorageCoordinator
         }
 
         string trimmedBaseImageId = baseImageId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedBaseImageId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedBaseImageId);
+        }
+
         using IDisposable? deletionGuard = _templateProvisioningService.TryAcquireBaseImageDeletionGuard(trimmedBaseImageId);
         if (deletionGuard is null)
         {
@@ -119,7 +127,7 @@ internal sealed partial class SandboxStorageCoordinator
                         string.Join(", ", dependentNames)));
             }
 
-            if (!string.IsNullOrWhiteSpace(initialBaseImage.VhdxPath) && File.Exists(initialBaseImage.VhdxPath))
+            if (IsManagedPath(initialBaseImage.VhdxPath) && File.Exists(initialBaseImage.VhdxPath))
             {
                 _vhdxManager.DeleteEphemeralDisk(initialBaseImage.VhdxPath);
             }
@@ -224,7 +232,7 @@ internal sealed partial class SandboxStorageCoordinator
             for (int i = 0; i < dependentTemplates.Count; i++)
             {
                 SoftwareTemplateRecord dependentTemplate = dependentTemplates[i];
-                if (!string.IsNullOrWhiteSpace(dependentTemplate.VhdxPath) && File.Exists(dependentTemplate.VhdxPath))
+                if (IsManagedPath(dependentTemplate.VhdxPath) && File.Exists(dependentTemplate.VhdxPath))
                 {
                     await _runtime
                         .WaitForExclusiveVhdxAccessAsync(dependentTemplate.VhdxPath, dependentTemplate.Name, cancellationToken)
@@ -232,7 +240,7 @@ internal sealed partial class SandboxStorageCoordinator
                     _vhdxManager.DeleteEphemeralDisk(dependentTemplate.VhdxPath);
                 }
 
-                if (!string.IsNullOrWhiteSpace(dependentTemplate.VhdxPath))
+                if (IsManagedPath(dependentTemplate.VhdxPath))
                 {
                     HostEnvironmentService.TryDeleteFileBestEffort(
                         Path.ChangeExtension(dependentTemplate.VhdxPath, ".vmgs"),
@@ -242,7 +250,7 @@ internal sealed partial class SandboxStorageCoordinator
                 await _configStore.DeleteTemplateAsync(dependentTemplate.Id, cancellationToken).ConfigureAwait(false);
             }
 
-            if (!string.IsNullOrWhiteSpace(baseImage.VhdxPath) && File.Exists(baseImage.VhdxPath))
+            if (IsManagedPath(baseImage.VhdxPath) && File.Exists(baseImage.VhdxPath))
             {
                 await _runtime
                     .WaitForExclusiveVhdxAccessAsync(baseImage.VhdxPath, baseImage.Name, cancellationToken)
@@ -282,6 +290,11 @@ internal sealed partial class SandboxStorageCoordinator
         }
 
         string trimmedSourceId = sourceTemplateId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedSourceId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedSourceId);
+        }
+
         SemaphoreSlim templateLock = _runtime.GetTemplateLock(trimmedSourceId);
         await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -321,7 +334,7 @@ internal sealed partial class SandboxStorageCoordinator
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFinalized", sourceTemplate.Name));
             }
 
-            if (string.IsNullOrWhiteSpace(sourceTemplate.VhdxPath) || !File.Exists(sourceTemplate.VhdxPath))
+            if (!IsManagedPath(sourceTemplate.VhdxPath) || !File.Exists(sourceTemplate.VhdxPath))
             {
                 return new IpcResponse(
                     requestId,
@@ -421,6 +434,11 @@ internal sealed partial class SandboxStorageCoordinator
         }
 
         string trimmedTemplateId = templateId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedTemplateId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedTemplateId);
+        }
+
         SemaphoreSlim templateLock = _runtime.GetTemplateLock(trimmedTemplateId);
         string maintenanceSandboxId = SandboxRuntimeCoordinator.GetMaintenanceSandboxId(trimmedTemplateId);
         SemaphoreSlim maintenanceLock = _runtime.GetSandboxLock(maintenanceSandboxId);
@@ -464,7 +482,7 @@ internal sealed partial class SandboxStorageCoordinator
                     stoppedMaintenance = true;
                 }
 
-                if (!File.Exists(template.VhdxPath))
+                if (!IsManagedPath(template.VhdxPath) || !File.Exists(template.VhdxPath))
                 {
                     return new IpcResponse(
                         requestId,
@@ -541,6 +559,11 @@ internal sealed partial class SandboxStorageCoordinator
         }
 
         string trimmedTemplateId = templateId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedTemplateId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedTemplateId);
+        }
+
         SemaphoreSlim templateLock = _runtime.GetTemplateLock(trimmedTemplateId);
         string maintenanceSandboxId = SandboxRuntimeCoordinator.GetMaintenanceSandboxId(trimmedTemplateId);
         SemaphoreSlim maintenanceLock = _runtime.GetSandboxLock(maintenanceSandboxId);
@@ -620,7 +643,7 @@ internal sealed partial class SandboxStorageCoordinator
                                 cancellationToken).ConfigureAwait(false);
                         }
 
-                        if (!string.IsNullOrWhiteSpace(template.VhdxPath) && File.Exists(template.VhdxPath))
+                        if (IsManagedPath(template.VhdxPath) && File.Exists(template.VhdxPath))
                         {
                             await _runtime
                                 .WaitForExclusiveVhdxAccessAsync(template.VhdxPath, template.Name, cancellationToken)
@@ -628,7 +651,7 @@ internal sealed partial class SandboxStorageCoordinator
                             _vhdxManager.DeleteEphemeralDisk(template.VhdxPath);
                         }
 
-                        if (!string.IsNullOrWhiteSpace(template.VhdxPath))
+                        if (IsManagedPath(template.VhdxPath))
                         {
                             HostEnvironmentService.TryDeleteFileBestEffort(
                                 Path.ChangeExtension(template.VhdxPath, ".vmgs"),
@@ -677,7 +700,7 @@ internal sealed partial class SandboxStorageCoordinator
 
                 await _warmStandbyPool.InvalidateTemplateAsync(template.Id, cancellationToken).ConfigureAwait(false);
 
-                if (!string.IsNullOrWhiteSpace(template.VhdxPath) && File.Exists(template.VhdxPath))
+                if (IsManagedPath(template.VhdxPath) && File.Exists(template.VhdxPath))
                 {
                     await _runtime
                         .WaitForExclusiveVhdxAccessAsync(template.VhdxPath, template.Name, cancellationToken)
@@ -685,7 +708,7 @@ internal sealed partial class SandboxStorageCoordinator
                     _vhdxManager.DeleteEphemeralDisk(template.VhdxPath);
                 }
 
-                if (!string.IsNullOrWhiteSpace(template.VhdxPath))
+                if (IsManagedPath(template.VhdxPath))
                 {
                     string vmgsPath = Path.ChangeExtension(template.VhdxPath, ".vmgs");
                     HostEnvironmentService.TryDeleteFileBestEffort(vmgsPath, _logger);
@@ -730,10 +753,47 @@ internal sealed partial class SandboxStorageCoordinator
             ? $"sbx-{Guid.NewGuid().ToString("N")[..12]}"
             : incomingProfile.Id.Trim();
 
+        if (!ResourceIdValidator.IsValidId(sandboxId) || IsReservedMaintenanceId(sandboxId))
+        {
+            return InvalidResourceIdResponse(requestId, sandboxId);
+        }
+
+        if (!string.IsNullOrWhiteSpace(incomingProfile.TemplateId)
+            && !ResourceIdValidator.IsValidId(incomingProfile.TemplateId.Trim()))
+        {
+            return InvalidResourceIdResponse(requestId, incomingProfile.TemplateId.Trim());
+        }
+
+        if (incomingProfile.SharedFolders is { Count: > 0 })
+        {
+            for (int i = 0; i < incomingProfile.SharedFolders.Count; i++)
+            {
+                string? rawHostPath = incomingProfile.SharedFolders[i].HostPath;
+                if (string.IsNullOrWhiteSpace(rawHostPath))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    _ = PipeSecurityHelper.ValidateCallerHostPathSyntax(rawHostPath);
+                }
+                catch (ArgumentException ex)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: ex.Message,
+                        ErrorCode: IpcErrorCodes.AccessDenied);
+                }
+            }
+        }
+
         // Fast-path for live-updating a running temporary (ephemeral) sandbox that is not persisted
         // in state.Sandboxes: never persist it and never require template resolution.
         if (_runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? peekSession)
             && peekSession is not null
+            && !peekSession.IsTemplateMaintenance
             && peekSession.LifecycleMode == LifecycleMode.Ephemeral)
         {
             SemaphoreSlim ephemeralLock = _runtime.GetSandboxLock(sandboxId);
@@ -744,8 +804,14 @@ internal sealed partial class SandboxStorageCoordinator
                 if (FindSandbox(currentState, sandboxId) is null
                     && _runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? liveEphemeral)
                     && liveEphemeral is not null
+                    && !liveEphemeral.IsTemplateMaintenance
                     && liveEphemeral.LifecycleMode == LifecycleMode.Ephemeral)
                 {
+                    if (!IsAuthorizedForSession(caller, liveEphemeral))
+                    {
+                        return ElevationRequiredResponse(requestId);
+                    }
+
                     return await HandleLiveUpdateTransientSandboxLockedAsync(
                         requestId,
                         liveEphemeral,
@@ -759,6 +825,11 @@ internal sealed partial class SandboxStorageCoordinator
             {
                 ephemeralLock.Release();
             }
+        }
+
+        if (IsReservedEphemeralId(sandboxId))
+        {
+            return InvalidResourceIdResponse(requestId, sandboxId);
         }
 
         // Maintain global lock order: templateLock BEFORE sandboxLock.
@@ -787,9 +858,14 @@ internal sealed partial class SandboxStorageCoordinator
                     bool isRunning = _runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? runningSession)
                         && runningSession is not null;
 
-                    if (isRunning)
+                    if (isRunning && !IsAuthorizedForSession(caller, runningSession!))
                     {
-                        HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession!);
+                        return ElevationRequiredResponse(requestId);
+                    }
+
+                    if (existing is not null && !IsAuthorizedForSandbox(caller, existing.OwnerSid))
+                    {
+                        return ElevationRequiredResponse(requestId);
                     }
 
                     if (existing is null
@@ -867,17 +943,21 @@ internal sealed partial class SandboxStorageCoordinator
                     }
 
                     DateTimeOffset now = DateTimeOffset.UtcNow;
-                    string? resolvedSavedStatePath = existing is not null && incomingProfile.SavedStateFilePath is null
+                    // Strictly server-managed state paths and snapshot lists: never trust client-supplied paths.
+                    string? resolvedSavedStatePath = existing is not null && IsManagedPath(existing.SavedStateFilePath)
                         ? existing.SavedStateFilePath
-                        : incomingProfile.SavedStateFilePath;
+                        : null;
                     bool clearedSavedStateForHardwareOrNetwork = false;
 
+                    string canonicalActiveVhdxPath = Path.Combine(_configStore.SandboxesDirectory, sandboxId, "active.vhdx");
                     string activeVhdxPath;
                     if (existing is not null)
                     {
-                        activeVhdxPath = string.IsNullOrWhiteSpace(incomingProfile.ActiveVhdxPath)
+                        activeVhdxPath = IsManagedPath(existing.ActiveVhdxPath)
                             ? existing.ActiveVhdxPath
-                            : incomingProfile.ActiveVhdxPath;
+                            : (incomingProfile.LifecycleMode == LifecycleMode.Persistent
+                                ? canonicalActiveVhdxPath
+                                : string.Empty);
 
                         if (templateChanged && incomingProfile.LifecycleMode == LifecycleMode.Persistent)
                         {
@@ -889,7 +969,7 @@ internal sealed partial class SandboxStorageCoordinator
                                     ErrorMessage: "Cannot switch template while snapshots exist for this sandbox. Delete existing snapshots first.");
                             }
 
-                            if (!File.Exists(template.VhdxPath))
+                            if (!IsManagedPath(template.VhdxPath) || !File.Exists(template.VhdxPath))
                             {
                                 return new IpcResponse(
                                     requestId,
@@ -899,16 +979,16 @@ internal sealed partial class SandboxStorageCoordinator
 
                             EnsureReadOnlyAttributes(template.VhdxPath);
 
-                            if (!string.IsNullOrWhiteSpace(existing.SavedStateFilePath))
+                            if (IsManagedPath(resolvedSavedStatePath))
                             {
-                                HostEnvironmentService.TryDeleteFileBestEffort(existing.SavedStateFilePath);
+                                HostEnvironmentService.TryDeleteFileBestEffort(resolvedSavedStatePath!);
                             }
 
                             resolvedSavedStatePath = null;
 
-                            if (string.IsNullOrWhiteSpace(activeVhdxPath))
+                            if (string.IsNullOrWhiteSpace(activeVhdxPath) || !IsManagedPath(activeVhdxPath))
                             {
-                                activeVhdxPath = Path.Combine(_configStore.SandboxesDirectory, sandboxId, "active.vhdx");
+                                activeVhdxPath = canonicalActiveVhdxPath;
                             }
 
                             HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, activeVhdxPath);
@@ -917,29 +997,21 @@ internal sealed partial class SandboxStorageCoordinator
                         }
                         else if (!isRunning
                             && existing.LifecycleMode == LifecycleMode.Persistent
-                            && !string.IsNullOrWhiteSpace(resolvedSavedStatePath)
+                            && IsManagedPath(resolvedSavedStatePath)
                             && HasSavedStateIncompatibleConfigChange(existing, incomingProfile))
                         {
-                            HostEnvironmentService.TryDeleteFileBestEffort(resolvedSavedStatePath);
-                            if (!string.IsNullOrWhiteSpace(existing.SavedStateFilePath)
-                                && !string.Equals(existing.SavedStateFilePath, resolvedSavedStatePath, StringComparison.OrdinalIgnoreCase))
-                            {
-                                HostEnvironmentService.TryDeleteFileBestEffort(existing.SavedStateFilePath);
-                            }
-
+                            HostEnvironmentService.TryDeleteFileBestEffort(resolvedSavedStatePath!);
                             resolvedSavedStatePath = null;
                             clearedSavedStateForHardwareOrNetwork = true;
                         }
                     }
                     else if (incomingProfile.LifecycleMode == LifecycleMode.Persistent)
                     {
-                        activeVhdxPath = string.IsNullOrWhiteSpace(incomingProfile.ActiveVhdxPath)
-                            ? Path.Combine(_configStore.SandboxesDirectory, sandboxId, "active.vhdx")
-                            : Path.GetFullPath(incomingProfile.ActiveVhdxPath);
+                        activeVhdxPath = canonicalActiveVhdxPath;
 
                         if (!File.Exists(activeVhdxPath))
                         {
-                            if (!File.Exists(template.VhdxPath))
+                            if (!IsManagedPath(template.VhdxPath) || !File.Exists(template.VhdxPath))
                             {
                                 return new IpcResponse(
                                     requestId,
@@ -963,9 +1035,7 @@ internal sealed partial class SandboxStorageCoordinator
                         TemplateId = template.Id,
                         ActiveVhdxPath = activeVhdxPath,
                         SavedStateFilePath = resolvedSavedStatePath,
-                        Snapshots = existing is not null && incomingProfile.Snapshots.Count == 0
-                            ? existing.Snapshots
-                            : incomingProfile.Snapshots,
+                        Snapshots = existing is not null ? existing.Snapshots : [],
                         BorderAccentHex = string.IsNullOrWhiteSpace(incomingProfile.BorderAccentHex)
                             ? state.Settings.DefaultBorderAccentHex
                             : incomingProfile.BorderAccentHex.Trim(),
@@ -974,6 +1044,11 @@ internal sealed partial class SandboxStorageCoordinator
                         EnableBehaviorMonitoring = incomingProfile.EnableBehaviorMonitoring
                             ?? existing?.EnableBehaviorMonitoring
                             ?? state.Settings.EnableBehaviorMonitoring,
+                        OwnerSid = existing is not null
+                            ? (string.IsNullOrWhiteSpace(existing.OwnerSid) && IsEffectiveAdmin(caller)
+                                ? caller.Sid
+                                : existing.OwnerSid)
+                            : caller.Sid,
                     };
 
                     if (isRunning
@@ -999,6 +1074,7 @@ internal sealed partial class SandboxStorageCoordinator
                             runningSession,
                             existing,
                             normalized,
+                            caller,
                             liveApplied,
                             restartRequiredFields,
                             cancellationToken).ConfigureAwait(false);
@@ -1012,7 +1088,8 @@ internal sealed partial class SandboxStorageCoordinator
                             normalized.Id,
                             diagnosticTrace: string.Create(
                                 CultureInfo.InvariantCulture,
-                                $"sandboxId={normalized.Id}\nvmId={runningSession.ComputeSystemId}\ntemplateId={normalized.TemplateId}\nliveApplied={(liveApplied.Count > 0 ? string.Join(",", liveApplied) : "none")}\nrestartRequired={(restartRequiredFields.Count > 0 ? string.Join(",", restartRequiredFields) : "none")}"));
+                                $"sandboxId={normalized.Id}\nvmId={runningSession.ComputeSystemId}\ntemplateId={normalized.TemplateId}\nliveApplied={(liveApplied.Count > 0 ? string.Join(",", liveApplied) : "none")}\nrestartRequired={(restartRequiredFields.Count > 0 ? string.Join(",", restartRequiredFields) : "none")}"),
+                            ownerSid: normalized.OwnerSid);
                     }
 
                     bool requiresRestart = restartRequiredFields.Count > 0;
@@ -1067,17 +1144,34 @@ internal sealed partial class SandboxStorageCoordinator
         }
 
         string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
         SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedId);
         await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            bool wasRunning = _runtime.IsRunning(trimmedId);
+            bool wasRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
+                && runningSession is not null;
+            SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+
+            if (wasRunning && !IsAuthorizedForSession(caller, runningSession!))
+            {
+                return ElevationRequiredResponse(requestId);
+            }
+
+            if (profile is not null && !IsAuthorizedForSandbox(caller, profile.OwnerSid))
+            {
+                return ElevationRequiredResponse(requestId);
+            }
+
             if (wasRunning)
             {
                 await _runtime.StopSandboxLockedAsync(trimmedId, caller, cancellationToken).ConfigureAwait(false);
             }
 
-            SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
             if (profile is null)
             {
                 return new IpcResponse(
@@ -1104,6 +1198,7 @@ internal sealed partial class SandboxStorageCoordinator
         string requestId,
         string? sandboxId,
         string? snapshotName,
+        CallerIdentityInfo caller,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(sandboxId))
@@ -1115,12 +1210,23 @@ internal sealed partial class SandboxStorageCoordinator
         }
 
         string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
         SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedId);
         await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_runtime.IsRunning(trimmedId))
+            if (_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
+                && runningSession is not null)
             {
+                if (!IsAuthorizedForSession(caller, runningSession))
+                {
+                    return ElevationRequiredResponse(requestId);
+                }
+
                 return new IpcResponse(
                     requestId,
                     Success: false,
@@ -1135,6 +1241,11 @@ internal sealed partial class SandboxStorageCoordinator
                     requestId,
                     Success: false,
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+            }
+
+            if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
+            {
+                return ElevationRequiredResponse(requestId);
             }
 
             if (GuestEnvironmentCompatibility.IsSandboxOutdated(currentState, profile))
@@ -1153,7 +1264,7 @@ internal sealed partial class SandboxStorageCoordinator
                     ErrorMessage: SandvisorLocalizer.Get("ServiceErr.SandboxPersistentOnly"));
             }
 
-            if (string.IsNullOrWhiteSpace(profile.ActiveVhdxPath) || !File.Exists(profile.ActiveVhdxPath))
+            if (!IsManagedPath(profile.ActiveVhdxPath) || !File.Exists(profile.ActiveVhdxPath))
             {
                 return new IpcResponse(
                     requestId,
@@ -1162,9 +1273,9 @@ internal sealed partial class SandboxStorageCoordinator
             }
 
             // Discard any saved VM memory state since disk chain is branching.
-            if (!string.IsNullOrWhiteSpace(profile.SavedStateFilePath))
+            if (IsManagedPath(profile.SavedStateFilePath))
             {
-                HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath);
+                HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath!);
                 await _configStore.UpdateSandboxAsync(
                     profile.Id,
                     p => p with { SavedStateFilePath = null },
@@ -1205,7 +1316,8 @@ internal sealed partial class SandboxStorageCoordinator
                 detailArgs: [profile.Name],
                 diagnosticTrace: string.Create(
                     CultureInfo.InvariantCulture,
-                    $"sandboxId={profile.Id}\nsnapshotId={snapshotRecord.Id}\ntemplateId={profile.TemplateId}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(snapshotRecord.FrozenVhdxPath)}\nfrozenVhdx={snapshotRecord.FrozenVhdxPath}"));
+                    $"sandboxId={profile.Id}\nsnapshotId={snapshotRecord.Id}\ntemplateId={profile.TemplateId}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(snapshotRecord.FrozenVhdxPath)}\nfrozenVhdx={snapshotRecord.FrozenVhdxPath}"),
+                ownerSid: profile.OwnerSid);
 
             return new IpcResponse(
                 RequestId: requestId,
@@ -1224,6 +1336,7 @@ internal sealed partial class SandboxStorageCoordinator
         string requestId,
         string? sandboxId,
         string? snapshotId,
+        CallerIdentityInfo caller,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(sandboxId) || string.IsNullOrWhiteSpace(snapshotId))
@@ -1236,12 +1349,28 @@ internal sealed partial class SandboxStorageCoordinator
 
         string trimmedSandboxId = sandboxId.Trim();
         string trimmedSnapshotId = snapshotId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedSandboxId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedSandboxId);
+        }
+
+        if (!ResourceIdValidator.IsValidId(trimmedSnapshotId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedSnapshotId);
+        }
+
         SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedSandboxId);
         await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_runtime.IsRunning(trimmedSandboxId))
+            if (_runtime.TryGetRunningSession(trimmedSandboxId, out ActiveSandboxSession? runningSession)
+                && runningSession is not null)
             {
+                if (!IsAuthorizedForSession(caller, runningSession))
+                {
+                    return ElevationRequiredResponse(requestId);
+                }
+
                 return new IpcResponse(
                     requestId,
                     Success: false,
@@ -1256,6 +1385,11 @@ internal sealed partial class SandboxStorageCoordinator
                     requestId,
                     Success: false,
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedSandboxId));
+            }
+
+            if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
+            {
+                return ElevationRequiredResponse(requestId);
             }
 
             if (GuestEnvironmentCompatibility.IsSandboxOutdated(currentState, profile))
@@ -1278,9 +1412,17 @@ internal sealed partial class SandboxStorageCoordinator
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SnapshotNotFound", trimmedSnapshotId));
             }
 
-            if (!string.IsNullOrWhiteSpace(profile.SavedStateFilePath))
+            if (!IsManagedPath(profile.ActiveVhdxPath) || !IsManagedPath(snapshot.FrozenVhdxPath))
             {
-                HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath);
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateDiskMissing", snapshot.FrozenVhdxPath));
+            }
+
+            if (IsManagedPath(profile.SavedStateFilePath))
+            {
+                HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath!);
             }
 
             _vhdxManager.RollbackToSnapshot(
@@ -1309,7 +1451,8 @@ internal sealed partial class SandboxStorageCoordinator
                 titleArgs: [profile.Name, snapshot.Name],
                 diagnosticTrace: string.Create(
                     CultureInfo.InvariantCulture,
-                    $"sandboxId={profile.Id}\nsnapshotId={snapshot.Id}\ntemplateId={profile.TemplateId}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(profile.ActiveVhdxPath)}\nactiveVhdx={profile.ActiveVhdxPath}"));
+                    $"sandboxId={profile.Id}\nsnapshotId={snapshot.Id}\ntemplateId={profile.TemplateId}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(profile.ActiveVhdxPath)}\nactiveVhdx={profile.ActiveVhdxPath}"),
+                ownerSid: profile.OwnerSid);
             return new IpcResponse(
                 RequestId: requestId,
                 Success: true,
@@ -1327,6 +1470,7 @@ internal sealed partial class SandboxStorageCoordinator
         string requestId,
         string? sandboxId,
         string? snapshotId,
+        CallerIdentityInfo caller,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(sandboxId) || string.IsNullOrWhiteSpace(snapshotId))
@@ -1339,12 +1483,28 @@ internal sealed partial class SandboxStorageCoordinator
 
         string trimmedSandboxId = sandboxId.Trim();
         string trimmedSnapshotId = snapshotId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedSandboxId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedSandboxId);
+        }
+
+        if (!ResourceIdValidator.IsValidId(trimmedSnapshotId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedSnapshotId);
+        }
+
         SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedSandboxId);
         await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_runtime.IsRunning(trimmedSandboxId))
+            if (_runtime.TryGetRunningSession(trimmedSandboxId, out ActiveSandboxSession? runningSession)
+                && runningSession is not null)
             {
+                if (!IsAuthorizedForSession(caller, runningSession))
+                {
+                    return ElevationRequiredResponse(requestId);
+                }
+
                 return new IpcResponse(
                     requestId,
                     Success: false,
@@ -1359,6 +1519,11 @@ internal sealed partial class SandboxStorageCoordinator
                     requestId,
                     Success: false,
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedSandboxId));
+            }
+
+            if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
+            {
+                return ElevationRequiredResponse(requestId);
             }
 
             if (GuestEnvironmentCompatibility.IsSandboxOutdated(currentState, profile))
@@ -1382,6 +1547,14 @@ internal sealed partial class SandboxStorageCoordinator
             }
 
             string targetFullPath = Path.GetFullPath(targetSnapshot.FrozenVhdxPath);
+            if (!IsManagedPath(targetFullPath))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.AccessDenied"),
+                    ErrorCode: IpcErrorCodes.AccessDenied);
+            }
 
             // Guard: reject deletion if any other snapshot still derives from this frozen VHDX.
             for (int i = 0; i < profile.Snapshots.Count; i++)
@@ -1392,7 +1565,7 @@ internal sealed partial class SandboxStorageCoordinator
                     continue;
                 }
 
-                if (string.IsNullOrWhiteSpace(other.FrozenVhdxPath) || !File.Exists(other.FrozenVhdxPath))
+                if (!IsManagedPath(other.FrozenVhdxPath) || !File.Exists(other.FrozenVhdxPath))
                 {
                     continue;
                 }
@@ -1413,7 +1586,7 @@ internal sealed partial class SandboxStorageCoordinator
             bool clearedSavedState = false;
             if (File.Exists(targetFullPath))
             {
-                if (!string.IsNullOrWhiteSpace(profile.ActiveVhdxPath) && File.Exists(profile.ActiveVhdxPath))
+                if (IsManagedPath(profile.ActiveVhdxPath) && File.Exists(profile.ActiveVhdxPath))
                 {
                     IReadOnlyList<string> activeChain = _vhdxManager.ResolveParentChain(profile.ActiveVhdxPath);
                     int targetIndexInActive = FindPathIndex(activeChain, targetFullPath);
@@ -1427,9 +1600,9 @@ internal sealed partial class SandboxStorageCoordinator
                     {
                         // Direct parent of active.vhdx: merge active.vhdx down into targetSnapshot,
                         // replace active.vhdx with the merged VHDX, and refresh its parent locator.
-                        if (!string.IsNullOrWhiteSpace(profile.SavedStateFilePath))
+                        if (IsManagedPath(profile.SavedStateFilePath))
                         {
-                            HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath);
+                            HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath!);
                             clearedSavedState = true;
                         }
 
@@ -1477,6 +1650,7 @@ internal sealed partial class SandboxStorageCoordinator
     public async Task<IpcResponse> HandleCompactSandboxDiskAsync(
         string requestId,
         string? sandboxId,
+        CallerIdentityInfo caller,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(sandboxId))
@@ -1488,12 +1662,23 @@ internal sealed partial class SandboxStorageCoordinator
         }
 
         string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
         SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedId);
         await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_runtime.IsRunning(trimmedId))
+            if (_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
+                && runningSession is not null)
             {
+                if (!IsAuthorizedForSession(caller, runningSession))
+                {
+                    return ElevationRequiredResponse(requestId);
+                }
+
                 return new IpcResponse(
                     requestId,
                     Success: false,
@@ -1510,6 +1695,11 @@ internal sealed partial class SandboxStorageCoordinator
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
             }
 
+            if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
+            {
+                return ElevationRequiredResponse(requestId);
+            }
+
             if (GuestEnvironmentCompatibility.IsSandboxOutdated(currentState, profile))
             {
                 return new IpcResponse(
@@ -1518,7 +1708,7 @@ internal sealed partial class SandboxStorageCoordinator
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", profile.Name));
             }
 
-            if (string.IsNullOrWhiteSpace(profile.ActiveVhdxPath) || !File.Exists(profile.ActiveVhdxPath))
+            if (!IsManagedPath(profile.ActiveVhdxPath) || !File.Exists(profile.ActiveVhdxPath))
             {
                 return new IpcResponse(
                     requestId,
@@ -1527,9 +1717,9 @@ internal sealed partial class SandboxStorageCoordinator
             }
 
             // Clear any stale saved VM memory state before compacting the backing VHDX.
-            if (!string.IsNullOrWhiteSpace(profile.SavedStateFilePath))
+            if (IsManagedPath(profile.SavedStateFilePath))
             {
-                HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath);
+                HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath!);
                 profile = await _configStore.UpdateSandboxAsync(
                     profile.Id,
                     p => p with { SavedStateFilePath = null },
@@ -1554,7 +1744,8 @@ internal sealed partial class SandboxStorageCoordinator
                 detailArgs: [reclaimedMb],
                 diagnosticTrace: string.Create(
                     CultureInfo.InvariantCulture,
-                    $"sandboxId={profile.Id}\ntemplateId={profile.TemplateId}\nsavedBytes={savedBytes}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(profile.ActiveVhdxPath)}\nactiveVhdx={profile.ActiveVhdxPath}"));
+                    $"sandboxId={profile.Id}\ntemplateId={profile.TemplateId}\nsavedBytes={savedBytes}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(profile.ActiveVhdxPath)}\nactiveVhdx={profile.ActiveVhdxPath}"),
+                ownerSid: profile.OwnerSid);
 
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
             return new IpcResponse(
@@ -1585,18 +1776,29 @@ internal sealed partial class SandboxStorageCoordinator
         }
 
         string sandboxId = aclRequest.SandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(sandboxId))
+        {
+            return InvalidResourceIdResponse(requestId, sandboxId);
+        }
+
         SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(sandboxId);
         await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (_runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? runningSession)
-                && runningSession is not null)
+                && runningSession is not null
+                && !IsAuthorizedForSession(caller, runningSession))
             {
-                HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession);
+                return ElevationRequiredResponse(requestId);
             }
 
             SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
             SandboxProfile? existingProfile = FindSandbox(currentState, sandboxId);
+
+            if (existingProfile is not null && !IsAuthorizedForSandbox(caller, existingProfile.OwnerSid))
+            {
+                return ElevationRequiredResponse(requestId);
+            }
 
             if (existingProfile is null && runningSession is null)
             {
@@ -1639,7 +1841,7 @@ internal sealed partial class SandboxStorageCoordinator
             {
                 bool clearStaleSavedState = runningSession is null
                     && existingProfile.LifecycleMode == LifecycleMode.Persistent
-                    && !string.IsNullOrWhiteSpace(existingProfile.SavedStateFilePath)
+                    && IsManagedPath(existingProfile.SavedStateFilePath)
                     && !AreNetworkConfigsEqual(existingProfile.Network, aclRequest.Network);
 
                 if (clearStaleSavedState)
@@ -1699,7 +1901,8 @@ internal sealed partial class SandboxStorageCoordinator
                 detailArgs: [networkKey],
                 diagnosticTrace: string.Create(
                     CultureInfo.InvariantCulture,
-                    $"sandboxId={updatedProfile.Id}\nvmId={runningSession?.ComputeSystemId ?? "stopped"}\ntemplateId={updatedProfile.TemplateId}\nmode={updatedProfile.LifecycleMode}\nnetwork={updatedProfile.Network.Mode}\nwhitelistRules={updatedProfile.Network.WhitelistRules?.Count ?? 0}\nportMappings={updatedProfile.Network.PortMappings?.Count ?? 0}\nrequiresRestart={requiresRestart}"));
+                    $"sandboxId={updatedProfile.Id}\nvmId={runningSession?.ComputeSystemId ?? "stopped"}\ntemplateId={updatedProfile.TemplateId}\nmode={updatedProfile.LifecycleMode}\nnetwork={updatedProfile.Network.Mode}\nwhitelistRules={updatedProfile.Network.WhitelistRules?.Count ?? 0}\nportMappings={updatedProfile.Network.PortMappings?.Count ?? 0}\nrequiresRestart={requiresRestart}"),
+                ownerSid: runningSession?.OwnerSid ?? existingProfile?.OwnerSid);
 
             return new IpcResponse(
                 RequestId: requestId,
@@ -1724,7 +1927,7 @@ internal sealed partial class SandboxStorageCoordinator
         CallerIdentityInfo caller,
         CancellationToken cancellationToken)
     {
-        HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession);
+        HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession, IsEffectiveAdmin(caller));
 
         SandboxProfile targetProfile = incomingProfile with
         {
@@ -1748,6 +1951,7 @@ internal sealed partial class SandboxStorageCoordinator
             runningSession,
             previousProfile: null,
             targetProfile,
+            caller,
             liveApplied,
             ignoredRestartFields,
             cancellationToken).ConfigureAwait(false);
@@ -1759,7 +1963,8 @@ internal sealed partial class SandboxStorageCoordinator
             runningSession.SandboxId,
             diagnosticTrace: string.Create(
                 CultureInfo.InvariantCulture,
-                $"sandboxId={runningSession.SandboxId}\nvmId={runningSession.ComputeSystemId}\ntemplateId={runningSession.TemplateId}\nmode={runningSession.LifecycleMode}\nliveApplied={(liveApplied.Count > 0 ? string.Join(",", liveApplied) : "none")}"));
+                $"sandboxId={runningSession.SandboxId}\nvmId={runningSession.ComputeSystemId}\ntemplateId={runningSession.TemplateId}\nmode={runningSession.LifecycleMode}\nliveApplied={(liveApplied.Count > 0 ? string.Join(",", liveApplied) : "none")}"),
+            ownerSid: runningSession.OwnerSid);
 
         return new IpcResponse(
             RequestId: requestId,
@@ -1782,7 +1987,7 @@ internal sealed partial class SandboxStorageCoordinator
             ActivePlan9Mount mount = mounts[i];
             activeSharedFolders.Add(new SharedFolderRule(
                 Id: mount.RuleId,
-                HostPath: mount.HostPath,
+                HostPath: mount.ConfiguredHostPath ?? mount.HostPath,
                 GuestMountPath: mount.GuestMountPoint,
                 ReadOnly: mount.ReadOnly,
                 UseSingleCopy: false));
@@ -1812,6 +2017,7 @@ internal sealed partial class SandboxStorageCoordinator
         ActiveSandboxSession session,
         SandboxProfile? previousProfile,
         SandboxProfile updatedProfile,
+        CallerIdentityInfo caller,
         List<string> liveApplied,
         List<string> restartRequiredFields,
         CancellationToken cancellationToken)
@@ -1843,6 +2049,7 @@ internal sealed partial class SandboxStorageCoordinator
                 session,
                 previousProfile,
                 updatedProfile,
+                caller,
                 liveApplied,
                 restartRequiredFields,
                 cancellationToken).ConfigureAwait(false);
@@ -1933,7 +2140,8 @@ internal sealed partial class SandboxStorageCoordinator
                 session.SandboxId,
                 session.Name,
                 session.EffectiveNetwork,
-                _activityLog);
+                _activityLog,
+                ownerSid: session.OwnerSid);
         }
 
         if (currentNetwork.Mode == NetworkIsolationMode.AirGapped
@@ -1963,7 +2171,8 @@ internal sealed partial class SandboxStorageCoordinator
                 session.SandboxId,
                 session.Name,
                 session.EffectiveNetwork,
-                _activityLog);
+                _activityLog,
+                ownerSid: session.OwnerSid);
         }
 
         if (currentNetwork.Mode == NetworkIsolationMode.VpnTunnel
@@ -2032,6 +2241,7 @@ internal sealed partial class SandboxStorageCoordinator
         ActiveSandboxSession session,
         SandboxProfile? previousProfile,
         SandboxProfile updatedProfile,
+        CallerIdentityInfo caller,
         List<string> liveApplied,
         List<string> restartRequiredFields,
         CancellationToken cancellationToken)
@@ -2098,7 +2308,8 @@ internal sealed partial class SandboxStorageCoordinator
                 for (int i = 0; i < toAdd.Count; i++)
                 {
                     SharedFolderRule rule = toAdd[i];
-                    if (!Directory.Exists(rule.HostPath))
+                    bool hostDirExists = PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(rule.HostPath));
+                    if (!hostDirExists)
                     {
                         LogMissingSharedFolderHostPath(_logger, session.SandboxId, rule.HostPath);
                         continue;
@@ -2107,28 +2318,30 @@ internal sealed partial class SandboxStorageCoordinator
                     HcsPlan9Share share = HcsComputeManager.CreatePlan9Share(rule, SandvisorConstants.Plan9Port);
                     string mountPoint = SandboxRuntimeCoordinator.ResolveGuestMountPoint(rule, share);
 
-                    await _hcsComputeManager.AddPlan9ShareRuntimeAsync(
+                    HcsPlan9Share lockedShare = await _runtime.AddUserPlan9ShareWithCallerLockAsync(
                         session.SystemHandle,
-                        share,
                         session.ComputeSystemId,
+                        share,
+                        caller,
                         cancellationToken).ConfigureAwait(false);
                     await _guestControlClient.MountPlan9ShareAsync(
                         session.RuntimeVmId,
-                        share.AccessName,
+                        lockedShare.AccessName,
                         mountPoint,
                         rule.ReadOnly,
-                        share.Port,
+                        lockedShare.Port,
                         cancellationToken).ConfigureAwait(false);
 
                     session.AddProfilePlan9Mount(new ActivePlan9Mount(
                         RuleId: rule.Id,
-                        HostPath: rule.HostPath,
+                        HostPath: lockedShare.Path,
                         GuestMountPoint: mountPoint,
                         ReadOnly: rule.ReadOnly,
-                        Share: share));
+                        Share: lockedShare,
+                        ConfiguredHostPath: rule.HostPath));
                     addedMountPoints ??= [];
                     addedMountPoints.Add(mountPoint);
-                    LogLivePlan9MountAdded(_logger, session.SandboxId, share.AccessName, mountPoint, rule.ReadOnly);
+                    LogLivePlan9MountAdded(_logger, session.SandboxId, lockedShare.AccessName, mountPoint, rule.ReadOnly);
                 }
 
                 if (addedMountPoints is { Count: > 0 } && !session.IsTemplateMaintenance)
@@ -2409,8 +2622,18 @@ internal sealed partial class SandboxStorageCoordinator
         return !AreNetworkConfigsEqual(existing.Network, incoming.Network);
     }
 
-    private static bool AreNetworkConfigsEqual(NetworkProfileConfig left, NetworkProfileConfig right)
+    internal static bool AreNetworkConfigsEqual(NetworkProfileConfig? left, NetworkProfileConfig? right)
     {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left is null || right is null)
+        {
+            return false;
+        }
+
         return left.Mode == right.Mode
             && string.Equals(
                 left.ExternalAdapterName?.Trim() ?? string.Empty,
@@ -2512,7 +2735,7 @@ internal sealed partial class SandboxStorageCoordinator
 
     private static bool ContainsMatchingRule(List<SharedFolderRule> rules, ActivePlan9Mount mount)
     {
-        string normalizedMountHost = NormalizePathForCompare(mount.HostPath);
+        string normalizedMountHost = NormalizePathForCompare(mount.ConfiguredHostPath ?? mount.HostPath);
         string normalizedMountGuest = mount.GuestMountPoint.Trim();
 
         for (int i = 0; i < rules.Count; i++)
@@ -2540,7 +2763,10 @@ internal sealed partial class SandboxStorageCoordinator
         for (int i = 0; i < mounts.Count; i++)
         {
             ActivePlan9Mount mount = mounts[i];
-            if (string.Equals(NormalizePathForCompare(mount.HostPath), normalizedRuleHost, StringComparison.OrdinalIgnoreCase)
+            if (string.Equals(
+                    NormalizePathForCompare(mount.ConfiguredHostPath ?? mount.HostPath),
+                    normalizedRuleHost,
+                    StringComparison.OrdinalIgnoreCase)
                 && string.Equals(mount.GuestMountPoint.Trim(), ruleGuestPoint, StringComparison.OrdinalIgnoreCase)
                 && mount.ReadOnly == rule.ReadOnly)
             {
@@ -2603,7 +2829,7 @@ internal sealed partial class SandboxStorageCoordinator
         bool waitForExclusiveAccess,
         CancellationToken cancellationToken)
     {
-        if (!string.IsNullOrWhiteSpace(profile.ActiveVhdxPath))
+        if (IsManagedPath(profile.ActiveVhdxPath))
         {
             if (waitForExclusiveAccess && File.Exists(profile.ActiveVhdxPath))
             {
@@ -2618,29 +2844,86 @@ internal sealed partial class SandboxStorageCoordinator
                 _logger);
         }
 
-        if (!string.IsNullOrWhiteSpace(profile.SavedStateFilePath))
+        if (IsManagedPath(profile.SavedStateFilePath))
         {
-            HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath, _logger);
+            HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath!, _logger);
         }
 
         for (int i = 0; i < profile.Snapshots.Count; i++)
         {
             string frozenPath = profile.Snapshots[i].FrozenVhdxPath;
-            if (!string.IsNullOrWhiteSpace(frozenPath))
+            if (IsManagedPath(frozenPath))
             {
                 _vhdxManager.DeleteEphemeralDisk(frozenPath);
             }
         }
 
-        HostEnvironmentService.TryDeleteDirectoryBestEffort(
-            Path.Combine(_configStore.SandboxesDirectory, profile.Id),
-            _logger);
-        HostEnvironmentService.TryDeleteDirectoryBestEffort(
-            Path.Combine(_configStore.SnapshotsDirectory, profile.Id),
-            _logger);
+        if (ResourceIdValidator.IsValidId(profile.Id))
+        {
+            string sandboxDir = Path.Combine(_configStore.SandboxesDirectory, profile.Id);
+            if (IsManagedPath(sandboxDir))
+            {
+                HostEnvironmentService.TryDeleteDirectoryBestEffort(sandboxDir, _logger);
+            }
+
+            string snapshotsDir = Path.Combine(_configStore.SnapshotsDirectory, profile.Id);
+            if (IsManagedPath(snapshotsDir))
+            {
+                HostEnvironmentService.TryDeleteDirectoryBestEffort(snapshotsDir, _logger);
+            }
+        }
 
         await _configStore.DeleteSandboxAsync(profile.Id, cancellationToken).ConfigureAwait(false);
         _deleteSandboxTelemetry?.Invoke(profile.Id);
+    }
+
+    private bool IsEffectiveAdmin(CallerIdentityInfo caller)
+    {
+        return caller.IsElevatedAdmin || (_isEffectiveAdmin is not null && _isEffectiveAdmin(caller));
+    }
+
+    private bool IsAuthorizedForSandbox(CallerIdentityInfo caller, string? ownerSid)
+    {
+        return HostEnvironmentService.IsCallerAuthorizedForResource(caller, ownerSid, IsEffectiveAdmin(caller));
+    }
+
+    private bool IsAuthorizedForSession(CallerIdentityInfo caller, ActiveSandboxSession session)
+    {
+        return HostEnvironmentService.IsCallerAuthorizedForSession(caller, session, IsEffectiveAdmin(caller));
+    }
+
+    private static bool IsReservedMaintenanceId(string sandboxId)
+    {
+        return sandboxId.StartsWith("maint-", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsReservedEphemeralId(string sandboxId)
+    {
+        return sandboxId.StartsWith("eph-", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private bool IsManagedPath(string? path)
+    {
+        return !string.IsNullOrWhiteSpace(path)
+            && ResourceIdValidator.IsPathWithinDirectory(path, _configStore.DataRootPath);
+    }
+
+    private static IpcResponse ElevationRequiredResponse(string requestId)
+    {
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: false,
+            ErrorMessage: SandvisorLocalizer.Get("ServiceErr.ElevationRequired"),
+            ErrorCode: IpcErrorCodes.ElevationRequired);
+    }
+
+    private static IpcResponse InvalidResourceIdResponse(string requestId, string id)
+    {
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: false,
+            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.InvalidResourceId", id),
+            ErrorCode: IpcErrorCodes.AccessDenied);
     }
 
     private List<string> CollectRunningDependentNames(
