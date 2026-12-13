@@ -6,11 +6,12 @@ Fixes #
 
 ## Verification
 
-<!-- List the builds, integration tests, or manual checks you ran. Include screenshots for UI changes. -->
+<!-- List the builds, integration tests, independent review triage, or manual checks you ran. -->
 
-- [ ] `dotnet build Sandvisor.slnx -c Release` succeeds with 0 warnings and 0 errors
+- [ ] `dotnet build Sandvisor.slnx -c Release -p:TreatWarningsAsErrors=true` succeeds with 0 warnings and 0 errors
 - [ ] Non-privileged integration and UI tests pass (`Category!=PrivilegedHyperV`)
-- [ ] Light and Dark theme screenshots checked (if UI changed)
+- [ ] Independent pre-PR code review completed; findings verified against code and PR scope (false positives and out-of-scope items filtered out)
+- [ ] Real Sandvisor UI state/flow screenshots rendered, visually verified (Light/Dark and relevant states), and presented during review handoff (if UI changed; temporary PNGs not committed)
 
 ## AI Assistance Declaration (Required)
 
@@ -23,6 +24,6 @@ Fixes #
 
 ## Checklist
 
-- [ ] EN and ZH locale catalogs stay in 100% key parity (if UI strings changed)
+- [ ] All UI locale catalogs (`en-US`, `zh-CN`, `zh-TW`, `ja-JP`) stay in 100% key parity (if UI strings changed)
 - [ ] Upgrade and migration rules followed for any persisted state, SQLite schema, or GuestAgent change
 - [ ] No personal machine paths, secrets, or harness metadata committed
