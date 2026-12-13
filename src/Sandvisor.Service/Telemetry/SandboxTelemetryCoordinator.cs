@@ -35,6 +35,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
         public SandboxTelemetryDatabase? Database;
 
+        public long LastAccessedTimestamp;
+
         public bool IsRetired;
     }
 
@@ -52,6 +54,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     private const int MaxStorageMb = 16384;
     private const int CopyBufferSizeBytes = 65536;
 
+    private static readonly TimeSpan s_defaultIdleDatabaseTimeout = TimeSpan.FromSeconds(90);
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly SandvisorConfigStore _configStore;
@@ -67,7 +70,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _pollGates =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly Lock _idleTimerLock = new();
+    private readonly Timer _idleEvictionTimer;
 
+    private long _idleDatabaseTimeoutTicks = s_defaultIdleDatabaseTimeout.Ticks;
+    private long _nextIdleEvictionDueTimestamp;
     private long _maxStorageBytes = SandboxTelemetryDatabase.DefaultMaxStorageBytes;
     private int _disposed;
 
@@ -93,6 +100,41 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         _logger = logger ?? NullLogger.Instance;
         _openOfflineVolumeAsync = openOfflineVolumeAsync ?? AttachVhdxReadOnlyAsync;
         _isEffectiveAdmin = isEffectiveAdmin;
+        _idleEvictionTimer = new Timer(
+            EvictIdleDatabasesCallback,
+            state: null,
+            dueTime: Timeout.InfiniteTimeSpan,
+            period: Timeout.InfiniteTimeSpan);
+    }
+
+    internal TimeSpan IdleDatabaseTimeout
+    {
+        get => TimeSpan.FromTicks(Volatile.Read(ref _idleDatabaseTimeoutTicks));
+        set
+        {
+            long ticks = value <= TimeSpan.Zero ? TimeSpan.FromMilliseconds(50).Ticks : value.Ticks;
+            Volatile.Write(ref _idleDatabaseTimeoutTicks, ticks);
+        }
+    }
+
+    internal int OpenDatabaseCount
+    {
+        get
+        {
+            lock (_dbMapLock)
+            {
+                int count = 0;
+                foreach (SandboxDbSlot slot in _dbSlots.Values)
+                {
+                    if (!slot.IsRetired && Volatile.Read(ref slot.Database) is not null)
+                    {
+                        count++;
+                    }
+                }
+
+                return count;
+            }
+        }
     }
 
     public void SetMaxTelemetryStorageMb(int mb)
@@ -159,17 +201,84 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             return;
         }
 
-        TryExecuteWithDatabase(
-            sandboxId,
-            fallbackName: null,
-            createIfMissing: false,
-            preOpenGuard: null,
-            db =>
+        string trimmedId = sandboxId.Trim();
+        while (true)
+        {
+            SandboxDbSlot? slot;
+            lock (_dbMapLock)
             {
-                _ = db.MarkRunningProcessesExited();
-                return true;
-            },
-            out _);
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    return;
+                }
+
+                if (!_dbSlots.TryGetValue(trimmedId, out slot))
+                {
+                    string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, trimmedId);
+                    if (!File.Exists(dbPath))
+                    {
+                        _pollGates.TryRemove(trimmedId, out _);
+                        return;
+                    }
+
+                    slot = new SandboxDbSlot();
+                    _dbSlots[trimmedId] = slot;
+                }
+            }
+
+            lock (slot.SyncLock)
+            {
+                if (slot.IsRetired)
+                {
+                    continue;
+                }
+
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    return;
+                }
+
+                if (slot.Database is null)
+                {
+                    string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, trimmedId);
+                    if (!File.Exists(dbPath))
+                    {
+                        RetireEmptySlotLocked(trimmedId, slot);
+                        _pollGates.TryRemove(trimmedId, out _);
+                        return;
+                    }
+
+                    slot.Database = OpenOrRecoverDatabaseLocked(trimmedId, trimmedId, dbPath, ownerSid: null);
+                }
+
+                try
+                {
+                    _ = slot.Database.MarkRunningProcessesExited();
+                }
+                catch (SqliteException ex)
+                {
+                    string dbPath = slot.Database.DbPath;
+                    string? knownOwnerSid = slot.Database.OwnerSid;
+                    slot.Database.Dispose();
+                    slot.Database = null;
+
+                    string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
+                    RecordTelemetryDatabaseQuarantined(trimmedId, trimmedId, dbPath, quarantinedPath, ex, knownOwnerSid);
+                }
+
+                // Release SQLite page cache, WAL/SHM handles, and native memory promptly once the sandbox stops.
+                if (slot.Database is not null)
+                {
+                    slot.Database.CheckpointAndShrinkMemory();
+                    slot.Database.Dispose();
+                    slot.Database = null;
+                }
+
+                RetireEmptySlotLocked(trimmedId, slot);
+                _pollGates.TryRemove(trimmedId, out _);
+                return;
+            }
+        }
     }
 
     public void NotifyAgentRestarted(string sandboxId, string? newAgentInstanceId)
@@ -1318,6 +1427,14 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             return;
         }
 
+        lock (_idleTimerLock)
+        {
+            _nextIdleEvictionDueTimestamp = 0;
+            _idleEvictionTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+
+        _idleEvictionTimer.Dispose();
+
         List<SandboxDbSlot> snapshot;
         lock (_dbMapLock)
         {
@@ -1412,6 +1529,12 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 try
                 {
                     result = action(slot.Database);
+                    Volatile.Write(ref slot.LastAccessedTimestamp, Stopwatch.GetTimestamp());
+                    if (!_runtime.IsRunning(trimmedId))
+                    {
+                        ScheduleIdleEvictionIfNeeded(IdleDatabaseTimeout);
+                    }
+
                     return true;
                 }
                 catch (SqliteException ex)
@@ -1426,6 +1549,12 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
                     slot.Database = new SandboxTelemetryDatabase(trimmedId, fallbackName ?? trimmedId, dbPath, _logger);
                     result = action(slot.Database);
+                    Volatile.Write(ref slot.LastAccessedTimestamp, Stopwatch.GetTimestamp());
+                    if (!_runtime.IsRunning(trimmedId))
+                    {
+                        ScheduleIdleEvictionIfNeeded(IdleDatabaseTimeout);
+                    }
+
                     return true;
                 }
             }
@@ -1479,6 +1608,136 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 CultureInfo.InvariantCulture,
                 $"sandboxId={sandboxId}\ndbPath={dbPath}\nquarantinedPath={quarantinedPath}\nsqliteErrorCode={exception.SqliteErrorCode}\nerror={exception.Message}"),
             ownerSid: effectiveOwnerSid);
+    }
+
+    private void ScheduleIdleEvictionIfNeeded(TimeSpan delay)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        TimeSpan effectiveDelay = delay < TimeSpan.FromMilliseconds(50)
+            ? TimeSpan.FromMilliseconds(50)
+            : delay;
+        long nowTs = Stopwatch.GetTimestamp();
+        long desiredDueTs = nowTs + (long)(effectiveDelay.TotalSeconds * Stopwatch.Frequency);
+
+        lock (_idleTimerLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            if (_nextIdleEvictionDueTimestamp != 0 && _nextIdleEvictionDueTimestamp <= desiredDueTs)
+            {
+                return;
+            }
+
+            _nextIdleEvictionDueTimestamp = desiredDueTs;
+            try
+            {
+                _idleEvictionTimer.Change(effectiveDelay, Timeout.InfiniteTimeSpan);
+            }
+            catch (ObjectDisposedException)
+            {
+                _nextIdleEvictionDueTimestamp = 0;
+            }
+        }
+    }
+
+    private void EvictIdleDatabasesCallback(object? state)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        lock (_idleTimerLock)
+        {
+            _nextIdleEvictionDueTimestamp = 0;
+        }
+
+        List<KeyValuePair<string, SandboxDbSlot>> snapshot;
+        lock (_dbMapLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || _dbSlots.Count == 0)
+            {
+                return;
+            }
+
+            snapshot = [.. _dbSlots];
+        }
+
+        TimeSpan timeout = IdleDatabaseTimeout;
+        TimeSpan? earliestRemaining = null;
+
+        for (int i = 0; i < snapshot.Count; i++)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            string sandboxId = snapshot[i].Key;
+            SandboxDbSlot slot = snapshot[i].Value;
+
+            if (_runtime.IsRunning(sandboxId))
+            {
+                continue;
+            }
+
+            if (!slot.SyncLock.TryEnter())
+            {
+                TimeSpan retry = timeout < TimeSpan.FromSeconds(5) ? timeout : TimeSpan.FromSeconds(5);
+                if (!earliestRemaining.HasValue || retry < earliestRemaining.Value)
+                {
+                    earliestRemaining = retry;
+                }
+
+                continue;
+            }
+
+            try
+            {
+                if (Volatile.Read(ref _disposed) != 0 || slot.IsRetired || slot.Database is null || _runtime.IsRunning(sandboxId))
+                {
+                    continue;
+                }
+
+                long lastAccessTs = Volatile.Read(ref slot.LastAccessedTimestamp);
+                TimeSpan elapsed = lastAccessTs > 0
+                    ? Stopwatch.GetElapsedTime(lastAccessTs)
+                    : timeout;
+
+                if (elapsed < timeout)
+                {
+                    TimeSpan remaining = timeout - elapsed;
+                    if (!earliestRemaining.HasValue || remaining < earliestRemaining.Value)
+                    {
+                        earliestRemaining = remaining;
+                    }
+
+                    continue;
+                }
+
+                slot.Database.CheckpointAndShrinkMemory();
+                slot.Database.Dispose();
+                slot.Database = null;
+                RetireEmptySlotLocked(sandboxId, slot);
+                _pollGates.TryRemove(sandboxId, out _);
+            }
+            finally
+            {
+                slot.SyncLock.Exit();
+            }
+        }
+
+        if (earliestRemaining.HasValue)
+        {
+            ScheduleIdleEvictionIfNeeded(earliestRemaining.Value);
+        }
     }
 
     private void RetireEmptySlotLocked(string trimmedId, SandboxDbSlot slot)

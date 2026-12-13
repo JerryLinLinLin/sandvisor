@@ -250,6 +250,46 @@ public sealed class OutOfProcessRailController : IRailSessionController
         }
     }
 
+    public bool HasActiveSessions
+    {
+        get
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            foreach (WorkerSession session in _workers.Values)
+            {
+                if (session.IsAlive)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    public Dictionary<string, int> GetTrackedWindowCountsSnapshot()
+    {
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (_disposed)
+        {
+            return counts;
+        }
+
+        foreach (KeyValuePair<string, WorkerSession> pair in _workers)
+        {
+            if (pair.Value.IsAlive)
+            {
+                counts[pair.Key] = pair.Value.TrackedWindowCount;
+            }
+        }
+
+        return counts;
+    }
+
     public int GetTrackedWindowCount(string sandboxId)
     {
         if (_disposed || string.IsNullOrWhiteSpace(sandboxId))

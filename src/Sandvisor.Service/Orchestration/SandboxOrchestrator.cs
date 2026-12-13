@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
@@ -21,13 +23,19 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
 {
     private readonly record struct LogFileCandidate(string FullPath, DateTime LastWriteUtc);
 
+    private readonly record struct CachedFileSize(long? SizeBytes, long CapturedAtTimestamp, bool IsImmutableSnapshot);
+
     private const string DiagnosticsDirectoryName = "diagnostics";
     private const string RedactedSecretPlaceholder = "[REDACTED]";
     private const int MaxDiagnosticLogFiles = 24;
     private const long MaxDiagnosticLogFileBytes = 5L * 1024 * 1024;
     private const int DiagnosticCopyBufferSizeBytes = 65536;
+    private const int MaxCachedVhdxSizeEntries = 1024;
 
-    private static readonly TimeSpan s_gpuCacheTtl = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan s_gpuCacheTtl = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan s_runningVhdxSizeCacheTtl = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan s_stoppedVhdxSizeCacheTtl = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan s_immutableVhdxSizeCacheTtl = TimeSpan.FromMinutes(10);
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly SandvisorConfigStore _configStore;
@@ -48,9 +56,12 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly bool _ownsDependencies;
     private readonly CancellationTokenSource _orchestratorCts = new();
     private readonly Lock _gpuCacheLock = new();
+    private readonly ConcurrentDictionary<string, CachedFileSize> _vhdxSizeCache =
+        new(StringComparer.OrdinalIgnoreCase);
 
     private IReadOnlyList<HostGpuDeviceInfo>? _cachedHostGpus;
     private long _gpuCacheExpiresAtMs;
+    private long _vhdxSizeCacheEpoch;
     private int _disposed;
 
     public SandboxOrchestrator(
@@ -192,6 +203,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _runtimeCoordinator.AttachTelemetrySessionLifecycleHooks(
             _telemetryCoordinator.MarkSandboxStopped,
             _telemetryCoordinator.NotifyAgentRestarted);
+        _runtimeCoordinator.AttachBackgroundDiskMutationHook(InvalidateVhdxSizeCache);
         _storageCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
     }
 
@@ -392,6 +404,11 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.UnsupportedCommand", request.Command ?? string.Empty)),
             };
 
+            if (!isPassivePollCommand && response.Success)
+            {
+                InvalidateVhdxSizeCache();
+            }
+
             return SanitizeResponseForCaller(response, caller, isAdmin);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -458,6 +475,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
 
     private void OnManualTemplateSealed(SoftwareTemplateRecord template)
     {
+        InvalidateVhdxSizeCache();
         if (Volatile.Read(ref _disposed) != 0 || !HostEnvironmentService.IsRunningElevated())
         {
             return;
@@ -1232,7 +1250,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             ErrorCode: IpcErrorCodes.ElevationRequired);
     }
 
-    private static IpcResponse SanitizeResponseForCaller(
+    private IpcResponse SanitizeResponseForCaller(
         IpcResponse response,
         CallerIdentityInfo caller,
         bool isAdmin)
@@ -1272,7 +1290,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         };
     }
 
-    private static SandvisorStateDocument FilterAndSanitizeStateForCaller(
+    private SandvisorStateDocument FilterAndSanitizeStateForCaller(
         SandvisorStateDocument state,
         CallerIdentityInfo caller,
         bool isAdmin)
@@ -1310,9 +1328,11 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         };
     }
 
-    private static SoftwareTemplateRecord SanitizeTemplateForCaller(SoftwareTemplateRecord template)
+    private SoftwareTemplateRecord SanitizeTemplateForCaller(SoftwareTemplateRecord template)
     {
-        long? fileSizeBytes = TryReadFileSizeBestEffort(template.VhdxPath);
+        bool isImmutable = template.IsSealedReadOnly && !_runtimeCoordinator.IsTemplateInMaintenance(template.Id);
+        TimeSpan ttl = isImmutable ? s_immutableVhdxSizeCacheTtl : s_runningVhdxSizeCacheTtl;
+        long? fileSizeBytes = TryReadCachedFileSizeBestEffort(template.VhdxPath, ttl, isImmutable);
         if (string.IsNullOrEmpty(template.ProtectedPasswordBase64)
             && template.FileSizeBytes == fileSizeBytes)
         {
@@ -1326,9 +1346,11 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         };
     }
 
-    private static SandboxProfile PopulateSandboxDiskSizes(SandboxProfile sandbox)
+    private SandboxProfile PopulateSandboxDiskSizes(SandboxProfile sandbox)
     {
-        long? activeFileSizeBytes = TryReadFileSizeBestEffort(sandbox.ActiveVhdxPath);
+        bool isStopped = !_runtimeCoordinator.IsRunning(sandbox.Id);
+        TimeSpan ttl = isStopped ? s_stoppedVhdxSizeCacheTtl : s_runningVhdxSizeCacheTtl;
+        long? activeFileSizeBytes = TryReadCachedFileSizeBestEffort(sandbox.ActiveVhdxPath, ttl, isImmutableSnapshot: isStopped);
         IReadOnlyList<SnapshotRecord> snapshots = sandbox.Snapshots;
         List<SnapshotRecord>? updatedSnapshots = null;
 
@@ -1354,18 +1376,50 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         };
     }
 
-    private static SnapshotRecord PopulateSnapshotDiskSize(SnapshotRecord snapshot)
+    private SnapshotRecord PopulateSnapshotDiskSize(SnapshotRecord snapshot)
     {
-        long? fileSizeBytes = TryReadFileSizeBestEffort(snapshot.FrozenVhdxPath);
+        long? fileSizeBytes = TryReadCachedFileSizeBestEffort(snapshot.FrozenVhdxPath, s_immutableVhdxSizeCacheTtl, isImmutableSnapshot: true);
         return snapshot.FileSizeBytes == fileSizeBytes
             ? snapshot
             : snapshot with { FileSizeBytes = fileSizeBytes };
     }
 
-    private static long? TryReadFileSizeBestEffort(string? filePath)
+    private void InvalidateVhdxSizeCache()
     {
+        Interlocked.Increment(ref _vhdxSizeCacheEpoch);
+        _vhdxSizeCache.Clear();
+    }
+
+    private long? TryReadCachedFileSizeBestEffort(string? filePath, TimeSpan ttl, bool isImmutableSnapshot)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return null;
+        }
+
+        long nowTs = Stopwatch.GetTimestamp();
+        if (_vhdxSizeCache.TryGetValue(filePath, out CachedFileSize cached)
+            && (!isImmutableSnapshot || cached.IsImmutableSnapshot)
+            && Stopwatch.GetElapsedTime(cached.CapturedAtTimestamp, nowTs) < ttl)
+        {
+            return cached.SizeBytes;
+        }
+
+        long capturedEpoch = Volatile.Read(ref _vhdxSizeCacheEpoch);
         long bytes = HostEnvironmentService.TryGetFileSizeBytes(filePath);
-        return bytes >= 0 ? bytes : null;
+        long? resolved = bytes >= 0 ? bytes : null;
+
+        if (Volatile.Read(ref _vhdxSizeCacheEpoch) == capturedEpoch)
+        {
+            if (_vhdxSizeCache.Count >= MaxCachedVhdxSizeEntries)
+            {
+                _vhdxSizeCache.Clear();
+            }
+
+            _vhdxSizeCache[filePath] = new CachedFileSize(resolved, nowTs, isImmutableSnapshot);
+        }
+
+        return resolved;
     }
 
     private static List<SandboxProfile> FilterSandboxesListForCaller(

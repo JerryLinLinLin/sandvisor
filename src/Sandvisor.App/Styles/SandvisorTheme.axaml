@@ -643,6 +643,32 @@
   <Style Selector="Border.FlatRow.ActivityRow.Selected">
     <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
   </Style>
+
+  <!-- Unstyled Virtualized ListBox Container (Preserves Exact FlatRow Visuals With VirtualizingStackPanel) -->
+  <Style Selector="ListBox.VirtualizedFlatList">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Padding" Value="0" />
+  </Style>
+  <Style Selector="ListBox.VirtualizedFlatList ListBoxItem">
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="Margin" Value="0" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+  </Style>
+  <Style Selector="ListBox.VirtualizedFlatList ListBoxItem:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="ListBox.VirtualizedFlatList ListBoxItem:selected /template/ ContentPresenter">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="ListBox.VirtualizedFlatList ListBoxItem:selected:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="ListBox.VirtualizedFlatList ListBoxItem:selected:focus /template/ ContentPresenter">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
   <Style Selector="Border.FlatRow.ActivityRow.Selected:pointerover">
     <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
   </Style>
@@ -759,13 +785,16 @@
     <Setter Property="TextElement.Foreground" Value="{DynamicResource DotWarnBrush}" />
   </Style>
 
-  <!-- Animated Pulsing Halo for Active Live Dots -->
+  <!-- Animated Pulsing Halo for Active Live Dots (Only Ticks When Effectively Visible & Window Not Minimized) -->
   <Style Selector="Ellipse.StatusPulseRing">
     <Setter Property="Width" Value="15" />
     <Setter Property="Height" Value="15" />
     <Setter Property="Fill" Value="{DynamicResource AccentTextBrush}" />
     <Setter Property="IsHitTestVisible" Value="False" />
     <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+    <Setter Property="controls:EffectiveVisibilityAnimation.Enable" Value="True" />
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) Ellipse.StatusPulseRing.ActiveAnim">
     <Style.Animations>
       <Animation Duration="0:0:1.6" IterationCount="INFINITE">
         <KeyFrame Cue="0%">
@@ -1026,34 +1055,6 @@
     <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
   </Style>
 
-  <!-- Rounded Tray Context Menu Items -->
-  <Style Selector="Button.TrayMenuItem">
-    <Setter Property="Height" Value="32" />
-    <Setter Property="Padding" Value="10,0" />
-    <Setter Property="CornerRadius" Value="6" />
-    <Setter Property="Background" Value="Transparent" />
-    <Setter Property="BorderThickness" Value="0" />
-    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
-    <Setter Property="FontSize" Value="13" />
-    <Setter Property="FontWeight" Value="Normal" />
-    <Setter Property="HorizontalAlignment" Value="Stretch" />
-    <Setter Property="HorizontalContentAlignment" Value="Left" />
-  </Style>
-  <Style Selector="Button.TrayMenuItem:pointerover">
-    <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
-    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
-  </Style>
-  <Style Selector="Button.TrayMenuItem:pressed">
-    <Setter Property="Background" Value="{DynamicResource PressedBgBrush}" />
-  </Style>
-  <Style Selector="Button.TrayMenuItem.Danger:pointerover">
-    <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}" />
-    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
-  </Style>
-  <Style Selector="Button.TrayMenuItem.Danger:pointerover TextBlock">
-    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
-  </Style>
-
   <!-- Flat Slider (4px track + 14px circular Apple Pro Blue thumb) -->
   <Style Selector="Slider.FlatSlider">
     <Setter Property="Width" Value="165" />
@@ -1292,6 +1293,9 @@
 
   <Style Selector="Arc.OnboardingSpinner">
     <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+    <Setter Property="controls:EffectiveVisibilityAnimation.Enable" Value="True" />
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) Arc.OnboardingSpinner.ActiveAnim">
     <Style.Animations>
       <Animation Duration="0:0:0.85" IterationCount="INFINITE">
         <KeyFrame Cue="0%">

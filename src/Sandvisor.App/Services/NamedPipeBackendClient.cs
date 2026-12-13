@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
 using Sandvisor.App.Localization;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -16,13 +18,19 @@ namespace Sandvisor.App.Services;
 /// serialized UAC administrator session leases when an operation returns
 /// <see cref="IpcErrorCodes.ElevationRequired"/>.
 /// </summary>
-public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposable
+public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, IDisposable
 {
+    private readonly record struct PooledPipe(NamedPipeClientStream Stream, long LastUsedTimestamp);
+
     private const int PipeConnectTimeoutMs = 1200;
+    private const int MaxPooledConnections = 2;
+    private static readonly TimeSpan s_pooledConnectionIdleTimeout = TimeSpan.FromSeconds(30);
 
     private readonly string _pipeName;
     private readonly Func<CancellationToken, Task<bool>> _requestAdminElevationAsync;
     private readonly SemaphoreSlim _elevationGate = new(1, 1);
+    private readonly Lock _poolLock = new();
+    private readonly List<PooledPipe> _idlePool = new(MaxPooledConnections);
     private long _elevationEpoch;
     private volatile bool _isServiceConnected;
     private int _offlineWarningLogged;
@@ -129,6 +137,32 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
         }
     }
 
+    public void CloseIdleConnections()
+    {
+        List<NamedPipeClientStream>? toDispose = null;
+        lock (_poolLock)
+        {
+            if (_idlePool.Count > 0)
+            {
+                toDispose = new List<NamedPipeClientStream>(_idlePool.Count);
+                for (int i = 0; i < _idlePool.Count; i++)
+                {
+                    toDispose.Add(_idlePool[i].Stream);
+                }
+
+                _idlePool.Clear();
+            }
+        }
+
+        if (toDispose is not null)
+        {
+            for (int i = 0; i < toDispose.Count; i++)
+            {
+                toDispose[i].Dispose();
+            }
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -137,6 +171,7 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
         }
 
         _disposed = true;
+        CloseIdleConnections();
         _elevationGate.Dispose();
     }
 
@@ -171,19 +206,7 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
         long startTimestamp = Stopwatch.GetTimestamp();
         try
         {
-            await using var pipe = new NamedPipeClientStream(
-                ".",
-                _pipeName,
-                PipeDirection.InOut,
-                PipeOptions.Asynchronous,
-                TokenImpersonationLevel.Impersonation);
-
-            await pipe.ConnectAsync(PipeConnectTimeoutMs, cancellationToken);
-            await IpcFraming.SendAsync(pipe, localizedRequest, SandvisorIpcJsonContext.Default.IpcRequest, cancellationToken);
-            IpcResponse? response = await IpcFraming.ReceiveAsync(
-                pipe,
-                SandvisorIpcJsonContext.Default.IpcResponse,
-                cancellationToken);
+            IpcResponse? response = await SendWithPooledPipeAsync(localizedRequest, cancellationToken);
 
             SetConnectionState(true);
             double elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
@@ -198,7 +221,7 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
                 return new IpcResponse(
                     localizedRequest.RequestId,
                     Success: false,
-                    ErrorMessage: Loc.Instance.ServiceEmptyResponse);
+                    ErrorMessage: AppStrings.Get("Service.EmptyResponse"));
             }
 
             if (response.Success)
@@ -222,6 +245,7 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
         }
         catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException)
         {
+            CloseIdleConnections();
             double elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
             bool isRepeatedGetStatusPoll = string.Equals(localizedRequest.Command, IpcCommands.GetStatus, StringComparison.Ordinal)
                 && Interlocked.CompareExchange(ref _offlineWarningLogged, 1, 0) != 0;
@@ -249,7 +273,7 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
             return new IpcResponse(
                 localizedRequest.RequestId,
                 Success: false,
-                ErrorMessage: Loc.Instance.ServiceOfflineOperationBlocked);
+                ErrorMessage: AppStrings.Get("Service.OfflineOperationBlocked"));
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
         {
@@ -263,6 +287,196 @@ public sealed class NamedPipeBackendClient : ISandvisorBackendClient, IDisposabl
             throw;
         }
     }
+
+    private async Task<IpcResponse?> SendWithPooledPipeAsync(
+        IpcRequest localizedRequest,
+        CancellationToken cancellationToken)
+    {
+        NamedPipeClientStream? rented = TryRentPipe();
+        if (rented is not null)
+        {
+            bool sendCompleted = false;
+            try
+            {
+                await IpcFraming.SendAsync(rented, localizedRequest, SandvisorIpcJsonContext.Default.IpcRequest, cancellationToken);
+                sendCompleted = true;
+                IpcResponse? pooledResponse = await IpcFraming.ReceiveAsync(
+                    rented,
+                    SandvisorIpcJsonContext.Default.IpcResponse,
+                    cancellationToken);
+
+                if (pooledResponse is not null)
+                {
+                    ReturnPipeToPool(rented);
+                    rented = null;
+                    return pooledResponse;
+                }
+
+                // Server closed an idle pooled connection cleanly before answering.
+                if (!IsIdempotentReadCommand(localizedRequest.Command))
+                {
+                    return null;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException
+                && (!sendCompleted || IsIdempotentReadCommand(localizedRequest.Command)))
+            {
+                // Stale pooled pipe (for example after service restart); retry once on a fresh connection.
+            }
+            finally
+            {
+                if (rented is not null)
+                {
+                    await rented.DisposeAsync();
+                }
+            }
+        }
+
+        NamedPipeClientStream freshPipe = new(
+            ".",
+            _pipeName,
+            PipeDirection.InOut,
+            PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Impersonation);
+        bool returned = false;
+        try
+        {
+            await freshPipe.ConnectAsync(PipeConnectTimeoutMs, cancellationToken);
+            await IpcFraming.SendAsync(freshPipe, localizedRequest, SandvisorIpcJsonContext.Default.IpcRequest, cancellationToken);
+            IpcResponse? response = await IpcFraming.ReceiveAsync(
+                freshPipe,
+                SandvisorIpcJsonContext.Default.IpcResponse,
+                cancellationToken);
+
+            if (response is not null && freshPipe.IsConnected)
+            {
+                ReturnPipeToPool(freshPipe);
+                returned = true;
+            }
+
+            return response;
+        }
+        finally
+        {
+            if (!returned)
+            {
+                await freshPipe.DisposeAsync();
+            }
+        }
+    }
+
+    private NamedPipeClientStream? TryRentPipe()
+    {
+        List<NamedPipeClientStream>? staleToDispose = null;
+        NamedPipeClientStream? candidate = null;
+        long nowTs = Stopwatch.GetTimestamp();
+
+        lock (_poolLock)
+        {
+            while (_idlePool.Count > 0)
+            {
+                int lastIdx = _idlePool.Count - 1;
+                PooledPipe entry = _idlePool[lastIdx];
+                _idlePool.RemoveAt(lastIdx);
+
+                if (entry.Stream.IsConnected
+                    && Stopwatch.GetElapsedTime(entry.LastUsedTimestamp, nowTs) < s_pooledConnectionIdleTimeout
+                    && IsPipeAlive(entry.Stream))
+                {
+                    candidate = entry.Stream;
+                    break;
+                }
+
+                staleToDispose ??= [];
+                staleToDispose.Add(entry.Stream);
+            }
+        }
+
+        if (staleToDispose is not null)
+        {
+            for (int i = 0; i < staleToDispose.Count; i++)
+            {
+                staleToDispose[i].Dispose();
+            }
+        }
+
+        return candidate;
+    }
+
+    private void ReturnPipeToPool(NamedPipeClientStream pipe)
+    {
+        bool stored = false;
+        lock (_poolLock)
+        {
+            if (!_disposed && pipe.IsConnected && _idlePool.Count < MaxPooledConnections)
+            {
+                _idlePool.Add(new PooledPipe(pipe, Stopwatch.GetTimestamp()));
+                stored = true;
+            }
+        }
+
+        if (!stored)
+        {
+            pipe.Dispose();
+        }
+    }
+
+    private static bool IsIdempotentReadCommand(string? command)
+    {
+        if (string.IsNullOrWhiteSpace(command))
+        {
+            return false;
+        }
+
+        return string.Equals(command, IpcCommands.GetStatus, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.GetActivityLog, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.GetBuildProgress, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.GetTemplateBuildProgress, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.GetSandboxTelemetry, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.GetSandboxTelemetrySummary, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.QuerySandboxTelemetryPage, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.EnumerateHostAdapters, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.EnumerateHostVpnAdapters, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsPipeAlive(NamedPipeClientStream pipe)
+    {
+        try
+        {
+            SafePipeHandle handle = pipe.SafePipeHandle;
+            if (handle.IsClosed || handle.IsInvalid)
+            {
+                return false;
+            }
+
+            return PeekNamedPipe(
+                handle,
+                nint.Zero,
+                0,
+                out _,
+                out uint bytesAvailable,
+                out _) && bytesAvailable == 0;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool PeekNamedPipe(
+        SafePipeHandle hNamedPipe,
+        nint lpBuffer,
+        uint nBufferSize,
+        out uint lpBytesRead,
+        out uint lpTotalBytesAvail,
+        out uint lpBytesLeftThisMessage);
 
     private void SetConnectionState(bool connected)
     {

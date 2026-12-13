@@ -1593,6 +1593,106 @@ public sealed partial class BehaviorTelemetryEndToEndTests
         }
     }
 
+    [Fact]
+    public async Task TelemetryCoordinatorEvictsStoppedAndIdleSqliteDatabasesAndReopensCleanly()
+    {
+        const string SandboxId = "sbx-perf-idle-evict";
+        const string SandboxName = "Idle Eviction Lab";
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorIdleEvict_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        string dbPath = SandboxTelemetryDatabase.GetDatabasePath(workspace, SandboxId);
+
+        try
+        {
+            using var configStore = new SandvisorConfigStore(workspace);
+            configStore.EnsureDirectoryStructure();
+            var hcs = new HcsComputeManager();
+            using var hcn = new HcnNetworkManager();
+            var vhdx = new VhdxManager();
+            await using var standby = new WarmStandbyPool(configStore, hcs, hcn, vhdx);
+            var guestClient = new GuestControlClient();
+            var runtime = new SandboxRuntimeCoordinator(configStore, hcs, hcn, vhdx, standby, guestClient, NullLogger.Instance);
+            using var coordinator = new SandboxTelemetryCoordinator(configStore, guestClient, runtime)
+            {
+                IdleDatabaseTimeout = TimeSpan.FromMilliseconds(150),
+            };
+
+            var caller = new CallerIdentityInfo(
+                Environment.ProcessId,
+                PipeSecurityHelper.GetCurrentUserSid(),
+                IsElevatedAdmin: true);
+
+            // 1. Writing telemetry opens the SQLite database slot.
+            var batch = new GuestTelemetryBatch(
+                LastSequence: 1,
+                Processes:
+                [
+                    new TelemetryProcessRecord(
+                        ProcessId: 4040,
+                        ParentProcessId: 1000,
+                        ImageName: "sample.exe",
+                        ImagePath: @"C:\Samples\sample.exe",
+                        CommandLine: "sample.exe",
+                        StartedAtUtc: DateTimeOffset.UtcNow,
+                        ExitedAtUtc: null,
+                        ExitCode: null,
+                        IsAlive: true,
+                        IsTrackedRoot: true,
+                        Source: TelemetrySource.LiveKernel,
+                        ProcessStartKey: 40401),
+                ],
+                Files: [],
+                Registry: [],
+                Network: []);
+            coordinator.MergeGuestBatch(SandboxId, SandboxName, batch, ownerSid: caller.Sid);
+            Assert.Equal(1, coordinator.OpenDatabaseCount);
+
+            // 2. MarkSandboxStopped marks running processes exited AND closes/evicts the SQLite connection immediately.
+            coordinator.MarkSandboxStopped(SandboxId);
+            Assert.Equal(0, coordinator.OpenDatabaseCount);
+
+            // 3. Querying a stopped sandbox lazily re-opens the DB with durable data intact, then auto-evicts after IdleDatabaseTimeout.
+            IpcResponse summaryResp = await coordinator.HandleGetSandboxTelemetrySummaryAsync(
+                Guid.NewGuid().ToString("N"),
+                SandboxId,
+                caller,
+                ct);
+            Assert.True(summaryResp.Success, summaryResp.ErrorMessage);
+            Assert.NotNull(summaryResp.TelemetrySummary);
+            Assert.Equal(1, summaryResp.TelemetrySummary.ProcessCount);
+            Assert.All(summaryResp.TelemetrySummary.GraphProcesses, static p => Assert.False(p.IsAlive));
+            Assert.Equal(1, coordinator.OpenDatabaseCount);
+
+            // Wait for the one-shot idle eviction timer to close and retire the stopped database.
+            DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+            while (coordinator.OpenDatabaseCount > 0 && DateTimeOffset.UtcNow < deadline)
+            {
+                await Task.Delay(50, ct);
+            }
+
+            Assert.Equal(0, coordinator.OpenDatabaseCount);
+        }
+        finally
+        {
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+    }
+
     private static async Task<GuestControlResponse> SendGuestControlAsync(
         Stream stream,
         GuestControlRequest request,

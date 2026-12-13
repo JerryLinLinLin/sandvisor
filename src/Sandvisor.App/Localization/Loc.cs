@@ -1,7 +1,4 @@
-using System.Collections.Frozen;
 using System.ComponentModel;
-using System.Globalization;
-using System.Text.Json.Serialization;
 using Avalonia;
 using Avalonia.Threading;
 using Sandvisor.Core.Localization;
@@ -16,13 +13,6 @@ namespace Sandvisor.App.Localization;
 /// </summary>
 public sealed partial class Loc : INotifyPropertyChanged
 {
-    private static readonly FrozenDictionary<string, FrozenDictionary<string, string>> s_appCatalogs =
-        LocaleCatalogLoader.LoadEmbeddedJsonLocales(
-            typeof(Loc).Assembly,
-            "AppLocales",
-            AppLocaleJsonContext.Default.DictionaryStringString,
-            StringComparer.OrdinalIgnoreCase);
-
     public static Loc Instance { get; } = new();
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -808,77 +798,14 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SandboxesAdminViewTooltip => GetApp("Sandboxes.AdminViewTooltip");
     public string CommonElevationCancelled => GetApp("Common.ElevationCancelled");
 
-    public static bool HasAppKey(string? key)
-    {
-        if (string.IsNullOrWhiteSpace(key))
-        {
-            return false;
-        }
+    public static bool HasAppKey(string? key) => AppStrings.HasKey(key);
 
-        foreach (FrozenDictionary<string, string> catalog in s_appCatalogs.Values)
-        {
-            if (catalog.ContainsKey(key))
-            {
-                return true;
-            }
-        }
+    public static string GetApp(string key) => AppStrings.Get(key);
 
-        return false;
-    }
+    public static string FormatApp(string key, params object?[] args) => AppStrings.Format(key, args);
 
-    public static string GetApp(string key)
-    {
-        return SandvisorLocalizer.LookupFromCatalogs(
-            s_appCatalogs,
-            SandvisorLocalizer.EffectiveLanguage,
-            key);
-    }
-
-    public static string FormatApp(string key, params object?[] args)
-    {
-        return string.Format(CultureInfo.CurrentCulture, GetApp(key), args);
-    }
-
-    public static string FormatAppOrFallback(string? key, IReadOnlyList<string>? args, string fallback)
-    {
-        if (string.IsNullOrWhiteSpace(key) || !HasAppKey(key))
-        {
-            return fallback;
-        }
-
-        string template = GetApp(key);
-        if (args is null || args.Count == 0)
-        {
-            return template;
-        }
-
-        object[] boxed = new object[args.Count];
-        for (int i = 0; i < args.Count; i++)
-        {
-            string rawArg = args[i];
-            if (SandvisorLocalizer.HasKey(rawArg))
-            {
-                boxed[i] = SandvisorLocalizer.Get(rawArg);
-            }
-            else if (HasAppKey(rawArg))
-            {
-                boxed[i] = GetApp(rawArg);
-            }
-            else
-            {
-                boxed[i] = rawArg;
-            }
-        }
-
-        try
-        {
-            return string.Format(CultureInfo.CurrentCulture, template, boxed);
-        }
-        catch (FormatException)
-        {
-            return fallback;
-        }
-    }
+    public static string FormatAppOrFallback(string? key, IReadOnlyList<string>? args, string fallback) =>
+        AppStrings.FormatOrFallback(key, args, fallback);
 
     private void OnLanguageChanged()
     {
@@ -891,7 +818,4 @@ public sealed partial class Loc : INotifyPropertyChanged
         Dispatcher.UIThread.Post(() =>
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(string.Empty)));
     }
-
-    [JsonSerializable(typeof(Dictionary<string, string>))]
-    private sealed partial class AppLocaleJsonContext : JsonSerializerContext;
 }

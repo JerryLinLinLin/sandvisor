@@ -22,8 +22,10 @@ using Sandvisor.App.Controls;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
+using Sandvisor.App.Tray;
 using Sandvisor.App.ViewModels;
 using Sandvisor.App.Views;
+using Sandvisor.Service.Ipc;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -2123,13 +2125,15 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 ["Clean System", "Dev Toolchain"],
                 viewModel.TemplateOptions.Select(static t => t.DisplayName).ToArray());
 
+            // Startup lazily mounts ONLY HomeView; unvisited views & OnboardingView are absent from the visual tree.
             HomeView homeView = FindSingleDescendant<HomeView>(window);
-            SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
-            InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
-            BaseImagesView baseImagesView = FindSingleDescendant<BaseImagesView>(window);
-            TemplatesView templatesView = FindSingleDescendant<TemplatesView>(window);
-            ActivityView activityView = FindSingleDescendant<ActivityView>(window);
-            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+            Assert.Empty(window.GetVisualDescendants().OfType<SandboxesView>());
+            Assert.Empty(window.GetVisualDescendants().OfType<InspectorView>());
+            Assert.Empty(window.GetVisualDescendants().OfType<BaseImagesView>());
+            Assert.Empty(window.GetVisualDescendants().OfType<TemplatesView>());
+            Assert.Empty(window.GetVisualDescendants().OfType<ActivityView>());
+            Assert.Empty(window.GetVisualDescendants().OfType<SettingsView>());
+            Assert.Empty(window.GetVisualDescendants().OfType<OnboardingView>());
 
             Border? heroDropZone = homeView.FindControl<Border>("HeroDropZone");
             Assert.NotNull(heroDropZone);
@@ -2161,36 +2165,38 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(viewModel.IsNetworkCustom);
             Assert.Equal(NetworkIsolationMode.Transparent, viewModel.SelectedNetworkMode);
 
-            // Verify all 7 top-level views toggle visibility cleanly.
-            UserControl[] allViews = [homeView, sandboxesView, inspectorView, baseImagesView, templatesView, activityView, settingsView];
-            (NavigationSection Section, Action Navigate, UserControl ActiveView)[] transitions =
+            // Verify all 7 top-level views lazy-mount cleanly, display exclusively, and heavy Inspector/Activity views unmount on leave.
+            (NavigationSection Section, Action Navigate, Func<UserControl> ResolveView)[] transitions =
             [
-                (NavigationSection.Home, () => viewModel.NavigateHomeCommand.Execute(null), homeView),
-                (NavigationSection.Sandboxes, () => viewModel.NavigateSandboxesCommand.Execute(null), sandboxesView),
-                (NavigationSection.Inspector, () => viewModel.NavigateInspectorCommand.Execute(null), inspectorView),
-                (NavigationSection.BaseImages, () => viewModel.NavigateBaseImagesCommand.Execute(null), baseImagesView),
-                (NavigationSection.Templates, () => viewModel.NavigateTemplatesCommand.Execute(null), templatesView),
-                (NavigationSection.Activity, () => viewModel.NavigateActivityCommand.Execute(null), activityView),
-                (NavigationSection.Settings, () => viewModel.NavigateSettingsCommand.Execute(null), settingsView),
-                (NavigationSection.Home, () => viewModel.NavigateHomeCommand.Execute(null), homeView),
+                (NavigationSection.Home, () => viewModel.NavigateHomeCommand.Execute(null), () => FindSingleDescendant<HomeView>(window)),
+                (NavigationSection.Sandboxes, () => viewModel.NavigateSandboxesCommand.Execute(null), () => FindSingleDescendant<SandboxesView>(window)),
+                (NavigationSection.Inspector, () => viewModel.NavigateInspectorCommand.Execute(null), () => FindSingleDescendant<InspectorView>(window)),
+                (NavigationSection.BaseImages, () => viewModel.NavigateBaseImagesCommand.Execute(null), () => FindSingleDescendant<BaseImagesView>(window)),
+                (NavigationSection.Templates, () => viewModel.NavigateTemplatesCommand.Execute(null), () => FindSingleDescendant<TemplatesView>(window)),
+                (NavigationSection.Activity, () => viewModel.NavigateActivityCommand.Execute(null), () => FindSingleDescendant<ActivityView>(window)),
+                (NavigationSection.Settings, () => viewModel.NavigateSettingsCommand.Execute(null), () => FindSingleDescendant<SettingsView>(window)),
+                (NavigationSection.Home, () => viewModel.NavigateHomeCommand.Execute(null), () => FindSingleDescendant<HomeView>(window)),
             ];
 
             for (int i = 0; i < transitions.Length; i++)
             {
-                (NavigationSection expectedSection, Action navigate, UserControl activeView) = transitions[i];
+                (NavigationSection expectedSection, Action navigate, Func<UserControl> resolveView) = transitions[i];
                 navigate();
                 PumpUi(window);
 
                 Assert.Equal(expectedSection, viewModel.CurrentSection);
+                UserControl activeView = resolveView();
                 Assert.True(activeView.IsVisible);
                 Assert.True(activeView.Bounds.Width > 0 && activeView.Bounds.Height > 0);
 
-                for (int j = 0; j < allViews.Length; j++)
+                if (expectedSection != NavigationSection.Inspector)
                 {
-                    if (!ReferenceEquals(allViews[j], activeView))
-                    {
-                        Assert.False(allViews[j].IsVisible);
-                    }
+                    Assert.Empty(window.GetVisualDescendants().OfType<InspectorView>());
+                }
+
+                if (expectedSection != NavigationSection.Activity)
+                {
+                    Assert.Empty(window.GetVisualDescendants().OfType<ActivityView>());
                 }
             }
 
@@ -2254,7 +2260,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.NotEqual(englishDropTitle, Loc.Instance.HomeDropTitle);
             Assert.Equal(Loc.Instance.HomeDropTitle, dropTitleBlock.Text);
 
-            // Structured Activity timeline entries re-translate live on language switch.
+            // Structured Activity timeline entries re-translate live on language switch (fetched on demand when Activity loads).
+            await viewModel.Activity.RefreshFromServiceAsync();
             Assert.Contains(
                 viewModel.Activity.VisibleEntries,
                 e => string.Equals(e.Title, SandvisorLocalizer.Get("Activity.ServiceReady"), StringComparison.Ordinal));
@@ -2288,6 +2295,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal(60, finalPersisted.ProcessExitGracePeriodSeconds);
 
             // Settings view must have zero explicit Save button (real-time auto-save only).
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
             SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
             Assert.DoesNotContain(
                 settingsView.GetVisualDescendants().OfType<Button>(),
@@ -2746,7 +2755,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 Assert.Contains(viewModel.ExistingSandboxes, s => s.IsTemporaryEphemeral && s.IsRunning);
                 Assert.Contains(viewModel.Sandboxes.Sandboxes, s => s.IsTemporaryEphemeral && s.IsRunning);
 
-                // Activity timeline must show merged service + client events.
+                // Activity timeline fetches service + client events on demand when navigated to Activity.
+                viewModel.NavigateActivityCommand.Execute(null);
+                await viewModel.Activity.RefreshFromServiceAsync();
+                PumpUi(window);
                 Assert.True(viewModel.Activity.HasEntries);
                 Assert.Contains(viewModel.Activity.VisibleEntries, e => e.Title.Contains("Sandvisor service ready", StringComparison.Ordinal));
             }
@@ -4902,6 +4914,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             await viewModel.Inspector.RefreshTelemetryAsync();
             PumpUi(window);
 
+            inspectorView = FindSingleDescendant<InspectorView>(window);
             Assert.False(viewModel.Inspector.IsMonitoringEnabled);
             Assert.True(viewModel.Inspector.IsMonitoringDisabled);
             Border? disabledBanner = inspectorView.FindControl<Border>("MonitoringDisabledBanner");
@@ -4916,14 +4929,17 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal(NavigationSection.Sandboxes, viewModel.CurrentSection);
             Assert.Equal(SandboxDetailTab.General, viewModel.Sandboxes.SelectedDetailTab);
 
-            // Re-enable cleanly on that sandbox -> banner hides.
+            // Re-enable cleanly on that sandbox -> remounted InspectorView hides the banner.
             viewModel.Sandboxes.EditEnableBehaviorMonitoring = true;
             await viewModel.Sandboxes.WaitForPendingSaveAsync();
             viewModel.NavigateInspectorCommand.Execute(null);
             await viewModel.Inspector.RefreshTelemetryAsync();
             PumpUi(window);
+            InspectorView remountedInspectorView = FindSingleDescendant<InspectorView>(window);
+            Border? remountedBanner = remountedInspectorView.FindControl<Border>("MonitoringDisabledBanner");
+            Assert.NotNull(remountedBanner);
             Assert.True(viewModel.Inspector.IsMonitoringEnabled);
-            Assert.False(disabledBanner.IsVisible);
+            Assert.False(remountedBanner.IsVisible);
         }
         finally
         {
@@ -6084,9 +6100,14 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             viewModel.Notifications.Clear();
             usePopulatedState = true;
             await viewModel.RefreshStateAsync();
-            await viewModel.Inspector.RefreshTelemetryAsync();
             viewModel.NavigateInspectorCommand.Execute(null);
+            await viewModel.Inspector.RefreshTelemetryAsync();
             PumpUi(window);
+
+            inspectorView = FindSingleDescendant<InspectorView>(window);
+            sandboxCombo = inspectorView.FindControl<ComboBox>("InspectorSandboxComboBox")!;
+            emptyState = inspectorView.FindControl<StackPanel>("InspectorEmptySandboxesState")!;
+            activeWorkspace = inspectorView.FindControl<Grid>("InspectorActiveWorkspace")!;
 
             Assert.True(viewModel.Inspector.HasSandboxes);
             Assert.True(sandboxCombo.IsEnabled);
@@ -7701,8 +7722,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(viewModel.IsLicensesDialogOpen);
             Assert.True(licensesBackdrop.IsEffectivelyVisible);
 
-            SelectableTextBlock? noticesBlock = window.FindControl<SelectableTextBlock>("ThirdPartyLicensesTextBlock");
-            Assert.NotNull(noticesBlock);
+            SelectableTextBlock noticesBlock = FindSingleDescendant<SelectableTextBlock>(licensesBackdrop);
+            Assert.Equal("ThirdPartyLicensesTextBlock", noticesBlock.Name);
             Assert.True(noticesBlock.IsEffectivelyVisible);
 
             string notices = noticesBlock.Text ?? string.Empty;
@@ -7887,9 +7908,9 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
 
             Border? customNetBackdrop = window.FindControl<Border>("CustomNetworkBackdrop");
-            NetworkConfigEditor? customDialogEditor = window.FindControl<NetworkConfigEditor>("CustomDialogNetworkEditor");
             Assert.NotNull(customNetBackdrop);
-            Assert.NotNull(customDialogEditor);
+            NetworkConfigEditor customDialogEditor = FindSingleDescendant<NetworkConfigEditor>(customNetBackdrop);
+            Assert.Equal("CustomDialogNetworkEditor", customDialogEditor.Name);
             Assert.True(viewModel.IsCustomNetworkDialogOpen);
             Assert.True(customNetBackdrop.IsEffectivelyVisible);
 
@@ -7957,6 +7978,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             await viewModel.SetNetworkCustomCommand.ExecuteAsync(null);
             PumpUi(window);
 
+            customDialogEditor = FindSingleDescendant<NetworkConfigEditor>(customNetBackdrop);
+            dialogVpnCombo = customDialogEditor.FindControl<ComboBox>("VpnAdapterComboBox")!;
+            dialogPhysicalCombo = customDialogEditor.FindControl<ComboBox>("PhysicalAdapterComboBox")!;
+
             NetworkConfigEditorViewModel dialogEditorVm = viewModel.CustomNetworkDialog.NetworkEditor;
             dialogEditorVm.SelectModeCommand.Execute("Transparent");
             PumpUi(window);
@@ -7982,6 +8007,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
             await viewModel.SetNetworkCustomCommand.ExecuteAsync(null);
             PumpUi(window);
+
+            customDialogEditor = FindSingleDescendant<NetworkConfigEditor>(customNetBackdrop);
+            dialogVpnCombo = customDialogEditor.FindControl<ComboBox>("VpnAdapterComboBox")!;
+            dialogPhysicalCombo = customDialogEditor.FindControl<ComboBox>("PhysicalAdapterComboBox")!;
 
             dialogEditorVm.SelectModeCommand.Execute("StandardNat");
             PumpUi(window);
@@ -8087,6 +8116,14 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             await viewModel.RefreshStateAsync();
             PumpUi(window);
 
+            // Wizard view is lazy-mounted ONLY once opened.
+            Assert.Empty(window.GetVisualDescendants().OfType<NewSandboxWizardView>());
+
+            // 1. Wizard Step 2 (`WizardNetworkEditor`): unified 5-mode order, sub-options visibility, and StandardNat persistence.
+            viewModel.OpenNewSandboxWizardCommand.Execute(null);
+            await viewModel.NewSandboxWizard.RefreshAdaptersAsync();
+            PumpUi(window);
+
             NewSandboxWizardView wizardView = FindSingleDescendant<NewSandboxWizardView>(window);
             NetworkConfigEditor? wizardNetworkEditor = wizardView.FindControl<NetworkConfigEditor>("WizardNetworkEditor");
             Assert.NotNull(wizardNetworkEditor);
@@ -8098,9 +8135,6 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.NotNull(wizardVpnStatusText);
             Assert.NotNull(wizardPhysicalCombo);
 
-            // 1. Wizard Step 2 (`WizardNetworkEditor`): unified 5-mode order, sub-options visibility, and StandardNat persistence.
-            viewModel.OpenNewSandboxWizardCommand.Execute(null);
-            await viewModel.NewSandboxWizard.RefreshAdaptersAsync();
             viewModel.NewSandboxWizard.Name = "Wizard Custom NAT Lab";
             viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
             PumpUi(window);
@@ -8154,6 +8188,13 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             // 2. Wizard Step 2: Transparent reveals PhysicalAdapterComboBox and persists ExternalAdapterName.
             viewModel.OpenNewSandboxWizardCommand.Execute(null);
             await viewModel.NewSandboxWizard.RefreshAdaptersAsync();
+            PumpUi(window);
+            wizardView = FindSingleDescendant<NewSandboxWizardView>(window);
+            wizardNetworkEditor = wizardView.FindControl<NetworkConfigEditor>("WizardNetworkEditor")!;
+            wizardVpnCombo = wizardNetworkEditor.FindControl<ComboBox>("VpnAdapterComboBox")!;
+            wizardVpnStatusText = wizardNetworkEditor.FindControl<TextBlock>("VpnAdapterStatusText")!;
+            wizardPhysicalCombo = wizardNetworkEditor.FindControl<ComboBox>("PhysicalAdapterComboBox")!;
+
             viewModel.NewSandboxWizard.Name = "Wizard Bridge Lab";
             viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
             wizardNetVm.SelectModeCommand.Execute("Transparent");
@@ -8180,6 +8221,13 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             // 3. Wizard Step 2: VpnTunnel reveals VpnAdapterComboBox + VpnAdapterStatusText and persists VpnAdapterId/Name.
             viewModel.OpenNewSandboxWizardCommand.Execute(null);
             await viewModel.NewSandboxWizard.RefreshAdaptersAsync();
+            PumpUi(window);
+            wizardView = FindSingleDescendant<NewSandboxWizardView>(window);
+            wizardNetworkEditor = wizardView.FindControl<NetworkConfigEditor>("WizardNetworkEditor")!;
+            wizardVpnCombo = wizardNetworkEditor.FindControl<ComboBox>("VpnAdapterComboBox")!;
+            wizardVpnStatusText = wizardNetworkEditor.FindControl<TextBlock>("VpnAdapterStatusText")!;
+            wizardPhysicalCombo = wizardNetworkEditor.FindControl<ComboBox>("PhysicalAdapterComboBox")!;
+
             viewModel.NewSandboxWizard.Name = "Wizard VPN Lab";
             viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
             wizardNetVm.SelectModeCommand.Execute("VpnTunnel");
@@ -11904,6 +11952,229 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             window.AllowExit = true;
             window.Close();
         }
+    }
+
+    [AvaloniaFact]
+    public async Task PerformanceOptimizationsGateAnimationsAdaptivePollingLazyUnmountPipePoolingAndTrayBridge()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        // 1. Animation gating + Adaptive polling + On-demand Activity + Heavy view unmount/reload.
+        SandvisorStateDocument seed = CreateSeedState("en-US");
+        var backend = new RecordingBackendClient(seed);
+        backend.SetTelemetry(ReviewSandboxId, CreateRichTelemetrySnapshot(ReviewSandboxId, "7-Zip Review Lab", isRunning: false));
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: true)
+        {
+            HideToTrayOnClose = true,
+        };
+        window.Show();
+        try
+        {
+            await window.InitializeAsync();
+            PumpUi(window);
+
+            // While on Home, RefreshStateAsync must NOT poll GetActivityLog.
+            Assert.DoesNotContain(backend.SentRequests, static r => r.Command == IpcCommands.GetActivityLog);
+
+            // Hidden StatusPulseRing controls must NOT carry ActiveAnim when idle.
+            List<Avalonia.Controls.Shapes.Ellipse> pulseRings = window
+                .GetVisualDescendants()
+                .OfType<Avalonia.Controls.Shapes.Ellipse>()
+                .Where(static e => e.Classes.Contains("StatusPulseRing"))
+                .ToList();
+            Assert.NotEmpty(pulseRings);
+            Assert.All(pulseRings, static ring => Assert.DoesNotContain(EffectiveVisibilityAnimation.ActiveClassName, ring.Classes));
+
+            // Foreground focused window polls at 4s; hiding to tray with 0 running sandboxes stops polling completely.
+            Assert.True(window.IsPollingTimerEnabled);
+            Assert.Equal(TimeSpan.FromSeconds(4), window.CurrentPollingInterval);
+
+            window.Close(); // HideToTrayOnClose = true -> Hide()
+            PumpUi(window);
+            Assert.False(window.IsVisible);
+            Assert.False(window.IsPollingTimerEnabled);
+
+            // With a running sandbox while hidden, BackgroundWorkStateChanged AUTOMATICALLY re-arms 12s background polling!
+            backend.SetRunningSandboxes(
+            [
+                new RunningSandboxInfo(
+                    ReviewSandboxId,
+                    "vm-review",
+                    "7-Zip Review Lab",
+                    LifecycleMode.Persistent,
+                    SandboxInstanceState.Running,
+                    ActiveWindowCount: 1,
+                    ActiveProcessCount: 1,
+                    LocalRdpTunnelPort: 54001,
+                    BorderAccentHex: "#0066CC",
+                    GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                    ProtectedPasswordBase64: null,
+                    StartedAtUtc: DateTimeOffset.UtcNow),
+            ]);
+            await viewModel.RefreshStateAsync(isBackgroundOnly: true, ct);
+            PumpUi(window);
+            Assert.True(window.IsPollingTimerEnabled);
+            Assert.Equal(TimeSpan.FromSeconds(12), window.CurrentPollingInterval);
+
+            // Restoring window returns to 4s foreground cadence.
+            window.RestoreFromTray();
+            PumpUi(window);
+            Assert.True(window.IsVisible);
+            Assert.Equal(TimeSpan.FromSeconds(4), window.CurrentPollingInterval);
+
+            // Entering Inspector mounts InspectorView and loads telemetry; leaving unmounts it and clears transient data.
+            viewModel.NavigateInspectorCommand.Execute(null);
+            await viewModel.Inspector.RefreshTelemetryAsync(ct);
+            PumpUi(window);
+            Assert.Single(window.GetVisualDescendants().OfType<InspectorView>());
+            Assert.True(viewModel.Inspector.HasGraphNodes);
+
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+            Assert.Empty(window.GetVisualDescendants().OfType<InspectorView>());
+            Assert.False(viewModel.Inspector.HasGraphNodes);
+            Assert.Empty(viewModel.Inspector.PagedProcesses);
+
+            // Entering Activity mounts virtualized ListBox and fetches Activity log; leaving unmounts ActivityView & releases entries.
+            viewModel.NavigateActivityCommand.Execute(null);
+            await viewModel.Activity.RefreshFromServiceAsync(ct);
+            PumpUi(window);
+            ActivityView activityView = FindSingleDescendant<ActivityView>(window);
+            Assert.NotNull(activityView.FindControl<ListBox>("ActivityListBox"));
+            Assert.True(viewModel.Activity.HasEntries);
+
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+            Assert.Empty(window.GetVisualDescendants().OfType<ActivityView>());
+            Assert.Empty(viewModel.Activity.VisibleEntries);
+
+            // Client-recorded activity events reappear on return to Activity even when the service returns 0 entries.
+            viewModel.Activity.RecordClientEvent(ActivityCategory.Sandbox, ActivitySeverity.Warning, "Client-only event");
+            viewModel.Activity.ReleaseViewItems();
+            Assert.Empty(viewModel.Activity.VisibleEntries);
+            backend.CustomHandler = (req, _) => req.Command == IpcCommands.GetActivityLog
+                ? Task.FromResult<IpcResponse?>(new IpcResponse(req.RequestId, Success: true, ActivityEntries: []))
+                : Task.FromResult<IpcResponse?>(null);
+            await viewModel.Activity.RefreshFromServiceAsync(ct);
+            Assert.Contains(viewModel.Activity.VisibleEntries, static e => string.Equals(e.Title, "Client-only event", StringComparison.Ordinal));
+            backend.CustomHandler = null;
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+
+        // 2. NamedPipeBackendClient reuses a single persistent NamedPipeServerStream across sequential calls.
+        string ipcPipeName = $"Sandvisor.PerfPoolTest.{Guid.NewGuid():N}";
+        int acceptedConnections = 0;
+        int handledRequests = 0;
+        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        await using var ipcServer = new NamedPipeIpcServer(
+            (req, _, _) =>
+            {
+                Interlocked.Increment(ref handledRequests);
+                return Task.FromResult(new IpcResponse(req.RequestId, Success: true));
+            },
+            ipcPipeName,
+            currentUserSid,
+            logger: null,
+            serviceImagePath: null,
+            serviceSignerThumbprint: null,
+            useExplicitSignerThumbprint: true);
+        ipcServer.Start();
+
+        using (var pooledClient = new NamedPipeBackendClient(ipcPipeName))
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                IpcResponse resp = await pooledClient.SendAsync(
+                    new IpcRequest($"pool-{i}", IpcCommands.GetStatus),
+                    ct);
+                Assert.True(resp.Success, resp.ErrorMessage);
+                if (i == 0)
+                {
+                    acceptedConnections = ipcServer.ActiveClientCount;
+                }
+            }
+
+            Assert.Equal(4, Volatile.Read(ref handledRequests));
+            Assert.Equal(1, acceptedConnections);
+            Assert.Equal(1, ipcServer.ActiveClientCount);
+
+            pooledClient.CloseIdleConnections();
+        }
+
+        // 3. Real SID-authenticated duplex TrayHostBridgeServer <-> TrayHostBridgeClient + TrayBridgeRailController round-trip.
+        string bridgePipeName = $"Sandvisor.TrayBridgeTest.{Guid.NewGuid():N}";
+        TrayUiWindowState? storedState = null;
+        string? disconnectedSandboxId = null;
+
+        using var bridgeServer = new TrayHostBridgeServer(
+            bridgePipeName,
+            currentUserSid,
+            (req, _) =>
+            {
+                switch (req.Command)
+                {
+                    case TrayBridgeCommands.GetTrackedWindowCounts:
+                        return Task.FromResult(new TrayBridgeResponse(
+                            req.RequestId,
+                            Success: true,
+                            TrackedWindowCounts: new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["sbx-live"] = 2 }));
+
+                    case TrayBridgeCommands.DisconnectSandbox:
+                        disconnectedSandboxId = req.SandboxId;
+                        return Task.FromResult(new TrayBridgeResponse(req.RequestId, Success: true));
+
+                    case TrayBridgeCommands.SaveUiWindowState:
+                        storedState = req.WindowState;
+                        return Task.FromResult(new TrayBridgeResponse(req.RequestId, Success: true));
+
+                    case TrayBridgeCommands.GetSavedUiWindowState:
+                        return Task.FromResult(new TrayBridgeResponse(req.RequestId, Success: true, WindowState: storedState));
+
+                    default:
+                        return Task.FromResult(new TrayBridgeResponse(req.RequestId, Success: true));
+                }
+            });
+
+        using var bridgeClient = new TrayHostBridgeClient(bridgePipeName);
+        Assert.True(bridgeClient.TryConnect());
+        using var bridgeRail = new TrayBridgeRailController(bridgeClient);
+
+        await bridgeRail.SyncInitialWindowCountsAsync(ct);
+        Assert.Equal(2, bridgeRail.GetTrackedWindowCount("sbx-live"));
+
+        var windowCountEventTcs = new TaskCompletionSource<(string Id, int Count)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridgeRail.WindowCountChanged += (id, count) => windowCountEventTcs.TrySetResult((id, count));
+        Assert.True(await bridgeServer.TryPushEventAsync(
+            new TrayBridgeEvent(TrayBridgeEvents.WindowCountChanged, SandboxId: "sbx-live", WindowCount: 3),
+            ct));
+        (string evId, int evCount) = await windowCountEventTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Equal("sbx-live", evId);
+        Assert.Equal(3, evCount);
+        Assert.Equal(3, bridgeRail.GetTrackedWindowCount("sbx-live"));
+
+        var savedSnapshot = new TrayUiWindowState(1280, 760, 120, 80, IsMaximized: false, ActiveSection: nameof(NavigationSection.Sandboxes));
+        TrayBridgeResponse saveResp = await bridgeClient.SendRequestAsync(
+            new TrayBridgeRequest("save-1", TrayBridgeCommands.SaveUiWindowState, WindowState: savedSnapshot),
+            ct);
+        Assert.True(saveResp.Success);
+
+        TrayBridgeResponse loadResp = await bridgeClient.SendRequestAsync(
+            new TrayBridgeRequest("load-1", TrayBridgeCommands.GetSavedUiWindowState),
+            ct);
+        Assert.True(loadResp.Success);
+        Assert.Equal(savedSnapshot, loadResp.WindowState);
+
+        await bridgeRail.DisconnectSandboxAsync("sbx-live");
+        Assert.Equal("sbx-live", disconnectedSandboxId);
+        Assert.Equal(0, bridgeRail.GetTrackedWindowCount("sbx-live"));
     }
 
     [Fact]

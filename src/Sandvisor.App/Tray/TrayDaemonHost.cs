@@ -1,0 +1,1463 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using Sandvisor.App.Localization;
+using Sandvisor.App.Rail;
+using Sandvisor.App.Services;
+using Sandvisor.Core.Diagnostics;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Shell;
+
+namespace Sandvisor.App.Tray;
+
+/// <summary>
+/// Ultra-lightweight pure Win32 system tray host (<c>Sandvisor.App.exe --tray</c> / default single-instance owner).
+/// Loads ZERO Avalonia, Skia, ANGLE, or Direct3D assemblies, keeping tray-resident memory near ~10 MB,
+/// GPU memory at 0 MB, and idle CPU at 0.00%. Owns the tray icon, native Win11 rounded popup menu,
+/// single-instance activation pipe, and <see cref="OutOfProcessRailController"/>, spawning the Avalonia
+/// <c>--ui</c> child process strictly on demand and letting it exit completely when the user closes the window.
+/// </summary>
+internal sealed partial class TrayDaemonHost : IDisposable
+{
+    public const string UiProcessFlag = "--ui";
+    public const string TrayBridgeFlag = "--tray-bridge";
+    public const string OpenSandboxFlag = "--open-sandbox";
+
+    private const int ActivationBatchDelayMs = 180;
+    private static readonly TimeSpan s_backgroundWatchdogInterval = TimeSpan.FromSeconds(12);
+    private static readonly TimeSpan s_uiGracefulShutdownTimeout = TimeSpan.FromSeconds(2);
+
+    private sealed class PendingBackgroundBatch(LifecycleMode lifecycle)
+    {
+        public LifecycleMode Lifecycle { get; } = lifecycle;
+
+        public List<string> Paths { get; } = [];
+
+        public HashSet<string> SeenPaths { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public CancellationTokenSource DelayCts { get; set; } = new();
+
+        public bool Sealed { get; set; }
+    }
+
+    private readonly SecurityIdentifier _currentUserSid;
+    private readonly SingleInstanceActivationServer _activationServer;
+    private readonly NamedPipeBackendClient _backend;
+    private readonly OutOfProcessRailController _railController;
+    private readonly TrayHostBridgeServer _bridgeServer;
+    private readonly Win32TrayIcon _trayIcon;
+    private readonly Win32TrayPopupMenu _popupMenu;
+    private readonly Timer _watchdogTimer;
+    private readonly Lock _uiProcessLock = new();
+    private readonly Lock _batchLock = new();
+    private readonly Lock _watchdogLock = new();
+    private readonly Queue<(IReadOnlyList<string> Args, string? OpenSandboxId)> _pendingUiActivations = new();
+    private readonly HashSet<string> _notifiedUnresponsiveSandboxIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly CancellationTokenSource _shutdownCts = new();
+
+    private Process? _uiProcess;
+    private bool _uiProcessClosing;
+    private TrayUiWindowState? _savedWindowState;
+    private PendingBackgroundBatch? _pendingBackgroundBatch;
+    private string? _lastNotificationSandboxId;
+    private int _activeBackgroundLaunches;
+    private int _lastKnownRunningCount;
+    private int _gracePeriodSeconds = 30;
+    private bool _watchdogArmed;
+    private int _watchdogPollInFlight;
+    private bool _exiting;
+    private bool _disposed;
+
+    private TrayDaemonHost(
+        SingleInstanceActivationServer activationServer,
+        SecurityIdentifier currentUserSid)
+    {
+        _activationServer = activationServer;
+        _currentUserSid = currentUserSid;
+        _backend = new NamedPipeBackendClient();
+        _railController = new OutOfProcessRailController();
+
+        string bridgePipeName = TrayHostBridgeServer.BuildPerUserPipeName(currentUserSid.Value);
+        _bridgeServer = new TrayHostBridgeServer(bridgePipeName, currentUserSid, HandleBridgeRequestAsync);
+        _bridgeServer.UiConnectionChanged += OnUiBridgeConnectionChanged;
+
+        _railController.WindowCountChanged += OnRailWindowCountChanged;
+        _railController.SessionError += OnRailSessionError;
+        _railController.SessionDisconnected += OnRailSessionDisconnected;
+
+        _trayIcon = new Win32TrayIcon("Sandvisor", iconStreamFactory: null);
+        _trayIcon.LeftClicked += OnTrayLeftClicked;
+        _trayIcon.RightClicked += OnTrayRightClicked;
+        _trayIcon.NotificationClicked += OnTrayNotificationClicked;
+        _trayIcon.SessionEnding += OnSessionEnding;
+
+        _popupMenu = new Win32TrayPopupMenu();
+        _popupMenu.OpenRequested += OnMenuOpenRequested;
+        _popupMenu.ExitRequested += OnMenuExitRequested;
+
+        _watchdogTimer = new Timer(
+            OnBackgroundWatchdogTick,
+            state: null,
+            dueTime: Timeout.InfiniteTimeSpan,
+            period: Timeout.InfiniteTimeSpan);
+    }
+
+    public static int Run(
+        string[] initialArgs,
+        SingleInstanceActivationServer activationServer,
+        SecurityIdentifier currentUserSid)
+    {
+        using var daemon = new TrayDaemonHost(activationServer, currentUserSid);
+        return daemon.RunMessageLoop(initialArgs);
+    }
+
+    public static bool IsUiProcessCommandLine(IReadOnlyList<string> args)
+    {
+        for (int i = 0; i < args.Count; i++)
+        {
+            if (string.Equals(args[i], UiProcessFlag, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static bool TryExtractTrayBridgePipeName(IReadOnlyList<string> args, out string? pipeName)
+    {
+        pipeName = null;
+        for (int i = 0; i < args.Count - 1; i++)
+        {
+            if (string.Equals(args[i], TrayBridgeFlag, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(args[i + 1]))
+            {
+                pipeName = args[i + 1].Trim();
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static IReadOnlyList<string> StripInternalUiFlags(
+        IReadOnlyList<string> args,
+        out string? openSandboxId)
+    {
+        openSandboxId = null;
+        if (args.Count == 0)
+        {
+            return [];
+        }
+
+        List<string> cleaned = new(args.Count);
+        for (int i = 0; i < args.Count; i++)
+        {
+            string arg = args[i];
+            if (string.Equals(arg, UiProcessFlag, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (string.Equals(arg, TrayBridgeFlag, StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 < args.Count)
+                {
+                    i++;
+                }
+
+                continue;
+            }
+
+            if (string.Equals(arg, OpenSandboxFlag, StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 < args.Count)
+                {
+                    openSandboxId = args[++i];
+                }
+
+                continue;
+            }
+
+            cleaned.Add(arg);
+        }
+
+        return cleaned;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _exiting = true;
+        _shutdownCts.Cancel();
+
+        _activationServer.DetachHandler(OnExternalActivationReceived);
+
+        lock (_watchdogLock)
+        {
+            _watchdogArmed = false;
+            _watchdogTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+
+        _watchdogTimer.Dispose();
+
+        lock (_batchLock)
+        {
+            if (_pendingBackgroundBatch is { Sealed: false } pending)
+            {
+                pending.Sealed = true;
+                pending.DelayCts.Cancel();
+                pending.DelayCts.Dispose();
+                _pendingBackgroundBatch = null;
+            }
+        }
+
+        ShutdownUiProcessBestEffort();
+
+        _bridgeServer.UiConnectionChanged -= OnUiBridgeConnectionChanged;
+        _bridgeServer.Dispose();
+
+        _railController.WindowCountChanged -= OnRailWindowCountChanged;
+        _railController.SessionError -= OnRailSessionError;
+        _railController.SessionDisconnected -= OnRailSessionDisconnected;
+        _railController.Dispose();
+
+        _popupMenu.OpenRequested -= OnMenuOpenRequested;
+        _popupMenu.ExitRequested -= OnMenuExitRequested;
+        _popupMenu.Dispose();
+
+        _trayIcon.LeftClicked -= OnTrayLeftClicked;
+        _trayIcon.RightClicked -= OnTrayRightClicked;
+        _trayIcon.NotificationClicked -= OnTrayNotificationClicked;
+        _trayIcon.SessionEnding -= OnSessionEnding;
+        _trayIcon.Dispose();
+
+        _backend.Dispose();
+        _shutdownCts.Dispose();
+    }
+
+    private int RunMessageLoop(string[] initialArgs)
+    {
+        AppDiagnostics.Info("TrayHost", $"Thin Win32 tray host running (pid={Environment.ProcessId}, args={initialArgs.Length}).");
+        _activationServer.AttachHandler(OnExternalActivationReceived);
+
+        // Best-effort initial sync of language/theme/running state without blocking startup.
+        _ = Task.Run(() => SyncInitialServicePreferencesAsync(_shutdownCts.Token));
+
+        HandleActivationArguments(initialArgs, isInitialLaunch: true);
+
+        while (GetMessageW(out Win32Msg msg, nint.Zero, 0, 0) > 0)
+        {
+            _ = TranslateMessage(in msg);
+            _ = DispatchMessageW(in msg);
+        }
+
+        AppDiagnostics.Info("TrayHost", "Thin Win32 tray host message loop exited cleanly.");
+        return 0;
+    }
+
+    private async Task SyncInitialServicePreferencesAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+                cancellationToken).ConfigureAwait(false);
+
+            if (!response.Success)
+            {
+                return;
+            }
+
+            if (response.State?.Settings is { } settings)
+            {
+                ApplyPreferences(
+                    settings.UiTheme,
+                    settings.UiLanguage,
+                    DiagnosticLogPaths.IsDebugLogLevel(settings.LogLevel),
+                    settings.ProcessExitGracePeriodSeconds);
+            }
+
+            int runningCount = response.RunningSandboxes?.Count ?? 0;
+            Volatile.Write(ref _lastKnownRunningCount, runningCount);
+            UpdateBackgroundWatchdogSchedule();
+            if (runningCount == 0 && !_bridgeServer.IsUiConnected)
+            {
+                _backend.CloseIdleConnections();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Debug("TrayHost", $"Initial service preference sync skipped: {ex.Message}");
+        }
+    }
+
+    private void ApplyPreferences(string? uiTheme, string? uiLanguage, bool? debugLogging, int? gracePeriodSeconds)
+    {
+        if (!string.IsNullOrWhiteSpace(uiLanguage))
+        {
+            SandvisorLocalizer.SetLanguage(uiLanguage);
+        }
+
+        if (!string.IsNullOrWhiteSpace(uiTheme))
+        {
+            _popupMenu.SetThemePreference(uiTheme);
+        }
+
+        if (debugLogging.HasValue)
+        {
+            AppDiagnostics.SetDebugEnabled(debugLogging.Value);
+            _railController.SetDebugLoggingEnabled(debugLogging.Value);
+        }
+
+        if (gracePeriodSeconds.HasValue)
+        {
+            Volatile.Write(ref _gracePeriodSeconds, Math.Clamp(gracePeriodSeconds.Value, 10, 300));
+        }
+    }
+
+    private void OnExternalActivationReceived(IReadOnlyList<string> args)
+    {
+        if (_disposed || _exiting)
+        {
+            return;
+        }
+
+        HandleActivationArguments(args, isInitialLaunch: false);
+    }
+
+    private void HandleActivationArguments(IReadOnlyList<string> args, bool isInitialLaunch)
+    {
+        if (_disposed || _exiting)
+        {
+            return;
+        }
+
+        // Pure --tray startup stays silent with zero UI process spawned.
+        if (IsPureTrayFlagOnly(args))
+        {
+            return;
+        }
+
+        // Background Explorer context menu runs (--run-ephemeral / --run-persistent).
+        if (TryExtractBackgroundRunCommand(args, out LifecycleMode lifecycle, out List<string> paths))
+        {
+            bool uiActiveAndNotClosing;
+            lock (_uiProcessLock)
+            {
+                uiActiveAndNotClosing = _bridgeServer.IsUiConnected && !_uiProcessClosing;
+            }
+
+            if (uiActiveAndNotClosing)
+            {
+                // UI is already open: let UI handle the drop with live progress checklist while tray owns RAIL.
+                OpenOrActivateUi(args, openSandboxId: null);
+            }
+            else
+            {
+                EnqueueBackgroundRunBatch(lifecycle, paths);
+            }
+
+            return;
+        }
+
+        // Normal launch (no args), --choose, --attach, etc. -> open or focus on-demand --ui process.
+        if (isInitialLaunch || args.Count == 0 || !IsPureTrayFlagOnly(args))
+        {
+            OpenOrActivateUi(args, openSandboxId: null);
+        }
+    }
+
+    private void OnTrayLeftClicked()
+    {
+        _popupMenu.HideMenu();
+        OpenOrActivateUi([], openSandboxId: null);
+    }
+
+    private void OnTrayRightClicked(int screenX, int screenY)
+    {
+        _popupMenu.ShowAt(screenX, screenY);
+    }
+
+    private void OnTrayNotificationClicked()
+    {
+        string? sandboxId = Interlocked.Exchange(ref _lastNotificationSandboxId, null);
+        OpenOrActivateUi([], openSandboxId: sandboxId);
+    }
+
+    private void OnMenuOpenRequested()
+    {
+        OpenOrActivateUi([], openSandboxId: null);
+    }
+
+    private void OnMenuExitRequested()
+    {
+        RequestExit();
+    }
+
+    private void OnSessionEnding()
+    {
+        RequestExit();
+    }
+
+    private void RequestExit()
+    {
+        if (_exiting)
+        {
+            return;
+        }
+
+        _exiting = true;
+        _trayIcon.PostToTrayThread(() => PostQuitMessage(0));
+    }
+
+    private void OpenOrActivateUi(IReadOnlyList<string> args, string? openSandboxId)
+    {
+        if (_disposed || _exiting)
+        {
+            return;
+        }
+
+        bool shouldPushNow = false;
+        Process? processToSpawnCheck = null;
+
+        lock (_uiProcessLock)
+        {
+            if (_uiProcess is { } existingUi)
+            {
+                bool exited = false;
+                try
+                {
+                    exited = existingUi.HasExited;
+                }
+                catch (InvalidOperationException)
+                {
+                    exited = true;
+                }
+
+                if (exited)
+                {
+                    existingUi.Dispose();
+                    _uiProcess = null;
+                }
+            }
+
+            if (_uiProcess is not null && !_uiProcessClosing)
+            {
+                if (_bridgeServer.IsUiConnected)
+                {
+                    shouldPushNow = true;
+                }
+                else
+                {
+                    // UI process is still booting; queue activation to deliver as soon as bridge connects.
+                    _pendingUiActivations.Enqueue((args, openSandboxId));
+                }
+            }
+            else
+            {
+                // If an old --ui process is in the middle of exiting, detach tracking so OnUiProcessExited
+                // ignores it and immediately spawn a clean new --ui instance without losing this activation.
+                _uiProcess = null;
+                _uiProcessClosing = false;
+                processToSpawnCheck = SpawnUiProcessLocked(args, openSandboxId);
+            }
+        }
+
+        if (shouldPushNow)
+        {
+            _ = _bridgeServer.TryPushEventAsync(
+                new TrayBridgeEvent(
+                    Kind: TrayBridgeEvents.ActivateWindow,
+                    ActivationArguments: args.Count > 0 ? args : null,
+                    OpenSandboxId: openSandboxId),
+                _shutdownCts.Token);
+        }
+        else if (processToSpawnCheck is not null)
+        {
+            AppDiagnostics.Info("TrayHost", $"Spawned on-demand --ui process (pid={processToSpawnCheck.Id}).");
+        }
+    }
+
+    private Process? SpawnUiProcessLocked(IReadOnlyList<string> forwardedArgs, string? openSandboxId)
+    {
+        string? exePath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+        {
+            AppDiagnostics.Error("TrayHost", "Cannot spawn --ui process because Environment.ProcessPath is unavailable.");
+            return null;
+        }
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = exePath,
+            UseShellExecute = false,
+            WorkingDirectory = AppContext.BaseDirectory,
+        };
+
+        startInfo.ArgumentList.Add(UiProcessFlag);
+        startInfo.ArgumentList.Add(TrayBridgeFlag);
+        startInfo.ArgumentList.Add(_bridgeServer.PipeName);
+
+        if (!string.IsNullOrWhiteSpace(openSandboxId))
+        {
+            startInfo.ArgumentList.Add(OpenSandboxFlag);
+            startInfo.ArgumentList.Add(openSandboxId);
+        }
+
+        for (int i = 0; i < forwardedArgs.Count; i++)
+        {
+            string arg = forwardedArgs[i];
+            if (!string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(arg, UiProcessFlag, StringComparison.OrdinalIgnoreCase))
+            {
+                startInfo.ArgumentList.Add(arg);
+            }
+        }
+
+        try
+        {
+            Process? process = Process.Start(startInfo);
+            if (process is null)
+            {
+                AppDiagnostics.Error("TrayHost", "Process.Start returned null for --ui child process.");
+                return null;
+            }
+
+            process.EnableRaisingEvents = true;
+            process.Exited += OnUiProcessExited;
+            _uiProcess = process;
+            return process;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+        {
+            AppDiagnostics.Error("TrayHost", "Failed to start on-demand --ui child process.", ex);
+            return null;
+        }
+    }
+
+    private void OnUiProcessExited(object? sender, EventArgs e)
+    {
+        List<(IReadOnlyList<string> Args, string? OpenSandboxId)>? orphanedActivations = null;
+        if (sender is Process exited)
+        {
+            lock (_uiProcessLock)
+            {
+                if (ReferenceEquals(_uiProcess, exited))
+                {
+                    _uiProcess = null;
+                    _uiProcessClosing = false;
+                    if (_pendingUiActivations.Count > 0)
+                    {
+                        orphanedActivations = new List<(IReadOnlyList<string>, string?)>(_pendingUiActivations.Count);
+                        while (_pendingUiActivations.Count > 0)
+                        {
+                            orphanedActivations.Add(_pendingUiActivations.Dequeue());
+                        }
+                    }
+                }
+            }
+
+            exited.Exited -= OnUiProcessExited;
+            exited.Dispose();
+        }
+
+        if (!_disposed && !_exiting)
+        {
+            AppDiagnostics.Info("TrayHost", "On-demand --ui process exited; returning to lightweight tray residency.");
+            UpdateBackgroundWatchdogSchedule();
+
+            if (orphanedActivations is not null)
+            {
+                for (int i = 0; i < orphanedActivations.Count; i++)
+                {
+                    OpenOrActivateUi(orphanedActivations[i].Args, orphanedActivations[i].OpenSandboxId);
+                }
+            }
+        }
+    }
+
+    private void OnUiBridgeConnectionChanged(bool connected)
+    {
+        UpdateBackgroundWatchdogSchedule();
+
+        if (!connected || _disposed || _exiting)
+        {
+            return;
+        }
+
+        List<(IReadOnlyList<string> Args, string? OpenSandboxId)>? pending = null;
+        lock (_uiProcessLock)
+        {
+            if (_pendingUiActivations.Count > 0)
+            {
+                pending = new List<(IReadOnlyList<string>, string?)>(_pendingUiActivations.Count);
+                while (_pendingUiActivations.Count > 0)
+                {
+                    pending.Add(_pendingUiActivations.Dequeue());
+                }
+            }
+        }
+
+        if (pending is not null)
+        {
+            _ = Task.Run(async () =>
+            {
+                for (int i = 0; i < pending.Count; i++)
+                {
+                    await _bridgeServer.TryPushEventAsync(
+                        new TrayBridgeEvent(
+                            Kind: TrayBridgeEvents.ActivateWindow,
+                            ActivationArguments: pending[i].Args.Count > 0 ? pending[i].Args : null,
+                            OpenSandboxId: pending[i].OpenSandboxId),
+                        _shutdownCts.Token).ConfigureAwait(false);
+                }
+            });
+        }
+    }
+
+    private void ShutdownUiProcessBestEffort()
+    {
+        Process? uiProc;
+        lock (_uiProcessLock)
+        {
+            uiProc = _uiProcess;
+            _uiProcess = null;
+        }
+
+        if (uiProc is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_bridgeServer.IsUiConnected)
+            {
+                _ = _bridgeServer.TryPushEventAsync(new TrayBridgeEvent(TrayBridgeEvents.ShutdownUi))
+                    .Wait(TimeSpan.FromMilliseconds(500));
+            }
+
+            if (!uiProc.HasExited && !uiProc.WaitForExit((int)s_uiGracefulShutdownTimeout.TotalMilliseconds))
+            {
+                uiProc.Kill(entireProcessTree: false);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or AggregateException)
+        {
+        }
+        finally
+        {
+            uiProc.Exited -= OnUiProcessExited;
+            uiProc.Dispose();
+        }
+    }
+
+    private async Task<TrayBridgeResponse> HandleBridgeRequestAsync(
+        TrayBridgeRequest request,
+        CancellationToken cancellationToken)
+    {
+        switch (request.Command)
+        {
+            case TrayBridgeCommands.ConnectAndLaunch:
+                if (request.Sandbox is null || request.Redirection is null)
+                {
+                    return new TrayBridgeResponse(request.RequestId, Success: false, ErrorMessage: "Missing sandbox payload.");
+                }
+
+                await _railController.ConnectAndLaunchAsync(
+                    request.Sandbox,
+                    request.Redirection,
+                    request.GuestExecutablePath,
+                    request.GuestFilePath,
+                    request.GuestWorkingDirectory,
+                    request.Arguments,
+                    request.GracePeriodSeconds ?? Volatile.Read(ref _gracePeriodSeconds),
+                    cancellationToken).ConfigureAwait(false);
+                UpdateBackgroundWatchdogSchedule();
+                return new TrayBridgeResponse(request.RequestId, Success: true);
+
+            case TrayBridgeCommands.DisconnectSandbox:
+                if (!string.IsNullOrWhiteSpace(request.SandboxId))
+                {
+                    await _railController.DisconnectSandboxAsync(request.SandboxId).ConfigureAwait(false);
+                    UpdateBackgroundWatchdogSchedule();
+                }
+
+                return new TrayBridgeResponse(request.RequestId, Success: true);
+
+            case TrayBridgeCommands.UpdateBorderColor:
+                if (!string.IsNullOrWhiteSpace(request.SandboxId) && !string.IsNullOrWhiteSpace(request.AccentColorHex))
+                {
+                    _railController.UpdateBorderColor(request.SandboxId, request.AccentColorHex, request.SandboxLabel);
+                }
+
+                return new TrayBridgeResponse(request.RequestId, Success: true);
+
+            case TrayBridgeCommands.ReconcileRunningSandboxes:
+            {
+                IReadOnlyList<string> ids = request.ActiveSandboxIds ?? [];
+                Volatile.Write(ref _lastKnownRunningCount, ids.Count);
+                var activeSet = new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase);
+                await _railController.ReconcileRunningSandboxesAsync(activeSet).ConfigureAwait(false);
+                return new TrayBridgeResponse(request.RequestId, Success: true);
+            }
+
+            case TrayBridgeCommands.SetDebugLogging:
+                if (request.DebugLoggingEnabled.HasValue)
+                {
+                    AppDiagnostics.SetDebugEnabled(request.DebugLoggingEnabled.Value);
+                    _railController.SetDebugLoggingEnabled(request.DebugLoggingEnabled.Value);
+                }
+
+                return new TrayBridgeResponse(request.RequestId, Success: true);
+
+            case TrayBridgeCommands.GetTrackedWindowCounts:
+                return new TrayBridgeResponse(
+                    request.RequestId,
+                    Success: true,
+                    TrackedWindowCounts: _railController.GetTrackedWindowCountsSnapshot());
+
+            case TrayBridgeCommands.ShowNotification:
+                ShowTrayNotification(
+                    request.NotificationTitle ?? "Sandvisor",
+                    request.NotificationMessage ?? string.Empty,
+                    (NativeNotificationSeverity)(request.NotificationSeverity ?? 0),
+                    request.NotificationSandboxId);
+                return new TrayBridgeResponse(request.RequestId, Success: true);
+
+            case TrayBridgeCommands.SaveUiWindowState:
+                if (request.WindowState is not null)
+                {
+                    _savedWindowState = request.WindowState;
+                }
+
+                if (request.IsClosingToTray == true)
+                {
+                    lock (_uiProcessLock)
+                    {
+                        _uiProcessClosing = true;
+                    }
+                }
+
+                ApplyPreferences(request.UiTheme, request.UiLanguage, request.DebugLoggingEnabled, request.GracePeriodSeconds);
+                return new TrayBridgeResponse(request.RequestId, Success: true);
+
+            case TrayBridgeCommands.GetSavedUiWindowState:
+                return new TrayBridgeResponse(
+                    request.RequestId,
+                    Success: true,
+                    WindowState: _savedWindowState);
+
+            case TrayBridgeCommands.SyncPreferences:
+                ApplyPreferences(request.UiTheme, request.UiLanguage, request.DebugLoggingEnabled, request.GracePeriodSeconds);
+                return new TrayBridgeResponse(request.RequestId, Success: true);
+
+            default:
+                return new TrayBridgeResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: $"Unsupported tray bridge command '{request.Command}'.");
+        }
+    }
+
+    private void OnRailWindowCountChanged(string sandboxId, int count)
+    {
+        if (_bridgeServer.IsUiConnected)
+        {
+            _ = _bridgeServer.TryPushEventAsync(
+                new TrayBridgeEvent(
+                    Kind: TrayBridgeEvents.WindowCountChanged,
+                    SandboxId: sandboxId,
+                    WindowCount: count),
+                _shutdownCts.Token);
+        }
+    }
+
+    private void OnRailSessionError(string sandboxId, string message)
+    {
+        if (_bridgeServer.IsUiConnected)
+        {
+            _ = _bridgeServer.TryPushEventAsync(
+                new TrayBridgeEvent(
+                    Kind: TrayBridgeEvents.SessionError,
+                    SandboxId: sandboxId,
+                    ErrorMessage: message),
+                _shutdownCts.Token);
+        }
+        else
+        {
+            ShowTrayNotification(
+                AppStrings.Get("Notify.FailedTitle"),
+                message,
+                NativeNotificationSeverity.Error,
+                sandboxId);
+        }
+    }
+
+    private void OnRailSessionDisconnected(string sandboxId, int reason, int extendedReason)
+    {
+        if (_bridgeServer.IsUiConnected && !_uiProcessClosing)
+        {
+            _ = _bridgeServer.TryPushEventAsync(
+                new TrayBridgeEvent(
+                    Kind: TrayBridgeEvents.SessionDisconnected,
+                    SandboxId: sandboxId,
+                    DisconnectReason: reason,
+                    ExtendedDisconnectReason: extendedReason),
+                _shutdownCts.Token);
+        }
+        else if (!_disposed && !_exiting)
+        {
+            _ = HandleBackgroundRailDisconnectAsync(sandboxId, reason, extendedReason);
+        }
+
+        UpdateBackgroundWatchdogSchedule();
+    }
+
+    private async Task HandleBackgroundRailDisconnectAsync(string sandboxId, int disconnectReason, int extendedDisconnectReason)
+    {
+        const string MaintPrefix = "maint-";
+        bool isMaintenance = sandboxId.StartsWith(MaintPrefix, StringComparison.OrdinalIgnoreCase);
+        bool isUnexpected = RailSessionManager.IsUnexpectedDisconnectReason(disconnectReason, extendedDisconnectReason);
+
+        if (!isMaintenance && !isUnexpected)
+        {
+            return;
+        }
+
+        try
+        {
+            IpcResponse statusResp = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+                _shutdownCts.Token).ConfigureAwait(false);
+
+            if (!statusResp.Success || statusResp.RunningSandboxes is null)
+            {
+                return;
+            }
+
+            RunningSandboxInfo? runningMatch = null;
+            for (int i = 0; i < statusResp.RunningSandboxes.Count; i++)
+            {
+                if (string.Equals(statusResp.RunningSandboxes[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+                {
+                    runningMatch = statusResp.RunningSandboxes[i];
+                    break;
+                }
+            }
+
+            if (runningMatch is null)
+            {
+                return;
+            }
+
+            if (isMaintenance)
+            {
+                // Wake on-demand UI so the user receives the one-click "Seal now / Keep running" prompt.
+                OpenOrActivateUi(["--maintenance-closed", sandboxId], openSandboxId: null);
+                return;
+            }
+
+            string message = SandvisorLocalizer.Format("RailErr.DisconnectedUnexpectedly", disconnectReason);
+            AppDiagnostics.Warning(
+                "TrayHost",
+                $"Unexpected disconnect while sandbox='{sandboxId}' still running: reason={disconnectReason} extended={extendedDisconnectReason}.");
+            ShowTrayNotification(
+                runningMatch.Name,
+                message,
+                NativeNotificationSeverity.Error,
+                sandboxIdToOpen: sandboxId);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Debug("TrayHost", $"Background disconnect check failed for '{sandboxId}': {ex.Message}");
+        }
+    }
+
+    private void ShowTrayNotification(
+        string title,
+        string message,
+        NativeNotificationSeverity severity,
+        string? sandboxIdToOpen = null)
+    {
+        Volatile.Write(
+            ref _lastNotificationSandboxId,
+            string.IsNullOrWhiteSpace(sandboxIdToOpen) ? null : sandboxIdToOpen);
+        _trayIcon.PostToTrayThread(() => _trayIcon.ShowNotification(title, message, severity));
+    }
+
+    // ---------- Direct Background Context-Menu Launches (--run-ephemeral / --run-persistent) ----------
+
+    private void EnqueueBackgroundRunBatch(LifecycleMode lifecycle, List<string> rawPaths)
+    {
+        if (rawPaths.Count == 0)
+        {
+            return;
+        }
+
+        PendingBackgroundBatch batch;
+        CancellationTokenSource delayCts;
+        CancellationToken delayToken;
+        PendingBackgroundBatch? previousToFlush = null;
+
+        lock (_batchLock)
+        {
+            if (_disposed || _exiting)
+            {
+                return;
+            }
+
+            if (_pendingBackgroundBatch is { Sealed: false } existing)
+            {
+                if (existing.Lifecycle == lifecycle)
+                {
+                    batch = existing;
+                    CancellationTokenSource oldCts = batch.DelayCts;
+                    delayCts = new CancellationTokenSource();
+                    delayToken = delayCts.Token;
+                    batch.DelayCts = delayCts;
+                    oldCts.Cancel();
+                    oldCts.Dispose();
+                }
+                else
+                {
+                    existing.Sealed = true;
+                    existing.DelayCts.Cancel();
+                    previousToFlush = existing;
+
+                    delayCts = new CancellationTokenSource();
+                    delayToken = delayCts.Token;
+                    batch = new PendingBackgroundBatch(lifecycle) { DelayCts = delayCts };
+                    _pendingBackgroundBatch = batch;
+                }
+            }
+            else
+            {
+                delayCts = new CancellationTokenSource();
+                delayToken = delayCts.Token;
+                batch = new PendingBackgroundBatch(lifecycle) { DelayCts = delayCts };
+                _pendingBackgroundBatch = batch;
+            }
+
+            for (int i = 0; i < rawPaths.Count; i++)
+            {
+                string candidate = rawPaths[i];
+                if (!string.IsNullOrWhiteSpace(candidate) && batch.SeenPaths.Add(candidate))
+                {
+                    batch.Paths.Add(candidate);
+                }
+            }
+        }
+
+        if (previousToFlush is not null)
+        {
+            _ = Task.Run(() => ExecuteBackgroundRunBatchAsync(previousToFlush.Lifecycle, previousToFlush.Paths));
+        }
+
+        _ = Task.Run(async () =>
+        {
+            bool shouldExecute = false;
+            try
+            {
+                await Task.Delay(ActivationBatchDelayMs, delayToken).ConfigureAwait(false);
+                lock (_batchLock)
+                {
+                    if (!_disposed && !batch.Sealed && ReferenceEquals(batch.DelayCts, delayCts))
+                    {
+                        batch.Sealed = true;
+                        if (ReferenceEquals(_pendingBackgroundBatch, batch))
+                        {
+                            _pendingBackgroundBatch = null;
+                        }
+
+                        shouldExecute = true;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                delayCts.Dispose();
+            }
+
+            if (shouldExecute)
+            {
+                await ExecuteBackgroundRunBatchAsync(batch.Lifecycle, batch.Paths).ConfigureAwait(false);
+            }
+        });
+    }
+
+    private async Task ExecuteBackgroundRunBatchAsync(LifecycleMode lifecycle, List<string> rawPaths)
+    {
+        if (_disposed || _exiting || rawPaths.Count == 0)
+        {
+            return;
+        }
+
+        List<string> normalizedPaths = new(rawPaths.Count);
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        bool requiresHostInstallWarning = false;
+
+        for (int i = 0; i < rawPaths.Count; i++)
+        {
+            string rawPath = rawPaths[i];
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                continue;
+            }
+
+            PathAnalysisResult analysis;
+            try
+            {
+                analysis = PathSafetyAnalyzer.Analyze(rawPath);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                AppDiagnostics.Warning("TrayHost", $"Rejected background context-menu path '{rawPath}': {ex.Message}", ex);
+                ShowTrayNotification(AppStrings.Get("Notify.FailedTitle"), ex.Message, NativeNotificationSeverity.Error);
+                return;
+            }
+
+            if (seen.Add(analysis.NormalizedPath))
+            {
+                normalizedPaths.Add(analysis.NormalizedPath);
+            }
+
+            if (analysis.RequiresHostInstallWarning)
+            {
+                requiresHostInstallWarning = true;
+            }
+        }
+
+        if (normalizedPaths.Count == 0)
+        {
+            return;
+        }
+
+        // Escalate to --ui when interactive host-installed confirmation is required.
+        if (requiresHostInstallWarning)
+        {
+            List<string> escalatedArgs = new(normalizedPaths.Count + 1)
+            {
+                lifecycle == LifecycleMode.Persistent ? "--run-persistent" : "--run-ephemeral",
+            };
+            escalatedArgs.AddRange(normalizedPaths);
+            OpenOrActivateUi(escalatedArgs, openSandboxId: null);
+            return;
+        }
+
+        Interlocked.Increment(ref _activeBackgroundLaunches);
+        UpdateBackgroundWatchdogSchedule();
+        try
+        {
+            CancellationToken ct = _shutdownCts.Token;
+            IpcResponse statusResp = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+                ct).ConfigureAwait(false);
+
+            if (!statusResp.Success || statusResp.State is not SandvisorStateDocument state)
+            {
+                ShowTrayNotification(
+                    AppStrings.Get("Notify.FailedTitle"),
+                    statusResp.ErrorMessage ?? AppStrings.Get("Service.OfflineOperationBlocked"),
+                    NativeNotificationSeverity.Error);
+                return;
+            }
+
+            ApplyPreferences(
+                state.Settings.UiTheme,
+                state.Settings.UiLanguage,
+                DiagnosticLogPaths.IsDebugLogLevel(state.Settings.LogLevel),
+                state.Settings.ProcessExitGracePeriodSeconds);
+
+            // If onboarding is incomplete or no compatible sealed template exists, open UI for guidance.
+            if ((state.BaseImages.Count == 0 && !state.Settings.OnboardingCompleted)
+                || !GuestEnvironmentCompatibility.HasAnyCompatibleSealedTemplate(state))
+            {
+                OpenOrActivateUi([], openSandboxId: null);
+                return;
+            }
+
+            string displayLabel = FormatLaunchDisplayLabel(normalizedPaths);
+            ShowTrayNotification(
+                AppStrings.Get("Notify.StartingTitle"),
+                displayLabel,
+                NativeNotificationSeverity.Info);
+
+            IReadOnlyList<SoftwareTemplateRecord> compatibleTemplates =
+                GuestEnvironmentCompatibility.GetCompatibleSealedTemplates(state);
+            string? templateId = ResolveDefaultTemplateId(state.Settings.DefaultTemplateId, compatibleTemplates);
+            NetworkIsolationMode networkMode = state.Settings.DefaultNetworkMode;
+            NetworkProfileConfig? customNet = networkMode is NetworkIsolationMode.StandardNat
+                or NetworkIsolationMode.Transparent
+                or NetworkIsolationMode.VpnTunnel
+                ? (state.Settings.DefaultCustomNetworkProfile is { } saved && saved.Mode == networkMode
+                    ? saved
+                    : new NetworkProfileConfig(networkMode))
+                : null;
+
+            IReadOnlyList<string>? additionalPaths = normalizedPaths.Count > 1
+                ? normalizedPaths.GetRange(1, normalizedPaths.Count - 1)
+                : null;
+
+            var launchRequest = new LaunchSandboxRequest(
+                TargetPath: normalizedPaths[0],
+                Arguments: null,
+                LifecycleMode: lifecycle,
+                SandboxId: null,
+                TemplateId: templateId,
+                NetworkOverride: networkMode,
+                ForceHostInstalledRun: false,
+                CustomNetworkProfile: customNet,
+                AdditionalTargetPaths: additionalPaths);
+
+            IpcResponse launchResp = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.LaunchSandbox, Launch: launchRequest),
+                ct).ConfigureAwait(false);
+
+            if (!launchResp.Success || launchResp.LaunchedSandbox is null)
+            {
+                ShowTrayNotification(
+                    AppStrings.Get("Notify.FailedTitle"),
+                    launchResp.ErrorMessage ?? AppStrings.Get("Common.Error"),
+                    NativeNotificationSeverity.Error);
+                return;
+            }
+
+            RunningSandboxInfo launched = launchResp.LaunchedSandbox;
+            Volatile.Write(ref _lastKnownRunningCount, Math.Max(1, Volatile.Read(ref _lastKnownRunningCount)));
+
+            if (!string.IsNullOrWhiteSpace(launchResp.WarningMessage))
+            {
+                ShowTrayNotification(
+                    AppStrings.Get("Network.VpnWarningTitle"),
+                    launchResp.WarningMessage,
+                    NativeNotificationSeverity.Warning,
+                    sandboxIdToOpen: launched.SandboxId);
+            }
+
+            if (launched.LocalRdpTunnelPort > 0)
+            {
+                var redirection = new DeviceRedirectionSettings(Clipboard: state.Settings.DefaultClipboardMode);
+                GuestLaunchDescriptor? cmd = launched.LaunchCommand;
+                int graceSeconds = Math.Clamp(state.Settings.ProcessExitGracePeriodSeconds, 10, 300);
+
+                await _railController.ConnectAndLaunchAsync(
+                    launched,
+                    redirection,
+                    guestExecutablePath: cmd?.ExecutablePath,
+                    guestFilePath: cmd?.FilePath,
+                    guestWorkingDirectory: cmd?.WorkingDirectory,
+                    arguments: cmd?.Arguments,
+                    gracePeriodSeconds: graceSeconds,
+                    cancellationToken: ct).ConfigureAwait(false);
+            }
+
+            if (string.IsNullOrWhiteSpace(launchResp.WarningMessage))
+            {
+                ShowTrayNotification(
+                    AppStrings.Get("Notify.StartedTitle"),
+                    displayLabel,
+                    NativeNotificationSeverity.Info,
+                    sandboxIdToOpen: launched.SandboxId);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Error("TrayHost", "Background context-menu sandbox launch failed.", ex);
+            ShowTrayNotification(AppStrings.Get("Notify.FailedTitle"), ex.Message, NativeNotificationSeverity.Error);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeBackgroundLaunches);
+            UpdateBackgroundWatchdogSchedule();
+        }
+    }
+
+    // ---------- Zero-Idle-CPU Background Watchdog (Active ONLY While Sandboxes Run Without UI) ----------
+
+    private void UpdateBackgroundWatchdogSchedule()
+    {
+        if (_disposed || _exiting)
+        {
+            return;
+        }
+
+        bool needsWatchdog = !_bridgeServer.IsUiConnected
+            && (_railController.HasActiveSessions
+                || Volatile.Read(ref _lastKnownRunningCount) > 0
+                || Volatile.Read(ref _activeBackgroundLaunches) > 0);
+
+        lock (_watchdogLock)
+        {
+            if (_disposed || _exiting)
+            {
+                return;
+            }
+
+            if (needsWatchdog && !_watchdogArmed)
+            {
+                _watchdogArmed = true;
+                _watchdogTimer.Change(s_backgroundWatchdogInterval, s_backgroundWatchdogInterval);
+            }
+            else if (!needsWatchdog && _watchdogArmed)
+            {
+                _watchdogArmed = false;
+                _watchdogTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                _backend.CloseIdleConnections();
+            }
+        }
+    }
+
+    private void OnBackgroundWatchdogTick(object? state)
+    {
+        if (_disposed || _exiting || _bridgeServer.IsUiConnected)
+        {
+            UpdateBackgroundWatchdogSchedule();
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _watchdogPollInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                IpcResponse response = await _backend.SendAsync(
+                    new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+                    _shutdownCts.Token).ConfigureAwait(false);
+
+                if (!response.Success)
+                {
+                    return;
+                }
+
+                IReadOnlyList<RunningSandboxInfo> running = response.RunningSandboxes ?? [];
+                Volatile.Write(ref _lastKnownRunningCount, running.Count);
+
+                var activeIds = new HashSet<string>(running.Count, StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < running.Count; i++)
+                {
+                    activeIds.Add(running[i].SandboxId);
+                }
+
+                await _railController.ReconcileRunningSandboxesAsync(activeIds).ConfigureAwait(false);
+                NotifyUnresponsiveGuestAgents(running);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                AppDiagnostics.Debug("TrayHost", $"Background watchdog tick failed: {ex.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _watchdogPollInFlight, 0);
+                UpdateBackgroundWatchdogSchedule();
+            }
+        });
+    }
+
+    private void NotifyUnresponsiveGuestAgents(IReadOnlyList<RunningSandboxInfo> runningSandboxes)
+    {
+        var activeUnresponsiveKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < runningSandboxes.Count; i++)
+        {
+            RunningSandboxInfo running = runningSandboxes[i];
+            if (running.State == SandboxInstanceState.Maintenance
+                || running.AgentHealth != GuestAgentHealth.Unresponsive)
+            {
+                continue;
+            }
+
+            string key = $"{running.SandboxId}:{running.ComputeSystemId}";
+            activeUnresponsiveKeys.Add(key);
+
+            if (!_notifiedUnresponsiveSandboxIds.Add(key))
+            {
+                continue;
+            }
+
+            ShowTrayNotification(
+                AppStrings.Format("Notify.AgentUnresponsiveTitle", running.Name),
+                AppStrings.Get("Notify.AgentUnresponsiveBody"),
+                NativeNotificationSeverity.Warning,
+                running.SandboxId);
+        }
+
+        if (_notifiedUnresponsiveSandboxIds.Count > 0)
+        {
+            _notifiedUnresponsiveSandboxIds.RemoveWhere(key => !activeUnresponsiveKeys.Contains(key));
+        }
+    }
+
+    private static bool IsPureTrayFlagOnly(IReadOnlyList<string> args)
+    {
+        if (args.Count == 0)
+        {
+            return false;
+        }
+
+        bool hasTrayFlag = false;
+        for (int i = 0; i < args.Count; i++)
+        {
+            if (string.Equals(args[i], "--tray", StringComparison.OrdinalIgnoreCase))
+            {
+                hasTrayFlag = true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        return hasTrayFlag;
+    }
+
+    private static bool TryExtractBackgroundRunCommand(
+        IReadOnlyList<string> args,
+        out LifecycleMode lifecycle,
+        out List<string> paths)
+    {
+        lifecycle = LifecycleMode.Ephemeral;
+        paths = [];
+
+        if (args.Count == 0)
+        {
+            return false;
+        }
+
+        bool found = false;
+        for (int i = 0; i < args.Count; i++)
+        {
+            string arg = args[i];
+            if (string.Equals(arg, "--choose", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--attach", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (string.Equals(arg, "--run-ephemeral", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--run-persistent", StringComparison.OrdinalIgnoreCase))
+            {
+                found = true;
+                lifecycle = string.Equals(arg, "--run-persistent", StringComparison.OrdinalIgnoreCase)
+                    ? LifecycleMode.Persistent
+                    : LifecycleMode.Ephemeral;
+
+                while (i + 1 < args.Count && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                {
+                    string candidate = args[++i];
+                    if (!string.IsNullOrWhiteSpace(candidate))
+                    {
+                        paths.Add(candidate);
+                    }
+                }
+            }
+        }
+
+        return found && paths.Count > 0;
+    }
+
+    private static string? ResolveDefaultTemplateId(
+        string? configuredDefaultId,
+        IReadOnlyList<SoftwareTemplateRecord> compatibleTemplates)
+    {
+        if (compatibleTemplates.Count == 0)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(configuredDefaultId))
+        {
+            for (int i = 0; i < compatibleTemplates.Count; i++)
+            {
+                if (string.Equals(compatibleTemplates[i].Id, configuredDefaultId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return compatibleTemplates[i].Id;
+                }
+            }
+        }
+
+        return compatibleTemplates[0].Id;
+    }
+
+    private static string FormatLaunchDisplayLabel(List<string> normalizedPaths)
+    {
+        if (normalizedPaths.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        string trimmedFirst = Path.TrimEndingDirectorySeparator(normalizedPaths[0]);
+        string firstLeaf = Path.GetFileName(trimmedFirst);
+        if (string.IsNullOrWhiteSpace(firstLeaf))
+        {
+            firstLeaf = normalizedPaths[0];
+        }
+
+        return normalizedPaths.Count == 1
+            ? firstLeaf
+            : AppStrings.Format("Notify.MultiTargetFormat", firstLeaf, normalizedPaths.Count);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Win32Point
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Win32Msg
+    {
+        public nint Hwnd;
+        public uint Message;
+        public nuint WParam;
+        public nint LParam;
+        public uint Time;
+        public Win32Point Pt;
+        public uint LPrivate;
+    }
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int GetMessageW(out Win32Msg lpMsg, nint hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool TranslateMessage(in Win32Msg lpMsg);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint DispatchMessageW(in Win32Msg lpMsg);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial void PostQuitMessage(int nExitCode);
+}

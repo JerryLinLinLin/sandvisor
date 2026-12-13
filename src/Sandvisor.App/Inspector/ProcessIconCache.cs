@@ -73,6 +73,33 @@ public sealed class ProcessIconCache : IDisposable
             : null;
     }
 
+    public int Count => _bitmapsByPath.Count;
+
+    public void Clear()
+    {
+        List<Bitmap> toDispose = [];
+        lock (_disposeGate)
+        {
+            if (_disposed || _bitmapsByPath.IsEmpty)
+            {
+                return;
+            }
+
+            foreach (KeyValuePair<string, Bitmap?> pair in _bitmapsByPath)
+            {
+                if (_bitmapsByPath.TryRemove(pair.Key, out Bitmap? bmp) && bmp is not null)
+                {
+                    toDispose.Add(bmp);
+                }
+            }
+        }
+
+        for (int i = 0; i < toDispose.Count; i++)
+        {
+            toDispose[i].Dispose();
+        }
+    }
+
     public void Dispose()
     {
         List<Bitmap> toDispose = [];

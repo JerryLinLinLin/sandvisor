@@ -13,6 +13,9 @@
     <ApplicationIcon>Assets\sandvisor.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
+  </ItemGroup>
+  <ItemGroup>
     <EmbeddedResource Include="Localization\AppLocales\*.json" />
     <EmbeddedResource Include="..\..\THIRD-PARTY-NOTICES.txt" LogicalName="Sandvisor.App.THIRD-PARTY-NOTICES.txt" />
     <AvaloniaResource Include="Assets\sandvisor.ico" />

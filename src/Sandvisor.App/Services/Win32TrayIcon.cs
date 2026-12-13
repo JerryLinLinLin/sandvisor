@@ -14,6 +14,8 @@ public sealed partial class Win32TrayIcon : IDisposable
 {
     private const uint WmApp = 0x8000;
     private const uint WmTrayCallback = WmApp + 1;
+    private const uint WmInvokeAction = WmApp + 2;
+    private const uint WmEndSession = 0x0016;
     private const uint WmLButtonUp = 0x0202;
     private const uint WmRButtonUp = 0x0205;
     private const uint WmContextMenu = 0x007B;
@@ -51,6 +53,7 @@ public sealed partial class Win32TrayIcon : IDisposable
     private static int s_classRegistered;
     private static uint s_taskbarCreatedMessage;
 
+    private readonly ConcurrentQueue<Action> _postedActions = new();
     private nint _hwnd;
     private nint _iconHandle;
     private string _tooltipText;
@@ -62,6 +65,24 @@ public sealed partial class Win32TrayIcon : IDisposable
     public event Action<int, int>? RightClicked;
 
     public event Action? NotificationClicked;
+
+    public event Action? SessionEnding;
+
+    internal nint WindowHandle => _hwnd;
+
+    internal bool PostToTrayThread(Action action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+
+        nint hwnd = _hwnd;
+        if (_disposed || hwnd == nint.Zero)
+        {
+            return false;
+        }
+
+        _postedActions.Enqueue(action);
+        return PostMessageW(hwnd, WmInvokeAction, nuint.Zero, nint.Zero);
+    }
 
     public Win32TrayIcon(string tooltipText, Func<Stream>? iconStreamFactory = null)
     {
@@ -336,38 +357,66 @@ public sealed partial class Win32TrayIcon : IDisposable
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static nint TrayWndProc(nint hwnd, uint msg, nuint wParam, nint lParam)
     {
-        if (s_instances.TryGetValue(hwnd, out Win32TrayIcon? instance) && !instance._disposed)
+        try
         {
-            if (msg == WmTrayCallback)
+            if (s_instances.TryGetValue(hwnd, out Win32TrayIcon? instance) && !instance._disposed)
             {
-                uint mouseMsg = unchecked((uint)(lParam & 0xFFFF));
-                if (mouseMsg == WmLButtonUp)
+                if (msg == WmTrayCallback)
                 {
-                    instance.LeftClicked?.Invoke();
-                    return nint.Zero;
-                }
-
-                if (mouseMsg is WmRButtonUp or WmContextMenu)
-                {
-                    if (GetCursorPos(out Win32Point cursor))
+                    uint mouseMsg = unchecked((uint)(lParam & 0xFFFF));
+                    if (mouseMsg == WmLButtonUp)
                     {
-                        instance.RightClicked?.Invoke(cursor.X, cursor.Y);
+                        instance.LeftClicked?.Invoke();
+                        return nint.Zero;
+                    }
+
+                    if (mouseMsg is WmRButtonUp or WmContextMenu)
+                    {
+                        if (GetCursorPos(out Win32Point cursor))
+                        {
+                            instance.RightClicked?.Invoke(cursor.X, cursor.Y);
+                        }
+
+                        return nint.Zero;
+                    }
+
+                    if (mouseMsg == NinBalloonUserClick)
+                    {
+                        instance.NotificationClicked?.Invoke();
+                        return nint.Zero;
+                    }
+                }
+                else if (msg == WmInvokeAction)
+                {
+                    while (!instance._disposed && instance._postedActions.TryDequeue(out Action? action))
+                    {
+                        try
+                        {
+                            action();
+                        }
+                        catch (Exception ex) when (ex is not OutOfMemoryException)
+                        {
+                            AppDiagnostics.Error("Tray", "Unhandled exception in posted tray action.", ex);
+                        }
                     }
 
                     return nint.Zero;
                 }
-
-                if (mouseMsg == NinBalloonUserClick)
+                else if (msg == WmEndSession && wParam != nuint.Zero)
                 {
-                    instance.NotificationClicked?.Invoke();
+                    instance.SessionEnding?.Invoke();
+                    return nint.Zero;
+                }
+                else if (s_taskbarCreatedMessage != 0 && msg == s_taskbarCreatedMessage)
+                {
+                    instance.AddIcon();
                     return nint.Zero;
                 }
             }
-            else if (s_taskbarCreatedMessage != 0 && msg == s_taskbarCreatedMessage)
-            {
-                instance.AddIcon();
-                return nint.Zero;
-            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Error("Tray", "Unhandled exception in Win32 tray icon WndProc.", ex);
         }
 
         return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -459,6 +508,11 @@ public sealed partial class Win32TrayIcon : IDisposable
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool GetCursorPos(out Win32Point lpPoint);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool PostMessageW(nint hWnd, uint msg, nuint wParam, nint lParam);
 
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

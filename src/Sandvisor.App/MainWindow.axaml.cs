@@ -9,9 +9,12 @@ using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Styling;
 using Avalonia.Threading;
+using Sandvisor.App.Controls;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Services;
+using Sandvisor.App.Tray;
 using Sandvisor.App.ViewModels;
+using Sandvisor.App.Views;
 
 namespace Sandvisor.App;
 
@@ -45,6 +48,10 @@ public sealed partial class MainWindow : Window
         },
     };
 
+    private static readonly TimeSpan s_foregroundPollInterval = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan s_unfocusedPollInterval = TimeSpan.FromSeconds(12);
+    private static readonly TimeSpan s_backgroundPollInterval = TimeSpan.FromSeconds(12);
+
     private readonly MainViewModel _viewModel;
     private readonly IReadOnlyList<string> _startupArgs;
     private readonly bool _ownsViewModel;
@@ -52,8 +59,13 @@ public sealed partial class MainWindow : Window
     private readonly TaskCompletionSource _stateReadyTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private DispatcherTimer? _pollTimer;
     private CancellationTokenSource? _pageTransitionCts;
+    private IDisposable? _licensesForegroundBinding;
     private bool _initialized;
     private bool _cleanedUp;
+    private bool _isWindowDeactivated;
+    private bool _wasWindowVisibleToUser = true;
+    private bool _isExitingToTrayHost;
+    private bool _exitAbortedByReactivation;
 
     private double _lastNormalWidth = 1160;
     private double _lastNormalHeight = 700;
@@ -80,11 +92,18 @@ public sealed partial class MainWindow : Window
 
         InitializeComponent();
         DataContext = _viewModel;
+        SyncActiveSectionView();
+        SyncOnboardingHost();
+        SyncModalHosts();
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+        _viewModel.BackgroundWorkStateChanged += OnBackgroundWorkStateChanged;
 
         Opened += OnWindowOpened;
         Closing += OnWindowClosing;
         Closed += OnWindowClosed;
+        Activated += OnWindowActivated;
+        Deactivated += OnWindowDeactivated;
+        PropertyChanged += OnWindowPropertyChanged;
         KeyDown += OnWindowKeyDown;
         PositionChanged += OnWindowPositionChanged;
         SizeChanged += OnWindowSizeChanged;
@@ -95,6 +114,55 @@ public sealed partial class MainWindow : Window
     public bool HideToTrayOnClose { get; set; }
 
     public bool AllowExit { get; set; }
+
+    internal bool ExitProcessOnCloseToTray { get; set; }
+
+    internal Func<TrayUiWindowState, Task>? SaveStateBeforeExitAsync { get; set; }
+
+    internal bool IsPollingTimerEnabled => _pollTimer is { IsEnabled: true };
+
+    internal TimeSpan? CurrentPollingInterval => _pollTimer is { IsEnabled: true } ? _pollTimer.Interval : null;
+
+    internal void ApplySavedWindowState(TrayUiWindowState saved)
+    {
+        ArgumentNullException.ThrowIfNull(saved);
+        if (_cleanedUp)
+        {
+            return;
+        }
+
+        if (saved.Width >= MinWidth && !double.IsNaN(saved.Width))
+        {
+            _lastNormalWidth = saved.Width;
+            Width = saved.Width;
+        }
+
+        if (saved.Height >= MinHeight && !double.IsNaN(saved.Height))
+        {
+            _lastNormalHeight = saved.Height;
+            Height = saved.Height;
+        }
+
+        if (saved.PositionX.HasValue && saved.PositionY.HasValue)
+        {
+            var pt = new PixelPoint(saved.PositionX.Value, saved.PositionY.Value);
+            _lastNormalPosition = pt;
+            Position = pt;
+        }
+
+        if (saved.IsMaximized)
+        {
+            WindowState = WindowState.Maximized;
+        }
+
+        if (!string.IsNullOrWhiteSpace(saved.ActiveSection)
+            && Enum.TryParse(saved.ActiveSection, ignoreCase: true, out NavigationSection parsedSection)
+            && parsedSection != _viewModel.CurrentSection
+            && !_viewModel.IsOnboardingActive)
+        {
+            _viewModel.CurrentSection = parsedSection;
+        }
+    }
 
     public async Task InitializeAsync()
     {
@@ -123,14 +191,9 @@ public sealed partial class MainWindow : Window
             await _viewModel.HandleStartupArgumentsAsync(_startupArgs);
         }
 
-        if (_enableBackgroundPolling && _pollTimer is null && !_cleanedUp)
+        if (_enableBackgroundPolling && !_cleanedUp)
         {
-            _pollTimer = new DispatcherTimer
-            {
-                Interval = TimeSpan.FromSeconds(4),
-            };
-            _pollTimer.Tick += OnPollTimerTick;
-            _pollTimer.Start();
+            UpdatePollingSchedule();
         }
     }
 
@@ -194,6 +257,18 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    internal bool TryAbortExitToTrayHost()
+    {
+        if (!_isExitingToTrayHost)
+        {
+            return false;
+        }
+
+        _exitAbortedByReactivation = true;
+        _isExitingToTrayHost = false;
+        return true;
+    }
+
     internal void CleanupOnShutdown()
     {
         if (_cleanedUp)
@@ -204,9 +279,16 @@ public sealed partial class MainWindow : Window
         _cleanedUp = true;
         _stateReadyTcs.TrySetResult();
         _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
+        _viewModel.BackgroundWorkStateChanged -= OnBackgroundWorkStateChanged;
+        Activated -= OnWindowActivated;
+        Deactivated -= OnWindowDeactivated;
+        PropertyChanged -= OnWindowPropertyChanged;
         _pageTransitionCts?.Cancel();
         _pageTransitionCts?.Dispose();
         _pageTransitionCts = null;
+
+        _licensesForegroundBinding?.Dispose();
+        _licensesForegroundBinding = null;
 
         if (_pollTimer is not null)
         {
@@ -214,6 +296,18 @@ public sealed partial class MainWindow : Window
             _pollTimer.Tick -= OnPollTimerTick;
             _pollTimer = null;
         }
+
+        UnmountHost(InspectorViewHost);
+        UnmountHost(ActivityViewHost);
+        UnmountHost(SandboxesViewHost);
+        UnmountHost(HomeViewHost);
+        UnmountHost(BaseImagesViewHost);
+        UnmountHost(TemplatesViewHost);
+        UnmountHost(SettingsViewHost);
+        UnmountHost(OnboardingViewHost);
+        UnmountHost(WizardViewHost);
+        UnmountHost(CustomNetworkEditorHost);
+        UnmountHost(LicensesContentHost);
 
         if (_ownsViewModel)
         {
@@ -229,6 +323,37 @@ public sealed partial class MainWindow : Window
 
     private void OnWindowClosing(object? sender, WindowClosingEventArgs e)
     {
+        if (ExitProcessOnCloseToTray
+            && !AllowExit
+            && e.CloseReason is not WindowCloseReason.ApplicationShutdown
+            && e.CloseReason is not WindowCloseReason.OSShutdown)
+        {
+            if (_isExitingToTrayHost)
+            {
+                e.Cancel = true;
+                return;
+            }
+
+            _isExitingToTrayHost = true;
+            _exitAbortedByReactivation = false;
+            RecordNormalBoundsIfApplicable();
+            bool isMaximized = WindowState == WindowState.Maximized;
+            var snapshot = new TrayUiWindowState(
+                Width: _lastNormalWidth,
+                Height: _lastNormalHeight,
+                PositionX: _lastNormalPosition?.X,
+                PositionY: _lastNormalPosition?.Y,
+                IsMaximized: isMaximized,
+                ActiveSection: _viewModel.CurrentSection.ToString());
+
+            e.Cancel = true;
+            // Hide immediately for zero perceived latency while revoking admin lease and persisting geometry.
+            Hide();
+            UpdatePollingSchedule();
+            _ = CompleteExitToTrayHostAsync(snapshot);
+            return;
+        }
+
         if (HideToTrayOnClose
             && !AllowExit
             && e.CloseReason is not WindowCloseReason.ApplicationShutdown
@@ -240,7 +365,149 @@ public sealed partial class MainWindow : Window
             RecordNormalBoundsIfApplicable();
             e.Cancel = true;
             Hide();
+            UpdatePollingSchedule();
             _ = _viewModel.OnHiddenToTrayAsync();
+        }
+    }
+
+    private async Task CompleteExitToTrayHostAsync(TrayUiWindowState snapshot)
+    {
+        try
+        {
+            Task revokeTask = _viewModel.OnHiddenToTrayAsync();
+            Task saveTask = SaveStateBeforeExitAsync?.Invoke(snapshot) ?? Task.CompletedTask;
+            await Task.WhenAll(revokeTask, saveTask).WaitAsync(TimeSpan.FromMilliseconds(1500));
+        }
+        catch (TimeoutException)
+        {
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Tray", "Best-effort cleanup before UI process exit encountered an error.", ex);
+        }
+        finally
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_exitAbortedByReactivation || _cleanedUp)
+                {
+                    _exitAbortedByReactivation = false;
+                    return;
+                }
+
+                AllowExit = true;
+                Close();
+            });
+        }
+    }
+
+    private void OnBackgroundWorkStateChanged()
+    {
+        if (_cleanedUp)
+        {
+            return;
+        }
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            UpdatePollingSchedule();
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(UpdatePollingSchedule);
+        }
+    }
+
+    private void OnWindowActivated(object? sender, EventArgs e)
+    {
+        _isWindowDeactivated = false;
+        UpdatePollingSchedule();
+    }
+
+    private void OnWindowDeactivated(object? sender, EventArgs e)
+    {
+        _isWindowDeactivated = true;
+        UpdatePollingSchedule();
+    }
+
+    private void OnWindowPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property != Visual.IsVisibleProperty && e.Property != Window.WindowStateProperty)
+        {
+            return;
+        }
+
+        bool isVisibleNow = IsWindowVisibleToUser();
+        bool becameVisible = !_wasWindowVisibleToUser && isVisibleNow;
+        _wasWindowVisibleToUser = isVisibleNow;
+
+        UpdatePollingSchedule();
+
+        if (becameVisible && _initialized && !_cleanedUp)
+        {
+            _ = RefreshStateSafeAsync();
+        }
+    }
+
+    private bool IsWindowVisibleToUser()
+    {
+        return IsVisible && WindowState != WindowState.Minimized;
+    }
+
+    internal void UpdatePollingSchedule()
+    {
+        if (!_enableBackgroundPolling || !_initialized || _cleanedUp)
+        {
+            return;
+        }
+
+        bool visibleToUser = IsWindowVisibleToUser();
+        TimeSpan? desiredInterval;
+        if (visibleToUser)
+        {
+            desiredInterval = _isWindowDeactivated
+                ? s_unfocusedPollInterval
+                : s_foregroundPollInterval;
+        }
+        else if (_viewModel.HasActiveBackgroundWork)
+        {
+            desiredInterval = s_backgroundPollInterval;
+        }
+        else
+        {
+            desiredInterval = null;
+        }
+
+        if (!desiredInterval.HasValue)
+        {
+            if (_pollTimer is not null && _pollTimer.IsEnabled)
+            {
+                _pollTimer.Stop();
+            }
+
+            _viewModel.CloseIdleBackendConnections();
+            return;
+        }
+
+        if (_pollTimer is null)
+        {
+            _pollTimer = new DispatcherTimer
+            {
+                Interval = desiredInterval.Value,
+            };
+            _pollTimer.Tick += OnPollTimerTick;
+        }
+        else if (_pollTimer.Interval != desiredInterval.Value)
+        {
+            _pollTimer.Interval = desiredInterval.Value;
+        }
+
+        if (!_pollTimer.IsEnabled)
+        {
+            _pollTimer.Start();
         }
     }
 
@@ -298,9 +565,10 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        bool backgroundOnly = !IsWindowVisibleToUser();
         try
         {
-            await _viewModel.RefreshStateAsync();
+            await _viewModel.RefreshStateAsync(isBackgroundOnly: backgroundOnly, CancellationToken.None);
         }
         catch (OperationCanceledException)
         {
@@ -308,6 +576,10 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             AppDiagnostics.Error("Polling", "Background state poll tick failed.", ex);
+        }
+        finally
+        {
+            UpdatePollingSchedule();
         }
     }
 
@@ -443,7 +715,10 @@ public sealed partial class MainWindow : Window
         }
 
         e.Handled = true;
-        await HomeViewControl.HandlePasteFromClipboardAsync();
+        if (EnsureSectionViewMounted(NavigationSection.Home) is HomeView homeView)
+        {
+            await homeView.HandlePasteFromClipboardAsync();
+        }
     }
 
     private void OnLicensesBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
@@ -509,10 +784,31 @@ public sealed partial class MainWindow : Window
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName != nameof(MainViewModel.CurrentSection) || _cleanedUp)
+        if (_cleanedUp)
         {
             return;
         }
+
+        if (e.PropertyName == nameof(MainViewModel.IsOnboardingActive))
+        {
+            SyncOnboardingHost();
+            return;
+        }
+
+        if (e.PropertyName is nameof(MainViewModel.IsWizardOpen)
+            or nameof(MainViewModel.IsCustomNetworkDialogOpen)
+            or nameof(MainViewModel.IsLicensesDialogOpen))
+        {
+            SyncModalHosts();
+            return;
+        }
+
+        if (e.PropertyName != nameof(MainViewModel.CurrentSection))
+        {
+            return;
+        }
+
+        Control? activeControl = SyncActiveSectionView();
 
         if (_viewModel.IsScrollableStageVisible)
         {
@@ -524,21 +820,194 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        Control? activeControl = _viewModel.CurrentSection switch
-        {
-            NavigationSection.Sandboxes => SandboxesViewControl,
-            NavigationSection.Inspector => InspectorViewControl,
-            NavigationSection.Activity => ActivityViewControl,
-            NavigationSection.BaseImages => BaseImagesViewControl,
-            NavigationSection.Templates => TemplatesViewControl,
-            NavigationSection.Settings => SettingsViewControl,
-            _ => HomeViewControl,
-        };
-
         if (activeControl is not null)
         {
             _ = RunPageEntranceAnimationAsync(activeControl);
         }
+    }
+
+    private Control? SyncActiveSectionView()
+    {
+        NavigationSection section = _viewModel.CurrentSection;
+
+        // Heavy views (Inspector, Activity) are unmounted immediately on navigate-away to release visual trees & caches.
+        if (section != NavigationSection.Inspector)
+        {
+            UnmountHost(InspectorViewHost);
+        }
+
+        if (section != NavigationSection.Activity)
+        {
+            UnmountHost(ActivityViewHost);
+        }
+
+        return EnsureSectionViewMounted(section);
+    }
+
+    private Control? EnsureSectionViewMounted(NavigationSection section)
+    {
+        switch (section)
+        {
+            case NavigationSection.Sandboxes:
+                if (SandboxesViewHost.Content is not SandboxesView sandboxesView)
+                {
+                    sandboxesView = new SandboxesView { DataContext = _viewModel.Sandboxes };
+                    SandboxesViewHost.Content = sandboxesView;
+                }
+
+                return sandboxesView;
+
+            case NavigationSection.Inspector:
+                if (InspectorViewHost.Content is not InspectorView inspectorView)
+                {
+                    inspectorView = new InspectorView { DataContext = _viewModel.Inspector };
+                    InspectorViewHost.Content = inspectorView;
+                }
+
+                return inspectorView;
+
+            case NavigationSection.Activity:
+                if (ActivityViewHost.Content is not ActivityView activityView)
+                {
+                    activityView = new ActivityView { DataContext = _viewModel.Activity };
+                    ActivityViewHost.Content = activityView;
+                }
+
+                return activityView;
+
+            case NavigationSection.BaseImages:
+                if (BaseImagesViewHost.Content is not BaseImagesView baseImagesView)
+                {
+                    baseImagesView = new BaseImagesView { DataContext = _viewModel.Library };
+                    BaseImagesViewHost.Content = baseImagesView;
+                }
+
+                return baseImagesView;
+
+            case NavigationSection.Templates:
+                if (TemplatesViewHost.Content is not TemplatesView templatesView)
+                {
+                    templatesView = new TemplatesView { DataContext = _viewModel.Library };
+                    TemplatesViewHost.Content = templatesView;
+                }
+
+                return templatesView;
+
+            case NavigationSection.Settings:
+                if (SettingsViewHost.Content is not SettingsView settingsView)
+                {
+                    settingsView = new SettingsView { DataContext = _viewModel.Settings };
+                    SettingsViewHost.Content = settingsView;
+                }
+
+                return settingsView;
+
+            default:
+                if (HomeViewHost.Content is not HomeView homeView)
+                {
+                    homeView = new HomeView();
+                    HomeViewHost.Content = homeView;
+                }
+
+                return homeView;
+        }
+    }
+
+    private void SyncOnboardingHost()
+    {
+        if (_viewModel.IsOnboardingActive)
+        {
+            if (OnboardingViewHost.Content is not OnboardingView)
+            {
+                OnboardingViewHost.Content = new OnboardingView { DataContext = _viewModel.Onboarding };
+            }
+        }
+        else
+        {
+            UnmountHost(OnboardingViewHost);
+        }
+    }
+
+    private void SyncModalHosts()
+    {
+        if (_viewModel.IsWizardOpen)
+        {
+            if (WizardViewHost.Content is not NewSandboxWizardView)
+            {
+                var wizardView = new NewSandboxWizardView
+                {
+                    DataContext = _viewModel.NewSandboxWizard,
+                    HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch,
+                    MaxWidth = 600,
+                    VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center,
+                };
+                wizardView.Classes.Add("ModalCard");
+                WizardViewHost.Content = wizardView;
+            }
+        }
+        else
+        {
+            UnmountHost(WizardViewHost);
+        }
+
+        if (_viewModel.IsCustomNetworkDialogOpen)
+        {
+            if (CustomNetworkEditorHost.Content is not NetworkConfigEditor)
+            {
+                CustomNetworkEditorHost.Content = new NetworkConfigEditor
+                {
+                    Name = "CustomDialogNetworkEditor",
+                    DataContext = _viewModel.CustomNetworkDialog.NetworkEditor,
+                };
+            }
+        }
+        else
+        {
+            UnmountHost(CustomNetworkEditorHost);
+        }
+
+        if (_viewModel.IsLicensesDialogOpen)
+        {
+            if (LicensesContentHost.Content is not SelectableTextBlock)
+            {
+                var textBlock = new SelectableTextBlock
+                {
+                    Name = "ThirdPartyLicensesTextBlock",
+                    Text = _viewModel.ThirdPartyLicensesText,
+                    FontSize = 12,
+                    LineHeight = 18,
+                    TextWrapping = TextWrapping.Wrap,
+                    Padding = new Thickness(14, 12),
+                };
+                if (Application.Current?.TryFindResource("MonoFontFamily", ActualThemeVariant, out object? monoFont) == true
+                    && monoFont is FontFamily fontFamily)
+                {
+                    textBlock.FontFamily = fontFamily;
+                }
+
+                _licensesForegroundBinding?.Dispose();
+                _licensesForegroundBinding = textBlock.Bind(
+                    SelectableTextBlock.ForegroundProperty,
+                    this.GetResourceObservable("InkSecondaryBrush"));
+                LicensesContentHost.Content = textBlock;
+            }
+        }
+        else
+        {
+            _licensesForegroundBinding?.Dispose();
+            _licensesForegroundBinding = null;
+            UnmountHost(LicensesContentHost);
+        }
+    }
+
+    private static void UnmountHost(ContentControl host)
+    {
+        if (host.Content is Control existing)
+        {
+            existing.DataContext = null;
+        }
+
+        host.Content = null;
     }
 
     private async Task RunPageEntranceAnimationAsync(Control target)

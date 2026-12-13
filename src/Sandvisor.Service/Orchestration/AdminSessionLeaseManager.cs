@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -46,6 +47,7 @@ internal sealed class AdminSessionLeaseManager
     }
 
     internal static readonly TimeSpan LeaseIdleTimeout = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan s_leasePruneInterval = TimeSpan.FromMinutes(5);
 
     private const string ServiceExecutableName = "Sandvisor.Service.exe";
 
@@ -63,6 +65,7 @@ internal sealed class AdminSessionLeaseManager
     private readonly string? _serviceImagePath;
     private readonly string? _serviceSignerThumbprint;
     private readonly Func<string, string?>? _signerThumbprintResolver;
+    private long _lastPruneTimestamp;
 
     public AdminSessionLeaseManager(
         ProcessIdentityInspector? processInspector = null,
@@ -165,6 +168,7 @@ internal sealed class AdminSessionLeaseManager
 
         string targetUserSid = targetInfo.Sid.Trim();
         DateTimeOffset now = _utcNowProvider();
+        PruneExpiredLeasesIfDue(now);
         _leases[targetPid] = new AdminLease(
             targetPid,
             targetUserSid,
@@ -223,6 +227,7 @@ internal sealed class AdminSessionLeaseManager
         }
 
         DateTimeOffset now = _utcNowProvider();
+        PruneExpiredLeasesIfDue(now);
         if (now - lease.LastUsedUtc >= LeaseIdleTimeout)
         {
             _leases.TryRemove(new KeyValuePair<int, AdminLease>(caller.ProcessId, lease));
@@ -252,6 +257,34 @@ internal sealed class AdminSessionLeaseManager
 
         string fileName = Path.GetFileName(imagePath);
         return string.Equals(fileName, ServiceExecutableName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void PruneExpiredLeasesIfDue(DateTimeOffset now)
+    {
+        if (_leases.IsEmpty)
+        {
+            return;
+        }
+
+        long nowTs = Stopwatch.GetTimestamp();
+        long lastTs = Volatile.Read(ref _lastPruneTimestamp);
+        if (lastTs != 0 && Stopwatch.GetElapsedTime(lastTs, nowTs) < s_leasePruneInterval)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _lastPruneTimestamp, nowTs, lastTs) != lastTs)
+        {
+            return;
+        }
+
+        foreach (KeyValuePair<int, AdminLease> entry in _leases)
+        {
+            if (now - entry.Value.LastUsedUtc >= LeaseIdleTimeout)
+            {
+                _leases.TryRemove(entry);
+            }
+        }
     }
 
     private static bool IsAllowedUnsignedLeaseTarget(string? imagePath)

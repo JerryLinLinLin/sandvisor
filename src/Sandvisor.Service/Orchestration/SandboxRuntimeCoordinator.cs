@@ -79,6 +79,7 @@ internal sealed partial class SandboxRuntimeCoordinator
     private Action<string>? _onSandboxTelemetryCleanup;
     private Action<string>? _onSandboxStopped;
     private Action<string, string?>? _onAgentRestarted;
+    private Action? _onBackgroundDiskMutation;
     private bool _defaultBehaviorMonitoringEnabled = true;
     private int _debugLoggingEnabled;
     private int _activeCopyCount;
@@ -152,6 +153,12 @@ internal sealed partial class SandboxRuntimeCoordinator
         ArgumentNullException.ThrowIfNull(onAgentRestarted);
         _onSandboxStopped = onSandboxStopped;
         _onAgentRestarted = onAgentRestarted;
+    }
+
+    internal void AttachBackgroundDiskMutationHook(Action onBackgroundDiskMutation)
+    {
+        ArgumentNullException.ThrowIfNull(onBackgroundDiskMutation);
+        _onBackgroundDiskMutation = onBackgroundDiskMutation;
     }
 
     internal bool DefaultBehaviorMonitoringEnabled => Volatile.Read(ref _defaultBehaviorMonitoringEnabled);
@@ -3715,6 +3722,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
 
                 session.State = SandboxInstanceState.Stopped;
+                _onBackgroundDiskMutation?.Invoke();
                 LogSandboxStopped(_logger, session.SandboxId, session.LifecycleMode);
                 RecordSandboxStoppedActivity(session);
 

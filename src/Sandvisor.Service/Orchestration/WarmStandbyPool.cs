@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -141,7 +142,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private const string SeedShareAccessName = "LocalSeed";
 
     private static readonly TimeSpan s_guestReadyTimeout = TimeSpan.FromSeconds(90);
-    private static readonly TimeSpan s_memoryRefreshInterval = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_liveMemoryQueryTtl = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan s_shutdownTimeout = TimeSpan.FromSeconds(10);
 
     private readonly SandvisorConfigStore _configStore;
@@ -165,6 +166,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private int? _replenishingMemoryLimitMb;
     private volatile bool _lastKnownEnabled;
     private int _estimatedMemoryMb;
+    private long _lastMemoryQueryTimestamp;
     private int _disposed;
 
     public WarmStandbyPool(
@@ -380,6 +382,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     claimedEntry = _standby;
                     _standby = null;
                     Volatile.Write(ref _estimatedMemoryMb, 0);
+                    Volatile.Write(ref _lastMemoryQueryTimestamp, 0);
                     triggerReplenish = true;
                 }
                 else
@@ -548,13 +551,19 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 EstimatedMemoryMb: 0);
         }
 
-        int? liveMemoryMb = await TryQueryLiveMemoryMbAsync(
-            current.Handle.SystemHandle,
-            cancellationToken).ConfigureAwait(false);
-
-        if (liveMemoryMb.HasValue)
+        long lastQueryTs = Volatile.Read(ref _lastMemoryQueryTimestamp);
+        if (lastQueryTs == 0 || Stopwatch.GetElapsedTime(lastQueryTs) >= s_liveMemoryQueryTtl)
         {
-            Volatile.Write(ref _estimatedMemoryMb, liveMemoryMb.Value);
+            int? liveMemoryMb = await TryQueryLiveMemoryMbAsync(
+                current.Handle.SystemHandle,
+                cancellationToken).ConfigureAwait(false);
+
+            if (liveMemoryMb.HasValue)
+            {
+                Volatile.Write(ref _estimatedMemoryMb, liveMemoryMb.Value);
+            }
+
+            Volatile.Write(ref _lastMemoryQueryTimestamp, Stopwatch.GetTimestamp());
         }
 
         return new WarmStandbyStatus(
@@ -916,7 +925,9 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 .PauseVmAsync(systemHandle, suspensionLevel: "Suspend", reason: null, cancellationToken)
                 .ConfigureAwait(false);
 
-            int initialMemoryMb = ExtractMemoryMb(properties.Memory);
+            int? postPauseMemoryMb = await TryQueryLiveMemoryMbAsync(systemHandle, cancellationToken)
+                .ConfigureAwait(false);
+            int initialMemoryMb = postPauseMemoryMb ?? ExtractMemoryMb(properties.Memory);
 
             var activeHandle = new ActiveVmHandle(
                 computeSystemId: computeSystemId,
@@ -957,6 +968,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 var entry = new StandbyEntry(activeHandle, monitorCts);
                 _standby = entry;
                 Volatile.Write(ref _estimatedMemoryMb, initialMemoryMb);
+                Volatile.Write(ref _lastMemoryQueryTimestamp, Stopwatch.GetTimestamp());
                 entry.MonitorTask = Task.Run(() => MonitorStandbyEntryAsync(entry), CancellationToken.None);
                 committedToPool = true;
             }
@@ -1023,55 +1035,43 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     {
         CancellationToken token = entry.MonitorCts.Token;
 
-        while (!token.IsCancellationRequested)
+        if (token.IsCancellationRequested || entry.Handle.SystemHandle.IsClosed || entry.Handle.SystemHandle.IsInvalid)
         {
-            try
-            {
-                await Task.Delay(s_memoryRefreshInterval, token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
+            return;
+        }
 
-            if (token.IsCancellationRequested || entry.Handle.SystemHandle.IsClosed || entry.Handle.SystemHandle.IsInvalid)
-            {
-                return;
-            }
+        try
+        {
+            // Pure event-driven HCS exit notification: zero periodic polling wakeups while the standby VM is paused.
+            _ = await _hcsComputeManager
+                .WaitForExitAsync(entry.Handle.SystemHandle, computeSystemId: null, cancellationToken: token)
+                .ConfigureAwait(false);
 
-            try
-            {
-                HcsSystemProperties props = await _hcsComputeManager
-                    .QueryPropertiesAsync(entry.Handle.SystemHandle, cancellationToken: token)
-                    .ConfigureAwait(false);
-
-                if (string.Equals(props.State, "Stopped", StringComparison.OrdinalIgnoreCase))
-                {
-                    await HandleUnexpectedStandbyExitAsync(entry, token).ConfigureAwait(false);
-                    return;
-                }
-
-                Volatile.Write(ref _estimatedMemoryMb, ExtractMemoryMb(props.Memory));
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-            catch (HcsOperationException ex) when (ex.HResult is ComputeCore.HcsErrorSystemAlreadyStopped
-                or ComputeCore.HcsErrorTerminated
-                or ComputeCore.HcsErrorSystemNotFound)
+            if (!token.IsCancellationRequested)
             {
                 await HandleUnexpectedStandbyExitAsync(entry, token).ConfigureAwait(false);
-                return;
             }
-            catch (ObjectDisposedException)
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected when the standby entry is claimed, invalidated, or disposed.
+        }
+        catch (HcsOperationException ex) when (ex.HResult is ComputeCore.HcsErrorSystemAlreadyStopped
+            or ComputeCore.HcsErrorTerminated
+            or ComputeCore.HcsErrorSystemNotFound)
+        {
+            if (!token.IsCancellationRequested)
             {
-                return;
+                await HandleUnexpectedStandbyExitAsync(entry, token).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                LogStandbyMonitorError(_logger, entry.Handle.ComputeSystemId, ex);
-            }
+        }
+        catch (ObjectDisposedException)
+        {
+            // Handle closed concurrently during teardown.
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogStandbyMonitorError(_logger, entry.Handle.ComputeSystemId, ex);
         }
     }
 
@@ -1100,6 +1100,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             LogStandbyUnexpectedExit(_logger, exitedEntry.Handle.ComputeSystemId);
             _standby = null;
             Volatile.Write(ref _estimatedMemoryMb, 0);
+            Volatile.Write(ref _lastMemoryQueryTimestamp, 0);
             shouldReplenish = Volatile.Read(ref _disposed) == 0 && _lastKnownEnabled;
         }
         finally
@@ -1165,6 +1166,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
         _standby = null;
         Volatile.Write(ref _estimatedMemoryMb, 0);
+        Volatile.Write(ref _lastMemoryQueryTimestamp, 0);
 
         await DetachMonitorAsync(entry).ConfigureAwait(false);
         await TeardownVmResourcesAsync(
