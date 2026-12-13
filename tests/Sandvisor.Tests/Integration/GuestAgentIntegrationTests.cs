@@ -3039,11 +3039,12 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         //    re-delivers on reconnect (afterSequence == 0), and prunes ACKed events.
         using var collector = new KernelTelemetryCollector();
         collector.SetTelemetryEnabled(true);
-        collector.RegisterTrackedRootProcess(6101, notepadExe, $"\"{notepadExe}\"");
-        collector.RecordFileEvent("Created", @"C:\Users\admin\Documents\first.txt", 6101, 128);
-        collector.RecordRegistryEvent("SetValue", @"HKCU\Software\SandvisorTest", "K1", "V1", 6101);
-        collector.RecordNetworkEvent("TCP", "93.184.216.34", 443, 6101, 64);
-        collector.RecordFileEvent("Modified", @"C:\Users\admin\Documents\second.txt", 6101, 256);
+        const int syntheticNotepadPid = 1_906_100;
+        collector.RegisterTrackedRootProcess(syntheticNotepadPid, notepadExe, $"\"{notepadExe}\"");
+        collector.RecordFileEvent("Created", @"C:\Users\admin\Documents\first.txt", syntheticNotepadPid, 128);
+        collector.RecordRegistryEvent("SetValue", @"HKCU\Software\SandvisorTest", "K1", "V1", syntheticNotepadPid);
+        collector.RecordNetworkEvent("TCP", "93.184.216.34", 443, syntheticNotepadPid, 64);
+        collector.RecordFileEvent("Modified", @"C:\Users\admin\Documents\second.txt", syntheticNotepadPid, 256);
 
         GuestTelemetryBatch batch1 = collector.DrainOrGetSince(0);
         Assert.Single(batch1.Processes);

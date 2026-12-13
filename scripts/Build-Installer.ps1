@@ -26,6 +26,12 @@
 
 .PARAMETER KeepWorkDir
     Keep intermediate staging/publish artifacts under artifacts/installer-work for inspection.
+
+.PARAMETER StageOnly
+    Publish payload binaries and stage bundled vendor runtimes into artifacts/installer-work/payload without packing payload.zip or building Sandvisor.Setup.
+
+.PARAMETER PackOnly
+    Pack an already-staged artifacts/installer-work/payload directory into payload.zip, build Sandvisor.Setup, and emit SHA256SUMS.txt.
 #>
 [CmdletBinding()]
 param(
@@ -33,11 +39,17 @@ param(
     [string]$Runtime = 'win-x64',
     [string]$Version = '',
     [string]$OutputDir = '',
-    [switch]$KeepWorkDir
+    [switch]$KeepWorkDir,
+    [switch]$StageOnly,
+    [switch]$PackOnly
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if ($StageOnly -and $PackOnly) {
+    throw 'Parameters -StageOnly and -PackOnly are mutually exclusive.'
+}
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -105,12 +117,29 @@ $payloadDir = Join-Path -Path $workRoot -ChildPath 'payload'
 $payloadZipPath = Join-Path -Path $workRoot -ChildPath 'payload.zip'
 $setupPublishDir = Join-Path -Path $workRoot -ChildPath 'setup-publish'
 
-if (Test-Path -LiteralPath $workRoot) {
-    Remove-Item -LiteralPath $workRoot -Recurse -Force
+if ($PackOnly) {
+    if (-not (Test-Path -LiteralPath $payloadDir -PathType Container)) {
+        throw "Staged payload directory not found at '$payloadDir'. Run with -StageOnly first."
+    }
+
+    foreach ($stalePath in @(
+            (Join-Path -Path $payloadDir -ChildPath 'manifest.sha256'),
+            $payloadZipPath,
+            $setupPublishDir)) {
+        if (Test-Path -LiteralPath $stalePath) {
+            Remove-Item -LiteralPath $stalePath -Recurse -Force
+        }
+    }
+}
+else {
+    if (Test-Path -LiteralPath $workRoot) {
+        Remove-Item -LiteralPath $workRoot -Recurse -Force
+    }
+
+    New-Item -ItemType Directory -Path $publishRoot -Force | Out-Null
+    New-Item -ItemType Directory -Path $payloadDir -Force | Out-Null
 }
 
-New-Item -ItemType Directory -Path $publishRoot -Force | Out-Null
-New-Item -ItemType Directory -Path $payloadDir -Force | Out-Null
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 
 function Test-FileSha256 {
@@ -338,10 +367,12 @@ function Stage-BundledVendorFiles {
     Copy-Item -LiteralPath $cachedWintunPath -Destination (Join-Path -Path $DestinationPayloadDir -ChildPath $wintunFileName) -Force
 }
 
-Stage-BundledVendorFiles `
-    -TargetRuntime $Runtime `
-    -VendorCacheDir $vendorCacheDir `
-    -DestinationPayloadDir $payloadDir
+if (-not $PackOnly) {
+    Stage-BundledVendorFiles `
+        -TargetRuntime $Runtime `
+        -VendorCacheDir $vendorCacheDir `
+        -DestinationPayloadDir $payloadDir
+}
 
 function Invoke-DotNetPublish {
     param(
@@ -378,27 +409,29 @@ function Invoke-DotNetPublish {
     }
 }
 
-$payloadProjects = @(
-    @{ Name = 'App';        Path = 'src\Sandvisor.App\Sandvisor.App.csproj';               Extra = @() },
-    @{ Name = 'Service';    Path = 'src\Sandvisor.Service\Sandvisor.Service.csproj';       Extra = @() },
-    @{ Name = 'GuestAgent'; Path = 'src\Sandvisor.GuestAgent\Sandvisor.GuestAgent.csproj'; Extra = @() },
-    @{ Name = 'Cli';        Path = 'src\Sandvisor.Cli\Sandvisor.Cli.csproj';               Extra = @() }
-)
+if (-not $PackOnly) {
+    $payloadProjects = @(
+        @{ Name = 'App';        Path = 'src\Sandvisor.App\Sandvisor.App.csproj';               Extra = @() },
+        @{ Name = 'Service';    Path = 'src\Sandvisor.Service\Sandvisor.Service.csproj';       Extra = @() },
+        @{ Name = 'GuestAgent'; Path = 'src\Sandvisor.GuestAgent\Sandvisor.GuestAgent.csproj'; Extra = @() },
+        @{ Name = 'Cli';        Path = 'src\Sandvisor.Cli\Sandvisor.Cli.csproj';               Extra = @() }
+    )
 
-$excludedExtensions = @('.pdb', '.lib', '.exp', '.xml', '.obj', '.map')
+    $excludedExtensions = @('.pdb', '.lib', '.exp', '.xml', '.obj', '.map')
 
-foreach ($proj in $payloadProjects) {
-    $stageDir = Join-Path -Path $publishRoot -ChildPath $proj.Name
-    Invoke-DotNetPublish -ProjectRelativePath $proj.Path -DestinationDir $stageDir -ExtraArgs $proj.Extra
+    foreach ($proj in $payloadProjects) {
+        $stageDir = Join-Path -Path $publishRoot -ChildPath $proj.Name
+        Invoke-DotNetPublish -ProjectRelativePath $proj.Path -DestinationDir $stageDir -ExtraArgs $proj.Extra
 
-    Get-ChildItem -LiteralPath $stageDir -File | ForEach-Object {
-        $ext = $_.Extension.ToLowerInvariant()
-        if ($excludedExtensions -contains $ext) {
-            return
+        Get-ChildItem -LiteralPath $stageDir -File | ForEach-Object {
+            $ext = $_.Extension.ToLowerInvariant()
+            if ($excludedExtensions -contains $ext) {
+                return
+            }
+
+            $destFile = Join-Path -Path $payloadDir -ChildPath $_.Name
+            Copy-Item -LiteralPath $_.FullName -Destination $destFile -Force
         }
-
-        $destFile = Join-Path -Path $payloadDir -ChildPath $_.Name
-        Copy-Item -LiteralPath $_.FullName -Destination $destFile -Force
     }
 }
 
@@ -419,6 +452,15 @@ foreach ($binary in $requiredBinaries) {
     if (-not (Test-Path -LiteralPath $expectedPath)) {
         throw "Required payload binary '$binary' is missing from staging directory '$payloadDir'."
     }
+}
+
+if ($StageOnly) {
+    $stagedCount = @(Get-ChildItem -LiteralPath $payloadDir -File -Recurse).Count
+    Write-Host ''
+    Write-Host 'Sandvisor payload staged successfully.' -ForegroundColor Green
+    Write-Host "  Payload : $payloadDir ($stagedCount files)"
+    Write-Host "  Version : $Version (PE $numericVersion)"
+    return
 }
 
 # Generate SHA-256 verification manifest inside payload directory

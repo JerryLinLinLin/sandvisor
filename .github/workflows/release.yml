@@ -7,16 +7,24 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version without leading v (e.g., 1.0.0 or 1.0.1-beta.1)'
+        description: 'Release version without leading v (e.g., 1.3.0-rc.1 or 1.3.0)'
         required: true
         type: string
+      sign:
+        description: 'Sign host binaries and installer with Certum SimplySign (uses release-signing environment)'
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: 'Publish a GitHub Release for this build (creates tag v<version>; versions with - are marked Pre-release)'
+        required: false
+        default: false
+        type: boolean
 
-permissions:
-  contents: write
-  checks: read
+permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -24,35 +32,70 @@ jobs:
     name: Verify Regression Gate
     runs-on: windows-latest
     timeout-minutes: 12
+    permissions:
+      contents: read
+      checks: read
     outputs:
       version: ${{ steps.resolve-version.outputs.version }}
       is_prerelease: ${{ steps.resolve-version.outputs.is_prerelease }}
+      should_sign: ${{ steps.resolve-version.outputs.should_sign }}
+      should_publish: ${{ steps.resolve-version.outputs.should_publish }}
     steps:
       - name: Resolve and Validate Version
         id: resolve-version
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SIGN: ${{ inputs.sign }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          $raw = if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
-            '${{ inputs.version }}'
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $raw = if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $env:INPUT_VERSION
           } else {
-            '${{ github.ref_name }}'
+            $env:REF_NAME
           }
-          $ver = $raw.Trim().TrimStart('v', 'V')
-          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
-            throw "Invalid release version '$raw'. Expected SemVer tag such as v1.0.0 or v1.0.1-beta.1."
+
+          $ver = ($raw ?? '').Trim() -replace '^[vV]', ''
+          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+            throw "Invalid release version '$raw'. Expected SemVer format such as 1.3.0 or 1.3.0-rc.1."
           }
+
           $isPre = if ($ver.Contains('-')) { 'true' } else { 'false' }
-          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "is_prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Resolved release version: $ver (prerelease=$isPre)"
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $shouldSign = if ($env:INPUT_SIGN -eq 'true') { 'true' } else { 'false' }
+            $shouldPublish = if ($env:INPUT_PUBLISH_RELEASE -eq 'true') { 'true' } else { 'false' }
+          } else {
+            $shouldSign = 'true'
+            $shouldPublish = 'true'
+          }
+
+          if ($shouldPublish -eq 'true' -and $shouldSign -ne 'true') {
+            throw "Refusing to publish an unsigned GitHub Release. Enable 'sign' or push a v* tag."
+          }
+
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "should_sign=$shouldSign" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "should_publish=$shouldPublish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release version: $ver (prerelease=$isPre, sign=$shouldSign, publish=$shouldPublish)"
 
       - name: Check Existing Passing CI Gate for Commit
         id: check-ci
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
-          $uri = "https://api.github.com/repos/${{ github.repository }}/commits/${{ github.sha }}/check-runs?check_name=ci-gate&per_page=20"
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $uri = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/commits/$env:GITHUB_SHA/check-runs?check_name=ci-gate&per_page=20"
           $headers = @{
             Authorization = "Bearer $env:GH_TOKEN"
             Accept        = "application/vnd.github+json"
@@ -67,8 +110,8 @@ jobs:
           } catch {
             Write-Warning "Could not query prior check runs; falling back to running tests: $($_.Exception.Message)"
           }
-          "already_passed=$passed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Prior ci-gate passed for ${{ github.sha }}: $passed"
+          "already_passed=$passed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Prior ci-gate passed for $env:GITHUB_SHA : $passed"
 
       - uses: actions/checkout@v7
         if: steps.check-ci.outputs.already_passed != 'true'
@@ -92,14 +135,446 @@ jobs:
         if: steps.check-ci.outputs.already_passed != 'true'
         shell: pwsh
         run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
           dotnet build Sandvisor.slnx -c Release -p:TreatWarningsAsErrors=true --nologo
+          if ($LASTEXITCODE -ne 0) {
+            throw "dotnet build failed with exit code $LASTEXITCODE."
+          }
+
           dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj -c Release --no-build --filter "Category!=PrivilegedHyperV" --nologo
+          if ($LASTEXITCODE -ne 0) {
+            throw "dotnet test failed with exit code $LASTEXITCODE."
+          }
 
   build-and-release:
-    name: Build Native AOT Installer & Publish Release
+    name: Build, Sign & Publish Release
     needs: verify-ci
+    if: needs.verify-ci.outputs.should_sign == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    environment: release-signing
+    permissions:
+      contents: write
+    env:
+      JSIGN_COMMIT: af7c796bca9039922c4ad1152730456eb906afd6
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Java 21 (for Jsign)
+        uses: actions/setup-java@v6
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Cache NuGet Packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-win-${{ hashFiles('**/*.csproj', 'Directory.Build.props', 'Directory.Packages.props') }}
+          restore-keys: |
+            nuget-win-
+
+      - name: Cache Bundled Vendor Runtimes
+        uses: actions/cache@v6
+        with:
+          path: artifacts/vendor-cache
+          key: vendor-win-x64-${{ hashFiles('scripts/Build-Installer.ps1') }}
+
+      - name: Cache Pinned Jsign Jar
+        id: jsign-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/jsign-cache
+          key: jsign-win-af7c796bca9039922c4ad1152730456eb906afd6
+
+      - name: Build Pinned ebourg/jsign Jar
+        if: steps.jsign-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $sha = $env:JSIGN_COMMIT
+          $srcDir = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'jsign-src'
+          $cacheDir = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'jsign-cache'
+          $targetJar = Join-Path -Path $cacheDir -ChildPath "jsign-$sha.jar"
+
+          if (Test-Path -LiteralPath $srcDir) {
+            Remove-Item -LiteralPath $srcDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $srcDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+
+          try {
+            git -C $srcDir init --quiet
+            git -C $srcDir remote add origin https://github.com/ebourg/jsign.git
+            git -C $srcDir fetch --depth 1 origin $sha
+            git -C $srcDir checkout --detach FETCH_HEAD
+
+            $resolvedSha = (git -C $srcDir rev-parse HEAD).Trim()
+            if ($resolvedSha -ne $sha) {
+              throw "Pinned ebourg/jsign commit verification failed: expected '$sha', got '$resolvedSha'."
+            }
+
+            Push-Location -LiteralPath $srcDir
+            try {
+              mvn -B -pl jsign -am package -DskipTests -Dmaven.javadoc.skip=true
+              if ($LASTEXITCODE -ne 0) {
+                throw "Maven build for ebourg/jsign failed with exit code $LASTEXITCODE."
+              }
+            } finally {
+              Pop-Location
+            }
+
+            $jarCandidates = @(
+              Get-ChildItem -LiteralPath (Join-Path -Path $srcDir -ChildPath 'jsign\target') -Filter 'jsign-*.jar' -File |
+                Where-Object {
+                  $_.Name -notlike '*-javadoc.jar' -and
+                  $_.Name -notlike '*-sources.jar' -and
+                  $_.Name -notlike '*_proguard_base.jar'
+                }
+            )
+            if ($jarCandidates.Count -ne 1) {
+              throw "Expected exactly 1 shaded jsign jar, found $($jarCandidates.Count): $($jarCandidates.Name -join ', ')"
+            }
+
+            Copy-Item -LiteralPath $jarCandidates[0].FullName -Destination $targetJar -Force
+            Write-Host "Built and cached pinned jsign jar: $($jarCandidates[0].Name) -> $targetJar"
+          } finally {
+            if (Test-Path -LiteralPath $srcDir) {
+              Remove-Item -LiteralPath $srcDir -Recurse -Force
+            }
+          }
+
+      - name: Verify Pinned Jsign Jar
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $jarPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath "jsign-cache\jsign-$env:JSIGN_COMMIT.jar"
+          if (-not (Test-Path -LiteralPath $jarPath -PathType Leaf)) {
+            throw "Expected pinned jsign jar missing: $jarPath"
+          }
+
+          & java -jar $jarPath --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "jsign --version failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Stage Payload Binaries
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version $env:RELEASE_VERSION -StageOnly
+          if ($LASTEXITCODE -ne 0) {
+            throw "Build-Installer.ps1 -StageOnly failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Sign & Audit Staged Host Binaries (Certum SimplySign)
+        shell: pwsh
+        env:
+          CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CERTUM_OTP_SEED: ${{ secrets.CERTUM_OTP_SEED }}
+          CERTUM_CARD_NUMBER: ${{ vars.CERTUM_CARD_NUMBER }}
+          CERTUM_CERT_ALIAS: ${{ vars.CERTUM_CERT_ALIAS }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $email = ($env:CERTUM_EMAIL ?? '').Trim()
+          $rawSeed = ($env:CERTUM_OTP_SEED ?? '').Trim()
+          if ([string]::IsNullOrWhiteSpace($email)) {
+            throw 'CERTUM_EMAIL environment secret is missing or empty.'
+          }
+          if ([string]::IsNullOrWhiteSpace($rawSeed)) {
+            throw 'CERTUM_OTP_SEED environment secret is missing or empty.'
+          }
+          if ($rawSeed.StartsWith('otpauth://', [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "CERTUM_OTP_SEED must be the raw Base32 value from the 'secret=' parameter, not the full otpauth:// URI."
+          }
+
+          $cleanSeed = ($rawSeed -replace '\s+', '').ToUpperInvariant()
+          if ($cleanSeed -notmatch '^[A-Z2-7]+=*$') {
+            throw 'CERTUM_OTP_SEED contains invalid characters; expected a Base32 string (A-Z, 2-7).'
+          }
+
+          $storePass = "$email|$cleanSeed"
+          Write-Host "::add-mask::$email"
+          Write-Host "::add-mask::$cleanSeed"
+          Write-Host "::add-mask::$storePass"
+
+          $jarPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath "jsign-cache\jsign-$env:JSIGN_COMMIT.jar"
+          $tokenCacheDir = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'jsign-token-cache'
+          New-Item -ItemType Directory -Path $tokenCacheDir -Force | Out-Null
+
+          $payloadDir = (Resolve-Path -LiteralPath 'artifacts\installer-work\payload').Path
+          $hostSignAllowlist = @(
+            'Sandvisor.App.exe',
+            'Sandvisor.Service.exe',
+            'sandvisor-cli.exe',
+            'e_sqlite3.dll'
+          )
+          $guestExcluded = @(
+            'Sandvisor.GuestAgent.exe',
+            'hev-socks5-tunnel.exe'
+          )
+          $signableExtensions = @('.exe', '.dll', '.msi', '.msix', '.sys')
+
+          $filesToSign = New-Object System.Collections.Generic.List[string]
+          foreach ($name in $hostSignAllowlist) {
+            $path = Join-Path -Path $payloadDir -ChildPath $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Expected host binary to sign is missing: $path"
+            }
+            $preSig = Get-AuthenticodeSignature -FilePath $path
+            if ($preSig.Status -ne 'NotSigned') {
+              throw "Host binary '$name' unexpectedly had pre-signing status '$($preSig.Status)'."
+            }
+            $filesToSign.Add($path)
+          }
+
+          foreach ($name in $guestExcluded) {
+            $path = Join-Path -Path $payloadDir -ChildPath $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Expected guest excluded binary is missing: $path"
+            }
+            $preSig = Get-AuthenticodeSignature -FilePath $path
+            if ($preSig.Status -ne 'NotSigned') {
+              throw "Guest binary '$name' unexpectedly had pre-signing status '$($preSig.Status)'."
+            }
+          }
+
+          # Verify every remaining signable payload binary already carries a valid 3rd-party signature
+          $preservedThirdParty = @{}
+          Get-ChildItem -LiteralPath $payloadDir -File -Recurse | ForEach-Object {
+            if ($signableExtensions -notcontains $_.Extension.ToLowerInvariant()) {
+              return
+            }
+            if (($hostSignAllowlist -contains $_.Name) -or ($guestExcluded -contains $_.Name)) {
+              return
+            }
+
+            $sig = Get-AuthenticodeSignature -FilePath $_.FullName
+            if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate) {
+              throw "Unclassified unsigned payload binary '$($_.Name)' (status=$($sig.Status)). Add it explicitly to hostSignAllowlist or guestExcluded."
+            }
+            $preservedThirdParty[$_.FullName] = $sig.SignerCertificate.Thumbprint
+          }
+
+          $env:CERTUM_STOREPASS = $storePass
+          try {
+            $javaArgs = @(
+              "-Djsign.cachedir=$tokenCacheDir",
+              '-jar', $jarPath,
+              '--storetype', 'CERTUMCLOUD',
+              '--storepass', 'env:CERTUM_STOREPASS',
+              '--alg', 'SHA-256',
+              '--tsaurl', 'http://time.certum.pl,http://timestamp.digicert.com',
+              '--tsmode', 'RFC3161',
+              '--tsretries', '3',
+              '--tsretrywait', '5',
+              '--name', 'Sandvisor',
+              '--url', 'https://github.com/JerryLinLinLin/sandvisor'
+            )
+            if (-not [string]::IsNullOrWhiteSpace($env:CERTUM_CARD_NUMBER)) {
+              $javaArgs += @('--keystore', $env:CERTUM_CARD_NUMBER.Trim())
+            }
+            if (-not [string]::IsNullOrWhiteSpace($env:CERTUM_CERT_ALIAS)) {
+              $javaArgs += @('--alias', $env:CERTUM_CERT_ALIAS.Trim())
+            }
+            $javaArgs += $filesToSign.ToArray()
+
+            & java @javaArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "Jsign failed while signing staged host binaries (exit code $LASTEXITCODE)."
+            }
+          } finally {
+            Remove-Item -Path Env:\CERTUM_STOREPASS -ErrorAction SilentlyContinue
+          }
+
+          # Post-sign audit: verify all allowlisted host binaries are Valid + timestamped
+          foreach ($path in $filesToSign) {
+            $sig = Get-AuthenticodeSignature -FilePath $path
+            $leaf = Split-Path -Path $path -Leaf
+            if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate) {
+              throw "Authenticode verification failed for '$leaf': Status=$($sig.Status), Message=$($sig.StatusMessage)"
+            }
+            if ($null -eq $sig.TimeStamperCertificate) {
+              throw "Missing RFC 3161 timestamp counter-signature on '$leaf'."
+            }
+            Write-Host "  [SIGNED]   $leaf | Signer=$($sig.SignerCertificate.Subject) | TSA=$($sig.TimeStamperCertificate.Subject)"
+          }
+
+          # Confirm guest binaries remained strictly unsigned
+          foreach ($name in $guestExcluded) {
+            $path = Join-Path -Path $payloadDir -ChildPath $name
+            $sig = Get-AuthenticodeSignature -FilePath $path
+            if ($sig.Status -ne 'NotSigned') {
+              throw "Guest binary '$name' must remain unsigned, but status is '$($sig.Status)'."
+            }
+            Write-Host "  [UNSIGNED] $name (guest excluded)"
+          }
+
+          # Confirm 3rd-party signatures were untouched
+          foreach ($entry in $preservedThirdParty.GetEnumerator()) {
+            $sig = Get-AuthenticodeSignature -FilePath $entry.Key
+            $leaf = Split-Path -Path $entry.Key -Leaf
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $entry.Value) {
+              throw "Third-party signature changed or became invalid for '$leaf'."
+            }
+            Write-Host "  [3P-KEPT]  $leaf | Signer=$($sig.SignerCertificate.Subject)"
+          }
+
+      - name: Pack Signed Payload & Build Setup Installer
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version $env:RELEASE_VERSION -PackOnly
+          if ($LASTEXITCODE -ne 0) {
+            throw "Build-Installer.ps1 -PackOnly failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Sign Final Installer & Regenerate SHA256SUMS.txt
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
+          CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CERTUM_OTP_SEED: ${{ secrets.CERTUM_OTP_SEED }}
+          CERTUM_CARD_NUMBER: ${{ vars.CERTUM_CARD_NUMBER }}
+          CERTUM_CERT_ALIAS: ${{ vars.CERTUM_CERT_ALIAS }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $ver = $env:RELEASE_VERSION
+          $exeFileName = "Sandvisor-Setup-$ver-win-x64.exe"
+          $exePath = (Resolve-Path -LiteralPath "artifacts\installer\$exeFileName").Path
+          $sumsPath = 'artifacts\installer\SHA256SUMS.txt'
+
+          # Remove pre-sign checksum so an unsigned checksum cannot survive a signing failure
+          if (Test-Path -LiteralPath $sumsPath) {
+            Remove-Item -LiteralPath $sumsPath -Force
+          }
+
+          $email = ($env:CERTUM_EMAIL ?? '').Trim()
+          $cleanSeed = (($env:CERTUM_OTP_SEED ?? '').Trim() -replace '\s+', '').ToUpperInvariant()
+          $storePass = "$email|$cleanSeed"
+          Write-Host "::add-mask::$email"
+          Write-Host "::add-mask::$cleanSeed"
+          Write-Host "::add-mask::$storePass"
+
+          $jarPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath "jsign-cache\jsign-$env:JSIGN_COMMIT.jar"
+          $tokenCacheDir = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'jsign-token-cache'
+
+          $env:CERTUM_STOREPASS = $storePass
+          try {
+            $javaArgs = @(
+              "-Djsign.cachedir=$tokenCacheDir",
+              '-jar', $jarPath,
+              '--storetype', 'CERTUMCLOUD',
+              '--storepass', 'env:CERTUM_STOREPASS',
+              '--alg', 'SHA-256',
+              '--tsaurl', 'http://time.certum.pl,http://timestamp.digicert.com',
+              '--tsmode', 'RFC3161',
+              '--tsretries', '3',
+              '--tsretrywait', '5',
+              '--name', "Sandvisor Setup $ver",
+              '--url', 'https://github.com/JerryLinLinLin/sandvisor'
+            )
+            if (-not [string]::IsNullOrWhiteSpace($env:CERTUM_CARD_NUMBER)) {
+              $javaArgs += @('--keystore', $env:CERTUM_CARD_NUMBER.Trim())
+            }
+            if (-not [string]::IsNullOrWhiteSpace($env:CERTUM_CERT_ALIAS)) {
+              $javaArgs += @('--alias', $env:CERTUM_CERT_ALIAS.Trim())
+            }
+            $javaArgs += $exePath
+
+            & java @javaArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "Jsign failed while signing final installer '$exeFileName' (exit code $LASTEXITCODE)."
+            }
+          } finally {
+            Remove-Item -Path Env:\CERTUM_STOREPASS -ErrorAction SilentlyContinue
+          }
+
+          $sig = Get-AuthenticodeSignature -FilePath $exePath
+          if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate) {
+            throw "Authenticode verification failed for '$exeFileName': Status=$($sig.Status), Message=$($sig.StatusMessage)"
+          }
+          if ($null -eq $sig.TimeStamperCertificate) {
+            throw "Missing RFC 3161 timestamp counter-signature on '$exeFileName'."
+          }
+
+          $finalHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($sumsPath, "$finalHash  $exeFileName`n", $utf8NoBom)
+
+          $vi = (Get-Item -LiteralPath $exePath).VersionInfo
+          Write-Host "Signed $exeFileName | ProductVersion=$($vi.ProductVersion) | FileVersion=$($vi.FileVersion)"
+          Write-Host "  Signer : $($sig.SignerCertificate.Subject)"
+          Write-Host "  TSA    : $($sig.TimeStamperCertificate.Subject)"
+          Get-Content -LiteralPath $sumsPath
+
+      - name: Wipe Ephemeral Signing Token Cache
+        if: always()
+        shell: pwsh
+        run: |
+          $tokenCacheDir = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'jsign-token-cache'
+          if (Test-Path -LiteralPath $tokenCacheDir) {
+            Remove-Item -LiteralPath $tokenCacheDir -Recurse -Force
+          }
+
+      - name: Upload Signed Release Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: sandvisor-installer-${{ needs.verify-ci.outputs.version }}-win-x64
+          path: |
+            artifacts/installer/Sandvisor-Setup-${{ needs.verify-ci.outputs.version }}-win-x64.exe
+            artifacts/installer/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: needs.verify-ci.outputs.should_publish == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ needs.verify-ci.outputs.version }}
+          target_commitish: ${{ github.event_name == 'workflow_dispatch' && github.sha || '' }}
+          name: v${{ needs.verify-ci.outputs.version }}
+          prerelease: ${{ needs.verify-ci.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.verify-ci.outputs.is_prerelease == 'true' && 'false' || 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            artifacts/installer/Sandvisor-Setup-${{ needs.verify-ci.outputs.version }}-win-x64.exe
+            artifacts/installer/SHA256SUMS.txt
+
+  build-unsigned:
+    name: Build Unsigned Test Installer (Manual Dispatch)
+    needs: verify-ci
+    if: github.event_name == 'workflow_dispatch' && needs.verify-ci.outputs.should_sign != 'true'
     runs-on: windows-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
@@ -122,13 +597,23 @@ jobs:
           path: artifacts/vendor-cache
           key: vendor-win-x64-${{ hashFiles('scripts/Build-Installer.ps1') }}
 
-      - name: Build Standalone Native AOT Installer
+      - name: Build Unsigned Native AOT Installer
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
         run: |
-          $ver = '${{ needs.verify-ci.outputs.version }}'
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $ver = $env:RELEASE_VERSION
           pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version $ver
+          if ($LASTEXITCODE -ne 0) {
+            throw "Build-Installer.ps1 failed with exit code $LASTEXITCODE."
+          }
+
           $exePath = "artifacts\installer\Sandvisor-Setup-$ver-win-x64.exe"
-          $sumsPath = "artifacts\installer\SHA256SUMS.txt"
+          $sumsPath = 'artifacts\installer\SHA256SUMS.txt'
           if (-not (Test-Path -LiteralPath $exePath)) {
             throw "Expected versioned installer missing: $exePath"
           }
@@ -136,26 +621,15 @@ jobs:
             throw "Expected checksum file missing: $sumsPath"
           }
           $vi = (Get-Item -LiteralPath $exePath).VersionInfo
-          Write-Host "Built $exePath | ProductVersion=$($vi.ProductVersion) | FileVersion=$($vi.FileVersion)"
+          Write-Host "Built unsigned $exePath | ProductVersion=$($vi.ProductVersion) | FileVersion=$($vi.FileVersion)"
           Get-Content -LiteralPath $sumsPath
 
-      - name: Upload Release Artifacts
+      - name: Upload Unsigned Test Artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: sandvisor-installer-${{ needs.verify-ci.outputs.version }}-win-x64
+          name: sandvisor-installer-${{ needs.verify-ci.outputs.version }}-win-x64-unsigned
           path: |
             artifacts/installer/Sandvisor-Setup-${{ needs.verify-ci.outputs.version }}-win-x64.exe
             artifacts/installer/SHA256SUMS.txt
-          retention-days: 14
-
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: v${{ needs.verify-ci.outputs.version }}
-          prerelease: ${{ needs.verify-ci.outputs.is_prerelease == 'true' }}
-          generate_release_notes: true
-          files: |
-            artifacts/installer/Sandvisor-Setup-${{ needs.verify-ci.outputs.version }}-win-x64.exe
-            artifacts/installer/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7

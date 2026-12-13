@@ -77,6 +77,9 @@ Sandvisor 采用内嵌 JSON 语言包，并支持标准 BCP-47 匹配与 `en-US`
 4. 向 `main` 发起 PR，按模板填写改动说明、验证方式以及必填的 **AI 辅助开发声明**（所使用的工具/Harness 与具体模型）。
 5. 确认必检项 `ci-gate` 通过后再合并。
 
-## 发布版本
+## 发布版本与代码签名
 
-推送符合 SemVer 规范的 `v*` 标签（例如 `v1.0.1` 或 `v1.1.0-beta.1`）即可自动触发 Release 工作流。若该提交已通过 `ci-gate`，工作流会自动跳过重复测试，直接构建 `Sandvisor-Setup-<version>-win-x64.exe` 与 `SHA256SUMS.txt` 并发布 GitHub Release。
+- **本地构建保持未签名**：`Build-Installer.ps1` 仅用于本地构建未签名开发安装包（其 `-StageOnly` 与 `-PackOnly` 开关供 CI 将编译与签名步骤隔离）。
+- **预发布版本（Pre-release）**：推送带连字符后缀的 SemVer 标签（如 `v1.3.0-rc.1`、`v1.3.0-beta.1`）会触发 `.github/workflows/release.yml`，通过受保护的 `release-signing` GitHub Environment 对主机侧二进制（`Sandvisor.App.exe`、`Sandvisor.Service.exe`、`sandvisor-cli.exe`、`e_sqlite3.dll`）与外层安装包进行签名（保持 Guest 侧组件未签名及第三方原有签名不变），并自动发布为 GitHub **Pre-release**，不会覆盖 `Latest` 稳定版。
+- **正式版本**：推送不带后缀的正式标签（如 `v1.3.0`）会执行相同的校验与签名流程，并自动更新为 `Latest` 正式版。
+- **手动触发测试包**：也可以在 `main` 分支通过 `workflow_dispatch` 手动触发构建，仅上传签名测试产物供下载（或关闭 `sign` 生成未签名测试产物；未签名构建不允许发布为 GitHub Release）。若目标提交已通过 `ci-gate`，工作流会自动跳过重复的回归测试。
