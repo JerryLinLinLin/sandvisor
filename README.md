@@ -95,7 +95,7 @@
 ## Quick Start
 
 1. Download the latest installer from [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest).
-2. Run the digitally signed installer (`Sandvisor-Setup-<version>-win-x64.exe`, verifiable via `SHA256SUMS.txt`), which also integrates Sandvisor into the Windows 11 right-click menu.
+2. Run the installer (`Sandvisor-Setup-<version>-win-x64.exe`).
 3. Follow the built-in onboarding guide to import a Windows 11 ISO and start using sandboxes.
 
 ## Documentation

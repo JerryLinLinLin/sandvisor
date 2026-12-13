@@ -95,7 +95,7 @@
 ## クイックスタート
 
 1. [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest) から最新のインストーラーをダウンロードします。
-2. デジタル署名済みの公式インストーラー（`Sandvisor-Setup-<version>-win-x64.exe`、`SHA256SUMS.txt` で検証可能）を実行します。インストールすると Windows 11 の右クリックメニューにも統合されます。
+2. インストーラー（`Sandvisor-Setup-<version>-win-x64.exe`）を実行します。
 3. 内蔵の初期設定ガイドに従って Windows 11 ISO をインポートすると、すぐにサンドボックスを利用できます。
 
 ## ドキュメント

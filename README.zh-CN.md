@@ -95,7 +95,7 @@
 ## 快速开始
 
 1. 前往 [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest) 下载最新版安装程序。
-2. 运行经数字签名的官方安装程序（`Sandvisor-Setup-<version>-win-x64.exe`，可通过 `SHA256SUMS.txt` 校验），安装完成后将自动集成至 Windows 11 右键菜单。
+2. 运行安装程序（`Sandvisor-Setup-<version>-win-x64.exe`）。
 3. 按照内置新手引导导入 Windows 11 ISO，即可开始使用沙盒。
 
 ## 相关文档
