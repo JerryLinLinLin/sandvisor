@@ -112,6 +112,10 @@
 
 參與本專案請遵循 [行為準則](CODE_OF_CONDUCT.md)。
 
+## 安全性原則
+
+如需私密回報安全性漏洞，請參閱 [安全性原則](SECURITY.md)。
+
 ## 第三方開源授權
 
 本專案使用的第三方開源元件及其授權聲明詳列於 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。

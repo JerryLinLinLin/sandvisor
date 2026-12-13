@@ -112,6 +112,10 @@
 
 本プロジェクトへの参加は [行動規範（Code of Conduct）](CODE_OF_CONDUCT.md) に準拠します。
 
+## セキュリティ
+
+セキュリティ脆弱性の非公開報告については、[セキュリティポリシー](SECURITY.md) をご覧ください。
+
 ## サードパーティライセンス
 
 使用しているサードパーティ製オープンソースコンポーネントおよびライセンス表記は [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) に記載しています。
