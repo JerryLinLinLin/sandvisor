@@ -51,7 +51,7 @@ Build all Native AOT binaries and bundle them into a standalone Windows x64 inst
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version 1.0.0
 ```
 
-`Build-Installer.ps1` automatically fetches, SHA-256 verifies, and caches (`artifacts/vendor-cache/`) the bundled WinFsp MSI and VPN tunnel runtimes (`wintun.dll`, `hev-socks5-tunnel.exe`).
+`Build-Installer.ps1` publishes all host Native AOT binaries (including `Sandvisor.ShellExt.dll` and `Assets/`) alongside the guest agent, and automatically fetches, SHA-256 verifies, and caches (`artifacts/vendor-cache/`) the bundled WinFsp MSI and VPN tunnel runtimes (`wintun.dll`, `hev-socks5-tunnel.exe`). Local builds stay completely unsigned. To test the Windows 11 File Explorer context menu locally with a self-signed development certificate, run `src/Sandvisor.ShellExt/Package/Register-SandvisorShellExt.ps1`.
 
 Outputs are written to `artifacts/installer/`:
 
@@ -66,7 +66,7 @@ Sandvisor loads UI translations from embedded JSON catalogs with automatic BCP-4
    - `src/Sandvisor.Core/Localization/Locales/` (also automatically linked into `Sandvisor.ShellExt`)
    - `src/Sandvisor.App/Localization/AppLocales/`
    - `src/Sandvisor.Setup/Localization/Locales/`
-2. Register the language descriptor (code, native display name, and culture prefixes) in `SandvisorLocalizer.s_knownLanguageDescriptors` (`src/Sandvisor.Core/Localization/SandvisorLocalizer.cs`), and add matching custom BCP-47 prefix rules to `SetupLoc.s_knownRules` and `ShellExtLocalizer.s_knownRules` when script-specific routing is needed (such as `zh-Hant`).
+2. Register the language descriptor (code, native display name, and culture prefixes) in `SandvisorLocalizer.s_knownLanguageDescriptors` (`src/Sandvisor.Core/Localization/SandvisorLocalizer.cs`), add matching custom BCP-47 prefix rules to `SetupLoc.s_knownRules` and `ShellExtLocalizer.s_knownRules` when script-specific routing is needed (such as `zh-Hant`), and add `<Resource Language="<bcp47>" />` under `<Resources>` in `src/Sandvisor.ShellExt/Package/AppxManifest.xml`.
 3. Run the standard test suite. The localization parity test automatically verifies that every locale matches `en-US.json` in keys and format placeholders.
 
 ## Pull Request Workflow
@@ -76,6 +76,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for pull request rules, testing expectati
 ## Release Tagging & Code Signing
 
 - **Local builds stay unsigned**: `Build-Installer.ps1` only produces unsigned local installers for development and testing (its `-StageOnly` and `-PackOnly` switches are used by CI to separate build steps from signing).
-- **Pre-release builds**: Pushing a SemVer pre-release tag such as `v1.3.0-rc.1` or `v1.3.0-beta.1` triggers `.github/workflows/release.yml`, signs host binaries (`Sandvisor.App.exe`, `Sandvisor.Service.exe`, `sandvisor-cli.exe`, `e_sqlite3.dll`) and the final installer via the protected `release-signing` GitHub Environment (leaving guest binaries unsigned and third-party vendor signatures intact), and publishes a GitHub **Pre-release** without replacing `Latest`.
+- **Pre-release builds**: Pushing a SemVer pre-release tag such as `v1.3.0-rc.1` or `v1.3.0-beta.1` triggers `.github/workflows/release.yml`, signs host binaries (`Sandvisor.App.exe`, `Sandvisor.Service.exe`, `sandvisor-cli.exe`, `Sandvisor.ShellExt.dll`, `e_sqlite3.dll`), dynamically packs and signs `Sandvisor.ShellExt.msix`, and signs the final installer via the protected `release-signing` GitHub Environment (leaving guest binaries unsigned and third-party vendor signatures intact), then publishes a GitHub **Pre-release** without replacing `Latest`.
 - **Stable releases**: Pushing a stable tag such as `v1.3.0` runs the same verified signing pipeline and publishes the release as `Latest`.
 - **Manual dispatch**: You can also run the Release workflow manually via `workflow_dispatch` on `main` to produce a signed test artifact (or an unsigned artifact with `sign=false`, which cannot be published as a GitHub Release). If `ci-gate` has already passed for the target commit, redundant regression test runs are skipped automatically.

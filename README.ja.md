@@ -95,7 +95,7 @@
 ## クイックスタート
 
 1. [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest) から最新のインストーラーをダウンロードします。
-2. インストーラー（`Sandvisor-Setup-<version>-win-x64.exe`）を実行します。
+2. デジタル署名済みの公式インストーラー（`Sandvisor-Setup-<version>-win-x64.exe`、`SHA256SUMS.txt` で検証可能）を実行します。インストールすると Windows 11 の右クリックメニューにも統合されます。
 3. 内蔵の初期設定ガイドに従って Windows 11 ISO をインポートすると、すぐにサンドボックスを利用できます。
 
 ## ドキュメント
@@ -124,8 +124,6 @@
 
 Copyright © 2026 Hai Lin. Sandvisor は [Apache License 2.0](LICENSE) の下でライセンスされています。著作権および帰属表記の詳細は [NOTICE](NOTICE) をご覧ください。
 
-<!-- リポジトリ公開後に以下のコメントを解除すると Star History が表示されます:
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=JerryLinLinLin/sandvisor&type=Date)](https://star-history.com/#JerryLinLinLin/sandvisor&Date)
--->

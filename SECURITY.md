@@ -37,6 +37,7 @@ To help triage and fix the issue quickly, please include:
 - Code execution or privilege escalation contained entirely inside a running sandbox. Sandboxes are designed to execute untrusted user-mode applications and kernel-mode components within the guest OS.
 - VM, hypervisor, or behavior-monitoring detection on its own without an isolation bypass or host impact.
 - Attacks that already require Administrator or `SYSTEM` privileges on the host PC.
+- Same-user code injection into an already-running signed Sandvisor desktop process. Processes under the same user account share a Windows security context, and Microsoft does not treat same-user process boundaries as a privilege boundary.
 - Vulnerabilities in Microsoft Windows, Hyper-V, or the Remote Desktop Protocol itself. Please report those directly to the [Microsoft Security Response Center (MSRC)](https://msrc.microsoft.com).
 - Denial-of-service confined to a single sandbox or issues on unsupported Windows versions.
 
@@ -50,4 +51,4 @@ To help triage and fix the issue quickly, please include:
 
 Official Sandvisor installers are published exclusively on [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases).
 
-Starting with signed releases (`v1.2.3-rc.1` and later), official installers (`Sandvisor-Setup-<version>-win-x64.exe`) and host-side binaries carry Authenticode digital signatures (`Open Source Developer Hai Lin`) with RFC 3161 timestamps, alongside a matching `SHA256SUMS.txt` file. Verify both the digital signature and the SHA-256 checksum before running a downloaded installer.
+Starting with signed releases (`v1.2.3-rc.1` and later), official releases carry Authenticode digital signatures (`Open Source Developer Hai Lin`) with RFC 3161 timestamps across host-side binaries and the standalone installer (`Sandvisor-Setup-<version>-win-x64.exe`), alongside a matching `SHA256SUMS.txt` file; releases that include the Windows 11 sparse-package shell extension also sign `Sandvisor.ShellExt.dll` and `Sandvisor.ShellExt.msix`. Verify both the digital signature and the SHA-256 checksum before running a downloaded installer.
