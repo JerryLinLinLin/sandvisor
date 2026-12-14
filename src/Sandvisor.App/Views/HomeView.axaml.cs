@@ -253,6 +253,7 @@ public sealed partial class HomeView : UserControl
         List<string> droppedPaths = ExtractLocalPaths(e.DataTransfer);
         if (droppedPaths.Count > 0)
         {
+            (TopLevel.GetTopLevel(this) as Window)?.Activate();
             await vm.HandleDroppedPathsAsync(droppedPaths);
         }
     }
@@ -335,6 +336,7 @@ public sealed partial class HomeView : UserControl
         List<string> droppedPaths = ExtractLocalPaths(e.DataTransfer);
         if (droppedPaths.Count > 0)
         {
+            (TopLevel.GetTopLevel(this) as Window)?.Activate();
             await vm.HandleDroppedPathsAsync(droppedPaths, rowVm.SandboxId);
         }
     }

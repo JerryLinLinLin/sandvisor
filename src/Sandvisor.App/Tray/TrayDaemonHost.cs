@@ -49,6 +49,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private readonly TrayHostBridgeServer _bridgeServer;
     private readonly Win32TrayIcon _trayIcon;
     private readonly Win32TrayPopupMenu _popupMenu;
+    private readonly WinRtToastNotificationService _toastNotifications;
     private readonly Timer _watchdogTimer;
     private readonly Lock _uiProcessLock = new();
     private readonly Lock _batchLock = new();
@@ -61,7 +62,6 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private bool _uiProcessClosing;
     private TrayUiWindowState? _savedWindowState;
     private PendingBackgroundBatch? _pendingBackgroundBatch;
-    private string? _lastNotificationSandboxId;
     private int _activeBackgroundLaunches;
     private int _lastKnownRunningCount;
     private int _gracePeriodSeconds = 30;
@@ -90,8 +90,12 @@ internal sealed partial class TrayDaemonHost : IDisposable
         _trayIcon = new Win32TrayIcon("Sandvisor", iconStreamFactory: null);
         _trayIcon.LeftClicked += OnTrayLeftClicked;
         _trayIcon.RightClicked += OnTrayRightClicked;
-        _trayIcon.NotificationClicked += OnTrayNotificationClicked;
         _trayIcon.SessionEnding += OnSessionEnding;
+
+        _toastNotifications = new WinRtToastNotificationService(
+            isMainWindowFocusedProvider: static () => false,
+            onNotificationActivated: OnToastNotificationActivated,
+            isRailWindowFocusedProvider: IsRailWorkerWindowCurrentlyFocused);
 
         _popupMenu = new Win32TrayPopupMenu();
         _popupMenu.OpenRequested += OnMenuOpenRequested;
@@ -233,9 +237,10 @@ internal sealed partial class TrayDaemonHost : IDisposable
         _popupMenu.ExitRequested -= OnMenuExitRequested;
         _popupMenu.Dispose();
 
+        _toastNotifications.Dispose();
+
         _trayIcon.LeftClicked -= OnTrayLeftClicked;
         _trayIcon.RightClicked -= OnTrayRightClicked;
-        _trayIcon.NotificationClicked -= OnTrayNotificationClicked;
         _trayIcon.SessionEnding -= OnSessionEnding;
         _trayIcon.Dispose();
 
@@ -389,10 +394,21 @@ internal sealed partial class TrayDaemonHost : IDisposable
         _popupMenu.ShowAt(screenX, screenY);
     }
 
-    private void OnTrayNotificationClicked()
+    private void OnToastNotificationActivated(string? sandboxId)
     {
-        string? sandboxId = Interlocked.Exchange(ref _lastNotificationSandboxId, null);
         OpenOrActivateUi([], openSandboxId: sandboxId);
+    }
+
+    private bool IsRailWorkerWindowCurrentlyFocused()
+    {
+        nint foregroundHwnd = WinRtNotificationInterop.GetForegroundWindow();
+        if (foregroundHwnd == nint.Zero)
+        {
+            return false;
+        }
+
+        _ = WinRtNotificationInterop.GetWindowThreadProcessId(foregroundHwnd, out uint processId);
+        return processId > 0 && _railController.IsWorkerProcess(unchecked((int)processId));
     }
 
     private void OnMenuOpenRequested()
@@ -519,6 +535,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
         {
             string arg = forwardedArgs[i];
             if (!string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(arg, "--toast-activated", StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(arg, UiProcessFlag, StringComparison.OrdinalIgnoreCase))
             {
                 startInfo.ArgumentList.Add(arg);
@@ -684,6 +701,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     request.Arguments,
                     request.GracePeriodSeconds ?? Volatile.Read(ref _gracePeriodSeconds),
                     cancellationToken).ConfigureAwait(false);
+                PushWorkerProcessIdsToUi();
                 UpdateBackgroundWatchdogSchedule();
                 return new TrayBridgeResponse(request.RequestId, Success: true);
 
@@ -691,6 +709,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 if (!string.IsNullOrWhiteSpace(request.SandboxId))
                 {
                     await _railController.DisconnectSandboxAsync(request.SandboxId).ConfigureAwait(false);
+                    PushWorkerProcessIdsToUi();
                     UpdateBackgroundWatchdogSchedule();
                 }
 
@@ -710,6 +729,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 Volatile.Write(ref _lastKnownRunningCount, ids.Count);
                 var activeSet = new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase);
                 await _railController.ReconcileRunningSandboxesAsync(activeSet).ConfigureAwait(false);
+                PushWorkerProcessIdsToUi();
                 return new TrayBridgeResponse(request.RequestId, Success: true);
             }
 
@@ -726,14 +746,57 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 return new TrayBridgeResponse(
                     request.RequestId,
                     Success: true,
-                    TrackedWindowCounts: _railController.GetTrackedWindowCountsSnapshot());
+                    TrackedWindowCounts: _railController.GetTrackedWindowCountsSnapshot(),
+                    WorkerProcessIds: _railController.GetWorkerProcessIdsSnapshot());
 
             case TrayBridgeCommands.ShowNotification:
-                ShowTrayNotification(
+                _toastNotifications.Show(
                     request.NotificationTitle ?? "Sandvisor",
                     request.NotificationMessage ?? string.Empty,
                     (NativeNotificationSeverity)(request.NotificationSeverity ?? 0),
-                    request.NotificationSandboxId);
+                    request.NotificationSandboxId,
+                    request.NotificationTag,
+                    request.NotificationGroup);
+                return new TrayBridgeResponse(request.RequestId, Success: true);
+
+            case TrayBridgeCommands.ShowProgressNotification:
+                if (!string.IsNullOrWhiteSpace(request.NotificationTag) && !string.IsNullOrWhiteSpace(request.NotificationGroup))
+                {
+                    _toastNotifications.ShowProgress(
+                        request.NotificationTag,
+                        request.NotificationGroup,
+                        request.NotificationTitle ?? "Sandvisor",
+                        request.NotificationTargetLabel ?? string.Empty,
+                        request.NotificationStatusText ?? string.Empty,
+                        request.NotificationProgressValue ?? 0.0,
+                        request.NotificationValueStringOverride,
+                        request.NotificationIsIndeterminate ?? false,
+                        request.NotificationSandboxId);
+                }
+
+                return new TrayBridgeResponse(request.RequestId, Success: true);
+
+            case TrayBridgeCommands.UpdateProgressNotification:
+                if (!string.IsNullOrWhiteSpace(request.NotificationTag) && !string.IsNullOrWhiteSpace(request.NotificationGroup))
+                {
+                    _toastNotifications.UpdateProgress(
+                        request.NotificationTag,
+                        request.NotificationGroup,
+                        request.NotificationSequenceNumber ?? 1u,
+                        request.NotificationStatusText ?? string.Empty,
+                        request.NotificationProgressValue ?? 0.0,
+                        request.NotificationValueStringOverride,
+                        request.NotificationIsIndeterminate ?? false);
+                }
+
+                return new TrayBridgeResponse(request.RequestId, Success: true);
+
+            case TrayBridgeCommands.RemoveNotification:
+                if (!string.IsNullOrWhiteSpace(request.NotificationTag) && !string.IsNullOrWhiteSpace(request.NotificationGroup))
+                {
+                    _toastNotifications.Remove(request.NotificationTag, request.NotificationGroup);
+                }
+
                 return new TrayBridgeResponse(request.RequestId, Success: true);
 
             case TrayBridgeCommands.SaveUiWindowState:
@@ -822,7 +885,22 @@ internal sealed partial class TrayDaemonHost : IDisposable
             _ = HandleBackgroundRailDisconnectAsync(sandboxId, reason, extendedReason);
         }
 
+        PushWorkerProcessIdsToUi();
         UpdateBackgroundWatchdogSchedule();
+    }
+
+    private void PushWorkerProcessIdsToUi()
+    {
+        if (!_bridgeServer.IsUiConnected || _uiProcessClosing)
+        {
+            return;
+        }
+
+        _ = _bridgeServer.TryPushEventAsync(
+            new TrayBridgeEvent(
+                Kind: TrayBridgeEvents.WorkerProcessIdsChanged,
+                WorkerProcessIds: _railController.GetWorkerProcessIdsSnapshot()),
+            _shutdownCts.Token);
     }
 
     private async Task HandleBackgroundRailDisconnectAsync(string sandboxId, int disconnectReason, int extendedDisconnectReason)
@@ -892,12 +970,11 @@ internal sealed partial class TrayDaemonHost : IDisposable
         string title,
         string message,
         NativeNotificationSeverity severity,
-        string? sandboxIdToOpen = null)
+        string? sandboxIdToOpen = null,
+        string? tag = null,
+        string? group = null)
     {
-        Volatile.Write(
-            ref _lastNotificationSandboxId,
-            string.IsNullOrWhiteSpace(sandboxIdToOpen) ? null : sandboxIdToOpen);
-        _trayIcon.PostToTrayThread(() => _trayIcon.ShowNotification(title, message, severity));
+        _toastNotifications.Show(title, message, severity, sandboxIdToOpen, tag, group);
     }
 
     // ---------- Direct Background Context-Menu Launches (--run-ephemeral / --run-persistent) ----------
@@ -1095,10 +1172,16 @@ internal sealed partial class TrayDaemonHost : IDisposable
             }
 
             string displayLabel = FormatLaunchDisplayLabel(normalizedPaths);
-            ShowTrayNotification(
-                AppStrings.Get("Notify.StartingTitle"),
-                displayLabel,
-                NativeNotificationSeverity.Info);
+            string toastTag = $"launch-{Guid.NewGuid():N}"[..24];
+            const string ToastGroup = "sandbox-launch";
+            _toastNotifications.ShowProgress(
+                tag: toastTag,
+                group: ToastGroup,
+                title: AppStrings.Get("Notify.StartingTitle"),
+                targetLabel: displayLabel,
+                statusText: AppStrings.Get("Home.LaunchStepPrep"),
+                progressValue: 0.25,
+                valueStringOverride: "25%");
 
             IReadOnlyList<SoftwareTemplateRecord> compatibleTemplates =
                 GuestEnvironmentCompatibility.GetCompatibleSealedTemplates(state);
@@ -1136,24 +1219,25 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 ShowTrayNotification(
                     AppStrings.Get("Notify.FailedTitle"),
                     launchResp.ErrorMessage ?? AppStrings.Get("Common.Error"),
-                    NativeNotificationSeverity.Error);
+                    NativeNotificationSeverity.Error,
+                    tag: toastTag,
+                    group: ToastGroup);
                 return;
             }
 
             RunningSandboxInfo launched = launchResp.LaunchedSandbox;
             Volatile.Write(ref _lastKnownRunningCount, Math.Max(1, Volatile.Read(ref _lastKnownRunningCount)));
 
-            if (!string.IsNullOrWhiteSpace(launchResp.WarningMessage))
-            {
-                ShowTrayNotification(
-                    AppStrings.Get("Network.VpnWarningTitle"),
-                    launchResp.WarningMessage,
-                    NativeNotificationSeverity.Warning,
-                    sandboxIdToOpen: launched.SandboxId);
-            }
-
             if (launched.LocalRdpTunnelPort > 0)
             {
+                _toastNotifications.UpdateProgress(
+                    tag: toastTag,
+                    group: ToastGroup,
+                    sequenceNumber: 2u,
+                    statusText: AppStrings.Get("Home.LaunchStepAttach"),
+                    progressValue: 0.75,
+                    valueStringOverride: "75%");
+
                 var redirection = new DeviceRedirectionSettings(Clipboard: state.Settings.DefaultClipboardMode);
                 GuestLaunchDescriptor? cmd = launched.LaunchCommand;
                 int graceSeconds = Math.Clamp(state.Settings.ProcessExitGracePeriodSeconds, 10, 300);
@@ -1167,15 +1251,32 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     arguments: cmd?.Arguments,
                     gracePeriodSeconds: graceSeconds,
                     cancellationToken: ct).ConfigureAwait(false);
+                PushWorkerProcessIdsToUi();
             }
 
-            if (string.IsNullOrWhiteSpace(launchResp.WarningMessage))
+            if (!string.IsNullOrWhiteSpace(launchResp.WarningMessage))
+            {
+                ShowTrayNotification(
+                    AppStrings.Get("Network.VpnWarningTitle"),
+                    launchResp.WarningMessage,
+                    NativeNotificationSeverity.Warning,
+                    sandboxIdToOpen: launched.SandboxId,
+                    tag: toastTag,
+                    group: ToastGroup);
+            }
+            else if (_toastNotifications.IsRailWindowFocused)
+            {
+                _toastNotifications.Remove(toastTag, ToastGroup);
+            }
+            else
             {
                 ShowTrayNotification(
                     AppStrings.Get("Notify.StartedTitle"),
                     displayLabel,
                     NativeNotificationSeverity.Info,
-                    sandboxIdToOpen: launched.SandboxId);
+                    sandboxIdToOpen: launched.SandboxId,
+                    tag: toastTag,
+                    group: ToastGroup);
             }
         }
         catch (OperationCanceledException)

@@ -18,6 +18,7 @@
   <ItemGroup>
     <EmbeddedResource Include="Localization\AppLocales\*.json" />
     <EmbeddedResource Include="..\..\THIRD-PARTY-NOTICES.txt" LogicalName="Sandvisor.App.THIRD-PARTY-NOTICES.txt" />
+    <EmbeddedResource Include="..\Sandvisor.ShellExt\Package\Assets\Square44x44Logo.png" LogicalName="Sandvisor.App.ToastIcon.png" />
     <AvaloniaResource Include="Assets\sandvisor.ico" />
   </ItemGroup>
   <ItemGroup>

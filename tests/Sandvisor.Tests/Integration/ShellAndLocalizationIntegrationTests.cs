@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Microsoft.Win32;
 using Sandvisor.App.Localization;
+using Sandvisor.App.Services;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
@@ -616,6 +617,128 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         Assert.Contains("Sandvisor.Service.exe", installerScript, StringComparison.Ordinal);
         Assert.Contains("Sandvisor.GuestAgent.exe", installerScript, StringComparison.Ordinal);
         Assert.Contains("sandvisor-cli.exe", installerScript, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ContextMenuLabelsAreConciseAcrossAllFourLocales()
+    {
+        string[] locales =
+        [
+            SandvisorLocalizer.EnglishLanguageCode,
+            SandvisorLocalizer.SimplifiedChineseLanguageCode,
+            SandvisorLocalizer.TraditionalChineseLanguageCode,
+            SandvisorLocalizer.JapaneseLanguageCode,
+        ];
+
+        foreach (string locale in locales)
+        {
+            SandvisorLocalizer.SetLanguage(locale);
+            string ephemeral = SandvisorLocalizer.Get("ContextMenu.RunEphemeral");
+            string persistent = SandvisorLocalizer.Get("ContextMenu.RunPersistent");
+
+            Assert.False(string.IsNullOrWhiteSpace(ephemeral));
+            Assert.False(string.IsNullOrWhiteSpace(persistent));
+            Assert.DoesNotContain('(', ephemeral);
+            Assert.DoesNotContain('（', ephemeral);
+            Assert.DoesNotContain('(', persistent);
+            Assert.DoesNotContain('（', persistent);
+        }
+
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        Assert.Equal("Run in Disposable Sandbox", SandvisorLocalizer.Get("ContextMenu.RunEphemeral"));
+        Assert.Equal("Run in Persistent Sandbox", SandvisorLocalizer.Get("ContextMenu.RunPersistent"));
+    }
+
+    [Fact]
+    public void WindowsToastIdentityRegistersAndCleansUpAumidAndActivatorInRegistry()
+    {
+        string fakeInstallDir = Path.Combine(_tempRoot, "ToastInstall");
+        string fakeAssetsDir = Path.Combine(fakeInstallDir, "Assets");
+        Directory.CreateDirectory(fakeAssetsDir);
+
+        string fakeExe = Path.Combine(fakeInstallDir, "Sandvisor.App.exe");
+        string fakeIcon = Path.Combine(fakeAssetsDir, "Square44x44Logo.png");
+        File.WriteAllText(fakeExe, "stub");
+        File.WriteAllText(fakeIcon, "stub");
+
+        string isolatedClassesBase = $@"{_testRegistryBasePath}\ToastClasses";
+        WindowsToastIdentity.Register(fakeExe, iconPath: null, Registry.CurrentUser, isolatedClassesBase);
+
+        using (RegistryKey? appIdKey = Registry.CurrentUser.OpenSubKey(
+            WindowsToastIdentity.BuildAppUserModelIdSubKeyPath(isolatedClassesBase),
+            writable: false))
+        {
+            Assert.NotNull(appIdKey);
+            Assert.Equal(WindowsToastIdentity.DisplayName, appIdKey.GetValue("DisplayName"));
+            Assert.Equal(fakeIcon, appIdKey.GetValue("IconUri"));
+            Assert.Equal(WindowsToastIdentity.IconBackgroundColorTransparent, appIdKey.GetValue("IconBackgroundColor"));
+            Assert.Equal(WindowsToastIdentity.ToastActivatorClsidBraced, appIdKey.GetValue("CustomActivator"));
+        }
+
+        using (RegistryKey? localServerKey = Registry.CurrentUser.OpenSubKey(
+            $@"{WindowsToastIdentity.BuildActivatorClsidSubKeyPath(isolatedClassesBase)}\LocalServer32",
+            writable: false))
+        {
+            Assert.NotNull(localServerKey);
+            Assert.Equal(
+                $"\"{fakeExe}\" {WindowsToastIdentity.ToastActivatedArgument}",
+                localServerKey.GetValue(string.Empty));
+        }
+
+        Assert.True(WindowsToastIdentity.IsRegisteredForExecutable(fakeExe, Registry.CurrentUser, isolatedClassesBase));
+        Assert.False(WindowsToastIdentity.IsRegisteredForExecutable(
+            Path.Combine(_tempRoot, "OtherInstall", "Sandvisor.App.exe"),
+            Registry.CurrentUser,
+            isolatedClassesBase));
+
+        WindowsToastIdentity.Unregister(Registry.CurrentUser, isolatedClassesBase);
+
+        Assert.False(WindowsToastIdentity.IsRegisteredForExecutable(fakeExe, Registry.CurrentUser, isolatedClassesBase));
+
+        Assert.Null(Registry.CurrentUser.OpenSubKey(
+            WindowsToastIdentity.BuildAppUserModelIdSubKeyPath(isolatedClassesBase),
+            writable: false));
+        Assert.Null(Registry.CurrentUser.OpenSubKey(
+            WindowsToastIdentity.BuildActivatorClsidSubKeyPath(isolatedClassesBase),
+            writable: false));
+    }
+
+    [Fact]
+    public void ToastXmlBuilderGeneratesValidEscapedStandardAndProgressPayloadsAndRoundTripsSandboxId()
+    {
+        string standardXml = ToastXmlBuilder.BuildStandardToastXml(
+            title: "Started <R&D> \"App\"",
+            message: "setup & patch <v1>.exe\x01",
+            severity: NativeNotificationSeverity.Info,
+            sandboxIdToOpen: "sbx-alpha/1&2");
+
+        XDocument standardDoc = XDocument.Parse(standardXml);
+        XElement toastElement = Assert.IsType<XElement>(standardDoc.Root);
+        string? launchAttr = toastElement.Attribute("launch")?.Value;
+        Assert.True(ToastXmlBuilder.TryParseSandboxIdFromArguments(launchAttr, out string? parsedSandboxId));
+        Assert.Equal("sbx-alpha/1&2", parsedSandboxId);
+        Assert.NotNull(toastElement.Element("audio"));
+        Assert.Equal("true", toastElement.Element("audio")!.Attribute("silent")?.Value);
+
+        string errorXml = ToastXmlBuilder.BuildStandardToastXml(
+            title: "Launch failed",
+            message: "Service unreachable",
+            severity: NativeNotificationSeverity.Error);
+        XDocument errorDoc = XDocument.Parse(errorXml);
+        Assert.Null(errorDoc.Root!.Element("audio"));
+
+        string progressXml = ToastXmlBuilder.BuildProgressToastXml("Starting in sandbox");
+        XDocument progressDoc = XDocument.Parse(progressXml);
+        XElement progressElement = Assert.Single(progressDoc.Descendants("progress"));
+        Assert.Equal("{progressTitle}", progressElement.Attribute("title")?.Value);
+        Assert.Equal("{progressValue}", progressElement.Attribute("value")?.Value);
+        Assert.Equal("{progressValueString}", progressElement.Attribute("valueStringOverride")?.Value);
+        Assert.Equal("{progressStatus}", progressElement.Attribute("status")?.Value);
+
+        Assert.Equal("0", ToastXmlBuilder.FormatProgressValue(-0.5, isIndeterminate: false));
+        Assert.Equal("0.55", ToastXmlBuilder.FormatProgressValue(0.55, isIndeterminate: false));
+        Assert.Equal("1", ToastXmlBuilder.FormatProgressValue(1.5, isIndeterminate: false));
+        Assert.Equal("indeterminate", ToastXmlBuilder.FormatProgressValue(0.5, isIndeterminate: true));
     }
 
     public void Dispose()

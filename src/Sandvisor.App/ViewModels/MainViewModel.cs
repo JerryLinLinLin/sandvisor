@@ -17,6 +17,9 @@ namespace Sandvisor.App.ViewModels;
 
 public sealed partial class MainViewModel : ObservableObject, IDisposable
 {
+    private const string LaunchToastGroup = "sandvisor-launch";
+    private const string AgentToastGroup = "sandvisor-agent";
+
     private static readonly Lazy<string?> s_embeddedLicensesNotice = new(TryLoadThirdPartyLicensesText);
 
     private readonly ISandvisorBackendClient _backend;
@@ -43,6 +46,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private bool _suppressNextInspectorSectionRefresh;
     private int _startupContextMenuCheckStarted;
     private Task _startupContextMenuCheckTask = Task.CompletedTask;
+    private int _launchNotificationCounter;
     private int _busyDepth;
     private bool _disposed;
 
@@ -1097,7 +1101,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
                 AppDiagnostics.Warning("DropIntake", $"Rejected dropped path '{rawPath}': {ex.Message}", ex);
-                if (_nativeNotifications is { IsMainWindowVisibleToUser: false })
+                if (_nativeNotifications is { IsMainWindowFocused: false })
                 {
                     _nativeNotifications.Show(
                         Loc.Instance.NotifyFailedTitle,
@@ -1936,6 +1940,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         BeginHomeLaunchProgress(hasFilesToCopy, isTargetAlreadyRunning);
+        string targetDisplayLabel = FormatLaunchTargetDisplayLabel(normalizedPaths);
+        string launchToastTag = $"launch-{Interlocked.Increment(ref _launchNotificationCounter)}";
+        using var launchProgressToast = new NativeLaunchProgressSession(
+            _nativeNotifications,
+            launchToastTag,
+            LaunchToastGroup,
+            targetDisplayLabel,
+            hasFilesToCopy,
+            isVpnNetwork,
+            isTargetAlreadyRunning);
+
         try
         {
             LifecycleMode lifecycle = lifecycleOverride
@@ -1966,22 +1981,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 "Launch",
                 $"Launching {normalizedPaths.Count} path(s) target='{hasTargetSandbox}' sandboxId='{targetSandboxId ?? "<new>"}' lifecycle={lifecycle}.");
 
-            string targetDisplayLabel = FormatLaunchTargetDisplayLabel(normalizedPaths);
-            bool shouldUseNativeNotifications = _nativeNotifications is { IsMainWindowVisibleToUser: false };
-            if (shouldUseNativeNotifications)
-            {
-                _nativeNotifications!.Show(
-                    Loc.Instance.NotifyStartingTitle,
-                    targetDisplayLabel,
-                    NativeNotificationSeverity.Info);
-            }
+            launchProgressToast.Start();
 
             DateTimeOffset launchStartedUtc = DateTimeOffset.UtcNow;
             IpcResponse response;
             if ((hasFilesToCopy || isVpnNetwork) && !isTargetAlreadyRunning)
             {
                 using var phaseCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                Task phaseMonitorTask = MonitorLaunchPhaseAsync(phaseCts.Token);
+                Task phaseMonitorTask = MonitorLaunchPhaseAsync(launchProgressToast, phaseCts.Token);
                 try
                 {
                     response = await _backend.SendAsync(
@@ -2009,17 +2016,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             if (!response.Success || response.LaunchedSandbox is null)
             {
+                string errorMessage = response.ErrorMessage ?? Loc.Instance.CommonError;
                 AppDiagnostics.Warning("Launch", $"LaunchSandbox failed for '{normalizedPaths[0]}': {response.ErrorMessage}");
-                if (_nativeNotifications is { IsMainWindowVisibleToUser: false })
+                if (_nativeNotifications is { IsMainWindowFocused: false })
                 {
-                    _nativeNotifications.Show(
-                        Loc.Instance.NotifyFailedTitle,
-                        response.ErrorMessage ?? Loc.Instance.CommonError,
-                        NativeNotificationSeverity.Error);
+                    launchProgressToast.Fail(errorMessage);
                 }
                 else
                 {
-                    ShowErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                    launchProgressToast.Cancel();
+                    ShowErrorDialog(errorMessage);
                 }
 
                 return;
@@ -2028,14 +2034,24 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             bool effectiveVpnNetwork = isVpnNetwork
                 || (!isTargetAlreadyRunning && response.LaunchedSandbox.NetworkMode == NetworkIsolationMode.VpnTunnel);
             AdvanceHomeLaunchToAttaching(hasFilesToCopy, hasDirectoriesToShare, effectiveVpnNetwork);
+            launchProgressToast.AdvanceToLaunching();
 
+            bool wasMainWindowFocusedBeforeAttach = _nativeNotifications is { IsMainWindowFocused: true };
             bool attached = await AttachRailForLaunchedSandboxAsync(
                 response.LaunchedSandbox,
                 ResolveRedirectionSettings(response.LaunchedSandbox),
                 launchStartedUtc,
-                cancellationToken);
+                cancellationToken,
+                launchProgressToast);
 
-            bool isHiddenOnCompletion = _nativeNotifications is { IsMainWindowVisibleToUser: false };
+            bool isMainWindowFocusedNow = _nativeNotifications is not { IsMainWindowFocused: false };
+            bool isFocusTakenByNewRailWindow = !launchProgressToast.HasShownProgressToast
+                && wasMainWindowFocusedBeforeAttach
+                && _nativeNotifications is { IsRailWindowFocused: true };
+            bool shouldUseNativeCompletion = _nativeNotifications is not null
+                && !isMainWindowFocusedNow
+                && !isFocusTakenByNewRailWindow;
+
             if (attached)
             {
                 CompleteHomeLaunchSteps();
@@ -2050,34 +2066,22 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     }
                 }
 
-                if (isHiddenOnCompletion)
+                if (shouldUseNativeCompletion)
                 {
-                    if (!string.IsNullOrWhiteSpace(response.WarningMessage))
-                    {
-                        _nativeNotifications!.Show(
-                            Loc.Instance.NotifyStartedTitle,
-                            $"{targetDisplayLabel} — {response.WarningMessage}",
-                            NativeNotificationSeverity.Warning,
-                            sandboxIdToOpen: response.LaunchedSandbox.SandboxId);
-                    }
-                    else
-                    {
-                        _nativeNotifications!.Show(
-                            Loc.Instance.NotifyStartedTitle,
-                            targetDisplayLabel,
-                            NativeNotificationSeverity.Info,
-                            sandboxIdToOpen: response.LaunchedSandbox.SandboxId);
-                    }
+                    launchProgressToast.Complete(
+                        response.LaunchedSandbox.SandboxId,
+                        response.WarningMessage);
                 }
                 else
                 {
+                    launchProgressToast.Cancel();
                     ShowToast(
                         response.LaunchedSandbox.Name,
                         SandvisorLocalizer.Format("Home.LaunchedStatus", response.LaunchedSandbox.Name));
                 }
             }
 
-            if (!isHiddenOnCompletion && !string.IsNullOrWhiteSpace(response.WarningMessage))
+            if (!shouldUseNativeCompletion && !string.IsNullOrWhiteSpace(response.WarningMessage))
             {
                 ShowToast(Loc.Instance.NetworkVpnWarningTitle, response.WarningMessage, ToastSeverity.Warning);
             }
@@ -2242,7 +2246,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         return false;
     }
 
-    private async Task MonitorLaunchPhaseAsync(CancellationToken cancellationToken)
+    private async Task MonitorLaunchPhaseAsync(
+        NativeLaunchProgressSession launchProgressToast,
+        CancellationToken cancellationToken)
     {
         try
         {
@@ -2261,10 +2267,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 if (string.Equals(status.ActiveLaunchPhase, "Copying", StringComparison.OrdinalIgnoreCase))
                 {
                     AdvanceHomeLaunchToCopying();
+                    launchProgressToast.AdvanceToCopying();
                 }
                 else if (string.Equals(status.ActiveLaunchPhase, "ConfiguringVpn", StringComparison.OrdinalIgnoreCase))
                 {
                     AdvanceHomeLaunchToConfiguringVpn();
+                    launchProgressToast.AdvanceToConfiguringVpn();
                 }
             }
         }
@@ -2332,7 +2340,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         RunningSandboxInfo launched,
         DeviceRedirectionSettings redirection,
         DateTimeOffset launchStartedUtc,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        NativeLaunchProgressSession? progressSession = null)
     {
         if (launched.LocalRdpTunnelPort <= 0)
         {
@@ -2434,15 +2443,23 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 launched.SandboxId,
                 titleKey: "AppActivity.DisplayConnectionFailed",
                 titleArgs: [launched.Name]);
-            if (_nativeNotifications is { IsMainWindowVisibleToUser: false })
+            if (_nativeNotifications is { IsMainWindowFocused: false })
             {
-                _nativeNotifications.Show(
-                    Loc.Instance.NotifyFailedTitle,
-                    ex.Message,
-                    NativeNotificationSeverity.Error);
+                if (progressSession is not null)
+                {
+                    progressSession.Fail(ex.Message);
+                }
+                else
+                {
+                    _nativeNotifications.Show(
+                        Loc.Instance.NotifyFailedTitle,
+                        ex.Message,
+                        NativeNotificationSeverity.Error);
+                }
             }
             else
             {
+                progressSession?.Cancel();
                 ShowErrorDialog(ex.Message);
             }
 
@@ -3388,13 +3405,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
 
             string title = Loc.FormatApp("Notify.AgentUnresponsiveTitle", running.Name);
-            if (_nativeNotifications is { IsMainWindowVisibleToUser: false })
+            if (_nativeNotifications is { IsMainWindowFocused: false })
             {
                 _nativeNotifications.Show(
                     title,
                     Loc.Instance.NotifyAgentUnresponsiveBody,
                     NativeNotificationSeverity.Warning,
-                    sandboxIdToOpen: running.SandboxId);
+                    sandboxIdToOpen: running.SandboxId,
+                    tag: $"agent-{running.SandboxId}",
+                    group: AgentToastGroup);
             }
             else
             {
@@ -4027,5 +4046,259 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public bool Sealed { get; set; }
+    }
+
+    private sealed class NativeLaunchProgressSession : IDisposable
+    {
+        private readonly INativeNotificationService? _notifications;
+        private readonly string _tag;
+        private readonly string _group;
+        private readonly string _targetLabel;
+        private readonly bool _hasFilesToCopy;
+        private readonly bool _isTargetAlreadyRunning;
+        private readonly Lock _sync = new();
+
+        private int _totalSteps;
+        private int _highestStepIndex;
+        private uint _sequenceNumber;
+        private string? _currentStepKey;
+        private bool _hasShownInitialToast;
+        private bool _isFinalized;
+
+        public NativeLaunchProgressSession(
+            INativeNotificationService? notifications,
+            string tag,
+            string group,
+            string targetLabel,
+            bool hasFilesToCopy,
+            bool isVpnNetwork,
+            bool isTargetAlreadyRunning)
+        {
+            _notifications = notifications;
+            _tag = tag;
+            _group = group;
+            _targetLabel = targetLabel;
+            _hasFilesToCopy = hasFilesToCopy;
+            _isTargetAlreadyRunning = isTargetAlreadyRunning;
+            _totalSteps = isTargetAlreadyRunning && hasFilesToCopy
+                ? 2
+                : 2 + (hasFilesToCopy ? 1 : 0) + (isVpnNetwork ? 1 : 0);
+        }
+
+        public bool HasShownProgressToast
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _hasShownInitialToast;
+                }
+            }
+        }
+
+        public void Start()
+        {
+            if (_isTargetAlreadyRunning && _hasFilesToCopy)
+            {
+                AdvanceToStep("Home.LaunchStepCopying", stepIndex: 1, reserveFinalStep: true);
+            }
+            else
+            {
+                AdvanceToStep("Home.LaunchStepPreparing", stepIndex: 1, reserveFinalStep: true);
+            }
+        }
+
+        public void AdvanceToCopying()
+        {
+            int stepIndex = _isTargetAlreadyRunning ? 1 : 2;
+            AdvanceToStep("Home.LaunchStepCopying", stepIndex, reserveFinalStep: true);
+        }
+
+        public void AdvanceToConfiguringVpn()
+        {
+            int stepIndex = 2 + (_hasFilesToCopy ? 1 : 0);
+            AdvanceToStep("Home.LaunchStepVpn", stepIndex, reserveFinalStep: true);
+        }
+
+        public void AdvanceToLaunching()
+        {
+            lock (_sync)
+            {
+                AdvanceToStepLocked("Home.LaunchStepLaunching", _totalSteps, reserveFinalStep: false);
+            }
+        }
+
+        public void Complete(string sandboxIdToOpen, string? warningMessage)
+        {
+            lock (_sync)
+            {
+                if (_notifications is null || _isFinalized)
+                {
+                    return;
+                }
+
+                _isFinalized = true;
+                if (!string.IsNullOrWhiteSpace(warningMessage))
+                {
+                    _notifications.Show(
+                        Loc.Instance.NotifyStartedTitle,
+                        $"{_targetLabel} — {warningMessage}",
+                        NativeNotificationSeverity.Warning,
+                        sandboxIdToOpen: sandboxIdToOpen,
+                        tag: _tag,
+                        group: _group);
+                }
+                else
+                {
+                    _notifications.Show(
+                        Loc.Instance.NotifyStartedTitle,
+                        _targetLabel,
+                        NativeNotificationSeverity.Info,
+                        sandboxIdToOpen: sandboxIdToOpen,
+                        tag: _tag,
+                        group: _group);
+                }
+            }
+        }
+
+        public void Fail(string errorMessage)
+        {
+            lock (_sync)
+            {
+                if (_notifications is null || _isFinalized)
+                {
+                    return;
+                }
+
+                _isFinalized = true;
+                _notifications.Show(
+                    Loc.Instance.NotifyFailedTitle,
+                    errorMessage,
+                    NativeNotificationSeverity.Error,
+                    tag: _tag,
+                    group: _group);
+            }
+        }
+
+        public void Cancel()
+        {
+            lock (_sync)
+            {
+                if (_notifications is null || _isFinalized)
+                {
+                    return;
+                }
+
+                _isFinalized = true;
+                if (_hasShownInitialToast)
+                {
+                    _notifications.Remove(_tag, _group);
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            Cancel();
+        }
+
+        private void AdvanceToStep(string stepKey, int stepIndex, bool reserveFinalStep)
+        {
+            lock (_sync)
+            {
+                AdvanceToStepLocked(stepKey, stepIndex, reserveFinalStep);
+            }
+        }
+
+        private void AdvanceToStepLocked(string stepKey, int stepIndex, bool reserveFinalStep)
+        {
+            if (_notifications is null || _isFinalized)
+            {
+                return;
+            }
+
+            if (string.Equals(_currentStepKey, stepKey, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (reserveFinalStep && stepIndex <= _highestStepIndex)
+            {
+                return;
+            }
+
+            int minimumTotal = reserveFinalStep ? stepIndex + 1 : stepIndex;
+            if (_totalSteps < minimumTotal)
+            {
+                _totalSteps = minimumTotal;
+            }
+
+            if (stepIndex > _highestStepIndex)
+            {
+                _highestStepIndex = stepIndex;
+            }
+
+            _currentStepKey = stepKey;
+
+            double progressValue = ComputeProgressFraction(stepIndex, _totalSteps);
+            string valueString = $"{stepIndex}/{_totalSteps}";
+            string statusText = Loc.GetApp(stepKey);
+
+            if (!_hasShownInitialToast)
+            {
+                if (_notifications.IsMainWindowFocused)
+                {
+                    return;
+                }
+
+                _hasShownInitialToast = true;
+                _sequenceNumber = 1;
+                _notifications.ShowProgress(
+                    _tag,
+                    _group,
+                    Loc.Instance.NotifyStartingTitle,
+                    _targetLabel,
+                    statusText,
+                    progressValue,
+                    valueString);
+            }
+            else
+            {
+                _sequenceNumber++;
+                _notifications.UpdateProgress(
+                    _tag,
+                    _group,
+                    _sequenceNumber,
+                    statusText,
+                    progressValue,
+                    valueString);
+            }
+        }
+
+        private static double ComputeProgressFraction(int stepIndex, int totalSteps)
+        {
+            if (totalSteps <= 1)
+            {
+                return 0.85;
+            }
+
+            if (stepIndex >= totalSteps)
+            {
+                return 0.85;
+            }
+
+            return totalSteps switch
+            {
+                2 => 0.30,
+                3 => stepIndex == 1 ? 0.20 : 0.55,
+                4 => stepIndex switch
+                {
+                    1 => 0.15,
+                    2 => 0.40,
+                    _ => 0.65,
+                },
+                _ => Math.Clamp((double)stepIndex / (totalSteps + 0.5), 0.15, 0.85),
+            };
+        }
     }
 }

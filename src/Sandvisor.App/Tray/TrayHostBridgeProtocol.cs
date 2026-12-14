@@ -27,6 +27,9 @@ internal static class TrayBridgeCommands
     public const string SetDebugLogging = "SetDebugLogging";
     public const string GetTrackedWindowCounts = "GetTrackedWindowCounts";
     public const string ShowNotification = "ShowNotification";
+    public const string ShowProgressNotification = "ShowProgressNotification";
+    public const string UpdateProgressNotification = "UpdateProgressNotification";
+    public const string RemoveNotification = "RemoveNotification";
     public const string SaveUiWindowState = "SaveUiWindowState";
     public const string SyncPreferences = "SyncPreferences";
     public const string GetSavedUiWindowState = "GetSavedUiWindowState";
@@ -35,6 +38,7 @@ internal static class TrayBridgeCommands
 internal static class TrayBridgeEvents
 {
     public const string WindowCountChanged = "WindowCountChanged";
+    public const string WorkerProcessIdsChanged = "WorkerProcessIdsChanged";
     public const string SessionError = "SessionError";
     public const string SessionDisconnected = "SessionDisconnected";
     public const string ActivateWindow = "ActivateWindow";
@@ -68,6 +72,14 @@ internal sealed record TrayBridgeRequest(
     string? NotificationMessage = null,
     int? NotificationSeverity = null,
     string? NotificationSandboxId = null,
+    string? NotificationTag = null,
+    string? NotificationGroup = null,
+    string? NotificationTargetLabel = null,
+    string? NotificationStatusText = null,
+    double? NotificationProgressValue = null,
+    string? NotificationValueStringOverride = null,
+    bool? NotificationIsIndeterminate = null,
+    uint? NotificationSequenceNumber = null,
     TrayUiWindowState? WindowState = null,
     bool? IsClosingToTray = null,
     string? UiTheme = null,
@@ -78,6 +90,7 @@ internal sealed record TrayBridgeResponse(
     bool Success,
     string? ErrorMessage = null,
     Dictionary<string, int>? TrackedWindowCounts = null,
+    IReadOnlyList<int>? WorkerProcessIds = null,
     TrayUiWindowState? WindowState = null);
 
 internal sealed record TrayBridgeEvent(
@@ -88,7 +101,8 @@ internal sealed record TrayBridgeEvent(
     int? DisconnectReason = null,
     int? ExtendedDisconnectReason = null,
     IReadOnlyList<string>? ActivationArguments = null,
-    string? OpenSandboxId = null);
+    string? OpenSandboxId = null,
+    IReadOnlyList<int>? WorkerProcessIds = null);
 
 internal sealed record TrayBridgeEnvelope(
     string Kind,
@@ -469,6 +483,8 @@ internal sealed class TrayHostBridgeClient : IDisposable
 
     public event Action<string, int>? WindowCountChanged;
 
+    public event Action<IReadOnlyList<int>>? WorkerProcessIdsChanged;
+
     public event Action<string, string>? SessionError;
 
     public event Action<string, int, int>? SessionDisconnected;
@@ -686,6 +702,10 @@ internal sealed class TrayHostBridgeClient : IDisposable
                 WindowCountChanged?.Invoke(evt.SandboxId, evt.WindowCount ?? 0);
                 break;
 
+            case TrayBridgeEvents.WorkerProcessIdsChanged:
+                WorkerProcessIdsChanged?.Invoke(evt.WorkerProcessIds ?? []);
+                break;
+
             case TrayBridgeEvents.SessionError when !string.IsNullOrWhiteSpace(evt.SandboxId):
                 SessionError?.Invoke(evt.SandboxId, evt.ErrorMessage ?? string.Empty);
                 break;
@@ -715,6 +735,8 @@ internal sealed class TrayBridgeRailController : IRailSessionController
     private readonly TrayHostBridgeClient _bridge;
     private readonly ConcurrentDictionary<string, int> _trackedWindowCounts = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _liveUpdatedSandboxIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Lock _workerPidsLock = new();
+    private HashSet<int> _workerProcessIds = [];
     private bool _disposed;
 
     public event Action<string, int>? WindowCountChanged;
@@ -728,8 +750,22 @@ internal sealed class TrayBridgeRailController : IRailSessionController
         ArgumentNullException.ThrowIfNull(bridge);
         _bridge = bridge;
         _bridge.WindowCountChanged += OnBridgeWindowCountChanged;
+        _bridge.WorkerProcessIdsChanged += OnBridgeWorkerProcessIdsChanged;
         _bridge.SessionError += OnBridgeSessionError;
         _bridge.SessionDisconnected += OnBridgeSessionDisconnected;
+    }
+
+    public bool IsWorkerProcess(int processId)
+    {
+        if (_disposed || processId <= 0)
+        {
+            return false;
+        }
+
+        lock (_workerPidsLock)
+        {
+            return _workerProcessIds.Contains(processId);
+        }
     }
 
     public async Task SyncInitialWindowCountsAsync(CancellationToken cancellationToken = default)
@@ -743,15 +779,23 @@ internal sealed class TrayBridgeRailController : IRailSessionController
             new TrayBridgeRequest(Guid.NewGuid().ToString("N"), TrayBridgeCommands.GetTrackedWindowCounts),
             cancellationToken).ConfigureAwait(false);
 
-        if (resp.Success && resp.TrackedWindowCounts is not null)
+        if (resp.Success)
         {
-            // Merge snapshot entries without overwriting any newer live WindowCountChanged / SessionDisconnected events.
-            foreach (KeyValuePair<string, int> pair in resp.TrackedWindowCounts)
+            if (resp.TrackedWindowCounts is not null)
             {
-                if (!_liveUpdatedSandboxIds.ContainsKey(pair.Key))
+                // Merge snapshot entries without overwriting any newer live WindowCountChanged / SessionDisconnected events.
+                foreach (KeyValuePair<string, int> pair in resp.TrackedWindowCounts)
                 {
-                    _trackedWindowCounts.TryAdd(pair.Key, pair.Value);
+                    if (!_liveUpdatedSandboxIds.ContainsKey(pair.Key))
+                    {
+                        _trackedWindowCounts.TryAdd(pair.Key, pair.Value);
+                    }
                 }
+            }
+
+            if (resp.WorkerProcessIds is not null)
+            {
+                ReplaceWorkerProcessIds(resp.WorkerProcessIds);
             }
         }
     }
@@ -890,10 +934,28 @@ internal sealed class TrayBridgeRailController : IRailSessionController
 
         _disposed = true;
         _bridge.WindowCountChanged -= OnBridgeWindowCountChanged;
+        _bridge.WorkerProcessIdsChanged -= OnBridgeWorkerProcessIdsChanged;
         _bridge.SessionError -= OnBridgeSessionError;
         _bridge.SessionDisconnected -= OnBridgeSessionDisconnected;
         _trackedWindowCounts.Clear();
         _liveUpdatedSandboxIds.Clear();
+        lock (_workerPidsLock)
+        {
+            _workerProcessIds.Clear();
+        }
+    }
+
+    private void ReplaceWorkerProcessIds(IReadOnlyList<int> pids)
+    {
+        lock (_workerPidsLock)
+        {
+            _workerProcessIds = new HashSet<int>(pids);
+        }
+    }
+
+    private void OnBridgeWorkerProcessIdsChanged(IReadOnlyList<int> pids)
+    {
+        ReplaceWorkerProcessIds(pids);
     }
 
     private void OnBridgeWindowCountChanged(string sandboxId, int count)

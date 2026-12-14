@@ -36,7 +36,10 @@ public sealed partial class App : Application, IDisposable
     private IClassicDesktopStyleApplicationLifetime? _desktopLifetime;
     private MainWindow? _mainWindow;
     private TrayHostBridgeClient? _trayBridgeClient;
+    private WinRtToastNotificationService? _standaloneToastService;
     private volatile bool _isMainWindowVisible;
+    private volatile bool _isMainWindowFocused;
+    private nint _mainWindowHwnd;
     private bool _languageHandlerAttached;
 
     public static Func<ISandvisorBackendClient>? BackendClientFactory { get; set; }
@@ -168,9 +171,20 @@ public sealed partial class App : Application, IDisposable
             desktop.ShutdownMode = ShutdownMode.OnMainWindowClose;
 
             IReadOnlyList<string> effectiveArgs = TrayDaemonHost.StripInternalUiFlags(rawArgs, out string? openSandboxId);
-            INativeNotificationService? notificationService = bridgeClient is not null
-                ? new TrayBridgeNotificationService(this, bridgeClient)
-                : null;
+            INativeNotificationService notificationService;
+            if (isManagedByTrayHost && bridgeClient is not null && bridgeRail is not null)
+            {
+                notificationService = new TrayBridgeNotificationService(this, bridgeClient, bridgeRail);
+            }
+            else
+            {
+                OutOfProcessRailController? directTracker = rail as OutOfProcessRailController;
+                _standaloneToastService = new WinRtToastNotificationService(
+                    IsMainWindowCurrentlyFocused,
+                    OnStandaloneNotificationActivated,
+                    isRailWindowFocusedProvider: () => IsRailWorkerWindowCurrentlyFocused(directTracker));
+                notificationService = _standaloneToastService;
+            }
 
             var mainViewModel = new MainViewModel(backend, rail, notificationService);
             CurrentMainViewModel = mainViewModel;
@@ -203,7 +217,10 @@ public sealed partial class App : Application, IDisposable
             }
 
             _mainWindow.PropertyChanged += OnMainWindowPropertyChanged;
-            UpdateCachedMainWindowVisibility();
+            _mainWindow.Opened += OnMainWindowOpened;
+            _mainWindow.Activated += OnMainWindowActivated;
+            _mainWindow.Deactivated += OnMainWindowDeactivated;
+            UpdateCachedMainWindowFocusState();
             desktop.MainWindow = _mainWindow;
 
             desktop.Exit += (_, _) =>
@@ -225,9 +242,16 @@ public sealed partial class App : Application, IDisposable
                     SandvisorLocalizer.LanguageChanged -= OnLocalizerLanguageChanged;
                 }
 
+                _standaloneToastService?.Dispose();
+                _standaloneToastService = null;
+
                 if (_mainWindow is not null)
                 {
                     _mainWindow.PropertyChanged -= OnMainWindowPropertyChanged;
+                    _mainWindow.Opened -= OnMainWindowOpened;
+                    _mainWindow.Activated -= OnMainWindowActivated;
+                    _mainWindow.Deactivated -= OnMainWindowDeactivated;
+                    Volatile.Write(ref _mainWindowHwnd, nint.Zero);
                     _mainWindow.CleanupOnShutdown();
                 }
 
@@ -256,6 +280,8 @@ public sealed partial class App : Application, IDisposable
             SandvisorLocalizer.LanguageChanged -= OnLocalizerLanguageChanged;
         }
 
+        _standaloneToastService?.Dispose();
+        _standaloneToastService = null;
         _trayBridgeClient?.Dispose();
         _trayBridgeClient = null;
     }
@@ -277,6 +303,7 @@ public sealed partial class App : Application, IDisposable
             }
             else if (string.Equals(arg, "--choose", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(arg, "--attach", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--toast-activated", StringComparison.OrdinalIgnoreCase)
                 || arg.StartsWith("--run-", StringComparison.OrdinalIgnoreCase))
             {
                 return false;
@@ -423,6 +450,11 @@ public sealed partial class App : Application, IDisposable
         _ => "system",
     };
 
+    private void OnStandaloneNotificationActivated(string? sandboxId)
+    {
+        Dispatcher.UIThread.Post(() => _ = HandleTrayBridgeActivationAsync([], sandboxId));
+    }
+
     private void OnTrayBridgeActivateWindowRequested(IReadOnlyList<string> args, string? openSandboxId)
     {
         Dispatcher.UIThread.Post(() => _ = HandleTrayBridgeActivationAsync(args, openSandboxId));
@@ -497,31 +529,125 @@ public sealed partial class App : Application, IDisposable
         }
     }
 
+    private void OnMainWindowOpened(object? sender, EventArgs e)
+    {
+        CaptureMainWindowHandle();
+        UpdateCachedMainWindowFocusState();
+    }
+
+    private void OnMainWindowActivated(object? sender, EventArgs e)
+    {
+        CaptureMainWindowHandle();
+        UpdateCachedMainWindowFocusState(activeOverride: true);
+    }
+
+    private void OnMainWindowDeactivated(object? sender, EventArgs e)
+    {
+        UpdateCachedMainWindowFocusState(activeOverride: false);
+    }
+
     private void OnMainWindowPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
     {
         if (e.Property == Visual.IsVisibleProperty || e.Property == Window.WindowStateProperty)
         {
-            UpdateCachedMainWindowVisibility();
+            UpdateCachedMainWindowFocusState();
         }
     }
 
-    private void UpdateCachedMainWindowVisibility()
+    private void CaptureMainWindowHandle()
     {
-        _isMainWindowVisible = _mainWindow is { IsVisible: true, WindowState: not WindowState.Minimized };
+        if (_mainWindow is null)
+        {
+            return;
+        }
+
+        nint handle = _mainWindow.TryGetPlatformHandle()?.Handle ?? nint.Zero;
+        if (handle != nint.Zero)
+        {
+            Volatile.Write(ref _mainWindowHwnd, handle);
+        }
     }
 
-    private sealed class TrayBridgeNotificationService(App app, TrayHostBridgeClient bridgeClient)
+    private void UpdateCachedMainWindowFocusState(bool? activeOverride = null)
+    {
+        bool visible = _mainWindow is { IsVisible: true, WindowState: not WindowState.Minimized };
+        _isMainWindowVisible = visible;
+        _isMainWindowFocused = visible && (activeOverride ?? (_mainWindow?.IsActive == true));
+    }
+
+    private bool IsMainWindowCurrentlyFocused()
+    {
+        bool visible = Dispatcher.UIThread.CheckAccess()
+            ? _mainWindow is { IsVisible: true, WindowState: not WindowState.Minimized }
+            : _isMainWindowVisible;
+        if (!visible)
+        {
+            return false;
+        }
+
+        nint hwnd = Volatile.Read(ref _mainWindowHwnd);
+        if (hwnd == nint.Zero && Dispatcher.UIThread.CheckAccess())
+        {
+            CaptureMainWindowHandle();
+            hwnd = Volatile.Read(ref _mainWindowHwnd);
+        }
+
+        if (hwnd != nint.Zero)
+        {
+            return WinRtNotificationInterop.GetForegroundWindow() == hwnd;
+        }
+
+        return Dispatcher.UIThread.CheckAccess()
+            ? _mainWindow?.IsActive == true
+            : _isMainWindowFocused;
+    }
+
+    private static bool IsRailWorkerWindowCurrentlyFocused(OutOfProcessRailController? railController)
+    {
+        if (railController is null)
+        {
+            return false;
+        }
+
+        nint foregroundHwnd = WinRtNotificationInterop.GetForegroundWindow();
+        if (foregroundHwnd == nint.Zero)
+        {
+            return false;
+        }
+
+        _ = WinRtNotificationInterop.GetWindowThreadProcessId(foregroundHwnd, out uint processId);
+        return processId > 0 && railController.IsWorkerProcess(unchecked((int)processId));
+    }
+
+    private static bool IsBridgeRailWorkerWindowCurrentlyFocused(TrayBridgeRailController bridgeRail)
+    {
+        nint foregroundHwnd = WinRtNotificationInterop.GetForegroundWindow();
+        if (foregroundHwnd == nint.Zero)
+        {
+            return false;
+        }
+
+        _ = WinRtNotificationInterop.GetWindowThreadProcessId(foregroundHwnd, out uint processId);
+        return processId > 0 && bridgeRail.IsWorkerProcess(unchecked((int)processId));
+    }
+
+    private sealed class TrayBridgeNotificationService(
+        App app,
+        TrayHostBridgeClient bridgeClient,
+        TrayBridgeRailController bridgeRail)
         : INativeNotificationService
     {
-        public bool IsMainWindowVisibleToUser => Dispatcher.UIThread.CheckAccess()
-            ? app._mainWindow is { IsVisible: true, WindowState: not WindowState.Minimized }
-            : app._isMainWindowVisible;
+        public bool IsMainWindowFocused => app.IsMainWindowCurrentlyFocused();
+
+        public bool IsRailWindowFocused => IsBridgeRailWorkerWindowCurrentlyFocused(bridgeRail);
 
         public void Show(
             string title,
             string message,
             NativeNotificationSeverity severity = NativeNotificationSeverity.Info,
-            string? sandboxIdToOpen = null)
+            string? sandboxIdToOpen = null,
+            string? tag = null,
+            string? group = null)
         {
             if (!bridgeClient.IsConnected)
             {
@@ -534,7 +660,79 @@ public sealed partial class App : Application, IDisposable
                 NotificationTitle: title,
                 NotificationMessage: message,
                 NotificationSeverity: (int)severity,
+                NotificationSandboxId: string.IsNullOrWhiteSpace(sandboxIdToOpen) ? null : sandboxIdToOpen,
+                NotificationTag: tag,
+                NotificationGroup: group));
+        }
+
+        public void ShowProgress(
+            string tag,
+            string group,
+            string title,
+            string targetLabel,
+            string statusText,
+            double progressValue,
+            string? valueStringOverride = null,
+            bool isIndeterminate = false,
+            string? sandboxIdToOpen = null)
+        {
+            if (!bridgeClient.IsConnected)
+            {
+                return;
+            }
+
+            _ = bridgeClient.SendRequestAsync(new TrayBridgeRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: TrayBridgeCommands.ShowProgressNotification,
+                NotificationTag: tag,
+                NotificationGroup: group,
+                NotificationTitle: title,
+                NotificationTargetLabel: targetLabel,
+                NotificationStatusText: statusText,
+                NotificationProgressValue: progressValue,
+                NotificationValueStringOverride: valueStringOverride,
+                NotificationIsIndeterminate: isIndeterminate,
                 NotificationSandboxId: string.IsNullOrWhiteSpace(sandboxIdToOpen) ? null : sandboxIdToOpen));
+        }
+
+        public void UpdateProgress(
+            string tag,
+            string group,
+            uint sequenceNumber,
+            string statusText,
+            double progressValue,
+            string? valueStringOverride = null,
+            bool isIndeterminate = false)
+        {
+            if (!bridgeClient.IsConnected)
+            {
+                return;
+            }
+
+            _ = bridgeClient.SendRequestAsync(new TrayBridgeRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: TrayBridgeCommands.UpdateProgressNotification,
+                NotificationTag: tag,
+                NotificationGroup: group,
+                NotificationSequenceNumber: sequenceNumber,
+                NotificationStatusText: statusText,
+                NotificationProgressValue: progressValue,
+                NotificationValueStringOverride: valueStringOverride,
+                NotificationIsIndeterminate: isIndeterminate));
+        }
+
+        public void Remove(string tag, string group)
+        {
+            if (!bridgeClient.IsConnected)
+            {
+                return;
+            }
+
+            _ = bridgeClient.SendRequestAsync(new TrayBridgeRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: TrayBridgeCommands.RemoveNotification,
+                NotificationTag: tag,
+                NotificationGroup: group));
         }
     }
 }

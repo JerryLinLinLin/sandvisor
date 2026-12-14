@@ -50,6 +50,24 @@ public sealed class OutOfProcessRailController : IRailSessionController
         return $"{WorkerPipePrefix}{Guid.NewGuid():N}";
     }
 
+    public bool IsWorkerProcess(int processId)
+    {
+        if (processId <= 0)
+        {
+            return false;
+        }
+
+        foreach (KeyValuePair<string, WorkerSession> entry in _workers)
+        {
+            if (entry.Value.ProcessId == processId)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public Task ConnectAndLaunchAsync(
         RunningSandboxInfo sandbox,
         DeviceRedirectionSettings redirection,
@@ -269,6 +287,25 @@ public sealed class OutOfProcessRailController : IRailSessionController
 
             return false;
         }
+    }
+
+    public List<int> GetWorkerProcessIdsSnapshot()
+    {
+        var pids = new List<int>();
+        if (_disposed)
+        {
+            return pids;
+        }
+
+        foreach (WorkerSession session in _workers.Values)
+        {
+            if (session.IsAlive && session.ProcessId > 0)
+            {
+                pids.Add(session.ProcessId);
+            }
+        }
+
+        return pids;
     }
 
     public Dictionary<string, int> GetTrackedWindowCountsSnapshot()
