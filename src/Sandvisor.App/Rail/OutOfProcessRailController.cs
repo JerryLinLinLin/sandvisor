@@ -268,6 +268,65 @@ public sealed class OutOfProcessRailController : IRailSessionController
         }
     }
 
+    public bool HasActiveSessions
+    {
+        get
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            foreach (WorkerSession session in _workers.Values)
+            {
+                if (session.IsAlive)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    public List<int> GetWorkerProcessIdsSnapshot()
+    {
+        var pids = new List<int>();
+        if (_disposed)
+        {
+            return pids;
+        }
+
+        foreach (WorkerSession session in _workers.Values)
+        {
+            if (session.IsAlive && session.ProcessId > 0)
+            {
+                pids.Add(session.ProcessId);
+            }
+        }
+
+        return pids;
+    }
+
+    public Dictionary<string, int> GetTrackedWindowCountsSnapshot()
+    {
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (_disposed)
+        {
+            return counts;
+        }
+
+        foreach (KeyValuePair<string, WorkerSession> pair in _workers)
+        {
+            if (pair.Value.IsAlive)
+            {
+                counts[pair.Key] = pair.Value.TrackedWindowCount;
+            }
+        }
+
+        return counts;
+    }
+
     public int GetTrackedWindowCount(string sandboxId)
     {
         if (_disposed || string.IsNullOrWhiteSpace(sandboxId))
@@ -280,7 +339,12 @@ public sealed class OutOfProcessRailController : IRailSessionController
             : 0;
     }
 
-    public async Task ReconcileRunningSandboxesAsync(IReadOnlySet<string> activeSandboxIds)
+    public Task ReconcileRunningSandboxesAsync(IReadOnlySet<string> activeSandboxIds)
+    {
+        return ReconcileRunningSandboxesAsync(activeSandboxIds, includeMaintenance: true);
+    }
+
+    public async Task ReconcileRunningSandboxesAsync(IReadOnlySet<string> activeSandboxIds, bool includeMaintenance)
     {
         if (_disposed)
         {
@@ -290,6 +354,11 @@ public sealed class OutOfProcessRailController : IRailSessionController
         List<string>? staleIds = null;
         foreach (string sandboxId in _workers.Keys)
         {
+            if (!includeMaintenance && sandboxId.StartsWith("maint-", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             if (!activeSandboxIds.Contains(sandboxId))
             {
                 staleIds ??= [];

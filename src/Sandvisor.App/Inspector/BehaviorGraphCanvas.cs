@@ -152,6 +152,8 @@ public sealed class BehaviorGraphCanvas : Control
     private bool _hasInitialLayoutAtRealBounds;
     private bool _isAttached;
     private bool _needsLayout = true;
+    private Window? _hostWindow;
+    private bool _isHostWindowDeactivated;
     private DrawingGroup? _dotGridDrawing;
     private DrawingBrush? _dotGridBrush;
     private IBrush? _dotGridSourceBrush;
@@ -267,17 +269,66 @@ public sealed class BehaviorGraphCanvas : Control
         base.OnAttachedToVisualTree(e);
         _isAttached = true;
         ActualThemeVariantChanged += OnThemeVariantChanged;
+        AttachHostWindowLifecycle();
         UpdateAnimationTimerState();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        DetachHostWindowLifecycle();
         ActualThemeVariantChanged -= OnThemeVariantChanged;
         _isAttached = false;
         _hasActivePhysics = false;
         _physicsSettleSteps = 0;
         StopAnimationTimer();
         base.OnDetachedFromVisualTree(e);
+    }
+
+    private void AttachHostWindowLifecycle()
+    {
+        DetachHostWindowLifecycle();
+
+        if (TopLevel.GetTopLevel(this) is Window window)
+        {
+            _hostWindow = window;
+            _isHostWindowDeactivated = false;
+            window.Activated += OnHostWindowActivated;
+            window.Deactivated += OnHostWindowDeactivated;
+            window.PropertyChanged += OnHostWindowPropertyChanged;
+        }
+    }
+
+    private void DetachHostWindowLifecycle()
+    {
+        if (_hostWindow is not null)
+        {
+            _hostWindow.Activated -= OnHostWindowActivated;
+            _hostWindow.Deactivated -= OnHostWindowDeactivated;
+            _hostWindow.PropertyChanged -= OnHostWindowPropertyChanged;
+            _hostWindow = null;
+        }
+
+        _isHostWindowDeactivated = false;
+    }
+
+    private void OnHostWindowActivated(object? sender, EventArgs e)
+    {
+        _isHostWindowDeactivated = false;
+        UpdateAnimationTimerState();
+    }
+
+    private void OnHostWindowDeactivated(object? sender, EventArgs e)
+    {
+        _isHostWindowDeactivated = true;
+        UpdateAnimationTimerState();
+    }
+
+    private void OnHostWindowPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property == Visual.IsVisibleProperty || e.Property == Window.WindowStateProperty)
+        {
+            UpdateAnimationTimerState();
+        }
     }
 
     protected override void OnSizeChanged(SizeChangedEventArgs e)
@@ -555,10 +606,13 @@ public sealed class BehaviorGraphCanvas : Control
             return;
         }
 
+        bool windowVisible = _hostWindow is null
+            || (_hostWindow.IsVisible && _hostWindow.WindowState != WindowState.Minimized);
+        bool needsAmbientNow = EnableAnimations && windowVisible && !_isHostWindowDeactivated;
         if (_isAttached
             && IsEffectivelyVisible
             && _floatTimer is null
-            && (EnableAnimations || (_draggedNode is not null && _didDragNode) || _hasActivePhysics))
+            && (needsAmbientNow || (_draggedNode is not null && _didDragNode) || _hasActivePhysics))
         {
             UpdateAnimationTimerState();
         }
@@ -813,9 +867,11 @@ public sealed class BehaviorGraphCanvas : Control
 
     private void UpdateAnimationTimerState()
     {
-        bool hasGraph = _isAttached && IsEffectivelyVisible && Graph is { Nodes.Count: > 0 };
+        bool windowVisible = _hostWindow is null
+            || (_hostWindow.IsVisible && _hostWindow.WindowState != WindowState.Minimized);
+        bool hasGraph = _isAttached && IsEffectivelyVisible && windowVisible && Graph is { Nodes.Count: > 0 };
         bool needsPhysics = hasGraph && ((_draggedNode is not null && _didDragNode) || _hasActivePhysics);
-        bool needsAmbient = hasGraph && EnableAnimations;
+        bool needsAmbient = hasGraph && EnableAnimations && !_isHostWindowDeactivated;
 
         if (needsPhysics || needsAmbient)
         {
@@ -846,17 +902,27 @@ public sealed class BehaviorGraphCanvas : Control
                 _physicsSettleSteps = 0;
             }
 
+            bool wasTimerRunning = _floatTimer is { IsEnabled: true };
             StopAnimationTimer();
+            bool anyPositionReset = false;
             BehaviorGraphModel? model = Graph;
             if (model is not null)
             {
                 for (int i = 0; i < model.Nodes.Count; i++)
                 {
-                    model.Nodes[i].CurrentPosition = model.Nodes[i].BasePosition;
+                    BehaviorGraphNode node = model.Nodes[i];
+                    if (node.CurrentPosition != node.BasePosition)
+                    {
+                        node.CurrentPosition = node.BasePosition;
+                        anyPositionReset = true;
+                    }
                 }
             }
 
-            InvalidateVisual();
+            if (wasTimerRunning || anyPositionReset)
+            {
+                InvalidateVisual();
+            }
         }
     }
 

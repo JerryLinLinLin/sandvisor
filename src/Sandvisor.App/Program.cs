@@ -1,7 +1,9 @@
+using System.Runtime.CompilerServices;
 using System.Security.Principal;
 using Avalonia;
 using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
+using Sandvisor.App.Tray;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 
@@ -19,11 +21,16 @@ public static class Program
             return RailWorkerHost.Run(args);
         }
 
+        if (TrayDaemonHost.IsUiProcessCommandLine(args))
+        {
+            return RunUiProcess(args);
+        }
+
         AppDiagnostics.Initialize();
         AppDiagnostics.AttachGlobalExceptionHandlers();
         try
         {
-            // Keep Sandvisor's Split Cube taskbar identity strictly on the main UI process.
+            // Keep Sandvisor's Split Cube taskbar identity consistent across tray host and UI windows.
             _ = ProcessAppUserModelId.TrySet(ProcessAppUserModelId.DesktopAppId);
 
             string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
@@ -37,26 +44,39 @@ public static class Program
             if (!createdNew)
             {
                 bool forwarded = SingleInstanceActivationServer.TryForwardToExistingInstance(pipeName, args);
-                AppDiagnostics.Debug("Startup", $"Forwarded startup activation to existing instance: forwarded={forwarded} argCount={args.Length}.");
+                AppDiagnostics.Debug("Startup", $"Forwarded startup activation to existing tray host: forwarded={forwarded} argCount={args.Length}.");
                 return 0;
             }
 
-            AppDiagnostics.Info("Startup", $"Sandvisor.App starting (pid={Environment.ProcessId}, args={args.Length}).");
+            AppDiagnostics.Info("Startup", $"Sandvisor tray host starting (pid={Environment.ProcessId}, args={args.Length}).");
 
-            using var activationServer = new SingleInstanceActivationServer(
-                pipeName,
-                new SecurityIdentifier(currentUserSid));
-
-            App.AttachActivationServer(activationServer);
+            var userSid = new SecurityIdentifier(currentUserSid);
+            using var activationServer = new SingleInstanceActivationServer(pipeName, userSid);
             try
             {
-                return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+                return TrayDaemonHost.Run(args, activationServer, userSid);
             }
             finally
             {
-                App.DetachActivationServer(activationServer);
                 singleInstanceMutex.ReleaseMutex();
             }
+        }
+        finally
+        {
+            AppDiagnostics.Shutdown();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int RunUiProcess(string[] args)
+    {
+        AppDiagnostics.Initialize();
+        AppDiagnostics.AttachGlobalExceptionHandlers();
+        try
+        {
+            _ = ProcessAppUserModelId.TrySet(ProcessAppUserModelId.DesktopAppId);
+            AppDiagnostics.Info("Startup", $"Sandvisor UI process starting (pid={Environment.ProcessId}, args={args.Length}).");
+            return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         }
         finally
         {
@@ -68,6 +88,10 @@ public static class Program
     {
         return AppBuilder.Configure<App>()
             .UsePlatformDetect()
+            .With(new SkiaOptions
+            {
+                MaxGpuResourceSizeBytes = 16 * 1024 * 1024,
+            })
             .WithInterFont()
             .LogToTrace();
     }

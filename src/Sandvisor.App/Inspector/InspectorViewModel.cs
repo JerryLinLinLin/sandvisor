@@ -929,6 +929,29 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         RebuildSelectedDetailIfOpen();
     }
 
+    /// <summary>
+    /// Releases heavy transient telemetry rows, graph nodes, and decoded icon bitmaps when the user
+    /// navigates away from the Inspector view while preserving lightweight selection, active tab,
+    /// sort order, filter rules, and page numbers for instant reload upon return.
+    /// </summary>
+    public void ReleaseTransientData()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        CancelPendingPageQuery();
+        CancelPendingSearchDebounce();
+        CloseColumnFilterPopover();
+        CloseGlobalFilterDialog();
+        SelectedDetail = null;
+        _selectedDetailSourceRecord = null;
+        SelectedGraphNodeId = null;
+        ClearTelemetryViews();
+        _iconCache.Clear();
+    }
+
     public void Dispose()
     {
         if (_disposed)

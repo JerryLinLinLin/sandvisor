@@ -171,12 +171,16 @@ public sealed partial class ActivityTimelineItemViewModel : ObservableObject
 public sealed partial class ActivityViewModel : ObservableObject
 {
     private const int MaxClientEntries = 150;
+    private const int MaxServiceEntries = 400;
 
     private readonly ISandvisorBackendClient _backend;
     private readonly Action<string, string> _showToast;
     private readonly List<ActivityLogEntry> _serviceEntries = [];
     private readonly List<ActivityLogEntry> _clientEntries = [];
     private long _nextClientEntryId = -1;
+    private long _lastServiceEntryId;
+    private bool _hasInProgressServiceEntry;
+    private bool _viewItemsReleased;
 
     public ActivityViewModel(
         ISandvisorBackendClient backend,
@@ -264,18 +268,106 @@ public sealed partial class ActivityViewModel : ObservableObject
 
     public async Task RefreshFromServiceAsync(CancellationToken cancellationToken = default)
     {
+        bool canUseIncremental = _lastServiceEntryId > 0
+            && !_hasInProgressServiceEntry
+            && _serviceEntries.Count > 0;
+
         IpcResponse response = await _backend.SendAsync(
-            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetActivityLog),
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.GetActivityLog,
+                AfterActivityId: canUseIncremental ? _lastServiceEntryId : null),
             cancellationToken);
 
         if (!response.Success || response.ActivityEntries is null)
+        {
+            if (_viewItemsReleased)
+            {
+                RebuildVisibleTimeline();
+            }
+
+            return;
+        }
+
+        IReadOnlyList<ActivityLogEntry> incoming = response.ActivityEntries;
+        if (canUseIncremental)
+        {
+            if (incoming.Count == 0)
+            {
+                if (_viewItemsReleased)
+                {
+                    RebuildVisibleTimeline();
+                }
+
+                return;
+            }
+
+            // Defensively handle backends or test doubles that ignore AfterActivityId and return the full snapshot.
+            bool containsAlreadyKnownId = false;
+            for (int i = 0; i < incoming.Count; i++)
+            {
+                if (incoming[i].Id <= _lastServiceEntryId)
+                {
+                    containsAlreadyKnownId = true;
+                    break;
+                }
+            }
+
+            if (containsAlreadyKnownId)
+            {
+                if (AreServiceEntriesEquivalent(_serviceEntries, incoming) && !_viewItemsReleased)
+                {
+                    return;
+                }
+
+                _serviceEntries.Clear();
+                _serviceEntries.AddRange(incoming);
+            }
+            else
+            {
+                _serviceEntries.AddRange(incoming);
+                if (_serviceEntries.Count > MaxServiceEntries)
+                {
+                    _serviceEntries.RemoveRange(0, _serviceEntries.Count - MaxServiceEntries);
+                }
+            }
+        }
+        else
+        {
+            if (AreServiceEntriesEquivalent(_serviceEntries, incoming) && !_viewItemsReleased)
+            {
+                return;
+            }
+
+            _serviceEntries.Clear();
+            _serviceEntries.AddRange(incoming);
+        }
+
+        UpdateServiceEntryWatermarks();
+        RebuildVisibleTimeline();
+    }
+
+    public void ResetServiceWatermark()
+    {
+        _lastServiceEntryId = 0;
+        _hasInProgressServiceEntry = false;
+    }
+
+    public void ReleaseViewItems()
+    {
+        _viewItemsReleased = true;
+        if (VisibleEntries.Count == 0 && _serviceEntries.Count == 0)
         {
             return;
         }
 
         _serviceEntries.Clear();
-        _serviceEntries.AddRange(response.ActivityEntries);
-        RebuildVisibleTimeline();
+        _lastServiceEntryId = 0;
+        _hasInProgressServiceEntry = false;
+        SelectedEntry = null;
+        VisibleEntries.Clear();
+        OnPropertyChanged(nameof(HasEntries));
+        OnPropertyChanged(nameof(HasNoEntries));
     }
 
     public string FormatTimelineForClipboard()
@@ -402,6 +494,7 @@ public sealed partial class ActivityViewModel : ObservableObject
     [RelayCommand]
     private async Task RefreshAsync()
     {
+        ResetServiceWatermark();
         await RefreshFromServiceAsync();
     }
 
@@ -438,11 +531,64 @@ public sealed partial class ActivityViewModel : ObservableObject
             _serviceEntries.RemoveAll(static e => !e.IsInProgress);
         }
 
+        UpdateServiceEntryWatermarks();
         RebuildVisibleTimeline();
+    }
+
+    private void UpdateServiceEntryWatermarks()
+    {
+        long maxId = 0;
+        bool hasInProgress = false;
+        for (int i = 0; i < _serviceEntries.Count; i++)
+        {
+            ActivityLogEntry entry = _serviceEntries[i];
+            if (entry.Id > maxId)
+            {
+                maxId = entry.Id;
+            }
+
+            if (entry.IsInProgress || entry.Severity == ActivitySeverity.InProgress)
+            {
+                hasInProgress = true;
+            }
+        }
+
+        _lastServiceEntryId = maxId;
+        _hasInProgressServiceEntry = hasInProgress;
+    }
+
+    private static bool AreServiceEntriesEquivalent(
+        List<ActivityLogEntry> existing,
+        IReadOnlyList<ActivityLogEntry> incoming)
+    {
+        if (existing.Count != incoming.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < existing.Count; i++)
+        {
+            ActivityLogEntry a = existing[i];
+            ActivityLogEntry b = incoming[i];
+            if (a.Id != b.Id
+                || a.TimestampUtc != b.TimestampUtc
+                || a.Category != b.Category
+                || a.Severity != b.Severity
+                || a.IsInProgress != b.IsInProgress
+                || !string.Equals(a.Title, b.Title, StringComparison.Ordinal)
+                || !string.Equals(a.Detail, b.Detail, StringComparison.Ordinal)
+                || !string.Equals(a.DiagnosticTrace, b.DiagnosticTrace, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private void RebuildVisibleTimeline()
     {
+        _viewItemsReleased = false;
         List<ActivityLogEntry> merged = new(_serviceEntries.Count + _clientEntries.Count);
         merged.AddRange(_serviceEntries);
         merged.AddRange(_clientEntries);
@@ -486,35 +632,83 @@ public sealed partial class ActivityViewModel : ObservableObject
         DateTimeOffset? selectedTimestamp = SelectedEntry?.TimestampUtc;
         ActivityTimelineItemViewModel? restoredSelection = null;
 
-        VisibleEntries.Clear();
+        // Reconcile VisibleEntries IN PLACE to avoid tearing down and recreating UI rows when entries are unchanged.
+        var desiredByKey = new HashSet<long>(filtered.Count);
+        for (int i = 0; i < filtered.Count; i++)
+        {
+            desiredByKey.Add(filtered[i].Id);
+        }
+
+        for (int i = VisibleEntries.Count - 1; i >= 0; i--)
+        {
+            if (!desiredByKey.Contains(VisibleEntries[i].SortKey))
+            {
+                VisibleEntries.RemoveAt(i);
+            }
+        }
+
         for (int i = 0; i < filtered.Count; i++)
         {
             ActivityLogEntry entry = filtered[i];
-            var itemVm = new ActivityTimelineItemViewModel(
-                sortKey: entry.Id,
-                timestampUtc: entry.TimestampUtc,
-                category: entry.Category,
-                severity: entry.Severity,
-                title: entry.Title,
-                detail: entry.Detail,
-                targetId: entry.TargetId,
-                isInProgress: entry.IsInProgress,
-                isLastItem: i == filtered.Count - 1,
-                titleKey: entry.TitleKey,
-                titleArgs: entry.TitleArgs,
-                detailKey: entry.DetailKey,
-                detailArgs: entry.DetailArgs,
-                diagnosticTrace: entry.DiagnosticTrace);
+            bool isLast = i == filtered.Count - 1;
 
-            if (selectedSortKey.HasValue
-                && entry.Id == selectedSortKey.Value
-                && entry.TimestampUtc == selectedTimestamp)
+            int existingIdx = -1;
+            for (int j = i; j < VisibleEntries.Count; j++)
             {
-                itemVm.IsSelected = true;
-                restoredSelection = itemVm;
+                if (VisibleEntries[j].SortKey == entry.Id)
+                {
+                    existingIdx = j;
+                    break;
+                }
             }
 
-            VisibleEntries.Add(itemVm);
+            ActivityTimelineItemViewModel itemVm;
+            if (existingIdx >= 0
+                && VisibleEntries[existingIdx].TimestampUtc == entry.TimestampUtc
+                && VisibleEntries[existingIdx].Severity == entry.Severity
+                && VisibleEntries[existingIdx].IsInProgress == entry.IsInProgress
+                && string.Equals(VisibleEntries[existingIdx].DiagnosticTrace, string.IsNullOrWhiteSpace(entry.DiagnosticTrace) ? null : entry.DiagnosticTrace.Trim(), StringComparison.Ordinal))
+            {
+                itemVm = VisibleEntries[existingIdx];
+                itemVm.IsLastItem = isLast;
+                if (existingIdx != i)
+                {
+                    VisibleEntries.Move(existingIdx, i);
+                }
+            }
+            else
+            {
+                if (existingIdx >= 0)
+                {
+                    VisibleEntries.RemoveAt(existingIdx);
+                }
+
+                itemVm = new ActivityTimelineItemViewModel(
+                    sortKey: entry.Id,
+                    timestampUtc: entry.TimestampUtc,
+                    category: entry.Category,
+                    severity: entry.Severity,
+                    title: entry.Title,
+                    detail: entry.Detail,
+                    targetId: entry.TargetId,
+                    isInProgress: entry.IsInProgress,
+                    isLastItem: isLast,
+                    titleKey: entry.TitleKey,
+                    titleArgs: entry.TitleArgs,
+                    detailKey: entry.DetailKey,
+                    detailArgs: entry.DetailArgs,
+                    diagnosticTrace: entry.DiagnosticTrace);
+                VisibleEntries.Insert(i, itemVm);
+            }
+
+            bool isSelected = selectedSortKey.HasValue
+                && entry.Id == selectedSortKey.Value
+                && entry.TimestampUtc == selectedTimestamp;
+            itemVm.IsSelected = isSelected;
+            if (isSelected)
+            {
+                restoredSelection = itemVm;
+            }
         }
 
         if (!ReferenceEquals(SelectedEntry, restoredSelection))

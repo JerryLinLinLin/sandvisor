@@ -316,22 +316,19 @@
           </Grid>
         </Border>
 
-        <!-- RESPONSIVE FULL-VIEWPORT VIEW STAGE -->
+        <!-- RESPONSIVE FULL-VIEWPORT VIEW STAGE (Lazy-Mounted; Heavy Inspector & Activity Views Unmount On Leave) -->
         <Panel Grid.Row="1">
           <!-- Sandboxes Master-Detail Split Fills 100% Width & Height with Independent Panes -->
-          <views:SandboxesView x:Name="SandboxesViewControl"
-                               DataContext="{Binding Sandboxes}"
-                               IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).IsSandboxesSelected}" />
+          <ContentControl x:Name="SandboxesViewHost"
+                          IsVisible="{Binding IsSandboxesSelected}" />
 
           <!-- Inspector Behavior Graph & Forensic Tables + Edge-to-Edge Right Detail Drawer -->
-          <views:InspectorView x:Name="InspectorViewControl"
-                               DataContext="{Binding Inspector}"
-                               IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).IsInspectorSelected}" />
+          <ContentControl x:Name="InspectorViewHost"
+                          IsVisible="{Binding IsInspectorSelected}" />
 
           <!-- Activity Feed + Edge-to-Edge Right Detail Drawer -->
-          <views:ActivityView x:Name="ActivityViewControl"
-                              DataContext="{Binding Activity}"
-                              IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).IsActivitySelected}" />
+          <ContentControl x:Name="ActivityViewHost"
+                          IsVisible="{Binding IsActivitySelected}" />
 
           <!-- Fluid Full-Width Scrollable Stage for Home, Base Images, Templates, Settings -->
           <ScrollViewer x:Name="StageScrollViewer"
@@ -340,17 +337,14 @@
                         IsVisible="{Binding IsScrollableStageVisible}">
             <Border Padding="32,26,32,32">
               <Grid HorizontalAlignment="Stretch">
-                <views:HomeView x:Name="HomeViewControl"
+                <ContentControl x:Name="HomeViewHost"
                                 IsVisible="{Binding IsHomeSelected}" />
-                <views:BaseImagesView x:Name="BaseImagesViewControl"
-                                      DataContext="{Binding Library}"
-                                      IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).IsBaseImagesSelected}" />
-                <views:TemplatesView x:Name="TemplatesViewControl"
-                                     DataContext="{Binding Library}"
-                                     IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).IsTemplatesSelected}" />
-                <views:SettingsView x:Name="SettingsViewControl"
-                                    DataContext="{Binding Settings}"
-                                    IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).IsSettingsSelected}" />
+                <ContentControl x:Name="BaseImagesViewHost"
+                                IsVisible="{Binding IsBaseImagesSelected}" />
+                <ContentControl x:Name="TemplatesViewHost"
+                                IsVisible="{Binding IsTemplatesSelected}" />
+                <ContentControl x:Name="SettingsViewHost"
+                                IsVisible="{Binding IsSettingsSelected}" />
               </Grid>
             </Border>
           </ScrollViewer>
@@ -359,10 +353,9 @@
     </Grid>
     </Grid>
 
-    <!-- FULL-CANVAS FIRST-RUN ONBOARDING SHELL (Same 1160 x 700 Window) -->
-    <views:OnboardingView x:Name="OnboardingViewControl"
-                          DataContext="{Binding Onboarding}"
-                          IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).IsOnboardingActive}" />
+    <!-- FULL-CANVAS FIRST-RUN ONBOARDING SHELL (Mounted ONLY While IsOnboardingActive == true) -->
+    <ContentControl x:Name="OnboardingViewHost"
+                    IsVisible="{Binding IsOnboardingActive}" />
 
     <!-- OVERLAY 1: FLOATING HIGH-CONTRAST SYSTEM NOTIFICATION TOAST STACK -->
     <ItemsControl x:Name="NotificationsOverlay"
@@ -416,18 +409,17 @@
       </ItemsControl.ItemTemplate>
     </ItemsControl>
 
-    <!-- OVERLAY 2: GUIDED 3-STEP NEW SANDBOX WIZARD MODAL -->
+    <!-- OVERLAY 2: GUIDED 3-STEP NEW SANDBOX WIZARD MODAL (Lazy-Mounted While Open) -->
     <Border x:Name="WizardBackdrop"
             Classes="ModalBackdrop"
             Background="{DynamicResource MaskBgBrush}"
             IsVisible="{Binding IsWizardOpen}"
             ZIndex="80"
             Padding="20">
-      <views:NewSandboxWizardView Classes="ModalCard"
-                                  DataContext="{Binding NewSandboxWizard}"
-                                  HorizontalAlignment="Stretch"
-                                  MaxWidth="600"
-                                  VerticalAlignment="Center" />
+      <ContentControl x:Name="WizardViewHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="600"
+                      VerticalAlignment="Center" />
     </Border>
 
     <!-- OVERLAY 2B: CUSTOM NETWORK CONFIGURATION DIALOG (Home & Settings Defaults) -->
@@ -466,14 +458,13 @@
             </StackPanel>
           </Border>
 
-          <!-- Unified Custom Network Editor (Scrollable up to 520px) -->
+          <!-- Unified Custom Network Editor (Scrollable up to 520px, Lazy-Mounted While Open) -->
           <ScrollViewer Grid.Row="1"
                         MaxHeight="520"
                         HorizontalScrollBarVisibility="Disabled"
                         VerticalScrollBarVisibility="Auto">
             <Border Padding="22,16,22,18">
-              <controls:NetworkConfigEditor x:Name="CustomDialogNetworkEditor"
-                                            DataContext="{Binding NetworkEditor}" />
+              <ContentControl x:Name="CustomNetworkEditorHost" />
             </Border>
           </ScrollViewer>
 
@@ -719,7 +710,7 @@
             </Button>
           </Grid>
 
-          <!-- Body: Recessed Scrollable Monospace Notices -->
+          <!-- Body: Recessed Scrollable Monospace Notices (Lazy-Mounted While Open) -->
           <Border Grid.Row="1"
                   Background="{DynamicResource SubtleBgBrush}"
                   BorderBrush="{DynamicResource LineBrush}"
@@ -728,14 +719,7 @@
                   Padding="2">
             <ScrollViewer HorizontalScrollBarVisibility="Disabled"
                           VerticalScrollBarVisibility="Auto">
-              <SelectableTextBlock x:Name="ThirdPartyLicensesTextBlock"
-                                   Text="{Binding ThirdPartyLicensesText}"
-                                   FontFamily="{StaticResource MonoFontFamily}"
-                                   FontSize="12"
-                                   LineHeight="18"
-                                   Foreground="{DynamicResource InkSecondaryBrush}"
-                                   TextWrapping="Wrap"
-                                   Padding="14,12" />
+              <ContentControl x:Name="LicensesContentHost" />
             </ScrollViewer>
           </Border>
 

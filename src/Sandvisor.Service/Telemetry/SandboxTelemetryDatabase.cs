@@ -96,7 +96,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         {
             DataSource = DbPath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
+            Cache = SqliteCacheMode.Default,
             Pooling = false,
         };
 
@@ -636,6 +636,27 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
     }
 
+    internal void CheckpointAndShrinkMemory()
+    {
+        lock (_syncLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            try
+            {
+                ExecuteNonQueryLocked("PRAGMA wal_checkpoint(PASSIVE);");
+                ExecuteNonQueryLocked("PRAGMA shrink_memory;");
+            }
+            catch (SqliteException ex)
+            {
+                LogDatabaseCloseWarning(_logger, SandboxId, DbPath, ex);
+            }
+        }
+    }
+
     public void Dispose()
     {
         lock (_syncLock)
@@ -666,6 +687,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         ExecuteNonQueryLocked("PRAGMA synchronous = NORMAL;");
         ExecuteNonQueryLocked("PRAGMA auto_vacuum = INCREMENTAL;");
         ExecuteNonQueryLocked("PRAGMA temp_store = MEMORY;");
+        ExecuteNonQueryLocked("PRAGMA cache_size = -2000;");
         ExecuteNonQueryLocked("PRAGMA busy_timeout = 5000;");
     }
 

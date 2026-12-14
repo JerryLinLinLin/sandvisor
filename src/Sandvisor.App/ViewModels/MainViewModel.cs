@@ -43,6 +43,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private bool _isApplyingHomeSettingsFromState;
     private SandvisorGlobalSettings? _lastAppliedHomeSettings;
     private bool _onboardingDismissedThisSession;
+    private bool _suppressNextInspectorSectionRefresh;
     private int _startupContextMenuCheckStarted;
     private Task _startupContextMenuCheckTask = Task.CompletedTask;
     private int _launchNotificationCounter;
@@ -52,6 +53,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public event Action? RequestBrowseInstallerFile;
 
     public event Action? RequestRestoreWindow;
+
+    public event Action? BackgroundWorkStateChanged;
 
     public MainViewModel(
         ISandvisorBackendClient? backend = null,
@@ -787,11 +790,74 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     partial void OnHasAdminAccessChanged(bool value)
     {
         Sandboxes.ShowAdminViewButton = ShowAdminViewButton;
+        Activity.ResetServiceWatermark();
     }
 
     partial void OnHasOtherUsersResourcesChanged(bool value)
     {
         Sandboxes.ShowAdminViewButton = ShowAdminViewButton;
+    }
+
+    public bool HasActiveBackgroundWork
+    {
+        get
+        {
+            if (_lastRunning.Count > 0
+                || IsHomeLaunching
+                || Library.IsBuilding
+                || Library.IsTemplateBuilding
+                || Onboarding.IsBuilding
+                || Onboarding.IsCreatingTemplate)
+            {
+                return true;
+            }
+
+            for (int i = 0; i < Sandboxes.Sandboxes.Count; i++)
+            {
+                if (Sandboxes.Sandboxes[i].IsBusy)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    internal void CloseIdleBackendConnections()
+    {
+        if (_backend is NamedPipeBackendClient pipeClient)
+        {
+            pipeClient.CloseIdleConnections();
+        }
+    }
+
+    partial void OnCurrentSectionChanged(NavigationSection oldValue, NavigationSection newValue)
+    {
+        if (oldValue == NavigationSection.Inspector && newValue != NavigationSection.Inspector)
+        {
+            Inspector.ReleaseTransientData();
+        }
+        else if (oldValue == NavigationSection.Activity && newValue != NavigationSection.Activity)
+        {
+            Activity.ReleaseViewItems();
+        }
+
+        if (newValue == NavigationSection.Activity)
+        {
+            _ = Activity.RefreshFromServiceAsync();
+        }
+        else if (newValue == NavigationSection.Inspector)
+        {
+            if (_suppressNextInspectorSectionRefresh)
+            {
+                _suppressNextInspectorSectionRefresh = false;
+            }
+            else
+            {
+                _ = Inspector.RefreshTelemetryAsync();
+            }
+        }
     }
 
     // ---------- Public Operations ----------
@@ -827,7 +893,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public async Task RefreshStateAsync(CancellationToken cancellationToken = default)
+    public Task RefreshStateAsync(CancellationToken cancellationToken = default)
+    {
+        return RefreshStateAsync(isBackgroundOnly: false, cancellationToken);
+    }
+
+    public async Task RefreshStateAsync(
+        bool isBackgroundOnly,
+        CancellationToken cancellationToken = default)
     {
         IpcResponse response = await _backend.SendAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
@@ -874,7 +947,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             activeIds.Add(_lastRunning[i].SandboxId);
         }
 
-        _ = _railController.ReconcileRunningSandboxesAsync(activeIds);
+        _ = _railController.ReconcileRunningSandboxesAsync(activeIds, includeMaintenance: HasAdminAccess);
 
         if (response.State is SandvisorStateDocument state)
         {
@@ -927,7 +1000,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         NotifySidebarStatusChanged();
-        await Activity.RefreshFromServiceAsync(cancellationToken);
+        if (isBackgroundOnly)
+        {
+            return;
+        }
+
+        if (IsActivitySelected)
+        {
+            await Activity.RefreshFromServiceAsync(cancellationToken);
+        }
 
         if (IsSandboxesSelected && Sandboxes.SelectedSandboxItem is not null && Sandboxes.IsTabStatus)
         {
@@ -1169,6 +1250,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            if (string.Equals(args[i], "--maintenance-closed", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
+            {
+                string maintenanceSandboxId = args[++i];
+                await HandleRailDisconnectedAsync(
+                    maintenanceSandboxId,
+                    disconnectReason: 1,
+                    extendedDisconnectReason: 0,
+                    fromBackgroundMaintenanceClose: true);
+                return;
+            }
+
             if (string.Equals(args[i], "--run-ephemeral", StringComparison.OrdinalIgnoreCase))
             {
                 List<string> rawPaths = CollectFollowingPaths(args, ref i);
@@ -1277,13 +1369,24 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void NavigateInspector()
     {
+        if (CurrentSection == NavigationSection.Inspector)
+        {
+            _ = Inspector.RefreshTelemetryAsync();
+            return;
+        }
+
         CurrentSection = NavigationSection.Inspector;
-        _ = Inspector.RefreshTelemetryAsync();
     }
 
     private void OpenSandboxInInspector(string sandboxId)
     {
-        CurrentSection = NavigationSection.Inspector;
+        if (CurrentSection != NavigationSection.Inspector)
+        {
+            _suppressNextInspectorSectionRefresh = true;
+            CurrentSection = NavigationSection.Inspector;
+            _suppressNextInspectorSectionRefresh = false;
+        }
+
         Inspector.SelectSandboxById(sandboxId);
     }
 
@@ -1308,8 +1411,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void NavigateActivity()
     {
+        if (CurrentSection == NavigationSection.Activity)
+        {
+            _ = Activity.RefreshFromServiceAsync();
+            return;
+        }
+
         CurrentSection = NavigationSection.Activity;
-        _ = Activity.RefreshFromServiceAsync();
     }
 
     [RelayCommand]
@@ -3630,6 +3738,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             IsServiceConnected = connected;
             Settings.UpdateServiceConnection(connected);
+            Activity.ResetServiceWatermark();
         });
     }
 
@@ -3681,7 +3790,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         });
     }
 
-    private async Task HandleRailDisconnectedAsync(string sandboxId, int disconnectReason, int extendedDisconnectReason)
+    private async Task HandleRailDisconnectedAsync(
+        string sandboxId,
+        int disconnectReason,
+        int extendedDisconnectReason,
+        bool fromBackgroundMaintenanceClose = false)
     {
         await RefreshStateAsync();
 
@@ -3700,7 +3813,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         const string maintPrefix = "maint-";
         if (sandboxId.StartsWith(maintPrefix, StringComparison.OrdinalIgnoreCase))
         {
-            if (stillRunning)
+            // When --ui was woken from the tray host after a local maintenance window close, the freshly spawned
+            // --ui process does not yet hold an admin lease (so GetStatus omits maint-* until UAC elevation runs on Seal).
+            bool shouldPromptSeal = stillRunning || (fromBackgroundMaintenanceClose && !HasAdminAccess);
+            if (shouldPromptSeal)
             {
                 string templateId = sandboxId[maintPrefix.Length..];
                 string templateName = templateId;
@@ -3880,6 +3996,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private void NotifySidebarStatusChanged()
     {
+        BackgroundWorkStateChanged?.Invoke();
         OnPropertyChanged(nameof(HasAnyCompatibleBaseImage));
         OnPropertyChanged(nameof(HasOutdatedBaseImages));
         OnPropertyChanged(nameof(HasAllBaseImagesOutdated));
