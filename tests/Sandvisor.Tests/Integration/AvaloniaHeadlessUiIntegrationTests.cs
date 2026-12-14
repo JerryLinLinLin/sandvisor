@@ -12271,10 +12271,13 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             pooledClient.CloseIdleConnections();
         }
 
-        // 3. Real SID-authenticated duplex TrayHostBridgeServer <-> TrayHostBridgeClient + TrayBridgeRailController round-trip.
-        string bridgePipeName = $"Sandvisor.TrayBridgeTest.{Guid.NewGuid():N}";
+        // 3. Real SID-authenticated duplex TrayHostBridgeServer <-> TrayHostBridgeClient + TrayBridgeRailController round-trip
+        //    (including PID-binding security rejection, FIFO ordered notification delivery, and TrayDaemonHost localization keys).
+        string bridgePipeName = TrayHostBridgeServer.BuildRandomPipeName();
         TrayUiWindowState? storedState = null;
         string? disconnectedSandboxId = null;
+        List<string> orderedNotifications = [];
+        int allowedClientPid = -1; // Initially reject our own PID to prove unauthorized same-user PIDs are blocked.
 
         using var bridgeServer = new TrayHostBridgeServer(
             bridgePipeName,
@@ -12293,6 +12296,17 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                         disconnectedSandboxId = req.SandboxId;
                         return Task.FromResult(new TrayBridgeResponse(req.RequestId, Success: true));
 
+                    case TrayBridgeCommands.ShowProgressNotification:
+                    case TrayBridgeCommands.UpdateProgressNotification:
+                    case TrayBridgeCommands.ShowNotification:
+                    case TrayBridgeCommands.RemoveNotification:
+                        lock (orderedNotifications)
+                        {
+                            orderedNotifications.Add(req.Command);
+                        }
+
+                        return Task.FromResult(new TrayBridgeResponse(req.RequestId, Success: true));
+
                     case TrayBridgeCommands.SaveUiWindowState:
                         storedState = req.WindowState;
                         return Task.FromResult(new TrayBridgeResponse(req.RequestId, Success: true));
@@ -12303,8 +12317,28 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                     default:
                         return Task.FromResult(new TrayBridgeResponse(req.RequestId, Success: true));
                 }
-            });
+            },
+            expectedClientPidProvider: () =>
+            {
+                int pid = Volatile.Read(ref allowedClientPid);
+                return pid > 0 ? pid : null;
+            },
+            enforceAuthenticodeGate: false);
 
+        // Unauthorized PID must be rejected by TrayHostBridgeServer (server closes pipe without dispatching).
+        using (var rejectedClient = new TrayHostBridgeClient(bridgePipeName))
+        {
+            if (rejectedClient.TryConnect())
+            {
+                TrayBridgeResponse rejectedResp = await rejectedClient.SendRequestAsync(
+                    new TrayBridgeRequest("unauth-1", TrayBridgeCommands.GetTrackedWindowCounts),
+                    ct);
+                Assert.False(rejectedResp.Success);
+            }
+        }
+
+        // Now authorize the current process PID and verify full round-trip + FIFO notification ordering.
+        Volatile.Write(ref allowedClientPid, Environment.ProcessId);
         using var bridgeClient = new TrayHostBridgeClient(bridgePipeName);
         Assert.True(bridgeClient.TryConnect());
         using var bridgeRail = new TrayBridgeRailController(bridgeClient);
@@ -12321,6 +12355,23 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         Assert.Equal("sbx-live", evId);
         Assert.Equal(3, evCount);
         Assert.Equal(3, bridgeRail.GetTrackedWindowCount("sbx-live"));
+
+        Task<TrayBridgeResponse> n1 = bridgeClient.SendRequestAsync(new TrayBridgeRequest("n1", TrayBridgeCommands.ShowProgressNotification, NotificationTag: "t1", NotificationGroup: "g1"), ct);
+        Task<TrayBridgeResponse> n2 = bridgeClient.SendRequestAsync(new TrayBridgeRequest("n2", TrayBridgeCommands.UpdateProgressNotification, NotificationTag: "t1", NotificationGroup: "g1"), ct);
+        Task<TrayBridgeResponse> n3 = bridgeClient.SendRequestAsync(new TrayBridgeRequest("n3", TrayBridgeCommands.RemoveNotification, NotificationTag: "t1", NotificationGroup: "g1"), ct);
+        await Task.WhenAll(n1, n2, n3);
+        Assert.Equal(
+            [TrayBridgeCommands.ShowProgressNotification, TrayBridgeCommands.UpdateProgressNotification, TrayBridgeCommands.RemoveNotification],
+            orderedNotifications);
+
+        // Verify all localization keys referenced by TrayDaemonHost resolve cleanly (never return raw keys).
+        Assert.True(AppStrings.HasKey("Home.LaunchStepPreparing"));
+        Assert.True(AppStrings.HasKey("Home.LaunchStepLaunching"));
+        Assert.True(AppStrings.HasKey("Notify.StartingTitle"));
+        Assert.True(AppStrings.HasKey("Notify.StartedTitle"));
+        Assert.True(AppStrings.HasKey("Notify.FailedTitle"));
+        Assert.True(AppStrings.HasKey("Network.VpnWarningTitle"));
+        Assert.True(SandvisorLocalizer.HasKey("Common.Error"));
 
         var savedSnapshot = new TrayUiWindowState(1280, 760, 120, 80, IsMaximized: false, ActiveSection: nameof(NavigationSection.Sandboxes));
         TrayBridgeResponse saveResp = await bridgeClient.SendRequestAsync(

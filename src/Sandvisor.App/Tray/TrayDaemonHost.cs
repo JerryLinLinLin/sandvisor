@@ -79,8 +79,12 @@ internal sealed partial class TrayDaemonHost : IDisposable
         _backend = new NamedPipeBackendClient();
         _railController = new OutOfProcessRailController();
 
-        string bridgePipeName = TrayHostBridgeServer.BuildPerUserPipeName(currentUserSid.Value);
-        _bridgeServer = new TrayHostBridgeServer(bridgePipeName, currentUserSid, HandleBridgeRequestAsync);
+        string bridgePipeName = TrayHostBridgeServer.BuildRandomPipeName();
+        _bridgeServer = new TrayHostBridgeServer(
+            bridgePipeName,
+            currentUserSid,
+            HandleBridgeRequestAsync,
+            expectedClientPidProvider: GetExpectedUiProcessId);
         _bridgeServer.UiConnectionChanged += OnUiBridgeConnectionChanged;
 
         _railController.WindowCountChanged += OnRailWindowCountChanged;
@@ -563,6 +567,26 @@ internal sealed partial class TrayDaemonHost : IDisposable
         }
     }
 
+    private int? GetExpectedUiProcessId()
+    {
+        lock (_uiProcessLock)
+        {
+            if (_uiProcess is null)
+            {
+                return null;
+            }
+
+            try
+            {
+                return _uiProcess.HasExited ? null : _uiProcess.Id;
+            }
+            catch (InvalidOperationException)
+            {
+                return null;
+            }
+        }
+    }
+
     private void OnUiProcessExited(object? sender, EventArgs e)
     {
         List<(IReadOnlyList<string> Args, string? OpenSandboxId)>? orphanedActivations = null;
@@ -728,7 +752,9 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 IReadOnlyList<string> ids = request.ActiveSandboxIds ?? [];
                 Volatile.Write(ref _lastKnownRunningCount, ids.Count);
                 var activeSet = new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase);
-                await _railController.ReconcileRunningSandboxesAsync(activeSet).ConfigureAwait(false);
+                await _railController.ReconcileRunningSandboxesAsync(
+                    activeSet,
+                    includeMaintenance: request.IncludeMaintenanceInReconcile ?? false).ConfigureAwait(false);
                 PushWorkerProcessIdsToUi();
                 return new TrayBridgeResponse(request.RequestId, Success: true);
             }
@@ -935,15 +961,24 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 }
             }
 
-            if (runningMatch is null)
+            if (isMaintenance)
             {
+                // Standard-user GetStatus omits maint-* sessions when the caller lacks an admin lease.
+                // Reason 1 is local user-initiated close of the Full-Desktop RDP window; wake --ui so
+                // the user receives the one-click "Seal now / Keep running" confirmation modal.
+                const int LocalUserClosedDisconnectReason = 1;
+                bool shouldPromptSeal = runningMatch is not null
+                    || (!statusResp.HasAdminAccess && disconnectReason == LocalUserClosedDisconnectReason);
+                if (shouldPromptSeal)
+                {
+                    OpenOrActivateUi(["--maintenance-closed", sandboxId], openSandboxId: null);
+                }
+
                 return;
             }
 
-            if (isMaintenance)
+            if (runningMatch is null)
             {
-                // Wake on-demand UI so the user receives the one-click "Seal now / Keep running" prompt.
-                OpenOrActivateUi(["--maintenance-closed", sandboxId], openSandboxId: null);
                 return;
             }
 
@@ -1139,6 +1174,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
             return;
         }
 
+        const string ToastGroup = "sandbox-launch";
+        string? toastTag = null;
         Interlocked.Increment(ref _activeBackgroundLaunches);
         UpdateBackgroundWatchdogSchedule();
         try
@@ -1172,14 +1209,13 @@ internal sealed partial class TrayDaemonHost : IDisposable
             }
 
             string displayLabel = FormatLaunchDisplayLabel(normalizedPaths);
-            string toastTag = $"launch-{Guid.NewGuid():N}"[..24];
-            const string ToastGroup = "sandbox-launch";
+            toastTag = $"launch-{Guid.NewGuid():N}"[..24];
             _toastNotifications.ShowProgress(
                 tag: toastTag,
                 group: ToastGroup,
                 title: AppStrings.Get("Notify.StartingTitle"),
                 targetLabel: displayLabel,
-                statusText: AppStrings.Get("Home.LaunchStepPrep"),
+                statusText: AppStrings.Get("Home.LaunchStepPreparing"),
                 progressValue: 0.25,
                 valueStringOverride: "25%");
 
@@ -1218,7 +1254,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
             {
                 ShowTrayNotification(
                     AppStrings.Get("Notify.FailedTitle"),
-                    launchResp.ErrorMessage ?? AppStrings.Get("Common.Error"),
+                    launchResp.ErrorMessage ?? SandvisorLocalizer.Get("Common.Error"),
                     NativeNotificationSeverity.Error,
                     tag: toastTag,
                     group: ToastGroup);
@@ -1234,7 +1270,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     tag: toastTag,
                     group: ToastGroup,
                     sequenceNumber: 2u,
-                    statusText: AppStrings.Get("Home.LaunchStepAttach"),
+                    statusText: AppStrings.Get("Home.LaunchStepLaunching"),
                     progressValue: 0.75,
                     valueStringOverride: "75%");
 
@@ -1281,11 +1317,20 @@ internal sealed partial class TrayDaemonHost : IDisposable
         }
         catch (OperationCanceledException)
         {
+            if (toastTag is not null)
+            {
+                _toastNotifications.Remove(toastTag, ToastGroup);
+            }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             AppDiagnostics.Error("TrayHost", "Background context-menu sandbox launch failed.", ex);
-            ShowTrayNotification(AppStrings.Get("Notify.FailedTitle"), ex.Message, NativeNotificationSeverity.Error);
+            ShowTrayNotification(
+                AppStrings.Get("Notify.FailedTitle"),
+                ex.Message,
+                NativeNotificationSeverity.Error,
+                tag: toastTag,
+                group: toastTag is not null ? ToastGroup : null);
         }
         finally
         {
@@ -1364,7 +1409,11 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     activeIds.Add(running[i].SandboxId);
                 }
 
-                await _railController.ReconcileRunningSandboxesAsync(activeIds).ConfigureAwait(false);
+                // Unprivileged GetStatus intentionally omits maint-* template maintenance sessions; only reconcile
+                // maintenance workers when the caller holds admin access.
+                await _railController.ReconcileRunningSandboxesAsync(
+                    activeIds,
+                    includeMaintenance: response.HasAdminAccess).ConfigureAwait(false);
                 NotifyUnresponsiveGuestAgents(running);
             }
             catch (OperationCanceledException)

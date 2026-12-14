@@ -339,7 +339,12 @@ public sealed class OutOfProcessRailController : IRailSessionController
             : 0;
     }
 
-    public async Task ReconcileRunningSandboxesAsync(IReadOnlySet<string> activeSandboxIds)
+    public Task ReconcileRunningSandboxesAsync(IReadOnlySet<string> activeSandboxIds)
+    {
+        return ReconcileRunningSandboxesAsync(activeSandboxIds, includeMaintenance: true);
+    }
+
+    public async Task ReconcileRunningSandboxesAsync(IReadOnlySet<string> activeSandboxIds, bool includeMaintenance)
     {
         if (_disposed)
         {
@@ -349,6 +354,11 @@ public sealed class OutOfProcessRailController : IRailSessionController
         List<string>? staleIds = null;
         foreach (string sandboxId in _workers.Keys)
         {
+            if (!includeMaintenance && sandboxId.StartsWith("maint-", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             if (!activeSandboxIds.Contains(sandboxId))
             {
                 staleIds ??= [];

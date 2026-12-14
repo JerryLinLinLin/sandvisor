@@ -4,6 +4,7 @@ using System.IO.Pipes;
 using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading.Channels;
 using Sandvisor.App.Services;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
@@ -67,6 +68,7 @@ internal sealed record TrayBridgeRequest(
     string? AccentColorHex = null,
     string? SandboxLabel = null,
     IReadOnlyList<string>? ActiveSandboxIds = null,
+    bool? IncludeMaintenanceInReconcile = null,
     bool? DebugLoggingEnabled = null,
     string? NotificationTitle = null,
     string? NotificationMessage = null,
@@ -129,13 +131,24 @@ internal sealed class TrayHostBridgeServer : IDisposable
 {
     public const string PipePrefix = "Sandvisor.TrayBridge.v1.";
 
+    private static readonly HashSet<string> s_allowedBridgeClientExecutables = new(
+        ["Sandvisor.App.exe"],
+        StringComparer.OrdinalIgnoreCase);
+
     private readonly string _pipeName;
     private readonly SecurityIdentifier _currentUserSid;
     private readonly Func<TrayBridgeRequest, CancellationToken, Task<TrayBridgeResponse>> _requestHandler;
+    private readonly Func<int?>? _expectedClientPidProvider;
+    private readonly string? _hostImagePath;
+    private readonly string? _hostSignerThumbprint;
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly Lock _clientLock = new();
     private readonly ConcurrentDictionary<long, Task> _inFlightHandlers = new();
+    private readonly Channel<(NamedPipeServerStream Pipe, TrayBridgeRequest Request)> _orderedCommandChannel =
+        Channel.CreateUnbounded<(NamedPipeServerStream, TrayBridgeRequest)>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+    private readonly Task _orderedCommandTask;
     private readonly Task _acceptLoopTask;
 
     private NamedPipeServerStream? _activeClientPipe;
@@ -147,7 +160,9 @@ internal sealed class TrayHostBridgeServer : IDisposable
     public TrayHostBridgeServer(
         string pipeName,
         SecurityIdentifier currentUserSid,
-        Func<TrayBridgeRequest, CancellationToken, Task<TrayBridgeResponse>> requestHandler)
+        Func<TrayBridgeRequest, CancellationToken, Task<TrayBridgeResponse>> requestHandler,
+        Func<int?>? expectedClientPidProvider = null,
+        bool enforceAuthenticodeGate = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
         ArgumentNullException.ThrowIfNull(currentUserSid);
@@ -156,6 +171,14 @@ internal sealed class TrayHostBridgeServer : IDisposable
         _pipeName = pipeName;
         _currentUserSid = currentUserSid;
         _requestHandler = requestHandler;
+        _expectedClientPidProvider = expectedClientPidProvider;
+        _hostImagePath = Environment.ProcessPath;
+        _hostSignerThumbprint = enforceAuthenticodeGate
+            && !string.IsNullOrWhiteSpace(_hostImagePath)
+            && string.Equals(Path.GetFileName(_hostImagePath), "Sandvisor.App.exe", StringComparison.OrdinalIgnoreCase)
+            ? AuthenticodeVerifier.TryGetSignerThumbprint(_hostImagePath)
+            : null;
+        _orderedCommandTask = Task.Run(() => ProcessOrderedCommandsLoopAsync(_shutdownCts.Token));
         _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_shutdownCts.Token));
     }
 
@@ -172,7 +195,7 @@ internal sealed class TrayHostBridgeServer : IDisposable
         }
     }
 
-    public static string BuildPerUserPipeName(string currentUserSid) => $"{PipePrefix}{currentUserSid}";
+    public static string BuildRandomPipeName() => $"{PipePrefix}{Guid.NewGuid():N}";
 
     public async Task<bool> TryPushEventAsync(TrayBridgeEvent evt, CancellationToken cancellationToken = default)
     {
@@ -239,6 +262,7 @@ internal sealed class TrayHostBridgeServer : IDisposable
         }
 
         _disposed = true;
+        _orderedCommandChannel.Writer.TryComplete();
         _shutdownCts.Cancel();
 
         NamedPipeServerStream? active;
@@ -253,7 +277,7 @@ internal sealed class TrayHostBridgeServer : IDisposable
         bool allTasksCompleted = true;
         try
         {
-            if (!_acceptLoopTask.Wait(TimeSpan.FromMilliseconds(1000)))
+            if (!Task.WhenAll(_acceptLoopTask, _orderedCommandTask).Wait(TimeSpan.FromMilliseconds(1000)))
             {
                 allTasksCompleted = false;
             }
@@ -296,10 +320,36 @@ internal sealed class TrayHostBridgeServer : IDisposable
                 pipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
                     _pipeName,
                     _currentUserSid,
-                    maxNumberOfServerInstances: 2);
+                    maxNumberOfServerInstances: 1);
                 await pipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
 
-                _ = PipeSecurityHelper.VerifyClientCaller(pipe, _currentUserSid);
+                CallerIdentityInfo caller = PipeSecurityHelper.VerifyClientCaller(pipe, _currentUserSid);
+
+                if (_expectedClientPidProvider is not null)
+                {
+                    int? expectedPid = _expectedClientPidProvider();
+                    if (!expectedPid.HasValue || caller.ProcessId != expectedPid.Value)
+                    {
+                        AppDiagnostics.Warning(
+                            "TrayBridge",
+                            $"Rejected unexpected tray bridge client PID {caller.ProcessId} (expected PID {expectedPid?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none"}).");
+                        continue;
+                    }
+                }
+
+                (bool gateAllowed, string gateReason) = AuthenticodeVerifier.EvaluateClientAccess(
+                    caller.ProcessImagePath,
+                    _hostImagePath,
+                    _hostSignerThumbprint,
+                    s_allowedBridgeClientExecutables);
+                if (!gateAllowed)
+                {
+                    AppDiagnostics.Warning(
+                        "TrayBridge",
+                        $"Rejected tray bridge client PID {caller.ProcessId} (image='{caller.ProcessImagePath ?? "(unknown)"}', reason={gateReason}).");
+                    continue;
+                }
+
                 connected = true;
 
                 NamedPipeServerStream? previous;
@@ -379,27 +429,18 @@ internal sealed class TrayHostBridgeServer : IDisposable
             }
 
             TrayBridgeRequest request = envelope.Request;
+            if (IsOrderedBridgeCommand(request.Command))
+            {
+                _ = _orderedCommandChannel.Writer.TryWrite((pipe, request));
+                continue;
+            }
+
             long handlerId = Interlocked.Increment(ref _nextHandlerId);
             Task handlerTask = Task.Run(async () =>
             {
                 try
                 {
-                    TrayBridgeResponse response;
-                    try
-                    {
-                        response = await _requestHandler(request, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                    {
-                        return;
-                    }
-                    catch (Exception ex) when (ex is not OutOfMemoryException)
-                    {
-                        AppDiagnostics.Warning("TrayBridge", $"Bridge command '{request.Command}' failed.", ex);
-                        response = new TrayBridgeResponse(request.RequestId, Success: false, ErrorMessage: ex.Message);
-                    }
-
-                    await SendResponseSafeAsync(pipe, response, cancellationToken).ConfigureAwait(false);
+                    await ExecuteAndRespondAsync(pipe, request, cancellationToken).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -416,6 +457,57 @@ internal sealed class TrayHostBridgeServer : IDisposable
                 }
             }
         }
+    }
+
+    private async Task ProcessOrderedCommandsLoopAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await foreach ((NamedPipeServerStream pipe, TrayBridgeRequest request) in _orderedCommandChannel.Reader
+                .ReadAllAsync(cancellationToken)
+                .ConfigureAwait(false))
+            {
+                await ExecuteAndRespondAsync(pipe, request, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
+
+    private async Task ExecuteAndRespondAsync(
+        NamedPipeServerStream pipe,
+        TrayBridgeRequest request,
+        CancellationToken cancellationToken)
+    {
+        TrayBridgeResponse response;
+        try
+        {
+            response = await _requestHandler(request, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("TrayBridge", $"Bridge command '{request.Command}' failed.", ex);
+            response = new TrayBridgeResponse(request.RequestId, Success: false, ErrorMessage: ex.Message);
+        }
+
+        await SendResponseSafeAsync(pipe, response, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool IsOrderedBridgeCommand(string command)
+    {
+        return string.Equals(command, TrayBridgeCommands.ShowNotification, StringComparison.Ordinal)
+            || string.Equals(command, TrayBridgeCommands.ShowProgressNotification, StringComparison.Ordinal)
+            || string.Equals(command, TrayBridgeCommands.UpdateProgressNotification, StringComparison.Ordinal)
+            || string.Equals(command, TrayBridgeCommands.RemoveNotification, StringComparison.Ordinal)
+            || string.Equals(command, TrayBridgeCommands.SyncPreferences, StringComparison.Ordinal)
+            || string.Equals(command, TrayBridgeCommands.SaveUiWindowState, StringComparison.Ordinal)
+            || string.Equals(command, TrayBridgeCommands.UpdateBorderColor, StringComparison.Ordinal)
+            || string.Equals(command, TrayBridgeCommands.SetDebugLogging, StringComparison.Ordinal);
     }
 
     private async Task SendResponseSafeAsync(
@@ -904,7 +996,12 @@ internal sealed class TrayBridgeRailController : IRailSessionController
             DebugLoggingEnabled: enabled));
     }
 
-    public async Task ReconcileRunningSandboxesAsync(IReadOnlySet<string> activeSandboxIds)
+    public Task ReconcileRunningSandboxesAsync(IReadOnlySet<string> activeSandboxIds)
+    {
+        return ReconcileRunningSandboxesAsync(activeSandboxIds, includeMaintenance: true);
+    }
+
+    public async Task ReconcileRunningSandboxesAsync(IReadOnlySet<string> activeSandboxIds, bool includeMaintenance)
     {
         if (_disposed)
         {
@@ -913,6 +1010,11 @@ internal sealed class TrayBridgeRailController : IRailSessionController
 
         foreach (string key in _trackedWindowCounts.Keys)
         {
+            if (!includeMaintenance && key.StartsWith("maint-", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             if (!activeSandboxIds.Contains(key))
             {
                 _trackedWindowCounts.TryRemove(key, out _);
@@ -922,7 +1024,8 @@ internal sealed class TrayBridgeRailController : IRailSessionController
         _ = await _bridge.SendRequestAsync(new TrayBridgeRequest(
             RequestId: Guid.NewGuid().ToString("N"),
             Command: TrayBridgeCommands.ReconcileRunningSandboxes,
-            ActiveSandboxIds: [.. activeSandboxIds])).ConfigureAwait(false);
+            ActiveSandboxIds: [.. activeSandboxIds],
+            IncludeMaintenanceInReconcile: includeMaintenance)).ConfigureAwait(false);
     }
 
     public void Dispose()

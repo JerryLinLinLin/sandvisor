@@ -48,4 +48,7 @@ public interface IRailSessionController : IDisposable
     }
 
     Task ReconcileRunningSandboxesAsync(IReadOnlySet<string> activeSandboxIds) => Task.CompletedTask;
+
+    Task ReconcileRunningSandboxesAsync(IReadOnlySet<string> activeSandboxIds, bool includeMaintenance) =>
+        ReconcileRunningSandboxesAsync(activeSandboxIds);
 }

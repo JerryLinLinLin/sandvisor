@@ -947,7 +947,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             activeIds.Add(_lastRunning[i].SandboxId);
         }
 
-        _ = _railController.ReconcileRunningSandboxesAsync(activeIds);
+        _ = _railController.ReconcileRunningSandboxesAsync(activeIds, includeMaintenance: HasAdminAccess);
 
         if (response.State is SandvisorStateDocument state)
         {
@@ -1253,7 +1253,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             if (string.Equals(args[i], "--maintenance-closed", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
             {
                 string maintenanceSandboxId = args[++i];
-                await HandleRailDisconnectedAsync(maintenanceSandboxId, disconnectReason: 0, extendedDisconnectReason: 0);
+                await HandleRailDisconnectedAsync(
+                    maintenanceSandboxId,
+                    disconnectReason: 1,
+                    extendedDisconnectReason: 0,
+                    fromBackgroundMaintenanceClose: true);
                 return;
             }
 
@@ -3786,7 +3790,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         });
     }
 
-    private async Task HandleRailDisconnectedAsync(string sandboxId, int disconnectReason, int extendedDisconnectReason)
+    private async Task HandleRailDisconnectedAsync(
+        string sandboxId,
+        int disconnectReason,
+        int extendedDisconnectReason,
+        bool fromBackgroundMaintenanceClose = false)
     {
         await RefreshStateAsync();
 
@@ -3805,7 +3813,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         const string maintPrefix = "maint-";
         if (sandboxId.StartsWith(maintPrefix, StringComparison.OrdinalIgnoreCase))
         {
-            if (stillRunning)
+            // When --ui was woken from the tray host after a local maintenance window close, the freshly spawned
+            // --ui process does not yet hold an admin lease (so GetStatus omits maint-* until UAC elevation runs on Seal).
+            bool shouldPromptSeal = stillRunning || (fromBackgroundMaintenanceClose && !HasAdminAccess);
+            if (shouldPromptSeal)
             {
                 string templateId = sandboxId[maintPrefix.Length..];
                 string templateName = templateId;
