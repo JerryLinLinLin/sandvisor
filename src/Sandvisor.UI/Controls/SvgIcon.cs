@@ -4,7 +4,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.Documents;
 using Avalonia.Media;
 
-namespace Sandvisor.App.Controls;
+namespace Sandvisor.UI.Controls;
 
 public enum IconKind
 {

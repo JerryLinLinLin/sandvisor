@@ -23,6 +23,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Sandvisor.Core\Sandvisor.Core.csproj" />
+    <ProjectReference Include="..\Sandvisor.UI\Sandvisor.UI.csproj" />
     <PackageReference Include="Avalonia" />
     <PackageReference Include="Avalonia.Desktop" />
     <PackageReference Include="Avalonia.Themes.Simple" />

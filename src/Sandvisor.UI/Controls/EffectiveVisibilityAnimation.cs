@@ -3,7 +3,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.VisualTree;
 
-namespace Sandvisor.App.Controls;
+namespace Sandvisor.UI.Controls;
 
 /// <summary>
 /// Tracks effective visual-tree visibility and host window minimized/hidden state for controls

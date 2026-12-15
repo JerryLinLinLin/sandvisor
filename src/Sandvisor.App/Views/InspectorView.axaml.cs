@@ -9,6 +9,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Sandvisor.App.Controls;
 using Sandvisor.App.ViewModels;
+using Sandvisor.UI.Controls;
 
 namespace Sandvisor.App.Views;
 

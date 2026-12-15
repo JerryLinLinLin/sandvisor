@@ -1,0 +1,163 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+  <!-- Mica Sidebar Rail Surface: Transparent Over Live Mica, Theme-Reactive Solid Fallback When Mica Is Unavailable -->
+  <Style Selector="Border.MicaSidebarRail">
+    <Setter Property="Background" Value="{DynamicResource ClearRailBgBrush}" />
+  </Style>
+  <Style Selector="Window[ActualTransparencyLevel=None] Border.MicaSidebarRail">
+    <Setter Property="Background" Value="{DynamicResource RailBgBrush}" />
+  </Style>
+
+  <!-- ====================================================================== -->
+  <!-- Windows 11 Fluent Sidebar Navigation Item on Mica Rail                 -->
+  <!-- Preserves 35px height, 10,0 padding, 7px radius; Fluent left 3x16      -->
+  <!-- vertical accent pill + subtle translucent neutral gray active fill     -->
+  <!-- ====================================================================== -->
+  <Style Selector="Button.NavBtn">
+    <Setter Property="Height" Value="35" />
+    <Setter Property="Padding" Value="10,0" />
+    <Setter Property="CornerRadius" Value="7" />
+    <Setter Property="Background" Value="{DynamicResource ClearRailBgBrush}" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="FontSize" Value="13.5" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Left" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Border Name="PART_Border"
+                Background="{TemplateBinding Background}"
+                BorderBrush="{TemplateBinding BorderBrush}"
+                BorderThickness="{TemplateBinding BorderThickness}"
+                CornerRadius="{TemplateBinding CornerRadius}">
+          <Panel>
+            <!-- Fluent Left Accent Indicator Pill (3x16, rounded) -->
+            <Border Name="PART_SelectionIndicator"
+                    Width="3"
+                    Height="16"
+                    CornerRadius="1.5"
+                    Background="{DynamicResource AccentTextBrush}"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Center"
+                    IsHitTestVisible="False"
+                    Opacity="0"
+                    RenderTransformOrigin="50%,50%"
+                    RenderTransform="scaleY(0.45)" />
+
+            <ContentPresenter Name="PART_ContentPresenter"
+                              Background="Transparent"
+                              Margin="{TemplateBinding Padding}"
+                              Content="{TemplateBinding Content}"
+                              ContentTemplate="{TemplateBinding ContentTemplate}"
+                              HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                              RecognizesAccessKey="True" />
+          </Panel>
+        </Border>
+      </ControlTemplate>
+    </Setter>
+  </Style>
+
+  <Style Selector="Button.NavBtn TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+  </Style>
+
+  <Style Selector="Button.NavBtn:pointerover">
+    <Setter Property="Background" Value="{DynamicResource RailHoverBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.NavBtn:pointerover TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+
+  <Style Selector="Button.NavBtn:pressed">
+    <Setter Property="Background" Value="{DynamicResource RailPressedBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.NavBtn:pressed TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+
+  <Style Selector="Button.NavBtn.Active">
+    <Setter Property="Background" Value="{DynamicResource RailSelectedBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.NavBtn.Active TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.NavBtn.Active /template/ Border#PART_SelectionIndicator">
+    <Setter Property="Opacity" Value="1" />
+    <Setter Property="RenderTransform" Value="scaleY(1)" />
+  </Style>
+
+  <Style Selector="Button.NavBtn.Active:pointerover">
+    <Setter Property="Background" Value="{DynamicResource RailSelectedHoverBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.NavBtn.Active:pointerover TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+
+  <Style Selector="Button.NavBtn.Active:pressed">
+    <Setter Property="Background" Value="{DynamicResource RailSelectedPressedBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.NavBtn.Active:pressed /template/ Border#PART_SelectionIndicator">
+    <Setter Property="RenderTransform" Value="scaleY(0.72)" />
+  </Style>
+
+  <Style Selector="Button.NavBtn.Collapsed">
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="HorizontalContentAlignment" Value="Center" />
+  </Style>
+
+  <!-- Translucent Hover/Press for Plain IconBtn Inside the Mica Sidebar Rail -->
+  <Style Selector="Border.MicaSidebarRail Button.IconBtn:not(.Danger):not(.Bordered):pointerover">
+    <Setter Property="Background" Value="{DynamicResource RailHoverBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Border.MicaSidebarRail Button.IconBtn:not(.Danger):not(.Bordered):pressed">
+    <Setter Property="Background" Value="{DynamicResource RailPressedBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+
+  <!-- Sidebar Live Status Button (Positioned Above Settings, Pure Single-Line Transparent) -->
+  <Style Selector="Button.SidebarStatusBtn">
+    <Setter Property="Height" Value="32" />
+    <Setter Property="Padding" Value="10,0" />
+    <Setter Property="CornerRadius" Value="7" />
+    <Setter Property="Background" Value="{DynamicResource ClearRailBgBrush}" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Setter Property="Margin" Value="0,0,0,2" />
+  </Style>
+  <Style Selector="Button.SidebarStatusBtn:pointerover">
+    <Setter Property="Background" Value="{DynamicResource RailHoverBgBrush}" />
+  </Style>
+  <Style Selector="Button.SidebarStatusBtn:pressed">
+    <Setter Property="Background" Value="{DynamicResource RailPressedBgBrush}" />
+  </Style>
+  <Style Selector="Button.SidebarStatusBtn.Collapsed">
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="HorizontalContentAlignment" Value="Center" />
+  </Style>
+
+  <!-- Sidebar Live Status Static Display (Non-Interactive When Idle / Offline / Disabled) -->
+  <Style Selector="Border.SidebarStatusStatic">
+    <Setter Property="Height" Value="32" />
+    <Setter Property="Padding" Value="10,0" />
+    <Setter Property="CornerRadius" Value="7" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Cursor" Value="Arrow" />
+    <Setter Property="Margin" Value="0,0,0,2" />
+  </Style>
+  <Style Selector="Border.SidebarStatusStatic.Collapsed">
+    <Setter Property="Padding" Value="0" />
+  </Style>
+</Styles>

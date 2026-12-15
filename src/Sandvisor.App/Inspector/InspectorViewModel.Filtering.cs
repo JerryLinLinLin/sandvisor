@@ -2,9 +2,9 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using Sandvisor.App.Controls;
 using Sandvisor.App.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.UI.Controls;
 
 namespace Sandvisor.App.ViewModels;
 

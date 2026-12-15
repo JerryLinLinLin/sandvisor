@@ -4,7 +4,7 @@ using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 
-namespace Sandvisor.App.Controls;
+namespace Sandvisor.UI.Controls;
 
 /// <summary>
 /// Quiet circular outline information icon revealing explanatory context strictly on hover

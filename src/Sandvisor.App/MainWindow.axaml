@@ -1,6 +1,6 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:controls="clr-namespace:Sandvisor.App.Controls"
+        xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
         xmlns:loc="clr-namespace:Sandvisor.App.Localization"
         xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
         xmlns:views="clr-namespace:Sandvisor.App.Views"
@@ -16,17 +16,20 @@
         WindowDecorations="BorderOnly"
         ExtendClientAreaToDecorationsHint="True"
         ExtendClientAreaTitleBarHeightHint="48"
+        TransparencyLevelHint="Mica"
+        Background="Transparent"
+        TransparencyBackgroundFallback="{DynamicResource RailBgBrush}"
         Classes.NoAnimations="{Binding !EnableAnimations}">
 
   <Panel>
     <!-- MAIN WORKSPACE SHELL (Hidden During Full-Canvas First-Run Onboarding) -->
     <Grid ColumnDefinitions="Auto,*" IsVisible="{Binding IsWorkspaceVisible}">
-      <!-- LEFT SIDEBAR RAIL (204px expanded, 58px collapsed) -->
+      <!-- LEFT SIDEBAR RAIL (204px expanded, 58px collapsed — Windows 11 Mica backdrop) -->
     <Border Grid.Column="0"
-            Classes="CollapsibleRail"
+            Classes="CollapsibleRail MicaSidebarRail"
+            TextOptions.TextRenderingMode="Antialias"
             ClipToBounds="True"
             Width="{Binding SidebarWidth}"
-            Background="{DynamicResource RailBgBrush}"
             BorderBrush="{DynamicResource LineBrush}"
             BorderThickness="0,0,1,0"
             Padding="10,12">

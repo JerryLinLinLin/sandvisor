@@ -9,11 +9,14 @@ description: |
 
 # Sandvisor UI & Interaction Design Standards
 
-## 1. Visual Identity & Theme Tokens
+## 1. Visual Identity, Design System Module & Theme Tokens
 
-- **Palette**: Apple Pro Blue paired with quiet neutral surfaces — never muddy navy tints in Dark mode.
-  - **Light**: `#FFFFFF` main canvas, `#F3F5F8` sidebar rail, `#F6F7FA` subtle wells, `#E5E8EE` / `#CFD5E0` hairlines, `#111827` primary ink, `#0066CC` accent.
-  - **Dark**: `#1A1B1E` pure graphite main canvas, `#141517` rail, `#222428` subtle wells, `#2A2C32` / `#3A3D46` hairlines, `#F3F4F6` primary ink, `#0A6CD6` button fill / `#4B9EFF` text & icon accent.
+- **Design System Architecture (`src/Sandvisor.UI`)**: Generic theme tokens, base controls (`BrandLogo`, `SvgIcon`, `InfoTip`, `EffectiveVisibilityAnimation`), per-control styles (`Themes/Controls/*.axaml`), and GPU motion rules (`Themes/Motion.axaml`) live in the standalone Native-AOT-compatible `src/Sandvisor.UI` library loaded via `avares://Sandvisor.UI/Themes/SandvisorTheme.axaml`. Domain-specific styles (`OnboardingStyles.axaml`, `InspectorStyles.axaml`) live in `src/Sandvisor.App/Styles/`.
+- **Palette & Mica Sidebar**: Apple Pro Blue paired with quiet neutral surfaces — never muddy navy tints in Dark mode.
+  - **Window & Sidebar Backdrop**: `MainWindow` enables Windows 11 Mica (`TransparencyLevelHint="Mica"`, `Background="Transparent"`, `TransparencyBackgroundFallback="{DynamicResource RailBgBrush}"`) strictly on the left sidebar rail (`Classes="CollapsibleRail MicaSidebarRail"`, `Background="{DynamicResource ClearRailBgBrush}"`, `TextOptions.TextRenderingMode="Antialias"` to eliminate ClearType subpixel fringing on transparent Mica). The right main stage and top bar stay crisp opaque `MainBgBrush` with a straight vertical hairline divider.
+  - **Fluent Sidebar Navigation (`Button.NavBtn`)**: Preserves `35px` height, `10,0` padding, and `7px` corner radius. Selected items render a `3×16px` rounded left accent pill (`PART_SelectionIndicator`), subtle translucent neutral gray fill (`RailSelectedBgBrush`), and primary neutral ink (`InkBrush`) rather than a primary-color wash.
+  - **Light**: `#FFFFFF` main canvas, `#F3F5F8` sidebar Mica fallback, `#F6F7FA` subtle wells, `#E5E8EE` / `#CFD5E0` hairlines, `#111827` primary ink, `#0066CC` accent.
+  - **Dark**: `#1A1B1E` pure graphite main canvas, `#141517` sidebar Mica fallback, `#222428` subtle wells, `#2A2C32` / `#3A3D46` hairlines, `#F3F4F6` primary ink, `#0A6CD6` button fill / `#4B9EFF` text & icon accent.
 - **Flat Neutral Discipline**: Zero gradients, zero gratuitous drop shadows, zero heavy pill capsules. Use elevation (`BoxShadow`) only on genuinely floating surfaces (`ToastCard` notifications and modal dialogs).
 - **Typography**: `Inter, Microsoft YaHei UI, Segoe UI` (`AppFontFamily`); `Cascadia Mono, Consolas` (`MonoFontFamily`) strictly for timestamps, ports, and CIDR/IP metadata.
 
@@ -78,6 +81,6 @@ Design every view like a responsive desktop/web workspace covering compact (`820
 ## 7. Avalonia Implementation Guardrails
 
 - **Rounded corners inside bordered cards**: Avalonia `Border.ClipToBounds="True"` clips to the rectangular bounding box, not the `CornerRadius` curve. Always set matching inner `CornerRadius` (e.g., `11,0,0,11` and `0,11,11,0` inside a `12px` / `1px`-bordered parent) so child backgrounds never paint over rounded outer corners.
-- **No dark `:pressed` flash**: Keep custom `ControlTemplate` button resets in `SandvisorTheme.axaml` overriding `SimpleTheme` defaults.
+- **No dark `:pressed` flash**: Keep custom `ControlTemplate` button resets in `src/Sandvisor.UI/Themes/Controls/Buttons.axaml` overriding `SimpleTheme` defaults.
 - **Zero dropdown flicker on 4s polling**: Reconcile `ObservableCollection`s in place instead of calling `Clear()` + re-adding items.
 - **Visual proof before shipping**: Capture rendered frames via `SANDVISOR_CAPTURE_SCREENSHOTS` in both Light and Dark themes (and across default `1160×700` + maximized `1920×1080` viewports when changing layout), then visually inspect every PNG with the `Read` tool.

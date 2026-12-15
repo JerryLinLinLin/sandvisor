@@ -1,0 +1,225 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:Sandvisor.UI.Controls">
+
+  <Styles.Resources>
+    <ResourceDictionary>
+      <FontFamily x:Key="AppFontFamily">avares://Avalonia.Fonts.Inter/Assets#Inter, Microsoft YaHei UI, Microsoft JhengHei UI, Yu Gothic UI, Segoe UI</FontFamily>
+      <FontFamily x:Key="MonoFontFamily">Cascadia Mono, Consolas, Courier New</FontFamily>
+      <ResourceDictionary.ThemeDictionaries>
+        <!-- Apple Pro Blue + Quiet Neutral Slate (Light) + Mica Sidebar Translucent States -->
+        <ResourceDictionary x:Key="Default">
+          <SolidColorBrush x:Key="RailBgBrush" Color="#F3F5F8" />
+          <SolidColorBrush x:Key="ClearRailBgBrush" Color="#00F3F5F8" />
+          <SolidColorBrush x:Key="RailHoverBgBrush" Color="#0A000000" />
+          <SolidColorBrush x:Key="RailPressedBgBrush" Color="#07000000" />
+          <SolidColorBrush x:Key="RailSelectedBgBrush" Color="#0C000000" />
+          <SolidColorBrush x:Key="RailSelectedHoverBgBrush" Color="#10000000" />
+          <SolidColorBrush x:Key="RailSelectedPressedBgBrush" Color="#08000000" />
+
+          <SolidColorBrush x:Key="MainBgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="ClearBgBrush" Color="#00FFFFFF" />
+          <SolidColorBrush x:Key="SubtleBgBrush" Color="#F6F7FA" />
+          <SolidColorBrush x:Key="HoverBgBrush" Color="#ECEFF4" />
+          <SolidColorBrush x:Key="PressedBgBrush" Color="#E2E7EF" />
+          <SolidColorBrush x:Key="ActiveBgBrush" Color="#E8F2FC" />
+
+          <SolidColorBrush x:Key="LineBrush" Color="#E5E8EE" />
+          <SolidColorBrush x:Key="LineStrongBrush" Color="#CFD5E0" />
+
+          <SolidColorBrush x:Key="InkBrush" Color="#111827" />
+          <SolidColorBrush x:Key="InkSecondaryBrush" Color="#525E70" />
+          <SolidColorBrush x:Key="InkMutedBrush" Color="#8590A2" />
+
+          <SolidColorBrush x:Key="AccentBrush" Color="#0066CC" />
+          <SolidColorBrush x:Key="AccentHoverBrush" Color="#0055AD" />
+          <SolidColorBrush x:Key="AccentPressedBrush" Color="#004999" />
+          <SolidColorBrush x:Key="AccentTextBrush" Color="#0066CC" />
+          <SolidColorBrush x:Key="AccentSoftBrush" Color="#EDF5FD" />
+          <SolidColorBrush x:Key="AccentFgBrush" Color="#FFFFFF" />
+
+          <SolidColorBrush x:Key="DotOnBrush" Color="#16A34A" />
+          <SolidColorBrush x:Key="DotOffBrush" Color="#9CA6B5" />
+          <SolidColorBrush x:Key="DotWarnBrush" Color="#D97706" />
+          <SolidColorBrush x:Key="WarnSoftBrush" Color="#18D97706" />
+          <SolidColorBrush x:Key="DangerBrush" Color="#DC2626" />
+          <SolidColorBrush x:Key="DangerHoverBrush" Color="#B91C1C" />
+          <SolidColorBrush x:Key="DangerSoftBrush" Color="#14DC2626" />
+
+          <SolidColorBrush x:Key="SegActiveBgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="SegActiveBorderBrush" Color="#E2E6EE" />
+          <SolidColorBrush x:Key="SegActiveFgBrush" Color="#0066CC" />
+          <SolidColorBrush x:Key="MaskBgBrush" Color="#5C0F172A" />
+          <SolidColorBrush x:Key="PopBorderBrush" Color="#180F172A" />
+          <SolidColorBrush x:Key="TooltipBgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="TooltipFgBrush" Color="#111827" />
+          <SolidColorBrush x:Key="TooltipBorderBrush" Color="#D5DCE6" />
+          <SolidColorBrush x:Key="ToggleKnobBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="ToastBgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="ToastBorderBrush" Color="#570066CC" />
+          <SolidColorBrush x:Key="ToastWarningBorderBrush" Color="#66D97706" />
+          <SolidColorBrush x:Key="ToastErrorBorderBrush" Color="#61DC2626" />
+          <BoxShadows x:Key="ToastShadow">0 10 28 -4 #2E0F172A, 0 2 8 0 #180F172A</BoxShadows>
+          <BoxShadows x:Key="DrawerShadow">-8 0 24 -8 #1C0F172A</BoxShadows>
+
+          <SolidColorBrush x:Key="StepActiveBgBrush" Color="#0066CC" />
+          <SolidColorBrush x:Key="StepActiveFgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="StepDoneBgBrush" Color="#111827" />
+          <SolidColorBrush x:Key="StepDoneFgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="StepPendingBgBrush" Color="#E5E8EE" />
+          <SolidColorBrush x:Key="StepPendingFgBrush" Color="#8590A2" />
+        </ResourceDictionary>
+
+        <ResourceDictionary x:Key="Light">
+          <SolidColorBrush x:Key="RailBgBrush" Color="#F3F5F8" />
+          <SolidColorBrush x:Key="ClearRailBgBrush" Color="#00F3F5F8" />
+          <SolidColorBrush x:Key="RailHoverBgBrush" Color="#0A000000" />
+          <SolidColorBrush x:Key="RailPressedBgBrush" Color="#07000000" />
+          <SolidColorBrush x:Key="RailSelectedBgBrush" Color="#0C000000" />
+          <SolidColorBrush x:Key="RailSelectedHoverBgBrush" Color="#10000000" />
+          <SolidColorBrush x:Key="RailSelectedPressedBgBrush" Color="#08000000" />
+
+          <SolidColorBrush x:Key="MainBgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="ClearBgBrush" Color="#00FFFFFF" />
+          <SolidColorBrush x:Key="SubtleBgBrush" Color="#F6F7FA" />
+          <SolidColorBrush x:Key="HoverBgBrush" Color="#ECEFF4" />
+          <SolidColorBrush x:Key="PressedBgBrush" Color="#E2E7EF" />
+          <SolidColorBrush x:Key="ActiveBgBrush" Color="#E8F2FC" />
+
+          <SolidColorBrush x:Key="LineBrush" Color="#E5E8EE" />
+          <SolidColorBrush x:Key="LineStrongBrush" Color="#CFD5E0" />
+
+          <SolidColorBrush x:Key="InkBrush" Color="#111827" />
+          <SolidColorBrush x:Key="InkSecondaryBrush" Color="#525E70" />
+          <SolidColorBrush x:Key="InkMutedBrush" Color="#8590A2" />
+
+          <SolidColorBrush x:Key="AccentBrush" Color="#0066CC" />
+          <SolidColorBrush x:Key="AccentHoverBrush" Color="#0055AD" />
+          <SolidColorBrush x:Key="AccentPressedBrush" Color="#004999" />
+          <SolidColorBrush x:Key="AccentTextBrush" Color="#0066CC" />
+          <SolidColorBrush x:Key="AccentSoftBrush" Color="#EDF5FD" />
+          <SolidColorBrush x:Key="AccentFgBrush" Color="#FFFFFF" />
+
+          <SolidColorBrush x:Key="DotOnBrush" Color="#16A34A" />
+          <SolidColorBrush x:Key="DotOffBrush" Color="#9CA6B5" />
+          <SolidColorBrush x:Key="DotWarnBrush" Color="#D97706" />
+          <SolidColorBrush x:Key="WarnSoftBrush" Color="#18D97706" />
+          <SolidColorBrush x:Key="DangerBrush" Color="#DC2626" />
+          <SolidColorBrush x:Key="DangerHoverBrush" Color="#B91C1C" />
+          <SolidColorBrush x:Key="DangerSoftBrush" Color="#14DC2626" />
+
+          <SolidColorBrush x:Key="SegActiveBgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="SegActiveBorderBrush" Color="#E2E6EE" />
+          <SolidColorBrush x:Key="SegActiveFgBrush" Color="#0066CC" />
+          <SolidColorBrush x:Key="MaskBgBrush" Color="#5C0F172A" />
+          <SolidColorBrush x:Key="PopBorderBrush" Color="#180F172A" />
+          <SolidColorBrush x:Key="TooltipBgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="TooltipFgBrush" Color="#111827" />
+          <SolidColorBrush x:Key="TooltipBorderBrush" Color="#D5DCE6" />
+          <SolidColorBrush x:Key="ToggleKnobBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="ToastBgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="ToastBorderBrush" Color="#570066CC" />
+          <SolidColorBrush x:Key="ToastWarningBorderBrush" Color="#66D97706" />
+          <SolidColorBrush x:Key="ToastErrorBorderBrush" Color="#61DC2626" />
+          <BoxShadows x:Key="ToastShadow">0 10 28 -4 #2E0F172A, 0 2 8 0 #180F172A</BoxShadows>
+          <BoxShadows x:Key="DrawerShadow">-8 0 24 -8 #1C0F172A</BoxShadows>
+
+          <SolidColorBrush x:Key="StepActiveBgBrush" Color="#0066CC" />
+          <SolidColorBrush x:Key="StepActiveFgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="StepDoneBgBrush" Color="#111827" />
+          <SolidColorBrush x:Key="StepDoneFgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="StepPendingBgBrush" Color="#E5E8EE" />
+          <SolidColorBrush x:Key="StepPendingFgBrush" Color="#8590A2" />
+        </ResourceDictionary>
+
+        <!-- Apple Pro Blue + Pure Neutral Graphite (Dark) + Mica Sidebar Translucent States -->
+        <ResourceDictionary x:Key="Dark">
+          <SolidColorBrush x:Key="RailBgBrush" Color="#141517" />
+          <SolidColorBrush x:Key="ClearRailBgBrush" Color="#00141517" />
+          <SolidColorBrush x:Key="RailHoverBgBrush" Color="#0FFFFFFF" />
+          <SolidColorBrush x:Key="RailPressedBgBrush" Color="#0AFFFFFF" />
+          <SolidColorBrush x:Key="RailSelectedBgBrush" Color="#12FFFFFF" />
+          <SolidColorBrush x:Key="RailSelectedHoverBgBrush" Color="#17FFFFFF" />
+          <SolidColorBrush x:Key="RailSelectedPressedBgBrush" Color="#0DFFFFFF" />
+
+          <SolidColorBrush x:Key="MainBgBrush" Color="#1A1B1E" />
+          <SolidColorBrush x:Key="ClearBgBrush" Color="#001A1B1E" />
+          <SolidColorBrush x:Key="SubtleBgBrush" Color="#222428" />
+          <SolidColorBrush x:Key="HoverBgBrush" Color="#292B31" />
+          <SolidColorBrush x:Key="PressedBgBrush" Color="#32353D" />
+          <SolidColorBrush x:Key="ActiveBgBrush" Color="#1C2A3B" />
+
+          <SolidColorBrush x:Key="LineBrush" Color="#2A2C32" />
+          <SolidColorBrush x:Key="LineStrongBrush" Color="#3A3D46" />
+
+          <SolidColorBrush x:Key="InkBrush" Color="#F3F4F6" />
+          <SolidColorBrush x:Key="InkSecondaryBrush" Color="#A1A7B3" />
+          <SolidColorBrush x:Key="InkMutedBrush" Color="#6F7684" />
+
+          <SolidColorBrush x:Key="AccentBrush" Color="#0A6CD6" />
+          <SolidColorBrush x:Key="AccentHoverBrush" Color="#187BE5" />
+          <SolidColorBrush x:Key="AccentPressedBrush" Color="#0759B3" />
+          <SolidColorBrush x:Key="AccentTextBrush" Color="#4B9EFF" />
+          <SolidColorBrush x:Key="AccentSoftBrush" Color="#1A2636" />
+          <SolidColorBrush x:Key="AccentFgBrush" Color="#FFFFFF" />
+
+          <SolidColorBrush x:Key="DotOnBrush" Color="#22C55E" />
+          <SolidColorBrush x:Key="DotOffBrush" Color="#5F6673" />
+          <SolidColorBrush x:Key="DotWarnBrush" Color="#F59E0B" />
+          <SolidColorBrush x:Key="WarnSoftBrush" Color="#24F59E0B" />
+          <SolidColorBrush x:Key="DangerBrush" Color="#EF4444" />
+          <SolidColorBrush x:Key="DangerHoverBrush" Color="#DC2626" />
+          <SolidColorBrush x:Key="DangerSoftBrush" Color="#22EF4444" />
+
+          <SolidColorBrush x:Key="SegActiveBgBrush" Color="#2E3138" />
+          <SolidColorBrush x:Key="SegActiveBorderBrush" Color="#40444F" />
+          <SolidColorBrush x:Key="SegActiveFgBrush" Color="#4B9EFF" />
+          <SolidColorBrush x:Key="MaskBgBrush" Color="#8F000000" />
+          <SolidColorBrush x:Key="PopBorderBrush" Color="#26FFFFFF" />
+          <SolidColorBrush x:Key="TooltipBgBrush" Color="#26282E" />
+          <SolidColorBrush x:Key="TooltipFgBrush" Color="#F3F4F6" />
+          <SolidColorBrush x:Key="TooltipBorderBrush" Color="#3C3F49" />
+          <SolidColorBrush x:Key="ToggleKnobBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="ToastBgBrush" Color="#252830" />
+          <SolidColorBrush x:Key="ToastBorderBrush" Color="#7A4B9EFF" />
+          <SolidColorBrush x:Key="ToastWarningBorderBrush" Color="#85F59E0B" />
+          <SolidColorBrush x:Key="ToastErrorBorderBrush" Color="#85EF4444" />
+          <BoxShadows x:Key="ToastShadow">0 14 34 -4 #CC000000, 0 4 12 0 #8F000000</BoxShadows>
+          <BoxShadows x:Key="DrawerShadow">-10 0 28 -8 #7A000000</BoxShadows>
+
+          <SolidColorBrush x:Key="StepActiveBgBrush" Color="#4B9EFF" />
+          <SolidColorBrush x:Key="StepActiveFgBrush" Color="#0F1115" />
+          <SolidColorBrush x:Key="StepDoneBgBrush" Color="#E5E7EB" />
+          <SolidColorBrush x:Key="StepDoneFgBrush" Color="#0F1115" />
+          <SolidColorBrush x:Key="StepPendingBgBrush" Color="#2A2C32" />
+          <SolidColorBrush x:Key="StepPendingFgBrush" Color="#6F7684" />
+        </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+    </ResourceDictionary>
+  </Styles.Resources>
+
+  <!-- Global Typography & Base Defaults -->
+  <Style Selector="Window">
+    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
+    <Setter Property="FontSize" Value="13.5" />
+    <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+
+  <Style Selector="TextBlock">
+    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+
+  <Style Selector="controls|BrandLogo">
+    <Setter Property="AccentBrush" Value="{DynamicResource AccentBrush}" />
+  </Style>
+
+  <!-- InfoTip Hover Styling -->
+  <Style Selector="Border.InfoTipBadge">
+    <Setter Property="TextElement.Foreground" Value="{DynamicResource InkMutedBrush}" />
+  </Style>
+  <Style Selector="Border.InfoTipBadge:pointerover">
+    <Setter Property="TextElement.Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+</Styles>

@@ -1,6 +1,7 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:controls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
              xmlns:loc="clr-namespace:Sandvisor.App.Localization"
              xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
              x:Class="Sandvisor.App.Views.InspectorView"
@@ -302,7 +303,7 @@
             <Panel Grid.Row="1">
               <!-- TAB 1: BEHAVIOR GRAPH -->
               <Panel IsVisible="{Binding IsTabGraph}">
-                <controls:BehaviorGraphCanvas x:Name="BehaviorGraphControl"
+                <appControls:BehaviorGraphCanvas x:Name="BehaviorGraphControl"
                                               IsVisible="{Binding IsTabGraph}"
                                               Graph="{Binding GraphModel}"
                                               SelectedNodeId="{Binding SelectedGraphNodeId}"
@@ -617,7 +618,7 @@
                                     <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto,Auto"
                                           ClipToBounds="True"
                                           VerticalAlignment="Stretch">
-                                      <controls:ProcessTreeGuideControl Grid.Column="0"
+                                      <appControls:ProcessTreeGuideControl Grid.Column="0"
                                                                         Depth="{Binding Depth}"
                                                                         IsLastSibling="{Binding IsLastSibling}"
                                                                         AncestorContinuesMask="{Binding AncestorContinuesMask}"

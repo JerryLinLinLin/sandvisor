@@ -4,6 +4,8 @@
              RequestedThemeVariant="Default">
   <Application.Styles>
     <SimpleTheme />
-    <StyleInclude Source="avares://Sandvisor.App/Styles/SandvisorTheme.axaml" />
+    <StyleInclude Source="avares://Sandvisor.UI/Themes/SandvisorTheme.axaml" />
+    <StyleInclude Source="avares://Sandvisor.App/Styles/OnboardingStyles.axaml" />
+    <StyleInclude Source="avares://Sandvisor.App/Styles/InspectorStyles.axaml" />
   </Application.Styles>
 </Application>

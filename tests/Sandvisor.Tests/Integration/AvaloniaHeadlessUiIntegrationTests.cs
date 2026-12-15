@@ -14,6 +14,7 @@ using Avalonia.Headless.XUnit;
 using Avalonia.Input;
 using Avalonia.Input.Raw;
 using Avalonia.Layout;
+using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -32,6 +33,7 @@ using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 using Sandvisor.GuestAgent.Services;
+using Sandvisor.UI.Controls;
 using Xunit;
 
 namespace Sandvisor.Tests.Integration;
@@ -12388,6 +12390,97 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         await bridgeRail.DisconnectSandboxAsync("sbx-live");
         Assert.Equal("sbx-live", disconnectedSandboxId);
         Assert.Equal(0, bridgeRail.GetTrackedWindowCount("sbx-live"));
+    }
+
+    [AvaloniaFact]
+    public async Task MainWindowMicaSidebarAndFluentNavIndicatorWorkAcrossThemes()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        SandvisorStateDocument seed = CreateSeedState("en-US");
+        seed = seed with
+        {
+            Settings = seed.Settings with
+            {
+                EnableAnimations = false,
+            },
+        };
+        var backend = new RecordingBackendClient(seed);
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await window.InitializeAsync();
+            PumpUi(window);
+
+            // 1. Window configures Windows 11 Mica backdrop with transparent background and RailBgBrush fallback.
+            Assert.Contains(WindowTransparencyLevel.Mica, window.TransparencyLevelHint);
+            Assert.Equal(Brushes.Transparent, window.Background);
+            Assert.NotNull(window.TransparencyBackgroundFallback);
+
+            // 2. Left sidebar rail enables grayscale text antialiasing and solid fallback when headless ActualTransparencyLevel == None.
+            Border sidebarRail = window
+                .GetVisualDescendants()
+                .OfType<Border>()
+                .Single(static b => b.Classes.Contains("MicaSidebarRail"));
+            Assert.Equal(TextRenderingMode.Antialias, TextOptions.GetTextRenderingMode(sidebarRail));
+            Assert.Equal(WindowTransparencyLevel.None, window.ActualTransparencyLevel);
+            SolidColorBrush lightRailBg = Assert.IsType<SolidColorBrush>(sidebarRail.Background);
+            Assert.Equal(Color.Parse("#F3F5F8"), lightRailBg.Color);
+
+            // 3. Fluent NavBtn renders left 3x16 PART_SelectionIndicator on active item with neutral translucent gray fill.
+            static Border FindNavIndicator(Button navBtn)
+            {
+                return navBtn
+                    .GetVisualDescendants()
+                    .OfType<Border>()
+                    .Single(static b => string.Equals(b.Name, "PART_SelectionIndicator", StringComparison.Ordinal));
+            }
+
+            List<Button> navButtons = sidebarRail
+                .GetVisualDescendants()
+                .OfType<Button>()
+                .Where(static b => b.Classes.Contains("NavBtn"))
+                .ToList();
+            Assert.True(navButtons.Count >= 7, $"Expected at least 7 sidebar NavBtn controls, found {navButtons.Count}.");
+
+            Button activeHome = Assert.Single(navButtons, static b => b.Classes.Contains("Active"));
+            Assert.Equal(35.0, activeHome.Height);
+            Assert.Equal(new CornerRadius(7), activeHome.CornerRadius);
+            Assert.Equal(1.0, FindNavIndicator(activeHome).Opacity);
+            Assert.All(
+                navButtons.Where(b => !ReferenceEquals(b, activeHome)),
+                btn => Assert.Equal(0.0, FindNavIndicator(btn).Opacity));
+
+            // 4. Switching navigation section moves the Fluent left pill indicator cleanly.
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+            Button activeSettings = Assert.Single(navButtons, static b => b.Classes.Contains("Active"));
+            Assert.NotSame(activeHome, activeSettings);
+            Assert.Equal(0.0, FindNavIndicator(activeHome).Opacity);
+            Assert.Equal(1.0, FindNavIndicator(activeSettings).Opacity);
+
+            // 5. Light and Dark theme switching updates Sandvisor.UI Mica rail tokens cleanly.
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+            SolidColorBrush lightSelectedBg = Assert.IsType<SolidColorBrush>(activeSettings.Background);
+            Assert.Equal(Color.Parse("#0C000000"), lightSelectedBg.Color);
+
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            SolidColorBrush darkSelectedBg = Assert.IsType<SolidColorBrush>(activeSettings.Background);
+            Assert.Equal(Color.Parse("#12FFFFFF"), darkSelectedBg.Color);
+            SolidColorBrush darkRailBg = Assert.IsType<SolidColorBrush>(sidebarRail.Background);
+            Assert.Equal(Color.Parse("#141517"), darkRailBg.Color);
+        }
+        finally
+        {
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
     }
 
     [Fact]

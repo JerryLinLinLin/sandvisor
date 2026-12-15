@@ -1,0 +1,14 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <!-- Modular Sandvisor Design System Theme Entry Point -->
+  <StyleInclude Source="avares://Sandvisor.UI/Themes/Tokens.axaml" />
+  <StyleInclude Source="avares://Sandvisor.UI/Themes/Controls/Buttons.axaml" />
+  <StyleInclude Source="avares://Sandvisor.UI/Themes/Controls/Navigation.axaml" />
+  <StyleInclude Source="avares://Sandvisor.UI/Themes/Controls/Inputs.axaml" />
+  <StyleInclude Source="avares://Sandvisor.UI/Themes/Controls/TogglesAndChecks.axaml" />
+  <StyleInclude Source="avares://Sandvisor.UI/Themes/Controls/SlidersAndProgress.axaml" />
+  <StyleInclude Source="avares://Sandvisor.UI/Themes/Controls/TabsAndSegments.axaml" />
+  <StyleInclude Source="avares://Sandvisor.UI/Themes/Controls/ListsAndCards.axaml" />
+  <StyleInclude Source="avares://Sandvisor.UI/Themes/Controls/Overlays.axaml" />
+  <StyleInclude Source="avares://Sandvisor.UI/Themes/Motion.axaml" />
+</Styles>
