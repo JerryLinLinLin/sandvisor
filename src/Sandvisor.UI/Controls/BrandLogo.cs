@@ -2,7 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
 
-namespace Sandvisor.App.Controls;
+namespace Sandvisor.UI.Controls;
 
 /// <summary>
 /// Renders the locked Sandvisor "Split Cube" brand mark (48x48 coordinate space,

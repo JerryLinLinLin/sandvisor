@@ -1,0 +1,88 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+  <!-- First-Run Onboarding Solid Numbered Step Circles (1 — 2 — 3) -->
+  <Style Selector="Border.StepCircle">
+    <Setter Property="Width" Value="28" />
+    <Setter Property="Height" Value="28" />
+    <Setter Property="CornerRadius" Value="14" />
+    <Setter Property="Background" Value="{DynamicResource StepPendingBgBrush}" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+  <Style Selector="Border.StepCircle TextBlock">
+    <Setter Property="FontSize" Value="13" />
+    <Setter Property="FontWeight" Value="Bold" />
+    <Setter Property="Foreground" Value="{DynamicResource StepPendingFgBrush}" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+  <Style Selector="Border.StepCircle.Done">
+    <Setter Property="Background" Value="{DynamicResource StepDoneBgBrush}" />
+  </Style>
+  <Style Selector="Border.StepCircle.Done TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource StepDoneFgBrush}" />
+  </Style>
+  <Style Selector="Border.StepCircle.Active">
+    <Setter Property="Background" Value="{DynamicResource StepActiveBgBrush}" />
+  </Style>
+  <Style Selector="Border.StepCircle.Active TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource StepActiveFgBrush}" />
+  </Style>
+
+  <Style Selector="Border.StepConnector">
+    <Setter Property="Width" Value="44" />
+    <Setter Property="Height" Value="2" />
+    <Setter Property="CornerRadius" Value="1" />
+    <Setter Property="Margin" Value="8,0" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="Background" Value="{DynamicResource LineStrongBrush}" />
+  </Style>
+  <Style Selector="Border.StepConnector.Done">
+    <Setter Property="Background" Value="{DynamicResource StepDoneBgBrush}" />
+  </Style>
+
+  <Style Selector="Border.IsoDropBox">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="CornerRadius" Value="12" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Border.IsoDropBox:pointerover">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+  </Style>
+  <Style Selector="Border.IsoDropBox.DragOver">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+  </Style>
+  <Style Selector="Border.IsoDropBox Rectangle.DropDashOutline">
+    <Setter Property="Stroke" Value="{DynamicResource LineStrongBrush}" />
+  </Style>
+  <Style Selector="Border.IsoDropBox:pointerover Rectangle.DropDashOutline">
+    <Setter Property="Stroke" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Border.IsoDropBox.DragOver Rectangle.DropDashOutline">
+    <Setter Property="Stroke" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+
+  <Style Selector="Border.EditionRowHost">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="0,0,0,1" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Padding" Value="10,11" />
+  </Style>
+  <Style Selector="Border.EditionRowHost.Selectable">
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Border.EditionRowHost.Selectable:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+  </Style>
+  <Style Selector="Border.EditionRowHost.Selected">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+  </Style>
+  <Style Selector="Border.EditionRowHost.Selected:pointerover">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+  </Style>
+  <Style Selector="Border.EditionRowHost.Disabled Grid.EditionContent">
+    <Setter Property="Opacity" Value="0.48" />
+  </Style>
+</Styles>

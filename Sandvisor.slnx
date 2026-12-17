@@ -6,6 +6,7 @@
     <Project Path="src/Sandvisor.Cli/Sandvisor.Cli.csproj" />
     <Project Path="src/Sandvisor.Setup/Sandvisor.Setup.csproj" />
     <Project Path="src/Sandvisor.ShellExt/Sandvisor.ShellExt.csproj" />
+    <Project Path="src/Sandvisor.UI/Sandvisor.UI.csproj" />
     <Project Path="src/Sandvisor.App/Sandvisor.App.csproj" />
   </Folder>
   <Folder Name="/tests/">

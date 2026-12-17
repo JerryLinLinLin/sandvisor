@@ -1,0 +1,267 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+  <!-- Inspector Sortable Table Column Header Button -->
+  <Style Selector="Button.SortHeaderBtn">
+    <Setter Property="Height" Value="30" />
+    <Setter Property="Padding" Value="0,0" />
+    <Setter Property="CornerRadius" Value="5" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Left" />
+  </Style>
+  <Style Selector="Button.SortHeaderBtn:pointerover">
+    <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.SortHeaderBtn:pointerover TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.SortHeaderBtn.Active">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Button.SortHeaderBtn.Active TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Button.SortHeaderBtn TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+
+  <!-- Inspector Graph Filter Chips (Restrained Neutral / Accent Only) -->
+  <Style Selector="Button.FilterChip">
+    <Setter Property="Height" Value="27" />
+    <Setter Property="Padding" Value="10,0" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="Medium" />
+  </Style>
+  <Style Selector="Button.FilterChip:pointerover">
+    <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.FilterChip.Active">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.FilterChip.Active TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.FilterChip TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+  </Style>
+
+  <!-- Inspector Flat Table Row -->
+  <Style Selector="Border.InspectorRow">
+    <Setter Property="MinHeight" Value="38" />
+    <Setter Property="Padding" Value="10,7" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="0,0,0,1" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Border.InspectorRow:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+  </Style>
+  <Style Selector="Border.InspectorRow.Selected">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+  </Style>
+  <Style Selector="Border.InspectorRow.Selected:pointerover">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+  </Style>
+
+  <!-- Inspector Column Resize Handle (Subtle Hairline, Highlights on Hover/Drag) -->
+  <Style Selector="Thumb.ColResizeHandle">
+    <Setter Property="Width" Value="9" />
+    <Setter Property="HorizontalAlignment" Value="Right" />
+    <Setter Property="VerticalAlignment" Value="Stretch" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Cursor" Value="SizeWestEast" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Border Background="Transparent">
+          <Border x:Name="PART_GripLine"
+                  Width="1"
+                  Height="16"
+                  HorizontalAlignment="Center"
+                  VerticalAlignment="Center"
+                  CornerRadius="1"
+                  Background="{DynamicResource LineBrush}" />
+        </Border>
+      </ControlTemplate>
+    </Setter>
+  </Style>
+  <Style Selector="Thumb.ColResizeHandle:pointerover /template/ Border#PART_GripLine">
+    <Setter Property="Width" Value="2" />
+    <Setter Property="Height" Value="20" />
+    <Setter Property="Background" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Thumb.ColResizeHandle:pressed /template/ Border#PART_GripLine">
+    <Setter Property="Width" Value="2" />
+    <Setter Property="Height" Value="22" />
+    <Setter Property="Background" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+
+  <!-- Inspector Process Tree Expand/Collapse Chevron & Badges -->
+  <Style Selector="Button.TreeToggleBtn">
+    <Setter Property="Width" Value="18" />
+    <Setter Property="Height" Value="18" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="CornerRadius" Value="4" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+  </Style>
+  <Style Selector="Button.TreeToggleBtn:pointerover">
+    <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+
+  <Style Selector="Border.TreeCountBadge">
+    <Setter Property="Padding" Value="5,1" />
+    <Setter Property="CornerRadius" Value="4" />
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+  </Style>
+
+  <Style Selector="Border.ProvenanceBadge">
+    <Setter Property="Padding" Value="6,1.5" />
+    <Setter Property="CornerRadius" Value="4" />
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderThickness" Value="0" />
+  </Style>
+  <Style Selector="Border.ProvenanceBadge TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+  </Style>
+  <Style Selector="Border.ProvenanceBadge.Danger">
+    <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}" />
+  </Style>
+  <Style Selector="Border.ProvenanceBadge.Danger TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+  <Style Selector="Border.ProvenanceBadge.Warn">
+    <Setter Property="Background" Value="{DynamicResource WarnSoftBrush}" />
+  </Style>
+  <Style Selector="Border.ProvenanceBadge.Warn TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+  <Style Selector="Border.ProvenanceBadge.Info">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+  </Style>
+  <Style Selector="Border.ProvenanceBadge.Info TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+
+  <!-- Inspector Column Header Filter Funnel Button -->
+  <Style Selector="Button.ColFilterBtn">
+    <Setter Property="Width" Value="22" />
+    <Setter Property="Height" Value="22" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="CornerRadius" Value="5" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+    <Setter Property="Opacity" Value="0.52" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+  <Style Selector="Button.ColFilterBtn:pointerover">
+    <Setter Property="Opacity" Value="1.0" />
+    <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.ColFilterBtn.Active">
+    <Setter Property="Opacity" Value="1.0" />
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+
+  <!-- Active Filter Count Pill & Filter Chips Bar -->
+  <Style Selector="Border.FilterCountBadge">
+    <Setter Property="MinWidth" Value="17" />
+    <Setter Property="Height" Value="17" />
+    <Setter Property="Padding" Value="5,0" />
+    <Setter Property="CornerRadius" Value="8.5" />
+    <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+  <Style Selector="Border.FilterCountBadge TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}" />
+    <Setter Property="FontSize" Value="11" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+
+  <Style Selector="Border.ActiveFilterChip">
+    <Setter Property="Height" Value="24" />
+    <Setter Property="Padding" Value="8,0,4,0" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+  </Style>
+
+  <Style Selector="Button.FilterLogicPill">
+    <Setter Property="Height" Value="22" />
+    <Setter Property="Padding" Value="6,0" />
+    <Setter Property="CornerRadius" Value="5" />
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="FontSize" Value="11" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.FilterLogicPill:pointerover">
+    <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+
+  <Style Selector="Button.FilterChipRemoveBtn">
+    <Setter Property="Width" Value="16" />
+    <Setter Property="Height" Value="16" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="CornerRadius" Value="4" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+  </Style>
+  <Style Selector="Button.FilterChipRemoveBtn:pointerover">
+    <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+
+  <Style Selector="Button.PresetChipBtn">
+    <Setter Property="Height" Value="26" />
+    <Setter Property="Padding" Value="8,0" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="Medium" />
+  </Style>
+  <Style Selector="Button.PresetChipBtn:pointerover">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Button.PresetChipBtn:pointerover TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+</Styles>

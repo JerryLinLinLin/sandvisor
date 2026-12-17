@@ -710,5 +710,16 @@
   "Agent.InspectorBanner": "ゲストエージェントが切断されたため、リアルタイム記録が一時停止しています。過去に記録された履歴は引き続き閲覧できます。",
   "Agent.InspectorOpenSandbox": "サンドボックスを開く",
   "Sandboxes.AdminViewTooltip": "すべてのユーザーのサンドボックスを表示（管理者の承認が必要）",
-  "Common.ElevationCancelled": "管理者の承認がキャンセルされました。変更は適用されませんでした。"
+  "Common.ElevationCancelled": "管理者の承認がキャンセルされました。変更は適用されませんでした。",
+  "Settings.SidebarMicaLabel": "サイドバーの Mica 効果",
+  "Settings.SidebarMicaSub": "左側のナビゲーションバーに Windows 11 の半透明 Mica 背景を適用します",
+  "Tip.HomeClipboard": "お使いの PC とこのサンドボックス間のクリップボード共有を制御します。",
+  "StatusPopover.QuickLaunchLabel": "クイック起動",
+  "StatusPopover.ServiceLabel": "サービス",
+  "StatusPopover.ViewActivity": "アクティビティを表示",
+  "StatusPopover.ViewDetails": "詳細を表示",
+  "StatusPopover.ConnectedRunningFormat": "接続済み（{0} 件実行中）",
+  "StatusPopover.Unavailable": "利用不可",
+  "StatusPopover.Paused": "一時停止中",
+  "StatusPopover.Ready": "準備完了"
 }

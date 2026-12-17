@@ -1,6 +1,7 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:controls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
              xmlns:conv="clr-namespace:Sandvisor.App.Converters"
              xmlns:loc="clr-namespace:Sandvisor.App.Localization"
              xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
@@ -136,7 +137,7 @@
           <StackPanel IsVisible="{Binding IsStep2}" Spacing="0">
             <TextBlock Classes="WizLabel"
                        Text="{Binding WizardNetworkAccessLabel, Source={x:Static loc:Loc.Instance}}" />
-            <controls:NetworkConfigEditor x:Name="WizardNetworkEditor"
+            <appControls:NetworkConfigEditor x:Name="WizardNetworkEditor"
                                           DataContext="{Binding NetworkEditor}"
                                           Margin="0,0,0,14" />
 

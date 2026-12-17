@@ -9,11 +9,15 @@ description: |
 
 # Sandvisor UI & Interaction Design Standards
 
-## 1. Visual Identity & Theme Tokens
+## 1. Visual Identity, Design System Module & Theme Tokens
 
-- **Palette**: Apple Pro Blue paired with quiet neutral surfaces — never muddy navy tints in Dark mode.
-  - **Light**: `#FFFFFF` main canvas, `#F3F5F8` sidebar rail, `#F6F7FA` subtle wells, `#E5E8EE` / `#CFD5E0` hairlines, `#111827` primary ink, `#0066CC` accent.
-  - **Dark**: `#1A1B1E` pure graphite main canvas, `#141517` rail, `#222428` subtle wells, `#2A2C32` / `#3A3D46` hairlines, `#F3F4F6` primary ink, `#0A6CD6` button fill / `#4B9EFF` text & icon accent.
+- **Design System Architecture (`src/Sandvisor.UI`)**: Generic theme tokens, base controls (`BrandLogo`, `SvgIcon`, `InfoTip`, `EffectiveVisibilityAnimation`), per-control styles (`Themes/Controls/*.axaml`), and GPU motion rules (`Themes/Motion.axaml`) live in the standalone Native-AOT-compatible `src/Sandvisor.UI` library loaded via `avares://Sandvisor.UI/Themes/SandvisorTheme.axaml`. Domain-specific styles (`OnboardingStyles.axaml`, `InspectorStyles.axaml`) live in `src/Sandvisor.App/Styles/`.
+- **Palette & Mica Sidebar**: Apple Pro Blue paired with quiet neutral surfaces — never muddy navy tints in Dark mode.
+  - **Window & Sidebar Backdrop**: `MainWindow` enables Windows 11 Mica (`TransparencyLevelHint="Mica"`, `Background="Transparent"`, `TransparencyBackgroundFallback="{DynamicResource RailBgBrush}"`, controlled live via Settings `Sidebar Mica effect`, default ON) strictly on the left sidebar rail (`Classes="CollapsibleRail MicaSidebarRail"`, `TextOptions.TextRenderingMode="Antialias"` to eliminate ClearType subpixel fringing on transparent Mica, with `Window[ActualTransparencyLevel=None]` theme-reactive solid fallback). The right main stage and top bar stay crisp opaque `MainBgBrush` with a straight vertical hairline divider.
+  - **Pure Navigation Sidebar & Fluent NavBtn**: The left rail holds strictly navigation items (`Home`..`Activity` + hairline + `Settings`). `Button.NavBtn` preserves `35px` height, `10,0` padding, and `7px` corner radius, rendering a `3×16px` rounded left accent pill (`PART_SelectionIndicator`), subtle translucent neutral gray fill (`RailSelectedBgBrush`), and primary neutral ink (`InkBrush`).
+  - **Unified Compact Control Scale**: Shared `SegTrack`/`SegBtn` (`29px` track, `23px` buttons, non-bold `FontWeight="Normal"` for both inactive and `.Active`), `TextBox.Field` (`29px`), `ComboBox.SelectField` (`29px`), and `ToggleButton.FlatToggle` (`32×18`) are reused consistently across Home, Sandboxes, Settings, Activity, and Inspector.
+  - **Light**: `#FFFFFF` main canvas, `#F3F5F8` sidebar Mica fallback, `#F6F7FA` subtle wells, `#E5E8EE` / `#CFD5E0` hairlines, `#111827` primary ink, `#0066CC` accent.
+  - **Dark**: `#1A1B1E` pure graphite main canvas, `#141517` sidebar Mica fallback, `#222428` subtle wells, `#2A2C32` / `#3A3D46` hairlines, `#F3F4F6` primary ink, `#0A6CD6` button fill / `#4B9EFF` text & icon accent.
 - **Flat Neutral Discipline**: Zero gradients, zero gratuitous drop shadows, zero heavy pill capsules. Use elevation (`BoxShadow`) only on genuinely floating surfaces (`ToastCard` notifications and modal dialogs).
 - **Typography**: `Inter, Microsoft YaHei UI, Segoe UI` (`AppFontFamily`); `Cascadia Mono, Consolas` (`MonoFontFamily`) strictly for timestamps, ports, and CIDR/IP metadata.
 
@@ -64,10 +68,11 @@ Design every view like a responsive desktop/web workspace covering compact (`820
   - `StatusDot` (`7px`) + `StatusPulseRing` breathing halo for ongoing background or live states (`Editing`, `Building`, `Saving state`, active sidebar status).
   - Slim rotating `Arc` spinner (`13px`/`15px`) inline when an action is actively executing.
 - **Destructive / Exiting Row States** (`Stopping`, `Cleaning`, `Deleting`): Dim the row (`Classes.Dimmed`, `Opacity="0.54"`), show an inline spinner + label, and disable conflicting action buttons.
-- **Bottom-Left Sidebar Status**:
-  - Anchored strictly **above `Settings`**.
-  - **Single line only** (`7px` dot [pulsing when busy] + concise main label). **No second subtitle line and no tinted blue/green background fill**; place extra context in the hover tooltip.
-  - **Clickable only when a jump target exists; non-interactive static display when idle**: Render `Button.SidebarStatusBtn` (`Cursor="Hand"` + subtle hover + jump command) only when an active operation is running or no base image is installed; render a non-interactive `<Border>` (`Classes="SidebarStatusStatic"`, default arrow cursor, zero hover fill, keeps tooltip) when idle ready, disabled, or offline.
+- **Adaptive Top-Bar Status Icon & Dropdown Popover (Proposal C)**:
+  - Positioned in the `48px` top bar immediately left of the theme toggle, keeping the left Mica sidebar strictly pure navigation.
+  - **Silent icon-only when idle**: Renders a `30×30` outline `Activity` `IconBtn` with a `6px` corner status dot badge (`DotOnBrush` when quick launch is ready, `DotOffBrush` when disabled).
+  - **Auto-expanding compact pill when busy, warning, or offline**: Unfolds a compact clickable pill (`Button.TopBarStatusPill`) with inline spinner (`Busy`), amber `AlertTriangle` (`Warn`), or red `Unplug` (`Danger`) plus concise status label.
+  - **Dropdown Popover (`TopBarStatusPopoverOverlay`)**: Clicking opens a floating card (`StatusPopoverCard`, `Width="292"`) showing Quick launch and Service status rows, conditional active task progress bar / warning details with a direct jump link, and a bottom `View activity ›` button navigating straight to Activity. Closes on outside click, `Escape`, or navigation.
 - **Rounded `CheckBox` & Rounded Tray Context Menu**:
   - Global `CheckBox` (and `CheckBox.FlatCheck`) uses a custom `16×16` rounded box (`CornerRadius="4.5"`, `1.25px` hairline border, Apple Pro Blue fill and rounded checkmark path on `:checked`, zero square `SimpleTheme` chrome).
   - System tray right-click menu (`TrayMenuWindow`) renders a borderless transparent window containing a floating rounded card (`CornerRadius="10"`, `ToastBgBrush`, `LineStrongBrush` `1px` border, `ToastShadow`) with `Button.TrayMenuItem` rows (`CornerRadius="6"`, `Danger` hover accent for Exit).
@@ -78,6 +83,6 @@ Design every view like a responsive desktop/web workspace covering compact (`820
 ## 7. Avalonia Implementation Guardrails
 
 - **Rounded corners inside bordered cards**: Avalonia `Border.ClipToBounds="True"` clips to the rectangular bounding box, not the `CornerRadius` curve. Always set matching inner `CornerRadius` (e.g., `11,0,0,11` and `0,11,11,0` inside a `12px` / `1px`-bordered parent) so child backgrounds never paint over rounded outer corners.
-- **No dark `:pressed` flash**: Keep custom `ControlTemplate` button resets in `SandvisorTheme.axaml` overriding `SimpleTheme` defaults.
+- **No dark `:pressed` flash**: Keep custom `ControlTemplate` button resets in `src/Sandvisor.UI/Themes/Controls/Buttons.axaml` overriding `SimpleTheme` defaults.
 - **Zero dropdown flicker on 4s polling**: Reconcile `ObservableCollection`s in place instead of calling `Clear()` + re-adding items.
 - **Visual proof before shipping**: Capture rendered frames via `SANDVISOR_CAPTURE_SCREENSHOTS` in both Light and Dark themes (and across default `1160×700` + maximized `1920×1080` viewports when changing layout), then visually inspect every PNG with the `Read` tool.

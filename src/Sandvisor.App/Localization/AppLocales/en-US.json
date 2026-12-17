@@ -710,5 +710,16 @@
   "Agent.InspectorBanner": "Guest agent disconnected — live behavior capture is paused. Previously recorded history remains viewable.",
   "Agent.InspectorOpenSandbox": "Open Sandbox",
   "Sandboxes.AdminViewTooltip": "View sandboxes from all users (requires administrator approval)",
-  "Common.ElevationCancelled": "Administrator approval was canceled. No changes were made."
+  "Common.ElevationCancelled": "Administrator approval was canceled. No changes were made.",
+  "Settings.SidebarMicaLabel": "Sidebar Mica effect",
+  "Settings.SidebarMicaSub": "Apply Windows 11 translucent Mica backdrop to the navigation sidebar",
+  "Tip.HomeClipboard": "Control clipboard sharing between your PC and this sandbox.",
+  "StatusPopover.QuickLaunchLabel": "Quick launch",
+  "StatusPopover.ServiceLabel": "Service",
+  "StatusPopover.ViewActivity": "View activity",
+  "StatusPopover.ViewDetails": "View details",
+  "StatusPopover.ConnectedRunningFormat": "Connected ({0} running)",
+  "StatusPopover.Unavailable": "Unavailable",
+  "StatusPopover.Paused": "Paused",
+  "StatusPopover.Ready": "Ready"
 }

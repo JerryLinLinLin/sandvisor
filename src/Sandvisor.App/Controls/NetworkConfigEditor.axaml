@@ -1,6 +1,7 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:controls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
              xmlns:loc="clr-namespace:Sandvisor.App.Localization"
              xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
              x:Class="Sandvisor.App.Controls.NetworkConfigEditor"
@@ -302,7 +303,7 @@
                       <Run Text="{Binding RemotePorts}" />
                     </TextBlock>
                     <Button Classes="IconBtn Danger"
-                            Command="{Binding $parent[controls:NetworkConfigEditor].((vm:NetworkConfigEditorViewModel)DataContext).RemoveWhitelistRuleCommand}"
+                            Command="{Binding $parent[appControls:NetworkConfigEditor].((vm:NetworkConfigEditorViewModel)DataContext).RemoveWhitelistRuleCommand}"
                             CommandParameter="{Binding}"
                             ToolTip.Tip="{Binding NetworkRemoveRuleTooltip, Source={x:Static loc:Loc.Instance}}">
                       <controls:SvgIcon Kind="Close" IconSize="14" />
@@ -372,8 +373,8 @@
                                  VerticalAlignment="Center" />
                       <Button Grid.Column="1"
                               Classes="IconBtn Danger"
-                              IsEnabled="{Binding $parent[controls:NetworkConfigEditor].((vm:NetworkConfigEditorViewModel)DataContext).CanEditPortForwarding}"
-                              Command="{Binding $parent[controls:NetworkConfigEditor].((vm:NetworkConfigEditorViewModel)DataContext).RemovePortMappingCommand}"
+                              IsEnabled="{Binding $parent[appControls:NetworkConfigEditor].((vm:NetworkConfigEditorViewModel)DataContext).CanEditPortForwarding}"
+                              Command="{Binding $parent[appControls:NetworkConfigEditor].((vm:NetworkConfigEditorViewModel)DataContext).RemovePortMappingCommand}"
                               CommandParameter="{Binding}"
                               ToolTip.Tip="{Binding NetworkRemovePortTooltip, Source={x:Static loc:Loc.Instance}}">
                         <controls:SvgIcon Kind="Close" IconSize="14" />

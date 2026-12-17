@@ -1,0 +1,56 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+  <!-- Styled ToolTip (Theme-aware: crisp light card in Light mode, graphite card in Dark mode) -->
+  <Style Selector="ToolTip">
+    <Setter Property="Background" Value="{DynamicResource TooltipBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource TooltipFgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource TooltipBorderBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="7" />
+    <Setter Property="Padding" Value="10,6" />
+    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
+    <Setter Property="FontSize" Value="12" />
+  </Style>
+  <Style Selector="ToolTip TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource TooltipFgBrush}" />
+  </Style>
+
+  <!-- Elevated High-Contrast Toast Notification Cards -->
+  <Style Selector="Border.ToastCard">
+    <Setter Property="Width" Value="316" />
+    <Setter Property="Padding" Value="14,12" />
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Background" Value="{DynamicResource ToastBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource ToastBorderBrush}" />
+    <Setter Property="BorderThickness" Value="1.25" />
+    <Setter Property="BoxShadow" Value="{DynamicResource ToastShadow}" />
+  </Style>
+  <Style Selector="Border.ToastCard.Info">
+    <Setter Property="BorderBrush" Value="{DynamicResource ToastBorderBrush}" />
+  </Style>
+  <Style Selector="Border.ToastCard.Warning">
+    <Setter Property="BorderBrush" Value="{DynamicResource ToastWarningBorderBrush}" />
+  </Style>
+  <Style Selector="Border.ToastCard.Error">
+    <Setter Property="BorderBrush" Value="{DynamicResource ToastErrorBorderBrush}" />
+  </Style>
+
+  <!-- Top-Bar Status Dropdown Popover Card -->
+  <Style Selector="Border.StatusPopoverCard">
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Background" Value="{DynamicResource ToastBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="BoxShadow" Value="{DynamicResource ToastShadow}" />
+  </Style>
+  <Style Selector="Border.StatusPopoverNotice">
+    <Setter Property="Background" Value="{DynamicResource WarnSoftBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource ToastWarningBorderBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+  </Style>
+  <Style Selector="Border.StatusPopoverNotice.Offline">
+    <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource ToastErrorBorderBrush}" />
+  </Style>
+</Styles>

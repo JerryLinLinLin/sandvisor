@@ -14,6 +14,7 @@ using Avalonia.Headless.XUnit;
 using Avalonia.Input;
 using Avalonia.Input.Raw;
 using Avalonia.Layout;
+using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -32,6 +33,7 @@ using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 using Sandvisor.GuestAgent.Services;
+using Sandvisor.UI.Controls;
 using Xunit;
 
 namespace Sandvisor.Tests.Integration;
@@ -3319,18 +3321,20 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(editingRow.CanSeal);
             Assert.False(editingRow.CanClone);
 
-            // 4. Pure single-line transparent Sidebar status reflects active operation and jumps to Templates.
+            // 4. Adaptive top-bar status pill reflects active operation and jumps to Templates.
             Assert.True(viewModel.IsSidebarStatusBusy);
+            Assert.True(viewModel.IsTopBarStatusBusyPill);
             Assert.Equal(Loc.Instance.SidebarBusyEditingTemplate, viewModel.StandbyStatusText);
-            Button? sidebarStatusButton = window.FindControl<Button>("SidebarStatusButton");
-            Assert.NotNull(sidebarStatusButton);
-            List<TextBlock> visibleSidebarTextBlocks = sidebarStatusButton
+            Button? topBarBusyButton = window.FindControl<Button>("TopBarStatusBusyButton");
+            Assert.NotNull(topBarBusyButton);
+            Assert.True(topBarBusyButton.IsVisible);
+            List<TextBlock> visibleTopBarTextBlocks = topBarBusyButton
                 .GetVisualDescendants()
                 .OfType<TextBlock>()
                 .Where(tb => tb.IsVisible)
                 .ToList();
-            Assert.Single(visibleSidebarTextBlocks);
-            Assert.Equal(Loc.Instance.SidebarBusyEditingTemplate, visibleSidebarTextBlocks[0].Text);
+            Assert.Single(visibleTopBarTextBlocks);
+            Assert.Equal(Loc.Instance.SidebarBusyEditingTemplate, visibleTopBarTextBlocks[0].Text);
 
             viewModel.JumpToActiveSidebarOperationCommand.Execute(null);
             Assert.Equal(NavigationSection.Templates, viewModel.CurrentSection);
@@ -3883,34 +3887,39 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             await viewModel.RefreshStateAsync();
             PumpUi(window);
 
-            // 1. Sidebar HasSidebarJumpTarget: false when idle ready, disabled, or offline; true when busy or missing base image.
-            Button? sidebarBtn = window.FindControl<Button>("SidebarStatusButton");
-            Border? sidebarStatic = window.FindControl<Border>("SidebarStatusStatic");
-            Assert.NotNull(sidebarBtn);
-            Assert.NotNull(sidebarStatic);
+            // 1. Adaptive top-bar status trigger: icon-only when idle ready; offline pill when disconnected; busy pill when active.
+            Button? topBarIconBtn = window.FindControl<Button>("TopBarStatusIconButton");
+            Button? topBarBusyBtn = window.FindControl<Button>("TopBarStatusBusyButton");
+            Button? topBarOfflineBtn = window.FindControl<Button>("TopBarStatusOfflineButton");
+            Assert.NotNull(topBarIconBtn);
+            Assert.NotNull(topBarBusyBtn);
+            Assert.NotNull(topBarOfflineBtn);
 
             Assert.False(viewModel.HasSidebarJumpTarget);
             Assert.True(viewModel.HasNoSidebarJumpTarget);
-            Assert.False(sidebarBtn.IsVisible);
-            Assert.True(sidebarStatic.IsVisible);
+            Assert.True(topBarIconBtn.IsVisible);
+            Assert.False(topBarBusyBtn.IsVisible);
+            Assert.False(topBarOfflineBtn.IsVisible);
 
-            // Offline -> still non-interactive static display.
+            // Offline -> expands offline pill while HasSidebarJumpTarget remains false.
             backend.IsServiceConnected = false;
             PumpUi(window);
             Assert.False(viewModel.HasSidebarJumpTarget);
-            Assert.True(sidebarStatic.IsVisible);
+            Assert.False(topBarIconBtn.IsVisible);
+            Assert.True(topBarOfflineBtn.IsVisible);
             backend.IsServiceConnected = true;
             PumpUi(window);
 
-            // Active operation -> clickable jump target becomes visible.
+            // Active operation -> expands busy pill with clickable jump target inside popover.
             viewModel.Sandboxes.SetSandboxBusy(ReviewSandboxId, SandboxBusyAction.Starting);
             PumpUi(window);
             Assert.True(viewModel.HasSidebarJumpTarget);
-            Assert.True(sidebarBtn.IsVisible);
-            Assert.False(sidebarStatic.IsVisible);
+            Assert.True(topBarBusyBtn.IsVisible);
+            Assert.False(topBarIconBtn.IsVisible);
             viewModel.Sandboxes.SetSandboxBusy(ReviewSandboxId, SandboxBusyAction.None);
             PumpUi(window);
             Assert.False(viewModel.HasSidebarJumpTarget);
+            Assert.True(topBarIconBtn.IsVisible);
 
             // 2. Toast default position = bottom-right + live 4-corner updates + persistence.
             Assert.Equal("bottom-right", viewModel.Settings.SelectedToastPosition);
@@ -8843,15 +8852,16 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             viewModel.NavigateHomeCommand.Execute(null);
             PumpUi(window);
 
-            // Sidebar bottom status displays warning dot + clickable jump target to Base Images.
+            // Adaptive top-bar status displays amber warning pill + jump target to Base Images.
             Assert.True(viewModel.IsStandbyDotWarn);
+            Assert.True(viewModel.IsTopBarStatusWarnPill);
             Assert.True(viewModel.HasSidebarJumpTarget);
             Assert.False(viewModel.HasNoSidebarJumpTarget);
             Assert.Equal(Loc.Instance.StandbyBaseImageOutdated, viewModel.StandbyStatusText);
 
-            Button? sidebarStatusButton = window.FindControl<Button>("SidebarStatusButton");
-            Assert.NotNull(sidebarStatusButton);
-            Assert.True(sidebarStatusButton.IsEffectivelyVisible);
+            Button? topBarWarnButton = window.FindControl<Button>("TopBarStatusWarnButton");
+            Assert.NotNull(topBarWarnButton);
+            Assert.True(topBarWarnButton.IsEffectivelyVisible);
 
             viewModel.JumpToActiveSidebarOperationCommand.Execute(null);
             PumpUi(window);
@@ -9145,22 +9155,20 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             viewModel.Notifications.Clear();
             PumpUi(window);
 
-            // 2. Sidebar bottom status displays pulsing blue "Creating template…" and jumps directly to Templates.
+            // 2. Adaptive top-bar status displays busy spinner pill "Creating template…" and jumps directly to Templates.
             Assert.True(viewModel.IsSidebarStatusBusy);
+            Assert.True(viewModel.IsTopBarStatusBusyPill);
             Assert.True(viewModel.IsStandbyDotBlue);
             Assert.False(viewModel.IsStandbyDotWarn);
             Assert.True(viewModel.HasSidebarJumpTarget);
             Assert.Equal("Creating template…", viewModel.StandbyStatusText);
 
-            Button? sidebarStatusButton = window.FindControl<Button>("SidebarStatusButton");
-            Assert.NotNull(sidebarStatusButton);
-            Assert.True(sidebarStatusButton.IsEffectivelyVisible);
+            Button? topBarBusyButton = window.FindControl<Button>("TopBarStatusBusyButton");
+            Assert.NotNull(topBarBusyButton);
+            Assert.True(topBarBusyButton.IsEffectivelyVisible);
             Assert.Contains(
-                sidebarStatusButton.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>(),
-                static e => e.IsEffectivelyVisible && e.Classes.Contains("StatusPulseRing"));
-            Assert.Contains(
-                sidebarStatusButton.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>(),
-                static e => e.IsEffectivelyVisible && e.Classes.Contains("StatusDot") && e.Classes.Contains("Blue"));
+                topBarBusyButton.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Arc>(),
+                static a => a.IsEffectivelyVisible && a.Classes.Contains("OnboardingSpinner"));
 
             // Live language switch updates TemplateBuildProgressTitle, step checklist, and sidebar status cleanly.
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
@@ -9515,12 +9523,12 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal(Loc.Instance.StandbyTemplatesOutdated, viewModel.StandbyStatusText);
             Assert.Equal("Templates outdated", viewModel.StandbyStatusText);
 
-            Button? sidebarStatusButton = window.FindControl<Button>("SidebarStatusButton");
-            Assert.NotNull(sidebarStatusButton);
-            Assert.True(sidebarStatusButton.IsEffectivelyVisible);
+            Button? topBarWarnButton = window.FindControl<Button>("TopBarStatusWarnButton");
+            Assert.NotNull(topBarWarnButton);
+            Assert.True(topBarWarnButton.IsEffectivelyVisible);
             Assert.Contains(
-                sidebarStatusButton.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>(),
-                static e => e.IsEffectivelyVisible && e.Classes.Contains("StatusDot") && e.Classes.Contains("Warn"));
+                topBarWarnButton.GetVisualDescendants().OfType<SvgIcon>(),
+                static icon => icon.IsEffectivelyVisible && icon.Kind == IconKind.AlertTriangle);
 
             viewModel.JumpToActiveSidebarOperationCommand.Execute(null);
             PumpUi(window);
@@ -12388,6 +12396,210 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         await bridgeRail.DisconnectSandboxAsync("sbx-live");
         Assert.Equal("sbx-live", disconnectedSandboxId);
         Assert.Equal(0, bridgeRail.GetTrackedWindowCount("sbx-live"));
+    }
+
+    [AvaloniaFact]
+    public async Task MainWindowMicaSidebarAndFluentNavIndicatorWorkAcrossThemes()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        SandvisorStateDocument seed = CreateSeedState("en-US");
+        seed = seed with
+        {
+            Settings = seed.Settings with
+            {
+                EnableAnimations = false,
+            },
+        };
+        var backend = new RecordingBackendClient(seed);
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await window.InitializeAsync();
+            PumpUi(window);
+
+            // 1. Window configures Windows 11 Mica backdrop with transparent background and RailBgBrush fallback.
+            Assert.Contains(WindowTransparencyLevel.Mica, window.TransparencyLevelHint);
+            Assert.Equal(Brushes.Transparent, window.Background);
+            Assert.NotNull(window.TransparencyBackgroundFallback);
+
+            // 2. Left sidebar rail enables grayscale text antialiasing and solid fallback when headless ActualTransparencyLevel == None.
+            Border sidebarRail = window
+                .GetVisualDescendants()
+                .OfType<Border>()
+                .Single(static b => b.Classes.Contains("MicaSidebarRail"));
+            Assert.Equal(TextRenderingMode.Antialias, TextOptions.GetTextRenderingMode(sidebarRail));
+            Assert.Equal(WindowTransparencyLevel.None, window.ActualTransparencyLevel);
+            SolidColorBrush lightRailBg = Assert.IsType<SolidColorBrush>(sidebarRail.Background);
+            Assert.Equal(Color.Parse("#F3F5F8"), lightRailBg.Color);
+
+            // 3. Fluent NavBtn renders left 3x16 PART_SelectionIndicator on active item with neutral translucent gray fill.
+            static Border FindNavIndicator(Button navBtn)
+            {
+                return navBtn
+                    .GetVisualDescendants()
+                    .OfType<Border>()
+                    .Single(static b => string.Equals(b.Name, "PART_SelectionIndicator", StringComparison.Ordinal));
+            }
+
+            List<Button> navButtons = sidebarRail
+                .GetVisualDescendants()
+                .OfType<Button>()
+                .Where(static b => b.Classes.Contains("NavBtn"))
+                .ToList();
+            Assert.True(navButtons.Count >= 7, $"Expected at least 7 sidebar NavBtn controls, found {navButtons.Count}.");
+
+            Button activeHome = Assert.Single(navButtons, static b => b.Classes.Contains("Active"));
+            Assert.Equal(35.0, activeHome.Height);
+            Assert.Equal(new CornerRadius(7), activeHome.CornerRadius);
+            Assert.Equal(1.0, FindNavIndicator(activeHome).Opacity);
+            Assert.All(
+                navButtons.Where(b => !ReferenceEquals(b, activeHome)),
+                btn => Assert.Equal(0.0, FindNavIndicator(btn).Opacity));
+
+            // 4. Switching navigation section moves the Fluent left pill indicator cleanly.
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+            Button activeSettings = Assert.Single(navButtons, static b => b.Classes.Contains("Active"));
+            Assert.NotSame(activeHome, activeSettings);
+            Assert.Equal(0.0, FindNavIndicator(activeHome).Opacity);
+            Assert.Equal(1.0, FindNavIndicator(activeSettings).Opacity);
+
+            // 5. Light and Dark theme switching updates Sandvisor.UI Mica rail tokens cleanly.
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+            SolidColorBrush lightSelectedBg = Assert.IsType<SolidColorBrush>(activeSettings.Background);
+            Assert.Equal(Color.Parse("#0C000000"), lightSelectedBg.Color);
+
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            SolidColorBrush darkSelectedBg = Assert.IsType<SolidColorBrush>(activeSettings.Background);
+            Assert.Equal(Color.Parse("#12FFFFFF"), darkSelectedBg.Color);
+            SolidColorBrush darkRailBg = Assert.IsType<SolidColorBrush>(sidebarRail.Background);
+            Assert.Equal(Color.Parse("#141517"), darkRailBg.Color);
+
+            // 6. Settings Sidebar Mica toggle defaults ON and updates MainWindow.TransparencyLevelHint live without restart.
+            Assert.True(viewModel.Settings.EnableSidebarMica);
+            Assert.Contains(WindowTransparencyLevel.Mica, window.TransparencyLevelHint);
+
+            viewModel.Settings.EnableSidebarMica = false;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.Equal([WindowTransparencyLevel.None], window.TransparencyLevelHint);
+            Assert.False(backend.CurrentState.Settings.EnableSidebarMica);
+
+            viewModel.Settings.EnableSidebarMica = true;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.Contains(WindowTransparencyLevel.Mica, window.TransparencyLevelHint);
+            Assert.True(backend.CurrentState.Settings.EnableSidebarMica);
+
+            // 7. Unified non-bold SegBtn + 29px SelectField/Field + 32x18 FlatToggle across Home and Settings.
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+            HomeView homeView = FindSingleDescendant<HomeView>(window);
+            Button activeSegBtn = homeView
+                .GetVisualDescendants()
+                .OfType<Button>()
+                .First(static b => b.Classes.Contains("SegBtn") && b.Classes.Contains("Active"));
+            Assert.Equal(FontWeight.Normal, activeSegBtn.FontWeight);
+            ComboBox homeClipboardCombo = Assert.IsType<ComboBox>(homeView.FindControl<ComboBox>("HomeClipboardComboBox"));
+            Assert.Equal(29.0, homeClipboardCombo.Height);
+            ToggleButton homeGpuToggle = Assert.IsType<ToggleButton>(homeView.FindControl<ToggleButton>("HomeGpuToggle"));
+            Assert.Equal(32.0, homeGpuToggle.Width);
+            Assert.Equal(18.0, homeGpuToggle.Height);
+
+            // 8. Home quick overrides (Clipboard, GPU, Behavior monitoring) sync cleanly & forward to LaunchSandboxRequest.
+            viewModel.SelectedHomeClipboardOption = viewModel.HomeClipboardOptions
+                .Single(static o => o.Value == ClipboardMode.Bidirectional);
+            viewModel.HomeGpuEnabled = false;
+            viewModel.HomeBehaviorMonitoringEnabled = false;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            Assert.Equal(ClipboardMode.Bidirectional, backend.CurrentState.Settings.DefaultClipboardMode);
+            Assert.Equal(GpuMode.Disabled, backend.CurrentState.Settings.DefaultGpuMode);
+            // Global admin-protected EnableBehaviorMonitoring remains untouched when toggled on Home.
+            Assert.True(backend.CurrentState.Settings.EnableBehaviorMonitoring);
+
+            // Editing an unrelated default in Settings must NOT clobber Home's per-launch Behavior monitoring override.
+            viewModel.Settings.DefaultLifecycleMode = LifecycleMode.Persistent;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.False(viewModel.HomeBehaviorMonitoringEnabled);
+            viewModel.Settings.DefaultLifecycleMode = LifecycleMode.Ephemeral;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            // Verify EnableSidebarMica is a non-admin preference and defaults to true on legacy state.json payloads.
+            SandvisorGlobalSettings baselineSettings = new(SandvisorConstants.DefaultDataRoot);
+            Assert.False(Sandvisor.Service.Orchestration.SandboxOrchestrator.HasAdminSettingChanged(
+                baselineSettings,
+                baselineSettings with { EnableSidebarMica = false }));
+            SandvisorGlobalSettings? legacyDeserialized = JsonSerializer.Deserialize(
+                """{"dataRootPath":"C:\\ProgramData\\Sandvisor","uiTheme":"light"}""",
+                SandvisorStateJsonContext.Default.SandvisorGlobalSettings);
+            Assert.NotNull(legacyDeserialized);
+            Assert.True(legacyDeserialized.EnableSidebarMica);
+
+            string samplePath = Path.Combine(Path.GetTempPath(), $"sandvisor-override-launch-{Guid.NewGuid():N}.txt");
+            await File.WriteAllTextAsync(samplePath, "hello");
+            try
+            {
+                await viewModel.HandleDroppedPathsAsync([samplePath]);
+            }
+            finally
+            {
+                File.Delete(samplePath);
+            }
+
+            IpcRequest launchIpc = backend.SentRequests.Last(static r => r.Command == IpcCommands.LaunchSandbox);
+            Assert.NotNull(launchIpc.Launch);
+            Assert.Equal(ClipboardMode.Bidirectional, launchIpc.Launch.ClipboardOverride);
+            Assert.Equal(GpuMode.Disabled, launchIpc.Launch.GpuModeOverride);
+            Assert.False(launchIpc.Launch.BehaviorMonitoringOverride);
+
+            // 9. Proposal C Top-Bar adaptive status icon & compact dropdown popover navigate to Activity and close on onboarding.
+            Assert.True(viewModel.IsTopBarStatusIconOnly);
+            Assert.False(viewModel.IsStatusPopoverOpen);
+            viewModel.ToggleStatusPopoverCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.IsStatusPopoverOpen);
+            Panel popoverOverlay = Assert.IsType<Panel>(window.FindControl<Panel>("TopBarStatusPopoverOverlay"));
+            Assert.True(popoverOverlay.IsVisible);
+
+            // Capture live popover state if screenshot capture is active.
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "topbar-popover-home-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "topbar-popover-home-dark.png");
+            }
+
+            viewModel.IsOnboardingActive = true;
+            PumpUi(window);
+            Assert.False(viewModel.IsStatusPopoverOpen);
+            viewModel.IsOnboardingActive = false;
+            PumpUi(window);
+
+            viewModel.ToggleStatusPopoverCommand.Execute(null);
+            PumpUi(window);
+            viewModel.OpenActivityFromStatusPopoverCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.IsStatusPopoverOpen);
+            Assert.Equal(NavigationSection.Activity, viewModel.CurrentSection);
+        }
+        finally
+        {
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
     }
 
     [Fact]

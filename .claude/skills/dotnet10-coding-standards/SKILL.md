@@ -19,7 +19,7 @@ Every `.csproj` (via `Directory.Build.props`) must enforce strict compile-time c
 
 - `<TargetFramework>net10.0-windows</TargetFramework>` (or `net10.0` for OS-agnostic logic) with `<LangVersion>14</LangVersion>` and `<Nullable>enable</Nullable>`.
 - `<AnalysisLevel>10.0-recommended</AnalysisLevel>` and `<EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>` so both `CAxxxx` quality rules and `IDExxxx` style rules run on `dotnet build`.
-- `<PublishAot>true</PublishAot>` on executable projects (`Sandvisor.Service`, `Sandvisor.GuestAgent`, `Sandvisor.Cli`, `Sandvisor.App`) and `<IsAotCompatible>true</IsAotCompatible>` on libraries (`Sandvisor.Core`).
+- `<PublishAot>true</PublishAot>` on executable projects (`Sandvisor.Service`, `Sandvisor.GuestAgent`, `Sandvisor.Cli`, `Sandvisor.App`) and `<IsAotCompatible>true</IsAotCompatible>` on libraries (`Sandvisor.Core`, `Sandvisor.UI`).
 - `<BuiltInComInteropSupport>false</BuiltInComInteropSupport>` across all projects; zero `IL2xxx` / `IL3xxx` trimming or AOT warnings.
 - Enable `<AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>` and `<EnableAvaloniaXamlCompilation>true</EnableAvaloniaXamlCompilation>` on UI projects.
 

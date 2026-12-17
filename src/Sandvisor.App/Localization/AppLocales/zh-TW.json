@@ -710,5 +710,16 @@
   "Agent.InspectorBanner": "沙盒內代理服務已中斷連線，即時行為紀錄已暫停。先前已寫入磁碟的歷史資料仍可正常檢視。",
   "Agent.InspectorOpenSandbox": "前往沙盒",
   "Sandboxes.AdminViewTooltip": "檢視所有使用者的沙盒（需要系統管理員確認）",
-  "Common.ElevationCancelled": "已取消系統管理員確認，未套用變更。"
+  "Common.ElevationCancelled": "已取消系統管理員確認，未套用變更。",
+  "Settings.SidebarMicaLabel": "側邊欄 Mica 材質",
+  "Settings.SidebarMicaSub": "在左側導覽列啟用 Windows 11 半透明 Mica 背景材質",
+  "Tip.HomeClipboard": "控制本機與此沙盒之間的剪貼簿共享方向。",
+  "StatusPopover.QuickLaunchLabel": "快速啟動",
+  "StatusPopover.ServiceLabel": "背景服務",
+  "StatusPopover.ViewActivity": "檢視活動記錄",
+  "StatusPopover.ViewDetails": "檢視詳情",
+  "StatusPopover.ConnectedRunningFormat": "已連線（{0} 個執行中）",
+  "StatusPopover.Unavailable": "暫時無法使用",
+  "StatusPopover.Paused": "已暫停",
+  "StatusPopover.Ready": "已就緒"
 }

@@ -2099,7 +2099,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                     guestDropFolder = ResolveGuestDropFolder(
                         state.Settings.DefaultDropLocation,
                         BaseImageBuilder.ResolveGuestUsername(template, baseImage));
-                    defaultBehaviorMonitoring = state.Settings.EnableBehaviorMonitoring;
+                    bool effectiveBehaviorMonitoring = launchRequest.BehaviorMonitoringOverride
+                        ?? state.Settings.EnableBehaviorMonitoring;
+                    defaultBehaviorMonitoring = effectiveBehaviorMonitoring;
+                    ClipboardMode effectiveClipboard = launchRequest.ClipboardOverride
+                        ?? state.Settings.DefaultClipboardMode;
+                    GpuMode effectiveGpuMode = launchRequest.GpuModeOverride
+                        ?? state.Settings.DefaultGpuMode;
 
                     if (launchRequest.LifecycleMode == LifecycleMode.Persistent)
                     {
@@ -2118,6 +2124,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                             normalizedTargetPaths,
                             launchRequest.NetworkOverride,
                             launchRequest.CustomNetworkProfile,
+                            effectiveClipboard,
+                            effectiveBehaviorMonitoring,
+                            effectiveGpuMode,
                             caller.Sid,
                             cancellationToken).ConfigureAwait(false);
 
@@ -2141,7 +2150,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                             launchRequest,
                             state.Settings);
                         NetworkIsolationMode effectiveNetworkMode = effectiveNetworkConfig.Mode;
-                        GpuMode effectiveGpuMode = state.Settings.DefaultGpuMode;
                         int desiredProcessorCount = Math.Clamp(state.Settings.DefaultProcessorCount, 1, Environment.ProcessorCount);
                         int desiredMemoryLimitMb = Math.Clamp(state.Settings.DefaultMemoryLimitMb, 1024, 65536);
 
@@ -2186,14 +2194,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 EnableColdDiscardHint: true),
                             Gpu: new GpuSettings(effectiveGpuMode, EnableHostDriverStore: effectiveGpuMode != GpuMode.Disabled),
                             Network: effectiveNetworkConfig,
-                            Redirection: new DeviceRedirectionSettings(Clipboard: state.Settings.DefaultClipboardMode),
+                            Redirection: new DeviceRedirectionSettings(Clipboard: effectiveClipboard),
                             SharedFolders: [],
                             Snapshots: [],
                             BorderAccentHex: state.Settings.DefaultBorderAccentHex,
                             PinnedOnHome: false,
                             CreatedAtUtc: now,
                             LastUsedAtUtc: now,
-                            EnableBehaviorMonitoring: state.Settings.EnableBehaviorMonitoring,
+                            EnableBehaviorMonitoring: effectiveBehaviorMonitoring,
                             OwnerSid: caller.Sid);
                     }
 
@@ -3881,6 +3889,9 @@ internal sealed partial class SandboxRuntimeCoordinator
         IReadOnlyList<string> targetPaths,
         NetworkIsolationMode? networkOverride,
         NetworkProfileConfig? customNetworkProfile,
+        ClipboardMode effectiveClipboard,
+        bool effectiveBehaviorMonitoring,
+        GpuMode effectiveGpuMode,
         string ownerSid,
         CancellationToken cancellationToken)
     {
@@ -3888,7 +3899,6 @@ internal sealed partial class SandboxRuntimeCoordinator
         _vhdxManager.CreateDifferencingVhdx(activeVhdxPath, template.VhdxPath);
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        GpuMode defaultGpu = state.Settings.DefaultGpuMode;
         var profile = new SandboxProfile(
             Id: sandboxId,
             Name: DeriveDisplayName(targetPaths, template.Name),
@@ -3901,16 +3911,16 @@ internal sealed partial class SandboxRuntimeCoordinator
                 MemoryLimitMb: Math.Clamp(state.Settings.DefaultMemoryLimitMb, 1024, 65536),
                 AllowMemoryOvercommit: true,
                 EnableColdDiscardHint: true),
-            Gpu: new GpuSettings(defaultGpu, EnableHostDriverStore: defaultGpu != GpuMode.Disabled),
+            Gpu: new GpuSettings(effectiveGpuMode, EnableHostDriverStore: effectiveGpuMode != GpuMode.Disabled),
             Network: customNetworkProfile ?? ResolveDefaultNetworkConfig(networkOverride, state.Settings),
-            Redirection: new DeviceRedirectionSettings(Clipboard: state.Settings.DefaultClipboardMode),
+            Redirection: new DeviceRedirectionSettings(Clipboard: effectiveClipboard),
             SharedFolders: [],
             Snapshots: [],
             BorderAccentHex: state.Settings.DefaultBorderAccentHex,
             PinnedOnHome: false,
             CreatedAtUtc: now,
             LastUsedAtUtc: now,
-            EnableBehaviorMonitoring: state.Settings.EnableBehaviorMonitoring,
+            EnableBehaviorMonitoring: effectiveBehaviorMonitoring,
             OwnerSid: ownerSid);
 
         return await _configStore.UpsertSandboxAsync(profile, cancellationToken).ConfigureAwait(false);

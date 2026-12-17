@@ -1,0 +1,106 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:Sandvisor.UI.Controls">
+
+  <!-- Flat Slider (4px track + 14px circular Apple Pro Blue thumb) -->
+  <Style Selector="Slider.FlatSlider">
+    <Setter Property="Width" Value="165" />
+    <Setter Property="Height" Value="22" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="Cursor" Value="Hand" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Grid VerticalAlignment="Center" Height="22">
+          <Border Height="4"
+                  CornerRadius="2"
+                  Background="{DynamicResource LineStrongBrush}"
+                  VerticalAlignment="Center" />
+          <Track Name="PART_Track"
+                 Orientation="Horizontal"
+                 Minimum="{TemplateBinding Minimum}"
+                 Maximum="{TemplateBinding Maximum}"
+                 Value="{TemplateBinding Value, Mode=TwoWay}"
+                 IsDirectionReversed="{TemplateBinding IsDirectionReversed}">
+            <Track.DecreaseButton>
+              <RepeatButton Name="PART_DecreaseButton"
+                            Background="{DynamicResource AccentBrush}"
+                            Height="4"
+                            CornerRadius="2"
+                            BorderThickness="0"
+                            Padding="0"
+                            VerticalAlignment="Center" />
+            </Track.DecreaseButton>
+            <Track.IncreaseButton>
+              <RepeatButton Name="PART_IncreaseButton"
+                            Background="Transparent"
+                            Height="4"
+                            BorderThickness="0"
+                            Padding="0"
+                            VerticalAlignment="Center" />
+            </Track.IncreaseButton>
+            <Track.Thumb>
+              <Thumb Name="thumb" Width="14" Height="14">
+                <Thumb.Template>
+                  <ControlTemplate>
+                    <Border Width="14"
+                            Height="14"
+                            CornerRadius="7"
+                            Background="{DynamicResource AccentBrush}" />
+                  </ControlTemplate>
+                </Thumb.Template>
+              </Thumb>
+            </Track.Thumb>
+          </Track>
+        </Grid>
+      </ControlTemplate>
+    </Setter>
+  </Style>
+
+  <!-- Slim Flat ProgressBar -->
+  <Style Selector="ProgressBar.FlatProgress">
+    <Setter Property="Height" Value="5" />
+    <Setter Property="MinHeight" Value="5" />
+    <Setter Property="CornerRadius" Value="3" />
+    <Setter Property="Background" Value="{DynamicResource LineBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="ShowProgressText" Value="False" />
+  </Style>
+
+  <!-- Clean Slim ScrollBar -->
+  <Style Selector="ScrollBar:vertical">
+    <Setter Property="Width" Value="6" />
+    <Setter Property="MinWidth" Value="6" />
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="ScrollBar:horizontal">
+    <Setter Property="Height" Value="6" />
+    <Setter Property="MinHeight" Value="6" />
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="ScrollBar /template/ Thumb">
+    <Setter Property="Background" Value="{DynamicResource LineStrongBrush}" />
+    <Setter Property="CornerRadius" Value="3" />
+  </Style>
+  <Style Selector="ScrollBar /template/ RepeatButton">
+    <Setter Property="IsVisible" Value="False" />
+  </Style>
+
+  <!-- Inline Arc Spinner (Gated On Effective Visibility To Avoid Idle CPU) -->
+  <Style Selector="Arc.OnboardingSpinner">
+    <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+    <Setter Property="controls:EffectiveVisibilityAnimation.Enable" Value="True" />
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) Arc.OnboardingSpinner.ActiveAnim">
+    <Style.Animations>
+      <Animation Duration="0:0:0.85" IterationCount="INFINITE">
+        <KeyFrame Cue="0%">
+          <Setter Property="RotateTransform.Angle" Value="0" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="RotateTransform.Angle" Value="360" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+</Styles>

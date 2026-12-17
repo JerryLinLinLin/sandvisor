@@ -1,0 +1,349 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:Sandvisor.UI.Controls">
+
+  <!-- Tiny Status Dots (Strictly 7px — Zero Pill Capsules) -->
+  <Style Selector="Ellipse.StatusDot">
+    <Setter Property="Width" Value="7" />
+    <Setter Property="Height" Value="7" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+  <Style Selector="Ellipse.StatusDot.On">
+    <Setter Property="Fill" Value="{DynamicResource DotOnBrush}" />
+  </Style>
+  <Style Selector="Ellipse.StatusDot.Off">
+    <Setter Property="Fill" Value="{DynamicResource DotOffBrush}" />
+  </Style>
+  <Style Selector="Ellipse.StatusDot.Blue">
+    <Setter Property="Fill" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Ellipse.StatusDot.Warn">
+    <Setter Property="Fill" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+  <Style Selector="Ellipse.StatusDot.Danger">
+    <Setter Property="Fill" Value="{DynamicResource DangerBrush}" />
+  </Style>
+
+  <!-- Animated Pulsing Halo for Active Live Dots (Only Ticks When Effectively Visible & Window Not Minimized) -->
+  <Style Selector="Ellipse.StatusPulseRing">
+    <Setter Property="Width" Value="15" />
+    <Setter Property="Height" Value="15" />
+    <Setter Property="Fill" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="IsHitTestVisible" Value="False" />
+    <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+    <Setter Property="controls:EffectiveVisibilityAnimation.Enable" Value="True" />
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) Ellipse.StatusPulseRing.ActiveAnim">
+    <Style.Animations>
+      <Animation Duration="0:0:1.6" IterationCount="INFINITE">
+        <KeyFrame Cue="0%">
+          <Setter Property="Opacity" Value="0.52" />
+          <Setter Property="ScaleTransform.ScaleX" Value="0.48" />
+          <Setter Property="ScaleTransform.ScaleY" Value="0.48" />
+        </KeyFrame>
+        <KeyFrame Cue="80%">
+          <Setter Property="Opacity" Value="0.0" />
+          <Setter Property="ScaleTransform.ScaleX" Value="1.15" />
+          <Setter Property="ScaleTransform.ScaleY" Value="1.15" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="Opacity" Value="0.0" />
+          <Setter Property="ScaleTransform.ScaleX" Value="1.15" />
+          <Setter Property="ScaleTransform.ScaleY" Value="1.15" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+
+  <!-- Flat Choice Cards (Network Modes & New Sandbox Wizard) -->
+  <Style Selector="Button.ChoiceCard">
+    <Setter Property="Padding" Value="13,11" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Setter Property="VerticalContentAlignment" Value="Top" />
+  </Style>
+  <Style Selector="Button.ChoiceCard:pointerover">
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Button.ChoiceCard:pressed">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+  </Style>
+  <Style Selector="Button.ChoiceCard.Selected">
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+  </Style>
+
+  <!-- Sandbox Master List Row Button -->
+  <Style Selector="Button.SbListItem">
+    <Setter Property="Padding" Value="10,9" />
+    <Setter Property="CornerRadius" Value="7" />
+    <Setter Property="Background" Value="{DynamicResource ClearBgBrush}" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Setter Property="Margin" Value="0,0,0,2" />
+  </Style>
+  <Style Selector="Button.SbListItem:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+  </Style>
+  <Style Selector="Button.SbListItem:pressed">
+    <Setter Property="Background" Value="{DynamicResource PressedBgBrush}" />
+  </Style>
+  <Style Selector="Button.SbListItem.Selected">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+  </Style>
+  <Style Selector="Button.SbListItem.Selected TextBlock.SbItemName">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.SbListItem.Dimmed">
+    <Setter Property="Opacity" Value="0.54" />
+  </Style>
+  <Style Selector="Button.SbListItem.Collapsed">
+    <Setter Property="Width" Value="34" />
+    <Setter Property="Height" Value="34" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
+    <Setter Property="HorizontalContentAlignment" Value="Center" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+  </Style>
+
+  <!-- Flat Hairline List Rows & Property Rows -->
+  <Style Selector="Border.FlatListHeader">
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="0,1,0,0" />
+  </Style>
+
+  <Style Selector="Border.FlatRow">
+    <Setter Property="MinHeight" Value="50" />
+    <Setter Property="Padding" Value="8,10" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="0,0,0,1" />
+  </Style>
+  <Style Selector="Border.FlatRow.Compact">
+    <Setter Property="MinHeight" Value="42" />
+    <Setter Property="Padding" Value="6,8" />
+  </Style>
+  <Style Selector="Border.FlatRow.Clickable">
+    <Setter Property="Cursor" Value="Hand" />
+    <Setter Property="CornerRadius" Value="5" />
+  </Style>
+  <Style Selector="Border.FlatRow.Clickable:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+  </Style>
+  <Style Selector="Border.FlatRow.ActivityRow">
+    <Setter Property="Cursor" Value="Hand" />
+    <Setter Property="CornerRadius" Value="6" />
+  </Style>
+  <Style Selector="Border.FlatRow.ActivityRow:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+  </Style>
+  <Style Selector="Border.FlatRow.ActivityRow.Selected">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+  </Style>
+  <Style Selector="Border.FlatRow.ActivityRow.Selected:pointerover">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+  </Style>
+
+  <!-- Unstyled Virtualized ListBox Container (Preserves Exact FlatRow Visuals With VirtualizingStackPanel) -->
+  <Style Selector="ListBox.VirtualizedFlatList">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Padding" Value="0" />
+  </Style>
+  <Style Selector="ListBox.VirtualizedFlatList ListBoxItem">
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="Margin" Value="0" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+  </Style>
+  <Style Selector="ListBox.VirtualizedFlatList ListBoxItem:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="ListBox.VirtualizedFlatList ListBoxItem:selected /template/ ContentPresenter">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="ListBox.VirtualizedFlatList ListBoxItem:selected:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="ListBox.VirtualizedFlatList ListBoxItem:selected:focus /template/ ContentPresenter">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+
+  <Style Selector="Border.FlatRow.DragOver">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="BorderThickness" Value="1.5" />
+    <Setter Property="CornerRadius" Value="7" />
+  </Style>
+  <Style Selector="Border.FlatRow.Dimmed">
+    <Setter Property="Opacity" Value="0.54" />
+  </Style>
+  <Style Selector="Border.FlatRow.HighlightBusy">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    <Setter Property="CornerRadius" Value="6" />
+  </Style>
+
+  <Style Selector="Border.PropRow">
+    <Setter Property="MinHeight" Value="50" />
+    <Setter Property="Padding" Value="2,11" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="0,0,0,1" />
+  </Style>
+
+  <!-- Drop Well (Home Composer Left Side) -->
+  <Style Selector="Border.DropWell">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="0,0,1,0" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Border.DropWell:pointerover">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+  </Style>
+  <Style Selector="Border.DropWell.DragOver">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+  </Style>
+
+  <!-- Compact Live Activity Strip (Sandboxes Detail) -->
+  <Style Selector="Border.BusyStrip">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource ToastBorderBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Padding" Value="12,9" />
+    <Setter Property="Margin" Value="0,0,0,14" />
+  </Style>
+
+  <!-- Non-Blocking Inline Restart Notice Banner (Sandboxes Detail) -->
+  <Style Selector="Border.RestartBanner">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Padding" Value="12,9" />
+    <Setter Property="Margin" Value="0,0,0,14" />
+  </Style>
+
+  <!-- Calm Amber Notice Banner (Outdated Resource Lockout) -->
+  <Style Selector="Border.WarnBanner">
+    <Setter Property="Background" Value="{DynamicResource WarnSoftBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource ToastWarningBorderBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Padding" Value="12,9" />
+    <Setter Property="Margin" Value="0,0,0,14" />
+  </Style>
+
+  <!-- Sandboxes Tab Workspace Async Applying State -->
+  <Style Selector="Panel.TabWorkspace">
+    <Setter Property="Opacity" Value="1.0" />
+  </Style>
+  <Style Selector="Panel.TabWorkspace.Applying">
+    <Setter Property="Opacity" Value="0.45" />
+  </Style>
+
+  <!-- Icon-Led Activity Log Category Badge -->
+  <Style Selector="Border.ActivityIconBox">
+    <Setter Property="Width" Value="28" />
+    <Setter Property="Height" Value="28" />
+    <Setter Property="CornerRadius" Value="7" />
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="TextElement.Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+  </Style>
+  <Style Selector="Border.ActivityIconBox.Active">
+    <Setter Property="TextElement.Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Border.ActivityIconBox.Error">
+    <Setter Property="TextElement.Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+  <Style Selector="Border.ActivityIconBox.Warn">
+    <Setter Property="TextElement.Foreground" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+
+  <!-- Sandboxes Left Master Rail Padding & Collapsed State -->
+  <Style Selector="Border.SandboxListRail">
+    <Setter Property="Padding" Value="14,18,12,12" />
+  </Style>
+  <Style Selector="Border.SandboxListRail.Collapsed">
+    <Setter Property="Padding" Value="8,18,8,12" />
+  </Style>
+
+  <!-- Subtle Vertical Rail Resize Splitter Thumb -->
+  <Style Selector="Thumb.RailResizeHandle">
+    <Setter Property="Width" Value="7" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Cursor" Value="SizeWestEast" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Border Background="Transparent">
+          <Border x:Name="PART_RailGrip"
+                  Width="2"
+                  HorizontalAlignment="Right"
+                  VerticalAlignment="Stretch"
+                  Background="Transparent" />
+        </Border>
+      </ControlTemplate>
+    </Setter>
+  </Style>
+  <Style Selector="Thumb.RailResizeHandle:pointerover /template/ Border#PART_RailGrip">
+    <Setter Property="Background" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="Opacity" Value="0.65" />
+  </Style>
+  <Style Selector="Thumb.RailResizeHandle:pressed /template/ Border#PART_RailGrip">
+    <Setter Property="Background" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="Opacity" Value="1.0" />
+  </Style>
+
+  <!-- Text Helpers -->
+  <Style Selector="TextBlock.SettingsSectionHeader">
+    <Setter Property="FontSize" Value="15.5" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    <Setter Property="Margin" Value="2,32,0,10" />
+  </Style>
+  <Style Selector="TextBlock.SettingsSectionHeader.First">
+    <Setter Property="Margin" Value="2,0,0,10" />
+  </Style>
+  <Style Selector="TextBlock.SecTitle">
+    <Setter Property="FontSize" Value="13" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+  </Style>
+  <Style Selector="TextBlock.PropKey">
+    <Setter Property="FontSize" Value="13.5" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="TextBlock.PropSub">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+  </Style>
+  <Style Selector="TextBlock.RowName">
+    <Setter Property="FontSize" Value="13.5" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="TextBlock.RowMeta">
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+  </Style>
+  <Style Selector="TextBlock.MonoMeta">
+    <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}" />
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+  </Style>
+  <Style Selector="TextBlock.WizLabel">
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="Margin" Value="0,0,0,7" />
+  </Style>
+</Styles>
