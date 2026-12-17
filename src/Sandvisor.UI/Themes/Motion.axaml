@@ -67,6 +67,21 @@
     </Style.Animations>
   </Style>
 
+  <Style Selector="Window:not(.NoAnimations) Panel.StatusPopoverOverlay[IsVisible=true] Border.StatusPopoverCard">
+    <Style.Animations>
+      <Animation Duration="0:0:0.13" Easing="CubicEaseOut">
+        <KeyFrame Cue="0%">
+          <Setter Property="Opacity" Value="0.0" />
+          <Setter Property="TranslateTransform.Y" Value="-4" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="Opacity" Value="1.0" />
+          <Setter Property="TranslateTransform.Y" Value="0" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+
   <Style Selector="Window:not(.NoAnimations) Border.ModalBackdrop[IsVisible=true]">
     <Style.Animations>
       <Animation Duration="0:0:0.13" Easing="CubicEaseOut">

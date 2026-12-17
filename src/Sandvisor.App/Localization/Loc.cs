@@ -798,6 +798,17 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SandboxesAdminViewTooltip => GetApp("Sandboxes.AdminViewTooltip");
     public string CommonElevationCancelled => GetApp("Common.ElevationCancelled");
 
+    public string SettingsSidebarMicaLabel => GetApp("Settings.SidebarMicaLabel");
+    public string SettingsSidebarMicaSub => GetApp("Settings.SidebarMicaSub");
+    public string TipHomeClipboard => GetApp("Tip.HomeClipboard");
+    public string StatusPopoverQuickLaunchLabel => GetApp("StatusPopover.QuickLaunchLabel");
+    public string StatusPopoverServiceLabel => GetApp("StatusPopover.ServiceLabel");
+    public string StatusPopoverViewActivity => GetApp("StatusPopover.ViewActivity");
+    public string StatusPopoverViewDetails => GetApp("StatusPopover.ViewDetails");
+    public string StatusPopoverUnavailable => GetApp("StatusPopover.Unavailable");
+    public string StatusPopoverPaused => GetApp("StatusPopover.Paused");
+    public string StatusPopoverReady => GetApp("StatusPopover.Ready");
+
     public static bool HasAppKey(string? key) => AppStrings.HasKey(key);
 
     public static string GetApp(string key) => AppStrings.Get(key);

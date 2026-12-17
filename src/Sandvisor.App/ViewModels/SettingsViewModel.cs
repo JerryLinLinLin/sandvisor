@@ -128,6 +128,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             SelectedThemeMode = AppThemeMode.System;
             SelectedToastPositionOption = ToastPositionOptions[0];
             EnableAnimations = true;
+            EnableSidebarMica = true;
             SelectedLogLevel = "standard";
             EnableWarmStandby = true;
             DefaultNetworkMode = NetworkIsolationMode.InternetOnly;
@@ -170,6 +171,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public event Action? ToastPositionChanged;
 
     public event Action? AnimationsChanged;
+
+    public event Action? SidebarMicaChanged;
 
     public event Action<bool>? DebugLoggingChanged;
 
@@ -234,6 +237,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     public partial bool EnableAnimations { get; set; }
+
+    [ObservableProperty]
+    public partial bool EnableSidebarMica { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsLogLevelStandard))]
@@ -595,7 +601,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         string homeTargetMode,
         string? homeSelectedSandboxId,
         bool persistToBackend,
-        bool templateEdited = false)
+        bool templateEdited = false,
+        ClipboardMode? clipboardMode = null,
+        bool? gpuEnabled = null)
     {
         if (_disposed)
         {
@@ -613,6 +621,16 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             DefaultCustomNetworkProfile = customNetworkProfile;
             DefaultNetworkMode = networkMode;
             DefaultTemplateOption = FindTemplateOption(templateId);
+            if (clipboardMode.HasValue)
+            {
+                SelectedDefaultClipboard = FindClipboardOption(clipboardMode.Value);
+            }
+
+            if (gpuEnabled.HasValue)
+            {
+                DefaultGpuEnabled = gpuEnabled.Value;
+            }
+
             _homeTargetMode = normalizedTarget;
             _homeSelectedSandboxId = normalizedSandboxId;
         }
@@ -938,6 +956,17 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         TriggerAutoSave(debounce: false);
     }
 
+    partial void OnEnableSidebarMicaChanged(bool value)
+    {
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
+        SidebarMicaChanged?.Invoke();
+        TriggerAutoSave(debounce: false);
+    }
+
     partial void OnSelectedLogLevelChanged(string value)
     {
         bool debugEnabled = DiagnosticLogPaths.IsDebugLogLevel(value);
@@ -1068,6 +1097,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     partial void OnDefaultGpuEnabledChanged(bool value)
     {
+        if (!_suppressAutoSave)
+        {
+            SandboxDefaultsChanged?.Invoke();
+        }
+
         TriggerAutoSave(debounce: false);
     }
 
@@ -1076,6 +1110,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         if (value is null)
         {
             return;
+        }
+
+        if (!_suppressAutoSave)
+        {
+            SandboxDefaultsChanged?.Invoke();
         }
 
         TriggerAutoSave(debounce: false);
@@ -1159,6 +1198,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
 
         MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.EnableBehaviorMonitoring));
+        SandboxDefaultsChanged?.Invoke();
         TriggerAutoSave(debounce: false);
     }
 
@@ -1710,6 +1750,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         EnableAnimations = settings.EnableAnimations;
         AnimationsChanged?.Invoke();
 
+        EnableSidebarMica = settings.EnableSidebarMica;
+        SidebarMicaChanged?.Invoke();
+
         EnableBehaviorMonitoring = settings.EnableBehaviorMonitoring;
         SelectedMaxTelemetryStorage = FindNearestTelemetryStorageOption(settings.MaxTelemetryStorageMb);
 
@@ -1815,6 +1858,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 : _loadedSettings.MaxTelemetryStorageMb,
             HomeTargetMode = _homeTargetMode,
             HomeSelectedSandboxId = _homeSelectedSandboxId,
+            EnableSidebarMica = EnableSidebarMica,
         };
     }
 
@@ -1854,7 +1898,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             && left.EnableBehaviorMonitoring == right.EnableBehaviorMonitoring
             && left.MaxTelemetryStorageMb == right.MaxTelemetryStorageMb
             && string.Equals(NormalizeHomeTargetMode(left.HomeTargetMode), NormalizeHomeTargetMode(right.HomeTargetMode), StringComparison.Ordinal)
-            && string.Equals(NormalizeOptionalId(left.HomeSelectedSandboxId), NormalizeOptionalId(right.HomeSelectedSandboxId), StringComparison.OrdinalIgnoreCase);
+            && string.Equals(NormalizeOptionalId(left.HomeSelectedSandboxId), NormalizeOptionalId(right.HomeSelectedSandboxId), StringComparison.OrdinalIgnoreCase)
+            && left.EnableSidebarMica == right.EnableSidebarMica;
     }
 
     private static void RunOnUiThread(Action action)

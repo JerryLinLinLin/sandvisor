@@ -42,6 +42,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private bool _homeDefaultsInitialized;
     private bool _isApplyingHomeSettingsFromState;
     private SandvisorGlobalSettings? _lastAppliedHomeSettings;
+    private bool? _lastSyncedDefaultBehaviorMonitoring;
     private bool _onboardingDismissedThisSession;
     private bool _suppressNextInspectorSectionRefresh;
     private int _startupContextMenuCheckStarted;
@@ -69,6 +70,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _nativeNotifications = nativeNotifications;
         _contextMenuService = contextMenuService ?? new ModernContextMenuService();
 
+        HomeClipboardOptions =
+        [
+            new ClipboardOptionItem(ClipboardMode.Disabled),
+            new ClipboardOptionItem(ClipboardMode.HostToGuestOnly),
+            new ClipboardOptionItem(ClipboardMode.Bidirectional),
+        ];
+
         CurrentSection = NavigationSection.Home;
         IsSidebarExpanded = true;
         _isApplyingHomeSettingsFromState = true;
@@ -77,6 +85,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             TargetMode = HomeTargetMode.NewSandbox;
             SelectedLifecycleMode = LifecycleMode.Ephemeral;
             SelectedNetworkMode = NetworkIsolationMode.InternetOnly;
+            SelectedHomeClipboardOption = HomeClipboardOptions[0];
+            HomeBehaviorMonitoringEnabled = true;
+            HomeGpuEnabled = true;
         }
         finally
         {
@@ -163,6 +174,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.ThemeModeChanged += OnThemeModeChanged;
         Settings.ToastPositionChanged += OnToastPositionChanged;
         Settings.AnimationsChanged += OnAnimationsChanged;
+        Settings.SidebarMicaChanged += OnSidebarMicaChanged;
         Settings.DebugLoggingChanged += OnDebugLoggingChanged;
         Settings.RequestOpenCustomNetworkDialog += OnSettingsRequestOpenCustomNetworkDialogAsync;
         Settings.RequestOpenTemplateCustomNetworkDialog += OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
@@ -277,6 +289,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool IsScrollableStageVisible => !IsSandboxesSelected && !IsInspectorSelected && !IsActivitySelected;
 
     public bool EnableAnimations => Settings.EnableAnimations;
+
+    public bool EnableSidebarMica => Settings.EnableSidebarMica;
 
     public HorizontalAlignment ToastHorizontalAlignment => Settings.SelectedToastPosition is "bottom-left" or "top-left"
         ? HorizontalAlignment.Left
@@ -414,6 +428,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    public IReadOnlyList<ClipboardOptionItem> HomeClipboardOptions { get; }
+
+    [ObservableProperty]
+    public partial ClipboardOptionItem? SelectedHomeClipboardOption { get; set; }
+
+    [ObservableProperty]
+    public partial bool HomeBehaviorMonitoringEnabled { get; set; }
+
+    [ObservableProperty]
+    public partial bool HomeGpuEnabled { get; set; }
+
     // ---------- Modal Dialogs & New Sandbox Wizard ----------
 
     [ObservableProperty]
@@ -453,8 +478,22 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsStandbyDotBlue))]
     [NotifyPropertyChangedFor(nameof(IsStandbyDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsStandbyDotOff))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconOnly))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusBusyPill))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusWarnPill))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusOfflinePill))]
     [NotifyPropertyChangedFor(nameof(StandbyStatusText))]
     [NotifyPropertyChangedFor(nameof(StandbyTooltipText))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverQuickLaunchValue))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverServiceValue))]
+    [NotifyPropertyChangedFor(nameof(HasStatusPopoverActiveTask))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveTaskTitle))]
+    [NotifyPropertyChangedFor(nameof(HasStatusPopoverActiveProgress))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveProgressPercent))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveProgressText))]
+    [NotifyPropertyChangedFor(nameof(HasStatusPopoverWarningCard))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverWarningMessage))]
+    [NotifyPropertyChangedFor(nameof(HasStatusPopoverWarningJump))]
     public partial WarmStandbyStatus WarmStandbyStatus { get; set; }
 
     [ObservableProperty]
@@ -465,9 +504,26 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsStandbyDotBlue))]
     [NotifyPropertyChangedFor(nameof(IsStandbyDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsStandbyDotOff))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconOnly))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusBusyPill))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusWarnPill))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusOfflinePill))]
     [NotifyPropertyChangedFor(nameof(StandbyStatusText))]
     [NotifyPropertyChangedFor(nameof(StandbyTooltipText))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverQuickLaunchValue))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverServiceValue))]
+    [NotifyPropertyChangedFor(nameof(HasStatusPopoverActiveTask))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveTaskTitle))]
+    [NotifyPropertyChangedFor(nameof(HasStatusPopoverActiveProgress))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveProgressPercent))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveProgressText))]
+    [NotifyPropertyChangedFor(nameof(HasStatusPopoverWarningCard))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverWarningMessage))]
+    [NotifyPropertyChangedFor(nameof(HasStatusPopoverWarningJump))]
     public partial bool IsServiceConnected { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsStatusPopoverOpen { get; set; }
 
     private bool HasBaseImageInstalled => _lastState is { BaseImages.Count: > 0 };
 
@@ -654,6 +710,82 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public bool IsStandbyDotOff => !IsSidebarStatusBusy && !IsStandbyDotWarn && !IsStandbyDotOn;
 
+    public bool IsTopBarStatusIconOnly => !IsSidebarStatusBusy && !IsStandbyDotWarn && IsServiceConnected;
+
+    public bool IsTopBarStatusBusyPill => IsSidebarStatusBusy;
+
+    public bool IsTopBarStatusWarnPill => !IsSidebarStatusBusy && IsStandbyDotWarn;
+
+    public bool IsTopBarStatusOfflinePill => !IsSidebarStatusBusy && !IsStandbyDotWarn && !IsServiceConnected;
+
+    public string StatusPopoverQuickLaunchValue
+    {
+        get
+        {
+            if (!IsServiceConnected
+                || (_lastState is not null
+                    && (!HasBaseImageInstalled
+                        || HasAllBaseImagesOutdated
+                        || HasAllTemplatesOutdated
+                        || !HasAnyCompatibleSealedTemplate)))
+            {
+                return Loc.Instance.StatusPopoverUnavailable;
+            }
+
+            if (!WarmStandbyStatus.Enabled)
+            {
+                return Loc.Instance.StandbyDisabled;
+            }
+
+            if (TryResolveActiveOperation(out _, out _, out _))
+            {
+                return Loc.Instance.StatusPopoverPaused;
+            }
+
+            return WarmStandbyStatus.Ready ? Loc.Instance.StatusPopoverReady : Loc.Instance.StandbyPreparing;
+        }
+    }
+
+    public string StatusPopoverServiceValue
+    {
+        get
+        {
+            if (!IsServiceConnected)
+            {
+                return Loc.Instance.StandbyOffline;
+            }
+
+            int runningCount = CountRunningUserSandboxes();
+            return runningCount > 0
+                ? Loc.FormatApp("StatusPopover.ConnectedRunningFormat", runningCount)
+                : Loc.Instance.SettingsServiceConnected;
+        }
+    }
+
+    public bool HasStatusPopoverActiveTask => TryResolveActiveOperation(out _, out _, out _);
+
+    public string StatusPopoverActiveTaskTitle => TryResolveActiveOperation(out string title, out _, out _)
+        ? title
+        : string.Empty;
+
+    public bool HasStatusPopoverActiveProgress => !IsHomeLaunching && (Library.IsBuilding || Library.IsTemplateBuilding);
+
+    public double StatusPopoverActiveProgressPercent => IsHomeLaunching
+        ? 0
+        : Library.IsBuilding
+            ? Library.BuildProgressPercent
+            : Library.IsTemplateBuilding
+                ? Library.TemplateBuildProgressPercent
+                : 0;
+
+    public string StatusPopoverActiveProgressText => $"{(int)StatusPopoverActiveProgressPercent}%";
+
+    public bool HasStatusPopoverWarningCard => !HasStatusPopoverActiveTask && (IsStandbyDotWarn || !IsServiceConnected);
+
+    public string StatusPopoverWarningMessage => StandbyTooltipText;
+
+    public bool HasStatusPopoverWarningJump => HasSidebarJumpTarget && !HasStatusPopoverActiveTask;
+
     public string StandbyStatusText
     {
         get
@@ -753,8 +885,29 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
+    private void ToggleStatusPopover()
+    {
+        IsStatusPopoverOpen = !IsStatusPopoverOpen;
+    }
+
+    [RelayCommand]
+    private void CloseStatusPopover()
+    {
+        IsStatusPopoverOpen = false;
+    }
+
+    [RelayCommand]
+    private void OpenActivityFromStatusPopover()
+    {
+        IsStatusPopoverOpen = false;
+        CurrentSection = NavigationSection.Activity;
+    }
+
+    [RelayCommand]
     private void JumpToActiveSidebarOperation()
     {
+        IsStatusPopoverOpen = false;
+
         if (TryResolveActiveOperation(out _, out _, out NavigationSection target))
         {
             CurrentSection = target;
@@ -832,8 +985,42 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    partial void OnIsOnboardingActiveChanged(bool value)
+    {
+        if (value)
+        {
+            IsStatusPopoverOpen = false;
+        }
+    }
+
+    partial void OnIsWizardOpenChanged(bool value)
+    {
+        if (value)
+        {
+            IsStatusPopoverOpen = false;
+        }
+    }
+
+    partial void OnIsCustomNetworkDialogOpenChanged(bool value)
+    {
+        if (value)
+        {
+            IsStatusPopoverOpen = false;
+        }
+    }
+
+    partial void OnIsLicensesDialogOpenChanged(bool value)
+    {
+        if (value)
+        {
+            IsStatusPopoverOpen = false;
+        }
+    }
+
     partial void OnCurrentSectionChanged(NavigationSection oldValue, NavigationSection newValue)
     {
+        IsStatusPopoverOpen = false;
+
         if (oldValue == NavigationSection.Inspector && newValue != NavigationSection.Inspector)
         {
             Inspector.ReleaseTransientData();
@@ -1321,6 +1508,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.ThemeModeChanged -= OnThemeModeChanged;
         Settings.ToastPositionChanged -= OnToastPositionChanged;
         Settings.AnimationsChanged -= OnAnimationsChanged;
+        Settings.SidebarMicaChanged -= OnSidebarMicaChanged;
         Settings.DebugLoggingChanged -= OnDebugLoggingChanged;
         Settings.RequestOpenCustomNetworkDialog -= OnSettingsRequestOpenCustomNetworkDialogAsync;
         Settings.RequestOpenTemplateCustomNetworkDialog -= OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
@@ -1532,6 +1720,22 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (!_isApplyingHomeSettingsFromState && value is not null)
         {
             PersistHomePreferencesFromUserEdit(templateEdited: true);
+        }
+    }
+
+    partial void OnSelectedHomeClipboardOptionChanged(ClipboardOptionItem? value)
+    {
+        if (!_isApplyingHomeSettingsFromState && value is not null)
+        {
+            PersistHomePreferencesFromUserEdit();
+        }
+    }
+
+    partial void OnHomeGpuEnabledChanged(bool value)
+    {
+        if (!_isApplyingHomeSettingsFromState)
+        {
+            PersistHomePreferencesFromUserEdit();
         }
     }
 
@@ -1970,6 +2174,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 ? normalizedPaths.Skip(1).ToList()
                 : null;
 
+            ClipboardMode? clipboardOverride = hasTargetSandbox
+                ? null
+                : SelectedHomeClipboardOption?.Value;
+            bool? behaviorMonitoringOverride = hasTargetSandbox
+                ? null
+                : HomeBehaviorMonitoringEnabled;
+            GpuMode? gpuModeOverride = hasTargetSandbox
+                ? null
+                : (HomeGpuEnabled ? GpuMode.Default : GpuMode.Disabled);
+
             var launchRequest = new LaunchSandboxRequest(
                 TargetPath: normalizedPaths[0],
                 Arguments: null,
@@ -1979,7 +2193,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 NetworkOverride: hasTargetSandbox ? null : SelectedNetworkMode,
                 ForceHostInstalledRun: forceHostInstalledRun,
                 CustomNetworkProfile: customNet,
-                AdditionalTargetPaths: additionalTargetPaths);
+                AdditionalTargetPaths: additionalTargetPaths,
+                ClipboardOverride: clipboardOverride,
+                BehaviorMonitoringOverride: behaviorMonitoringOverride,
+                GpuModeOverride: gpuModeOverride);
 
             AppDiagnostics.Debug(
                 "Launch",
@@ -2040,10 +2257,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             AdvanceHomeLaunchToAttaching(hasFilesToCopy, hasDirectoriesToShare, effectiveVpnNetwork);
             launchProgressToast.AdvanceToLaunching();
 
+            DeviceRedirectionSettings redirection = !hasTargetSandbox && clipboardOverride.HasValue
+                ? new DeviceRedirectionSettings(Clipboard: clipboardOverride.Value)
+                : ResolveRedirectionSettings(response.LaunchedSandbox);
+
             bool wasMainWindowFocusedBeforeAttach = _nativeNotifications is { IsMainWindowFocused: true };
             bool attached = await AttachRailForLaunchedSandboxAsync(
                 response.LaunchedSandbox,
-                ResolveRedirectionSettings(response.LaunchedSandbox),
+                redirection,
                 launchStartedUtc,
                 cancellationToken,
                 launchProgressToast);
@@ -3134,7 +3355,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             homeTargetMode,
             homeSelectedSandboxId,
             persistToBackend: _lastState is not null,
-            templateEdited: templateEdited);
+            templateEdited: templateEdited,
+            clipboardMode: SelectedHomeClipboardOption?.Value,
+            gpuEnabled: HomeGpuEnabled);
     }
 
     private void SyncHomeSettingsFromState(SandvisorStateDocument state)
@@ -3172,6 +3395,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 _customHomeNetworkConfig = incoming.DefaultCustomNetworkProfile;
                 SelectedNetworkMode = incoming.DefaultNetworkMode;
                 SelectedTemplateOption = FindHomeTemplateOption(incoming.DefaultTemplateId);
+                SelectedHomeClipboardOption = FindHomeClipboardOption(incoming.DefaultClipboardMode);
+                if (isInitialLoad || _lastSyncedDefaultBehaviorMonitoring != incoming.EnableBehaviorMonitoring)
+                {
+                    HomeBehaviorMonitoringEnabled = incoming.EnableBehaviorMonitoring;
+                    _lastSyncedDefaultBehaviorMonitoring = incoming.EnableBehaviorMonitoring;
+                }
+
+                HomeGpuEnabled = incoming.DefaultGpuMode != GpuMode.Disabled;
             }
 
             if (targetChanged)
@@ -3253,12 +3484,28 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         return TemplateOptions.Count > 0 ? TemplateOptions[0] : null;
     }
 
+    private ClipboardOptionItem FindHomeClipboardOption(ClipboardMode mode)
+    {
+        for (int i = 0; i < HomeClipboardOptions.Count; i++)
+        {
+            if (HomeClipboardOptions[i].Value == mode)
+            {
+                return HomeClipboardOptions[i];
+            }
+        }
+
+        return HomeClipboardOptions[0];
+    }
+
     private static bool AreHomeDefaultSettingsEquivalent(
         SandvisorGlobalSettings left,
         SandvisorGlobalSettings right)
     {
         return left.DefaultLifecycleMode == right.DefaultLifecycleMode
             && left.DefaultNetworkMode == right.DefaultNetworkMode
+            && left.DefaultClipboardMode == right.DefaultClipboardMode
+            && left.EnableBehaviorMonitoring == right.EnableBehaviorMonitoring
+            && left.DefaultGpuMode == right.DefaultGpuMode
             && string.Equals(left.DefaultTemplateId, right.DefaultTemplateId, StringComparison.OrdinalIgnoreCase)
             && SandboxesViewModel.AreNetworksEquivalent(left.DefaultCustomNetworkProfile, right.DefaultCustomNetworkProfile);
     }
@@ -3298,6 +3545,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 _customHomeNetworkConfig = Settings.DefaultCustomNetworkProfile;
                 SelectedNetworkMode = Settings.DefaultNetworkMode;
                 SelectedTemplateOption = FindHomeTemplateOption(Settings.DefaultTemplateOption?.TemplateId);
+                SelectedHomeClipboardOption = FindHomeClipboardOption(
+                    Settings.SelectedDefaultClipboard?.Value ?? ClipboardMode.Disabled);
+                if (_lastSyncedDefaultBehaviorMonitoring != Settings.EnableBehaviorMonitoring)
+                {
+                    HomeBehaviorMonitoringEnabled = Settings.EnableBehaviorMonitoring;
+                    _lastSyncedDefaultBehaviorMonitoring = Settings.EnableBehaviorMonitoring;
+                }
+
+                HomeGpuEnabled = Settings.DefaultGpuEnabled;
             }
             finally
             {
@@ -3336,6 +3592,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 _customHomeNetworkConfig = reverted.DefaultCustomNetworkProfile;
                 SelectedNetworkMode = reverted.DefaultNetworkMode;
                 SelectedTemplateOption = FindHomeTemplateOption(reverted.DefaultTemplateId);
+                SelectedHomeClipboardOption = FindHomeClipboardOption(reverted.DefaultClipboardMode);
+                HomeBehaviorMonitoringEnabled = reverted.EnableBehaviorMonitoring;
+                _lastSyncedDefaultBehaviorMonitoring = reverted.EnableBehaviorMonitoring;
+                HomeGpuEnabled = reverted.DefaultGpuMode != GpuMode.Disabled;
                 RestoreHomeTargetSelection(reverted.HomeTargetMode, reverted.HomeSelectedSandboxId);
             }
             finally
@@ -3932,6 +4192,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         });
     }
 
+    private void OnSidebarMicaChanged()
+    {
+        RunOnUiThread(() =>
+        {
+            OnPropertyChanged(nameof(EnableSidebarMica));
+        });
+    }
+
     private void OnDebugLoggingChanged(bool debugEnabled)
     {
         AppDiagnostics.SetDebugEnabled(debugEnabled);
@@ -3945,6 +4213,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             for (int i = 0; i < TemplateOptions.Count; i++)
             {
                 TemplateOptions[i].RefreshLocalizedText();
+            }
+
+            for (int i = 0; i < HomeClipboardOptions.Count; i++)
+            {
+                HomeClipboardOptions[i].RefreshLocalizedText();
             }
 
             for (int i = 0; i < ExistingSandboxes.Count; i++)
@@ -4021,8 +4294,22 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsStandbyDotBlue));
         OnPropertyChanged(nameof(IsStandbyDotWarn));
         OnPropertyChanged(nameof(IsStandbyDotOff));
+        OnPropertyChanged(nameof(IsTopBarStatusIconOnly));
+        OnPropertyChanged(nameof(IsTopBarStatusBusyPill));
+        OnPropertyChanged(nameof(IsTopBarStatusWarnPill));
+        OnPropertyChanged(nameof(IsTopBarStatusOfflinePill));
         OnPropertyChanged(nameof(StandbyStatusText));
         OnPropertyChanged(nameof(StandbyTooltipText));
+        OnPropertyChanged(nameof(StatusPopoverQuickLaunchValue));
+        OnPropertyChanged(nameof(StatusPopoverServiceValue));
+        OnPropertyChanged(nameof(HasStatusPopoverActiveTask));
+        OnPropertyChanged(nameof(StatusPopoverActiveTaskTitle));
+        OnPropertyChanged(nameof(HasStatusPopoverActiveProgress));
+        OnPropertyChanged(nameof(StatusPopoverActiveProgressPercent));
+        OnPropertyChanged(nameof(StatusPopoverActiveProgressText));
+        OnPropertyChanged(nameof(HasStatusPopoverWarningCard));
+        OnPropertyChanged(nameof(StatusPopoverWarningMessage));
+        OnPropertyChanged(nameof(HasStatusPopoverWarningJump));
     }
 
     private static void RunOnUiThread(Action action)

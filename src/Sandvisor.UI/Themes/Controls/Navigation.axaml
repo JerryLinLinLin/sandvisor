@@ -125,39 +125,43 @@
     <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
   </Style>
 
-  <!-- Sidebar Live Status Button (Positioned Above Settings, Pure Single-Line Transparent) -->
-  <Style Selector="Button.SidebarStatusBtn">
-    <Setter Property="Height" Value="32" />
-    <Setter Property="Padding" Value="10,0" />
-    <Setter Property="CornerRadius" Value="7" />
-    <Setter Property="Background" Value="{DynamicResource ClearRailBgBrush}" />
+  <!-- Top-Bar Adaptive Status Pill (Proposal C: Expands Only When Busy, Warning, or Offline) -->
+  <Style Selector="Button.TopBarStatusPill">
+    <Setter Property="Height" Value="26" />
+    <Setter Property="Padding" Value="9,0" />
+    <Setter Property="CornerRadius" Value="6" />
     <Setter Property="BorderThickness" Value="0" />
-    <Setter Property="HorizontalAlignment" Value="Stretch" />
-    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-    <Setter Property="Margin" Value="0,0,0,2" />
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="Normal" />
   </Style>
-  <Style Selector="Button.SidebarStatusBtn:pointerover">
-    <Setter Property="Background" Value="{DynamicResource RailHoverBgBrush}" />
+  <Style Selector="Button.TopBarStatusPill.Busy">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
   </Style>
-  <Style Selector="Button.SidebarStatusBtn:pressed">
-    <Setter Property="Background" Value="{DynamicResource RailPressedBgBrush}" />
+  <Style Selector="Button.TopBarStatusPill.Busy:pointerover">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
   </Style>
-  <Style Selector="Button.SidebarStatusBtn.Collapsed">
-    <Setter Property="Padding" Value="0" />
-    <Setter Property="HorizontalContentAlignment" Value="Center" />
+  <Style Selector="Button.TopBarStatusPill.Busy TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
   </Style>
-
-  <!-- Sidebar Live Status Static Display (Non-Interactive When Idle / Offline / Disabled) -->
-  <Style Selector="Border.SidebarStatusStatic">
-    <Setter Property="Height" Value="32" />
-    <Setter Property="Padding" Value="10,0" />
-    <Setter Property="CornerRadius" Value="7" />
-    <Setter Property="Background" Value="Transparent" />
-    <Setter Property="BorderThickness" Value="0" />
-    <Setter Property="Cursor" Value="Arrow" />
-    <Setter Property="Margin" Value="0,0,0,2" />
+  <Style Selector="Button.TopBarStatusPill.Warn">
+    <Setter Property="Background" Value="{DynamicResource WarnSoftBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
   </Style>
-  <Style Selector="Border.SidebarStatusStatic.Collapsed">
-    <Setter Property="Padding" Value="0" />
+  <Style Selector="Button.TopBarStatusPill.Warn:pointerover">
+    <Setter Property="Opacity" Value="0.88" />
+  </Style>
+  <Style Selector="Button.TopBarStatusPill.Warn TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+  <Style Selector="Button.TopBarStatusPill.Danger">
+    <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+  <Style Selector="Button.TopBarStatusPill.Danger:pointerover">
+    <Setter Property="Opacity" Value="0.88" />
+  </Style>
+  <Style Selector="Button.TopBarStatusPill.Danger TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
   </Style>
 </Styles>

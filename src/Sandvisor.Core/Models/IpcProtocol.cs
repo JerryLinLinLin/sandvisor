@@ -151,7 +151,10 @@ public sealed record LaunchSandboxRequest(
     NetworkIsolationMode? NetworkOverride = null,
     bool ForceHostInstalledRun = false,
     NetworkProfileConfig? CustomNetworkProfile = null,
-    IReadOnlyList<string>? AdditionalTargetPaths = null);
+    IReadOnlyList<string>? AdditionalTargetPaths = null,
+    ClipboardMode? ClipboardOverride = null,
+    bool? BehaviorMonitoringOverride = null,
+    GpuMode? GpuModeOverride = null);
 
 public sealed record BuildBaseImageRequest(
     string IsoPath,

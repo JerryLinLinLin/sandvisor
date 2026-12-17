@@ -65,6 +65,23 @@
           </Grid>
         </Border>
 
+        <!-- Sidebar Mica Backdrop (Default ON) -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+              <TextBlock Classes="PropKey"
+                         Text="{Binding SettingsSidebarMicaLabel, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <TextBlock Classes="PropSub"
+                         Text="{Binding SettingsSidebarMicaSub, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <ToggleButton x:Name="SidebarMicaToggle"
+                          Grid.Column="1"
+                          Classes="FlatToggle"
+                          IsChecked="{Binding EnableSidebarMica}" />
+          </Grid>
+        </Border>
+
         <!-- Notification Position -->
         <Border Classes="PropRow">
           <Grid ColumnDefinitions="*,Auto">

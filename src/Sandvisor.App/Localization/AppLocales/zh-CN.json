@@ -710,5 +710,16 @@
   "Agent.InspectorBanner": "沙盒内代理服务已断开，实时行为记录已暂停。此前已落盘的历史数据仍可正常查看。",
   "Agent.InspectorOpenSandbox": "前往沙盒",
   "Sandboxes.AdminViewTooltip": "查看所有用户的沙盒（需要管理员确认）",
-  "Common.ElevationCancelled": "已取消管理员确认，未应用更改。"
+  "Common.ElevationCancelled": "已取消管理员确认，未应用更改。",
+  "Settings.SidebarMicaLabel": "侧边栏 Mica 材质",
+  "Settings.SidebarMicaSub": "在左侧导航栏启用 Windows 11 半透明 Mica 背景材质",
+  "Tip.HomeClipboard": "控制本机与该沙盒之间的剪贴板共享方向。",
+  "StatusPopover.QuickLaunchLabel": "快速启动",
+  "StatusPopover.ServiceLabel": "后台服务",
+  "StatusPopover.ViewActivity": "查看活动日志",
+  "StatusPopover.ViewDetails": "查看详情",
+  "StatusPopover.ConnectedRunningFormat": "已连接（{0} 个运行中）",
+  "StatusPopover.Unavailable": "暂不可用",
+  "StatusPopover.Paused": "已暂停",
+  "StatusPopover.Ready": "已就绪"
 }

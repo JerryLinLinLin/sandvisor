@@ -2,12 +2,12 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:controls="clr-namespace:Sandvisor.UI.Controls">
 
-  <!-- Flat TextBox Field -->
+  <!-- Flat TextBox Field (Aligned 29px Height With SegTrack & SelectField) -->
   <Style Selector="TextBox.Field">
-    <Setter Property="Height" Value="33" />
-    <Setter Property="MinHeight" Value="33" />
-    <Setter Property="Padding" Value="10,0" />
-    <Setter Property="CornerRadius" Value="7" />
+    <Setter Property="Height" Value="29" />
+    <Setter Property="MinHeight" Value="29" />
+    <Setter Property="Padding" Value="9,0" />
+    <Setter Property="CornerRadius" Value="6.5" />
     <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
     <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
     <Setter Property="CaretBrush" Value="{DynamicResource AccentBrush}" />
@@ -15,7 +15,7 @@
     <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
     <Setter Property="BorderThickness" Value="1" />
     <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
-    <Setter Property="FontSize" Value="13" />
+    <Setter Property="FontSize" Value="12.5" />
     <Setter Property="VerticalContentAlignment" Value="Center" />
   </Style>
   <Style Selector="TextBox.Field:pointerover /template/ Border#border">
@@ -26,24 +26,24 @@
     <Setter Property="BorderThickness" Value="1" />
   </Style>
   <Style Selector="TextBox.Field.Compact">
-    <Setter Property="Height" Value="29" />
-    <Setter Property="MinHeight" Value="29" />
+    <Setter Property="Height" Value="26" />
+    <Setter Property="MinHeight" Value="26" />
     <Setter Property="Padding" Value="8,0" />
-    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontSize" Value="12" />
   </Style>
 
-  <!-- Flat ComboBox Field -->
+  <!-- Flat ComboBox Field (Aligned 29px Height With SegTrack & Field) -->
   <Style Selector="ComboBox.SelectField">
-    <Setter Property="Height" Value="33" />
-    <Setter Property="MinHeight" Value="33" />
-    <Setter Property="Padding" Value="10,0,8,0" />
-    <Setter Property="CornerRadius" Value="7" />
+    <Setter Property="Height" Value="29" />
+    <Setter Property="MinHeight" Value="29" />
+    <Setter Property="Padding" Value="9,0,7,0" />
+    <Setter Property="CornerRadius" Value="6.5" />
     <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
     <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
     <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
     <Setter Property="BorderThickness" Value="1" />
     <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
-    <Setter Property="FontSize" Value="13" />
+    <Setter Property="FontSize" Value="12.5" />
     <Setter Property="VerticalContentAlignment" Value="Center" />
     <Setter Property="HorizontalContentAlignment" Value="Left" />
     <Setter Property="Template">
@@ -99,10 +99,10 @@
     <Setter Property="Cursor" Value="Arrow" />
   </Style>
   <Style Selector="ComboBox.SelectField.Compact">
-    <Setter Property="Height" Value="29" />
-    <Setter Property="MinHeight" Value="29" />
+    <Setter Property="Height" Value="26" />
+    <Setter Property="MinHeight" Value="26" />
     <Setter Property="Padding" Value="8,0,6,0" />
-    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontSize" Value="12" />
   </Style>
 
   <Style Selector="ComboBoxItem">

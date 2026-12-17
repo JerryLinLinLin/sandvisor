@@ -33,7 +33,7 @@
             BorderBrush="{DynamicResource LineBrush}"
             BorderThickness="0,0,1,0"
             Padding="10,12">
-      <Grid RowDefinitions="Auto,Auto,*,Auto,Auto,Auto">
+      <Grid RowDefinitions="Auto,Auto,*,Auto,Auto">
         <!-- Brand + Collapse Toggle -->
         <Grid Grid.Row="0"
               Height="36"
@@ -150,98 +150,8 @@
                 Margin="6,10"
                 Background="{DynamicResource LineBrush}" />
 
-        <!-- Live Activity & Quick Launch Status Block (Interactive ONLY When Jump Target Exists) -->
-        <Panel Grid.Row="4">
-          <Button x:Name="SidebarStatusButton"
-                  Classes="SidebarStatusBtn"
-                  Classes.Collapsed="{Binding IsSidebarCollapsed}"
-                  IsVisible="{Binding HasSidebarJumpTarget}"
-                  Command="{Binding JumpToActiveSidebarOperationCommand}"
-                  ToolTip.Tip="{Binding StandbyTooltipText}">
-            <Panel>
-              <Grid ColumnDefinitions="Auto,*"
-                    VerticalAlignment="Center"
-                    IsVisible="{Binding IsSidebarExpanded}">
-                <Panel Grid.Column="0" Width="15" Height="15" Margin="0,0,7,0" VerticalAlignment="Center">
-                  <Ellipse Classes="StatusPulseRing"
-                           IsVisible="{Binding IsSidebarStatusBusy}" />
-                  <Ellipse Classes="StatusDot"
-                           Classes.On="{Binding IsStandbyDotOn}"
-                           Classes.Blue="{Binding IsStandbyDotBlue}"
-                           Classes.Warn="{Binding IsStandbyDotWarn}"
-                           Classes.Off="{Binding IsStandbyDotOff}" />
-                </Panel>
-                <TextBlock Grid.Column="1"
-                           Text="{Binding StandbyStatusText}"
-                           FontSize="12"
-                           FontWeight="Medium"
-                           Foreground="{DynamicResource InkBrush}"
-                           TextTrimming="CharacterEllipsis"
-                           VerticalAlignment="Center" />
-              </Grid>
-
-              <Panel Width="15"
-                     Height="15"
-                     HorizontalAlignment="Center"
-                     VerticalAlignment="Center"
-                     IsVisible="{Binding IsSidebarCollapsed}">
-                <Ellipse Classes="StatusPulseRing"
-                         IsVisible="{Binding IsSidebarStatusBusy}" />
-                <Ellipse Classes="StatusDot"
-                         Classes.On="{Binding IsStandbyDotOn}"
-                         Classes.Blue="{Binding IsStandbyDotBlue}"
-                         Classes.Warn="{Binding IsStandbyDotWarn}"
-                         Classes.Off="{Binding IsStandbyDotOff}" />
-              </Panel>
-            </Panel>
-          </Button>
-
-          <Border x:Name="SidebarStatusStatic"
-                  Classes="SidebarStatusStatic"
-                  Classes.Collapsed="{Binding IsSidebarCollapsed}"
-                  IsVisible="{Binding HasNoSidebarJumpTarget}"
-                  ToolTip.Tip="{Binding StandbyTooltipText}">
-            <Panel>
-              <Grid ColumnDefinitions="Auto,*"
-                    VerticalAlignment="Center"
-                    IsVisible="{Binding IsSidebarExpanded}">
-                <Panel Grid.Column="0" Width="15" Height="15" Margin="0,0,7,0" VerticalAlignment="Center">
-                  <Ellipse Classes="StatusPulseRing"
-                           IsVisible="{Binding IsSidebarStatusBusy}" />
-                  <Ellipse Classes="StatusDot"
-                           Classes.On="{Binding IsStandbyDotOn}"
-                           Classes.Blue="{Binding IsStandbyDotBlue}"
-                           Classes.Warn="{Binding IsStandbyDotWarn}"
-                           Classes.Off="{Binding IsStandbyDotOff}" />
-                </Panel>
-                <TextBlock Grid.Column="1"
-                           Text="{Binding StandbyStatusText}"
-                           FontSize="12"
-                           FontWeight="Medium"
-                           Foreground="{DynamicResource InkBrush}"
-                           TextTrimming="CharacterEllipsis"
-                           VerticalAlignment="Center" />
-              </Grid>
-
-              <Panel Width="15"
-                     Height="15"
-                     HorizontalAlignment="Center"
-                     VerticalAlignment="Center"
-                     IsVisible="{Binding IsSidebarCollapsed}">
-                <Ellipse Classes="StatusPulseRing"
-                         IsVisible="{Binding IsSidebarStatusBusy}" />
-                <Ellipse Classes="StatusDot"
-                         Classes.On="{Binding IsStandbyDotOn}"
-                         Classes.Blue="{Binding IsStandbyDotBlue}"
-                         Classes.Warn="{Binding IsStandbyDotWarn}"
-                         Classes.Off="{Binding IsStandbyDotOff}" />
-              </Panel>
-            </Panel>
-          </Border>
-        </Panel>
-
-        <!-- Anchored Settings Nav at Bottom -->
-        <Button Grid.Row="5"
+        <!-- Anchored Settings Nav at Bottom (Pure Navigation Rail) -->
+        <Button Grid.Row="4"
                 Classes="NavBtn"
                 Classes.Active="{Binding IsSettingsSelected}"
                 Classes.Collapsed="{Binding IsSidebarCollapsed}"
@@ -283,6 +193,102 @@
                         Orientation="Horizontal"
                         Spacing="4"
                         VerticalAlignment="Center">
+              <!-- ADAPTIVE TOP-BAR STATUS TRIGGER (Proposal C: Icon-Only When Idle, Compact Pill When Busy/Warning/Offline) -->
+              <Panel x:Name="TopBarStatusTriggerHost" VerticalAlignment="Center">
+                <!-- Idle / Disabled: Silent 30x30 Outline Activity Icon + Corner Status Dot Badge -->
+                <Button x:Name="TopBarStatusIconButton"
+                        Classes="IconBtn"
+                        IsVisible="{Binding IsTopBarStatusIconOnly}"
+                        Command="{Binding ToggleStatusPopoverCommand}"
+                        ToolTip.Tip="{Binding StandbyTooltipText}">
+                  <Panel Width="20" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Activity"
+                                      IconSize="16"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center" />
+                    <Border Width="9"
+                            Height="9"
+                            CornerRadius="4.5"
+                            Background="{DynamicResource MainBgBrush}"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Top">
+                      <Ellipse Width="6"
+                               Height="6"
+                               Classes="StatusDot"
+                               Classes.On="{Binding IsStandbyDotOn}"
+                               Classes.Off="{Binding IsStandbyDotOff}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center" />
+                    </Border>
+                  </Panel>
+                </Button>
+
+                <!-- Busy: Auto-Expanded Compact Pill with Inline Spinner -->
+                <Button x:Name="TopBarStatusBusyButton"
+                        Classes="TopBarStatusPill Busy"
+                        IsVisible="{Binding IsTopBarStatusBusyPill}"
+                        Command="{Binding ToggleStatusPopoverCommand}"
+                        ToolTip.Tip="{Binding StandbyTooltipText}">
+                  <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                    <Panel Width="13" Height="13" VerticalAlignment="Center">
+                      <Ellipse Width="13"
+                               Height="13"
+                               Stroke="{DynamicResource LineStrongBrush}"
+                               StrokeThickness="1.7" />
+                      <Arc Classes="OnboardingSpinner"
+                           Width="13"
+                           Height="13"
+                           StartAngle="0"
+                           SweepAngle="105"
+                           Stroke="{DynamicResource AccentTextBrush}"
+                           StrokeThickness="1.7"
+                           StrokeLineCap="Round" />
+                    </Panel>
+                    <TextBlock Text="{Binding StandbyStatusText}"
+                               MaxWidth="210"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+
+                <!-- Warning: Auto-Expanded Calm Amber Pill -->
+                <Button x:Name="TopBarStatusWarnButton"
+                        Classes="TopBarStatusPill Warn"
+                        IsVisible="{Binding IsTopBarStatusWarnPill}"
+                        Command="{Binding ToggleStatusPopoverCommand}"
+                        ToolTip.Tip="{Binding StandbyTooltipText}">
+                  <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="AlertTriangle"
+                                      IconSize="13"
+                                      Foreground="{DynamicResource DotWarnBrush}"
+                                      VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding StandbyStatusText}"
+                               MaxWidth="210"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+
+                <!-- Offline: Auto-Expanded Danger Pill -->
+                <Button x:Name="TopBarStatusOfflineButton"
+                        Classes="TopBarStatusPill Danger"
+                        IsVisible="{Binding IsTopBarStatusOfflinePill}"
+                        Command="{Binding ToggleStatusPopoverCommand}"
+                        ToolTip.Tip="{Binding StandbyTooltipText}">
+                  <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Unplug"
+                                      IconSize="13"
+                                      StrokeThickness="1.75"
+                                      Foreground="{DynamicResource DangerBrush}"
+                                      VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding StandbyStatusText}"
+                               MaxWidth="210"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+              </Panel>
+
               <Button Classes="IconBtn"
                       Command="{Binding ToggleThemeCommand}"
                       ToolTip.Tip="{Binding SettingsToggleThemeTooltip, Source={x:Static loc:Loc.Instance}}">
@@ -359,6 +365,168 @@
     <!-- FULL-CANVAS FIRST-RUN ONBOARDING SHELL (Mounted ONLY While IsOnboardingActive == true) -->
     <ContentControl x:Name="OnboardingViewHost"
                     IsVisible="{Binding IsOnboardingActive}" />
+
+    <!-- OVERLAY 0: TOP-BAR COMPACT STATUS DROPDOWN POPOVER -->
+    <Panel x:Name="TopBarStatusPopoverOverlay"
+           Classes="StatusPopoverOverlay"
+           IsVisible="{Binding IsStatusPopoverOpen}"
+           ZIndex="75">
+      <Border Background="Transparent"
+              PointerPressed="OnStatusPopoverBackdropPointerPressed" />
+
+      <Border x:Name="TopBarStatusPopoverCard"
+              Classes="StatusPopoverCard"
+              Width="292"
+              HorizontalAlignment="Right"
+              VerticalAlignment="Top"
+              Margin="0,50,167,0">
+        <StackPanel Spacing="0">
+          <!-- Status Summary Rows -->
+          <Border Padding="14,12,14,11"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,0,0,1">
+            <StackPanel Spacing="9">
+              <!-- Row 1: Quick Launch -->
+              <Grid ColumnDefinitions="Auto,*,Auto">
+                <Ellipse Grid.Column="0"
+                         Classes="StatusDot"
+                         Classes.On="{Binding IsStandbyDotOn}"
+                         Classes.Blue="{Binding IsStandbyDotBlue}"
+                         Classes.Warn="{Binding IsStandbyDotWarn}"
+                         Classes.Off="{Binding IsStandbyDotOff}"
+                         Margin="0,0,8,0"
+                         VerticalAlignment="Center" />
+                <TextBlock Grid.Column="1"
+                           Text="{Binding StatusPopoverQuickLaunchLabel, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12.5"
+                           FontWeight="Medium"
+                           Margin="0,0,8,0"
+                           VerticalAlignment="Center" />
+                <TextBlock Grid.Column="2"
+                           Text="{Binding StatusPopoverQuickLaunchValue}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           VerticalAlignment="Center" />
+              </Grid>
+
+              <!-- Row 2: Service -->
+              <Grid ColumnDefinitions="Auto,*,Auto">
+                <Ellipse Grid.Column="0"
+                         Classes="StatusDot"
+                         Classes.On="{Binding IsServiceConnected}"
+                         Classes.Danger="{Binding !IsServiceConnected}"
+                         Margin="0,0,8,0"
+                         VerticalAlignment="Center" />
+                <TextBlock Grid.Column="1"
+                           Text="{Binding StatusPopoverServiceLabel, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12.5"
+                           FontWeight="Medium"
+                           Margin="0,0,8,0"
+                           VerticalAlignment="Center" />
+                <TextBlock Grid.Column="2"
+                           Text="{Binding StatusPopoverServiceValue}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           VerticalAlignment="Center" />
+              </Grid>
+
+              <!-- Conditional Active Task Block -->
+              <Border IsVisible="{Binding HasStatusPopoverActiveTask}"
+                      Background="{DynamicResource SubtleBgBrush}"
+                      BorderBrush="{DynamicResource LineBrush}"
+                      BorderThickness="1"
+                      CornerRadius="7"
+                      Padding="10,9"
+                      Margin="0,2,0,0">
+                <StackPanel Spacing="7">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding StatusPopoverActiveTaskTitle}"
+                               FontSize="12"
+                               FontWeight="Medium"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="0,0,8,0"
+                               VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding StatusPopoverActiveProgressText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="11.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               VerticalAlignment="Center"
+                               IsVisible="{Binding HasStatusPopoverActiveProgress}" />
+                  </Grid>
+                  <ProgressBar Classes="FlatProgress"
+                               Height="4"
+                               MinHeight="4"
+                               Minimum="0"
+                               Maximum="100"
+                               Value="{Binding StatusPopoverActiveProgressPercent}"
+                               IsVisible="{Binding HasStatusPopoverActiveProgress}" />
+                  <Button x:Name="StatusPopoverJumpTaskButton"
+                          Classes="BtnQuietLink"
+                          Height="22"
+                          Padding="0"
+                          HorizontalAlignment="Left"
+                          Command="{Binding JumpToActiveSidebarOperationCommand}"
+                          Content="{Binding StatusPopoverViewDetails, Source={x:Static loc:Loc.Instance}}" />
+                </StackPanel>
+              </Border>
+
+              <!-- Conditional Warning / Offline Block -->
+              <Border Classes="StatusPopoverNotice"
+                      Classes.Offline="{Binding !IsServiceConnected}"
+                      IsVisible="{Binding HasStatusPopoverWarningCard}"
+                      CornerRadius="7"
+                      Padding="10,9"
+                      Margin="0,2,0,0">
+                <StackPanel Spacing="6">
+                  <TextBlock Text="{Binding StatusPopoverWarningMessage}"
+                             FontSize="12"
+                             LineHeight="17"
+                             TextWrapping="Wrap" />
+                  <Button x:Name="StatusPopoverJumpWarningButton"
+                          Classes="BtnQuietLink"
+                          Height="22"
+                          Padding="0"
+                          HorizontalAlignment="Left"
+                          IsVisible="{Binding HasStatusPopoverWarningJump}"
+                          Command="{Binding JumpToActiveSidebarOperationCommand}"
+                          Content="{Binding StatusPopoverViewDetails, Source={x:Static loc:Loc.Instance}}" />
+                </StackPanel>
+              </Border>
+            </StackPanel>
+          </Border>
+
+          <!-- Footer Link -> Activity Page -->
+          <Border Padding="6,5">
+            <Button x:Name="StatusPopoverViewActivityButton"
+                    Classes="BtnQuiet"
+                    Height="30"
+                    Padding="8,0"
+                    HorizontalAlignment="Stretch"
+                    HorizontalContentAlignment="Stretch"
+                    Command="{Binding OpenActivityFromStatusPopoverCommand}">
+              <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
+                <controls:SvgIcon Grid.Column="0"
+                                  Kind="Activity"
+                                  IconSize="14"
+                                  Margin="0,0,8,0"
+                                  VerticalAlignment="Center" />
+                <TextBlock Grid.Column="1"
+                           Text="{Binding StatusPopoverViewActivity, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12.5"
+                           VerticalAlignment="Center" />
+                <controls:SvgIcon Grid.Column="2"
+                                  Kind="ChevronRight"
+                                  IconSize="13"
+                                  Foreground="{DynamicResource InkMutedBrush}"
+                                  VerticalAlignment="Center" />
+              </Grid>
+            </Button>
+          </Border>
+        </StackPanel>
+      </Border>
+    </Panel>
 
     <!-- OVERLAY 1: FLOATING HIGH-CONTRAST SYSTEM NOTIFICATION TOAST STACK -->
     <ItemsControl x:Name="NotificationsOverlay"

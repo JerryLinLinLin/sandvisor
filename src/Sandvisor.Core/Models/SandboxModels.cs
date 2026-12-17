@@ -367,7 +367,8 @@ public sealed record SandvisorGlobalSettings(
     int MaxTelemetryStorageMb = 1024,
     NetworkProfileConfig? TemplateCustomNetworkProfile = null,
     string HomeTargetMode = "new",
-    string? HomeSelectedSandboxId = null);
+    string? HomeSelectedSandboxId = null,
+    bool EnableSidebarMica = true);
 
 public sealed record SandvisorStateDocument(
     int SchemaVersion,

@@ -1,26 +1,26 @@
 <Styles xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
-  <!-- Flat Apple-style Pill ToggleButton (36x20) -->
+  <!-- Flat Pill ToggleButton (Unified Compact 32x18) -->
   <Style Selector="ToggleButton.FlatToggle">
-    <Setter Property="Width" Value="36" />
-    <Setter Property="Height" Value="20" />
-    <Setter Property="MinWidth" Value="36" />
+    <Setter Property="Width" Value="32" />
+    <Setter Property="Height" Value="18" />
+    <Setter Property="MinWidth" Value="32" />
     <Setter Property="Padding" Value="0" />
     <Setter Property="Cursor" Value="Hand" />
     <Setter Property="FocusAdorner" Value="{x:Null}" />
     <Setter Property="Template">
       <ControlTemplate>
         <Border Name="SwitchTrack"
-                Width="36"
-                Height="20"
-                CornerRadius="10"
+                Width="32"
+                Height="18"
+                CornerRadius="9"
                 Background="{DynamicResource LineStrongBrush}"
                 Padding="2">
           <Border Name="SwitchKnob"
-                  Width="16"
-                  Height="16"
-                  CornerRadius="8"
+                  Width="14"
+                  Height="14"
+                  CornerRadius="7"
                   Background="{DynamicResource ToggleKnobBrush}"
                   HorizontalAlignment="Left"
                   RenderTransform="translateX(0px)" />
@@ -32,7 +32,7 @@
     <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
   </Style>
   <Style Selector="ToggleButton.FlatToggle:checked /template/ Border#SwitchKnob">
-    <Setter Property="RenderTransform" Value="translateX(16px)" />
+    <Setter Property="RenderTransform" Value="translateX(14px)" />
   </Style>
 
   <!-- Clean Rounded CheckBox (Applies Globally Including CheckBox.FlatCheck) -->

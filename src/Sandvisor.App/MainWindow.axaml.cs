@@ -92,6 +92,7 @@ public sealed partial class MainWindow : Window
 
         InitializeComponent();
         DataContext = _viewModel;
+        ApplySidebarMicaPreference();
         SyncActiveSectionView();
         SyncOnboardingHost();
         SyncModalHosts();
@@ -661,6 +662,13 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            if (_viewModel.IsStatusPopoverOpen)
+            {
+                _viewModel.CloseStatusPopoverCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
             if (_viewModel.IsActivitySelected && _viewModel.Activity.HasSelectedEntry)
             {
                 _viewModel.Activity.CloseDetailDrawerCommand.Execute(null);
@@ -700,6 +708,7 @@ public sealed partial class MainWindow : Window
             || _viewModel.IsHomeLaunching
             || _viewModel.ShowHomeOutdatedComposerOverlay
             || _viewModel.HasActiveDialog
+            || _viewModel.IsStatusPopoverOpen
             || _viewModel.IsWizardOpen
             || _viewModel.IsCustomNetworkDialogOpen
             || _viewModel.IsLicensesDialogOpen
@@ -719,6 +728,19 @@ public sealed partial class MainWindow : Window
         {
             await homeView.HandlePasteFromClipboardAsync();
         }
+    }
+
+    private void OnStatusPopoverBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        _viewModel.CloseStatusPopoverCommand.Execute(null);
+        e.Handled = true;
+    }
+
+    private void ApplySidebarMicaPreference()
+    {
+        TransparencyLevelHint = _viewModel.EnableSidebarMica
+            ? [WindowTransparencyLevel.Mica]
+            : [WindowTransparencyLevel.None];
     }
 
     private void OnLicensesBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
@@ -786,6 +808,12 @@ public sealed partial class MainWindow : Window
     {
         if (_cleanedUp)
         {
+            return;
+        }
+
+        if (e.PropertyName == nameof(MainViewModel.EnableSidebarMica))
+        {
+            ApplySidebarMicaPreference();
             return;
         }
 
