@@ -50,6 +50,7 @@ public sealed partial class GpuDriverManifestJsonContext : JsonSerializerContext
 public sealed partial class GpuDriverCacheManager
 {
     public const string CacheFilePrefix = "gpu-drivers-";
+    public const string SessionAttachmentFilePrefix = "gpu-lun1-";
     public const string ManifestFileName = "sandvisor-gpu-manifest.json";
     public const int CurrentManifestSchemaVersion = 1;
 
@@ -116,6 +117,48 @@ public sealed partial class GpuDriverCacheManager
         ArgumentException.ThrowIfNullOrWhiteSpace(driverHash);
 
         return Path.Combine(Path.GetFullPath(cacheDirectory), $"{CacheFilePrefix}{driverHash}.vhdx");
+    }
+
+    public static string GetSessionAttachmentVhdxPath(string ephemeralDirectory, Guid vmGuid)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(ephemeralDirectory);
+
+        if (vmGuid == Guid.Empty)
+        {
+            throw new ArgumentException("VM identifier must be non-empty.", nameof(vmGuid));
+        }
+
+        return Path.Combine(Path.GetFullPath(ephemeralDirectory), $"{SessionAttachmentFilePrefix}{vmGuid:N}.vhdx");
+    }
+
+    /// <summary>
+    /// Creates an ephemeral per-VM differencing VHDX backed by the immutable shared read-only
+    /// <paramref name="cacheVhdxPath"/> parent so multiple concurrent GPU-ON VMs can attach
+    /// SCSI LUN 1 simultaneously without hitting <c>vhdmp.sys</c> exclusive leaf ownership
+    /// (<c>0x80070005</c>).
+    /// </summary>
+    public string CreateSessionAttachmentVhdx(
+        string cacheVhdxPath,
+        string ephemeralDirectory,
+        Guid vmGuid)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(cacheVhdxPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(ephemeralDirectory);
+
+        string normalizedCachePath = Path.GetFullPath(cacheVhdxPath);
+        if (!File.Exists(normalizedCachePath))
+        {
+            throw new FileNotFoundException(
+                $"GPU driver cache VHDX '{normalizedCachePath}' does not exist.",
+                normalizedCachePath);
+        }
+
+        string normalizedEphemeralDir = Path.GetFullPath(ephemeralDirectory);
+        Directory.CreateDirectory(normalizedEphemeralDir);
+
+        string attachmentPath = GetSessionAttachmentVhdxPath(normalizedEphemeralDir, vmGuid);
+        _vhdxManager.CreateDifferencingVhdx(attachmentPath, normalizedCachePath);
+        return attachmentPath;
     }
 
     /// <summary>

@@ -701,6 +701,7 @@
                     <Ellipse Classes="StatusDot"
                              Classes.On="{Binding IsStandbyDotOn}"
                              Classes.Blue="{Binding IsStandbyDotBlue}"
+                             Classes.Warn="{Binding IsStandbyDotWarn}"
                              Classes.Off="{Binding IsStandbyDotOff}" />
                     <TextBlock Text="{Binding SummaryStandbyText}"
                                FontSize="13"

@@ -2422,7 +2422,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             gpuMode: GpuMode.Default,
             hasGpuPv: true,
             gpuDriverCacheHash: "abcdef0123456789",
-            gpuDriverCacheVhdxPath: FakeStandbyCachePath,
+            gpuDriverDiffVhdxPath: FakeStandbyCachePath,
             targetHostGpus: syntheticHostGpus);
 
         Assert.Equal(GpuMode.Default, gpuStandbyHandle.GpuMode);
@@ -2904,7 +2904,178 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         WarmStandbyStatus disabledStatus = await warmStandbyPool.GetStatusAsync(ct);
         Assert.False(disabledStatus.Enabled);
         Assert.False(disabledStatus.Ready);
+        Assert.False(disabledStatus.IsPreparing);
+        Assert.Null(disabledStatus.LastError);
         Assert.False(warmStandbyPool.GetStatus().Enabled);
+    }
+
+    [Fact]
+    public async Task GpuSessionAttachmentVhdxAndWarmStandbyFailureRecoveryWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        _configStore.EnsureDirectoryStructure();
+
+        // 1. Real virtdisk.dll verification: two concurrent VMs get distinct ephemeral LUN 1 differencing
+        //    VHDX files whose parent chains both resolve to the single immutable read-only GPU driver cache VHDX.
+        var vhdxManager = new VhdxManager();
+        var cacheManager = new GpuDriverCacheManager(_configStore.CacheDirectory, vhdxManager);
+        string sharedCacheVhdx = GpuDriverCacheManager.GetCacheVhdxPath(_configStore.CacheDirectory, "0123456789abcdef");
+
+        vhdxManager.CreateDynamicBaseVhdx(sharedCacheVhdx, maxSizeBytes: 64UL * 1024 * 1024);
+        vhdxManager.SetReadOnlyLock(sharedCacheVhdx, readOnly: true);
+
+        Guid vm1Guid = Guid.NewGuid();
+        Guid vm2Guid = Guid.NewGuid();
+        string vm1Lun1Diff = cacheManager.CreateSessionAttachmentVhdx(sharedCacheVhdx, _configStore.EphemeralDirectory, vm1Guid);
+        string vm2Lun1Diff = cacheManager.CreateSessionAttachmentVhdx(sharedCacheVhdx, _configStore.EphemeralDirectory, vm2Guid);
+
+        try
+        {
+            Assert.NotEqual(vm1Lun1Diff, vm2Lun1Diff, StringComparer.OrdinalIgnoreCase);
+            Assert.True(File.Exists(vm1Lun1Diff));
+            Assert.True(File.Exists(vm2Lun1Diff));
+            Assert.StartsWith(
+                GpuDriverCacheManager.SessionAttachmentFilePrefix,
+                Path.GetFileName(vm1Lun1Diff),
+                StringComparison.OrdinalIgnoreCase);
+            Assert.StartsWith(
+                GpuDriverCacheManager.SessionAttachmentFilePrefix,
+                Path.GetFileName(vm2Lun1Diff),
+                StringComparison.OrdinalIgnoreCase);
+
+            IReadOnlyList<string> vm1Chain = vhdxManager.ResolveParentChain(vm1Lun1Diff);
+            IReadOnlyList<string> vm2Chain = vhdxManager.ResolveParentChain(vm2Lun1Diff);
+            Assert.Equal(2, vm1Chain.Count);
+            Assert.Equal(2, vm2Chain.Count);
+            Assert.Equal(Path.GetFullPath(sharedCacheVhdx), Path.GetFullPath(vm1Chain[1]), StringComparer.OrdinalIgnoreCase);
+            Assert.Equal(Path.GetFullPath(sharedCacheVhdx), Path.GetFullPath(vm2Chain[1]), StringComparer.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            HostEnvironmentService.TryDeleteDiskBestEffort(vhdxManager, vm1Lun1Diff);
+            HostEnvironmentService.TryDeleteDiskBestEffort(vhdxManager, vm2Lun1Diff);
+            vhdxManager.SetReadOnlyLock(sharedCacheVhdx, readOnly: false);
+            HostEnvironmentService.TryDeleteDiskBestEffort(vhdxManager, sharedCacheVhdx);
+        }
+
+        // 2. Real WarmStandbyPool failure tracking & bounded automatic retry:
+        //    Seed a compatible sealed template pointing at a non-VHDX file so ReplenishCoreAsync fails
+        //    deterministically inside CreateDifferencingVhdx without touching live HCS/HCN host state.
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-standby-fail", "Win11 Standby Fail Base", ct);
+        string invalidTemplateVhdx = Path.Combine(_configStore.TemplatesDirectory, "tpl-standby-fail.vhdx");
+        await File.WriteAllTextAsync(invalidTemplateVhdx, "not-a-valid-vhdx", ct);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var failingTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-standby-fail",
+            Name: "Failing Template",
+            Description: "Triggers deterministic standby replenish failure",
+            BaseImageId: baseImage.Id,
+            VhdxPath: invalidTemplateVhdx,
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+
+        await _configStore.UpsertTemplateAsync(failingTemplate, ct);
+        SandvisorGlobalSettings settings = await _configStore.GetSettingsAsync(ct);
+        await _configStore.UpdateSettingsAsync(
+            settings with
+            {
+                EnableWarmStandby = true,
+                DefaultTemplateId = failingTemplate.Id,
+                DefaultNetworkMode = NetworkIsolationMode.AirGapped,
+                DefaultGpuMode = GpuMode.Disabled,
+            },
+            ct);
+
+        var activityLog = new ActivityLogStore();
+        await using var warmStandbyPool = new WarmStandbyPool(
+            _configStore,
+            new HcsComputeManager(),
+            new HcnNetworkManager(),
+            vhdxManager);
+        warmStandbyPool.AttachActivityLog(activityLog);
+        warmStandbyPool.RetryBackoffDelays =
+        [
+            TimeSpan.FromMilliseconds(25),
+            TimeSpan.FromMilliseconds(25),
+        ];
+
+        await warmStandbyPool.ReconcileAsync(ct);
+
+        // Wait for initial attempt + 2 bounded retries (3 total StandbyFailed records) and verify retries stop.
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        int failedCount = 0;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            IReadOnlyList<ActivityLogEntry> entries = activityLog.GetSnapshot();
+            failedCount = entries.Count(static e => string.Equals(e.TitleKey, "Activity.StandbyFailed", StringComparison.Ordinal));
+            WarmStandbyStatus probe = warmStandbyPool.GetStatus();
+            if (failedCount >= 3 && !probe.IsPreparing && !string.IsNullOrWhiteSpace(probe.LastError))
+            {
+                break;
+            }
+
+            await Task.Delay(25, ct);
+        }
+
+        // Wait one extra backoff interval to prove retries stay bounded (do not keep spinning).
+        await Task.Delay(100, ct);
+        int settledFailedCount = activityLog
+            .GetSnapshot()
+            .Count(static e => string.Equals(e.TitleKey, "Activity.StandbyFailed", StringComparison.Ordinal));
+        Assert.Equal(3, settledFailedCount);
+
+        WarmStandbyStatus failedSync = warmStandbyPool.GetStatus();
+        WarmStandbyStatus failedAsync = await warmStandbyPool.GetStatusAsync(ct);
+        Assert.True(failedSync.Enabled);
+        Assert.False(failedSync.Ready);
+        Assert.False(failedSync.IsPreparing);
+        Assert.False(string.IsNullOrWhiteSpace(failedSync.LastError));
+        Assert.True(failedAsync.Enabled);
+        Assert.False(failedAsync.Ready);
+        Assert.False(failedAsync.IsPreparing);
+        Assert.Equal(failedSync.LastError, failedAsync.LastError);
+        Assert.True(warmStandbyPool.NeedsRecovery());
+
+        // Invalidating an unrelated template must NOT wipe out the default template's failed status.
+        await warmStandbyPool.InvalidateTemplateAsync("tpl-unrelated-template", ct);
+        WarmStandbyStatus afterUnrelatedInvalidate = warmStandbyPool.GetStatus();
+        Assert.Equal(failedSync.LastError, afterUnrelatedInvalidate.LastError);
+        Assert.True(warmStandbyPool.NeedsRecovery());
+
+        // Invalidating the failed template clears LastError cleanly.
+        await warmStandbyPool.InvalidateTemplateAsync(failingTemplate.Id, ct);
+        WarmStandbyStatus afterMatchingInvalidate = warmStandbyPool.GetStatus();
+        Assert.Null(afterMatchingInvalidate.LastError);
+
+        // Re-trigger once so LastError is populated again, then verify disabling WarmStandby clears LastError and NeedsRecovery.
+        warmStandbyPool.RetryBackoffDelays = [];
+        await warmStandbyPool.ReconcileAsync(ct);
+        DateTimeOffset retriggerDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (DateTimeOffset.UtcNow < retriggerDeadline)
+        {
+            WarmStandbyStatus probe = warmStandbyPool.GetStatus();
+            if (!probe.IsPreparing && !string.IsNullOrWhiteSpace(probe.LastError))
+            {
+                break;
+            }
+
+            await Task.Delay(25, ct);
+        }
+
+        Assert.False(string.IsNullOrWhiteSpace(warmStandbyPool.GetStatus().LastError));
+        await _configStore.UpdateSettingsAsync(settings with { EnableWarmStandby = false }, ct);
+        await warmStandbyPool.ReconcileAsync(ct);
+
+        WarmStandbyStatus clearedStatus = await warmStandbyPool.GetStatusAsync(ct);
+        Assert.False(clearedStatus.Enabled);
+        Assert.False(clearedStatus.Ready);
+        Assert.False(clearedStatus.IsPreparing);
+        Assert.Null(clearedStatus.LastError);
+        Assert.False(warmStandbyPool.NeedsRecovery());
     }
 
     [Fact]

@@ -499,6 +499,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     // ---------- Unified Live Sidebar Status Block (Positioned Above Settings) ----------
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasWarmStandbyFailure))]
     [NotifyPropertyChangedFor(nameof(IsSidebarStatusBusy))]
     [NotifyPropertyChangedFor(nameof(HasSidebarJumpTarget))]
     [NotifyPropertyChangedFor(nameof(HasNoSidebarJumpTarget))]
@@ -507,6 +508,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsStandbyDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsStandbyDotOff))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconOnly))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusUpdateReadyIcon))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotBlue))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotOff))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusBusyPill))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusWarnPill))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusOfflinePill))]
@@ -525,6 +530,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public partial WarmStandbyStatus WarmStandbyStatus { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasWarmStandbyFailure))]
     [NotifyPropertyChangedFor(nameof(IsSidebarStatusBusy))]
     [NotifyPropertyChangedFor(nameof(HasSidebarJumpTarget))]
     [NotifyPropertyChangedFor(nameof(HasNoSidebarJumpTarget))]
@@ -533,6 +539,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsStandbyDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsStandbyDotOff))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconOnly))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusUpdateReadyIcon))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotBlue))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotOff))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusBusyPill))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusWarnPill))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusOfflinePill))]
@@ -707,6 +717,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         return false;
     }
 
+    public bool HasWarmStandbyFailure =>
+        IsServiceConnected
+        && HasAnyCompatibleBaseImage
+        && HasAnyCompatibleSealedTemplate
+        && !HasAllTemplatesOutdated
+        && WarmStandbyStatus is { Enabled: true, Ready: false, IsPreparing: false }
+        && !string.IsNullOrWhiteSpace(WarmStandbyStatus.LastError);
+
     public bool IsSidebarStatusBusy
     {
         get
@@ -720,7 +738,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 && HasAnyCompatibleBaseImage
                 && HasAnyCompatibleSealedTemplate
                 && !HasAllTemplatesOutdated
-                && WarmStandbyStatus is { Enabled: true, Ready: false };
+                && WarmStandbyStatus is { Enabled: true, Ready: false, IsPreparing: true };
         }
     }
 
@@ -728,11 +746,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public bool IsStandbyDotWarn => !IsSidebarStatusBusy
         && IsServiceConnected
-        && _lastState is not null
-        && (!HasBaseImageInstalled
-            || HasAllBaseImagesOutdated
-            || HasAllTemplatesOutdated
-            || !HasAnyCompatibleSealedTemplate);
+        && ((_lastState is not null
+                && (!HasBaseImageInstalled
+                    || HasAllBaseImagesOutdated
+                    || HasAllTemplatesOutdated
+                    || !HasAnyCompatibleSealedTemplate))
+            || HasWarmStandbyFailure);
 
     public bool IsStandbyDotOn => !IsSidebarStatusBusy && !IsStandbyDotWarn && IsServiceConnected && WarmStandbyStatus is { Enabled: true, Ready: true };
 
@@ -777,7 +796,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return Loc.Instance.StatusPopoverPaused;
             }
 
-            return WarmStandbyStatus.Ready ? Loc.Instance.StatusPopoverReady : Loc.Instance.StandbyPreparing;
+            if (WarmStandbyStatus.Ready)
+            {
+                return Loc.Instance.StatusPopoverReady;
+            }
+
+            if (WarmStandbyStatus.IsPreparing)
+            {
+                return Loc.Instance.StandbyPreparing;
+            }
+
+            return !string.IsNullOrWhiteSpace(WarmStandbyStatus.LastError)
+                ? Loc.Instance.StandbyFailedShort
+                : Loc.Instance.StandbyStandingBy;
         }
     }
 
@@ -867,7 +898,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return Loc.Instance.StandbyDisabled;
             }
 
-            return WarmStandbyStatus.Ready ? Loc.Instance.StandbyReady : Loc.Instance.StandbyPreparing;
+            if (WarmStandbyStatus.Ready)
+            {
+                return Loc.Instance.StandbyReady;
+            }
+
+            if (WarmStandbyStatus.IsPreparing)
+            {
+                return Loc.Instance.StandbyPreparing;
+            }
+
+            return !string.IsNullOrWhiteSpace(WarmStandbyStatus.LastError)
+                ? Loc.Instance.StandbyFailed
+                : Loc.Instance.StandbyStandingBy;
         }
     }
 
@@ -920,12 +963,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return Loc.Instance.HomeNoTemplateOverlayDesc;
             }
 
+            if (HasWarmStandbyFailure)
+            {
+                return Loc.Instance.StandbyFailedTooltip;
+            }
+
             int runningCount = CountRunningUserSandboxes();
             string baseTooltip = !WarmStandbyStatus.Enabled
                 ? Loc.Instance.StandbyDisabledTooltip
                 : WarmStandbyStatus.Ready
                     ? Loc.Instance.StandbyReadyTooltip
-                    : Loc.Instance.StandbyWarmingTooltip;
+                    : WarmStandbyStatus.IsPreparing
+                        ? Loc.Instance.StandbyWarmingTooltip
+                        : Loc.Instance.StandbyIdleTooltip;
 
             return runningCount > 0
                 ? $"{baseTooltip} ({Loc.FormatApp("Standby.RunningCountFormat", runningCount)})"
@@ -4387,6 +4437,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HomeOutdatedOverlayTitle));
         OnPropertyChanged(nameof(HomeOutdatedOverlaySubtitle));
         OnPropertyChanged(nameof(HomeOutdatedOverlayActionText));
+        OnPropertyChanged(nameof(HasWarmStandbyFailure));
         OnPropertyChanged(nameof(IsSidebarStatusBusy));
         OnPropertyChanged(nameof(HasSidebarJumpTarget));
         OnPropertyChanged(nameof(HasNoSidebarJumpTarget));

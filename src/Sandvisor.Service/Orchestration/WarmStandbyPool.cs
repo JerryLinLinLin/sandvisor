@@ -39,7 +39,7 @@ public sealed class ActiveVmHandle
         int memoryLimitMb = 4096,
         bool vpnTunnelPrewarmed = false,
         string? gpuDriverCacheHash = null,
-        string? gpuDriverCacheVhdxPath = null,
+        string? gpuDriverDiffVhdxPath = null,
         IReadOnlyList<HostGpuDeviceInfo>? targetHostGpus = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(computeSystemId);
@@ -73,7 +73,7 @@ public sealed class ActiveVmHandle
         MemoryLimitMb = memoryLimitMb;
         VpnTunnelPrewarmed = vpnTunnelPrewarmed;
         GpuDriverCacheHash = gpuDriverCacheHash;
-        GpuDriverCacheVhdxPath = gpuDriverCacheVhdxPath;
+        GpuDriverDiffVhdxPath = gpuDriverDiffVhdxPath;
         TargetHostGpus = targetHostGpus is { Count: > 0 } ? [.. targetHostGpus] : [];
     }
 
@@ -121,7 +121,7 @@ public sealed class ActiveVmHandle
 
     public string? GpuDriverCacheHash { get; }
 
-    public string? GpuDriverCacheVhdxPath { get; }
+    public string? GpuDriverDiffVhdxPath { get; }
 
     public IReadOnlyList<HostGpuDeviceInfo> TargetHostGpus { get; }
 }
@@ -145,6 +145,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
     private const int StandbyMemoryLimitMb = 4096;
     private const int StandbyMaxProcessors = 4;
+    private const int MaxStatusErrorLength = 240;
     private const string SeedDirectoryName = "standby-seed";
     private const string SeedShareName = "standby-seed";
     private const string SeedShareAccessName = "LocalSeed";
@@ -152,6 +153,12 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private static readonly TimeSpan s_guestReadyTimeout = TimeSpan.FromSeconds(90);
     private static readonly TimeSpan s_liveMemoryQueryTtl = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan s_shutdownTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan[] s_defaultRetryBackoffDelays =
+    [
+        TimeSpan.FromSeconds(5),
+        TimeSpan.FromSeconds(15),
+        TimeSpan.FromSeconds(45),
+    ];
 
     private readonly SandvisorConfigStore _configStore;
     private readonly HcsComputeManager _hcsComputeManager;
@@ -161,11 +168,13 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private readonly GuestControlClient _guestControlClient;
     private readonly ILogger<WarmStandbyPool> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Lock _retryLock = new();
     private readonly CancellationTokenSource _poolCts = new();
     private ActivityLogStore? _activityLog;
 
     private StandbyEntry? _standby;
     private CancellationTokenSource? _replenishCts;
+    private CancellationTokenSource? _retryCts;
     private Task? _replenishTask;
     private string? _replenishingTemplateId;
     private string? _replenishingTemplateVhdxPath;
@@ -175,6 +184,11 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private int? _replenishingProcessorCount;
     private int? _replenishingMemoryLimitMb;
     private volatile bool _lastKnownEnabled;
+    private long _replenishGeneration;
+    private int _isPreparing;
+    private int _consecutiveFailures;
+    private string? _lastError;
+    private string? _lastFailedTemplateId;
     private int _estimatedMemoryMb;
     private long _lastMemoryQueryTimestamp;
     private int _disposed;
@@ -200,9 +214,19 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         _guestControlClient = new GuestControlClient(_logger);
     }
 
+    internal TimeSpan[] RetryBackoffDelays { get; set; } = s_defaultRetryBackoffDelays;
+
     public void AttachActivityLog(ActivityLogStore activityLog)
     {
         _activityLog = activityLog;
+    }
+
+    public bool NeedsRecovery()
+    {
+        return Volatile.Read(ref _disposed) == 0
+            && _lastKnownEnabled
+            && Volatile.Read(ref _standby) is null
+            && Volatile.Read(ref _isPreparing) == 0;
     }
 
     public Task StartAsync(CancellationToken cancellationToken = default)
@@ -210,7 +234,12 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         return ReconcileAsync(cancellationToken);
     }
 
-    public async Task ReconcileAsync(CancellationToken cancellationToken = default)
+    public Task ReconcileAsync(CancellationToken cancellationToken = default)
+    {
+        return ReconcileCoreAsync(fromAutomaticRetry: false, cancellationToken);
+    }
+
+    private async Task ReconcileCoreAsync(bool fromAutomaticRetry, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
@@ -220,6 +249,12 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             if (Volatile.Read(ref _disposed) != 0)
             {
                 return;
+            }
+
+            CancelPendingRetry();
+            if (!fromAutomaticRetry)
+            {
+                Interlocked.Exchange(ref _consecutiveFailures, 0);
             }
 
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
@@ -235,6 +270,9 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             {
                 await CancelReplenishUnlockedAsync().ConfigureAwait(false);
                 await TeardownCurrentStandbyUnlockedAsync().ConfigureAwait(false);
+                Volatile.Write(ref _lastError, null);
+                Volatile.Write(ref _lastFailedTemplateId, null);
+                Interlocked.Exchange(ref _consecutiveFailures, 0);
                 CleanupOutdatedStandbyDisksUnlocked(state);
                 return;
             }
@@ -288,6 +326,9 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
                 if (matchesTarget)
                 {
+                    Volatile.Write(ref _lastError, null);
+                    Volatile.Write(ref _lastFailedTemplateId, null);
+                    Interlocked.Exchange(ref _consecutiveFailures, 0);
                     CleanupOutdatedStandbyDisksUnlocked(state);
                     return;
                 }
@@ -297,6 +338,20 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             }
 
             CleanupOutdatedStandbyDisksUnlocked(state);
+
+            // If the prior replenish already finished teardown and cleared _isPreparing, await its
+            // final state-machine transition so this reconcile never skips scheduling due to a micro-race.
+            if (_replenishTask is not null && !_replenishTask.IsCompleted && Volatile.Read(ref _isPreparing) == 0)
+            {
+                try
+                {
+                    await _replenishTask.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected if the finishing replenish was canceled.
+                }
+            }
 
             if (_replenishTask is null || _replenishTask.IsCompleted)
             {
@@ -329,15 +384,34 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 return;
             }
 
-            if (_replenishTask is not null
+            bool matchesReplenishing = _replenishTask is not null
                 && !_replenishTask.IsCompleted
-                && string.Equals(_replenishingTemplateId, templateId, StringComparison.OrdinalIgnoreCase))
+                && string.Equals(_replenishingTemplateId, templateId, StringComparison.OrdinalIgnoreCase);
+            bool matchesStandby = _standby is not null
+                && string.Equals(_standby.Handle.TemplateId, templateId, StringComparison.OrdinalIgnoreCase);
+            bool matchesLastFailed = string.Equals(
+                Volatile.Read(ref _lastFailedTemplateId),
+                templateId,
+                StringComparison.OrdinalIgnoreCase);
+
+            if (matchesReplenishing || matchesStandby || matchesLastFailed)
+            {
+                CancelPendingRetry();
+            }
+
+            if (matchesReplenishing)
             {
                 await CancelReplenishUnlockedAsync().ConfigureAwait(false);
             }
 
-            if (_standby is not null
-                && string.Equals(_standby.Handle.TemplateId, templateId, StringComparison.OrdinalIgnoreCase))
+            if (matchesReplenishing || matchesStandby || matchesLastFailed)
+            {
+                Volatile.Write(ref _lastError, null);
+                Volatile.Write(ref _lastFailedTemplateId, null);
+                Interlocked.Exchange(ref _consecutiveFailures, 0);
+            }
+
+            if (matchesStandby && _standby is not null)
             {
                 string invalidatedVmId = _standby.Handle.ComputeSystemId;
                 NetworkIsolationMode invalidatedNetwork = _standby.Handle.NetworkMode;
@@ -385,6 +459,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             if (_standby is null)
             {
                 triggerReplenish = _lastKnownEnabled && (_replenishTask is null || _replenishTask.IsCompleted);
+                if (triggerReplenish)
+                {
+                    CancelPendingRetry();
+                }
             }
             else
             {
@@ -406,6 +484,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     _standby = null;
                     Volatile.Write(ref _estimatedMemoryMb, 0);
                     Volatile.Write(ref _lastMemoryQueryTimestamp, 0);
+                    CancelPendingRetry();
                     triggerReplenish = true;
                 }
                 else
@@ -453,7 +532,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 claimedEntry.Handle.ComputeSystemId,
                 claimedEntry.Handle.NetworkEndpoint,
                 claimedEntry.Handle.EphemeralVhdxPath,
-                claimedEntry.Handle.VmgsPath).ConfigureAwait(false);
+                claimedEntry.Handle.VmgsPath,
+                claimedEntry.Handle.GpuDriverDiffVhdxPath).ConfigureAwait(false);
 
             if (triggerReplenish)
             {
@@ -561,18 +641,37 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
     public WarmStandbyStatus GetStatus()
     {
+        bool enabled = _lastKnownEnabled;
         StandbyEntry? current = Volatile.Read(ref _standby);
         bool ready = current is not null
             && !current.Handle.SystemHandle.IsClosed
             && !current.Handle.SystemHandle.IsInvalid;
 
+        if (ready)
+        {
+            return new WarmStandbyStatus(
+                Enabled: enabled,
+                Ready: true,
+                TemplateId: current!.Handle.TemplateId,
+                TemplateName: current!.Handle.TemplateName,
+                ComputeSystemId: current!.Handle.ComputeSystemId,
+                EstimatedMemoryMb: Volatile.Read(ref _estimatedMemoryMb),
+                IsPreparing: false,
+                LastError: null);
+        }
+
+        bool isPreparing = enabled && Volatile.Read(ref _isPreparing) != 0;
+        string? lastError = enabled && !isPreparing ? Volatile.Read(ref _lastError) : null;
+
         return new WarmStandbyStatus(
-            Enabled: _lastKnownEnabled,
-            Ready: ready,
-            TemplateId: ready ? current!.Handle.TemplateId : null,
-            TemplateName: ready ? current!.Handle.TemplateName : null,
-            ComputeSystemId: ready ? current!.Handle.ComputeSystemId : null,
-            EstimatedMemoryMb: ready ? Volatile.Read(ref _estimatedMemoryMb) : 0);
+            Enabled: enabled,
+            Ready: false,
+            TemplateId: null,
+            TemplateName: null,
+            ComputeSystemId: null,
+            EstimatedMemoryMb: 0,
+            IsPreparing: isPreparing,
+            LastError: lastError);
     }
 
     public async Task<WarmStandbyStatus> GetStatusAsync(CancellationToken cancellationToken = default)
@@ -585,7 +684,9 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 TemplateId: null,
                 TemplateName: null,
                 ComputeSystemId: null,
-                EstimatedMemoryMb: 0);
+                EstimatedMemoryMb: 0,
+                IsPreparing: false,
+                LastError: null);
         }
 
         SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
@@ -594,13 +695,18 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         StandbyEntry? current = Volatile.Read(ref _standby);
         if (current is null || current.Handle.SystemHandle.IsClosed || current.Handle.SystemHandle.IsInvalid)
         {
+            bool isPreparing = enabled && Volatile.Read(ref _isPreparing) != 0;
+            string? lastError = enabled && !isPreparing ? Volatile.Read(ref _lastError) : null;
+
             return new WarmStandbyStatus(
                 Enabled: enabled,
                 Ready: false,
                 TemplateId: null,
                 TemplateName: null,
                 ComputeSystemId: null,
-                EstimatedMemoryMb: 0);
+                EstimatedMemoryMb: 0,
+                IsPreparing: isPreparing,
+                LastError: lastError);
         }
 
         long lastQueryTs = Volatile.Read(ref _lastMemoryQueryTimestamp);
@@ -624,7 +730,9 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             TemplateId: current.Handle.TemplateId,
             TemplateName: current.Handle.TemplateName,
             ComputeSystemId: current.Handle.ComputeSystemId,
-            EstimatedMemoryMb: Volatile.Read(ref _estimatedMemoryMb));
+            EstimatedMemoryMb: Volatile.Read(ref _estimatedMemoryMb),
+            IsPreparing: false,
+            LastError: null);
     }
 
     public async ValueTask DisposeAsync()
@@ -634,11 +742,13 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             return;
         }
 
+        CancelPendingRetry();
         await _poolCts.CancelAsync().ConfigureAwait(false);
 
         await _gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
+            CancelPendingRetry();
             await CancelReplenishUnlockedAsync().ConfigureAwait(false);
             await TeardownCurrentStandbyUnlockedAsync().ConfigureAwait(false);
         }
@@ -699,10 +809,14 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         _replenishingGpuDriverCacheHash = gpuDriverCacheHash;
         _replenishingProcessorCount = processorCount;
         _replenishingMemoryLimitMb = memoryLimitMb;
+        long generation = Interlocked.Increment(ref _replenishGeneration);
+        Volatile.Write(ref _isPreparing, 1);
+        Volatile.Write(ref _lastError, null);
+        Volatile.Write(ref _lastFailedTemplateId, null);
         CancellationToken replenishToken = _replenishCts.Token;
 
         _replenishTask = Task.Run(
-            () => ReplenishCoreAsync(template, baseImage, networkMode, gpuMode, processorCount, memoryLimitMb, replenishToken),
+            () => ReplenishCoreAsync(template, baseImage, networkMode, gpuMode, processorCount, memoryLimitMb, generation, replenishToken),
             CancellationToken.None);
     }
 
@@ -713,6 +827,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         GpuMode gpuMode,
         int processorCount,
         int memoryLimitMb,
+        long generation,
         CancellationToken cancellationToken)
     {
         Guid vmGuid = Guid.NewGuid();
@@ -726,7 +841,9 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
         HcnEndpointAllocation? endpoint = null;
         SafeHcsSystemHandle? systemHandle = null;
+        string? gpuDriverDiffVhdxPath = null;
         bool committedToPool = false;
+        Exception? replenishFailure = null;
         long standbyOpId = 0;
         string networkKey = ActivityLogStore.GetNetworkKey(networkMode);
         string localizedNetwork = SandvisorLocalizer.Get(networkKey);
@@ -800,6 +917,15 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             }
 
             bool hasGpuDriversReady = gpuDriverCache is not null;
+            if (gpuDriverCache is not null)
+            {
+                gpuDriverDiffVhdxPath = _gpuDriverCacheManager.CreateSessionAttachmentVhdx(
+                    gpuDriverCache.VhdxPath,
+                    _configStore.EphemeralDirectory,
+                    vmGuid);
+                TryGrantParentChainAccess(gpuDriverCache.VhdxPath);
+            }
+
             if (gpuMode != GpuMode.Disabled && !hasGpuDriversReady)
             {
                 if (gpuRequested)
@@ -824,9 +950,9 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 Gpu = effectiveGpu,
             };
 
-            // Option C: Attach the read-only SCSI LUN 1 driver cache VHDX at boot and run PrepareGpuDrivers
-            // before PauseVmAsync, while deferring UpdateGpuRuntimeAsync until claim so the paused standby
-            // VM holds 0 VRAM and 0 host vGPU partitions while idle.
+            // Option C: Attach a per-VM read-only differencing VHDX (backed by cache\gpu-drivers-<hash>.vhdx)
+            // on SCSI LUN 1 at boot and run PrepareGpuDrivers before PauseVmAsync, while deferring
+            // UpdateGpuRuntimeAsync until claim so the paused standby VM holds 0 VRAM and 0 host vGPU partitions.
             systemHandle = await _hcsComputeManager.CreateAndStartVmAsync(
                 computeSystemId: computeSystemId,
                 profile: standbyProfile,
@@ -835,7 +961,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 guestOwnerSid: null,
                 endpointId: endpoint?.EndpointId,
                 plan9Shares: [seedShare],
-                gpuDriverCacheVhdxPath: gpuDriverCache?.VhdxPath,
+                gpuDriverCacheVhdxPath: gpuDriverDiffVhdxPath,
                 restoreSaveStatePath: null,
                 templateSystemId: null,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -1023,7 +1149,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 memoryLimitMb: standbyProfile.Resources.MemoryLimitMb,
                 vpnTunnelPrewarmed: vpnTunnelPrewarmed,
                 gpuDriverCacheHash: hasGpuDriversReady ? gpuDriverCache?.Hash : null,
-                gpuDriverCacheVhdxPath: hasGpuDriversReady ? gpuDriverCache?.VhdxPath : null,
+                gpuDriverDiffVhdxPath: hasGpuDriversReady ? gpuDriverDiffVhdxPath : null,
                 targetHostGpus: hasGpuDriversReady ? effectiveHostGpus : null);
 
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -1031,6 +1157,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             {
                 if (Volatile.Read(ref _disposed) != 0
                     || cancellationToken.IsCancellationRequested
+                    || Volatile.Read(ref _replenishGeneration) != generation
                     || !_lastKnownEnabled
                     || _standby is not null)
                 {
@@ -1040,6 +1167,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 var monitorCts = CancellationTokenSource.CreateLinkedTokenSource(_poolCts.Token);
                 var entry = new StandbyEntry(activeHandle, monitorCts);
                 _standby = entry;
+                Volatile.Write(ref _isPreparing, 0);
+                Volatile.Write(ref _lastError, null);
+                Volatile.Write(ref _lastFailedTemplateId, null);
+                Interlocked.Exchange(ref _consecutiveFailures, 0);
                 Volatile.Write(ref _estimatedMemoryMb, initialMemoryMb);
                 Volatile.Write(ref _lastMemoryQueryTimestamp, Stopwatch.GetTimestamp());
                 entry.MonitorTask = Task.Run(() => MonitorStandbyEntryAsync(entry), CancellationToken.None);
@@ -1078,6 +1209,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            replenishFailure = ex;
             LogReplenishFailed(_logger, ex);
             _activityLog?.CompleteOperation(
                 standbyOpId,
@@ -1092,6 +1224,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
         finally
         {
+            // Complete VM/endpoint/VHDX teardown BEFORE clearing _isPreparing or arming bounded retry,
+            // so retries and sandbox-exit recovery never collide with an in-progress teardown task.
             if (!committedToPool)
             {
                 await TeardownVmResourcesAsync(
@@ -1099,7 +1233,24 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     computeSystemId,
                     endpoint,
                     ephemeralVhdxPath,
-                    vmgsPath).ConfigureAwait(false);
+                    vmgsPath,
+                    gpuDriverDiffVhdxPath).ConfigureAwait(false);
+            }
+
+            if (Volatile.Read(ref _replenishGeneration) == generation)
+            {
+                if (replenishFailure is not null)
+                {
+                    Volatile.Write(ref _lastFailedTemplateId, template.Id);
+                    Volatile.Write(ref _lastError, FormatConciseStandbyError(replenishFailure));
+                    Volatile.Write(ref _isPreparing, 0);
+                    int failureCount = Interlocked.Increment(ref _consecutiveFailures);
+                    ScheduleBoundedRetryIfEligible(generation, failureCount);
+                }
+                else
+                {
+                    Volatile.Write(ref _isPreparing, 0);
+                }
             }
         }
     }
@@ -1186,7 +1337,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             exitedEntry.Handle.ComputeSystemId,
             exitedEntry.Handle.NetworkEndpoint,
             exitedEntry.Handle.EphemeralVhdxPath,
-            exitedEntry.Handle.VmgsPath).ConfigureAwait(false);
+            exitedEntry.Handle.VmgsPath,
+            exitedEntry.Handle.GpuDriverDiffVhdxPath).ConfigureAwait(false);
 
         exitedEntry.MonitorCts.Dispose();
 
@@ -1198,6 +1350,9 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
     private async Task CancelReplenishUnlockedAsync()
     {
+        Interlocked.Increment(ref _replenishGeneration);
+        Volatile.Write(ref _isPreparing, 0);
+
         CancellationTokenSource? cts = _replenishCts;
         Task? task = _replenishTask;
         _replenishCts = null;
@@ -1230,6 +1385,133 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         cts?.Dispose();
     }
 
+    private void CancelPendingRetry()
+    {
+        CancellationTokenSource? retryCts;
+        lock (_retryLock)
+        {
+            retryCts = _retryCts;
+            _retryCts = null;
+        }
+
+        if (retryCts is not null)
+        {
+            try
+            {
+                retryCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed concurrently.
+            }
+            finally
+            {
+                retryCts.Dispose();
+            }
+        }
+    }
+
+    private void ScheduleBoundedRetryIfEligible(long failedGeneration, int failureCount)
+    {
+        if (Volatile.Read(ref _disposed) != 0
+            || _poolCts.IsCancellationRequested
+            || !_lastKnownEnabled)
+        {
+            return;
+        }
+
+        TimeSpan[] delays = RetryBackoffDelays;
+        if (delays is null || delays.Length == 0 || failureCount <= 0 || failureCount > delays.Length)
+        {
+            return;
+        }
+
+        TimeSpan delay = delays[failureCount - 1];
+        CancellationTokenSource? previousCts = null;
+        CancellationToken retryToken;
+
+        lock (_retryLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0
+                || _poolCts.IsCancellationRequested
+                || Volatile.Read(ref _replenishGeneration) != failedGeneration)
+            {
+                return;
+            }
+
+            previousCts = _retryCts;
+            var nextCts = CancellationTokenSource.CreateLinkedTokenSource(_poolCts.Token);
+            _retryCts = nextCts;
+            retryToken = nextCts.Token;
+        }
+
+        if (previousCts is not null)
+        {
+            try
+            {
+                previousCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed concurrently.
+            }
+            finally
+            {
+                previousCts.Dispose();
+            }
+        }
+
+        _ = Task.Run(
+            async () =>
+            {
+                try
+                {
+                    if (delay > TimeSpan.Zero)
+                    {
+                        await Task.Delay(delay, retryToken).ConfigureAwait(false);
+                    }
+
+                    if (Volatile.Read(ref _disposed) != 0
+                        || retryToken.IsCancellationRequested
+                        || Volatile.Read(ref _replenishGeneration) != failedGeneration)
+                    {
+                        return;
+                    }
+
+                    await ReconcileCoreAsync(fromAutomaticRetry: true, _poolCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected when canceled by newer reconcile, disable, or pool disposal.
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Pool disposed concurrently.
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    LogReplenishFailed(_logger, ex);
+                }
+            },
+            CancellationToken.None);
+    }
+
+    private static string FormatConciseStandbyError(Exception ex)
+    {
+        string raw = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
+        string singleLine = raw
+            .Replace('\r', ' ')
+            .Replace('\n', ' ')
+            .Trim();
+
+        if (singleLine.Length <= MaxStatusErrorLength)
+        {
+            return singleLine;
+        }
+
+        return string.Concat(singleLine.AsSpan(0, MaxStatusErrorLength - 1), "…");
+    }
+
     private async Task TeardownCurrentStandbyUnlockedAsync()
     {
         StandbyEntry? entry = _standby;
@@ -1248,7 +1530,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             entry.Handle.ComputeSystemId,
             entry.Handle.NetworkEndpoint,
             entry.Handle.EphemeralVhdxPath,
-            entry.Handle.VmgsPath).ConfigureAwait(false);
+            entry.Handle.VmgsPath,
+            entry.Handle.GpuDriverDiffVhdxPath).ConfigureAwait(false);
     }
 
     private static async Task DetachMonitorAsync(StandbyEntry entry)
@@ -1274,7 +1557,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         string computeSystemId,
         HcnEndpointAllocation? endpoint,
         string ephemeralVhdxPath,
-        string vmgsPath)
+        string vmgsPath,
+        string? gpuDriverDiffVhdxPath = null)
     {
         if (systemHandle is not null)
         {
@@ -1328,6 +1612,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
         HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, ephemeralVhdxPath, _logger);
         HostEnvironmentService.TryDeleteFileBestEffort(vmgsPath, _logger);
+        if (!string.IsNullOrWhiteSpace(gpuDriverDiffVhdxPath))
+        {
+            HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, gpuDriverDiffVhdxPath, _logger);
+        }
     }
 
     private async Task<int?> TryQueryLiveMemoryMbAsync(
