@@ -24,7 +24,8 @@ internal sealed record RailExecOptions(
     int? StartupActivationGraceMs = null,
     int? IdleConfirmationMs = null,
     int? DisconnectedSessionGraceMs = null,
-    Func<bool>? CustomSessionDisconnectedCheck = null);
+    Func<bool>? CustomSessionDisconnectedCheck = null,
+    bool CreateNoWindow = false);
 
 internal static partial class RailProcessLauncher
 {
@@ -126,7 +127,8 @@ internal static partial class RailProcessLauncher
                         _ = Task.Run(
                             () => TrySendTrackerMessageAsync(trackerPipe, suspendedMessage, cancellationToken),
                             CancellationToken.None).GetAwaiter().GetResult();
-                    });
+                    },
+                    createNoWindow: options.CreateNoWindow);
             }
             catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
             {

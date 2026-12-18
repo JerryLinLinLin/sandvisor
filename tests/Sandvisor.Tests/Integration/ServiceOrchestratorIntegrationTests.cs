@@ -915,7 +915,8 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
                     Arguments: "/c ping -n 3 127.0.0.1 >nul",
                     PipeName: trackerPipeName,
                     GracePeriodSeconds: 1,
-                    MonitorInteractiveDesktopWindows: false),
+                    MonitorInteractiveDesktopWindows: false,
+                    CreateNoWindow: true),
                 ct),
             ct);
 
@@ -1400,7 +1401,8 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
                 Arguments: null,
                 PipeName: trackerPipeName,
                 GracePeriodSeconds: 0,
-                DiagnosticLogPath: diagnosticLogPath),
+                DiagnosticLogPath: diagnosticLogPath,
+                CreateNoWindow: true),
             ct);
         Assert.Equal(1, failedExitCode);
         Assert.True(File.Exists(diagnosticLogPath));

@@ -171,7 +171,12 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             Remove-Item -LiteralPath '{{transientScratchPath}}' -Force
 
             # 2. Spawn a real grandchild process (cmd.exe) writing proof of execution.
-            $child = Start-Process -FilePath "$env:ComSpec" -ArgumentList "/c echo GRANDCHILD_OK > `"{{grandchildMarkerPath}}`"" -WindowStyle Hidden -PassThru -Wait
+            $childStartInfo = [System.Diagnostics.ProcessStartInfo]::new($env:ComSpec, "/c echo GRANDCHILD_OK > `"{{grandchildMarkerPath}}`"")
+            $childStartInfo.UseShellExecute = $false
+            $childStartInfo.CreateNoWindow = $true
+            $child = [System.Diagnostics.Process]::Start($childStartInfo)
+            $child.WaitForExit()
+            $child.Dispose()
 
             # 3. Perform a real HKCU registry write and clean up cleanly before exit.
             $regPath = 'HKCU:\{{tempHkcuSubKey}}'
@@ -206,7 +211,8 @@ public sealed partial class BehaviorTelemetryEndToEndTests
         await using var guestServer = new GuestControlServer(
             telemetryCollector: telemetryCollector,
             ownsTelemetryCollector: false,
-            railTrackerPipeName: null);
+            railTrackerPipeName: null,
+            launchProcessesWithoutWindow: true);
         telemetryCollector.Start();
 
         try
