@@ -13129,6 +13129,190 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         }
     }
 
+    [AvaloniaFact]
+    public async Task TopBarStatusAndPopoverDistinguishWarmStandbyPreparingFailedIdleAndReadyStates()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+
+        SandvisorStateDocument seedState = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+        WarmStandbyStatus currentStandby = new(
+            Enabled: true,
+            Ready: false,
+            TemplateId: null,
+            TemplateName: null,
+            ComputeSystemId: null,
+            EstimatedMemoryMb: 0,
+            IsPreparing: true,
+            LastError: null);
+
+        var backend = new RecordingBackendClient(seedState, CreateSeedRunning());
+        backend.CustomHandler = (request, _) =>
+        {
+            if (request.Command == IpcCommands.GetStatus)
+            {
+                return Task.FromResult<IpcResponse?>(new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    State: backend.CurrentState,
+                    RunningSandboxes: [.. backend.RunningSandboxes],
+                    StandbyStatus: currentStandby,
+                    HostGpus: backend.HostGpus,
+                    HasAdminAccess: backend.HasAdminAccess,
+                    HasOtherUsersResources: backend.HasOtherUsersResources));
+            }
+
+            return Task.FromResult<IpcResponse?>(null);
+        };
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+            // 1. Preparing state (Enabled=true, Ready=false, IsPreparing=true) -> blue spinner pill.
+            Assert.True(viewModel.IsSidebarStatusBusy);
+            Assert.True(viewModel.IsTopBarStatusBusyPill);
+            Assert.False(viewModel.IsTopBarStatusWarnPill);
+            Assert.False(viewModel.IsStandbyDotWarn);
+            Assert.Equal(Loc.Instance.StandbyPreparing, viewModel.StandbyStatusText);
+            Assert.Equal(Loc.Instance.StandbyPreparing, viewModel.StatusPopoverQuickLaunchValue);
+
+            Button? busyButton = window.FindControl<Button>("TopBarStatusBusyButton");
+            Button? warnButton = window.FindControl<Button>("TopBarStatusWarnButton");
+            Assert.NotNull(busyButton);
+            Assert.NotNull(warnButton);
+            Assert.True(busyButton.IsEffectivelyVisible);
+            Assert.False(warnButton.IsEffectivelyVisible);
+
+            viewModel.ToggleStatusPopoverCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "standby-preparing-popover-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "standby-preparing-popover-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            // 2. Failed state (Enabled=true, Ready=false, IsPreparing=false, LastError!=null) -> amber warning pill & card.
+            currentStandby = new WarmStandbyStatus(
+                Enabled: true,
+                Ready: false,
+                TemplateId: null,
+                TemplateName: null,
+                ComputeSystemId: null,
+                EstimatedMemoryMb: 0,
+                IsPreparing: false,
+                LastError: "HCS operation 'HcsStartComputeSystem' failed with HRESULT 0x80070005: Access is denied.");
+
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.IsSidebarStatusBusy);
+            Assert.False(viewModel.IsTopBarStatusBusyPill);
+            Assert.True(viewModel.HasWarmStandbyFailure);
+            Assert.True(viewModel.IsStandbyDotWarn);
+            Assert.True(viewModel.IsTopBarStatusWarnPill);
+            Assert.True(viewModel.HasStatusPopoverWarningCard);
+            Assert.False(busyButton.IsEffectivelyVisible);
+            Assert.True(warnButton.IsEffectivelyVisible);
+            Assert.Equal(Loc.Instance.StandbyFailed, viewModel.StandbyStatusText);
+            Assert.Equal(Loc.Instance.StandbyFailedShort, viewModel.StatusPopoverQuickLaunchValue);
+            Assert.Equal(Loc.Instance.StandbyFailedTooltip, viewModel.StatusPopoverWarningMessage);
+
+            // Onboarding summary mirrors Failed state accurately when synced during onboarding.
+            viewModel.Onboarding.SyncFromState(seedState, currentStandby);
+            Assert.False(viewModel.Onboarding.IsStandbyDotBlue);
+            Assert.True(viewModel.Onboarding.IsStandbyDotWarn);
+            Assert.False(viewModel.Onboarding.IsStandbyDotOn);
+            Assert.Equal(Loc.Instance.StandbyFailed, viewModel.Onboarding.SummaryStandbyText);
+
+            CaptureIfRequested(window, captureDir, "standby-failed-popover-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "standby-failed-popover-dark.png");
+
+            // Live zh-CN switch refreshes failed pill, popover row, and warning card immediately.
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+            Assert.Equal("快速启动准备失败", viewModel.StandbyStatusText);
+            Assert.Equal("准备失败", viewModel.StatusPopoverQuickLaunchValue);
+            Assert.Equal("后台快速启动准备失败，请在活动日志中查看详情。", viewModel.StatusPopoverWarningMessage);
+            CaptureIfRequested(window, captureDir, "standby-failed-popover-zh-dark.png");
+
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "standby-failed-popover-zh-light.png");
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+
+            // 3. Idle state (Enabled=true, Ready=false, IsPreparing=false, LastError=null) -> calm icon-only, NOT Preparing.
+            currentStandby = new WarmStandbyStatus(
+                Enabled: true,
+                Ready: false,
+                TemplateId: null,
+                TemplateName: null,
+                ComputeSystemId: null,
+                EstimatedMemoryMb: 0,
+                IsPreparing: false,
+                LastError: null);
+
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.IsSidebarStatusBusy);
+            Assert.False(viewModel.HasWarmStandbyFailure);
+            Assert.False(viewModel.IsStandbyDotWarn);
+            Assert.True(viewModel.IsTopBarStatusIconOnly);
+            Assert.Equal(Loc.Instance.StandbyStandingBy, viewModel.StandbyStatusText);
+            Assert.Equal(Loc.Instance.StandbyStandingBy, viewModel.StatusPopoverQuickLaunchValue);
+            viewModel.Onboarding.SyncFromState(seedState, currentStandby);
+            Assert.False(viewModel.Onboarding.IsStandbyDotBlue);
+            Assert.False(viewModel.Onboarding.IsStandbyDotWarn);
+            Assert.True(viewModel.Onboarding.IsStandbyDotOff);
+
+            // 4. Ready state (Enabled=true, Ready=true) -> green dot, icon-only top bar, Ready popover value.
+            currentStandby = new WarmStandbyStatus(
+                Enabled: true,
+                Ready: true,
+                TemplateId: CleanTemplateId,
+                TemplateName: "Clean System",
+                ComputeSystemId: "standby-ready-vm",
+                EstimatedMemoryMb: 128,
+                IsPreparing: false,
+                LastError: null);
+
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.IsSidebarStatusBusy);
+            Assert.False(viewModel.IsStandbyDotWarn);
+            Assert.True(viewModel.IsStandbyDotOn);
+            Assert.True(viewModel.IsTopBarStatusIconOnly);
+            Assert.Equal(Loc.Instance.StatusPopoverReady, viewModel.StatusPopoverQuickLaunchValue);
+            viewModel.Onboarding.SyncFromState(seedState, currentStandby);
+            Assert.True(viewModel.Onboarding.IsStandbyDotOn);
+
+            CaptureIfRequested(window, captureDir, "standby-ready-popover-light.png");
+            viewModel.CloseStatusPopoverCommand.Execute(null);
+            PumpUi(window);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.Close();
+        }
+    }
+
     private static SandvisorStateDocument CreateSeedState(string uiLanguage)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;

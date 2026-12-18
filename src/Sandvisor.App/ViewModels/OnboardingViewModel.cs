@@ -272,9 +272,12 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 
     public bool IsStandbyDotOn => _standbyStatus is { Enabled: true, Ready: true };
 
-    public bool IsStandbyDotBlue => _standbyStatus is { Enabled: true, Ready: false };
+    public bool IsStandbyDotBlue => _standbyStatus is { Enabled: true, Ready: false, IsPreparing: true };
 
-    public bool IsStandbyDotOff => !_standbyStatus.Enabled;
+    public bool IsStandbyDotWarn => _standbyStatus is { Enabled: true, Ready: false, IsPreparing: false }
+        && !string.IsNullOrWhiteSpace(_standbyStatus.LastError);
+
+    public bool IsStandbyDotOff => !IsStandbyDotOn && !IsStandbyDotBlue && !IsStandbyDotWarn;
 
     public string SummaryStandbyText
     {
@@ -285,9 +288,19 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
                 return Loc.Instance.StandbyDisabled;
             }
 
-            return _standbyStatus.Ready
-                ? Loc.Instance.StandbyReady
-                : Loc.Instance.StandbyPreparing;
+            if (_standbyStatus.Ready)
+            {
+                return Loc.Instance.StandbyReady;
+            }
+
+            if (_standbyStatus.IsPreparing)
+            {
+                return Loc.Instance.StandbyPreparing;
+            }
+
+            return !string.IsNullOrWhiteSpace(_standbyStatus.LastError)
+                ? Loc.Instance.StandbyFailed
+                : Loc.Instance.StandbyStandingBy;
         }
     }
 
@@ -395,6 +408,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 
         OnPropertyChanged(nameof(IsStandbyDotOn));
         OnPropertyChanged(nameof(IsStandbyDotBlue));
+        OnPropertyChanged(nameof(IsStandbyDotWarn));
         OnPropertyChanged(nameof(IsStandbyDotOff));
         OnPropertyChanged(nameof(SummaryStandbyText));
     }

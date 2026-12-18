@@ -352,8 +352,13 @@ public sealed class HcsComputeManager
             ComputeCore.GrantVmAccess(computeSystemId, restoreSaveStatePath);
         }
 
-        // Note: gpuDriverCacheVhdxPath is a shared read-only VHDX already ACL-granted to S-1-5-83-0
-        // via ComputeCore.GrantVmGroupAccess when built; never call per-VM GrantVmAccess on it.
+        // Callers pass a per-VM ephemeral differencing VHDX backed by the immutable shared read-only
+        // cache\gpu-drivers-<hash>.vhdx parent (which already holds S-1-5-83-0 read access), so each
+        // VM gets per-VM access to its own LUN 1 leaf while vhdmp.sys shares the parent chain concurrently.
+        if (!string.IsNullOrWhiteSpace(gpuDriverCacheVhdxPath))
+        {
+            ComputeCore.GrantVmAccess(computeSystemId, gpuDriverCacheVhdxPath);
+        }
         HcsComputeSystemDocument document = CreateComputeSystemDocument(
             profile,
             vhdxPath,

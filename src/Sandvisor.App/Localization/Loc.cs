@@ -129,8 +129,12 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string StandbyOffline => GetApp("Standby.Offline");
     public string StandbyNoBaseImage => GetApp("Standby.NoBaseImage");
     public string StandbyStandingBy => GetApp("Standby.StandingBy");
+    public string StandbyFailed => GetApp("Standby.Failed");
+    public string StandbyFailedShort => GetApp("Standby.FailedShort");
     public string StandbyReadyTooltip => GetApp("Standby.ReadyTooltip");
     public string StandbyWarmingTooltip => GetApp("Standby.WarmingTooltip");
+    public string StandbyFailedTooltip => GetApp("Standby.FailedTooltip");
+    public string StandbyIdleTooltip => GetApp("Standby.IdleTooltip");
     public string StandbyDisabledTooltip => GetApp("Standby.DisabledTooltip");
     public string StandbyOfflineTooltip => GetApp("Standby.OfflineTooltip");
 

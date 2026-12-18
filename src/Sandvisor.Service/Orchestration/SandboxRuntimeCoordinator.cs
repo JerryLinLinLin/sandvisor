@@ -1472,6 +1472,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                         gracefulGuestShutdown: false).ConfigureAwait(false);
                     session.SystemHandle.Dispose();
 
+                    if (!string.IsNullOrWhiteSpace(session.GpuDriverDiffVhdxPath))
+                    {
+                        HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.GpuDriverDiffVhdxPath, _logger);
+                    }
+
                     if (session.NetworkEndpoint is not null)
                     {
                         await DeleteEndpointBestEffortAsync(session.NetworkEndpoint.EndpointId).ConfigureAwait(false);
@@ -1556,6 +1561,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                 gracefulGuestShutdown: gracefulGuestShutdown).ConfigureAwait(false);
             session.SystemHandle.Dispose();
 
+            if (!string.IsNullOrWhiteSpace(session.GpuDriverDiffVhdxPath))
+            {
+                HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.GpuDriverDiffVhdxPath, _logger);
+            }
+
             if (session.NetworkEndpoint is not null)
             {
                 await DeleteEndpointBestEffortAsync(session.NetworkEndpoint.EndpointId).ConfigureAwait(false);
@@ -1580,6 +1590,14 @@ internal sealed partial class SandboxRuntimeCoordinator
             {
                 InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
                 await TryTouchSandboxLastUsedAsync(session.SandboxId).ConfigureAwait(false);
+            }
+
+            if (!shouldReconcileWarmStandby
+                && reconcileWarmStandby
+                && HostEnvironmentService.IsRunningElevated()
+                && _warmStandbyPool.NeedsRecovery())
+            {
+                shouldReconcileWarmStandby = true;
             }
 
             session.State = SandboxInstanceState.Stopped;
@@ -2411,6 +2429,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
         HcnEndpointAllocation? endpoint = fromStandby ? standbyVm!.NetworkEndpoint : null;
         SafeHcsSystemHandle? systemHandle = fromStandby ? standbyVm!.SystemHandle : null;
+        string? gpuDriverDiffVhdxPath = fromStandby ? standbyVm!.GpuDriverDiffVhdxPath : null;
         LoopbackHvSocketTunnel? rdpTunnel = null;
         HostVpnTunnelBridge? vpnTunnelBridge = null;
         bool guestAgentReached = fromStandby && standbyVm!.GuestAgentReady;
@@ -2463,6 +2482,15 @@ internal sealed partial class SandboxRuntimeCoordinator
                     gpuDriverCache = await _gpuDriverCacheManager
                         .EnsureDriverCacheVhdxAsync(effectiveHostGpus, cancellationToken)
                         .ConfigureAwait(false);
+
+                    if (gpuDriverCache is not null)
+                    {
+                        gpuDriverDiffVhdxPath = _gpuDriverCacheManager.CreateSessionAttachmentVhdx(
+                            gpuDriverCache.VhdxPath,
+                            _configStore.EphemeralDirectory,
+                            vmGuid);
+                        HostEnvironmentService.TryGrantParentChainAccess(_vhdxManager, gpuDriverDiffVhdxPath, _logger);
+                    }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -2471,6 +2499,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
                     LogGpuCacheBuildFailed(_logger, profile.Id, ex);
+                    if (!string.IsNullOrWhiteSpace(gpuDriverDiffVhdxPath))
+                    {
+                        HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, gpuDriverDiffVhdxPath, _logger);
+                        gpuDriverDiffVhdxPath = null;
+                    }
+
                     gpuDriverCache = null;
                 }
 
@@ -2632,7 +2666,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             guestOwnerSid: caller.Sid,
                             endpointId: endpoint?.EndpointId,
                             plan9Shares: bootSeedShares,
-                            gpuDriverCacheVhdxPath: gpuDriverCache?.VhdxPath,
+                            gpuDriverCacheVhdxPath: gpuDriverDiffVhdxPath,
                             restoreSaveStatePath: null,
                             templateSystemId: null,
                             cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -2648,7 +2682,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         guestOwnerSid: caller.Sid,
                         endpointId: endpoint?.EndpointId,
                         plan9Shares: bootSeedShares,
-                        gpuDriverCacheVhdxPath: gpuDriverCache?.VhdxPath,
+                        gpuDriverCacheVhdxPath: gpuDriverDiffVhdxPath,
                         restoreSaveStatePath: null,
                         templateSystemId: null,
                         cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -3102,7 +3136,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 vpnTunnelBridge: vpnTunnelBridge,
                 guestRailTrackerPipeName: BaseImageBuilder.ResolveGuestRailTrackerPipeName(template, baseImage),
                 baseImage: baseImage,
-                template: template);
+                template: template,
+                gpuDriverDiffVhdxPath: gpuDriverDiffVhdxPath);
 
             session.LastKnownAgentInstanceId = initialAgentInstanceId;
             session.TrackInteractiveShellChildren = trackInteractiveShellChildren;
@@ -3208,6 +3243,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                 {
                     HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, vhdxPath, _logger);
                     HostEnvironmentService.TryDeleteFileBestEffort(vmgsPath, _logger);
+                }
+
+                if (!string.IsNullOrWhiteSpace(gpuDriverDiffVhdxPath))
+                {
+                    HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, gpuDriverDiffVhdxPath, _logger);
                 }
             }
         }
@@ -3814,6 +3854,11 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 session.SystemHandle.Dispose();
 
+                if (!string.IsNullOrWhiteSpace(session.GpuDriverDiffVhdxPath))
+                {
+                    HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.GpuDriverDiffVhdxPath, _logger);
+                }
+
                 if (session.NetworkEndpoint is not null)
                 {
                     await DeleteEndpointBestEffortAsync(session.NetworkEndpoint.EndpointId).ConfigureAwait(false);
@@ -3835,6 +3880,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                 {
                     InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
                     await TryTouchSandboxLastUsedAsync(session.SandboxId).ConfigureAwait(false);
+                }
+
+                if (!shouldReconcileWarmStandby
+                    && HostEnvironmentService.IsRunningElevated()
+                    && _warmStandbyPool.NeedsRecovery())
+                {
+                    shouldReconcileWarmStandby = true;
                 }
 
                 session.State = SandboxInstanceState.Stopped;

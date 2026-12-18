@@ -74,7 +74,8 @@ internal sealed class ActiveSandboxSession
         HostVpnTunnelBridge? vpnTunnelBridge = null,
         string? guestRailTrackerPipeName = null,
         BaseImageRecord? baseImage = null,
-        SoftwareTemplateRecord? template = null)
+        SoftwareTemplateRecord? template = null,
+        string? gpuDriverDiffVhdxPath = null)
     {
         SandboxId = sandboxId;
         ComputeSystemId = computeSystemId;
@@ -84,6 +85,7 @@ internal sealed class ActiveSandboxSession
         LifecycleMode = lifecycleMode;
         VhdxPath = vhdxPath;
         VmgsPath = vmgsPath;
+        GpuDriverDiffVhdxPath = gpuDriverDiffVhdxPath;
         SystemHandle = systemHandle;
         RdpTunnel = rdpTunnel;
         NetworkEndpoint = networkEndpoint;
@@ -143,6 +145,8 @@ internal sealed class ActiveSandboxSession
     public string VhdxPath { get; }
 
     public string VmgsPath { get; }
+
+    public string? GpuDriverDiffVhdxPath { get; }
 
     public SafeHcsSystemHandle SystemHandle { get; }
 

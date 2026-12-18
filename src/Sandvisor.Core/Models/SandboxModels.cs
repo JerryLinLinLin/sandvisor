@@ -327,7 +327,9 @@ public sealed record WarmStandbyStatus(
     string? TemplateId,
     string? TemplateName,
     string? ComputeSystemId,
-    int EstimatedMemoryMb);
+    int EstimatedMemoryMb,
+    bool IsPreparing = false,
+    string? LastError = null);
 
 public sealed record HostGpuDeviceInfo(
     string Name,
