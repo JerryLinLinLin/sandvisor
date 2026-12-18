@@ -80,6 +80,8 @@ public enum GpuMode
     Disabled = 0,
     Default = 1,
     SpecificDevice = 2,
+
+    // Retained solely for tolerant SchemaVersion < 4 state.json deserialization and forward migration to Default.
     MirrorAll = 3,
 }
 
@@ -194,8 +196,7 @@ public sealed record HostVpnAdapterInfo(
 
 public sealed record GpuSettings(
     GpuMode Mode,
-    string? DeviceInterfacePath = null,
-    bool EnableHostDriverStore = true);
+    string? DeviceInterfacePath = null);
 
 public sealed record DeviceRedirectionSettings(
     ClipboardMode Clipboard = ClipboardMode.Disabled,
@@ -316,7 +317,9 @@ public sealed record RunningSandboxInfo(
     NetworkProfileConfig? EffectiveNetwork = null,
     IReadOnlyList<SharedFolderRule>? ActiveSharedFolders = null,
     string? GuestRailTrackerPipeName = null,
-    GuestAgentHealth AgentHealth = GuestAgentHealth.Healthy);
+    GuestAgentHealth AgentHealth = GuestAgentHealth.Healthy,
+    bool HasGpuPv = false,
+    bool HasPendingHardwareRestart = false);
 
 public sealed record WarmStandbyStatus(
     bool Enabled,
@@ -329,7 +332,9 @@ public sealed record WarmStandbyStatus(
 public sealed record HostGpuDeviceInfo(
     string Name,
     string DeviceInterfacePath,
-    string? DriverStoreFolderPath);
+    string? DriverStoreFolderPath,
+    string? DeviceInstanceId = null,
+    IReadOnlyList<string>? DriverStoreFolderPaths = null);
 
 public sealed record IsoEditionInfo(
     int ImageIndex,
@@ -350,7 +355,7 @@ public sealed record SandvisorGlobalSettings(
     string UiTheme = "system",
     int DefaultProcessorCount = 4,
     int DefaultMemoryLimitMb = 4096,
-    GpuMode DefaultGpuMode = GpuMode.Default,
+    GpuMode DefaultGpuMode = GpuMode.Disabled,
     ClipboardMode DefaultClipboardMode = ClipboardMode.Disabled,
     bool OnboardingCompleted = false,
     string DefaultDropLocation = "desktop",
@@ -360,7 +365,6 @@ public sealed record SandvisorGlobalSettings(
     bool EnableAnimations = true,
     int TemplateProcessorCount = 4,
     int TemplateMemoryLimitMb = 4096,
-    GpuMode TemplateGpuMode = GpuMode.Default,
     NetworkIsolationMode TemplateNetworkMode = NetworkIsolationMode.InternetOnly,
     ClipboardMode TemplateClipboardMode = ClipboardMode.Bidirectional,
     bool EnableBehaviorMonitoring = true,

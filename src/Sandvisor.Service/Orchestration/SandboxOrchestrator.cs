@@ -682,7 +682,6 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 EnableBehaviorMonitoring = currentState.Settings.EnableBehaviorMonitoring,
                 TemplateProcessorCount = currentState.Settings.TemplateProcessorCount,
                 TemplateMemoryLimitMb = currentState.Settings.TemplateMemoryLimitMb,
-                TemplateGpuMode = currentState.Settings.TemplateGpuMode,
                 TemplateNetworkMode = currentState.Settings.TemplateNetworkMode,
                 TemplateClipboardMode = currentState.Settings.TemplateClipboardMode,
                 TemplateCustomNetworkProfile = currentState.Settings.TemplateCustomNetworkProfile,
@@ -1207,7 +1206,6 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             || current.EnableBehaviorMonitoring != incoming.EnableBehaviorMonitoring
             || current.TemplateProcessorCount != incoming.TemplateProcessorCount
             || current.TemplateMemoryLimitMb != incoming.TemplateMemoryLimitMb
-            || current.TemplateGpuMode != incoming.TemplateGpuMode
             || current.TemplateNetworkMode != incoming.TemplateNetworkMode
             || current.TemplateClipboardMode != incoming.TemplateClipboardMode
             || !SandboxStorageCoordinator.AreNetworkConfigsEqual(

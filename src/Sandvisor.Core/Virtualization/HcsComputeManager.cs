@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
-using System.Globalization;
 using System.Security.Principal;
 using System.Text.Json;
 using Sandvisor.Core.Interop;
@@ -12,20 +11,26 @@ public sealed class HcsComputeManager
 {
     private sealed class VmDeviceAttachmentState
     {
+        private int _hasGpuPv;
         private int _hasPlan9Device;
         private int _activePlan9ShareCount;
 
         public VmDeviceAttachmentState(bool hasGpuPv, bool hasPlan9Device, int initialPlan9ShareCount)
         {
-            HasGpuPv = hasGpuPv;
+            _hasGpuPv = hasGpuPv ? 1 : 0;
             _hasPlan9Device = hasPlan9Device ? 1 : 0;
             _activePlan9ShareCount = initialPlan9ShareCount;
         }
 
-        public bool HasGpuPv { get; }
+        public bool HasGpuPv => Volatile.Read(ref _hasGpuPv) != 0;
 
         public bool HasPlan9Attached =>
             Volatile.Read(ref _hasPlan9Device) != 0 || Volatile.Read(ref _activePlan9ShareCount) > 0;
+
+        public void RecordGpuPvState(bool attached)
+        {
+            Volatile.Write(ref _hasGpuPv, attached ? 1 : 0);
+        }
 
         public void RecordPlan9ShareAdded()
         {
@@ -55,9 +60,6 @@ public sealed class HcsComputeManager
 
     private const ushort GpuPvAutoPartitionId = 0xFFFF;
     private const ulong MinimumMemoryMb = 512;
-    private const ulong GpuPvLowMmioGapMb = 1024;
-    private const ulong GpuPvHighMmioBaseMb = 64424;
-    private const ulong GpuPvHighMmioGapMb = 33280;
     private const uint DefaultVideoHorizontalResolution = 1920;
     private const uint DefaultVideoVerticalResolution = 1080;
 
@@ -82,10 +84,9 @@ public sealed class HcsComputeManager
         string? guestOwnerSid = null,
         Guid? endpointId = null,
         IReadOnlyList<HcsPlan9Share>? plan9Shares = null,
-        IReadOnlyList<HostGpuDeviceInfo>? hostGpus = null,
+        string? gpuDriverCacheVhdxPath = null,
         string? restoreSaveStatePath = null,
-        string? templateSystemId = null,
-        bool reserveGpuMmioSpace = false)
+        string? templateSystemId = null)
     {
         HcsComputeSystemDocument document = CreateComputeSystemDocument(
             profile,
@@ -94,10 +95,9 @@ public sealed class HcsComputeManager
             guestOwnerSid,
             endpointId,
             plan9Shares,
-            hostGpus,
+            gpuDriverCacheVhdxPath,
             restoreSaveStatePath,
-            templateSystemId,
-            reserveGpuMmioSpace);
+            templateSystemId);
 
         return JsonSerializer.Serialize(document, HcsJsonContext.Default.HcsComputeSystemDocument);
     }
@@ -109,47 +109,50 @@ public sealed class HcsComputeManager
         string? guestOwnerSid = null,
         Guid? endpointId = null,
         IReadOnlyList<HcsPlan9Share>? plan9Shares = null,
-        IReadOnlyList<HostGpuDeviceInfo>? hostGpus = null,
+        string? gpuDriverCacheVhdxPath = null,
         string? restoreSaveStatePath = null,
-        string? templateSystemId = null,
-        bool reserveGpuMmioSpace = false)
+        string? templateSystemId = null)
     {
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentException.ThrowIfNullOrWhiteSpace(vhdxPath);
-
-        HcsGpuConfiguration? gpuConfiguration = BuildGpuConfiguration(profile.Gpu, hostGpus);
-        bool hasGpuPv = gpuConfiguration is not null;
-        bool allocateGpuMmio = hasGpuPv || reserveGpuMmioSpace;
 
         ulong memoryMb = profile.Resources.MemoryLimitMb > 0
             ? Math.Max(MinimumMemoryMb, (ulong)profile.Resources.MemoryLimitMb)
             : MinimumMemoryMb;
 
+        // Omit legacy v2.0 Backing and manual MMIO overrides: on Gen 2 UEFI VMs, HCS automatically
+        // configures Virtual/Physical backing from AllowOvercommit and reserves 16 GiB high MMIO @ 48 GiB
+        // (2x GPU-PV's 8 GiB GuestIoSpaceSizeInMb requirement) without colliding with 36-bit PA or >=64 GiB VMs.
         var memory = new HcsMemory(
             SizeInMB: memoryMb,
-            Backing: profile.Resources.AllowMemoryOvercommit ? "Virtual" : "Physical",
             AllowOvercommit: profile.Resources.AllowMemoryOvercommit,
             EnableDeferredCommit: profile.Resources.AllowMemoryOvercommit,
-            EnableColdDiscardHint: profile.Resources.EnableColdDiscardHint,
-            LowMmioGapInMB: allocateGpuMmio ? GpuPvLowMmioGapMb : null,
-            HighMmioBaseInMB: allocateGpuMmio ? GpuPvHighMmioBaseMb : null,
-            HighMmioGapInMB: allocateGpuMmio ? GpuPvHighMmioGapMb : null);
+            EnableColdDiscardHint: profile.Resources.EnableColdDiscardHint);
 
         uint processorCount = (uint)Math.Clamp(profile.Resources.ProcessorCount, 1, Environment.ProcessorCount);
         var processor = new HcsProcessor(
             Count: processorCount,
             ExposeVirtualizationExtensions: false);
 
+        var scsiAttachments = new Dictionary<string, HcsAttachment>(StringComparer.Ordinal)
+        {
+            ["0"] = new HcsAttachment(
+                Type: "VirtualDisk",
+                Path: vhdxPath,
+                ReadOnly: false),
+        };
+
+        if (!string.IsNullOrWhiteSpace(gpuDriverCacheVhdxPath))
+        {
+            scsiAttachments["1"] = new HcsAttachment(
+                Type: "VirtualDisk",
+                Path: gpuDriverCacheVhdxPath,
+                ReadOnly: true);
+        }
+
         var scsi = new Dictionary<string, HcsScsi>(StringComparer.Ordinal)
         {
-            ["0"] = new HcsScsi(
-                Attachments: new Dictionary<string, HcsAttachment>(StringComparer.Ordinal)
-                {
-                    ["0"] = new HcsAttachment(
-                        Type: "VirtualDisk",
-                        Path: vhdxPath,
-                        ReadOnly: false),
-                }),
+            ["0"] = new HcsScsi(Attachments: scsiAttachments),
         };
 
         Dictionary<string, HcsNetworkAdapter>? networkAdapters = null;
@@ -180,7 +183,7 @@ public sealed class HcsComputeManager
                         AllowWildcardBinds: true),
                 }));
 
-        HcsPlan9? plan9 = BuildPlan9Device(profile, plan9Shares, hostGpus, hasGpuPv);
+        HcsPlan9? plan9 = BuildPlan9Device(plan9Shares);
 
         HcsGuestState? guestState = !string.IsNullOrWhiteSpace(vmgsPath)
             ? new HcsGuestState(GuestStateFilePath: vmgsPath)
@@ -213,9 +216,7 @@ public sealed class HcsComputeManager
         var virtualMachine = new HcsVirtualMachine(
             StopOnReset: false,
             Chipset: new HcsChipset(uefi),
-            // Windows HCS requires GPU-PV to be attached via HcsModifyComputeSystem("VirtualMachine/ComputeTopology/Gpu", "Update")
-            // after HcsStartComputeSystem rather than inside the initial HcsCreateComputeSystem document.
-            ComputeTopology: new HcsComputeTopology(memory, processor, Gpu: null),
+            ComputeTopology: new HcsComputeTopology(memory, processor),
             Devices: devices,
             GuestState: guestState,
             RestoreState: restoreState);
@@ -304,6 +305,12 @@ public sealed class HcsComputeManager
         return true;
     }
 
+    /// <summary>
+    /// Creates and starts an HCS VM. GPU-PV is intentionally NOT attached here: callers attach
+    /// GPU-PV via <see cref="UpdateGpuRuntimeAsync"/> after <c>GuestAgent</c> mounts the read-only
+    /// SCSI LUN 1 driver cache volume onto <c>C:\Windows\System32\HostDriverStore\</c> and syncs
+    /// <c>CopyToVm*</c> files, preventing early-boot PnP Code 43 races.
+    /// </summary>
     public async Task<SafeHcsSystemHandle> CreateAndStartVmAsync(
         string computeSystemId,
         SandboxProfile profile,
@@ -312,10 +319,9 @@ public sealed class HcsComputeManager
         string? guestOwnerSid = null,
         Guid? endpointId = null,
         IReadOnlyList<HcsPlan9Share>? plan9Shares = null,
-        IReadOnlyList<HostGpuDeviceInfo>? hostGpus = null,
+        string? gpuDriverCacheVhdxPath = null,
         string? restoreSaveStatePath = null,
         string? templateSystemId = null,
-        bool reserveGpuMmioSpace = false,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(computeSystemId);
@@ -346,6 +352,8 @@ public sealed class HcsComputeManager
             ComputeCore.GrantVmAccess(computeSystemId, restoreSaveStatePath);
         }
 
+        // Note: gpuDriverCacheVhdxPath is a shared read-only VHDX already ACL-granted to S-1-5-83-0
+        // via ComputeCore.GrantVmGroupAccess when built; never call per-VM GrantVmAccess on it.
         HcsComputeSystemDocument document = CreateComputeSystemDocument(
             profile,
             vhdxPath,
@@ -353,18 +361,15 @@ public sealed class HcsComputeManager
             guestOwnerSid,
             endpointId,
             plan9Shares,
-            hostGpus,
+            gpuDriverCacheVhdxPath,
             restoreSaveStatePath,
-            templateSystemId,
-            reserveGpuMmioSpace);
+            templateSystemId);
 
         string configurationJson = JsonSerializer.Serialize(document, HcsJsonContext.Default.HcsComputeSystemDocument);
 
-        HcsGpuConfiguration? gpuConfiguration = BuildGpuConfiguration(profile.Gpu, hostGpus);
-        bool hasGpuPv = gpuConfiguration is not null;
         int initialPlan9Count = document.VirtualMachine.Devices.Plan9?.Shares?.Count ?? 0;
         bool hasPlan9Device = document.VirtualMachine.Devices.Plan9 is not null;
-        _vmStates[computeSystemId] = new VmDeviceAttachmentState(hasGpuPv, hasPlan9Device, initialPlan9Count);
+        _vmStates[computeSystemId] = new VmDeviceAttachmentState(hasGpuPv: false, hasPlan9Device, initialPlan9Count);
 
         SafeHcsSystemHandle systemHandle;
         try
@@ -386,15 +391,6 @@ public sealed class HcsComputeManager
                 systemHandle,
                 optionsJson: null,
                 cancellationToken).ConfigureAwait(false);
-
-            if (gpuConfiguration is not null)
-            {
-                await UpdateGpuRuntimeAsync(
-                    systemHandle,
-                    gpuConfiguration,
-                    computeSystemId,
-                    cancellationToken).ConfigureAwait(false);
-            }
 
             return systemHandle;
         }
@@ -678,10 +674,6 @@ public sealed class HcsComputeManager
         }
     }
 
-    [SuppressMessage(
-        "Performance",
-        "CA1822:Mark members as static",
-        Justification = "Exposed as instance method on HcsComputeManager for consistent DI usage.")]
     public async Task UpdateGpuRuntimeAsync(
         SafeHcsSystemHandle computeSystem,
         HcsGpuConfiguration gpuConfiguration,
@@ -690,7 +682,6 @@ public sealed class HcsComputeManager
     {
         ArgumentNullException.ThrowIfNull(computeSystem);
         ArgumentNullException.ThrowIfNull(gpuConfiguration);
-        _ = computeSystemId;
 
         var request = new HcsModifyGpuRequest(
             ResourcePath: GpuResourcePath,
@@ -703,6 +694,13 @@ public sealed class HcsComputeManager
             requestJson,
             identityToken: nint.Zero,
             cancellationToken).ConfigureAwait(false);
+
+        if (!string.IsNullOrWhiteSpace(computeSystemId)
+            && _vmStates.TryGetValue(computeSystemId, out VmDeviceAttachmentState? state))
+        {
+            bool attached = !string.Equals(gpuConfiguration.AssignmentMode, "Disabled", StringComparison.OrdinalIgnoreCase);
+            state.RecordGpuPvState(attached);
+        }
     }
 
     public async Task<string?> WaitForExitAsync(
@@ -726,6 +724,82 @@ public sealed class HcsComputeManager
         }
     }
 
+    /// <summary>
+    /// Resolves the live target GPU(s) for <paramref name="gpuSettings"/> strictly from
+    /// <paramref name="hostGpus"/>, returning the exact canonical <c>GPUPARAV</c> interface paths.
+    /// </summary>
+    public static IReadOnlyList<HostGpuDeviceInfo> ResolveTargetHostGpus(
+        GpuSettings gpuSettings,
+        IReadOnlyList<HostGpuDeviceInfo>? hostGpus)
+    {
+        ArgumentNullException.ThrowIfNull(gpuSettings);
+
+        if (gpuSettings.Mode == GpuMode.Disabled || hostGpus is null or { Count: 0 })
+        {
+            return [];
+        }
+
+        if (gpuSettings.Mode == GpuMode.SpecificDevice)
+        {
+            if (string.IsNullOrWhiteSpace(gpuSettings.DeviceInterfacePath))
+            {
+                return [hostGpus[0]];
+            }
+
+            HostGpuDeviceInfo? matched = GpuDiscovery.FindGpuByInterfacePath(
+                gpuSettings.DeviceInterfacePath,
+                hostGpus);
+            return matched is not null ? [matched] : [];
+        }
+
+        // GpuMode.Default (and legacy GpuMode.MirrorAll normalized to Default) binds the primary partitionable GPU.
+        return [hostGpus[0]];
+    }
+
+    /// <summary>
+    /// Builds an HCS <see cref="HcsGpuConfiguration"/> using explicit <c>AssignmentMode="List"</c>
+    /// with exact live canonical <c>GPUPARAV</c> interface paths. Never emits <c>AssignmentMode="Default"</c>,
+    /// because <c>vmcompute.exe</c> skips non-POST adapters and silently returns <c>S_OK</c> with zero vGPUs
+    /// whenever a virtual display adapter, RDP session, or driver restart clears <c>dxgkrnl!g_pPostAdapter</c>.
+    /// </summary>
+    public static HcsGpuConfiguration? BuildGpuConfiguration(
+        GpuSettings gpuSettings,
+        IReadOnlyList<HostGpuDeviceInfo>? hostGpus)
+    {
+        ArgumentNullException.ThrowIfNull(gpuSettings);
+
+        if (gpuSettings.Mode == GpuMode.Disabled)
+        {
+            return null;
+        }
+
+        IReadOnlyList<HostGpuDeviceInfo> resolved = ResolveTargetHostGpus(gpuSettings, hostGpus);
+        if (resolved.Count == 0)
+        {
+            return null;
+        }
+
+        var assignmentRequest = new Dictionary<string, ushort>(StringComparer.Ordinal);
+        for (int i = 0; i < resolved.Count; i++)
+        {
+            string? canonicalPath = GpuDiscovery.NormalizeGpuParavInterfacePath(resolved[i].DeviceInterfacePath);
+            if (!string.IsNullOrEmpty(canonicalPath))
+            {
+                assignmentRequest[canonicalPath] = GpuPvAutoPartitionId;
+            }
+        }
+
+        if (assignmentRequest.Count == 0)
+        {
+            return null;
+        }
+
+        return new HcsGpuConfiguration(
+            AssignmentMode: "List",
+            AssignmentRequest: assignmentRequest,
+            AllowVendorExtension: true);
+    }
+
     private void ValidateSaveStateEligibility(string computeSystemId, SandboxProfile? profile)
     {
         bool hasGpuPv = profile is not null && profile.Gpu.Mode != GpuMode.Disabled;
@@ -741,13 +815,13 @@ public sealed class HcsComputeManager
         if (hasGpuPv)
         {
             throw new InvalidOperationException(
-                "Cannot save VM memory state because GPU-PV is attached to this sandbox. Windows HCS does not support HcsSaveComputeSystem when GPU-PV devices are present; disable GPU-PV or use Warm Standby instead.");
+                "Cannot save VM memory state because GPU acceleration is active for this sandbox. Disable GPU acceleration or shut down the sandbox instead.");
         }
 
         if (hasPlan9)
         {
             throw new InvalidOperationException(
-                "Cannot save VM memory state because Plan 9 shared folders are attached to this sandbox. Windows HCS does not support HcsSaveComputeSystem when Plan 9 devices are present; switch shared folders to single-copy mode instead.");
+                "Cannot save VM memory state because live shared folders are attached to this sandbox. Switch shared folders to copy-once mode instead.");
         }
     }
 
@@ -764,173 +838,33 @@ public sealed class HcsComputeManager
         return false;
     }
 
-    public static HcsGpuConfiguration? BuildGpuConfiguration(
-        GpuSettings gpuSettings,
-        IReadOnlyList<HostGpuDeviceInfo>? hostGpus)
+    private static HcsPlan9? BuildPlan9Device(IReadOnlyList<HcsPlan9Share>? explicitShares)
     {
-        return gpuSettings.Mode switch
+        if (explicitShares is null or { Count: 0 })
         {
-            GpuMode.Disabled => null,
-            GpuMode.Default => new HcsGpuConfiguration(
-                AssignmentMode: "Default",
-                AssignmentRequest: null,
-                AllowVendorExtension: true),
-            GpuMode.MirrorAll => new HcsGpuConfiguration(
-                AssignmentMode: "Mirror",
-                AssignmentRequest: null,
-                AllowVendorExtension: true),
-            GpuMode.SpecificDevice => BuildSpecificDeviceGpuConfiguration(gpuSettings, hostGpus),
-            _ => throw new ArgumentOutOfRangeException(
-                nameof(gpuSettings),
-                gpuSettings.Mode,
-                "Unsupported GPU assignment mode."),
-        };
-    }
-
-    private static HcsGpuConfiguration BuildSpecificDeviceGpuConfiguration(
-        GpuSettings gpuSettings,
-        IReadOnlyList<HostGpuDeviceInfo>? hostGpus)
-    {
-        string? interfacePath = !string.IsNullOrWhiteSpace(gpuSettings.DeviceInterfacePath)
-            ? gpuSettings.DeviceInterfacePath.Trim()
-            : hostGpus is { Count: > 0 } ? hostGpus[0].DeviceInterfacePath : null;
-
-        if (string.IsNullOrWhiteSpace(interfacePath))
-        {
-            throw new InvalidOperationException(
-                "GpuMode.SpecificDevice requires a valid DeviceInterfacePath or at least one discovered partitionable host GPU.");
+            return null;
         }
 
-        return new HcsGpuConfiguration(
-            AssignmentMode: "List",
-            AssignmentRequest: new Dictionary<string, ushort>(StringComparer.Ordinal)
-            {
-                [interfacePath] = GpuPvAutoPartitionId,
-            },
-            AllowVendorExtension: true);
-    }
-
-    public static IReadOnlyList<HcsPlan9Share> BuildGpuDriverStoreShares(
-        IReadOnlyList<HostGpuDeviceInfo>? hostGpus,
-        GpuSettings? gpuSettings = null)
-    {
-        if (gpuSettings is not null
-            && (gpuSettings.Mode == GpuMode.Disabled || !gpuSettings.EnableHostDriverStore))
-        {
-            return [];
-        }
-
-        const int ReadOnlyShareFlags = (int)(HcsPlan9ShareFlags.ReadOnly | HcsPlan9ShareFlags.AllowSubPaths);
-        var shares = new List<HcsPlan9Share>();
-        var addedDriverFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var shares = new List<HcsPlan9Share>(explicitShares.Count);
         var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seenAccessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        if (hostGpus is { Count: > 0 })
+        for (int i = 0; i < explicitShares.Count; i++)
         {
-            int driverIndex = 0;
-            foreach (HostGpuDeviceInfo gpu in hostGpus)
-            {
-                if (gpuSettings is not null
-                    && gpuSettings.Mode == GpuMode.SpecificDevice
-                    && !string.IsNullOrWhiteSpace(gpuSettings.DeviceInterfacePath)
-                    && !string.Equals(
-                        gpu.DeviceInterfacePath,
-                        gpuSettings.DeviceInterfacePath,
-                        StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                if (string.IsNullOrWhiteSpace(gpu.DriverStoreFolderPath)
-                    || !addedDriverFolders.Add(gpu.DriverStoreFolderPath))
-                {
-                    continue;
-                }
-
-                string folderName = Path.GetFileName(Path.TrimEndingDirectorySeparator(gpu.DriverStoreFolderPath));
-                string shareName = string.Create(CultureInfo.InvariantCulture, $"HostDriverStore-{driverIndex}");
-                string accessName = string.IsNullOrWhiteSpace(folderName)
-                    ? shareName
-                    : $"HostDriverStore/{folderName}";
-                driverIndex++;
-
-                if (seenNames.Contains(shareName) || seenAccessNames.Contains(accessName))
-                {
-                    continue;
-                }
-
-                seenNames.Add(shareName);
-                seenAccessNames.Add(accessName);
-                shares.Add(
-                    new HcsPlan9Share(
-                        Name: shareName,
-                        AccessName: accessName,
-                        Path: gpu.DriverStoreFolderPath,
-                        Port: SandvisorConstants.Plan9Port,
-                        Flags: ReadOnlyShareFlags));
-            }
-        }
-
-        if (shares.Count == 0)
-        {
-            string repositoryPath = GpuDiscovery.GetHostDriverStoreFileRepositoryPath();
-            shares.Add(
-                new HcsPlan9Share(
-                    Name: "HostDriverStore",
-                    AccessName: "HostDriverStore",
-                    Path: repositoryPath,
-                    Port: SandvisorConstants.Plan9Port,
-                    Flags: ReadOnlyShareFlags));
-        }
-
-        return shares;
-    }
-
-    private static HcsPlan9? BuildPlan9Device(
-        SandboxProfile profile,
-        IReadOnlyList<HcsPlan9Share>? explicitShares,
-        IReadOnlyList<HostGpuDeviceInfo>? hostGpus,
-        bool hasGpuPv)
-    {
-        var shares = new List<HcsPlan9Share>();
-        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var seenAccessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        void TryAddShare(HcsPlan9Share share)
-        {
+            HcsPlan9Share share = explicitShares[i];
             if (string.IsNullOrWhiteSpace(share.Name) || string.IsNullOrWhiteSpace(share.AccessName))
             {
-                return;
+                continue;
             }
 
             if (seenNames.Contains(share.Name) || seenAccessNames.Contains(share.AccessName))
             {
-                return;
+                continue;
             }
 
             seenNames.Add(share.Name);
             seenAccessNames.Add(share.AccessName);
             shares.Add(share);
-        }
-
-        // User-configured profile.SharedFolders must never be embedded in the initial HCS document;
-        // they are attached at runtime via AddPlan9ShareRuntimeAsync using a verified caller identity token.
-        if (explicitShares is { Count: > 0 })
-        {
-            foreach (HcsPlan9Share share in explicitShares)
-            {
-                TryAddShare(share);
-            }
-        }
-
-        if (hasGpuPv && profile.Gpu.EnableHostDriverStore)
-        {
-            IReadOnlyList<HcsPlan9Share> driverShares = BuildGpuDriverStoreShares(hostGpus, profile.Gpu);
-            for (int i = 0; i < driverShares.Count; i++)
-            {
-                TryAddShare(driverShares[i]);
-            }
         }
 
         return shares.Count > 0 ? new HcsPlan9(shares) : null;

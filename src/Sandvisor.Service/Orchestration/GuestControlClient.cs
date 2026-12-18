@@ -741,6 +741,66 @@ internal sealed partial class GuestControlClient
             cancellationToken);
     }
 
+    public Task<GuestControlResponse> PrepareGpuDriversAsync(
+        Guid runtimeVmId,
+        string? expectedDriverHash,
+        CancellationToken cancellationToken = default)
+    {
+        return SendRequestAsync(
+            runtimeVmId,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.PrepareGpuDrivers,
+                ExpectedGpuDriverHash: expectedDriverHash),
+            s_defaultRequestTimeout,
+            cancellationToken);
+    }
+
+    public Task<GuestControlResponse> CleanupGpuDriversAsync(
+        Guid runtimeVmId,
+        CancellationToken cancellationToken = default)
+    {
+        return SendRequestAsync(
+            runtimeVmId,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.CleanupGpuDrivers),
+            s_pingTimeout,
+            cancellationToken);
+    }
+
+    public Task<GuestControlResponse> VerifyGpuReadyAsync(
+        Guid runtimeVmId,
+        CancellationToken cancellationToken = default)
+    {
+        return SendRequestAsync(
+            runtimeVmId,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.VerifyGpuReady),
+            s_defaultRequestTimeout,
+            cancellationToken);
+    }
+
+    public async Task<bool> IsIdentityUpToDateAsync(
+        GuestAgentIdentity identity,
+        CancellationToken cancellationToken = default)
+    {
+        if (!identity.Ready)
+        {
+            return false;
+        }
+
+        string hostAgentPath = Path.Combine(AppContext.BaseDirectory, "Sandvisor.GuestAgent.exe");
+        string? hostSha256 = await TryGetCachedHostAgentSha256Async(hostAgentPath, cancellationToken)
+            .ConfigureAwait(false);
+        return IsGuestAgentUpToDate(
+            identity.AgentVersion,
+            identity.AgentSha256,
+            ExpectedGuestAgentVersion,
+            hostSha256);
+    }
+
     internal static bool IsGuestAgentUpToDate(
         string? guestVersion,
         string? guestSha256,

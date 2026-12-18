@@ -43,8 +43,6 @@ internal sealed partial class SandboxRuntimeCoordinator
     private const string MaintenanceBorderAccentHex = "#FF9F0A";
     private const string ExplorerExecutablePath = @"C:\Windows\explorer.exe";
     private const string DefaultExplorerWorkingDirectory = @"C:\Users";
-    private const string HostDriverStoreSharePrefix = "HostDriverStore";
-    private const string GuestHostDriverStoreRoot = @"C:\Windows\System32\HostDriverStore\FileRepository";
     private const string VpnNotConfiguredWarningKey = "ServiceWarn.VpnNotConfiguredBlocked";
     private const string VpnUnavailableWarningKey = "ServiceWarn.VpnUnavailableBlocked";
     private const int MaxRetainedGuestLogFiles = 8;
@@ -64,6 +62,7 @@ internal sealed partial class SandboxRuntimeCoordinator
     private readonly HcsComputeManager _hcsComputeManager;
     private readonly HcnNetworkManager _hcnNetworkManager;
     private readonly VhdxManager _vhdxManager;
+    private readonly GpuDriverCacheManager _gpuDriverCacheManager;
     private readonly WarmStandbyPool _warmStandbyPool;
     private readonly GuestControlClient _guestControlClient;
     private readonly ILogger _logger;
@@ -113,6 +112,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         _hcsComputeManager = hcsComputeManager;
         _hcnNetworkManager = hcnNetworkManager;
         _vhdxManager = vhdxManager;
+        _gpuDriverCacheManager = new GpuDriverCacheManager(configStore.CacheDirectory, vhdxManager);
         _warmStandbyPool = warmStandbyPool;
         _guestControlClient = guestControlClient;
         _logger = logger;
@@ -567,20 +567,6 @@ internal sealed partial class SandboxRuntimeCoordinator
             : rule.GuestMountPath.Trim();
     }
 
-    public static string ResolveHostDriverStoreMountPoint(HcsPlan9Share share)
-    {
-        string trimmedHostPath = Path.TrimEndingDirectorySeparator(share.Path.Trim());
-        string folderName = Path.GetFileName(trimmedHostPath);
-
-        if (string.IsNullOrWhiteSpace(folderName)
-            || string.Equals(folderName, "FileRepository", StringComparison.OrdinalIgnoreCase))
-        {
-            return GuestHostDriverStoreRoot;
-        }
-
-        return $@"{GuestHostDriverStoreRoot}\{folderName}";
-    }
-
     public async Task<IpcResponse> HandleStartTemplateMaintenanceAsync(
         string requestId,
         string? templateId,
@@ -766,7 +752,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                     unlockedDisk = true;
 
                     DateTimeOffset now = DateTimeOffset.UtcNow;
-                    GpuMode templateGpuMode = state.Settings.TemplateGpuMode;
                     NetworkProfileConfig maintenanceNetwork = ResolveTemplateMaintenanceNetwork(state.Settings);
                     var maintenanceProfile = new SandboxProfile(
                         Id: maintenanceSandboxId,
@@ -780,7 +765,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             MemoryLimitMb: Math.Clamp(state.Settings.TemplateMemoryLimitMb, 2048, 65536),
                             AllowMemoryOvercommit: true,
                             EnableColdDiscardHint: true),
-                        Gpu: new GpuSettings(templateGpuMode, EnableHostDriverStore: templateGpuMode != GpuMode.Disabled),
+                        Gpu: new GpuSettings(GpuMode.Disabled),
                         Network: maintenanceNetwork,
                         Redirection: new DeviceRedirectionSettings(
                             Clipboard: state.Settings.TemplateClipboardMode,
@@ -799,7 +784,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         state.Settings.DefaultDropLocation,
                         BaseImageBuilder.ResolveGuestUsername(template, baseImage));
 
-                    (ActiveSandboxSession session, GuestLaunchDescriptor launchDescriptor) = await BootNewSessionAsync(
+                    (ActiveSandboxSession session, GuestLaunchDescriptor launchDescriptor, _) = await BootNewSessionAsync(
                         profile: maintenanceProfile,
                         template: template,
                         baseImage: baseImage,
@@ -1226,7 +1211,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         state.Settings.DefaultDropLocation,
                         BaseImageBuilder.ResolveGuestUsername(template, baseImage));
 
-                    (ActiveSandboxSession restartedSession, GuestLaunchDescriptor launchDescriptor) = await BootNewSessionAsync(
+                    (ActiveSandboxSession restartedSession, GuestLaunchDescriptor launchDescriptor, string? restartGpuWarning) = await BootNewSessionAsync(
                         profile: profile,
                         template: template,
                         baseImage: baseImage,
@@ -1253,7 +1238,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         State: updatedState,
                         LaunchedSandbox: restartedSession.ToRunningInfo(launchDescriptor),
                         Sandbox: profile,
-                        WarningMessage: restartVpnWarning);
+                        WarningMessage: CombineWarningMessages(restartGpuWarning, restartVpnWarning));
                 }
                 finally
                 {
@@ -1355,12 +1340,25 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
 
             IReadOnlyList<HcsPlan9Share> extraShares = session.GetExtraPlan9SharesSnapshot();
-            SandboxProfile saveProfile = session.HasGpuPv
-                ? profile
-                : profile with { Gpu = new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false) };
+            if (session.HasGpuPv || profile.Gpu.Mode != GpuMode.Disabled)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.SandboxCannotSaveStateGpu"));
+            }
+
+            if (session.HasPendingHardwareRestart)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.SandboxCannotSaveStatePendingRestart"));
+            }
+
             if (!session.CanSaveVmState
                 || session.HasPlan9Device
-                || !HcsComputeManager.CanSaveVmState(saveProfile, extraShares))
+                || !HcsComputeManager.CanSaveVmState(profile, extraShares))
             {
                 return new IpcResponse(
                     requestId,
@@ -1417,7 +1415,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     session.SystemHandle,
                     session.ComputeSystemId,
                     saveStateFilePath,
-                    saveProfile,
+                    profile,
                     cancellationToken).ConfigureAwait(false);
 
                 session.SystemHandle.Dispose();
@@ -1970,6 +1968,10 @@ internal sealed partial class SandboxRuntimeCoordinator
                             }
                             : persisted;
 
+                    bool allowSavedStateRestore = SandboxStorageCoordinator.AreNetworkConfigsEqual(
+                        persisted.Network,
+                        effectiveProfile.Network);
+
                     await _configStore.UpdateSandboxAsync(
                         persisted.Id,
                         p => p with { LastUsedAtUtc = DateTimeOffset.UtcNow },
@@ -1997,6 +1999,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         caller: caller,
                         claimedStandby: null,
                         defaultBehaviorMonitoring: state.Settings.EnableBehaviorMonitoring,
+                        allowSavedStateRestore: allowSavedStateRestore,
                         cancellationToken: cancellationToken).ConfigureAwait(false);
                 }
                 finally
@@ -2192,7 +2195,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 MemoryLimitMb: desiredMemoryLimitMb,
                                 AllowMemoryOvercommit: true,
                                 EnableColdDiscardHint: true),
-                            Gpu: new GpuSettings(effectiveGpuMode, EnableHostDriverStore: effectiveGpuMode != GpuMode.Disabled),
+                            Gpu: new GpuSettings(effectiveGpuMode),
                             Network: effectiveNetworkConfig,
                             Redirection: new DeviceRedirectionSettings(Clipboard: effectiveClipboard),
                             SharedFolders: [],
@@ -2254,7 +2257,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         CallerIdentityInfo caller,
         ActiveVmHandle? claimedStandby,
         bool defaultBehaviorMonitoring,
-        CancellationToken cancellationToken)
+        bool allowSavedStateRestore = true,
+        CancellationToken cancellationToken = default)
     {
         string lifecycleKey = ActivityLogStore.GetLifecycleKey(effectiveProfile.LifecycleMode);
         string networkKey = ActivityLogStore.GetNetworkKey(effectiveProfile.Network.Mode);
@@ -2291,7 +2295,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
         try
         {
-            (ActiveSandboxSession launchedSession, GuestLaunchDescriptor launchDescriptor) = await BootNewSessionAsync(
+            (ActiveSandboxSession launchedSession, GuestLaunchDescriptor launchDescriptor, string? gpuWarning) = await BootNewSessionAsync(
                 profile: effectiveProfile,
                 template: template,
                 baseImage: baseImage,
@@ -2303,6 +2307,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 maintenanceTemplateId: null,
                 standbyVm: claimedStandby,
                 defaultBehaviorMonitoring: defaultBehaviorMonitoring,
+                allowSavedStateRestore: allowSavedStateRestore,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             string runningLifecycleKey = ActivityLogStore.GetLifecycleKey(launchedSession.LifecycleMode);
@@ -2321,12 +2326,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                 detailArgs: [runningLifecycleKey, runningNetworkKey],
                 diagnosticTrace: string.Create(
                     CultureInfo.InvariantCulture,
-                    $"vmId={launchedSession.ComputeSystemId}\nruntimeVmId={launchedSession.RuntimeVmId:D}\nsandboxId={launchedSession.SandboxId}\ntemplateId={launchedSession.TemplateId}\nmode={launchedSession.LifecycleMode}\nnetwork={launchedSession.EffectiveNetwork.Mode}\nbootPath={bootPath}\nrdpPort={launchedSession.RdpTunnel.LocalPort}\nplan9={launchedSession.HasPlan9Device}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(launchedSession.VhdxPath)}"));
+                    $"vmId={launchedSession.ComputeSystemId}\nruntimeVmId={launchedSession.RuntimeVmId:D}\nsandboxId={launchedSession.SandboxId}\ntemplateId={launchedSession.TemplateId}\nmode={launchedSession.LifecycleMode}\nnetwork={launchedSession.EffectiveNetwork.Mode}\nbootPath={bootPath}\ngpu={launchedSession.HasGpuPv}\nrdpPort={launchedSession.RdpTunnel.LocalPort}\nplan9={launchedSession.HasPlan9Device}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(launchedSession.VhdxPath)}"));
 
             return new IpcResponse(
                 RequestId: requestId,
                 Success: true,
-                LaunchedSandbox: launchedSession.ToRunningInfo(launchDescriptor));
+                LaunchedSandbox: launchedSession.ToRunningInfo(launchDescriptor),
+                WarningMessage: gpuWarning);
         }
         catch (Exception ex)
         {
@@ -2345,7 +2351,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
     }
 
-    private async Task<(ActiveSandboxSession Session, GuestLaunchDescriptor LaunchDescriptor)> BootNewSessionAsync(
+    private async Task<(ActiveSandboxSession Session, GuestLaunchDescriptor LaunchDescriptor, string? WarningMessage)> BootNewSessionAsync(
         SandboxProfile profile,
         SoftwareTemplateRecord template,
         BaseImageRecord baseImage,
@@ -2357,28 +2363,32 @@ internal sealed partial class SandboxRuntimeCoordinator
         string? maintenanceTemplateId,
         ActiveVmHandle? standbyVm,
         bool? defaultBehaviorMonitoring = null,
+        bool allowSavedStateRestore = true,
         CancellationToken cancellationToken = default)
     {
         bool fromStandby = standbyVm is not null;
         IReadOnlyList<HostGpuDeviceInfo>? discoveredHostGpus = !fromStandby && profile.Gpu.Mode != GpuMode.Disabled
             ? GpuDiscovery.EnumeratePartitionableGpus()
             : null;
-        (GpuSettings effectiveGpu, IReadOnlyList<HostGpuDeviceInfo>? effectiveHostGpus, bool hasGpuPv) = fromStandby
-            ? (standbyVm!.HasGpuPv ? profile.Gpu : new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false), null, standbyVm!.HasGpuPv)
+        (GpuSettings effectiveGpu, IReadOnlyList<HostGpuDeviceInfo>? effectiveHostGpus, bool gpuRequested) = fromStandby
+            ? (standbyVm!.HasGpuPv ? profile.Gpu : new GpuSettings(GpuMode.Disabled), standbyVm!.HasGpuPv ? standbyVm.TargetHostGpus : null, standbyVm!.HasGpuPv)
             : ResolveEffectiveGpuSettings(profile.Gpu, discoveredHostGpus);
         SandboxProfile effectiveProfile = ReferenceEquals(effectiveGpu, profile.Gpu)
             ? profile
             : profile with { Gpu = effectiveGpu };
+        string? gpuWarningMessage = null;
 
-        if (!fromStandby && profile.Gpu.Mode != GpuMode.Disabled && !hasGpuPv)
+        if (!fromStandby && profile.Gpu.Mode != GpuMode.Disabled && !gpuRequested)
         {
             LogColdBootGpuDegraded(_logger, profile.Id, profile.Gpu.Mode);
         }
 
-        bool restoringSavedState = !fromStandby
+        bool restoringSavedState = allowSavedStateRestore
+            && !fromStandby
             && profile.LifecycleMode == LifecycleMode.Persistent
             && !string.IsNullOrWhiteSpace(profile.SavedStateFilePath)
             && File.Exists(profile.SavedStateFilePath)
+            && profile.Gpu.Mode == GpuMode.Disabled
             && HcsComputeManager.CanSaveVmState(effectiveProfile);
 
         Guid vmGuid = fromStandby ? standbyVm!.RuntimeVmId : Guid.NewGuid();
@@ -2410,6 +2420,60 @@ internal sealed partial class SandboxRuntimeCoordinator
                 plannedCopies: plannedCopies,
                 caller: caller);
 
+            // Defensively clear any stale .vmrs file when skipping saved-state restore (e.g., GPU or network changed),
+            // running AFTER PlanDeliveryAndLaunch so rejected directory drops never discard a valid saved state.
+            if (!fromStandby
+                && !restoringSavedState
+                && profile.LifecycleMode == LifecycleMode.Persistent
+                && !string.IsNullOrWhiteSpace(profile.SavedStateFilePath))
+            {
+                HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath);
+                try
+                {
+                    await _configStore.UpdateSandboxAsync(
+                        profile.Id,
+                        p => p with { SavedStateFilePath = null },
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch (KeyNotFoundException)
+                {
+                    // Sandbox profile may have been deleted concurrently.
+                }
+
+                profile = profile with { SavedStateFilePath = null };
+                effectiveProfile = effectiveProfile with { SavedStateFilePath = null };
+            }
+
+            GpuDriverCacheArtifact? gpuDriverCache = null;
+            if (!fromStandby && gpuRequested && effectiveHostGpus is { Count: > 0 })
+            {
+                try
+                {
+                    gpuDriverCache = await _gpuDriverCacheManager
+                        .EnsureDriverCacheVhdxAsync(effectiveHostGpus, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    LogGpuCacheBuildFailed(_logger, profile.Id, ex);
+                    gpuDriverCache = null;
+                }
+
+                if (gpuDriverCache is null)
+                {
+                    gpuRequested = false;
+                    effectiveGpu = new GpuSettings(GpuMode.Disabled);
+                    effectiveHostGpus = null;
+                    effectiveProfile = profile with { Gpu = effectiveGpu };
+                    gpuWarningMessage = SandvisorLocalizer.Get("ServiceWarn.GpuFallbackSoftware");
+                    LogColdBootGpuDegraded(_logger, profile.Id, profile.Gpu.Mode);
+                }
+            }
+
             LogSandboxBootPlan(
                 _logger,
                 profile.Id,
@@ -2418,14 +2482,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                 restoringSavedState,
                 profile.Network.Mode,
                 effectiveGpu.Mode,
-                hasGpuPv,
+                gpuRequested,
                 plannedMounts.Count,
                 plannedCopies.Count);
 
-            List<HcsPlan9Share> gpuDriverStoreShares = [];
             if (fromStandby)
             {
-                // GPU-PV and HostDriverStore Plan 9 shares were already attached and mounted at standby UEFI boot.
                 for (int i = 0; i < plannedMounts.Count; i++)
                 {
                     HcsPlan9Share lockedShare = await AddUserPlan9ShareWithCallerLockAsync(
@@ -2458,20 +2520,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                     ? [EnsureColdBootPlan9SeedShare()]
                     : null;
 
-                // Inspect the planned HCS document so we discover all GPU-PV HostDriverStore Plan 9 shares.
-                HcsComputeSystemDocument plannedDocument = _hcsComputeManager.CreateComputeSystemDocument(
-                    profile: bootProfile,
-                    vhdxPath: vhdxPath,
-                    vmgsPath: vmgsPath,
-                    guestOwnerSid: caller.Sid,
-                    endpointId: endpoint?.EndpointId,
-                    plan9Shares: bootSeedShares,
-                    hostGpus: effectiveHostGpus,
-                    restoreSaveStatePath: restoringSavedState ? profile.SavedStateFilePath : null,
-                    templateSystemId: null);
-
-                gpuDriverStoreShares = ExtractHostDriverStoreShares(plannedDocument);
-
                 if (restoringSavedState)
                 {
                     string staleSavedStatePath = profile.SavedStateFilePath!;
@@ -2485,7 +2533,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             guestOwnerSid: caller.Sid,
                             endpointId: endpoint?.EndpointId,
                             plan9Shares: bootSeedShares,
-                            hostGpus: effectiveHostGpus,
+                            gpuDriverCacheVhdxPath: null,
                             restoreSaveStatePath: staleSavedStatePath,
                             templateSystemId: null,
                             cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -2565,19 +2613,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 .ConfigureAwait(false);
                         }
 
-                        plannedDocument = _hcsComputeManager.CreateComputeSystemDocument(
-                            profile: bootProfile,
-                            vhdxPath: vhdxPath,
-                            vmgsPath: vmgsPath,
-                            guestOwnerSid: caller.Sid,
-                            endpointId: endpoint?.EndpointId,
-                            plan9Shares: bootSeedShares,
-                            hostGpus: effectiveHostGpus,
-                            restoreSaveStatePath: null,
-                            templateSystemId: null);
-
-                        gpuDriverStoreShares = ExtractHostDriverStoreShares(plannedDocument);
-
                         systemHandle = await _hcsComputeManager.CreateAndStartVmAsync(
                             computeSystemId: computeSystemId,
                             profile: bootProfile,
@@ -2586,7 +2621,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             guestOwnerSid: caller.Sid,
                             endpointId: endpoint?.EndpointId,
                             plan9Shares: bootSeedShares,
-                            hostGpus: effectiveHostGpus,
+                            gpuDriverCacheVhdxPath: gpuDriverCache?.VhdxPath,
                             restoreSaveStatePath: null,
                             templateSystemId: null,
                             cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -2602,7 +2637,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         guestOwnerSid: caller.Sid,
                         endpointId: endpoint?.EndpointId,
                         plan9Shares: bootSeedShares,
-                        hostGpus: effectiveHostGpus,
+                        gpuDriverCacheVhdxPath: gpuDriverCache?.VhdxPath,
                         restoreSaveStatePath: null,
                         templateSystemId: null,
                         cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -2700,7 +2735,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 .ConfigureAwait(false);
 
             string? initialAgentInstanceId = upgradeResult.AgentInstanceId;
-            if (!upgradeResult.UpToDate)
+            bool guestAgentUpToDate = upgradeResult.UpToDate;
+            if (!guestAgentUpToDate)
             {
                 GuestAgentIdentity fallbackIdentity = await _guestControlClient
                     .PingIdentityAsync(vmGuid, cancellationToken)
@@ -2713,60 +2749,127 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
 
                 initialAgentInstanceId = fallbackIdentity.AgentInstanceId ?? initialAgentInstanceId;
-                LogGuestAgentUpgradeIncomplete(_logger, profile.Id, vmGuid, GuestControlClient.ExpectedGuestAgentVersion);
-                _activityLog?.Record(
-                    ActivityCategory.System,
-                    ActivitySeverity.Warning,
-                    $"Guest helper update skipped ({profile.Name})",
-                    $"Continuing with existing guest helper (target v{GuestControlClient.ExpectedGuestAgentVersion}).",
-                    profile.Id,
-                    diagnosticTrace: string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"sandboxId={profile.Id}\nruntimeVmId={vmGuid:D}\ntemplateId={template.Id}\nbaseImageId={baseImage.Id}\nexpectedVersion={GuestControlClient.ExpectedGuestAgentVersion}"),
-                    ownerSid: !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid);
+                guestAgentUpToDate = await _guestControlClient
+                    .IsIdentityUpToDateAsync(fallbackIdentity, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (!guestAgentUpToDate)
+                {
+                    LogGuestAgentUpgradeIncomplete(_logger, profile.Id, vmGuid, GuestControlClient.ExpectedGuestAgentVersion);
+                    _activityLog?.Record(
+                        ActivityCategory.System,
+                        ActivitySeverity.Warning,
+                        $"Guest helper update skipped ({profile.Name})",
+                        $"Continuing with existing guest helper (target v{GuestControlClient.ExpectedGuestAgentVersion}).",
+                        profile.Id,
+                        diagnosticTrace: string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"sandboxId={profile.Id}\nruntimeVmId={vmGuid:D}\ntemplateId={template.Id}\nbaseImageId={baseImage.Id}\nexpectedVersion={GuestControlClient.ExpectedGuestAgentVersion}"),
+                        ownerSid: !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid);
+                }
             }
 
-            // P0-3: Mount GPU-PV HostDriverStore Plan 9 shares inside guest before user apps start (Cold Boot only;
-            // Warm Standby already mounted HostDriverStore shares before pausing, so record them for agent-restart recovery).
-            List<ActivePlan9Mount> gpuDriverStoreMounts = [];
-            if (hasGpuPv)
+            // Prepare native kernel NTFS HostDriverStore + CopyToVm files before hot-plugging GPU-PV,
+            // and before enabling ETW telemetry or returning LaunchedSandbox for RDP RAIL logon.
+            bool hasGpuPv = false;
+            if (gpuRequested)
             {
-                if (fromStandby)
+                HcsGpuConfiguration? gpuConfiguration = HcsComputeManager.BuildGpuConfiguration(
+                    effectiveProfile.Gpu,
+                    effectiveHostGpus);
+                string? expectedDriverHash = fromStandby ? standbyVm!.GpuDriverCacheHash : gpuDriverCache?.Hash;
+
+                if (!guestAgentUpToDate || gpuConfiguration is null || string.IsNullOrWhiteSpace(expectedDriverHash))
                 {
-                    IReadOnlyList<HcsPlan9Share> standbyDriverShares = standbyVm!.GpuDriverStoreShares;
-                    for (int i = 0; i < standbyDriverShares.Count; i++)
-                    {
-                        HcsPlan9Share driverShare = standbyDriverShares[i];
-                        string driverMountPoint = ResolveHostDriverStoreMountPoint(driverShare);
-                        gpuDriverStoreMounts.Add(new ActivePlan9Mount(
-                            RuleId: driverShare.Name,
-                            HostPath: driverShare.Path,
-                            GuestMountPoint: driverMountPoint,
-                            ReadOnly: true,
-                            Share: driverShare));
-                    }
+                    gpuWarningMessage = CombineWarningMessages(
+                        gpuWarningMessage,
+                        SandvisorLocalizer.Get("ServiceWarn.GpuFallbackSoftware"));
+                    LogColdBootGpuDegraded(_logger, profile.Id, profile.Gpu.Mode);
                 }
                 else
                 {
-                    for (int i = 0; i < gpuDriverStoreShares.Count; i++)
+                    try
                     {
-                        HcsPlan9Share driverShare = gpuDriverStoreShares[i];
-                        string driverMountPoint = ResolveHostDriverStoreMountPoint(driverShare);
-                        await _guestControlClient.MountPlan9ShareAsync(
-                            vmGuid,
-                            driverShare.AccessName,
-                            driverMountPoint,
-                            readOnly: true,
-                            driverShare.Port,
-                            cancellationToken).ConfigureAwait(false);
+                        bool driversPrepared = fromStandby && standbyVm!.HasGpuPv;
+                        if (!driversPrepared)
+                        {
+                            GuestControlResponse prepResp = await _guestControlClient
+                                .PrepareGpuDriversAsync(vmGuid, expectedDriverHash, cancellationToken)
+                                .ConfigureAwait(false);
 
-                        gpuDriverStoreMounts.Add(new ActivePlan9Mount(
-                            RuleId: driverShare.Name,
-                            HostPath: driverShare.Path,
-                            GuestMountPoint: driverMountPoint,
-                            ReadOnly: true,
-                            Share: driverShare));
+                            if (!prepResp.Success)
+                            {
+                                throw new InvalidOperationException(
+                                    prepResp.ErrorMessage ?? "GuestAgent failed to mount GPU driver cache volume.");
+                            }
+                        }
+
+                        await _hcsComputeManager.UpdateGpuRuntimeAsync(
+                            systemHandle!,
+                            gpuConfiguration,
+                            computeSystemId,
+                            cancellationToken).ConfigureAwait(false);
+                        hasGpuPv = true;
+
+                        GuestControlResponse verifyResp = await _guestControlClient
+                            .VerifyGpuReadyAsync(vmGuid, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (verifyResp.Success && verifyResp.GpuReady == true)
+                        {
+                            LogGpuPvVerified(_logger, profile.Id, computeSystemId, verifyResp.GpuStatusDetail ?? "OK");
+                        }
+                        else
+                        {
+                            LogGpuPvVerifyIncomplete(
+                                _logger,
+                                profile.Id,
+                                computeSystemId,
+                                verifyResp.GpuStatusDetail ?? verifyResp.ErrorMessage ?? "vrd.inf not ready");
+                        }
                     }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        LogGpuBringUpDegraded(_logger, profile.Id, computeSystemId, ex);
+                        gpuWarningMessage = CombineWarningMessages(
+                            gpuWarningMessage,
+                            SandvisorLocalizer.Get("ServiceWarn.GpuFallbackSoftware"));
+                        _activityLog?.Record(
+                            ActivityCategory.Sandbox,
+                            ActivitySeverity.Warning,
+                            SandvisorLocalizer.Format("Activity.GpuDegraded", profile.Name),
+                            SandvisorLocalizer.Get("ServiceWarn.GpuFallbackSoftware"),
+                            profile.Id,
+                            titleKey: "Activity.GpuDegraded",
+                            titleArgs: [profile.Name],
+                            detailKey: "ServiceWarn.GpuFallbackSoftware",
+                            diagnosticTrace: string.Create(
+                                CultureInfo.InvariantCulture,
+                                $"sandboxId={profile.Id}\nvmId={computeSystemId}\nerror={ex.GetType().Name}: {ex.Message}"),
+                            ownerSid: !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid);
+                    }
+                }
+            }
+            else if (!fromStandby
+                && profile.LifecycleMode == LifecycleMode.Persistent
+                && guestAgentUpToDate)
+            {
+                try
+                {
+                    _ = await _guestControlClient
+                        .CleanupGpuDriversAsync(vmGuid, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    LogGpuCleanupBestEffortWarning(_logger, profile.Id, ex);
                 }
             }
 
@@ -2946,14 +3049,13 @@ internal sealed partial class SandboxRuntimeCoordinator
             // Instead, return LaunchCommand on RunningSandboxInfo so Sandvisor.App launches them
             // inside the interactive RDP RAIL session via ITSRemoteProgram3.ServerStartProgram ->
             // <randomized guest agent> --rail-exec ...
-            bool hasPlan9Device = fromStandby
-                || plannedMounts.Count > 0
-                || gpuDriverStoreShares.Count > 0;
+            bool hasPlan9Device = fromStandby || plannedMounts.Count > 0;
             bool canSaveVmState = !isTemplateMaintenance
                 && profile.LifecycleMode == LifecycleMode.Persistent
                 && !hasPlan9Device
                 && !hasGpuPv
-                && HcsComputeManager.CanSaveVmState(effectiveProfile, trackedExtraShares);
+                && profile.Gpu.Mode == GpuMode.Disabled
+                && HcsComputeManager.CanSaveVmState(profile, trackedExtraShares);
 
             var session = new ActiveSandboxSession(
                 sandboxId: profile.Id,
@@ -2998,11 +3100,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                 session.RecordWatchLaunchPaths(watchPaths);
             }
 
-            for (int i = 0; i < gpuDriverStoreMounts.Count; i++)
-            {
-                session.RecordGpuDriverStoreMount(gpuDriverStoreMounts[i]);
-            }
-
             if (!_runningSessions.TryAdd(profile.Id, session))
             {
                 throw new InvalidOperationException($"Sandbox '{profile.Id}' is already running.");
@@ -3039,7 +3136,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 fromStandby,
                 session.RdpTunnel.LocalPort);
 
-            return (session, launchDescriptor);
+            return (session, launchDescriptor, gpuWarningMessage);
         }
         finally
         {
@@ -3911,7 +4008,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 MemoryLimitMb: Math.Clamp(state.Settings.DefaultMemoryLimitMb, 1024, 65536),
                 AllowMemoryOvercommit: true,
                 EnableColdDiscardHint: true),
-            Gpu: new GpuSettings(effectiveGpuMode, EnableHostDriverStore: effectiveGpuMode != GpuMode.Disabled),
+            Gpu: new GpuSettings(effectiveGpuMode),
             Network: customNetworkProfile ?? ResolveDefaultNetworkConfig(networkOverride, state.Settings),
             Redirection: new DeviceRedirectionSettings(Clipboard: effectiveClipboard),
             SharedFolders: [],
@@ -4284,41 +4381,20 @@ internal sealed partial class SandboxRuntimeCoordinator
             return (requestedGpu, null, false);
         }
 
-        // Documented hardware boundary: when the host exposes 0 partitionable GPUs (CPU-only host or
-        // nested VM without GPU-PV), degrade cleanly to software WARP rendering instead of attaching
-        // HostDriverStore shares or invoking HcsModifyComputeSystem GPU attachment (which fails in HCS).
+        // Hardware boundary: when no matching partitionable host GPU is available (CPU-only host,
+        // nested VM, or unplugged SpecificDevice), degrade cleanly to software rendering.
         if (hostGpus is null or { Count: 0 })
         {
-            return (new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false), null, false);
+            return (new GpuSettings(GpuMode.Disabled), null, false);
         }
 
-        if (HcsComputeManager.BuildGpuConfiguration(requestedGpu, hostGpus) is null)
+        IReadOnlyList<HostGpuDeviceInfo> targetGpus = HcsComputeManager.ResolveTargetHostGpus(requestedGpu, hostGpus);
+        if (targetGpus.Count == 0 || HcsComputeManager.BuildGpuConfiguration(requestedGpu, targetGpus) is null)
         {
-            return (new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false), null, false);
+            return (new GpuSettings(GpuMode.Disabled), null, false);
         }
 
-        return (requestedGpu, hostGpus, true);
-    }
-
-    internal static List<HcsPlan9Share> ExtractHostDriverStoreShares(HcsComputeSystemDocument document)
-    {
-        IReadOnlyList<HcsPlan9Share>? allShares = document.VirtualMachine.Devices.Plan9?.Shares;
-        if (allShares is null || allShares.Count == 0)
-        {
-            return [];
-        }
-
-        List<HcsPlan9Share> driverShares = [];
-        for (int i = 0; i < allShares.Count; i++)
-        {
-            HcsPlan9Share share = allShares[i];
-            if (share.Name.StartsWith(HostDriverStoreSharePrefix, StringComparison.OrdinalIgnoreCase))
-            {
-                driverShares.Add(share);
-            }
-        }
-
-        return driverShares;
+        return (requestedGpu, targetGpus, true);
     }
 
     internal static bool ShouldTrackInteractiveShellChildren(
@@ -4604,12 +4680,6 @@ internal sealed partial class SandboxRuntimeCoordinator
         ActiveSandboxSession session,
         CancellationToken cancellationToken)
     {
-        IReadOnlyList<ActivePlan9Mount> gpuMounts = session.GetGpuDriverStoreMountsSnapshot();
-        for (int i = 0; i < gpuMounts.Count; i++)
-        {
-            await TryMountPlan9ShareDuringResyncAsync(session, gpuMounts[i], cancellationToken).ConfigureAwait(false);
-        }
-
         IReadOnlyList<ActivePlan9Mount> profileMounts = session.GetProfilePlan9MountsSnapshot();
         for (int i = 0; i < profileMounts.Count; i++)
         {
@@ -5160,6 +5230,54 @@ internal sealed partial class SandboxRuntimeCoordinator
         ILogger logger,
         string sandboxId,
         GpuMode requestedGpuMode);
+
+    [LoggerMessage(
+        EventId = 2040,
+        Level = LogLevel.Warning,
+        Message = "Failed to build shared read-only GPU driver cache VHDX for sandbox {SandboxId}; degrading to software rendering.")]
+    private static partial void LogGpuCacheBuildFailed(
+        ILogger logger,
+        string sandboxId,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2041,
+        Level = LogLevel.Information,
+        Message = "GPU-PV verified inside sandbox {SandboxId} (vm={ComputeSystemId}): {Detail}.")]
+    private static partial void LogGpuPvVerified(
+        ILogger logger,
+        string sandboxId,
+        string computeSystemId,
+        string detail);
+
+    [LoggerMessage(
+        EventId = 2042,
+        Level = LogLevel.Warning,
+        Message = "GPU-PV verification did not confirm ready vrd.inf inside sandbox {SandboxId} (vm={ComputeSystemId}): {Detail}.")]
+    private static partial void LogGpuPvVerifyIncomplete(
+        ILogger logger,
+        string sandboxId,
+        string computeSystemId,
+        string detail);
+
+    [LoggerMessage(
+        EventId = 2043,
+        Level = LogLevel.Warning,
+        Message = "GPU-PV runtime bring-up failed for sandbox {SandboxId} (vm={ComputeSystemId}); continuing with software rendering.")]
+    private static partial void LogGpuBringUpDegraded(
+        ILogger logger,
+        string sandboxId,
+        string computeSystemId,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 2044,
+        Level = LogLevel.Debug,
+        Message = "Best-effort dangling HostDriverStore cleanup skipped for GPU-OFF sandbox {SandboxId}.")]
+    private static partial void LogGpuCleanupBestEffortWarning(
+        ILogger logger,
+        string sandboxId,
+        Exception exception);
 
     [LoggerMessage(
         EventId = 2023,

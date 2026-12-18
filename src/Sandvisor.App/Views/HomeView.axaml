@@ -277,6 +277,9 @@
                               Grid.Column="1"
                               Classes="FlatToggle"
                               VerticalAlignment="Center"
+                              IsEnabled="{Binding CanToggleHomeGpu}"
+                              ToolTip.Tip="{Binding HomeGpuTooltip}"
+                              ToolTip.ShowOnDisabled="True"
                               IsChecked="{Binding HomeGpuEnabled}" />
               </Grid>
             </StackPanel>

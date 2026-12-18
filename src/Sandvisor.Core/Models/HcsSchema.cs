@@ -34,18 +34,13 @@ public sealed record HcsUefiBootThis(
 
 public sealed record HcsComputeTopology(
     HcsMemory Memory,
-    HcsProcessor Processor,
-    HcsGpuConfiguration? Gpu = null);
+    HcsProcessor Processor);
 
 public sealed record HcsMemory(
     ulong SizeInMB,
-    string Backing = "Virtual",
     bool AllowOvercommit = true,
     bool EnableDeferredCommit = true,
-    bool EnableColdDiscardHint = true,
-    ulong? LowMmioGapInMB = null,
-    ulong? HighMmioBaseInMB = null,
-    ulong? HighMmioGapInMB = null);
+    bool EnableColdDiscardHint = true);
 
 public sealed record HcsProcessor(
     uint Count,

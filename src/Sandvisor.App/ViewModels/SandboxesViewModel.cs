@@ -168,17 +168,10 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 new ClipboardOptionItem(ClipboardMode.Bidirectional),
             ];
 
-            GpuModeOptions =
-            [
-                new GpuModeOptionItem(GpuMode.Disabled),
-                new GpuModeOptionItem(GpuMode.Default),
-                new GpuModeOptionItem(GpuMode.SpecificDevice),
-                new GpuModeOptionItem(GpuMode.MirrorAll),
-            ];
-
             ColorSwatches = ColorSwatchItem.CreatePalette(EditBorderAccentHex);
             EditSelectedClipboardMode = ClipboardOptions[0];
-            EditSelectedGpuMode = GpuModeOptions[0];
+            GpuDeviceOptions.Add(HostGpuOptionItem.CreateAuto());
+            EditSelectedGpuDevice = GpuDeviceOptions[0];
         }
         finally
         {
@@ -195,6 +188,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public ObservableCollection<TemplateOptionItem> TemplateOptions { get; } = [];
 
     public ObservableCollection<HostGpuOptionItem> HostGpus { get; } = [];
+
+    public ObservableCollection<HostGpuOptionItem> GpuDeviceOptions { get; } = [];
 
     public ObservableCollection<SharedFolderItemViewModel> EditSharedFolders { get; } = [];
 
@@ -219,8 +214,6 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public partial int StatusNetworkCount { get; set; }
 
     public IReadOnlyList<ClipboardOptionItem> ClipboardOptions { get; }
-
-    public IReadOnlyList<GpuModeOptionItem> GpuModeOptions { get; }
 
     public IReadOnlyList<ColorSwatchItem> ColorSwatches { get; }
 
@@ -580,8 +573,14 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 IsPersistentProfile: true,
                 LifecycleMode: LifecycleMode.Persistent,
                 CanSaveState: false,
-            }
-                ? Loc.Instance.SandboxesHibernateUnavailableTooltip
+            } item
+                ? item.HasGpuPv
+                    ? Loc.Instance.SandboxesHibernateUnavailableGpuTooltip
+                    : item.HasPendingHardwareRestart
+                        ? Loc.Instance.SandboxesHibernateUnavailablePendingRestartTooltip
+                        : item.HasPlan9Device
+                            ? Loc.Instance.SandboxesHibernateUnavailableSharesTooltip
+                            : Loc.Instance.SandboxesHibernateUnavailableTooltip
                 : Loc.Instance.SandboxesHibernateTooltip;
 
     public string SnapshotTooltip => IsSelectedSandboxOutdated
@@ -678,6 +677,22 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public bool HasNoHostGpus => HostGpus.Count == 0;
 
+    public bool HasSingleHostGpu => HostGpus.Count == 1;
+
+    public bool HasMultipleHostGpus => HostGpus.Count > 1;
+
+    public bool ShowSingleHostGpuName => HasSingleHostGpu && !string.IsNullOrWhiteSpace(SingleHostGpuName);
+
+    public string SingleHostGpuName => HostGpus.Count == 1 ? HostGpus[0].Name : string.Empty;
+
+    public bool CanToggleGpu => CanEditPersistentOnlyFields && (HasHostGpus || EditGpuEnabled);
+
+    public string? GpuToggleTooltip => !CanEditPersistentOnlyFields
+        ? TemporaryPersistentOnlyTooltip
+        : !HasHostGpus
+            ? Loc.Instance.SandboxesGpuNoDeviceFound
+            : null;
+
     // ---------- General Tab Fields ----------
 
     [ObservableProperty]
@@ -757,16 +772,16 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public partial bool EditEnableColdDiscardHint { get; set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsSpecificGpuDeviceMode))]
+    [NotifyPropertyChangedFor(nameof(ShowGpuDevicePicker))]
+    [NotifyPropertyChangedFor(nameof(CanToggleGpu))]
+    [NotifyPropertyChangedFor(nameof(GpuToggleTooltip))]
     public partial bool EditGpuEnabled { get; set; }
 
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsSpecificGpuDeviceMode))]
-    public partial GpuModeOptionItem? EditSelectedGpuMode { get; set; }
-
-    public bool IsSpecificGpuDeviceMode => EditGpuEnabled && EditSelectedGpuMode?.Value == GpuMode.SpecificDevice;
+    public bool ShowGpuDevicePicker =>
+        EditGpuEnabled && (HasMultipleHostGpus || EditSelectedGpuDevice is { IsMissing: true });
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowGpuDevicePicker))]
     public partial HostGpuOptionItem? EditSelectedGpuDevice { get; set; }
 
     // ---------- Snapshots Tab Fields ----------
@@ -852,6 +867,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 existingItem.IsRunning = true;
                 existingItem.CanSaveState = running.CanSaveState;
                 existingItem.HasPlan9Device = running.HasPlan9Device;
+                existingItem.HasGpuPv = running.HasGpuPv;
+                existingItem.HasPendingHardwareRestart = running.HasPendingHardwareRestart;
                 existingItem.IsOutdated = isOutdated;
                 existingItem.AgentHealth = running.AgentHealth;
                 existingItem.BusyAction = busyAction;
@@ -865,7 +882,9 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                     canSaveState: running.CanSaveState,
                     hasPlan9Device: running.HasPlan9Device,
                     isOutdated: isOutdated,
-                    agentHealth: running.AgentHealth)
+                    agentHealth: running.AgentHealth,
+                    hasGpuPv: running.HasGpuPv,
+                    hasPendingHardwareRestart: running.HasPendingHardwareRestart)
                 {
                     BusyAction = busyAction,
                 };
@@ -879,6 +898,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             bool isRunning = _runningById.TryGetValue(profile.Id, out RunningSandboxInfo? runInfo);
             bool canSaveState = runInfo?.CanSaveState ?? false;
             bool hasPlan9Device = runInfo?.HasPlan9Device ?? false;
+            bool hasGpuPv = runInfo?.HasGpuPv ?? false;
+            bool hasPendingHardwareRestart = runInfo?.HasPendingHardwareRestart ?? false;
             GuestAgentHealth agentHealth = isRunning
                 ? (runInfo?.AgentHealth ?? GuestAgentHealth.Healthy)
                 : GuestAgentHealth.Healthy;
@@ -891,6 +912,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 existingItem.IsRunning = isRunning;
                 existingItem.CanSaveState = canSaveState;
                 existingItem.HasPlan9Device = hasPlan9Device;
+                existingItem.HasGpuPv = hasGpuPv;
+                existingItem.HasPendingHardwareRestart = hasPendingHardwareRestart;
                 existingItem.IsOutdated = isOutdated;
                 existingItem.AgentHealth = agentHealth;
                 existingItem.BusyAction = busyAction;
@@ -904,7 +927,9 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                     canSaveState: canSaveState,
                     hasPlan9Device: hasPlan9Device,
                     isOutdated: isOutdated,
-                    agentHealth: agentHealth)
+                    agentHealth: agentHealth,
+                    hasGpuPv: hasGpuPv,
+                    hasPendingHardwareRestart: hasPendingHardwareRestart)
                 {
                     BusyAction = busyAction,
                 };
@@ -961,7 +986,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             Resources: new ResourceQuotaSettings(
                 ProcessorCount: Math.Clamp(settings.DefaultProcessorCount, 1, Environment.ProcessorCount),
                 MemoryLimitMb: Math.Clamp(settings.DefaultMemoryLimitMb, 1024, 65536)),
-            Gpu: new GpuSettings(settings.DefaultGpuMode, EnableHostDriverStore: settings.DefaultGpuMode != GpuMode.Disabled),
+            Gpu: new GpuSettings(running.HasGpuPv ? GpuMode.Default : GpuMode.Disabled),
             Network: running.EffectiveNetwork ?? new NetworkProfileConfig(running.NetworkMode),
             Redirection: new DeviceRedirectionSettings(Clipboard: settings.DefaultClipboardMode),
             SharedFolders: running.ActiveSharedFolders ?? [],
@@ -1036,10 +1061,12 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             ClipboardOptions[i].RefreshLocalizedText();
         }
 
-        for (int i = 0; i < GpuModeOptions.Count; i++)
+        for (int i = 0; i < GpuDeviceOptions.Count; i++)
         {
-            GpuModeOptions[i].RefreshLocalizedText();
+            GpuDeviceOptions[i].RefreshLocalizedText();
         }
+
+        OnPropertyChanged(nameof(GpuToggleTooltip));
 
         NetworkEditor.RefreshLocalizedText();
         SyncNetworkEditorAvailability();
@@ -1295,45 +1322,17 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _suppressAutoSave = true;
-        try
+        if (value && EditSelectedGpuDevice is null && GpuDeviceOptions.Count > 0)
         {
-            if (value && (EditSelectedGpuMode is null || EditSelectedGpuMode.Value == GpuMode.Disabled))
+            _suppressAutoSave = true;
+            try
             {
-                EditSelectedGpuMode = GpuModeOptions[1];
+                EditSelectedGpuDevice = GpuDeviceOptions[0];
             }
-            else if (!value)
+            finally
             {
-                EditSelectedGpuMode = GpuModeOptions[0];
+                _suppressAutoSave = false;
             }
-        }
-        finally
-        {
-            _suppressAutoSave = false;
-        }
-
-        TriggerAutoSave(debounce: false, Loc.Instance.SandboxesApplyingSettings);
-    }
-
-    partial void OnEditSelectedGpuModeChanged(GpuModeOptionItem? value)
-    {
-        if (_loadingSelection || _suppressAutoSave || value is null)
-        {
-            return;
-        }
-
-        _suppressAutoSave = true;
-        try
-        {
-            bool enabled = value.Value != GpuMode.Disabled;
-            if (EditGpuEnabled != enabled)
-            {
-                EditGpuEnabled = enabled;
-            }
-        }
-        finally
-        {
-            _suppressAutoSave = false;
         }
 
         TriggerAutoSave(debounce: false, Loc.Instance.SandboxesApplyingSettings);
@@ -1341,7 +1340,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     partial void OnEditSelectedGpuDeviceChanged(HostGpuOptionItem? value)
     {
-        if (value is null || !IsSpecificGpuDeviceMode)
+        if (_loadingSelection || _suppressAutoSave || value is null || !EditGpuEnabled)
         {
             return;
         }
@@ -2378,9 +2377,28 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         }
 
         string trimmedName = string.IsNullOrWhiteSpace(EditName) ? existing.Name : EditName.Trim();
-        GpuMode gpuMode = EditGpuEnabled
-            ? (EditSelectedGpuMode?.Value ?? GpuMode.Default)
-            : GpuMode.Disabled;
+        GpuSettings resolvedGpu;
+        if (!EditGpuEnabled)
+        {
+            resolvedGpu = new GpuSettings(GpuMode.Disabled, DeviceInterfacePath: null);
+        }
+        else if (EditSelectedGpuDevice is { IsAuto: false } selectedGpu
+            && !string.IsNullOrWhiteSpace(selectedGpu.DeviceInterfacePath))
+        {
+            resolvedGpu = new GpuSettings(GpuMode.SpecificDevice, selectedGpu.DeviceInterfacePath);
+        }
+        else if (HasSingleHostGpu
+            && existing.Gpu.Mode == GpuMode.SpecificDevice
+            && !string.IsNullOrWhiteSpace(existing.Gpu.DeviceInterfacePath)
+            && GpuDeviceOptions.Any(opt => !opt.IsAuto && !opt.IsMissing && string.Equals(opt.DeviceInterfacePath, existing.Gpu.DeviceInterfacePath, StringComparison.OrdinalIgnoreCase)))
+        {
+            // Preserve existing SpecificDevice on 1-GPU hosts so unrelated edits do not trigger spurious restart notices.
+            resolvedGpu = existing.Gpu;
+        }
+        else
+        {
+            resolvedGpu = new GpuSettings(GpuMode.Default, DeviceInterfacePath: null);
+        }
 
         List<SharedFolderRule> shares = new(EditSharedFolders.Count);
         for (int i = 0; i < EditSharedFolders.Count; i++)
@@ -2398,12 +2416,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 MemoryLimitMb: Math.Clamp((int)Math.Round(EditMemoryLimitMb), 1024, 131072),
                 AllowMemoryOvercommit: EditAllowMemoryOvercommit,
                 EnableColdDiscardHint: EditEnableColdDiscardHint),
-            Gpu = new GpuSettings(
-                Mode: gpuMode,
-                DeviceInterfacePath: gpuMode == GpuMode.SpecificDevice
-                    ? EditSelectedGpuDevice?.DeviceInterfacePath
-                    : null,
-                EnableHostDriverStore: gpuMode != GpuMode.Disabled),
+            Gpu = resolvedGpu,
             Network = NetworkEditor.BuildNetworkProfileConfig(),
             Redirection = new DeviceRedirectionSettings(
                 Clipboard: EditSelectedClipboardMode?.Value ?? ClipboardMode.Disabled,
@@ -2704,8 +2717,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 EditAllowMemoryOvercommit = true;
                 EditEnableColdDiscardHint = true;
                 EditGpuEnabled = false;
-                EditSelectedGpuMode = GpuModeOptions[0];
-                EditSelectedGpuDevice = HostGpus.Count > 0 ? HostGpus[0] : null;
+                RebuildGpuDeviceOptions(savedSpecificPath: null);
+                EditSelectedGpuDevice = GpuDeviceOptions.Count > 0 ? GpuDeviceOptions[0] : null;
                 NetworkEditor.LoadFrom(null, _cachedPhysicalAdapters, _cachedVpnAdapters);
                 EditSelectedClipboardMode = ClipboardOptions[1];
                 EditRedirectAudioOutput = true;
@@ -2734,8 +2747,9 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 EditAllowMemoryOvercommit = resources.AllowMemoryOvercommit;
                 EditEnableColdDiscardHint = resources.EnableColdDiscardHint;
                 EditGpuEnabled = gpu.Mode != GpuMode.Disabled;
-                EditSelectedGpuMode = FindGpuModeOption(gpu.Mode);
-                EditSelectedGpuDevice = FindGpuDeviceOption(gpu.DeviceInterfacePath);
+                string? savedSpecificPath = gpu.Mode == GpuMode.SpecificDevice ? gpu.DeviceInterfacePath : null;
+                RebuildGpuDeviceOptions(savedSpecificPath);
+                EditSelectedGpuDevice = FindGpuDeviceOption(savedSpecificPath);
                 NetworkEditor.LoadFrom(network, _cachedPhysicalAdapters, _cachedVpnAdapters);
                 EditSelectedClipboardMode = FindClipboardOption(redirection.Clipboard);
                 EditRedirectAudioOutput = redirection.RedirectAudioOutput;
@@ -2864,6 +2878,9 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(CompactTooltip));
         OnPropertyChanged(nameof(SelectedStatusText));
         OnPropertyChanged(nameof(CanEditPersistentOnlyFields));
+        OnPropertyChanged(nameof(CanToggleGpu));
+        OnPropertyChanged(nameof(GpuToggleTooltip));
+        OnPropertyChanged(nameof(ShowGpuDevicePicker));
         OnPropertyChanged(nameof(PersistentOnlyOpacity));
         OnPropertyChanged(nameof(TemporaryPersistentOnlyTooltip));
         OnPropertyChanged(nameof(CanEditTemporaryNetworkLive));
@@ -2924,7 +2941,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             return;
         }
 
-        string? selectedPath = EditSelectedGpuDevice?.DeviceInterfacePath;
+        string? selectedPath = EditSelectedGpuDevice is { IsAuto: false } current ? current.DeviceInterfacePath : null;
         bool prevSuppress = _suppressAutoSave;
         _suppressAutoSave = true;
         try
@@ -2935,6 +2952,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 HostGpus.Add(new HostGpuOptionItem(hostGpus[i].Name, hostGpus[i].DeviceInterfacePath));
             }
 
+            RebuildGpuDeviceOptions(selectedPath);
             EditSelectedGpuDevice = FindGpuDeviceOption(selectedPath);
         }
         finally
@@ -2944,6 +2962,64 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
         OnPropertyChanged(nameof(HasHostGpus));
         OnPropertyChanged(nameof(HasNoHostGpus));
+        OnPropertyChanged(nameof(HasSingleHostGpu));
+        OnPropertyChanged(nameof(HasMultipleHostGpus));
+        OnPropertyChanged(nameof(ShowSingleHostGpuName));
+        OnPropertyChanged(nameof(SingleHostGpuName));
+        OnPropertyChanged(nameof(ShowGpuDevicePicker));
+        OnPropertyChanged(nameof(CanToggleGpu));
+        OnPropertyChanged(nameof(GpuToggleTooltip));
+    }
+
+    private void RebuildGpuDeviceOptions(string? savedSpecificPath)
+    {
+        List<HostGpuOptionItem> desired = [HostGpuOptionItem.CreateAuto()];
+        bool savedFound = false;
+
+        for (int i = 0; i < HostGpus.Count; i++)
+        {
+            HostGpuOptionItem hostGpu = HostGpus[i];
+            desired.Add(hostGpu);
+            if (!string.IsNullOrWhiteSpace(savedSpecificPath)
+                && string.Equals(hostGpu.DeviceInterfacePath, savedSpecificPath, StringComparison.OrdinalIgnoreCase))
+            {
+                savedFound = true;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(savedSpecificPath) && !savedFound)
+        {
+            desired.Add(new HostGpuOptionItem(savedSpecificPath, savedSpecificPath, isAuto: false, isMissing: true));
+        }
+
+        bool identical = GpuDeviceOptions.Count == desired.Count;
+        if (identical)
+        {
+            for (int i = 0; i < desired.Count; i++)
+            {
+                HostGpuOptionItem a = GpuDeviceOptions[i];
+                HostGpuOptionItem b = desired[i];
+                if (a.IsAuto != b.IsAuto
+                    || a.IsMissing != b.IsMissing
+                    || !string.Equals(a.DeviceInterfacePath, b.DeviceInterfacePath, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(a.Name, b.Name, StringComparison.Ordinal))
+                {
+                    identical = false;
+                    break;
+                }
+            }
+        }
+
+        if (identical)
+        {
+            return;
+        }
+
+        GpuDeviceOptions.Clear();
+        for (int i = 0; i < desired.Count; i++)
+        {
+            GpuDeviceOptions.Add(desired[i]);
+        }
     }
 
     private SandboxListItemViewModel? FindListItem(string sandboxId)
@@ -2977,38 +3053,26 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         return TemplateOptions.Count > 0 ? TemplateOptions[0] : null;
     }
 
-    private GpuModeOptionItem FindGpuModeOption(GpuMode mode)
-    {
-        for (int i = 0; i < GpuModeOptions.Count; i++)
-        {
-            if (GpuModeOptions[i].Value == mode)
-            {
-                return GpuModeOptions[i];
-            }
-        }
-
-        return GpuModeOptions[0];
-    }
-
     private HostGpuOptionItem? FindGpuDeviceOption(string? interfacePath)
     {
-        if (HostGpus.Count == 0)
+        if (GpuDeviceOptions.Count == 0)
         {
             return null;
         }
 
         if (!string.IsNullOrWhiteSpace(interfacePath))
         {
-            for (int i = 0; i < HostGpus.Count; i++)
+            for (int i = 0; i < GpuDeviceOptions.Count; i++)
             {
-                if (string.Equals(HostGpus[i].DeviceInterfacePath, interfacePath, StringComparison.OrdinalIgnoreCase))
+                if (!GpuDeviceOptions[i].IsAuto
+                    && string.Equals(GpuDeviceOptions[i].DeviceInterfacePath, interfacePath, StringComparison.OrdinalIgnoreCase))
                 {
-                    return HostGpus[i];
+                    return GpuDeviceOptions[i];
                 }
             }
         }
 
-        return HostGpus[0];
+        return GpuDeviceOptions[0];
     }
 
     private ClipboardOptionItem FindClipboardOption(ClipboardMode mode)

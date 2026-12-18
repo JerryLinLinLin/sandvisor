@@ -1177,7 +1177,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                 MemoryLimitMb: ProvisioningMemoryLimitMb,
                 AllowMemoryOvercommit: true,
                 EnableColdDiscardHint: false),
-            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Gpu: new GpuSettings(GpuMode.Disabled),
             Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
             Redirection: new DeviceRedirectionSettings(),
             SharedFolders: [],
@@ -1202,7 +1202,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                 guestOwnerSid: null,
                 endpointId: null,
                 plan9Shares: null,
-                hostGpus: null,
+                gpuDriverCacheVhdxPath: null,
                 restoreSaveStatePath: null,
                 templateSystemId: null,
                 cancellationToken: cancellationToken).ConfigureAwait(false);

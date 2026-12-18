@@ -39,11 +39,17 @@ public sealed partial class ReadOnlyVhdxVolumeMount : IDisposable
     private const int VolumePollDelayMs = 100;
 
     private readonly SafeVirtualDiskHandle _handle;
+    private readonly HostVhdxAttachGate.Lease _attachLease;
     private int _disposed;
 
-    private ReadOnlyVhdxVolumeMount(SafeVirtualDiskHandle handle, string volumeRootPath, int diskNumber)
+    private ReadOnlyVhdxVolumeMount(
+        SafeVirtualDiskHandle handle,
+        HostVhdxAttachGate.Lease attachLease,
+        string volumeRootPath,
+        int diskNumber)
     {
         _handle = handle;
+        _attachLease = attachLease;
         VolumeRootPath = volumeRootPath;
         DiskNumber = diskNumber;
     }
@@ -75,15 +81,19 @@ public sealed partial class ReadOnlyVhdxVolumeMount : IDisposable
             throw new FileNotFoundException($"VHDX file '{fullPath}' does not exist.", fullPath);
         }
 
-        SafeVirtualDiskHandle handle = VirtDisk.OpenVhdx(
-            fullPath,
-            readOnly: readOnly,
-            getInfoOnly: false,
-            VirtDisk.OPEN_VIRTUAL_DISK_FLAG.OPEN_VIRTUAL_DISK_FLAG_NONE);
-
+        HostVhdxAttachGate.Lease attachLease = await HostVhdxAttachGate
+            .AcquireAsync(cancellationToken)
+            .ConfigureAwait(false);
+        SafeVirtualDiskHandle? handle = null;
         bool attached = false;
         try
         {
+            handle = VirtDisk.OpenVhdx(
+                fullPath,
+                readOnly: readOnly,
+                getInfoOnly: false,
+                VirtDisk.OPEN_VIRTUAL_DISK_FLAG.OPEN_VIRTUAL_DISK_FLAG_NONE);
+
             VirtDisk.ATTACH_VIRTUAL_DISK_FLAG flags = readOnly
                 ? VirtDisk.ATTACH_VIRTUAL_DISK_FLAG.ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY
                     | VirtDisk.ATTACH_VIRTUAL_DISK_FLAG.ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER
@@ -99,19 +109,23 @@ public sealed partial class ReadOnlyVhdxVolumeMount : IDisposable
                 fullPath,
                 cancellationToken).ConfigureAwait(false);
 
-            return new ReadOnlyVhdxVolumeMount(handle, volumeRoot, diskNumber);
+            return new ReadOnlyVhdxVolumeMount(handle, attachLease, volumeRoot, diskNumber);
         }
         catch
         {
-            if (attached)
+            if (handle is not null)
             {
-                DetachAndDispose(handle);
-            }
-            else
-            {
-                handle.Dispose();
+                if (attached)
+                {
+                    DetachAndDispose(handle);
+                }
+                else
+                {
+                    handle.Dispose();
+                }
             }
 
+            attachLease.Dispose();
             throw;
         }
     }
@@ -123,7 +137,14 @@ public sealed partial class ReadOnlyVhdxVolumeMount : IDisposable
             return;
         }
 
-        DetachAndDispose(_handle);
+        try
+        {
+            DetachAndDispose(_handle);
+        }
+        finally
+        {
+            _attachLease.Dispose();
+        }
     }
 
     [GeneratedRegex(@"PhysicalDrive(\d+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]

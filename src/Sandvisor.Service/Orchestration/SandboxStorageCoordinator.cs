@@ -1872,6 +1872,7 @@ internal sealed partial class SandboxStorageCoordinator
                         {
                             requiresRestart = true;
                             warningMessage = restartReason;
+                            runningSession.HasPendingHardwareRestart = true;
                         },
                         cancellationToken).ConfigureAwait(false);
                 }
@@ -2085,6 +2086,17 @@ internal sealed partial class SandboxStorageCoordinator
                 if (previousProfile.LifecycleMode != updatedProfile.LifecycleMode)
                 {
                     restartRequiredFields.Add("LifecycleMode");
+                }
+            }
+
+            // Latch monotonic pending-hardware-restart on VM topology changes (excluding RDP-only Redirection)
+            // so Hibernate (.vmrs) is blocked until the sandbox restarts cleanly with the new hardware config.
+            for (int i = 0; i < restartRequiredFields.Count; i++)
+            {
+                if (!string.Equals(restartRequiredFields[i], "Redirection", StringComparison.OrdinalIgnoreCase))
+                {
+                    session.HasPendingHardwareRestart = true;
+                    break;
                 }
             }
 
@@ -2606,6 +2618,11 @@ internal sealed partial class SandboxStorageCoordinator
 
     private static bool HasSavedStateIncompatibleConfigChange(SandboxProfile existing, SandboxProfile incoming)
     {
+        if (existing.LifecycleMode != incoming.LifecycleMode)
+        {
+            return true;
+        }
+
         if (existing.Resources.ProcessorCount != incoming.Resources.ProcessorCount
             || existing.Resources.MemoryLimitMb != incoming.Resources.MemoryLimitMb
             || existing.Resources.AllowMemoryOvercommit != incoming.Resources.AllowMemoryOvercommit
@@ -2619,7 +2636,57 @@ internal sealed partial class SandboxStorageCoordinator
             return true;
         }
 
+        if (!ArePlan9SharedFoldersEqual(existing.SharedFolders, incoming.SharedFolders))
+        {
+            return true;
+        }
+
         return !AreNetworkConfigsEqual(existing.Network, incoming.Network);
+    }
+
+    private static bool ArePlan9SharedFoldersEqual(
+        IReadOnlyList<SharedFolderRule>? left,
+        IReadOnlyList<SharedFolderRule>? right)
+    {
+        List<SharedFolderRule> leftLive = CollectPlan9Rules(left);
+        List<SharedFolderRule> rightLive = CollectPlan9Rules(right);
+        if (leftLive.Count != rightLive.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < leftLive.Count; i++)
+        {
+            SharedFolderRule a = leftLive[i];
+            SharedFolderRule b = rightLive[i];
+            if (!string.Equals(a.HostPath?.Trim(), b.HostPath?.Trim(), StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(a.GuestMountPath?.Trim(), b.GuestMountPath?.Trim(), StringComparison.OrdinalIgnoreCase)
+                || a.ReadOnly != b.ReadOnly)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static List<SharedFolderRule> CollectPlan9Rules(IReadOnlyList<SharedFolderRule>? rules)
+    {
+        List<SharedFolderRule> live = [];
+        if (rules is null)
+        {
+            return live;
+        }
+
+        for (int i = 0; i < rules.Count; i++)
+        {
+            if (!rules[i].UseSingleCopy)
+            {
+                live.Add(rules[i]);
+            }
+        }
+
+        return live;
     }
 
     internal static bool AreNetworkConfigsEqual(NetworkProfileConfig? left, NetworkProfileConfig? right)

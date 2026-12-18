@@ -38,7 +38,9 @@ public sealed class ActiveVmHandle
         int processorCount = 4,
         int memoryLimitMb = 4096,
         bool vpnTunnelPrewarmed = false,
-        IReadOnlyList<HcsPlan9Share>? gpuDriverStoreShares = null)
+        string? gpuDriverCacheHash = null,
+        string? gpuDriverCacheVhdxPath = null,
+        IReadOnlyList<HostGpuDeviceInfo>? targetHostGpus = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(computeSystemId);
         ArgumentNullException.ThrowIfNull(systemHandle);
@@ -70,7 +72,9 @@ public sealed class ActiveVmHandle
         ProcessorCount = processorCount;
         MemoryLimitMb = memoryLimitMb;
         VpnTunnelPrewarmed = vpnTunnelPrewarmed;
-        GpuDriverStoreShares = gpuDriverStoreShares is { Count: > 0 } ? [.. gpuDriverStoreShares] : [];
+        GpuDriverCacheHash = gpuDriverCacheHash;
+        GpuDriverCacheVhdxPath = gpuDriverCacheVhdxPath;
+        TargetHostGpus = targetHostGpus is { Count: > 0 } ? [.. targetHostGpus] : [];
     }
 
     public string ComputeSystemId { get; }
@@ -115,7 +119,11 @@ public sealed class ActiveVmHandle
 
     public bool VpnTunnelPrewarmed { get; }
 
-    public IReadOnlyList<HcsPlan9Share> GpuDriverStoreShares { get; }
+    public string? GpuDriverCacheHash { get; }
+
+    public string? GpuDriverCacheVhdxPath { get; }
+
+    public IReadOnlyList<HostGpuDeviceInfo> TargetHostGpus { get; }
 }
 
 public sealed partial class WarmStandbyPool : IAsyncDisposable
@@ -149,6 +157,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private readonly HcsComputeManager _hcsComputeManager;
     private readonly HcnNetworkManager _hcnNetworkManager;
     private readonly VhdxManager _vhdxManager;
+    private readonly GpuDriverCacheManager _gpuDriverCacheManager;
     private readonly GuestControlClient _guestControlClient;
     private readonly ILogger<WarmStandbyPool> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -162,6 +171,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private string? _replenishingTemplateVhdxPath;
     private NetworkIsolationMode? _replenishingNetworkMode;
     private GpuMode? _replenishingGpuMode;
+    private string? _replenishingGpuDriverCacheHash;
     private int? _replenishingProcessorCount;
     private int? _replenishingMemoryLimitMb;
     private volatile bool _lastKnownEnabled;
@@ -185,6 +195,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         _hcsComputeManager = hcsComputeManager;
         _hcnNetworkManager = hcnNetworkManager;
         _vhdxManager = vhdxManager;
+        _gpuDriverCacheManager = new GpuDriverCacheManager(configStore.CacheDirectory, vhdxManager);
         _logger = logger ?? NullLogger<WarmStandbyPool>.Instance;
         _guestControlClient = new GuestControlClient(_logger);
     }
@@ -216,6 +227,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             (SoftwareTemplateRecord? template, BaseImageRecord? baseImage) = ResolveDefaultStandbyTarget(state);
             NetworkIsolationMode desiredNetwork = state.Settings.DefaultNetworkMode;
             GpuMode desiredGpuMode = state.Settings.DefaultGpuMode;
+            string? desiredGpuDriverCacheHash = ComputeDesiredGpuDriverHash(desiredGpuMode);
             int desiredProcessorCount = Math.Clamp(state.Settings.DefaultProcessorCount, 1, Environment.ProcessorCount);
             int desiredMemoryLimitMb = Math.Clamp(state.Settings.DefaultMemoryLimitMb, 1024, 65536);
 
@@ -227,7 +239,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 return;
             }
 
-            // Cancel any in-flight replenish whose template, disk path, network, GPU, CPU, or memory config became stale mid-boot.
+            // Cancel any in-flight replenish whose template, disk path, network, GPU, driver hash, CPU, or memory config became stale mid-boot.
             if (_replenishTask is not null && !_replenishTask.IsCompleted)
             {
                 bool replenishMatchesTarget = string.Equals(
@@ -240,6 +252,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                         StringComparison.OrdinalIgnoreCase)
                     && _replenishingNetworkMode == desiredNetwork
                     && _replenishingGpuMode == desiredGpuMode
+                    && string.Equals(
+                        _replenishingGpuDriverCacheHash,
+                        desiredGpuDriverCacheHash,
+                        StringComparison.OrdinalIgnoreCase)
                     && _replenishingProcessorCount == desiredProcessorCount
                     && _replenishingMemoryLimitMb == desiredMemoryLimitMb;
 
@@ -261,6 +277,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                         StringComparison.OrdinalIgnoreCase)
                     && _standby.Handle.NetworkMode == desiredNetwork
                     && _standby.Handle.GpuMode == desiredGpuMode
+                    && string.Equals(
+                        _standby.Handle.GpuDriverCacheHash,
+                        desiredGpuDriverCacheHash,
+                        StringComparison.OrdinalIgnoreCase)
                     && _standby.Handle.ProcessorCount == desiredProcessorCount
                     && _standby.Handle.MemoryLimitMb == desiredMemoryLimitMb
                     && !_standby.Handle.SystemHandle.IsClosed
@@ -285,6 +305,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     baseImage,
                     desiredNetwork,
                     desiredGpuMode,
+                    desiredGpuDriverCacheHash,
                     desiredProcessorCount,
                     desiredMemoryLimitMb);
             }
@@ -341,7 +362,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     public async Task<ActiveVmHandle?> TryClaimStandbyAsync(
         string templateId,
         NetworkIsolationMode networkMode,
-        GpuMode gpuMode = GpuMode.Default,
+        GpuMode gpuMode = GpuMode.Disabled,
         int? processorCount = null,
         int? memoryLimitMb = null,
         CancellationToken cancellationToken = default)
@@ -349,6 +370,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(templateId);
 
+        string? expectedGpuDriverCacheHash = ComputeDesiredGpuDriverHash(gpuMode);
         StandbyEntry? claimedEntry = null;
         bool triggerReplenish = false;
 
@@ -373,7 +395,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                         networkMode,
                         gpuMode,
                         processorCount,
-                        memoryLimitMb)
+                        memoryLimitMb,
+                        expectedGpuDriverCacheHash)
                     && !candidate.SystemHandle.IsClosed
                     && !candidate.SystemHandle.IsInvalid;
 
@@ -473,7 +496,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         NetworkIsolationMode networkMode,
         GpuMode gpuMode,
         int? processorCount = null,
-        int? memoryLimitMb = null)
+        int? memoryLimitMb = null,
+        string? expectedGpuDriverCacheHash = null)
     {
         ArgumentNullException.ThrowIfNull(candidate);
         ArgumentException.ThrowIfNullOrWhiteSpace(templateId);
@@ -494,6 +518,15 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             return false;
         }
 
+        if (gpuMode != GpuMode.Disabled
+            && !string.Equals(
+                candidate.GpuDriverCacheHash,
+                expectedGpuDriverCacheHash,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
         if (processorCount.HasValue && candidate.ProcessorCount != processorCount.Value)
         {
             return false;
@@ -505,6 +538,25 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
 
         return true;
+    }
+
+    private static string? ComputeDesiredGpuDriverHash(GpuMode gpuMode)
+    {
+        if (gpuMode == GpuMode.Disabled)
+        {
+            return null;
+        }
+
+        IReadOnlyList<HostGpuDeviceInfo> hostGpus = GpuDiscovery.EnumeratePartitionableGpus();
+        IReadOnlyList<HostGpuDeviceInfo> targetGpus = HcsComputeManager.ResolveTargetHostGpus(
+            new GpuSettings(gpuMode),
+            hostGpus);
+        if (targetGpus.Count == 0)
+        {
+            return null;
+        }
+
+        return GpuDriverCacheManager.ComputeDriverClosureHash(targetGpus, out _, out _, out _);
     }
 
     public WarmStandbyStatus GetStatus()
@@ -634,6 +686,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         BaseImageRecord baseImage,
         NetworkIsolationMode networkMode,
         GpuMode gpuMode,
+        string? gpuDriverCacheHash,
         int processorCount,
         int memoryLimitMb)
     {
@@ -643,6 +696,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         _replenishingTemplateVhdxPath = template.VhdxPath;
         _replenishingNetworkMode = networkMode;
         _replenishingGpuMode = gpuMode;
+        _replenishingGpuDriverCacheHash = gpuDriverCacheHash;
         _replenishingProcessorCount = processorCount;
         _replenishingMemoryLimitMb = memoryLimitMb;
         CancellationToken replenishToken = _replenishCts.Token;
@@ -721,12 +775,41 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             IReadOnlyList<HostGpuDeviceInfo>? hostGpus = gpuMode != GpuMode.Disabled
                 ? GpuDiscovery.EnumeratePartitionableGpus()
                 : null;
-            var requestedGpu = new GpuSettings(gpuMode, EnableHostDriverStore: gpuMode != GpuMode.Disabled);
-            (GpuSettings effectiveGpu, IReadOnlyList<HostGpuDeviceInfo>? effectiveHostGpus, bool hasGpuPv) =
+            var requestedGpu = new GpuSettings(gpuMode);
+            (GpuSettings effectiveGpu, IReadOnlyList<HostGpuDeviceInfo>? effectiveHostGpus, bool gpuRequested) =
                 SandboxRuntimeCoordinator.ResolveEffectiveGpuSettings(requestedGpu, hostGpus);
 
-            if (gpuMode != GpuMode.Disabled && !hasGpuPv)
+            GpuDriverCacheArtifact? gpuDriverCache = null;
+            if (gpuRequested && effectiveHostGpus is { Count: > 0 })
             {
+                try
+                {
+                    gpuDriverCache = await _gpuDriverCacheManager
+                        .EnsureDriverCacheVhdxAsync(effectiveHostGpus, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    LogStandbyDriverStorePrepFailed(_logger, computeSystemId, "cache-build", ex.Message);
+                    throw;
+                }
+            }
+
+            bool hasGpuDriversReady = gpuDriverCache is not null;
+            if (gpuMode != GpuMode.Disabled && !hasGpuDriversReady)
+            {
+                if (gpuRequested)
+                {
+                    throw new InvalidOperationException(
+                        $"Warm standby VM '{computeSystemId}' could not build GPU driver cache for host GPU.");
+                }
+
+                effectiveGpu = new GpuSettings(GpuMode.Disabled);
+                effectiveHostGpus = null;
                 LogStandbyGpuDegraded(_logger, computeSystemId, gpuMode);
             }
 
@@ -741,23 +824,9 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 Gpu = effectiveGpu,
             };
 
-            // Inspect the planned HCS document (matching Cold Boot) to discover all GPU-PV HostDriverStore Plan 9 shares.
-            HcsComputeSystemDocument plannedDocument = _hcsComputeManager.CreateComputeSystemDocument(
-                profile: standbyProfile,
-                vhdxPath: ephemeralVhdxPath,
-                vmgsPath: vmgsPath,
-                guestOwnerSid: null,
-                endpointId: endpoint?.EndpointId,
-                plan9Shares: [seedShare],
-                hostGpus: effectiveHostGpus,
-                restoreSaveStatePath: null,
-                templateSystemId: null,
-                reserveGpuMmioSpace: false);
-
-            List<HcsPlan9Share> gpuDriverStoreShares = SandboxRuntimeCoordinator.ExtractHostDriverStoreShares(plannedDocument);
-
-            // Attach GPU-PV at UEFI boot (100% identical to Cold Boot) so WDDM drivers initialize cleanly before Windows
-            // boots and never trigger post-resume PnP re-enumeration / dwm.exe crashes when RDP RAIL connects.
+            // Option C: Attach the read-only SCSI LUN 1 driver cache VHDX at boot and run PrepareGpuDrivers
+            // before PauseVmAsync, while deferring UpdateGpuRuntimeAsync until claim so the paused standby
+            // VM holds 0 VRAM and 0 host vGPU partitions while idle.
             systemHandle = await _hcsComputeManager.CreateAndStartVmAsync(
                 computeSystemId: computeSystemId,
                 profile: standbyProfile,
@@ -766,10 +835,9 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 guestOwnerSid: null,
                 endpointId: endpoint?.EndpointId,
                 plan9Shares: [seedShare],
-                hostGpus: effectiveHostGpus,
+                gpuDriverCacheVhdxPath: gpuDriverCache?.VhdxPath,
                 restoreSaveStatePath: null,
                 templateSystemId: null,
-                reserveGpuMmioSpace: false,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             HcsSystemProperties properties = await _hcsComputeManager
@@ -826,46 +894,49 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     cancellationToken)
                 .ConfigureAwait(false);
 
-            if (!upgradeResult.UpToDate)
+            bool guestAgentUpToDate = upgradeResult.UpToDate;
+            if (!guestAgentUpToDate)
             {
-                (bool stillAlive, _) = await _guestControlClient
-                    .PingWithVersionAsync(runtimeVmId, cancellationToken)
+                GuestAgentIdentity fallbackIdentity = await _guestControlClient
+                    .PingIdentityAsync(runtimeVmId, cancellationToken)
                     .ConfigureAwait(false);
 
-                if (!stillAlive)
+                if (!fallbackIdentity.Ready)
                 {
                     throw new InvalidOperationException(
                         $"Warm standby VM '{computeSystemId}' lost SandvisorGuestAgent responsiveness after upgrade attempt.");
                 }
+
+                guestAgentUpToDate = await _guestControlClient
+                    .IsIdentityUpToDateAsync(fallbackIdentity, cancellationToken)
+                    .ConfigureAwait(false);
             }
 
-            // Mount GPU-PV HostDriverStore Plan 9 shares inside guest before pausing standby so drivers are ready on claim.
-            if (hasGpuPv)
+            // Prepare native kernel NTFS HostDriverStore + CopyToVm files before pausing standby.
+            // Actual GPU-PV attachment (UpdateGpuRuntimeAsync) runs after ResumeVmAsync upon claim.
+            if (hasGpuDriversReady && gpuDriverCache is not null)
             {
-                for (int i = 0; i < gpuDriverStoreShares.Count; i++)
+                if (!guestAgentUpToDate)
                 {
-                    HcsPlan9Share driverShare = gpuDriverStoreShares[i];
-                    string driverMountPoint = SandboxRuntimeCoordinator.ResolveHostDriverStoreMountPoint(driverShare);
-                    try
-                    {
-                        await _guestControlClient.MountPlan9ShareAsync(
-                            runtimeVmId,
-                            driverShare.AccessName,
-                            driverMountPoint,
-                            readOnly: true,
-                            driverShare.Port,
-                            cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
-                    {
-                        LogStandbyDriverStoreMountFailed(
-                            _logger,
-                            computeSystemId,
-                            driverShare.AccessName,
-                            driverMountPoint,
-                            ex);
-                        throw;
-                    }
+                    LogStandbyDriverStorePrepFailed(
+                        _logger,
+                        computeSystemId,
+                        gpuDriverCache.Hash,
+                        "GuestAgent did not upgrade to a version supporting PrepareGpuDrivers.");
+                    throw new InvalidOperationException(
+                        $"Warm standby VM '{computeSystemId}' cannot prepare GPU drivers because GuestAgent is outdated.");
+                }
+
+                GuestControlResponse prepResp = await _guestControlClient
+                    .PrepareGpuDriversAsync(runtimeVmId, gpuDriverCache.Hash, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (!prepResp.Success)
+                {
+                    string reason = prepResp.ErrorMessage ?? "Unknown GuestAgent error.";
+                    LogStandbyDriverStorePrepFailed(_logger, computeSystemId, gpuDriverCache.Hash, reason);
+                    throw new InvalidOperationException(
+                        $"Warm standby VM '{computeSystemId}' failed PrepareGpuDrivers: {reason}");
                 }
             }
 
@@ -947,11 +1018,13 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 guestAgentReady: true,
                 templateVhdxPath: template.VhdxPath,
                 gpuMode: gpuMode,
-                hasGpuPv: hasGpuPv,
+                hasGpuPv: hasGpuDriversReady,
                 processorCount: standbyProfile.Resources.ProcessorCount,
                 memoryLimitMb: standbyProfile.Resources.MemoryLimitMb,
                 vpnTunnelPrewarmed: vpnTunnelPrewarmed,
-                gpuDriverStoreShares: hasGpuPv ? gpuDriverStoreShares : null);
+                gpuDriverCacheHash: hasGpuDriversReady ? gpuDriverCache?.Hash : null,
+                gpuDriverCacheVhdxPath: hasGpuDriversReady ? gpuDriverCache?.VhdxPath : null,
+                targetHostGpus: hasGpuDriversReady ? effectiveHostGpus : null);
 
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
@@ -989,7 +1062,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 detailArgs: [networkKey],
                 diagnosticTrace: string.Create(
                     CultureInfo.InvariantCulture,
-                    $"vmId={computeSystemId}\nruntimeVmId={runtimeVmId:D}\ntemplateId={template.Id}\nmode=WarmStandby\nnetwork={networkMode}\nvpnPrewarmed={vpnTunnelPrewarmed}\ngpu={gpuMode}\nhasGpuPv={hasGpuPv}\nmemoryMb={initialMemoryMb}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(ephemeralVhdxPath)}"));
+                    $"vmId={computeSystemId}\nruntimeVmId={runtimeVmId:D}\ntemplateId={template.Id}\nmode=WarmStandby\nnetwork={networkMode}\nvpnPrewarmed={vpnTunnelPrewarmed}\ngpu={gpuMode}\nhasGpuPv={hasGpuDriversReady}\nmemoryMb={initialMemoryMb}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(ephemeralVhdxPath)}"));
         }
         catch (OperationCanceledException)
         {
@@ -1133,6 +1206,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         _replenishingTemplateVhdxPath = null;
         _replenishingNetworkMode = null;
         _replenishingGpuMode = null;
+        _replenishingGpuDriverCacheHash = null;
         _replenishingProcessorCount = null;
         _replenishingMemoryLimitMb = null;
 
@@ -1304,7 +1378,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         NetworkProfileConfig networkConfig,
         int processorCount,
         int memoryLimitMb,
-        GpuMode gpuMode = GpuMode.Default)
+        GpuMode gpuMode = GpuMode.Disabled)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         int clampedProcessors = Math.Clamp(processorCount > 0 ? processorCount : StandbyMaxProcessors, 1, Environment.ProcessorCount);
@@ -1322,7 +1396,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 MemoryLimitMb: clampedMemoryMb,
                 AllowMemoryOvercommit: true,
                 EnableColdDiscardHint: true),
-            Gpu: new GpuSettings(gpuMode, EnableHostDriverStore: gpuMode != GpuMode.Disabled),
+            Gpu: new GpuSettings(gpuMode),
             Network: networkConfig,
             Redirection: new DeviceRedirectionSettings(),
             SharedFolders: [],
@@ -1594,13 +1668,12 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     [LoggerMessage(
         EventId = 1008,
         Level = LogLevel.Warning,
-        Message = "Failed to mount GPU-PV HostDriverStore share {ShareAccessName} at {GuestMountPoint} inside warm standby VM {ComputeSystemId}.")]
-    private static partial void LogStandbyDriverStoreMountFailed(
+        Message = "Failed to prepare GPU driver cache (hash={DriverHash}) inside warm standby VM {ComputeSystemId}: {ErrorMessage}. Degrading standby to software rendering.")]
+    private static partial void LogStandbyDriverStorePrepFailed(
         ILogger logger,
         string computeSystemId,
-        string shareAccessName,
-        string guestMountPoint,
-        Exception exception);
+        string driverHash,
+        string errorMessage);
 
     [LoggerMessage(
         EventId = 1009,
