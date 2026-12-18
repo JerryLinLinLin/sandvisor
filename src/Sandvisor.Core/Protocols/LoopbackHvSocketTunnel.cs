@@ -24,6 +24,7 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
     private readonly HashSet<int> _allowedProcessIds = [];
     private readonly string? _authorizedUserSid;
     private readonly bool _allowSameUserSid;
+    private readonly Func<int, bool>? _peerProcessValidator;
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly ConcurrentDictionary<long, Task> _activeConnections = new();
     private readonly IDiagnosticSink? _diagnosticSink;
@@ -40,6 +41,7 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         IReadOnlyCollection<int>? allowedProcessIds = null,
         string? authorizedUserSid = null,
         bool allowSameUserSid = true,
+        Func<int, bool>? peerProcessValidator = null,
         IDiagnosticSink? diagnosticSink = null)
     {
         ArgumentNullException.ThrowIfNull(upstreamStreamFactory);
@@ -66,6 +68,7 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         }
 
         _allowSameUserSid = allowSameUserSid;
+        _peerProcessValidator = peerProcessValidator;
         _upstreamStreamFactory = upstreamStreamFactory;
         _diagnosticSink = diagnosticSink;
     }
@@ -86,13 +89,39 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         IReadOnlyCollection<int>? allowedProcessIds = null,
         string? authorizedUserSid = null,
         bool allowSameUserSid = true,
+        Func<int, bool>? peerProcessValidator = null,
+        Func<byte[]?>? sessionKeyProvider = null,
+        HvSocketAuthChannel authChannel = HvSocketAuthChannel.Rdp,
         IDiagnosticSink? diagnosticSink = null)
     {
         return new LoopbackHvSocketTunnel(
-            async ct => await HvSocketClient.ConnectAsync(vmId, serviceId, ct).ConfigureAwait(false),
+            async ct =>
+            {
+                HvSocketStream stream = await HvSocketClient.ConnectAsync(vmId, serviceId, ct).ConfigureAwait(false);
+                byte[]? sessionKey = sessionKeyProvider?.Invoke();
+                if (sessionKey is not null)
+                {
+                    try
+                    {
+                        await HvSocketChannelAuth.AuthenticateClientAsync(
+                            stream,
+                            sessionKey,
+                            authChannel,
+                            cancellationToken: ct).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        await stream.DisposeAsync().ConfigureAwait(false);
+                        throw;
+                    }
+                }
+
+                return stream;
+            },
             allowedProcessIds,
             authorizedUserSid,
             allowSameUserSid,
+            peerProcessValidator,
             diagnosticSink);
     }
 
@@ -461,10 +490,15 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
                 {
                     return true;
                 }
-
-                rejectReason = string.Create(CultureInfo.InvariantCulture, $"PID {callerPid} not in allowlist");
-                return false;
             }
+
+            if (_peerProcessValidator is not null && _peerProcessValidator(callerPid))
+            {
+                return true;
+            }
+
+            rejectReason = string.Create(CultureInfo.InvariantCulture, $"PID {callerPid} not in allowlist");
+            return false;
         }
 
         lock (_policyLock)
@@ -473,10 +507,15 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
             {
                 return true;
             }
-
-            rejectReason = string.Create(CultureInfo.InvariantCulture, $"PID {callerPid} not in allowlist");
-            return false;
         }
+
+        if (_peerProcessValidator is not null && _peerProcessValidator(callerPid))
+        {
+            return true;
+        }
+
+        rejectReason = string.Create(CultureInfo.InvariantCulture, $"PID {callerPid} not in allowlist");
+        return false;
     }
 
     private async Task RunConnectionRelayAsync(

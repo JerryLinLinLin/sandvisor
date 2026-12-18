@@ -49,8 +49,10 @@ public sealed partial class SandboxBorderManager : IDisposable
 
     private const int MinWindowWidth = 100;
     private const int MinWindowHeight = 60;
-    private const int MinToolWindowWidth = 200;
-    private const int MinToolWindowHeight = 120;
+    private const int MinToolWindowWidth = 160;
+    private const int MinToolWindowHeight = 90;
+    private const int MinUntitledToolWindowWidth = 300;
+    private const int MinUntitledToolWindowHeight = 180;
     private const int OffscreenCoordinateThreshold = -30000;
     private const int HiddenCreateCoordinate = -32000;
 
@@ -65,15 +67,21 @@ public sealed partial class SandboxBorderManager : IDisposable
         "Program Manager",
         "Program Manager (Remote)",
         "RAIL_TRAYICON",
+        "RAIL_TRAYICON (Remote)",
         "Default IME",
+        "Default IME (Remote)",
         "MSCTFIME UI",
+        "MSCTFIME UI (Remote)",
     ];
 
-    private static readonly string[] s_ignoredLogonHelperTokens =
+    private static readonly string[] s_ignoredLogonHelperPaths =
     [
         "tzsync.exe",
+        @"C:\Windows\System32\tzsync.exe",
         "OOBEFodSetup.exe",
+        @"C:\Windows\System32\OOBEFodSetup.exe",
         "rgnupdt.exe",
+        @"C:\Windows\System32\rgnupdt.exe",
     ];
 
     private static readonly ConcurrentDictionary<nint, SandboxBorderManager> s_instancesByOverlay = new();
@@ -361,7 +369,9 @@ public sealed partial class SandboxBorderManager : IDisposable
 
         if ((exStyle & WsExToolWindow) != 0)
         {
-            if (!hasMeaningfulTitle || width < MinToolWindowWidth || height < MinToolWindowHeight)
+            int requiredWidth = hasMeaningfulTitle ? MinToolWindowWidth : MinUntitledToolWindowWidth;
+            int requiredHeight = hasMeaningfulTitle ? MinToolWindowHeight : MinUntitledToolWindowHeight;
+            if (width < requiredWidth || height < requiredHeight)
             {
                 rejectionReason = string.Create(CultureInfo.InvariantCulture, $"UntrackedToolWindow({width}x{height},titleLen={trimmedTitle.Length})");
                 return false;
@@ -652,35 +662,23 @@ public sealed partial class SandboxBorderManager : IDisposable
             }
         }
 
-        if (StartsWithHelperPrefix(trimmed, "Rdptray")
-            || StartsWithHelperPrefix(trimmed, "Program Manager")
-            || StartsWithHelperPrefix(trimmed, "RAIL_TRAYICON")
-            || StartsWithHelperPrefix(trimmed, "Default IME")
-            || StartsWithHelperPrefix(trimmed, "MSCTFIME UI"))
-        {
-            return true;
-        }
+        // Strip trailing RDP RemoteApp " (Remote)" suffix before matching exact Windows logon
+        // helper console paths so arbitrary guest windows cannot suppress security borders by
+        // placing helper substrings or prefixes inside their title.
+        const string RemoteSuffix = " (Remote)";
+        ReadOnlySpan<char> baseTitle = trimmed.EndsWith(RemoteSuffix, StringComparison.OrdinalIgnoreCase)
+            ? trimmed[..^RemoteSuffix.Length].TrimEnd()
+            : trimmed;
 
-        for (int i = 0; i < s_ignoredLogonHelperTokens.Length; i++)
+        for (int i = 0; i < s_ignoredLogonHelperPaths.Length; i++)
         {
-            if (trimmed.Contains(s_ignoredLogonHelperTokens[i], StringComparison.OrdinalIgnoreCase))
+            if (baseTitle.Equals(s_ignoredLogonHelperPaths[i], StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
         }
 
         return false;
-    }
-
-    private static bool StartsWithHelperPrefix(ReadOnlySpan<char> value, ReadOnlySpan<char> prefix)
-    {
-        if (!value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        return value.Length == prefix.Length
-            || value[prefix.Length] is ' ' or '(';
     }
 
     private static bool TryGetVisibleWindowBounds(nint targetHwnd, out Rect rect)

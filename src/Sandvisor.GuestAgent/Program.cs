@@ -83,6 +83,10 @@ internal static class Program
                 {
                     services.AddSingleton(options);
                     services.AddSingleton(diagnosticRingBuffer);
+                    services.AddSingleton(new GuestSessionKeyStore(
+                        serviceName: options.ServiceName,
+                        enableVolatileRegistryPersistence: !options.ConsoleMode,
+                        requireAuthenticatedChannelsForVpnAndRdp: !options.ConsoleMode));
                     services.AddSingleton(sp => new Plan9MountManager(
                         transportFactory: null,
                         startWinFspDispatcher: true,
@@ -96,9 +100,11 @@ internal static class Program
                         sp.GetRequiredService<KernelTelemetryCollector>(),
                         sp.GetRequiredService<ILogger<GuestVpnTunnelService>>(),
                         tunnelExecutablePath: options.VpnTunnelExecutablePath,
-                        adapterName: options.VpnAdapterName));
+                        adapterName: options.VpnAdapterName,
+                        sessionKeyStore: sp.GetRequiredService<GuestSessionKeyStore>()));
                     services.AddSingleton(sp => CreateRdpBridge(
                         options,
+                        sp.GetRequiredService<GuestSessionKeyStore>(),
                         sp.GetRequiredService<ILogger<GuestRdpBridge>>()));
                     services.AddSingleton(sp => CreateControlServer(
                         options,
@@ -106,6 +112,7 @@ internal static class Program
                         sp.GetRequiredService<KernelTelemetryCollector>(),
                         sp.GetRequiredService<GuestVpnTunnelService>(),
                         sp.GetRequiredService<GuestDiagnosticRingBuffer>(),
+                        sp.GetRequiredService<GuestSessionKeyStore>(),
                         sp.GetRequiredService<ILogger<GuestControlServer>>()));
                     services.AddHostedService<GuestAgentHostedService>();
                 });
@@ -133,11 +140,12 @@ internal static class Program
 
     private static GuestRdpBridge CreateRdpBridge(
         GuestAgentOptions options,
+        GuestSessionKeyStore sessionKeyStore,
         ILogger<GuestRdpBridge> logger)
     {
         return options.RdpListenPort is int tcpPort
             ? GuestRdpBridge.CreateForTcpLoopback(tcpPort, options.RdpTargetPort, logger)
-            : new GuestRdpBridge(options.RdpTargetPort, logger);
+            : new GuestRdpBridge(options.RdpTargetPort, logger, sessionKeyStore);
     }
 
     private static GuestControlServer CreateControlServer(
@@ -146,6 +154,7 @@ internal static class Program
         KernelTelemetryCollector telemetryCollector,
         GuestVpnTunnelService vpnTunnelService,
         GuestDiagnosticRingBuffer diagnosticRingBuffer,
+        GuestSessionKeyStore sessionKeyStore,
         ILogger<GuestControlServer> logger)
     {
         return options.ControlListenPort is int tcpPort
@@ -159,7 +168,8 @@ internal static class Program
                 ownsTelemetryCollector: false,
                 diagnosticRingBuffer: diagnosticRingBuffer,
                 vpnTunnelService: vpnTunnelService,
-                ownsVpnTunnelService: false)
+                ownsVpnTunnelService: false,
+                sessionKeyStore: sessionKeyStore)
             : new GuestControlServer(
                 mountManager,
                 ownsMountManager: false,
@@ -170,7 +180,10 @@ internal static class Program
                 applyGuestSessionHardening: !options.ConsoleMode,
                 diagnosticRingBuffer: diagnosticRingBuffer,
                 vpnTunnelService: vpnTunnelService,
-                ownsVpnTunnelService: false);
+                ownsVpnTunnelService: false,
+                sessionKeyStore: sessionKeyStore,
+                enforceRailCallerImagePath: !options.ConsoleMode,
+                vpnExecutablePathForAcl: options.VpnTunnelExecutablePath);
     }
 
     private static void PrintUsage()

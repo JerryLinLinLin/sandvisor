@@ -97,6 +97,7 @@ public sealed class GuestRdpBridge : IAsyncDisposable
 
     private readonly int _targetPort;
     private readonly ILogger<GuestRdpBridge>? _logger;
+    private readonly GuestSessionKeyStore? _sessionKeyStore;
     private readonly Func<CancellationToken, Task<Stream?>>? _customAcceptAsync;
     private readonly Action? _customStop;
     private readonly CancellationTokenSource _shutdownCts = new();
@@ -110,18 +111,23 @@ public sealed class GuestRdpBridge : IAsyncDisposable
     private int _started;
     private int _disposed;
 
-    public GuestRdpBridge(int targetPort = DefaultRdpPort, ILogger<GuestRdpBridge>? logger = null)
+    public GuestRdpBridge(
+        int targetPort = DefaultRdpPort,
+        ILogger<GuestRdpBridge>? logger = null,
+        GuestSessionKeyStore? sessionKeyStore = null)
     {
         ValidatePort(targetPort);
         _targetPort = targetPort;
         _logger = logger;
+        _sessionKeyStore = sessionKeyStore;
     }
 
     public GuestRdpBridge(
         TcpListener tcpListener,
         int targetPort = DefaultRdpPort,
         bool ownsListener = true,
-        ILogger<GuestRdpBridge>? logger = null)
+        ILogger<GuestRdpBridge>? logger = null,
+        GuestSessionKeyStore? sessionKeyStore = null)
     {
         ArgumentNullException.ThrowIfNull(tcpListener);
         ValidatePort(targetPort);
@@ -130,13 +136,15 @@ public sealed class GuestRdpBridge : IAsyncDisposable
         _ownsTcpListener = ownsListener;
         _targetPort = targetPort;
         _logger = logger;
+        _sessionKeyStore = sessionKeyStore;
     }
 
     public GuestRdpBridge(
         Func<CancellationToken, Task<Stream?>> acceptIncomingStreamAsync,
         int targetPort = DefaultRdpPort,
         Action? onStop = null,
-        ILogger<GuestRdpBridge>? logger = null)
+        ILogger<GuestRdpBridge>? logger = null,
+        GuestSessionKeyStore? sessionKeyStore = null)
     {
         ArgumentNullException.ThrowIfNull(acceptIncomingStreamAsync);
         ValidatePort(targetPort);
@@ -145,6 +153,7 @@ public sealed class GuestRdpBridge : IAsyncDisposable
         _customStop = onStop;
         _targetPort = targetPort;
         _logger = logger;
+        _sessionKeyStore = sessionKeyStore;
     }
 
     public int TargetPort => _targetPort;
@@ -194,8 +203,9 @@ public sealed class GuestRdpBridge : IAsyncDisposable
             else if (_customAcceptAsync is null)
             {
                 _hvSocketListener = new HvSocketListener(
-                    HvSocket.HvGuidWildcard,
-                    SandvisorConstants.RdpTunnelServiceId);
+                    HvSocket.HvGuidParent,
+                    SandvisorConstants.RdpTunnelServiceId,
+                    rejectLoopbackPeers: true);
 
                 if (_logger is not null)
                 {
@@ -422,6 +432,30 @@ public sealed class GuestRdpBridge : IAsyncDisposable
     {
         try
         {
+            if (_sessionKeyStore is not null)
+            {
+                if (_sessionKeyStore.TryGetKey(out byte[]? sessionKey))
+                {
+                    bool authenticated = await Sandvisor.Core.Protocols.HvSocketChannelAuth
+                        .AuthenticateServerAsync(
+                            incomingStream,
+                            sessionKey,
+                            Sandvisor.Core.Protocols.HvSocketAuthChannel.Rdp,
+                            cancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+                    if (!authenticated)
+                    {
+                        await incomingStream.DisposeAsync().ConfigureAwait(false);
+                        return;
+                    }
+                }
+                else if (_sessionKeyStore.RequireAuthenticatedChannelsForVpnAndRdp)
+                {
+                    await incomingStream.DisposeAsync().ConfigureAwait(false);
+                    return;
+                }
+            }
+
             await RelayStreamAsync(incomingStream, leaveIncomingOpen: false, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)

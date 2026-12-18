@@ -5,6 +5,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
 
 namespace Sandvisor.Service.Orchestration;
 
@@ -35,6 +36,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private const int GraphMaxRegistry = 4;
     private const int GraphMaxNetwork = 5;
     private const int VacuumMaxPages = 2048;
+    private const int MaxProcessIconRows = 512;
+    private const int MaxProcessIconsQueryBase64Chars = 4 * 1024 * 1024;
     private const double QuotaTriggerRatio = 0.95;
     private const double QuotaPruneFraction = 0.15;
 
@@ -1417,6 +1420,20 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
     private void MergeProcessIconsLocked(SqliteTransaction tx, IReadOnlyDictionary<string, string> iconsBase64)
     {
+        long existingCount = 0;
+        using (SqliteCommand countCmd = _connection.CreateCommand())
+        {
+            countCmd.Transaction = tx;
+            countCmd.CommandText = "SELECT COUNT(*) FROM process_icons;";
+            object? scalar = countCmd.ExecuteScalar();
+            existingCount = scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+        }
+
+        using SqliteCommand existsCmd = _connection.CreateCommand();
+        existsCmd.Transaction = tx;
+        existsCmd.CommandText = "SELECT 1 FROM process_icons WHERE image_path = @imagePath LIMIT 1;";
+        SqliteParameter pExistsPath = existsCmd.Parameters.Add("@imagePath", SqliteType.Text);
+
         using SqliteCommand cmd = _connection.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
@@ -1435,22 +1452,25 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 continue;
             }
 
-            byte[] pngBytes;
-            try
-            {
-                pngBytes = Convert.FromBase64String(pair.Value.Trim());
-            }
-            catch (FormatException)
+            if (!PngHeaderValidator.TryValidateAndDecodeBase64(pair.Value, out byte[] pngBytes))
             {
                 continue;
             }
 
-            if (pngBytes.Length == 0)
+            string normalizedKey = pair.Key.Trim();
+            pExistsPath.Value = normalizedKey;
+            bool alreadyExists = existsCmd.ExecuteScalar() is not null;
+            if (!alreadyExists)
             {
-                continue;
+                if (existingCount >= MaxProcessIconRows)
+                {
+                    continue;
+                }
+
+                existingCount++;
             }
 
-            pPath.Value = pair.Key.Trim();
+            pPath.Value = normalizedKey;
             pIcon.Value = pngBytes;
             cmd.ExecuteNonQuery();
         }
@@ -1965,12 +1985,25 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
 
         long startedAt = Stopwatch.GetTimestamp();
+        int totalDeleted = 0;
         using (SqliteTransaction tx = _connection.BeginTransaction())
         {
-            DeleteOldestRowsFractionLocked(tx, "file_events");
-            DeleteOldestRowsFractionLocked(tx, "registry_events");
-            DeleteOldestRowsFractionLocked(tx, "network_events");
+            totalDeleted += DeleteOldestRowsFractionLocked(tx, "file_events");
+            totalDeleted += DeleteOldestRowsFractionLocked(tx, "registry_events");
+            totalDeleted += DeleteOldestRowsFractionLocked(tx, "network_events");
+
+            if (totalDeleted == 0)
+            {
+                totalDeleted += DeleteOldestByRowIdFractionLocked(tx, "artifacts");
+                totalDeleted += DeleteOldestByRowIdFractionLocked(tx, "process_icons");
+            }
+
             tx.Commit();
+        }
+
+        if (totalDeleted == 0)
+        {
+            return;
         }
 
         ExecuteNonQueryLocked(string.Create(CultureInfo.InvariantCulture, $"PRAGMA incremental_vacuum({VacuumMaxPages});"));
@@ -1982,7 +2015,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
     }
 
-    private void DeleteOldestRowsFractionLocked(SqliteTransaction tx, string tableName)
+    private int DeleteOldestRowsFractionLocked(SqliteTransaction tx, string tableName)
     {
         long count;
         using (SqliteCommand countCmd = _connection.CreateCommand())
@@ -1995,7 +2028,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
         if (count <= 0)
         {
-            return;
+            return 0;
         }
 
         long dropCount = Math.Max(1L, (long)Math.Ceiling(count * QuotaPruneFraction));
@@ -2013,7 +2046,40 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             );
             """;
         deleteCmd.Parameters.AddWithValue("@offset", offset);
-        deleteCmd.ExecuteNonQuery();
+        return deleteCmd.ExecuteNonQuery();
+    }
+
+    private int DeleteOldestByRowIdFractionLocked(SqliteTransaction tx, string tableName)
+    {
+        long count;
+        using (SqliteCommand countCmd = _connection.CreateCommand())
+        {
+            countCmd.Transaction = tx;
+            countCmd.CommandText = $"SELECT COUNT(*) FROM {tableName};";
+            object? scalar = countCmd.ExecuteScalar();
+            count = scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+        }
+
+        if (count <= 0)
+        {
+            return 0;
+        }
+
+        long dropCount = Math.Max(1L, (long)Math.Ceiling(count * QuotaPruneFraction));
+
+        using SqliteCommand deleteCmd = _connection.CreateCommand();
+        deleteCmd.Transaction = tx;
+        deleteCmd.CommandText = $"""
+            DELETE FROM {tableName}
+            WHERE rowid IN (
+                SELECT rowid
+                FROM {tableName}
+                ORDER BY rowid ASC
+                LIMIT @dropCount
+            );
+            """;
+        deleteCmd.Parameters.AddWithValue("@dropCount", dropCount);
+        return deleteCmd.ExecuteNonQuery();
     }
 
     private long GetDatabaseSizeBytesLocked()

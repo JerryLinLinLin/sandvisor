@@ -172,21 +172,30 @@ public sealed class HcsComputeManager
             };
         }
 
-        string hvSocketSddl = BuildHvSocketSecurityDescriptor(guestOwnerSid);
+        // Host-to-guest HvSocket channels are strictly host-service owned (LocalSystem / Administrators).
+        // Unlisted built-in Hyper-V/Plan9 services retain S-1-5-83-0 for vmwp.exe, but never grant
+        // access to unprivileged host user SIDs.
+        _ = guestOwnerSid;
+        string defaultHvSocketSddl = BuildDefaultHvSocketSecurityDescriptor();
+        string serviceHvSocketSddl = BuildHvSocketSecurityDescriptor();
         var hvSocket = new HcsHvSocket(
             HvSocketConfig: new HcsHvSocketSystemConfig(
-                DefaultBindSecurityDescriptor: hvSocketSddl,
-                DefaultConnectSecurityDescriptor: hvSocketSddl,
+                DefaultBindSecurityDescriptor: defaultHvSocketSddl,
+                DefaultConnectSecurityDescriptor: defaultHvSocketSddl,
                 ServiceTable: new Dictionary<string, HcsHvSocketServiceConfig>(StringComparer.OrdinalIgnoreCase)
                 {
                     [SandvisorConstants.ControlChannelServiceId.ToString("D")] = new HcsHvSocketServiceConfig(
-                        BindSecurityDescriptor: hvSocketSddl,
-                        ConnectSecurityDescriptor: hvSocketSddl,
-                        AllowWildcardBinds: true),
+                        BindSecurityDescriptor: serviceHvSocketSddl,
+                        ConnectSecurityDescriptor: serviceHvSocketSddl,
+                        AllowWildcardBinds: false),
                     [SandvisorConstants.RdpTunnelServiceId.ToString("D")] = new HcsHvSocketServiceConfig(
-                        BindSecurityDescriptor: hvSocketSddl,
-                        ConnectSecurityDescriptor: hvSocketSddl,
-                        AllowWildcardBinds: true),
+                        BindSecurityDescriptor: serviceHvSocketSddl,
+                        ConnectSecurityDescriptor: serviceHvSocketSddl,
+                        AllowWildcardBinds: false),
+                    [SandvisorConstants.VpnTunnelServiceId.ToString("D")] = new HcsHvSocketServiceConfig(
+                        BindSecurityDescriptor: serviceHvSocketSddl,
+                        ConnectSecurityDescriptor: serviceHvSocketSddl,
+                        AllowWildcardBinds: false),
                 }));
 
         HcsPlan9? plan9 = BuildPlan9Device(plan9Shares);
@@ -234,22 +243,14 @@ public sealed class HcsComputeManager
             VirtualMachine: virtualMachine);
     }
 
-    public static string BuildHvSocketSecurityDescriptor(string? guestOwnerSid)
+    public static string BuildHvSocketSecurityDescriptor()
     {
-        const string BaseSddl = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-83-0)";
-        if (string.IsNullOrWhiteSpace(guestOwnerSid))
-        {
-            return BaseSddl;
-        }
+        return "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+    }
 
-        var sid = new SecurityIdentifier(guestOwnerSid.Trim());
-        if (sid.IsWellKnown(WellKnownSidType.LocalSystemSid)
-            || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid))
-        {
-            return BaseSddl;
-        }
-
-        return $"{BaseSddl}(A;;FA;;;{sid.Value})";
+    public static string BuildDefaultHvSocketSecurityDescriptor()
+    {
+        return "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-83-0)";
     }
 
     public static HcsPlan9Share CreatePlan9Share(

@@ -1,7 +1,11 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.IO.Pipes;
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Principal;
+using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
@@ -1209,6 +1213,185 @@ public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
                 Assert.NotEqual(key, localized);
             }
         }
+    }
+
+    [Fact]
+    public async Task HostSandboxBoundariesHardenHvSocketSddlRdpTunnelPeerWfpHcnLimitsAndSavedStateKey()
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(20));
+        CancellationToken ct = timeoutCts.Token;
+
+        // 1. A1: HCS HvSocket SDDL excludes unprivileged guestOwnerSid, disables wildcard binds,
+        //    and locks Control/RDP/VPN ServiceTable entries to SYSTEM + Builtin Administrators.
+        var hcsManager = new HcsComputeManager();
+        SandboxProfile profile = CreateProfileRequest("sbx-hvsock-a1", "HvSocket SDDL Box", "tpl-1");
+        HcsComputeSystemDocument doc = hcsManager.CreateComputeSystemDocument(
+            profile,
+            vhdxPath: Path.Combine(_tempRoot, "a1.vhdx"),
+            guestOwnerSid: UserASid);
+
+        HcsHvSocket? hvSocket = doc.VirtualMachine.Devices.HvSocket;
+        Assert.NotNull(hvSocket);
+        Assert.Equal("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-83-0)", hvSocket.HvSocketConfig.DefaultBindSecurityDescriptor);
+        Assert.Equal("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-83-0)", hvSocket.HvSocketConfig.DefaultConnectSecurityDescriptor);
+        Assert.DoesNotContain(UserASid, hvSocket.HvSocketConfig.DefaultConnectSecurityDescriptor ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        Assert.NotNull(hvSocket.HvSocketConfig.ServiceTable);
+        foreach (Guid serviceId in new[]
+        {
+            SandvisorConstants.ControlChannelServiceId,
+            SandvisorConstants.RdpTunnelServiceId,
+            SandvisorConstants.VpnTunnelServiceId,
+        })
+        {
+            string key = serviceId.ToString("D");
+            Assert.True(hvSocket.HvSocketConfig.ServiceTable.TryGetValue(key, out HcsHvSocketServiceConfig? entry));
+            Assert.NotNull(entry);
+            Assert.False(entry.AllowWildcardBinds);
+            Assert.Equal("D:P(A;;FA;;;SY)(A;;FA;;;BA)", entry.BindSecurityDescriptor);
+            Assert.Equal("D:P(A;;FA;;;SY)(A;;FA;;;BA)", entry.ConnectSecurityDescriptor);
+        }
+
+        // 2. A2: LoopbackHvSocketTunnel with allowSameUserSid: false enforces peerProcessValidator even for same-user callers.
+        string currentUserSid = WindowsIdentity.GetCurrent().User!.Value;
+        bool allowPeerProcess = false;
+        int backendInvocations = 0;
+
+        await using var rdpTunnel = new LoopbackHvSocketTunnel(
+            async token =>
+            {
+                Interlocked.Increment(ref backendInvocations);
+                return await Task.FromResult<Stream>(new MemoryStream("RDP-OK"u8.ToArray()));
+            },
+            authorizedUserSid: currentUserSid,
+            allowSameUserSid: false,
+            peerProcessValidator: pid => pid == Environment.ProcessId && Volatile.Read(ref allowPeerProcess));
+
+        int tunnelPort = rdpTunnel.Start();
+        using (var rejectedClient = new TcpClient { NoDelay = true })
+        {
+            await rejectedClient.ConnectAsync(IPAddress.Loopback, tunnelPort, ct);
+            byte[] buf = new byte[16];
+            int read = await rejectedClient.GetStream().ReadAsync(buf, ct);
+            Assert.Equal(0, read);
+            Assert.Equal(0, Volatile.Read(ref backendInvocations));
+        }
+
+        Volatile.Write(ref allowPeerProcess, true);
+        using (var acceptedClient = new TcpClient { NoDelay = true })
+        {
+            await acceptedClient.ConnectAsync(IPAddress.Loopback, tunnelPort, ct);
+            byte[] buf = new byte[6];
+            await acceptedClient.GetStream().ReadExactlyAsync(buf, ct);
+            Assert.Equal("RDP-OK", Encoding.ASCII.GetString(buf));
+            Assert.Equal(1, Volatile.Read(ref backendInvocations));
+        }
+
+        // 3. E4: WFP uses Static session (Flags == 0) + 100.64.0.0/10, and HCN covers 100.64.0.0/10,
+        //    NAT64 64:ff9b::/96, and host IPv6 /128 addresses.
+        Assert.Equal(0u, WfpIsolationManager.SessionFlags);
+        Assert.Contains(
+            WfpIsolationManager.PrivateAndLinkLocalCidrs,
+            cidr => cidr.Address == 0x6440_0000u && cidr.Mask == 0xFFC0_0000u && cidr.PrefixLength == 10);
+
+        IReadOnlyList<HcnAclPolicyDocument> internetOnlyPolicies = HcnNetworkManager.BuildAclPolicies(
+            new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            hostIpv4AddressesOverride: ["198.51.100.10"],
+            hostIpv6AddressesOverride: ["2001:db8::10"]);
+
+        HcnAclPolicyDocument v4PrivateBlock = Assert.Single(
+            internetOnlyPolicies,
+            p => string.Equals(p.Settings.Id, "sandvisor-block-private-and-host", StringComparison.Ordinal));
+        Assert.Contains("100.64.0.0/10", v4PrivateBlock.Settings.RemoteAddresses, StringComparison.Ordinal);
+
+        HcnAclPolicyDocument v6Block = Assert.Single(
+            internetOnlyPolicies,
+            p => string.Equals(p.Settings.Id, "sandvisor-block-ipv6-private", StringComparison.Ordinal));
+        Assert.Contains("64:ff9b::/96", v6Block.Settings.RemoteAddresses, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("2001:db8::10/128", v6Block.Settings.RemoteAddresses, StringComparison.OrdinalIgnoreCase);
+
+        // 4. D1/D3/D6: PNG pixel-bomb validation, Telemetry DB icon sanitization, ReadFile chunk validation,
+        //    diagnostics truncation, and DPAPI .vmrs.key persistence & cleanup.
+        const string valid1x1PngBase64 =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        byte[] pixelBombPng = CreateForgedPngHeader(width: 32768, height: 32768);
+        string pixelBombBase64 = Convert.ToBase64String(pixelBombPng);
+
+        Assert.True(PngHeaderValidator.TryValidateAndDecodeBase64(valid1x1PngBase64, out byte[] decodedOk));
+        Assert.NotEmpty(decodedOk);
+        Assert.False(PngHeaderValidator.TryValidateAndDecodeBase64(pixelBombBase64, out _));
+        Assert.False(PngHeaderValidator.TryValidateAndDecodeBase64(Convert.ToBase64String("not-a-png"u8.ToArray()), out _));
+
+        string iconDbPath = Path.Combine(_tempRoot, "icon-hardening.db");
+        using (var db = new SandboxTelemetryDatabase("sbx-icon-sec", "Icon Sec Box", iconDbPath))
+        {
+            db.MergeGuestBatch(
+                "Icon Sec Box",
+                new GuestTelemetryBatch(
+                    LastSequence: 1,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(101, 1, "good.exe", @"C:\Apps\good.exe", null, DateTimeOffset.UtcNow, null, null, true, true),
+                        new TelemetryProcessRecord(102, 1, "bomb.exe", @"C:\Apps\bomb.exe", null, DateTimeOffset.UtcNow, null, null, true, false),
+                    ],
+                    Files: [],
+                    Registry: [],
+                    Network: [],
+                    ProcessIconsBase64: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        [@"C:\Apps\good.exe"] = valid1x1PngBase64,
+                        [@"C:\Apps\bomb.exe"] = pixelBombBase64,
+                    }),
+                maxStorageBytes: SandboxTelemetryDatabase.DefaultMaxStorageBytes);
+
+            TelemetryPageResponse page = db.QueryPage(
+                new TelemetryPageQueryRequest("sbx-icon-sec", TelemetryPageTab.ProcessTree, Page: 1, PageSize: 20, IncludeIcons: true));
+            Assert.NotNull(page.ProcessIconsBase64);
+            Assert.True(page.ProcessIconsBase64.ContainsKey(@"C:\Apps\good.exe"));
+            Assert.False(page.ProcessIconsBase64.ContainsKey(@"C:\Apps\bomb.exe"));
+        }
+
+        Assert.Throws<InvalidDataException>(() => GuestControlClient.DecodeValidatedReadChunk("!!!not-base64!!!", @"C:\a.bin"));
+        Assert.Throws<InvalidDataException>(() => GuestControlClient.DecodeValidatedReadChunk(new string('A', 2_000_000), @"C:\a.bin"));
+
+        string oversizedDiag = "HEAD-SENTINEL" + new string('X', 1_200_000) + "TAIL-SENTINEL";
+        string truncatedDiag = GuestControlClient.TruncateDiagnosticsLog(oversizedDiag);
+        Assert.True(truncatedDiag.Length <= 1024 * 1024);
+        Assert.StartsWith("HEAD-SENTINEL", truncatedDiag, StringComparison.Ordinal);
+        Assert.EndsWith("TAIL-SENTINEL", truncatedDiag, StringComparison.Ordinal);
+
+        string vmrsPath = Path.Combine(_tempRoot, "saved-state.vmrs");
+        await File.WriteAllBytesAsync(vmrsPath, "fake-vmrs"u8.ToArray(), ct);
+        byte[] savedKey = HvSocketChannelAuth.CreateSessionKey();
+        HostEnvironmentService.SaveProtectedSavedStateKeyBestEffort(vmrsPath, savedKey);
+
+        string keyPath = HostEnvironmentService.GetSavedStateSessionKeyPath(vmrsPath);
+        Assert.True(File.Exists(keyPath));
+        string rawStored = await File.ReadAllTextAsync(keyPath, ct);
+        Assert.DoesNotContain(Convert.ToBase64String(savedKey), rawStored, StringComparison.Ordinal);
+
+        byte[]? loadedKey = HostEnvironmentService.TryLoadProtectedSavedStateKey(vmrsPath);
+        Assert.NotNull(loadedKey);
+        Assert.Equal(savedKey, loadedKey);
+
+        HostEnvironmentService.TryDeleteSavedStateBestEffort(vmrsPath);
+        Assert.False(File.Exists(vmrsPath));
+        Assert.False(File.Exists(keyPath));
+    }
+
+    private static byte[] CreateForgedPngHeader(uint width, uint height)
+    {
+        byte[] bytes = new byte[33];
+        ReadOnlySpan<byte> sig = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        sig.CopyTo(bytes);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(8, 4), 13u);
+        "IHDR"u8.CopyTo(bytes.AsSpan(12, 4));
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(16, 4), width);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(20, 4), height);
+        bytes[24] = 8; // bit depth
+        bytes[25] = 6; // RGBA
+        return bytes;
     }
 
     public ValueTask DisposeAsync()

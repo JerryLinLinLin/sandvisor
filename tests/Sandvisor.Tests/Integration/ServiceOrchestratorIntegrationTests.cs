@@ -3070,11 +3070,8 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         //    artifacts-only offline scan merge, rolling quota eviction, and DB cleanup.
         string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, sandbox.Id);
         DateTimeOffset t0 = DateTimeOffset.UtcNow.AddMinutes(-3);
-        string fakePngBase64 = Convert.ToBase64String(new byte[]
-        {
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-        });
+        const string fakePngBase64 =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
         List<TelemetryFileEvent> files = new(130);
         for (int i = 1; i <= 130; i++)

@@ -33,10 +33,11 @@ public sealed class HcnNetworkManager : IDisposable
     public const ushort PriorityBlockPrivateAndHost = 200;
     public const ushort PriorityBlockIpv6Private = 201;
     public const ushort PriorityAllowInternet = 1000;
-    public const string Ipv6BlockedPrivateAndLinkLocalPrefixes = "fe80::/10,fc00::/7";
+    public const string Ipv6BlockedPrivateAndLinkLocalPrefixes = "fe80::/10,fc00::/7,64:ff9b::/96";
 
     private const uint ProtocolTcp = 6;
     private const uint ProtocolUdp = 17;
+    private static readonly TimeSpan s_hostAddressRefreshDebounce = TimeSpan.FromMilliseconds(1500);
 
     private static readonly SchemaVersion s_hcnSchemaVersion = new(2, 0);
     private static readonly string s_defaultQueryJson =
@@ -45,6 +46,7 @@ public sealed class HcnNetworkManager : IDisposable
     private static readonly string[] s_rfc1918AndLinkLocalPrefixes =
     [
         "10.0.0.0/8",
+        "100.64.0.0/10",
         "172.16.0.0/12",
         "192.168.0.0/16",
         "169.254.0.0/16",
@@ -72,7 +74,11 @@ public sealed class HcnNetworkManager : IDisposable
     private readonly ConcurrentDictionary<Guid, ManagedEndpointState> _managedEndpoints = new();
     private readonly WfpIsolationManager _wfpIsolation;
     private readonly string _ownerName;
+    private readonly Lock _addressRefreshLock = new();
     private readonly IDiagnosticSink? _diagnosticSink;
+    private CancellationTokenSource? _addressRefreshCts;
+    private string? _lastHostIpFingerprint;
+    private int _networkChangeSubscribed;
     private bool _disposed;
 
     public HcnNetworkManager(
@@ -253,10 +259,25 @@ public sealed class HcnNetworkManager : IDisposable
                         liveSubnet!,
                         liveGateway!,
                         networkConfig);
+
+                    EnsureHostAddressChangeSubscribed();
+                    _managedEndpoints.AddOrUpdate(
+                        endpointId,
+                        _ => new ManagedEndpointState(Guid.Empty, liveSubnet, liveGateway, IsPerSandboxNetwork: false, networkConfig),
+                        (_, existing) => existing with
+                        {
+                            SubnetPrefix = liveSubnet ?? existing.SubnetPrefix,
+                            GatewayAddress = liveGateway ?? existing.GatewayAddress,
+                            NetworkConfig = networkConfig,
+                        });
                 }
                 else
                 {
                     _wfpIsolation.RemoveSandboxPolicy(endpointId);
+                    if (_managedEndpoints.TryGetValue(endpointId, out ManagedEndpointState? existing))
+                    {
+                        _managedEndpoints[endpointId] = existing with { NetworkConfig = networkConfig };
+                    }
                 }
             },
             cancellationToken).ConfigureAwait(false);
@@ -323,7 +344,8 @@ public sealed class HcnNetworkManager : IDisposable
     public static IReadOnlyList<HcnAclPolicyDocument> BuildAclPolicies(
         NetworkProfileConfig networkConfig,
         IReadOnlyCollection<string>? hostIpv4AddressesOverride = null,
-        string? gatewayAddressOverride = null)
+        string? gatewayAddressOverride = null,
+        IReadOnlyCollection<string>? hostIpv6AddressesOverride = null)
     {
         ArgumentNullException.ThrowIfNull(networkConfig);
 
@@ -413,8 +435,9 @@ public sealed class HcnNetworkManager : IDisposable
                     Protocols: null,
                     RemoteAddresses: blockedAddresses)));
 
-        // Priority 201: Block outbound IPv6 link-local and Unique Local Address (ULA) ranges so guests
+        // Priority 201: Block outbound IPv6 link-local, ULA, NAT64, and host IPv6 addresses so guests
         // cannot bypass IPv4 host/LAN isolation over IPv6.
+        string blockedIpv6Addresses = BuildBlockedIpv6AddressList(hostIpv6AddressesOverride);
         policies.Add(
             new HcnAclPolicyDocument(
                 Type: "ACL",
@@ -425,7 +448,7 @@ public sealed class HcnNetworkManager : IDisposable
                     RuleType: "Switch",
                     Priority: PriorityBlockIpv6Private,
                     Protocols: null,
-                    RemoteAddresses: Ipv6BlockedPrivateAndLinkLocalPrefixes)));
+                    RemoteAddresses: blockedIpv6Addresses)));
 
         // Priority 1000: Allow remaining outbound public internet traffic.
         policies.Add(
@@ -446,7 +469,8 @@ public sealed class HcnNetworkManager : IDisposable
     public static IReadOnlyList<HcnEndpointPolicy> BuildEndpointPolicies(
         NetworkProfileConfig networkConfig,
         IReadOnlyCollection<string>? hostIpv4AddressesOverride = null,
-        string? gatewayAddressOverride = null)
+        string? gatewayAddressOverride = null,
+        IReadOnlyCollection<string>? hostIpv6AddressesOverride = null)
     {
         ArgumentNullException.ThrowIfNull(networkConfig);
 
@@ -462,7 +486,8 @@ public sealed class HcnNetworkManager : IDisposable
         IReadOnlyList<HcnAclPolicyDocument> aclPolicies = BuildAclPolicies(
             networkConfig,
             hostIpv4AddressesOverride: hostIpv4AddressesOverride,
-            gatewayAddressOverride: gatewayAddressOverride);
+            gatewayAddressOverride: gatewayAddressOverride,
+            hostIpv6AddressesOverride: hostIpv6AddressesOverride);
         foreach (HcnAclPolicyDocument aclPolicy in aclPolicies)
         {
             JsonElement settingsElement = JsonSerializer.SerializeToElement(
@@ -604,6 +629,52 @@ public sealed class HcnNetworkManager : IDisposable
         return sorted;
     }
 
+    public static IReadOnlyList<string> DetectHostIpv6Addresses()
+    {
+        var addresses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            NetworkInterface[] interfaces = NetworkInterface.GetAllNetworkInterfaces();
+            foreach (NetworkInterface networkInterface in interfaces)
+            {
+                if (networkInterface.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                {
+                    continue;
+                }
+
+                IPInterfaceProperties ipProperties = networkInterface.GetIPProperties();
+                foreach (UnicastIPAddressInformation unicast in ipProperties.UnicastAddresses)
+                {
+                    IPAddress addr = unicast.Address;
+                    if (addr.AddressFamily != AddressFamily.InterNetworkV6
+                        || IPAddress.IsLoopback(addr)
+                        || addr.IsIPv6LinkLocal
+                        || addr.IsIPv6Multicast)
+                    {
+                        continue;
+                    }
+
+                    addresses.Add(addr.ToString());
+                }
+            }
+        }
+        catch (NetworkInformationException)
+        {
+            // Return any host IPv6 addresses collected before adapter enumeration changed state.
+        }
+
+        var sorted = new List<string>(addresses);
+        sorted.Sort(StringComparer.OrdinalIgnoreCase);
+        return sorted;
+    }
+
+    public int CleanupOrphanedWfpFilters()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return _wfpIsolation.CleanupOrphanedFilters();
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -612,9 +683,159 @@ public sealed class HcnNetworkManager : IDisposable
         }
 
         _disposed = true;
+        if (Interlocked.Exchange(ref _networkChangeSubscribed, 0) != 0)
+        {
+            NetworkChange.NetworkAddressChanged -= OnHostNetworkAddressChanged;
+        }
+
+        CancellationTokenSource? pendingRefresh;
+        lock (_addressRefreshLock)
+        {
+            pendingRefresh = _addressRefreshCts;
+            _addressRefreshCts = null;
+        }
+
+        if (pendingRefresh is not null)
+        {
+            try
+            {
+                pendingRefresh.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed.
+            }
+
+            pendingRefresh.Dispose();
+        }
+
         _wfpIsolation.Dispose();
         _managedEndpoints.Clear();
         _networkLock.Dispose();
+    }
+
+    private void EnsureHostAddressChangeSubscribed()
+    {
+        if (_disposed || Interlocked.CompareExchange(ref _networkChangeSubscribed, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _lastHostIpFingerprint = ComputeHostIpFingerprint();
+        NetworkChange.NetworkAddressChanged += OnHostNetworkAddressChanged;
+    }
+
+    private void OnHostNetworkAddressChanged(object? sender, EventArgs e)
+    {
+        if (_disposed || _managedEndpoints.IsEmpty)
+        {
+            return;
+        }
+
+        CancellationTokenSource? previous;
+        CancellationTokenSource next;
+        lock (_addressRefreshLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            previous = _addressRefreshCts;
+            next = new CancellationTokenSource();
+            _addressRefreshCts = next;
+        }
+
+        if (previous is not null)
+        {
+            try
+            {
+                previous.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed.
+            }
+
+            previous.Dispose();
+        }
+
+        _ = RefreshManagedEndpointsAfterHostAddressChangeAsync(next.Token);
+    }
+
+    private async Task RefreshManagedEndpointsAfterHostAddressChangeAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Task.Delay(s_hostAddressRefreshDebounce, cancellationToken).ConfigureAwait(false);
+            if (_disposed || cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            string currentFingerprint = ComputeHostIpFingerprint();
+            lock (_addressRefreshLock)
+            {
+                if (string.Equals(_lastHostIpFingerprint, currentFingerprint, StringComparison.Ordinal))
+                {
+                    return;
+                }
+            }
+
+            bool allRefreshed = true;
+            foreach (KeyValuePair<Guid, ManagedEndpointState> entry in _managedEndpoints)
+            {
+                if (_disposed || cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                NetworkProfileConfig? config = entry.Value.NetworkConfig;
+                if (config is null || config.Mode is not (NetworkIsolationMode.InternetOnly or NetworkIsolationMode.StandardNat))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    await UpdateEndpointAclAsync(entry.Key, config, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex) when (ex is HcnOperationException
+                    or WfpOperationException
+                    or ObjectDisposedException)
+                {
+                    // If the endpoint is still tracked, keep the fingerprint uncommitted so a later
+                    // refresh retries; if it was concurrently removed, ignore cleanly.
+                    if (_managedEndpoints.ContainsKey(entry.Key))
+                    {
+                        allRefreshed = false;
+                    }
+                }
+            }
+
+            if (allRefreshed && !_disposed && !cancellationToken.IsCancellationRequested)
+            {
+                lock (_addressRefreshLock)
+                {
+                    _lastHostIpFingerprint = currentFingerprint;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Debounced by newer network change or manager disposal.
+        }
+    }
+
+    private static string ComputeHostIpFingerprint()
+    {
+        string v4 = string.Join(',', DetectHostIpv4Addresses());
+        string v6 = string.Join(',', DetectHostIpv6Addresses());
+        return $"{v4}|{v6}";
     }
 
     private async Task<Guid> CreateDedicatedNatNetworkAsync(
@@ -786,13 +1007,15 @@ public sealed class HcnNetworkManager : IDisposable
                     topology!.Value.SubnetPrefix,
                     topology.Value.GatewayAddress,
                     networkConfig);
+                EnsureHostAddressChangeSubscribed();
             }
 
             _managedEndpoints[endpointId] = new ManagedEndpointState(
                 networkId,
                 topology?.SubnetPrefix,
                 topology?.GatewayAddress,
-                isPerSandboxNetwork);
+                isPerSandboxNetwork,
+                networkConfig);
 
             return new HcnEndpointAllocation(endpointId, networkId, endpointName, networkConfig.Mode);
         }
@@ -1015,34 +1238,42 @@ public sealed class HcnNetworkManager : IDisposable
     private void CleanupAllSandvisorNetworksCore()
     {
         List<HcnNetworkProperties> networks = EnumerateSandvisorNetworksCore();
-        if (networks.Count == 0)
+        if (networks.Count > 0)
         {
-            return;
-        }
-
-        var targetNetworkIds = new HashSet<Guid>();
-        foreach (HcnNetworkProperties network in networks)
-        {
-            targetNetworkIds.Add(network.ID);
-        }
-
-        string endpointIdsJson = ComputeNetwork.EnumerateEndpoints(s_defaultQueryJson);
-        Guid[] endpointIds = JsonSerializer.Deserialize(endpointIdsJson, HcnJsonContext.Default.GuidArray) ?? [];
-
-        foreach (Guid endpointId in endpointIds)
-        {
-            HcnEndpointProperties? endpointProps = TryQueryEndpointProperties(endpointId);
-            if (endpointProps is not null && targetNetworkIds.Contains(endpointProps.HostComputeNetwork))
+            var targetNetworkIds = new HashSet<Guid>();
+            foreach (HcnNetworkProperties network in networks)
             {
-                _wfpIsolation.RemoveSandboxPolicy(endpointId);
-                _managedEndpoints.TryRemove(endpointId, out _);
-                DeleteEndpointHandleIfExists(endpointId);
+                targetNetworkIds.Add(network.ID);
+            }
+
+            string endpointIdsJson = ComputeNetwork.EnumerateEndpoints(s_defaultQueryJson);
+            Guid[] endpointIds = JsonSerializer.Deserialize(endpointIdsJson, HcnJsonContext.Default.GuidArray) ?? [];
+
+            foreach (Guid endpointId in endpointIds)
+            {
+                HcnEndpointProperties? endpointProps = TryQueryEndpointProperties(endpointId);
+                if (endpointProps is not null && targetNetworkIds.Contains(endpointProps.HostComputeNetwork))
+                {
+                    _wfpIsolation.RemoveSandboxPolicy(endpointId);
+                    _managedEndpoints.TryRemove(endpointId, out _);
+                    DeleteEndpointHandleIfExists(endpointId);
+                }
+            }
+
+            foreach (HcnNetworkProperties network in networks)
+            {
+                DeleteNetworkIfExists(network.ID);
             }
         }
 
-        foreach (HcnNetworkProperties network in networks)
+        // Sweep any Static WFP filters left behind if the service crashed while isolated VMs were running.
+        try
         {
-            DeleteNetworkIfExists(network.ID);
+            _ = _wfpIsolation.CleanupOrphanedFilters();
+        }
+        catch (WfpOperationException)
+        {
+            // Non-elevated or BFE unavailable; skip best-effort WFP orphan sweep.
         }
     }
 
@@ -1179,6 +1410,38 @@ public sealed class HcnNetworkManager : IDisposable
         return string.Join(',', ordered);
     }
 
+    internal static string BuildBlockedIpv6AddressList(IReadOnlyCollection<string>? hostIpv6AddressesOverride)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var ordered = new List<string>();
+
+        foreach (string prefix in Ipv6BlockedPrivateAndLinkLocalPrefixes.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string trimmed = prefix.Trim();
+            if (seen.Add(trimmed))
+            {
+                ordered.Add(trimmed);
+            }
+        }
+
+        IReadOnlyCollection<string> hostAddresses = hostIpv6AddressesOverride ?? DetectHostIpv6Addresses();
+        foreach (string rawAddress in hostAddresses)
+        {
+            if (string.IsNullOrWhiteSpace(rawAddress))
+            {
+                continue;
+            }
+
+            string normalized = NormalizeAddressPrefix(rawAddress);
+            if (seen.Add(normalized))
+            {
+                ordered.Add(normalized);
+            }
+        }
+
+        return string.Join(',', ordered);
+    }
+
     private static string NormalizeAddressPrefix(string rawAddress)
     {
         string trimmed = rawAddress.Trim();
@@ -1261,5 +1524,6 @@ public sealed class HcnNetworkManager : IDisposable
         Guid NetworkId,
         string? SubnetPrefix,
         string? GatewayAddress,
-        bool IsPerSandboxNetwork);
+        bool IsPerSandboxNetwork,
+        NetworkProfileConfig? NetworkConfig = null);
 }

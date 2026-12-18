@@ -1275,7 +1275,7 @@ internal sealed partial class SandboxStorageCoordinator
             // Discard any saved VM memory state since disk chain is branching.
             if (IsManagedPath(profile.SavedStateFilePath))
             {
-                HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath!);
+                HostEnvironmentService.TryDeleteSavedStateBestEffort(profile.SavedStateFilePath!, _logger);
                 await _configStore.UpdateSandboxAsync(
                     profile.Id,
                     p => p with { SavedStateFilePath = null },
@@ -1422,7 +1422,7 @@ internal sealed partial class SandboxStorageCoordinator
 
             if (IsManagedPath(profile.SavedStateFilePath))
             {
-                HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath!);
+                HostEnvironmentService.TryDeleteSavedStateBestEffort(profile.SavedStateFilePath!, _logger);
             }
 
             _vhdxManager.RollbackToSnapshot(
@@ -1602,7 +1602,7 @@ internal sealed partial class SandboxStorageCoordinator
                         // replace active.vhdx with the merged VHDX, and refresh its parent locator.
                         if (IsManagedPath(profile.SavedStateFilePath))
                         {
-                            HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath!);
+                            HostEnvironmentService.TryDeleteSavedStateBestEffort(profile.SavedStateFilePath!, _logger);
                             clearedSavedState = true;
                         }
 
@@ -1719,7 +1719,7 @@ internal sealed partial class SandboxStorageCoordinator
             // Clear any stale saved VM memory state before compacting the backing VHDX.
             if (IsManagedPath(profile.SavedStateFilePath))
             {
-                HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath!);
+                HostEnvironmentService.TryDeleteSavedStateBestEffort(profile.SavedStateFilePath!, _logger);
                 profile = await _configStore.UpdateSandboxAsync(
                     profile.Id,
                     p => p with { SavedStateFilePath = null },
@@ -1846,7 +1846,7 @@ internal sealed partial class SandboxStorageCoordinator
 
                 if (clearStaleSavedState)
                 {
-                    HostEnvironmentService.TryDeleteFileBestEffort(existingProfile.SavedStateFilePath!);
+                    HostEnvironmentService.TryDeleteSavedStateBestEffort(existingProfile.SavedStateFilePath!, _logger);
                     warningMessage = SandvisorLocalizer.Get("ServiceErr.SavedStateClearedConfigChanged");
                 }
 
@@ -2495,11 +2495,13 @@ internal sealed partial class SandboxStorageCoordinator
                 .ConfigureAwait(false);
             guestEnabled = true;
 
+            Guid vpnVmGuid = session.RuntimeVmId;
             newBridge = new HostVpnTunnelBridge(
                 runtimeVmId: session.RuntimeVmId,
                 vpnAdapterId: vpnNetwork.VpnAdapterId,
                 vpnAdapterName: vpnNetwork.VpnAdapterName,
-                logger: _logger);
+                logger: _logger,
+                sessionKeyProvider: () => _guestControlClient.TryGetVmSessionKey(vpnVmGuid));
             newBridge.Start();
             session.VpnTunnelBridge = newBridge;
             newBridge = null;
@@ -2913,7 +2915,7 @@ internal sealed partial class SandboxStorageCoordinator
 
         if (IsManagedPath(profile.SavedStateFilePath))
         {
-            HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath!, _logger);
+            HostEnvironmentService.TryDeleteSavedStateBestEffort(profile.SavedStateFilePath!, _logger);
         }
 
         for (int i = 0; i < profile.Snapshots.Count; i++)

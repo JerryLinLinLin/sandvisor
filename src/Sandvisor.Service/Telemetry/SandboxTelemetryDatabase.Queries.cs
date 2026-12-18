@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using Microsoft.Data.Sqlite;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
 
 namespace Sandvisor.Service.Orchestration;
 
@@ -1396,17 +1397,29 @@ internal sealed partial class SandboxTelemetryDatabase
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         using SqliteCommand cmd = _connection.CreateCommand();
-        cmd.CommandText = "SELECT image_path, icon_png FROM process_icons;";
+        cmd.CommandText = string.Create(
+            CultureInfo.InvariantCulture,
+            $"SELECT image_path, icon_png FROM process_icons LIMIT {MaxProcessIconRows};");
 
+        int totalBase64Chars = 0;
         using SqliteDataReader reader = cmd.ExecuteReader();
         while (reader.Read())
         {
             string path = reader.GetString(0);
             byte[] pngBytes = ReadBlobBytes(reader, 1);
-            if (pngBytes.Length > 0)
+            if (!PngHeaderValidator.IsValidPng(pngBytes))
             {
-                result[path] = Convert.ToBase64String(pngBytes);
+                continue;
             }
+
+            string encoded = Convert.ToBase64String(pngBytes);
+            if (totalBase64Chars + encoded.Length > MaxProcessIconsQueryBase64Chars)
+            {
+                break;
+            }
+
+            totalBase64Chars += encoded.Length;
+            result[path] = encoded;
         }
 
         // Align keys to exact casing used on processes so Ordinal dictionary lookups also succeed.

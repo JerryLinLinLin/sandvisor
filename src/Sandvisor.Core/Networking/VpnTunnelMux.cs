@@ -27,7 +27,8 @@ public sealed class VpnTunnelMux : IAsyncDisposable
     public const int MaxFramePayloadBytes = 65536;
     public const int InitialStreamWindowBytes = 512 * 1024;
     public const int WindowUpdateThresholdBytes = 128 * 1024;
-    public const int MaxConcurrentStreams = 1024;
+    public const int MaxConcurrentStreams = 512;
+    public const long MaxTotalQueuedReceiveBytes = 32L * 1024 * 1024;
 
     private static readonly TimeSpan s_openAckTimeout = TimeSpan.FromSeconds(15);
 
@@ -40,6 +41,7 @@ public sealed class VpnTunnelMux : IAsyncDisposable
     private readonly Task _readLoopTask;
 
     private uint _nextStreamId;
+    private long _totalQueuedReceiveBytes;
     private int _disposed;
     private Exception? _fatalFault;
 
@@ -60,7 +62,44 @@ public sealed class VpnTunnelMux : IAsyncDisposable
 
     public int ActiveStreamCount => _streams.Count;
 
+    public long TotalQueuedReceiveBytes => Volatile.Read(ref _totalQueuedReceiveBytes);
+
     public Task Completion => _readLoopTask;
+
+    internal bool TryReserveReceiveBytes(int length)
+    {
+        if (length <= 0)
+        {
+            return true;
+        }
+
+        long updated = Interlocked.Add(ref _totalQueuedReceiveBytes, length);
+        if (updated > MaxTotalQueuedReceiveBytes)
+        {
+            Interlocked.Add(ref _totalQueuedReceiveBytes, -length);
+            return false;
+        }
+
+        return true;
+    }
+
+    internal void ReleaseReceiveBytes(int length)
+    {
+        if (length <= 0)
+        {
+            return;
+        }
+
+        while (true)
+        {
+            long current = Volatile.Read(ref _totalQueuedReceiveBytes);
+            long next = Math.Max(0L, current - length);
+            if (Interlocked.CompareExchange(ref _totalQueuedReceiveBytes, next, current) == current)
+            {
+                return;
+            }
+        }
+    }
 
     public async Task<VpnMuxStream> OpenStreamAsync(CancellationToken cancellationToken = default)
     {
@@ -494,6 +533,7 @@ public sealed class VpnMuxStream : Stream
     private readonly uint _streamId;
     private readonly Channel<IncomingChunk> _receiveQueue;
     private readonly TaskCompletionSource _openAckTcs;
+    private readonly Lock _receiveQueueLock = new();
     private readonly Lock _sendWindowLock = new();
     private readonly CancellationTokenSource _abortCts = new();
 
@@ -547,33 +587,46 @@ public sealed class VpnMuxStream : Stream
 
     internal bool TryEnqueueIncomingData(byte[] rentedBuffer, int length)
     {
-        if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _remoteClosed) != 0)
+        lock (_receiveQueueLock)
         {
-            return false;
-        }
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _remoteClosed) != 0)
+            {
+                return false;
+            }
 
-        // Allow small burst tolerance above InitialStreamWindowBytes while preventing unbounded memory growth.
-        int newQueued = Interlocked.Add(ref _queuedReceiveBytes, length);
-        if (newQueued > VpnTunnelMux.InitialStreamWindowBytes + VpnTunnelMux.MaxFramePayloadBytes * 2)
-        {
-            Interlocked.Add(ref _queuedReceiveBytes, -length);
-            return false;
-        }
+            // Enforce both per-stream and global per-VM memory budgets to prevent multi-stream amplification.
+            if (!_mux.TryReserveReceiveBytes(length))
+            {
+                return false;
+            }
 
-        if (!_receiveQueue.Writer.TryWrite(new IncomingChunk(rentedBuffer, length)))
-        {
-            Interlocked.Add(ref _queuedReceiveBytes, -length);
-            return false;
-        }
+            int newQueued = Interlocked.Add(ref _queuedReceiveBytes, length);
+            if (newQueued > VpnTunnelMux.InitialStreamWindowBytes + VpnTunnelMux.MaxFramePayloadBytes * 2)
+            {
+                Interlocked.Add(ref _queuedReceiveBytes, -length);
+                _mux.ReleaseReceiveBytes(length);
+                return false;
+            }
 
-        return true;
+            if (!_receiveQueue.Writer.TryWrite(new IncomingChunk(rentedBuffer, length)))
+            {
+                Interlocked.Add(ref _queuedReceiveBytes, -length);
+                _mux.ReleaseReceiveBytes(length);
+                return false;
+            }
+
+            return true;
+        }
     }
 
     internal void CompleteRemoteWrite()
     {
         if (Interlocked.Exchange(ref _remoteClosed, 1) == 0)
         {
-            _receiveQueue.Writer.TryComplete();
+            lock (_receiveQueueLock)
+            {
+                _receiveQueue.Writer.TryComplete();
+            }
         }
     }
 
@@ -582,7 +635,10 @@ public sealed class VpnMuxStream : Stream
         Interlocked.CompareExchange(ref _fault, error, null);
         _openAckTcs.TrySetException(error);
         Interlocked.Exchange(ref _remoteClosed, 1);
-        _receiveQueue.Writer.TryComplete(error);
+        lock (_receiveQueueLock)
+        {
+            _receiveQueue.Writer.TryComplete(error);
+        }
 
         lock (_sendWindowLock)
         {
@@ -639,23 +695,43 @@ public sealed class VpnMuxStream : Stream
 
         while (true)
         {
-            if (_currentChunk is IncomingChunk active)
+            int copied = 0;
+            lock (_receiveQueueLock)
             {
-                int remaining = active.Length - _currentChunkOffset;
-                int toCopy = Math.Min(remaining, buffer.Length);
-                active.Buffer.AsSpan(_currentChunkOffset, toCopy).CopyTo(buffer.Span);
-                _currentChunkOffset += toCopy;
-
-                if (_currentChunkOffset >= active.Length)
+                if (_currentChunk is null && _receiveQueue.Reader.TryRead(out IncomingChunk next))
                 {
-                    ArrayPool<byte>.Shared.Return(active.Buffer);
-                    _currentChunk = null;
+                    _currentChunk = next;
                     _currentChunkOffset = 0;
                 }
 
-                Interlocked.Add(ref _queuedReceiveBytes, -toCopy);
-                ReportConsumedWindow(toCopy);
-                return toCopy;
+                if (_currentChunk is IncomingChunk active)
+                {
+                    int remaining = active.Length - _currentChunkOffset;
+                    int toCopy = Math.Min(remaining, buffer.Length);
+                    active.Buffer.AsSpan(_currentChunkOffset, toCopy).CopyTo(buffer.Span);
+                    _currentChunkOffset += toCopy;
+
+                    if (_currentChunkOffset >= active.Length)
+                    {
+                        ArrayPool<byte>.Shared.Return(active.Buffer);
+                        _currentChunk = null;
+                        _currentChunkOffset = 0;
+                    }
+
+                    int released = ConsumeQueuedReceiveBytes(toCopy);
+                    if (released > 0)
+                    {
+                        _mux.ReleaseReceiveBytes(released);
+                    }
+
+                    copied = toCopy;
+                }
+            }
+
+            if (copied > 0)
+            {
+                ReportConsumedWindow(copied);
+                return copied;
             }
 
             bool hasNext;
@@ -683,12 +759,6 @@ public sealed class VpnMuxStream : Stream
                 }
 
                 return 0;
-            }
-
-            if (_receiveQueue.Reader.TryRead(out IncomingChunk next))
-            {
-                _currentChunk = next;
-                _currentChunkOffset = 0;
             }
         }
     }
@@ -785,6 +855,29 @@ public sealed class VpnMuxStream : Stream
         }
     }
 
+    private int ConsumeQueuedReceiveBytes(int requested)
+    {
+        if (requested <= 0)
+        {
+            return 0;
+        }
+
+        while (true)
+        {
+            int current = Volatile.Read(ref _queuedReceiveBytes);
+            if (current <= 0)
+            {
+                return 0;
+            }
+
+            int actual = Math.Min(current, requested);
+            if (Interlocked.CompareExchange(ref _queuedReceiveBytes, current - actual, current) == current)
+            {
+                return actual;
+            }
+        }
+    }
+
     private void DrainPendingReceiveChunks()
     {
         if (_currentChunk is IncomingChunk active)
@@ -797,6 +890,12 @@ public sealed class VpnMuxStream : Stream
         while (_receiveQueue.Reader.TryRead(out IncomingChunk queued))
         {
             ArrayPool<byte>.Shared.Return(queued.Buffer);
+        }
+
+        int remaining = ConsumeQueuedReceiveBytes(int.MaxValue);
+        if (remaining > 0)
+        {
+            _mux.ReleaseReceiveBytes(remaining);
         }
     }
 
@@ -815,8 +914,11 @@ public sealed class VpnMuxStream : Stream
                 .ConfigureAwait(false);
         }
 
-        _receiveQueue.Writer.TryComplete();
-        DrainPendingReceiveChunks();
+        lock (_receiveQueueLock)
+        {
+            _receiveQueue.Writer.TryComplete();
+            DrainPendingReceiveChunks();
+        }
         _openAckTcs.TrySetCanceled();
         lock (_sendWindowLock)
         {
@@ -848,8 +950,12 @@ public sealed class VpnMuxStream : Stream
                 _ = _mux.SendFrameBestEffortAsync(VpnMuxFrameType.Reset, _streamId, ReadOnlyMemory<byte>.Empty);
             }
 
-            _receiveQueue.Writer.TryComplete();
-            DrainPendingReceiveChunks();
+            lock (_receiveQueueLock)
+            {
+                _receiveQueue.Writer.TryComplete();
+                DrainPendingReceiveChunks();
+            }
+
             _openAckTcs.TrySetCanceled();
             lock (_sendWindowLock)
             {

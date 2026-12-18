@@ -14,6 +14,7 @@ using Sandvisor.App.Rail;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.GuestAgent;
@@ -1080,7 +1081,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             mountManager: mountManager,
             ownsMountManager: false,
             telemetryCollector: telemetry,
-            ownsTelemetryCollector: false);
+            ownsTelemetryCollector: false,
+            allowedUpgradeDirectory: _tempRoot);
         server.Start();
 
         using var client = new TcpClient { NoDelay = true };
@@ -3430,6 +3432,482 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         Assert.False(blankLookup);
         Assert.Null(blankSid);
         Assert.Equal(0, blankError);
+    }
+
+    [Fact]
+    public async Task HvSocketChannelAuthBootstrapsOnceAndEnforcesMutualAuthAcrossControlRdpAndVpn()
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+        CancellationToken ct = timeoutCts.Token;
+
+        var keyStore = new GuestSessionKeyStore(
+            enableVolatileRegistryPersistence: false,
+            requireAuthenticatedChannelsForVpnAndRdp: true);
+
+        await using var rdpEchoTarget = new LoopbackEchoServer();
+        var rdpListener = new TcpListener(IPAddress.Loopback, 0);
+        await using var rdpBridge = new GuestRdpBridge(
+            rdpListener,
+            targetPort: rdpEchoTarget.Port,
+            ownsListener: true,
+            sessionKeyStore: keyStore);
+        rdpBridge.Start();
+
+        var vpnMuxListener = new TcpListener(IPAddress.Loopback, 0);
+        await using var vpnService = new GuestVpnTunnelService(
+            vpnMuxListener,
+            ownsListener: true,
+            enforceTunnelProcessPid: false,
+            launchTunnelBinary: false,
+            sessionKeyStore: keyStore);
+        await vpnService.EnableAsync(SandvisorConstants.GuestVpnMtu, ct);
+
+        await using var controlServer = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            sessionKeyStore: keyStore);
+        controlServer.Start();
+
+        int controlPort = controlServer.LocalListenPort!.Value;
+        int rdpPort = rdpBridge.LocalListenPort!.Value;
+        int vpnMuxPort = vpnService.MuxTcpListenPort!.Value;
+
+        // 1. Before bootstrap: Control accepts unauthenticated Ping (reporting AuthProtocolVersion = 1),
+        //    while RDP and VPN fail closed because requireAuthenticatedChannelsForVpnAndRdp is enabled.
+        using (var prePingClient = new TcpClient { NoDelay = true })
+        {
+            await prePingClient.ConnectAsync(IPAddress.Loopback, controlPort, ct);
+            GuestControlResponse prePing = await SendControlRequestAsync(
+                prePingClient.GetStream(),
+                new GuestControlRequest("pre-ping", GuestControlCommands.Ping),
+                ct);
+            Assert.True(prePing.Success);
+            Assert.Equal(HvSocketChannelAuth.ProtocolVersion, prePing.AuthProtocolVersion);
+        }
+
+        using (var preRdpClient = new TcpClient { NoDelay = true })
+        {
+            await preRdpClient.ConnectAsync(IPAddress.Loopback, rdpPort, ct);
+            bool preRdpRejected;
+            try
+            {
+                await preRdpClient.GetStream().WriteAsync("raw-rdp-before-bootstrap"u8.ToArray(), ct);
+                byte[] probe = new byte[16];
+                int rdpRead = await preRdpClient.GetStream().ReadAsync(probe, ct);
+                preRdpRejected = rdpRead == 0;
+            }
+            catch (IOException)
+            {
+                preRdpRejected = true;
+            }
+
+            Assert.True(preRdpRejected, "Unauthenticated pre-bootstrap RDP connection must be rejected.");
+        }
+
+        // 2. Bootstrap K_vm once over Control -> succeeds and closes the one-shot bootstrap stream.
+        byte[] sessionKey = HvSocketChannelAuth.CreateSessionKey();
+        byte[] wrongKey = HvSocketChannelAuth.CreateSessionKey();
+
+        using (var bootstrapClient = new TcpClient { NoDelay = true })
+        {
+            await bootstrapClient.ConnectAsync(IPAddress.Loopback, controlPort, ct);
+            NetworkStream bsStream = bootstrapClient.GetStream();
+            GuestControlResponse bsResp = await SendControlRequestAsync(
+                bsStream,
+                new GuestControlRequest(
+                    "bootstrap-1",
+                    GuestControlCommands.BootstrapSessionKey,
+                    SessionKeyBase64: Convert.ToBase64String(sessionKey)),
+                ct);
+            Assert.True(bsResp.Success, bsResp.ErrorMessage);
+            Assert.True(keyStore.IsInitialized);
+
+            // Bootstrap stream must close immediately so no unauthenticated follow-up rides on it.
+            GuestControlResponse? trailing = await IpcFraming.ReceiveAsync(
+                bsStream,
+                SandvisorIpcJsonContext.Default.GuestControlResponse,
+                ct);
+            Assert.Null(trailing);
+        }
+
+        // 3. After bootstrap: unauthenticated Control, wrong-key Control, and cross-channel tag replay all fail.
+        using (var unauthControl = new TcpClient { NoDelay = true })
+        {
+            await unauthControl.ConnectAsync(IPAddress.Loopback, controlPort, ct);
+            bool unauthRejected;
+            try
+            {
+                await IpcFraming.SendAsync(
+                    unauthControl.GetStream(),
+                    new GuestControlRequest("unauth-ping", GuestControlCommands.Ping),
+                    SandvisorIpcJsonContext.Default.GuestControlRequest,
+                    ct);
+                GuestControlResponse? unauthResp = await IpcFraming.ReceiveAsync(
+                    unauthControl.GetStream(),
+                    SandvisorIpcJsonContext.Default.GuestControlResponse,
+                    ct);
+                unauthRejected = unauthResp is null;
+            }
+            catch (IOException)
+            {
+                unauthRejected = true;
+            }
+
+            Assert.True(unauthRejected, "Unauthenticated Control connection after bootstrap must be rejected.");
+        }
+
+        using (var wrongKeyControl = new TcpClient { NoDelay = true })
+        {
+            await wrongKeyControl.ConnectAsync(IPAddress.Loopback, controlPort, ct);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                HvSocketChannelAuth.AuthenticateClientAsync(
+                    wrongKeyControl.GetStream(),
+                    wrongKey,
+                    HvSocketAuthChannel.Control,
+                    cancellationToken: ct));
+        }
+
+        using (var crossChannelControl = new TcpClient { NoDelay = true })
+        {
+            await crossChannelControl.ConnectAsync(IPAddress.Loopback, controlPort, ct);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                HvSocketChannelAuth.AuthenticateClientAsync(
+                    crossChannelControl.GetStream(),
+                    sessionKey,
+                    HvSocketAuthChannel.Vpn,
+                    cancellationToken: ct));
+        }
+
+        // 4. Authenticated Control succeeds AND rejects a second BootstrapSessionKey (one-shot lockout).
+        using (var authControl = new TcpClient { NoDelay = true })
+        {
+            await authControl.ConnectAsync(IPAddress.Loopback, controlPort, ct);
+            NetworkStream stream = authControl.GetStream();
+            await HvSocketChannelAuth.AuthenticateClientAsync(
+                stream,
+                sessionKey,
+                HvSocketAuthChannel.Control,
+                cancellationToken: ct);
+
+            GuestControlResponse authPing = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest("auth-ping", GuestControlCommands.Ping),
+                ct);
+            Assert.True(authPing.Success);
+
+            GuestControlResponse secondBootstrap = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest(
+                    "bootstrap-2",
+                    GuestControlCommands.BootstrapSessionKey,
+                    SessionKeyBase64: Convert.ToBase64String(wrongKey)),
+                ct);
+            Assert.False(secondBootstrap.Success);
+            Assert.Contains("already been bootstrapped", secondBootstrap.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 5. Authenticated RDP relays full-duplex bytes cleanly while wrong-key RDP fails.
+        using (var badRdp = new TcpClient { NoDelay = true })
+        {
+            await badRdp.ConnectAsync(IPAddress.Loopback, rdpPort, ct);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                HvSocketChannelAuth.AuthenticateClientAsync(
+                    badRdp.GetStream(),
+                    wrongKey,
+                    HvSocketAuthChannel.Rdp,
+                    cancellationToken: ct));
+        }
+
+        using (var goodRdp = new TcpClient { NoDelay = true })
+        {
+            await goodRdp.ConnectAsync(IPAddress.Loopback, rdpPort, ct);
+            NetworkStream rdpStream = goodRdp.GetStream();
+            await HvSocketChannelAuth.AuthenticateClientAsync(
+                rdpStream,
+                sessionKey,
+                HvSocketAuthChannel.Rdp,
+                cancellationToken: ct);
+
+            byte[] rdpPayload = "authenticated-rdp-frame"u8.ToArray();
+            byte[] rdpEcho = await ExchangeFullDuplexAsync(rdpStream, rdpPayload, ct);
+            Assert.Equal(rdpPayload, rdpEcho);
+        }
+
+        // 6. Authenticated VPN mux survives an unauthenticated/wrong-key rogue connection attempt without reset.
+        using var goodVpnClient = new TcpClient { NoDelay = true };
+        await goodVpnClient.ConnectAsync(IPAddress.Loopback, vpnMuxPort, ct);
+        NetworkStream goodVpnStream = goodVpnClient.GetStream();
+        await HvSocketChannelAuth.AuthenticateClientAsync(
+            goodVpnStream,
+            sessionKey,
+            HvSocketAuthChannel.Vpn,
+            cancellationToken: ct);
+
+        await using var hostMux = new VpnTunnelMux(goodVpnStream, ownsTransport: false);
+        DateTimeOffset muxDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (!vpnService.IsMuxConnected && DateTimeOffset.UtcNow < muxDeadline)
+        {
+            await Task.Delay(20, ct);
+        }
+
+        Assert.True(vpnService.IsMuxConnected);
+
+        // Rogue unauthenticated connection to VPN mux port must be rejected without disturbing active hostMux!
+        using (var rogueVpnClient = new TcpClient { NoDelay = true })
+        {
+            await rogueVpnClient.ConnectAsync(IPAddress.Loopback, vpnMuxPort, ct);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                HvSocketChannelAuth.AuthenticateClientAsync(
+                    rogueVpnClient.GetStream(),
+                    wrongKey,
+                    HvSocketAuthChannel.Vpn,
+                    cancellationToken: ct));
+        }
+
+        await Task.Delay(100, ct);
+        Assert.True(hostMux.IsConnected);
+        Assert.True(vpnService.IsMuxConnected);
+    }
+
+    [Fact]
+    public async Task GuestControlServerHardensRailTrackerUpgradePathAndClipboardPolicySafely()
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+        CancellationToken ct = timeoutCts.Token;
+
+        // 1. A4 RAIL tracker hardening: rejects self PID and PID 4; blocks unowned Update/Exited(TerminateOrphanedElevated)
+        //    from another connection; terminates owned elevated process when owner sends Exited.
+        string pipeName = $"Sandvisor.Test.RailSec.{Guid.NewGuid():N}";
+        await using var defaultServer = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            railTrackerPipeName: pipeName);
+        defaultServer.Start();
+
+        string cmdExe = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        using Process ownedTarget = Process.Start(new ProcessStartInfo
+        {
+            FileName = cmdExe,
+            Arguments = "/c ping -n 30 127.0.0.1 >nul",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        })!;
+
+        try
+        {
+            using var ownerPipe = new System.IO.Pipes.NamedPipeClientStream(
+                ".",
+                pipeName,
+                System.IO.Pipes.PipeDirection.InOut,
+                System.IO.Pipes.PipeOptions.Asynchronous);
+            await ownerPipe.ConnectAsync(3000, ct);
+
+            // Reject self PID and System PID 4.
+            foreach (int forbiddenPid in new[] { Environment.ProcessId, 4 })
+            {
+                await IpcFraming.SendAsync(
+                    ownerPipe,
+                    new RailTrackerMessage(
+                        Action: RailTrackerActions.AttachPid,
+                        SessionId: "forbidden-pid-sess",
+                        ProcessId: forbiddenPid,
+                        ActiveProcessCount: 1,
+                        GracePeriodSeconds: 0),
+                    RailTrackerJsonContext.Default.RailTrackerMessage,
+                    ct);
+                RailTrackerAck? rejectAck = await IpcFraming.ReceiveAsync(
+                    ownerPipe,
+                    RailTrackerJsonContext.Default.RailTrackerAck,
+                    ct);
+                Assert.NotNull(rejectAck);
+                Assert.False(rejectAck.Success);
+            }
+
+            // Owner attaches valid same-session same-SID child process.
+            await IpcFraming.SendAsync(
+                ownerPipe,
+                new RailTrackerMessage(
+                    Action: RailTrackerActions.AttachPid,
+                    SessionId: "owner-elev-sess",
+                    ProcessId: ownedTarget.Id,
+                    ActiveProcessCount: 1,
+                    GracePeriodSeconds: 0,
+                    TargetPath: cmdExe),
+                RailTrackerJsonContext.Default.RailTrackerMessage,
+                ct);
+            RailTrackerAck? attachAck = await IpcFraming.ReceiveAsync(
+                ownerPipe,
+                RailTrackerJsonContext.Default.RailTrackerAck,
+                ct);
+            Assert.NotNull(attachAck);
+            Assert.True(attachAck.Success, attachAck.ErrorMessage);
+
+            await IpcFraming.SendAsync(
+                ownerPipe,
+                new RailTrackerMessage(
+                    Action: RailTrackerActions.Start,
+                    SessionId: "owner-elev-sess",
+                    ProcessId: ownedTarget.Id,
+                    ActiveProcessCount: 1,
+                    GracePeriodSeconds: 0,
+                    TargetPath: cmdExe),
+                RailTrackerJsonContext.Default.RailTrackerMessage,
+                ct);
+            RailTrackerAck? startAck = await IpcFraming.ReceiveAsync(
+                ownerPipe,
+                RailTrackerJsonContext.Default.RailTrackerAck,
+                ct);
+            Assert.NotNull(startAck);
+            Assert.True(startAck.Success);
+
+            // Second connection tries to hijack (Start/PreLaunch) or spoof Update/Exited(TerminateOrphanedElevated) for owner-elev-sess.
+            using (var spoofPipe = new System.IO.Pipes.NamedPipeClientStream(
+                ".",
+                pipeName,
+                System.IO.Pipes.PipeDirection.InOut,
+                System.IO.Pipes.PipeOptions.Asynchronous))
+            {
+                await spoofPipe.ConnectAsync(3000, ct);
+
+                await IpcFraming.SendAsync(
+                    spoofPipe,
+                    new RailTrackerMessage(
+                        Action: RailTrackerActions.Start,
+                        SessionId: "owner-elev-sess",
+                        ProcessId: ownedTarget.Id,
+                        ActiveProcessCount: 1,
+                        GracePeriodSeconds: 0),
+                    RailTrackerJsonContext.Default.RailTrackerMessage,
+                    ct);
+                RailTrackerAck? spoofStartAck = await IpcFraming.ReceiveAsync(
+                    spoofPipe,
+                    RailTrackerJsonContext.Default.RailTrackerAck,
+                    ct);
+                Assert.NotNull(spoofStartAck);
+                Assert.False(spoofStartAck.Success);
+
+                await IpcFraming.SendAsync(
+                    spoofPipe,
+                    new RailTrackerMessage(
+                        Action: RailTrackerActions.Update,
+                        SessionId: "owner-elev-sess",
+                        ProcessId: ownedTarget.Id,
+                        ActiveProcessCount: 0,
+                        GracePeriodSeconds: 0),
+                    RailTrackerJsonContext.Default.RailTrackerMessage,
+                    ct);
+                RailTrackerAck? spoofUpdateAck = await IpcFraming.ReceiveAsync(
+                    spoofPipe,
+                    RailTrackerJsonContext.Default.RailTrackerAck,
+                    ct);
+                Assert.NotNull(spoofUpdateAck);
+                Assert.False(spoofUpdateAck.Success);
+
+                await IpcFraming.SendAsync(
+                    spoofPipe,
+                    new RailTrackerMessage(
+                        Action: RailTrackerActions.Exited,
+                        SessionId: "owner-elev-sess",
+                        ProcessId: ownedTarget.Id,
+                        ActiveProcessCount: 0,
+                        GracePeriodSeconds: 0,
+                        TerminateOrphanedElevated: true),
+                    RailTrackerJsonContext.Default.RailTrackerMessage,
+                    ct);
+                RailTrackerAck? spoofExitAck = await IpcFraming.ReceiveAsync(
+                    spoofPipe,
+                    RailTrackerJsonContext.Default.RailTrackerAck,
+                    ct);
+                Assert.NotNull(spoofExitAck);
+                Assert.True(spoofExitAck.Session0ActiveProcessCount >= 1);
+            }
+
+            Assert.False(ownedTarget.HasExited);
+
+            // Legitimate owner tears down its own session cleanly.
+            await IpcFraming.SendAsync(
+                ownerPipe,
+                new RailTrackerMessage(
+                    Action: RailTrackerActions.Exited,
+                    SessionId: "owner-elev-sess",
+                    ProcessId: ownedTarget.Id,
+                    ActiveProcessCount: 0,
+                    GracePeriodSeconds: 0,
+                    TerminateOrphanedElevated: true),
+                RailTrackerJsonContext.Default.RailTrackerMessage,
+                ct);
+            RailTrackerAck? ownerExitAck = await IpcFraming.ReceiveAsync(
+                ownerPipe,
+                RailTrackerJsonContext.Default.RailTrackerAck,
+                ct);
+            Assert.NotNull(ownerExitAck);
+            Assert.True(ownerExitAck.Success);
+            Assert.Equal(0, ownerExitAck.Session0ActiveProcessCount);
+
+            await ownedTarget.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.True(ownedTarget.HasExited);
+        }
+        finally
+        {
+            if (!ownedTarget.HasExited)
+            {
+                ownedTarget.Kill(entireProcessTree: true);
+            }
+        }
+
+        // 2. A3 UpgradeAgent path restriction: rejects outside-directory and nested-subdirectory staged paths.
+        string outsideStaged = Path.Combine(_tempRoot, "outside-agent.next");
+        await File.WriteAllBytesAsync(outsideStaged, "payload"u8.ToArray(), ct);
+        GuestControlResponse outsideResp = await defaultServer.HandleRequestAsync(
+            new GuestControlRequest(
+                "upgrade-outside",
+                GuestControlCommands.UpgradeAgent,
+                FilePath: outsideStaged,
+                ExpectedSha256: "0000000000000000000000000000000000000000000000000000000000000000"),
+            ct);
+        Assert.False(outsideResp.Success);
+        Assert.Contains("GuestAgent directory", outsideResp.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+
+        string nestedDir = Path.Combine(_tempRoot, "nested");
+        Directory.CreateDirectory(nestedDir);
+        string nestedStaged = Path.Combine(nestedDir, "nested-agent.next");
+        await File.WriteAllBytesAsync(nestedStaged, "payload"u8.ToArray(), ct);
+        await using var scopedUpgradeServer = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            allowedUpgradeDirectory: _tempRoot);
+        GuestControlResponse nestedResp = await scopedUpgradeServer.HandleRequestAsync(
+            new GuestControlRequest(
+                "upgrade-nested",
+                GuestControlCommands.UpgradeAgent,
+                FilePath: nestedStaged,
+                ExpectedSha256: "0000000000000000000000000000000000000000000000000000000000000000"),
+            ct);
+        Assert.False(nestedResp.Success);
+        Assert.Contains("GuestAgent directory", nestedResp.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+
+        // 3. E1 ApplyClipboardPolicyToHive sets and clears SCClipLevel=0 cleanly on an isolated HKCU test root (never HKLM).
+        string isolatedHkcuRootPath = $@"Software\SandvisorTest\ClipboardPolicy_{Guid.NewGuid():N}";
+        try
+        {
+            using RegistryKey isolatedRoot = Registry.CurrentUser.CreateSubKey(isolatedHkcuRootPath, writable: true);
+            GuestControlServer.ApplyClipboardPolicyToHive(isolatedRoot, restrictGuestToHostClipboard: true);
+            using (RegistryKey? tsKey = isolatedRoot.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"))
+            {
+                Assert.NotNull(tsKey);
+                Assert.Equal(0, Convert.ToInt32(tsKey.GetValue("SCClipLevel"), System.Globalization.CultureInfo.InvariantCulture));
+            }
+
+            GuestControlServer.ApplyClipboardPolicyToHive(isolatedRoot, restrictGuestToHostClipboard: false);
+            using (RegistryKey? tsKeyAfter = isolatedRoot.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"))
+            {
+                Assert.NotNull(tsKeyAfter);
+                Assert.Null(tsKeyAfter.GetValue("SCClipLevel"));
+            }
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(isolatedHkcuRootPath, throwOnMissingSubKey: false);
+        }
     }
 
     public ValueTask DisposeAsync()

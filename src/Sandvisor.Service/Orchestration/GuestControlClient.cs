@@ -33,9 +33,13 @@ internal sealed partial class GuestControlClient
 
     private const string FallbackGuestAgentVersion = "1.4.0";
     private const int FileTransferChunkBytes = 1024 * 1024;
+    private const int MaxDiagnosticsChars = 1024 * 1024;
+    internal const long DefaultMaxReadFileBytes = 512L * 1024 * 1024;
+    internal const long MinHostFreeDiskReserveBytes = 1024L * 1024 * 1024;
 
     private static readonly TimeSpan s_connectTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_defaultRequestTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan s_defaultReadFileOverallTimeout = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan s_pingTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan s_pingRetryDelay = TimeSpan.FromMilliseconds(150);
     private static readonly TimeSpan s_telemetryTimeout = TimeSpan.FromSeconds(5);
@@ -49,6 +53,7 @@ internal sealed partial class GuestControlClient
         new(StringComparer.OrdinalIgnoreCase);
 
     private readonly ILogger _logger;
+    private readonly ConcurrentDictionary<Guid, byte[]> _vmSessionKeys = new();
 
     public GuestControlClient(ILogger? logger = null)
     {
@@ -56,6 +61,168 @@ internal sealed partial class GuestControlClient
     }
 
     public static string ExpectedGuestAgentVersion { get; } = ResolveExpectedGuestAgentVersion();
+
+    public void RegisterVmSessionKey(Guid runtimeVmId, byte[]? sessionKey)
+    {
+        if (runtimeVmId == Guid.Empty)
+        {
+            return;
+        }
+
+        if (sessionKey is null)
+        {
+            _vmSessionKeys.TryRemove(runtimeVmId, out _);
+            return;
+        }
+
+        if (sessionKey.Length != HvSocketChannelAuth.SessionKeyBytes)
+        {
+            throw new ArgumentException(
+                $"Session key must be {HvSocketChannelAuth.SessionKeyBytes} bytes.",
+                nameof(sessionKey));
+        }
+
+        _vmSessionKeys[runtimeVmId] = sessionKey;
+    }
+
+    public void UnregisterVmSessionKey(Guid runtimeVmId)
+    {
+        if (runtimeVmId != Guid.Empty)
+        {
+            _vmSessionKeys.TryRemove(runtimeVmId, out _);
+        }
+    }
+
+    public byte[]? TryGetVmSessionKey(Guid runtimeVmId)
+    {
+        return runtimeVmId != Guid.Empty && _vmSessionKeys.TryGetValue(runtimeVmId, out byte[]? key)
+            ? key
+            : null;
+    }
+
+    public bool HasVmSessionKey(Guid runtimeVmId) => TryGetVmSessionKey(runtimeVmId) is not null;
+
+    public async Task<byte[]?> TryBootstrapSessionKeyAsync(
+        Guid runtimeVmId,
+        CancellationToken cancellationToken = default)
+    {
+        if (runtimeVmId == Guid.Empty)
+        {
+            return null;
+        }
+
+        if (_vmSessionKeys.TryGetValue(runtimeVmId, out byte[]? existing))
+        {
+            return existing;
+        }
+
+        byte[] candidateKey = HvSocketChannelAuth.CreateSessionKey();
+        string candidateKeyBase64 = Convert.ToBase64String(candidateKey);
+        TimeSpan bootstrapTimeout = TimeSpan.FromSeconds(8);
+
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                GuestControlResponse response = await SendRequestAsync(
+                    runtimeVmId,
+                    new GuestControlRequest(
+                        RequestId: Guid.NewGuid().ToString("N"),
+                        Command: GuestControlCommands.BootstrapSessionKey,
+                        SessionKeyBase64: candidateKeyBase64),
+                    bootstrapTimeout,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (response.Success)
+                {
+                    _vmSessionKeys[runtimeVmId] = candidateKey;
+                    return candidateKey;
+                }
+
+                // A clean non-success reply means either an older GuestAgent (unsupported command)
+                // or the key was already locked. Probe candidateKey once in case a prior attempt
+                // succeeded on the guest before its reply was lost.
+                if (attempt > 0 && await TryVerifySessionKeyAsync(runtimeVmId, candidateKey, cancellationToken).ConfigureAwait(false))
+                {
+                    return candidateKey;
+                }
+
+                return null;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is TimeoutException or SocketException or IOException or UnauthorizedAccessException)
+            {
+                // If GuestAgent committed candidateKey right before the transport timed out or reset,
+                // verify with an authenticated Ping before discarding the key so we never lock out the VM.
+                if (await TryVerifySessionKeyAsync(runtimeVmId, candidateKey, cancellationToken).ConfigureAwait(false))
+                {
+                    return candidateKey;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<bool> TryVerifySessionKeyAsync(
+        Guid runtimeVmId,
+        byte[] candidateKey,
+        CancellationToken cancellationToken)
+    {
+        _vmSessionKeys[runtimeVmId] = candidateKey;
+        try
+        {
+            GuestAgentIdentity probe = await PingIdentityAsync(runtimeVmId, cancellationToken).ConfigureAwait(false);
+            if (probe.Ready)
+            {
+                return true;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _vmSessionKeys.TryRemove(runtimeVmId, out _);
+            throw;
+        }
+
+        _vmSessionKeys.TryRemove(runtimeVmId, out _);
+        return false;
+    }
+
+    public async Task<bool> ConfigureClipboardPolicyAsync(
+        Guid runtimeVmId,
+        bool restrictGuestToHostClipboard,
+        CancellationToken cancellationToken = default)
+    {
+        if (runtimeVmId == Guid.Empty)
+        {
+            return false;
+        }
+
+        try
+        {
+            GuestControlResponse response = await SendRequestAsync(
+                runtimeVmId,
+                new GuestControlRequest(
+                    RequestId: Guid.NewGuid().ToString("N"),
+                    Command: GuestControlCommands.ConfigureClipboardPolicy,
+                    RestrictGuestToHostClipboard: restrictGuestToHostClipboard),
+                s_pingTimeout,
+                cancellationToken).ConfigureAwait(false);
+
+            return response.Success;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or SocketException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
 
     public async Task<bool> WaitForGuestAgentReadyAsync(
         Guid runtimeVmId,
@@ -135,6 +302,10 @@ internal sealed partial class GuestControlClient
             catch (IOException)
             {
                 // Transient HvSocket error during guest startup.
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // GuestAgent closed or failed channel auth during startup/restart; retry until deadline.
             }
 
             try
@@ -224,6 +395,10 @@ internal sealed partial class GuestControlClient
         {
             return default;
         }
+        catch (UnauthorizedAccessException)
+        {
+            return default;
+        }
     }
 
     public async Task<GuestControlResponse> SendRequestAsync(
@@ -252,10 +427,8 @@ internal sealed partial class GuestControlClient
 
         try
         {
-            await using HvSocketStream stream = await HvSocketClient.ConnectAsync(
+            await using HvSocketStream stream = await ConnectControlStreamAsync(
                 runtimeVmId,
-                SandvisorConstants.ControlChannelServiceId,
-                s_connectTimeout,
                 timeoutCts.Token).ConfigureAwait(false);
 
             await IpcFraming.SendAsync(
@@ -308,7 +481,7 @@ internal sealed partial class GuestControlClient
                 $"GuestControl request '{request.Command}' timed out after {effectiveTimeout.TotalSeconds:F1}s.",
                 ex);
         }
-        catch (Exception ex) when (ex is SocketException or IOException)
+        catch (Exception ex) when (ex is SocketException or IOException or UnauthorizedAccessException)
         {
             double elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
             LogGuestRpcTransportDebug(_logger, runtimeVmId, request.Command, elapsedMs, ex);
@@ -334,9 +507,12 @@ internal sealed partial class GuestControlClient
                 timeout ?? s_diagnosticsTimeout,
                 cancellationToken).ConfigureAwait(false);
 
-            return response.Success && !string.IsNullOrWhiteSpace(response.DiagnosticsLog)
-                ? response.DiagnosticsLog
-                : null;
+            if (!response.Success || string.IsNullOrWhiteSpace(response.DiagnosticsLog))
+            {
+                return null;
+            }
+
+            return TruncateDiagnosticsLog(response.DiagnosticsLog, MaxDiagnosticsChars);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -355,6 +531,10 @@ internal sealed partial class GuestControlClient
             return null;
         }
         catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
         {
             return null;
         }
@@ -435,6 +615,10 @@ internal sealed partial class GuestControlClient
         {
             return null;
         }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     public async Task<GuestTelemetryBatch?> GetTelemetryAsync(
@@ -475,6 +659,10 @@ internal sealed partial class GuestControlClient
         {
             return null;
         }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     public async Task<bool> ConfigureTelemetryAsync(
@@ -510,7 +698,7 @@ internal sealed partial class GuestControlClient
         {
             throw;
         }
-        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or SocketException or IOException)
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or SocketException or IOException or UnauthorizedAccessException)
         {
             LogConfigureTelemetryFailed(_logger, runtimeVmId, ex);
             return false;
@@ -576,6 +764,10 @@ internal sealed partial class GuestControlClient
             return false;
         }
         catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
         {
             return false;
         }
@@ -1020,6 +1212,10 @@ internal sealed partial class GuestControlClient
         {
             return false;
         }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     public async Task SendFileAsync(
@@ -1074,10 +1270,8 @@ internal sealed partial class GuestControlClient
         try
         {
             // Stream all chunks over ONE persistent HvSocket connection to avoid per-chunk handshakes.
-            await using HvSocketStream stream = await HvSocketClient.ConnectAsync(
+            await using HvSocketStream stream = await ConnectControlStreamAsync(
                 runtimeVmId,
-                SandvisorConstants.ControlChannelServiceId,
-                s_connectTimeout,
                 cancellationToken).ConfigureAwait(false);
 
             totalLength = sourceStream.Length;
@@ -1146,12 +1340,16 @@ internal sealed partial class GuestControlClient
         string guestFilePath,
         string hostDestinationPath,
         bool deleteAfterRead = false,
+        long? maxBytes = null,
+        TimeSpan? overallTimeout = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(guestFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(hostDestinationPath);
 
         string fullDestinationPath = Path.GetFullPath(hostDestinationPath);
+        EnsureHostFreeSpaceReserve(fullDestinationPath, MinHostFreeDiskReserveBytes);
+
         string? parentDirectory = Path.GetDirectoryName(fullDestinationPath);
         if (!string.IsNullOrWhiteSpace(parentDirectory))
         {
@@ -1175,6 +1373,8 @@ internal sealed partial class GuestControlClient
                     guestFilePath,
                     fileStream,
                     deleteAfterRead,
+                    maxBytes,
+                    overallTimeout,
                     cancellationToken).ConfigureAwait(false);
             }
 
@@ -1192,35 +1392,45 @@ internal sealed partial class GuestControlClient
         string guestFilePath,
         Stream destinationStream,
         bool deleteAfterRead = false,
+        long? maxBytes = null,
+        TimeSpan? overallTimeout = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(guestFilePath);
         ArgumentNullException.ThrowIfNull(destinationStream);
+
+        long effectiveMaxBytes = maxBytes ?? DefaultMaxReadFileBytes;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(effectiveMaxBytes, nameof(maxBytes));
+
+        TimeSpan effectiveOverallTimeout = overallTimeout ?? s_defaultReadFileOverallTimeout;
+        using var overallCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        overallCts.CancelAfter(effectiveOverallTimeout);
 
         long startedAt = Stopwatch.GetTimestamp();
         long totalReadBytes = 0;
 
         try
         {
-            await using HvSocketStream stream = await HvSocketClient.ConnectAsync(
+            await using HvSocketStream stream = await ConnectControlStreamAsync(
                 runtimeVmId,
-                SandvisorConstants.ControlChannelServiceId,
-                s_connectTimeout,
-                cancellationToken).ConfigureAwait(false);
+                overallCts.Token).ConfigureAwait(false);
 
             long offset = 0;
 
             while (true)
             {
+                overallCts.Token.ThrowIfCancellationRequested();
+
+                int requestedChunkBytes = (int)Math.Min(FileTransferChunkBytes, effectiveMaxBytes - offset + 1);
                 var chunkRequest = new GuestControlRequest(
                     RequestId: Guid.NewGuid().ToString("N"),
                     Command: GuestControlCommands.ReadFile,
                     FilePath: guestFilePath,
                     FileOffset: offset,
-                    MaxChunkBytes: FileTransferChunkBytes,
+                    MaxChunkBytes: Math.Max(1, Math.Min(FileTransferChunkBytes, requestedChunkBytes)),
                     DeleteAfterRead: deleteAfterRead);
 
-                using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(overallCts.Token);
                 chunkTimeoutCts.CancelAfter(s_defaultRequestTimeout);
 
                 await IpcFraming.SendAsync(
@@ -1240,13 +1450,17 @@ internal sealed partial class GuestControlClient
                         $"GuestAgent failed to read guest file '{guestFilePath}' at offset {offset}: {response?.ErrorMessage ?? "Connection closed."}");
                 }
 
-                byte[] chunk = string.IsNullOrEmpty(response.ContentBase64)
-                    ? []
-                    : Convert.FromBase64String(response.ContentBase64);
+                byte[] chunk = DecodeValidatedReadChunk(response.ContentBase64, guestFilePath);
 
                 if (chunk.Length > 0)
                 {
-                    await destinationStream.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
+                    if (offset + chunk.Length > effectiveMaxBytes)
+                    {
+                        throw new IOException(
+                            $"Guest file '{guestFilePath}' exceeded the maximum allowed transfer limit ({effectiveMaxBytes} bytes).");
+                    }
+
+                    await destinationStream.WriteAsync(chunk, overallCts.Token).ConfigureAwait(false);
                     offset += chunk.Length;
                 }
 
@@ -1259,13 +1473,20 @@ internal sealed partial class GuestControlClient
             }
 
             totalReadBytes = offset;
-            await destinationStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            await destinationStream.FlushAsync(overallCts.Token).ConfigureAwait(false);
 
             if (_logger.IsEnabled(LogLevel.Debug))
             {
                 double elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
                 LogReadFileCompleted(_logger, runtimeVmId, guestFilePath, totalReadBytes, elapsedMs);
             }
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            LogReadFileFailed(_logger, runtimeVmId, guestFilePath, ex);
+            throw new TimeoutException(
+                $"Reading guest file '{guestFilePath}' timed out after {effectiveOverallTimeout.TotalSeconds:F1}s.",
+                ex);
         }
         catch (Exception ex)
         {
@@ -1276,6 +1497,115 @@ internal sealed partial class GuestControlClient
 
             throw;
         }
+    }
+
+    internal static string TruncateDiagnosticsLog(string rawLog, int maxChars = MaxDiagnosticsChars)
+    {
+        if (string.IsNullOrEmpty(rawLog) || rawLog.Length <= maxChars)
+        {
+            return rawLog;
+        }
+
+        const string Marker = "\n[... truncated oversized guest diagnostics log ...]\n";
+        int remaining = Math.Max(0, maxChars - Marker.Length);
+        if (remaining == 0)
+        {
+            return Marker.Trim();
+        }
+
+        // Preserve both the head (runtime header, subsystem snapshot, pinned startup log)
+        // and the latest tail entries when capping rogue oversized guest responses.
+        int headChars = Math.Min(64 * 1024, remaining / 4);
+        int tailChars = remaining - headChars;
+        return string.Concat(rawLog.AsSpan(0, headChars), Marker, rawLog.AsSpan(rawLog.Length - tailChars));
+    }
+
+    internal static byte[] DecodeValidatedReadChunk(string? contentBase64, string guestFilePath)
+    {
+        if (string.IsNullOrEmpty(contentBase64))
+        {
+            return [];
+        }
+
+        int maxBase64Length = ((FileTransferChunkBytes + 2) / 3) * 4 + 16;
+        if (contentBase64.Length > maxBase64Length)
+        {
+            throw new InvalidDataException(
+                $"GuestAgent returned an oversized read chunk ({contentBase64.Length} Base64 chars) for '{guestFilePath}'.");
+        }
+
+        byte[] chunk;
+        try
+        {
+            chunk = Convert.FromBase64String(contentBase64);
+        }
+        catch (FormatException ex)
+        {
+            throw new InvalidDataException(
+                $"GuestAgent returned malformed Base64 file data for '{guestFilePath}'.",
+                ex);
+        }
+
+        if (chunk.Length > FileTransferChunkBytes)
+        {
+            throw new InvalidDataException(
+                $"GuestAgent returned an oversized read chunk ({chunk.Length} bytes > {FileTransferChunkBytes}) for '{guestFilePath}'.");
+        }
+
+        return chunk;
+    }
+
+    internal static void EnsureHostFreeSpaceReserve(string destinationPath, long minimumReserveBytes)
+    {
+        try
+        {
+            string? root = Path.GetPathRoot(Path.GetFullPath(destinationPath));
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                return;
+            }
+
+            var drive = new DriveInfo(root);
+            if (drive.IsReady && drive.AvailableFreeSpace < minimumReserveBytes)
+            {
+                throw new IOException(
+                    $"Insufficient free disk space on host drive '{drive.Name}' (available {drive.AvailableFreeSpace} bytes, required reserve {minimumReserveBytes} bytes).");
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or DriveNotFoundException or UnauthorizedAccessException)
+        {
+            // Non-drive paths (e.g., UNC) or transient drive-info error: proceed without blocking.
+        }
+    }
+
+    private async Task<HvSocketStream> ConnectControlStreamAsync(
+        Guid runtimeVmId,
+        CancellationToken cancellationToken)
+    {
+        HvSocketStream stream = await HvSocketClient.ConnectAsync(
+            runtimeVmId,
+            SandvisorConstants.ControlChannelServiceId,
+            s_connectTimeout,
+            cancellationToken).ConfigureAwait(false);
+
+        if (_vmSessionKeys.TryGetValue(runtimeVmId, out byte[]? sessionKey))
+        {
+            try
+            {
+                await HvSocketChannelAuth.AuthenticateClientAsync(
+                    stream,
+                    sessionKey,
+                    HvSocketAuthChannel.Control,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+
+        return stream;
     }
 
     private static string ResolveExpectedGuestAgentVersion()

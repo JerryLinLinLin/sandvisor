@@ -705,6 +705,16 @@ public sealed partial class RailSessionManager : IDisposable
             adv.RedirectPrinters = _redirection.RedirectPrinters;
             adv.RedirectPorts = _redirection.RedirectComPorts;
             adv.RedirectDrives = false;
+            adv.RedirectSmartCards = false;
+            adv.RedirectDevices = false;
+            adv.RedirectPOSDevices = false;
+            if (_redirection.Clipboard == ClipboardMode.Disabled
+                && !_redirection.RedirectPrinters
+                && !_redirection.RedirectComPorts)
+            {
+                adv.DisableRdpdr = 1;
+            }
+
             adv.Compress = 1;
             adv.BitmapPeristence = 1;
             adv.EnableAutoReconnect = false;
@@ -727,6 +737,8 @@ public sealed partial class RailSessionManager : IDisposable
                 nonScriptable5.DisableRemoteAppCapsCheck = true;
                 nonScriptable5.AllowPromptingForCredentials = false;
                 nonScriptable5.DisableConnectionBar = true;
+                nonScriptable5.RedirectDynamicDevices = false;
+                nonScriptable5.RedirectDynamicDrives = false;
             }
 
             if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpClientNonScriptable? nonScriptable) && nonScriptable is not null)
@@ -738,6 +750,7 @@ public sealed partial class RailSessionManager : IDisposable
             {
                 extended.SetProperty(new BinaryString("DesktopScaleFactor"), scalePercent);
                 extended.SetProperty(new BinaryString("EnableHardwareMode"), true);
+                extended.SetProperty(new BinaryString("EnableLocationRedirection"), false);
             }
 
             ITSRemoteProgram3 remoteProgram = client.RemoteProgram3;
@@ -1227,15 +1240,28 @@ public sealed partial class RailSessionManager : IDisposable
                 }
             }
 
-            if (OpenClipboard(guardHwnd))
+            // Retry briefly if another host application transiently holds the clipboard open so
+            // guest clipboard data is still evicted instead of remaining on the host clipboard.
+            const int MaxOpenAttempts = 5;
+            for (int attempt = 0; attempt < MaxOpenAttempts; attempt++)
             {
-                try
+                if (OpenClipboard(guardHwnd))
                 {
-                    _ = EmptyClipboard();
+                    try
+                    {
+                        _ = EmptyClipboard();
+                    }
+                    finally
+                    {
+                        _ = CloseClipboard();
+                    }
+
+                    break;
                 }
-                finally
+
+                if (attempt + 1 < MaxOpenAttempts)
                 {
-                    _ = CloseClipboard();
+                    Thread.Sleep(10);
                 }
             }
         }

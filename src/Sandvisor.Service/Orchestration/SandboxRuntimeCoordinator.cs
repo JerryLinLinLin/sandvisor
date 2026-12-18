@@ -59,6 +59,12 @@ internal sealed partial class SandboxRuntimeCoordinator
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly SearchValues<char> s_invalidGuestUsernameChars =
         SearchValues.Create(Path.GetInvalidFileNameChars());
+    private static readonly HashSet<string> s_allowedLoopbackRailExecutables = new(
+        ["Sandvisor.App.exe"],
+        StringComparer.OrdinalIgnoreCase);
+
+    private readonly string? _serviceImagePath;
+    private readonly string? _serviceSignerThumbprint;
 
     private readonly SandvisorConfigStore _configStore;
     private readonly HcsComputeManager _hcsComputeManager;
@@ -129,6 +135,11 @@ internal sealed partial class SandboxRuntimeCoordinator
         _waitForVmExitAsync = waitForVmExitAsync;
         _vpnAdapterResolver = vpnAdapterResolver ?? HostVpnAdapterDiscovery.ResolveAdapterBinding;
         _isEffectiveAdmin = isEffectiveAdmin;
+        _serviceImagePath = Environment.ProcessPath;
+        _serviceSignerThumbprint = !string.IsNullOrWhiteSpace(_serviceImagePath)
+            && AdminSessionLeaseManager.IsSandvisorServiceBinary(_serviceImagePath)
+            ? AuthenticodeVerifier.TryGetSignerThumbprint(_serviceImagePath)
+            : null;
     }
 
     public string? CurrentLaunchPhase =>
@@ -1513,8 +1524,10 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 await session.RdpTunnel.DisposeAsync().ConfigureAwait(false);
 
-                // Delete any stale .vmrs file so HcsCreateEmptyRuntimeStateFile initializes a clean runtime state file.
-                HostEnvironmentService.TryDeleteFileBestEffort(saveStateFilePath);
+                // Delete any stale .vmrs and sibling .key files before saving new state.
+                HostEnvironmentService.TryDeleteSavedStateBestEffort(saveStateFilePath, _logger);
+
+                byte[]? savedSessionKey = _guestControlClient.TryGetVmSessionKey(session.RuntimeVmId);
 
                 await _hcsComputeManager.SaveVmStateAsync(
                     session.SystemHandle,
@@ -1522,6 +1535,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                     saveStateFilePath,
                     profile,
                     cancellationToken).ConfigureAwait(false);
+
+                HostEnvironmentService.SaveProtectedSavedStateKeyBestEffort(saveStateFilePath, savedSessionKey, _logger);
+                _guestControlClient.UnregisterVmSessionKey(session.RuntimeVmId);
 
                 session.SystemHandle.Dispose();
 
@@ -1556,7 +1572,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 if (teardownStarted && !removed)
                 {
                     removed = _runningSessions.TryRemove(trimmedId, out _);
-                    HostEnvironmentService.TryDeleteFileBestEffort(saveStateFilePath);
+                    HostEnvironmentService.TryDeleteSavedStateBestEffort(saveStateFilePath, _logger);
                     await DisposeVpnTunnelBridgeBestEffortAsync(session).ConfigureAwait(false);
                     await session.RdpTunnel.DisposeAsync().ConfigureAwait(false);
                     await ShutdownOrTerminateVmAsync(
@@ -2551,7 +2567,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 && profile.LifecycleMode == LifecycleMode.Persistent
                 && !string.IsNullOrWhiteSpace(profile.SavedStateFilePath))
             {
-                HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath);
+                HostEnvironmentService.TryDeleteSavedStateBestEffort(profile.SavedStateFilePath, _logger);
                 try
                 {
                     await _configStore.UpdateSandboxAsync(
@@ -2627,6 +2643,11 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             if (fromStandby)
             {
+                if (standbyVm!.GuestSessionKey is not null)
+                {
+                    _guestControlClient.RegisterVmSessionKey(vmGuid, standbyVm.GuestSessionKey);
+                }
+
                 for (int i = 0; i < plannedMounts.Count; i++)
                 {
                     HcsPlan9Share lockedShare = await AddUserPlan9ShareWithCallerLockAsync(
@@ -2710,7 +2731,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             endpoint = null;
                         }
 
-                        HostEnvironmentService.TryDeleteFileBestEffort(staleSavedStatePath);
+                        HostEnvironmentService.TryDeleteSavedStateBestEffort(staleSavedStatePath, _logger);
                         try
                         {
                             await _configStore.UpdateSandboxAsync(
@@ -2803,7 +2824,14 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 if (restoringSavedState && !string.IsNullOrWhiteSpace(profile.SavedStateFilePath))
                 {
-                    HostEnvironmentService.TryDeleteFileBestEffort(profile.SavedStateFilePath);
+                    byte[]? restoredSessionKey = HostEnvironmentService.TryLoadProtectedSavedStateKey(
+                        profile.SavedStateFilePath);
+                    if (restoredSessionKey is not null)
+                    {
+                        _guestControlClient.RegisterVmSessionKey(vmGuid, restoredSessionKey);
+                    }
+
+                    HostEnvironmentService.TryDeleteSavedStateBestEffort(profile.SavedStateFilePath, _logger);
                     await _configStore.UpdateSandboxAsync(
                         profile.Id,
                         p => p with { SavedStateFilePath = null },
@@ -2811,13 +2839,20 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
             }
 
-            // Start host loopback-to-HvSocket RDP RAIL tunnel restricted to caller SID (and PID).
+            // Start host loopback-to-HvSocket RDP RAIL tunnel restricted to caller SID plus
+            // explicit caller PID or verified Sandvisor.App.exe worker (--rail-worker), and
+            // mutually authenticated to GuestRdpBridge with K_vm.
             int[]? allowedPids = caller.ProcessId > 0 ? [caller.ProcessId] : null;
+            Guid capturedVmGuid = vmGuid;
             rdpTunnel = LoopbackHvSocketTunnel.CreateForHvSocket(
                 vmGuid,
                 SandvisorConstants.RdpTunnelServiceId,
                 allowedProcessIds: allowedPids,
                 authorizedUserSid: caller.Sid,
+                allowSameUserSid: false,
+                peerProcessValidator: IsAuthorizedRdpTunnelPeerProcess,
+                sessionKeyProvider: () => _guestControlClient.TryGetVmSessionKey(capturedVmGuid),
+                authChannel: HvSocketAuthChannel.Rdp,
                 diagnosticSink: new LoggerDiagnosticSinkAdapter(_logger));
             _ = rdpTunnel.Start();
 
@@ -2907,6 +2942,15 @@ internal sealed partial class SandboxRuntimeCoordinator
                             $"sandboxId={profile.Id}\nruntimeVmId={vmGuid:D}\ntemplateId={template.Id}\nbaseImageId={baseImage.Id}\nexpectedVersion={GuestControlClient.ExpectedGuestAgentVersion}"),
                         ownerSid: !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid);
                 }
+            }
+
+            // Bootstrap a per-boot 256-bit K_vm before mounting shares, launching user processes,
+            // starting VPN, or returning the RDP tunnel port to Sandvisor.App.
+            if (!_guestControlClient.HasVmSessionKey(vmGuid))
+            {
+                _ = await _guestControlClient
+                    .TryBootstrapSessionKeyAsync(vmGuid, cancellationToken)
+                    .ConfigureAwait(false);
             }
 
             // Prepare native kernel NTFS HostDriverStore + CopyToVm files before hot-plugging GPU-PV,
@@ -3060,6 +3104,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                 debugLoggingEnabled: IsDebugLoggingEnabled,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
+            // Enforce guest-side native Windows 11 SCClipLevel policy for HostToGuestOnly clipboard isolation.
+            _ = await _guestControlClient.ConfigureClipboardPolicyAsync(
+                vmGuid,
+                restrictGuestToHostClipboard: effectiveProfile.Redirection.Clipboard == ClipboardMode.HostToGuestOnly,
+                cancellationToken).ConfigureAwait(false);
+
             async Task DeliverPlannedCopiesAsync(CancellationToken phaseToken)
             {
                 Interlocked.Increment(ref _activeCopyCount);
@@ -3106,11 +3156,13 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                     phaseToken.ThrowIfCancellationRequested();
 
+                    Guid vpnVmGuid = vmGuid;
                     var bridge = new HostVpnTunnelBridge(
                         runtimeVmId: vmGuid,
                         vpnAdapterId: profile.Network.VpnAdapterId,
                         vpnAdapterName: profile.Network.VpnAdapterName,
-                        logger: _logger);
+                        logger: _logger,
+                        sessionKeyProvider: () => _guestControlClient.TryGetVmSessionKey(vpnVmGuid));
                     try
                     {
                         bridge.Start();
@@ -3306,6 +3358,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 {
                     await rdpTunnel.DisposeAsync().ConfigureAwait(false);
                 }
+
+                _guestControlClient.UnregisterVmSessionKey(vmGuid);
 
                 if (systemHandle is not null)
                 {
@@ -4023,11 +4077,102 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
     }
 
+    private bool IsAuthorizedRdpTunnelPeerProcess(int peerPid)
+    {
+        if (peerPid <= 0 || string.IsNullOrWhiteSpace(_serviceImagePath))
+        {
+            return false;
+        }
+
+        if (!AdminSessionLeaseManager.IsSandvisorServiceBinary(_serviceImagePath))
+        {
+            return false;
+        }
+
+        CallerIdentityInfo peer;
+        try
+        {
+            peer = PipeSecurityHelper.InspectProcessIdentity(peerPid);
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or UnauthorizedAccessException or ArgumentException)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(peer.ProcessImagePath))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(_serviceSignerThumbprint))
+        {
+            (bool allowed, _) = AuthenticodeVerifier.EvaluateClientAccess(
+                peer.ProcessImagePath,
+                _serviceImagePath,
+                _serviceSignerThumbprint,
+                s_allowedLoopbackRailExecutables);
+            return allowed;
+        }
+
+        // Unsigned local development build: still require the peer executable to be Sandvisor.App.exe
+        // (and same directory when installed under Program Files) rather than any arbitrary same-user process.
+        try
+        {
+            string fullPeer = Path.GetFullPath(peer.ProcessImagePath);
+            string fullService = Path.GetFullPath(_serviceImagePath);
+            string peerFileName = Path.GetFileName(fullPeer);
+            if (!s_allowedLoopbackRailExecutables.Contains(peerFileName))
+            {
+                return false;
+            }
+
+            string? peerDir = Path.GetDirectoryName(fullPeer);
+            string? serviceDir = Path.GetDirectoryName(fullService);
+            if (string.IsNullOrEmpty(peerDir) || string.IsNullOrEmpty(serviceDir))
+            {
+                return false;
+            }
+
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            if (!string.IsNullOrEmpty(programFiles)
+                && ResourceIdValidator.IsPathWithinDirectory(serviceDir, programFiles))
+            {
+                return string.Equals(peerDir, serviceDir, StringComparison.OrdinalIgnoreCase);
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
     private async Task ShutdownOrTerminateVmAsync(
         SafeHcsSystemHandle systemHandle,
         string computeSystemId,
         Guid runtimeVmId,
         bool gracefulGuestShutdown = true)
+    {
+        try
+        {
+            await ShutdownOrTerminateVmCoreAsync(
+                systemHandle,
+                computeSystemId,
+                runtimeVmId,
+                gracefulGuestShutdown).ConfigureAwait(false);
+        }
+        finally
+        {
+            _guestControlClient.UnregisterVmSessionKey(runtimeVmId);
+        }
+    }
+
+    private async Task ShutdownOrTerminateVmCoreAsync(
+        SafeHcsSystemHandle systemHandle,
+        string computeSystemId,
+        Guid runtimeVmId,
+        bool gracefulGuestShutdown)
     {
         if (systemHandle.IsClosed || systemHandle.IsInvalid)
         {
@@ -4934,11 +5079,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                     session.BaseImage,
                     cancellationToken).ConfigureAwait(false);
 
+                Guid resyncVmGuid = session.RuntimeVmId;
                 newBridge = new HostVpnTunnelBridge(
                     runtimeVmId: session.RuntimeVmId,
                     vpnAdapterId: effectiveNetwork.VpnAdapterId,
                     vpnAdapterName: effectiveNetwork.VpnAdapterName,
-                    logger: _logger);
+                    logger: _logger,
+                    sessionKeyProvider: () => _guestControlClient.TryGetVmSessionKey(resyncVmGuid));
                 newBridge.Start();
                 session.VpnTunnelBridge = newBridge;
                 newBridge = null;

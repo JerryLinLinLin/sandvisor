@@ -80,11 +80,13 @@ public sealed partial class WfpIsolationManager : IDisposable
 
     private const uint ErrorSuccess = 0;
     private const uint RpcCAuthnDefault = 0xFFFF_FFFF;
-    private const uint FwpmSessionFlagDynamic = 0x0000_0001;
+    private const uint FwpmSessionFlagNone = 0x0000_0000;
     private const uint FwpmFilterFlagNone = 0x0000_0000;
     private const uint FwpErrorFilterNotFound = 0x8032_0003;
     private const uint FwpErrorSubLayerNotFound = 0x8032_0007;
+    private const uint FwpErrorAlreadyExists = 0x8032_0009;
     private const uint FwpErrorInUse = 0x8032_000A;
+    private const uint FilterEnumBatchSize = 256;
 
     private const ushort SubLayerMaxWeight = 0xFFFF;
     private const ushort DnsPort = 53;
@@ -105,7 +107,7 @@ public sealed partial class WfpIsolationManager : IDisposable
     private const uint FwpActionPermit = 0x0000_1002;
 
     private const string SessionDisplayName = "Sandvisor Network Isolation Session";
-    private const string SessionDisplayDescription = "Dynamic WFP session managing per-sandbox kernel network isolation filters.";
+    private const string SessionDisplayDescription = "Static WFP session managing per-sandbox kernel network isolation filters that survive service crashes and clear automatically on reboot.";
     private const string SubLayerDisplayName = "Sandvisor Sandbox Isolation";
     private const string SubLayerDisplayDescription = "Kernel-mode network isolation sublayer for Sandvisor sandboxes.";
 
@@ -126,6 +128,7 @@ public sealed partial class WfpIsolationManager : IDisposable
     private static readonly Ipv4Cidr[] s_privateAndLinkLocalCidrs =
     [
         new(0x0A00_0000u, 0xFF00_0000u, 8),  // 10.0.0.0/8
+        new(0x6440_0000u, 0xFFC0_0000u, 10), // 100.64.0.0/10 (CGNAT / Tailscale)
         new(0xAC10_0000u, 0xFFF0_0000u, 12), // 172.16.0.0/12 (also covers all peer ICS subnets)
         new(0xC0A8_0000u, 0xFFFF_0000u, 16), // 192.168.0.0/16
         new(0xA9FE_0000u, 0xFFFF_0000u, 16), // 169.254.0.0/16
@@ -148,6 +151,23 @@ public sealed partial class WfpIsolationManager : IDisposable
     }
 
     public Guid SubLayerKey => _subLayerKey;
+
+    internal static uint SessionFlags => FwpmSessionFlagNone;
+
+    internal static IReadOnlyList<Ipv4Cidr> PrivateAndLinkLocalCidrs => s_privateAndLinkLocalCidrs;
+
+    public int CleanupOrphanedFilters()
+    {
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            SafeWfpEngineHandle engine = EnsureEngineAndSubLayerLocked();
+            int removed = DeleteAllSubLayerFiltersLocked(engine.DangerousGetHandle());
+            _endpointFilters.Clear();
+            return removed;
+        }
+    }
 
     public void ApplySandboxPolicy(
         Guid endpointId,
@@ -538,34 +558,7 @@ public sealed partial class WfpIsolationManager : IDisposable
             if (_engineHandle is { IsInvalid: false })
             {
                 nint rawHandle = _engineHandle.DangerousGetHandle();
-
-                if (_endpointFilters.Count > 0
-                    && NativeMethods.FwpmTransactionBegin0(rawHandle, 0) == ErrorSuccess)
-                {
-                    bool committed = false;
-                    try
-                    {
-                        foreach (List<ulong> filterIds in _endpointFilters.Values)
-                        {
-                            foreach (ulong filterId in filterIds)
-                            {
-                                _ = NativeMethods.FwpmFilterDeleteById0(rawHandle, filterId);
-                            }
-                        }
-
-                        if (NativeMethods.FwpmTransactionCommit0(rawHandle) == ErrorSuccess)
-                        {
-                            committed = true;
-                        }
-                    }
-                    finally
-                    {
-                        if (!committed)
-                        {
-                            _ = NativeMethods.FwpmTransactionAbort0(rawHandle);
-                        }
-                    }
-                }
+                _ = DeleteAllSubLayerFiltersLocked(rawHandle);
 
                 Guid subLayerKey = _subLayerKey;
                 uint deleteSubLayerStatus = NativeMethods.FwpmSubLayerDeleteByKey0(rawHandle, &subLayerKey);
@@ -573,7 +566,7 @@ public sealed partial class WfpIsolationManager : IDisposable
                     && deleteSubLayerStatus != FwpErrorSubLayerNotFound
                     && deleteSubLayerStatus != FwpErrorInUse)
                 {
-                    // Dynamic session close below unconditionally reclaims any remaining dynamic objects.
+                    // Best-effort cleanup on shutdown; static objects also clear automatically on OS reboot.
                 }
 
                 _engineHandle.Dispose();
@@ -582,6 +575,120 @@ public sealed partial class WfpIsolationManager : IDisposable
 
             _endpointFilters.Clear();
         }
+    }
+
+    private unsafe int DeleteAllSubLayerFiltersLocked(nint rawHandle)
+    {
+        var filterIdsToDelete = new HashSet<ulong>();
+        foreach (List<ulong> trackedIds in _endpointFilters.Values)
+        {
+            for (int i = 0; i < trackedIds.Count; i++)
+            {
+                if (trackedIds[i] != 0)
+                {
+                    filterIdsToDelete.Add(trackedIds[i]);
+                }
+            }
+        }
+
+        uint createEnumStatus = NativeMethods.FwpmFilterCreateEnumHandle0(
+            rawHandle,
+            enumTemplate: nint.Zero,
+            out nint enumHandle);
+
+        if (createEnumStatus == ErrorSuccess && enumHandle != nint.Zero)
+        {
+            try
+            {
+                while (true)
+                {
+                    nint entriesPtr = nint.Zero;
+                    uint enumStatus = NativeMethods.FwpmFilterEnum0(
+                        rawHandle,
+                        enumHandle,
+                        FilterEnumBatchSize,
+                        out entriesPtr,
+                        out uint returnedCount);
+
+                    if (enumStatus != ErrorSuccess)
+                    {
+                        break;
+                    }
+
+                    try
+                    {
+                        if (returnedCount == 0 || entriesPtr == nint.Zero)
+                        {
+                            break;
+                        }
+
+                        FwpmFilter0** entries = (FwpmFilter0**)entriesPtr;
+                        for (uint i = 0; i < returnedCount; i++)
+                        {
+                            FwpmFilter0* filter = entries[i];
+                            if (filter is not null && filter->SubLayerKey == _subLayerKey && filter->FilterId != 0)
+                            {
+                                filterIdsToDelete.Add(filter->FilterId);
+                            }
+                        }
+
+                        if (returnedCount < FilterEnumBatchSize)
+                        {
+                            break;
+                        }
+                    }
+                    finally
+                    {
+                        if (entriesPtr != nint.Zero)
+                        {
+                            NativeMethods.FwpmFreeMemory0(&entriesPtr);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                _ = NativeMethods.FwpmFilterDestroyEnumHandle0(rawHandle, enumHandle);
+            }
+        }
+
+        if (filterIdsToDelete.Count == 0)
+        {
+            return 0;
+        }
+
+        if (NativeMethods.FwpmTransactionBegin0(rawHandle, 0) != ErrorSuccess)
+        {
+            return 0;
+        }
+
+        int deleted = 0;
+        bool committed = false;
+        try
+        {
+            foreach (ulong filterId in filterIdsToDelete)
+            {
+                uint status = NativeMethods.FwpmFilterDeleteById0(rawHandle, filterId);
+                if (status == ErrorSuccess)
+                {
+                    deleted++;
+                }
+            }
+
+            if (NativeMethods.FwpmTransactionCommit0(rawHandle) == ErrorSuccess)
+            {
+                committed = true;
+            }
+        }
+        finally
+        {
+            if (!committed)
+            {
+                _ = NativeMethods.FwpmTransactionAbort0(rawHandle);
+            }
+        }
+
+        return committed ? deleted : 0;
     }
 
     internal static unsafe void VerifyNativeStructLayouts()
@@ -637,7 +744,7 @@ public sealed partial class WfpIsolationManager : IDisposable
                     Name = (nint)sessionNamePtr,
                     Description = (nint)sessionDescPtr,
                 },
-                Flags = FwpmSessionFlagDynamic,
+                Flags = FwpmSessionFlagNone,
             };
 
             uint openStatus = NativeMethods.FwpmEngineOpen0(
@@ -675,7 +782,10 @@ public sealed partial class WfpIsolationManager : IDisposable
                     &subLayer,
                     securityDescriptor: nint.Zero);
 
-                ThrowIfWfpError(nameof(NativeMethods.FwpmSubLayerAdd0), addSubLayerStatus);
+                if (addSubLayerStatus != ErrorSuccess && addSubLayerStatus != FwpErrorAlreadyExists)
+                {
+                    ThrowIfWfpError(nameof(NativeMethods.FwpmSubLayerAdd0), addSubLayerStatus);
+                }
             }
 
             _engineHandle = handle;
@@ -1397,6 +1507,25 @@ public sealed partial class WfpIsolationManager : IDisposable
             nint engineHandle,
             ulong filterId,
             out nint filter);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmFilterCreateEnumHandle0")]
+        internal static partial uint FwpmFilterCreateEnumHandle0(
+            nint engineHandle,
+            nint enumTemplate,
+            out nint enumHandle);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmFilterEnum0")]
+        internal static partial uint FwpmFilterEnum0(
+            nint engineHandle,
+            nint enumHandle,
+            uint numEntriesRequested,
+            out nint entries,
+            out uint numEntriesReturned);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmFilterDestroyEnumHandle0")]
+        internal static partial uint FwpmFilterDestroyEnumHandle0(
+            nint engineHandle,
+            nint enumHandle);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmFreeMemory0")]
         internal static unsafe partial void FwpmFreeMemory0(nint* memory);

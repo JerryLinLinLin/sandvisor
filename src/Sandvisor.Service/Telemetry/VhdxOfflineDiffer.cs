@@ -17,7 +17,12 @@ internal sealed class VhdxOfflineDiffer
 
     private const int MaxFileEvents = 5000;
     private const long MaxHashFileBytes = 64L * 1024 * 1024;
+    private const long MaxTotalHashedBytes = 512L * 1024 * 1024;
+    private const int MaxScannedDirectories = 25_000;
+    private const int MaxDirectoryDepth = 32;
     private const double ModifiedTimestampToleranceSeconds = 2.0;
+
+    private static readonly TimeSpan s_defaultScanTimeout = TimeSpan.FromSeconds(45);
 
     private static readonly string[] s_scanFolders =
     [
@@ -311,15 +316,26 @@ internal sealed class VhdxOfflineDiffer
         CancellationToken cancellationToken)
     {
         var baselineFiles = new Dictionary<string, BaselineFileEntry>(StringComparer.OrdinalIgnoreCase);
-        EnumerateTargetFiles(
-            rootDir,
-            (relativePath, fileInfo) =>
-            {
-                string guestPath = ToGuestPath(relativePath);
-                baselineFiles[guestPath] = new BaselineFileEntry(fileInfo.Length, fileInfo.LastWriteTimeUtc);
-            },
-            additionalExcludedPrefixes,
-            cancellationToken);
+        using var scanTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        scanTimeoutCts.CancelAfter(s_defaultScanTimeout);
+
+        try
+        {
+            EnumerateTargetFiles(
+                rootDir,
+                (relativePath, fileInfo) =>
+                {
+                    string guestPath = ToGuestPath(relativePath);
+                    baselineFiles[guestPath] = new BaselineFileEntry(fileInfo.Length, fileInfo.LastWriteTimeUtc);
+                    return true;
+                },
+                additionalExcludedPrefixes,
+                scanTimeoutCts.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Bound baseline scan runtime on adversarial/deep guest trees and return partial baseline.
+        }
 
         return baselineFiles;
     }
@@ -333,83 +349,108 @@ internal sealed class VhdxOfflineDiffer
     {
         List<TelemetryFileEvent> results = [];
         long sequence = 0;
+        long totalHashedBytes = 0;
         DateTime thresholdUtc = createdAfterUtc.UtcDateTime;
 
-        EnumerateTargetFiles(
-            activeRootDir,
-            (relativePath, fileInfo) =>
-            {
-                if (results.Count >= MaxFileEvents)
+        using var scanTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        scanTimeoutCts.CancelAfter(s_defaultScanTimeout);
+
+        try
+        {
+            EnumerateTargetFiles(
+                activeRootDir,
+                (relativePath, fileInfo) =>
                 {
-                    return;
-                }
-
-                string guestPath = ToGuestPath(relativePath);
-                string? action = null;
-
-                if (templateFiles is not null)
-                {
-                    if (!templateFiles.TryGetValue(guestPath, out BaselineFileEntry baseEntry))
+                    if (results.Count >= MaxFileEvents)
                     {
-                        action = "Created";
+                        return false;
                     }
-                    else if (fileInfo.Length != baseEntry.SizeBytes
-                        || Math.Abs((fileInfo.LastWriteTimeUtc - baseEntry.LastWriteTimeUtc).TotalSeconds) > ModifiedTimestampToleranceSeconds)
-                    {
-                        action = "Modified";
-                    }
-                }
-                else
-                {
-                    if (fileInfo.CreationTimeUtc >= thresholdUtc)
-                    {
-                        action = "Created";
-                    }
-                    else if (fileInfo.LastWriteTimeUtc >= thresholdUtc)
-                    {
-                        action = "Modified";
-                    }
-                }
 
-                if (action is null)
-                {
-                    return;
-                }
+                    string guestPath = ToGuestPath(relativePath);
+                    string? action = null;
 
-                string? sha256 = fileInfo.Length <= MaxHashFileBytes
-                    ? TryComputeFileSha256Hex(fileInfo.FullName)
-                    : null;
+                    if (templateFiles is not null)
+                    {
+                        if (!templateFiles.TryGetValue(guestPath, out BaselineFileEntry baseEntry))
+                        {
+                            action = "Created";
+                        }
+                        else if (fileInfo.Length != baseEntry.SizeBytes
+                            || Math.Abs((fileInfo.LastWriteTimeUtc - baseEntry.LastWriteTimeUtc).TotalSeconds) > ModifiedTimestampToleranceSeconds)
+                        {
+                            action = "Modified";
+                        }
+                    }
+                    else
+                    {
+                        if (fileInfo.CreationTimeUtc >= thresholdUtc)
+                        {
+                            action = "Created";
+                        }
+                        else if (fileInfo.LastWriteTimeUtc >= thresholdUtc)
+                        {
+                            action = "Modified";
+                        }
+                    }
 
-                DateTime timestampUtc = DateTime.SpecifyKind(fileInfo.LastWriteTimeUtc, DateTimeKind.Utc);
-                results.Add(new TelemetryFileEvent(
-                    Sequence: ++sequence,
-                    TimestampUtc: new DateTimeOffset(timestampUtc),
-                    Action: action,
-                    Path: guestPath,
-                    ProcessName: null,
-                    ProcessId: 0,
-                    SizeBytes: fileInfo.Length,
-                    Sha256: sha256,
-                    CanExtract: true,
-                    Source: TelemetrySource.DiskDiff));
-            },
-            additionalExcludedPrefixes,
-            cancellationToken);
+                    if (action is null)
+                    {
+                        return true;
+                    }
+
+                    string? sha256 = null;
+                    bool isSparse = (fileInfo.Attributes & FileAttributes.SparseFile) != 0;
+                    if (!isSparse
+                        && fileInfo.Length >= 0
+                        && fileInfo.Length <= MaxHashFileBytes
+                        && totalHashedBytes + fileInfo.Length <= MaxTotalHashedBytes)
+                    {
+                        sha256 = TryComputeFileSha256Hex(fileInfo.FullName, MaxHashFileBytes, out long hashedBytes);
+                        totalHashedBytes += hashedBytes;
+                    }
+
+                    DateTime timestampUtc = DateTime.SpecifyKind(fileInfo.LastWriteTimeUtc, DateTimeKind.Utc);
+                    results.Add(new TelemetryFileEvent(
+                        Sequence: ++sequence,
+                        TimestampUtc: new DateTimeOffset(timestampUtc),
+                        Action: action,
+                        Path: guestPath,
+                        ProcessName: null,
+                        ProcessId: 0,
+                        SizeBytes: fileInfo.Length,
+                        Sha256: sha256,
+                        CanExtract: true,
+                        Source: TelemetrySource.DiskDiff));
+
+                    return results.Count < MaxFileEvents;
+                },
+                additionalExcludedPrefixes,
+                scanTimeoutCts.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Bound offline diff runtime on pathological guest directory trees and return events collected so far.
+        }
 
         return results;
     }
 
     private static void EnumerateTargetFiles(
         string volumeRoot,
-        Action<string, FileInfo> onFile,
+        Func<string, FileInfo, bool> onFile,
         IReadOnlyList<string>? additionalExcludedPrefixes,
         CancellationToken cancellationToken)
     {
         string normalizedRoot = Path.TrimEndingDirectorySeparator(volumeRoot);
+        int scannedDirectories = 0;
 
         for (int i = 0; i < s_scanFolders.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (scannedDirectories >= MaxScannedDirectories)
+            {
+                return;
+            }
 
             if (ContainsReparsePointInRelativePath(volumeRoot, s_scanFolders[i]))
             {
@@ -422,13 +463,19 @@ internal sealed class VhdxOfflineDiffer
                 continue;
             }
 
-            var pendingDirs = new Stack<string>();
-            pendingDirs.Push(folderPath);
+            var pendingDirs = new Stack<(string DirPath, int Depth)>();
+            pendingDirs.Push((folderPath, 0));
 
             while (pendingDirs.Count > 0)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                string currentDir = pendingDirs.Pop();
+                if (scannedDirectories >= MaxScannedDirectories)
+                {
+                    return;
+                }
+
+                (string currentDir, int currentDepth) = pendingDirs.Pop();
+                scannedDirectories++;
 
                 try
                 {
@@ -467,7 +514,10 @@ internal sealed class VhdxOfflineDiffer
                                 continue;
                             }
 
-                            onFile(relativePath, fileInfo);
+                            if (!onFile(relativePath, fileInfo))
+                            {
+                                return;
+                            }
                         }
                         catch (IOException)
                         {
@@ -479,15 +529,18 @@ internal sealed class VhdxOfflineDiffer
                         }
                     }
 
-                    foreach (string subDir in Directory.EnumerateDirectories(currentDir))
+                    if (currentDepth < MaxDirectoryDepth)
                     {
-                        string relativeSubDir = Path.GetRelativePath(normalizedRoot, subDir);
-                        if (ShouldSkipRelativePath(relativeSubDir + @"\", additionalExcludedPrefixes))
+                        foreach (string subDir in Directory.EnumerateDirectories(currentDir))
                         {
-                            continue;
-                        }
+                            string relativeSubDir = Path.GetRelativePath(normalizedRoot, subDir);
+                            if (ShouldSkipRelativePath(relativeSubDir + @"\", additionalExcludedPrefixes))
+                            {
+                                continue;
+                            }
 
-                        pendingDirs.Push(subDir);
+                            pendingDirs.Push((subDir, currentDepth + 1));
+                        }
                     }
                 }
                 catch (IOException)
@@ -507,8 +560,9 @@ internal sealed class VhdxOfflineDiffer
         return @"C:\" + relativePath.Replace('/', '\\').TrimStart('\\');
     }
 
-    private static string? TryComputeFileSha256Hex(string filePath)
+    private static string? TryComputeFileSha256Hex(string filePath, long maxBytes, out long bytesReadTotal)
     {
+        bytesReadTotal = 0;
         try
         {
             using var stream = new FileStream(
@@ -518,8 +572,26 @@ internal sealed class VhdxOfflineDiffer
                 FileShare.ReadWrite | FileShare.Delete,
                 bufferSize: 65536,
                 FileOptions.SequentialScan);
-            byte[] hash = SHA256.HashData(stream);
-            return Convert.ToHexStringLower(hash);
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            byte[] buffer = new byte[65536];
+            while (true)
+            {
+                int read = stream.Read(buffer, 0, buffer.Length);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                bytesReadTotal += read;
+                if (bytesReadTotal > maxBytes)
+                {
+                    return null;
+                }
+
+                hasher.AppendData(buffer, 0, read);
+            }
+
+            return Convert.ToHexStringLower(hasher.GetHashAndReset());
         }
         catch (IOException)
         {
