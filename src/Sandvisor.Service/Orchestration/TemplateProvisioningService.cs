@@ -65,8 +65,6 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
     private string? _activeOperationId;
     private string? _activeBaseImageId;
     private bool _startingManualBuild;
-    private bool _inlineProvisioningActive;
-    private string? _inlineReservationId;
     private BuildProgressInfo? _latestBuildProgress;
     private SoftwareTemplateRecord? _lastBuiltTemplate;
     private int _disposed;
@@ -102,8 +100,6 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         _onTemplateSealed = onTemplateSealed;
     }
 
-    public bool HasCustomProvisioningHook => _provisioningHook is not null;
-
     public bool IsBuildRunning
     {
         get
@@ -111,8 +107,6 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
             lock (_buildStateLock)
             {
                 return _startingManualBuild
-                    || _inlineProvisioningActive
-                    || _inlineReservationId is not null
                     || (_activeBuildTask is not null && !_activeBuildTask.IsCompleted);
             }
         }
@@ -129,42 +123,6 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         lock (_buildStateLock)
         {
             return IsBuildingOnBaseImageUnlocked(trimmed);
-        }
-    }
-
-    public bool TryReserveInlineProvisioning(string reservationId)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(reservationId);
-        lock (_buildStateLock)
-        {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-            if (_startingManualBuild
-                || _inlineProvisioningActive
-                || _inlineReservationId is not null
-                || (_activeBuildTask is not null && !_activeBuildTask.IsCompleted))
-            {
-                return false;
-            }
-
-            _inlineReservationId = reservationId;
-            return true;
-        }
-    }
-
-    public void ReleaseInlineProvisioningReservation(string reservationId)
-    {
-        if (string.IsNullOrWhiteSpace(reservationId))
-        {
-            return;
-        }
-
-        lock (_buildStateLock)
-        {
-            if (string.Equals(_inlineReservationId, reservationId, StringComparison.Ordinal))
-            {
-                _inlineReservationId = null;
-            }
         }
     }
 
@@ -191,7 +149,6 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
     private bool IsBuildingOnBaseImageUnlocked(string trimmedBaseImageId)
     {
         bool active = _startingManualBuild
-            || _inlineProvisioningActive
             || (_activeBuildTask is not null && !_activeBuildTask.IsCompleted);
         return active
             && string.Equals(_activeBaseImageId, trimmedBaseImageId, StringComparison.OrdinalIgnoreCase);
@@ -435,8 +392,6 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
             if (_startingManualBuild
-                || _inlineProvisioningActive
-                || _inlineReservationId is not null
                 || (_activeBuildTask is not null && !_activeBuildTask.IsCompleted))
             {
                 return new IpcResponse(
@@ -555,7 +510,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                 lock (_buildStateLock)
                 {
                     _startingManualBuild = false;
-                    if (!_inlineProvisioningActive && (_activeBuildTask is null || _activeBuildTask.IsCompleted))
+                    if (_activeBuildTask is null || _activeBuildTask.IsCompleted)
                     {
                         _activeBaseImageId = null;
                     }
@@ -634,171 +589,6 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
             Success: true,
             State: state,
             TemplateBuildProgress: progress);
-    }
-
-    public async Task<SoftwareTemplateRecord> ProvisionTemplateInlineAsync(
-        BaseImageRecord baseImage,
-        string? guestAgentBinaryPath,
-        string? winFspMsiPath,
-        Action<string, int, IReadOnlyList<string>?, bool> reportStep,
-        CancellationToken cancellationToken,
-        string? reservationId = null)
-    {
-        ArgumentNullException.ThrowIfNull(baseImage);
-        ArgumentNullException.ThrowIfNull(reportStep);
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-        lock (_buildStateLock)
-        {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-            bool hasMatchingReservation = !string.IsNullOrWhiteSpace(reservationId)
-                && string.Equals(_inlineReservationId, reservationId, StringComparison.Ordinal);
-
-            if (_startingManualBuild
-                || _inlineProvisioningActive
-                || (_inlineReservationId is not null && !hasMatchingReservation)
-                || (_activeBuildTask is not null && !_activeBuildTask.IsCompleted))
-            {
-                throw new InvalidOperationException(
-                    SandvisorLocalizer.Get("ServiceErr.TemplateBuildAlreadyRunning"));
-            }
-
-            if (_deletingBaseImageIds.Contains(baseImage.Id))
-            {
-                throw new InvalidOperationException(
-                    SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", baseImage.Id));
-            }
-
-            _inlineProvisioningActive = true;
-            _activeBaseImageId = baseImage.Id;
-        }
-
-        string operationId = Guid.NewGuid().ToString("N");
-        string templateId = $"tpl-clean-{operationId[..8]}";
-        string templateVhdxPath = Path.Combine(_configStore.TemplatesDirectory, $"{templateId}.vhdx");
-        string workDir = Path.Combine(_configStore.CacheDirectory, $"{ProvisioningWorkDirPrefix}{operationId[..12]}");
-        bool templatePersisted = false;
-
-        try
-        {
-            _configStore.EnsureDirectoryStructure();
-
-            SandvisorStateDocument currentState = await _configStore
-                .GetStateAsync(cancellationToken)
-                .ConfigureAwait(false);
-            string templateName = BaseImageProvisioningService.ResolveCleanTemplateName(
-                currentState.Templates,
-                baseImage.Name);
-
-            cancellationToken.ThrowIfCancellationRequested();
-            reportStep("TemplateStep.CreatingDisk", 8, null, false);
-            _vhdxManager.CreateDifferencingVhdx(templateVhdxPath, baseImage.VhdxPath);
-            HostEnvironmentService.TryGrantVmGroupAccess(baseImage.VhdxPath, _logger);
-            LogTemplateDiskCreated(_logger, templateId, baseImage.Id, templateVhdxPath);
-            reportStep("TemplateStep.CreatingDiskDone", 12, null, true);
-
-            StagedTemplateGuestEnvironment staged;
-            if (_provisioningHook is not null)
-            {
-                staged = await _provisioningHook(
-                    baseImage,
-                    templateVhdxPath,
-                    reportStep,
-                    cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                string? resolvedGuestAgentPath = ResolveGuestAgentPath(guestAgentBinaryPath);
-                if (string.IsNullOrWhiteSpace(resolvedGuestAgentPath) || !File.Exists(resolvedGuestAgentPath))
-                {
-                    throw new FileNotFoundException(
-                        "Sandvisor.GuestAgent.exe was not found. Deploy Sandvisor.GuestAgent.exe alongside Sandvisor.Service.exe.",
-                        resolvedGuestAgentPath);
-                }
-
-                reportStep("TemplateStep.PreparingWinFsp", 15, null, false);
-                string? resolvedWinFspPath = await EnsureWinFspInstallerCachedAsync(
-                    winFspMsiPath,
-                    onDownloading: () => reportStep("TemplateStep.PreparingWinFsp", 18, null, false),
-                    cancellationToken).ConfigureAwait(false);
-
-                reportStep("TemplateStep.StagingGuest", 28, null, false);
-                staged = await _baseImageBuilder.StageTemplateGuestEnvironmentAsync(
-                    templateVhdxPath,
-                    resolvedGuestAgentPath,
-                    resolvedWinFspPath,
-                    baseImage.Architecture,
-                    baseImage.ImageLanguage,
-                    cancellationToken).ConfigureAwait(false);
-                reportStep("TemplateStep.StagingGuestDone", 40, null, true);
-
-                Directory.CreateDirectory(workDir);
-                await SpecializeTemplateDiskAsync(
-                    templateVhdxPath,
-                    templateName,
-                    baseImage.Id,
-                    workDir,
-                    percent => reportStep("TemplateStep.SpecializingWindows", percent, null, false),
-                    startPercent: 45,
-                    endPercent: 88,
-                    cancellationToken).ConfigureAwait(false);
-                reportStep("TemplateStep.SpecializingWindowsDone", 90, null, true);
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-            reportStep("TemplateStep.Finalizing", 95, null, false);
-            _vhdxManager.SetReadOnlyLock(templateVhdxPath, readOnly: true);
-            HostEnvironmentService.TryGrantVmGroupAccess(templateVhdxPath, _logger);
-
-            SoftwareTemplateRecord defaultTemplate = BuildTemplateRecord(
-                templateId: templateId,
-                templateName: templateName,
-                description: $"Default template derived from {baseImage.Name}.",
-                baseImageId: baseImage.Id,
-                templateVhdxPath: templateVhdxPath,
-                staged: staged,
-                isSealedReadOnly: true);
-
-            SoftwareTemplateRecord persistedTemplate = await _configStore
-                .UpsertTemplateAsync(defaultTemplate, cancellationToken)
-                .ConfigureAwait(false);
-            templatePersisted = true;
-
-            await EnsureDefaultTemplateSettingAsync(persistedTemplate.Id, cancellationToken).ConfigureAwait(false);
-            LogTemplateBuilt(_logger, persistedTemplate.Id, baseImage.Id, persistedTemplate.IsSealedReadOnly);
-            return persistedTemplate;
-        }
-        catch
-        {
-            if (!templatePersisted)
-            {
-                HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, templateVhdxPath, _logger);
-                HostEnvironmentService.TryDeleteFileBestEffort(
-                    Path.ChangeExtension(templateVhdxPath, ".vmgs"),
-                    _logger);
-            }
-
-            throw;
-        }
-        finally
-        {
-            HostEnvironmentService.TryDeleteDirectoryBestEffort(workDir, _logger);
-            lock (_buildStateLock)
-            {
-                _inlineProvisioningActive = false;
-                if (!string.IsNullOrWhiteSpace(reservationId)
-                    && string.Equals(_inlineReservationId, reservationId, StringComparison.Ordinal))
-                {
-                    _inlineReservationId = null;
-                }
-
-                if (!_startingManualBuild && (_activeBuildTask is null || _activeBuildTask.IsCompleted))
-                {
-                    _activeBaseImageId = null;
-                }
-            }
-        }
     }
 
     public async ValueTask DisposeAsync()
@@ -1139,10 +929,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                 if (string.Equals(_activeOperationId, operationId, StringComparison.Ordinal))
                 {
                     _activeOperationId = null;
-                    if (!_inlineProvisioningActive)
-                    {
-                        _activeBaseImageId = null;
-                    }
+                    _activeBaseImageId = null;
                 }
             }
         }

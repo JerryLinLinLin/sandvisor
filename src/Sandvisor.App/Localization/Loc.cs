@@ -451,6 +451,8 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string OnboardingStep3Eyebrow => GetApp("Onboarding.Step3Eyebrow");
     public string OnboardingStep3Title => GetApp("Onboarding.Step3Title");
     public string OnboardingStep3Subtitle => GetApp("Onboarding.Step3Subtitle");
+    public string OnboardingStep3BuildingTitle => GetApp("Onboarding.Step3BuildingTitle");
+    public string OnboardingStep3BuildingSubtitle => GetApp("Onboarding.Step3BuildingSubtitle");
     public string OnboardingTemplateConceptLead => GetApp("Onboarding.TemplateConceptLead");
     public string OnboardingTemplateConceptBody => GetApp("Onboarding.TemplateConceptBody");
     public string OnboardingTemplateCleanTitle => GetApp("Onboarding.TemplateCleanTitle");
@@ -461,8 +463,8 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string OnboardingTemplateNamePlaceholder => GetApp("Onboarding.TemplateNamePlaceholder");
     public string OnboardingTemplateDescLabel => GetApp("Onboarding.TemplateDescLabel");
     public string OnboardingTemplateDescPlaceholder => GetApp("Onboarding.TemplateDescPlaceholder");
-    public string OnboardingContinueButton => GetApp("Onboarding.ContinueButton");
-    public string OnboardingCreateContinueButton => GetApp("Onboarding.CreateContinueButton");
+    public string OnboardingCreateDefaultTemplateButton => GetApp("Onboarding.CreateDefaultTemplateButton");
+    public string OnboardingCreateTemplateButton => GetApp("Onboarding.CreateTemplateButton");
     public string OnboardingStep4Title => GetApp("Onboarding.Step4Title");
     public string OnboardingStep4Subtitle => GetApp("Onboarding.Step4Subtitle");
     public string OnboardingSummaryBaseImage => GetApp("Onboarding.SummaryBaseImage");
@@ -774,6 +776,9 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string HomeNoTemplateOverlayTitle => GetApp("Home.NoTemplateOverlayTitle");
     public string HomeNoTemplateOverlayDesc => GetApp("Home.NoTemplateOverlayDesc");
     public string HomeNoTemplateOverlayAction => GetApp("Home.NoTemplateOverlayAction");
+    public string HomeBuildingBaseImageOverlayTitle => GetApp("Home.BuildingBaseImageOverlayTitle");
+    public string HomeBuildingBaseImageOverlayDesc => GetApp("Home.BuildingBaseImageOverlayDesc");
+    public string HomeBuildingBaseImageOverlayAction => GetApp("Home.BuildingBaseImageOverlayAction");
     public string HomeBuildingTemplateOverlayTitle => GetApp("Home.BuildingTemplateOverlayTitle");
     public string HomeBuildingTemplateOverlayDesc => GetApp("Home.BuildingTemplateOverlayDesc");
     public string HomeBuildingTemplateOverlayAction => GetApp("Home.BuildingTemplateOverlayAction");

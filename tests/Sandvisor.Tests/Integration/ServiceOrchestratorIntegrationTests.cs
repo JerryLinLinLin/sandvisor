@@ -808,35 +808,6 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             r => string.Equals(r.SandboxId, sandbox.Id, StringComparison.OrdinalIgnoreCase));
         Assert.Equal(SandboxInstanceState.Running, persistentSession.State);
 
-        // 8. Unique localized Default Template naming prevents collisions when multiple base images exist.
-        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.EnglishLanguageCode))
-        {
-            string defaultTemplateName = SandvisorLocalizer.Get("Home.EnvCleanSystem");
-            Assert.Equal("Default Template", defaultTemplateName);
-            Assert.Equal(
-                defaultTemplateName,
-                BaseImageProvisioningService.ResolveCleanTemplateName([template1], "Windows 11 Pro"));
-            Assert.Equal(
-                $"{defaultTemplateName} (Win11 Enterprise)",
-                BaseImageProvisioningService.ResolveCleanTemplateName(
-                    [template1 with { Name = defaultTemplateName }],
-                    "Win11 Enterprise"));
-        }
-
-        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.SimplifiedChineseLanguageCode))
-        {
-            string zhDefaultName = SandvisorLocalizer.Get("Home.EnvCleanSystem");
-            Assert.Equal("默认模板", zhDefaultName);
-            Assert.Equal(
-                zhDefaultName,
-                BaseImageProvisioningService.ResolveCleanTemplateName([template1], "Windows 11 Pro"));
-            Assert.Equal(
-                $"{zhDefaultName} (Win11 Enterprise)",
-                BaseImageProvisioningService.ResolveCleanTemplateName(
-                    [template1 with { Name = zhDefaultName }],
-                    "Win11 Enterprise"));
-        }
-
         // Stop synthetic sessions cleanly as the owner SID.
         IpcResponse stopPersistent = await _client.SendAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.StopSandbox, SandboxId: sandbox.Id),
@@ -3370,63 +3341,19 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
                 ExecutablePath: @"C:\Windows\explorer.exe",
                 Arguments: "\"C:\\Users\\admin\\Downloads\"")));
 
-        // 2. BuildBaseImageRequest.CreateDefaultTemplate defaults to false and serializes accurately,
-        //    and BaseImageProvisioningService.ResolveCleanTemplateName uses localized Default Template naming.
-        var defaultBuildRequest = new BuildBaseImageRequest(
+        // 2. BuildBaseImageRequest serializes cleanly as a pure base image build request (no template coupling).
+        var buildRequest = new BuildBaseImageRequest(
             IsoPath: @"C:\ISOs\Win11.iso",
             ImageIndex: 1,
             Name: "Windows 11 LTSC");
-        Assert.False(defaultBuildRequest.CreateDefaultTemplate);
-
-        BuildBaseImageRequest optInBuildRequest = defaultBuildRequest with { CreateDefaultTemplate = true };
         string serializedBuildRequest = JsonSerializer.Serialize(
-            optInBuildRequest,
+            buildRequest,
             SandvisorIpcJsonContext.Default.BuildBaseImageRequest);
         BuildBaseImageRequest? deserializedBuildRequest = JsonSerializer.Deserialize(
             serializedBuildRequest,
             SandvisorIpcJsonContext.Default.BuildBaseImageRequest);
         Assert.NotNull(deserializedBuildRequest);
-        Assert.True(deserializedBuildRequest.CreateDefaultTemplate);
-
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        var dummyTemplate = new SoftwareTemplateRecord(
-            Id: "tpl-dummy",
-            Name: "Custom Tools",
-            Description: string.Empty,
-            BaseImageId: "base-1",
-            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-dummy.vhdx",
-            InstalledSoftware: [],
-            IsSealedReadOnly: true,
-            CreatedAtUtc: now,
-            UpdatedAtUtc: now);
-
-        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.EnglishLanguageCode))
-        {
-            string expectedEn = SandvisorLocalizer.Get("Home.EnvCleanSystem");
-            Assert.Equal("Default Template", expectedEn);
-            Assert.Equal(
-                expectedEn,
-                BaseImageProvisioningService.ResolveCleanTemplateName([dummyTemplate], "Windows 11 LTSC"));
-            Assert.Equal(
-                $"{expectedEn} (Windows 11 LTSC)",
-                BaseImageProvisioningService.ResolveCleanTemplateName(
-                    [dummyTemplate with { Name = expectedEn }],
-                    "Windows 11 LTSC"));
-        }
-
-        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.SimplifiedChineseLanguageCode))
-        {
-            string expectedZh = SandvisorLocalizer.Get("Home.EnvCleanSystem");
-            Assert.Equal("默认模板", expectedZh);
-            Assert.Equal(
-                expectedZh,
-                BaseImageProvisioningService.ResolveCleanTemplateName([dummyTemplate], "Windows 11 LTSC"));
-            Assert.Equal(
-                $"{expectedZh} (Windows 11 LTSC)",
-                BaseImageProvisioningService.ResolveCleanTemplateName(
-                    [dummyTemplate with { Name = expectedZh }],
-                    "Windows 11 LTSC"));
-        }
+        Assert.Equal(buildRequest, deserializedBuildRequest);
 
         // 3. ActiveSandboxSession.ToRunningInfo() exposes live runtime telemetry/network/Plan9 state,
         //    and UpsertSandbox on a running temporary (ephemeral) sandbox applies BorderAccent and
