@@ -212,7 +212,8 @@ public sealed record IpcResponse(
     bool HasOtherUsersResources = false,
     bool HasOtherUsersRunningSandboxes = false,
     bool HasActiveTemplateMaintenance = false,
-    string? StagedUpdateInstallerPath = null);
+    string? StagedUpdateInstallerPath = null,
+    string? DiagnosticRedactionKey = null);
 
 public sealed record BuildProgressInfo(
     string OperationId,

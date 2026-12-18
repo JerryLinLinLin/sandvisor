@@ -7,10 +7,27 @@ namespace Sandvisor.Service.Diagnostics;
 /// <summary>
 /// <see cref="ILoggerProvider"/> bridging <see cref="ILogger"/> writes from
 /// <c>Sandvisor.Service</c> into a dynamic, size-capped <see cref="RollingDiagnosticLogger"/>
-/// under <c>&lt;DataRootPath&gt;\logs\service.log</c>.
+/// under <c>&lt;DataRootPath&gt;\logs\service.log</c>, with zero-overhead <see cref="AsyncLocal{T}"/>
+/// request correlation tags.
 /// </summary>
 public sealed class RollingFileLoggerProvider : ILoggerProvider
 {
+    private sealed class RequestCorrelationScope(string? previousRequestId) : IDisposable
+    {
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            s_currentRequestId.Value = previousRequestId;
+        }
+    }
+
     private sealed class RollingFileLogger(string categoryName, RollingDiagnosticLogger sink) : ILogger
     {
         public IDisposable? BeginScope<TState>(TState state)
@@ -42,9 +59,20 @@ public sealed class RollingFileLoggerProvider : ILoggerProvider
                 return;
             }
 
+            string? reqId = s_currentRequestId.Value;
+            if (!string.IsNullOrWhiteSpace(reqId))
+            {
+                string shortReq = reqId.Length > 8 ? reqId[..8] : reqId;
+                message = string.IsNullOrWhiteSpace(message)
+                    ? $"[req={shortReq}]"
+                    : $"[req={shortReq}] {message}";
+            }
+
             sink.Write(severity, categoryName, message, exception);
         }
     }
+
+    private static readonly AsyncLocal<string?> s_currentRequestId = new();
 
     private readonly RollingDiagnosticLogger _diagnosticLogger;
     private readonly ConcurrentDictionary<string, RollingFileLogger> _loggers = new(StringComparer.Ordinal);
@@ -58,15 +86,32 @@ public sealed class RollingFileLoggerProvider : ILoggerProvider
             debugEnabled: debugEnabled);
     }
 
+    public static string? CurrentRequestId => s_currentRequestId.Value;
+
     public bool IsDebugEnabled => _diagnosticLogger.IsDebugEnabled;
 
     public string ActiveLogPath => _diagnosticLogger.ActiveLogPath;
 
     public string LogDirectory => _diagnosticLogger.LogDirectory;
 
+    public static IDisposable BeginRequestScope(string? requestId)
+    {
+        string? previous = s_currentRequestId.Value;
+        s_currentRequestId.Value = string.IsNullOrWhiteSpace(requestId) ? null : requestId.Trim();
+        return new RequestCorrelationScope(previous);
+    }
+
     public void SetDebugEnabled(bool enabled)
     {
         _diagnosticLogger.SetDebugEnabled(enabled);
+    }
+
+    public void Flush()
+    {
+        if (Volatile.Read(ref _disposed) == 0)
+        {
+            _diagnosticLogger.Flush();
+        }
     }
 
     public ILogger CreateLogger(string categoryName)

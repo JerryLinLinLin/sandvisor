@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 
@@ -82,14 +83,19 @@ public sealed partial class GpuDriverCacheManager
 
     private readonly string _cacheDirectory;
     private readonly VhdxManager _vhdxManager;
+    private readonly IDiagnosticSink? _diagnosticSink;
 
-    public GpuDriverCacheManager(string cacheDirectory, VhdxManager vhdxManager)
+    public GpuDriverCacheManager(
+        string cacheDirectory,
+        VhdxManager vhdxManager,
+        IDiagnosticSink? diagnosticSink = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(cacheDirectory);
         ArgumentNullException.ThrowIfNull(vhdxManager);
 
         _cacheDirectory = Path.GetFullPath(cacheDirectory);
         _vhdxManager = vhdxManager;
+        _diagnosticSink = diagnosticSink;
     }
 
     public string CacheDirectory => _cacheDirectory;
@@ -320,6 +326,15 @@ public sealed partial class GpuDriverCacheManager
         string finalVhdxPath = GetCacheVhdxPath(_cacheDirectory, driverHash);
         if (IsCacheVhdxReady(finalVhdxPath))
         {
+            if (_diagnosticSink?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
+            {
+                _diagnosticSink.LogDebug(
+                    "GpuDriverCache",
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Reusing cached GPU driver VHDX hash={driverHash} packages={packageFolders.Count} copyToVm={copyToVmEntries.Count} payloadBytes={totalPayloadBytes}."));
+            }
+
             return new GpuDriverCacheArtifact(driverHash, finalVhdxPath, targetGpus);
         }
 
@@ -331,6 +346,12 @@ public sealed partial class GpuDriverCacheManager
                 return new GpuDriverCacheArtifact(driverHash, finalVhdxPath, targetGpus);
             }
 
+            _diagnosticSink?.LogInfo(
+                "GpuDriverCache",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Building GPU driver cache VHDX hash={driverHash} gpus={targetGpus.Count} packages={packageFolders.Count} copyToVm={copyToVmEntries.Count} payloadMb={totalPayloadBytes / (1024.0 * 1024.0):F1}."));
+
             Directory.CreateDirectory(_cacheDirectory);
             await BuildCacheVhdxCoreAsync(
                 driverHash,
@@ -340,6 +361,7 @@ public sealed partial class GpuDriverCacheManager
                 totalPayloadBytes,
                 cancellationToken).ConfigureAwait(false);
 
+            _diagnosticSink?.LogInfo("GpuDriverCache", $"Built GPU driver cache VHDX hash={driverHash} at '{finalVhdxPath}'.");
             return new GpuDriverCacheArtifact(driverHash, finalVhdxPath, targetGpus);
         }
         finally

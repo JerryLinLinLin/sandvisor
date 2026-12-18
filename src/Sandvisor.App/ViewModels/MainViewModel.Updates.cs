@@ -40,7 +40,8 @@ public sealed partial class MainViewModel
                 currentVersion: SettingsViewModel.ResolveCurrentVersionNumber(),
                 stagePackageAsync: StageUpdatePackageDirectAsync,
                 isServiceConnected: () => _backend.IsServiceConnected,
-                enableAutoScheduling: false);
+                enableAutoScheduling: false,
+                diagnosticSink: AppDiagnostics.Sink);
             _updateService = new LocalUpdateClientService(coordinator, ownsCoordinator: true);
             _ownsUpdateService = true;
         }

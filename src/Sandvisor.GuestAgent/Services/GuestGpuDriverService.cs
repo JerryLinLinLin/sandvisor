@@ -141,6 +141,46 @@ internal static partial class GuestGpuDriverService
         _ = NativeMethods.RemoveDirectoryW(mountPath);
     }
 
+    public static string BuildDiagnosticSummary()
+    {
+        try
+        {
+            string mountPath = GetHostDriverStoreMountPath();
+            uint attrs = NativeMethods.GetFileAttributesW(mountPath);
+            bool mountExists = attrs != InvalidFileAttributes;
+            bool isReparse = mountExists && (attrs & FileAttributeReparsePoint) != 0;
+
+            string stampPath = GetStampFilePath();
+            string stampSummary = "none";
+            if (File.Exists(stampPath))
+            {
+                try
+                {
+                    string rawStamp = File.ReadAllText(stampPath, Encoding.UTF8).Trim();
+                    int nl = rawStamp.IndexOfAny(['\r', '\n']);
+                    stampSummary = nl >= 0 ? rawStamp[..nl].Trim() : rawStamp;
+                    if (stampSummary.Length > 120)
+                    {
+                        stampSummary = stampSummary[..120];
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    stampSummary = $"unreadable ({ex.GetType().Name})";
+                }
+            }
+
+            (bool anyPresent, bool anyReady, uint problemDevInst, string detail) = ProbeVrdDevices();
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"HostDriverStoreExists={mountExists}, IsMountPoint={isReparse}, Stamp='{stampSummary}', VrdPresent={anyPresent}, VrdReady={anyReady}, ProblemDevInst={problemDevInst}, Detail='{detail}'");
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return $"Unavailable ({ex.GetType().Name}: {ex.Message})";
+        }
+    }
+
     public static async Task<GuestGpuVerificationResult> VerifyGpuReadyAsync(
         ILogger? logger,
         CancellationToken cancellationToken)

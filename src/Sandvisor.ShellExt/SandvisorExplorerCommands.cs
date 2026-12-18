@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.Marshalling;
 using System.Text;
@@ -174,10 +175,20 @@ public sealed partial class SandvisorSubCommand : IExplorerCommand, IObjectWithS
         IReadOnlyList<string> selectedPaths = LauncherHelper.ExtractSelectedPaths(psiItemArray, _site);
         if (selectedPaths.Count == 0)
         {
+            ShellExtFailureLog.RecordInvokeFailure(_appFlag, "No selected file paths resolved from IShellItemArray or site.", HResult.InvalidArg);
             return HResult.InvalidArg;
         }
 
-        return LauncherHelper.LaunchTarget(_appFlag, _cliArgumentsPrefix, selectedPaths);
+        int hr = LauncherHelper.LaunchTarget(_appFlag, _cliArgumentsPrefix, selectedPaths);
+        if (hr < 0)
+        {
+            ShellExtFailureLog.RecordInvokeFailure(
+                _appFlag,
+                string.Create(CultureInfo.InvariantCulture, $"LaunchTarget failed for {selectedPaths.Count} path(s)."),
+                hr);
+        }
+
+        return hr;
     }
 
     public int GetFlags(out EXPCMDFLAGS pFlags)
@@ -685,7 +696,13 @@ public static unsafe class LauncherHelper
         {
             string? workingDirectory = Path.GetDirectoryName(appPath);
             string commandLine = BuildBatchCommandLine(appPath, appFlag, selectedPaths);
-            return LaunchProcessSilent(appPath, commandLine, workingDirectory);
+            int hr = LaunchProcessSilent(appPath, commandLine, workingDirectory);
+            if (hr < 0)
+            {
+                ShellExtFailureLog.RecordInvokeFailure(appFlag, $"CreateProcessW failed for app '{appPath}'.", hr);
+            }
+
+            return hr;
         }
 
         return LaunchCli(cliFallbackPrefix, selectedPaths);
@@ -696,6 +713,7 @@ public static unsafe class LauncherHelper
         string? cliPath = ResolveCliPath();
         if (string.IsNullOrEmpty(cliPath) || !File.Exists(cliPath))
         {
+            ShellExtFailureLog.RecordInvokeFailure(commandPrefix, $"Neither Sandvisor.App.exe nor sandvisor-cli.exe found (cliPath='{cliPath ?? "null"}').", HResult.FileNotFound);
             return HResult.FileNotFound;
         }
 
@@ -841,6 +859,65 @@ internal sealed class SafeKernelHandle : SafeHandleZeroOrMinusOneIsInvalid
     protected override bool ReleaseHandle()
     {
         return Kernel32.CloseHandle(handle) != 0;
+    }
+}
+
+/// <summary>
+/// Minimal, standalone failure-only logger for <c>Sandvisor.ShellExt.dll</c>.
+/// Writes strictly on <c>Invoke</c> failure (never during right-click menu display)
+/// to <c>%LocalAppData%\Sandvisor\logs\shellext.log</c> with a 256 KB cap and reparse check.
+/// </summary>
+internal static class ShellExtFailureLog
+{
+    private const long MaxLogBytes = 256L * 1024;
+    private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    internal static void RecordInvokeFailure(string command, string detail, int hResult)
+    {
+        try
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrWhiteSpace(localAppData))
+            {
+                return;
+            }
+
+            string logsDir = Path.Combine(localAppData, "Sandvisor", "logs");
+            Directory.CreateDirectory(logsDir);
+            if ((File.GetAttributes(logsDir) & FileAttributes.ReparsePoint) != 0)
+            {
+                return;
+            }
+
+            string logPath = Path.Combine(logsDir, "shellext.log");
+            if (File.Exists(logPath) && (File.GetAttributes(logPath) & FileAttributes.ReparsePoint) != 0)
+            {
+                return;
+            }
+
+            string entry = string.Create(
+                CultureInfo.InvariantCulture,
+                $"{DateTimeOffset.UtcNow:yyyy-MM-ddTHH:mm:ss.fffZ} [ERR] [pid={Environment.ProcessId}] [Sandvisor.ShellExt] command='{command}' hr=0x{unchecked((uint)hResult):X8} | {detail}{Environment.NewLine}");
+            byte[] bytes = s_utf8NoBom.GetBytes(entry);
+
+            FileMode mode = File.Exists(logPath) && new FileInfo(logPath).Length + bytes.Length > MaxLogBytes
+                ? FileMode.Create
+                : FileMode.Append;
+
+            using var stream = new FileStream(
+                logPath,
+                mode,
+                FileAccess.Write,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 1024,
+                FileOptions.None);
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            // Never throw out of Explorer COM extension.
+        }
     }
 }
 

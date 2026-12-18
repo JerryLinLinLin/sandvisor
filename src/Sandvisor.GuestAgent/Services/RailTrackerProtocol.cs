@@ -11,6 +11,7 @@ internal static class RailTrackerActions
     public const string Update = "update";
     public const string AttachPid = "attach-pid";
     public const string Exited = "exited";
+    public const string Diagnostic = "diagnostic";
 }
 
 internal sealed record RailTrackerMessage(
@@ -20,7 +21,9 @@ internal sealed record RailTrackerMessage(
     int ActiveProcessCount = 0,
     int GracePeriodSeconds = 30,
     string? TargetPath = null,
-    bool TerminateOrphanedElevated = false);
+    bool TerminateOrphanedElevated = false,
+    string? DiagnosticLevel = null,
+    string? DiagnosticMessage = null);
 
 internal sealed record RailTrackerAck(
     bool Success,

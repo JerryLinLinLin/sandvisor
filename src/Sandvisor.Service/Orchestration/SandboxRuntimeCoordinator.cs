@@ -14,6 +14,7 @@ using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
+using Sandvisor.Service.Diagnostics;
 using Sandvisor.Service.Networking;
 
 namespace Sandvisor.Service.Orchestration;
@@ -45,7 +46,8 @@ internal sealed partial class SandboxRuntimeCoordinator
     private const string DefaultExplorerWorkingDirectory = @"C:\Users";
     private const string VpnNotConfiguredWarningKey = "ServiceWarn.VpnNotConfiguredBlocked";
     private const string VpnUnavailableWarningKey = "ServiceWarn.VpnUnavailableBlocked";
-    private const int MaxRetainedGuestLogFiles = 8;
+    private const int MaxRetainedGuestLogFiles = 16;
+    private const int MaxRetainedGuestLogsPerSandbox = 2;
 
     private static readonly TimeSpan s_guestBootReadyTimeout = TimeSpan.FromSeconds(120);
     private static readonly TimeSpan s_processPollInterval = TimeSpan.FromMilliseconds(1500);
@@ -112,7 +114,10 @@ internal sealed partial class SandboxRuntimeCoordinator
         _hcsComputeManager = hcsComputeManager;
         _hcnNetworkManager = hcnNetworkManager;
         _vhdxManager = vhdxManager;
-        _gpuDriverCacheManager = new GpuDriverCacheManager(configStore.CacheDirectory, vhdxManager);
+        _gpuDriverCacheManager = new GpuDriverCacheManager(
+            configStore.CacheDirectory,
+            vhdxManager,
+            new LoggerDiagnosticSinkAdapter(logger));
         _warmStandbyPool = warmStandbyPool;
         _guestControlClient = guestControlClient;
         _logger = logger;
@@ -260,7 +265,8 @@ internal sealed partial class SandboxRuntimeCoordinator
 
         string logsDir = DiagnosticLogPaths.GetServiceLogsDirectory(_configStore.DataRootPath);
         string safeToken = DiagnosticLogPaths.SanitizeFileToken(sandboxId, "sandbox");
-        string targetPath = Path.Combine(logsDir, $"guest-{safeToken}.log");
+        string stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture);
+        string targetPath = Path.Combine(logsDir, $"guest-{safeToken}-{stamp}.log");
 
         var content = new StringBuilder(diagnosticsLog.Length + 256);
         content.AppendLine(string.Create(
@@ -273,6 +279,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             Directory.CreateDirectory(logsDir);
             await File.WriteAllTextAsync(targetPath, content.ToString(), s_utf8NoBom, cancellationToken)
                 .ConfigureAwait(false);
+            PruneExactGuestSandboxLogs(logsDir, safeToken, MaxRetainedGuestLogsPerSandbox);
             RollingDiagnosticLogger.PrunePrefixFiles(logsDir, "guest", MaxRetainedGuestLogFiles);
             LogGuestDiagnosticsPersisted(_logger, sandboxId, reason, targetPath, content.Length);
         }
@@ -280,6 +287,93 @@ internal sealed partial class SandboxRuntimeCoordinator
         {
             LogGuestDiagnosticsPersistFailed(_logger, sandboxId, targetPath, ex);
         }
+    }
+
+    internal static void PruneExactGuestSandboxLogs(string logsDir, string safeToken, int maxFilesToKeep)
+    {
+        if (string.IsNullOrWhiteSpace(logsDir)
+            || string.IsNullOrWhiteSpace(safeToken)
+            || maxFilesToKeep <= 0
+            || !Directory.Exists(logsDir))
+        {
+            return;
+        }
+
+        string exactPrefix = $"guest-{safeToken}-";
+        try
+        {
+            string[] files = Directory.GetFiles(logsDir, $"{exactPrefix}*.log", SearchOption.TopDirectoryOnly);
+            var matched = new List<(string Path, DateTime LastWriteUtc)>(files.Length);
+            for (int i = 0; i < files.Length; i++)
+            {
+                string fileName = Path.GetFileName(files[i]);
+                if (!IsExactTimestampedGuestLogFileName(fileName, exactPrefix))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    matched.Add((files[i], File.GetLastWriteTimeUtc(files[i])));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+
+            if (matched.Count <= maxFilesToKeep)
+            {
+                return;
+            }
+
+            matched.Sort(static (left, right) => right.LastWriteUtc.CompareTo(left.LastWriteUtc));
+            for (int i = maxFilesToKeep; i < matched.Count; i++)
+            {
+                try
+                {
+                    File.Delete(matched[i].Path);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static bool IsExactTimestampedGuestLogFileName(string fileName, string exactPrefix)
+    {
+        // Format: guest-<safeToken>-yyyyMMdd-HHmmss-fff.log (timestamp suffix is 19 chars + ".log" = 23 chars).
+        const int TimestampLength = 19;
+        const string Extension = ".log";
+        if (fileName.Length != exactPrefix.Length + TimestampLength + Extension.Length
+            || !fileName.StartsWith(exactPrefix, StringComparison.OrdinalIgnoreCase)
+            || !fileName.EndsWith(Extension, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> stamp = fileName.AsSpan(exactPrefix.Length, TimestampLength);
+        return stamp[8] == '-'
+            && stamp[15] == '-'
+            && IsAllAsciiDigits(stamp[..8])
+            && IsAllAsciiDigits(stamp.Slice(9, 6))
+            && IsAllAsciiDigits(stamp.Slice(16, 3));
+    }
+
+    private static bool IsAllAsciiDigits(ReadOnlySpan<char> span)
+    {
+        for (int i = 0; i < span.Length; i++)
+        {
+            if (!char.IsAsciiDigit(span[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool ContainsWarningOrErrorTag(string diagnosticsLog)
@@ -2723,7 +2817,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 vmGuid,
                 SandvisorConstants.RdpTunnelServiceId,
                 allowedProcessIds: allowedPids,
-                authorizedUserSid: caller.Sid);
+                authorizedUserSid: caller.Sid,
+                diagnosticSink: new LoggerDiagnosticSinkAdapter(_logger));
             _ = rdpTunnel.Start();
 
             if (!fromStandby || !standbyVm!.GuestAgentReady)
@@ -3567,10 +3662,10 @@ internal sealed partial class SandboxRuntimeCoordinator
                 // Template maintenance runs a full desktop RDP session (not RAIL process tracking).
                 // Stay alive until the maintenance VM actually exits so guest-initiated shutdown
                 // automatically re-seals the template and replenishes warm standby.
-                _ = await vmExitTask.ConfigureAwait(false);
+                string? exitEventData = await vmExitTask.ConfigureAwait(false);
                 if (!watcherToken.IsCancellationRequested)
                 {
-                    LogVmExitedExternally(_logger, session.SandboxId, session.ComputeSystemId);
+                    RecordExternalVmExit(session, exitEventData);
                     await CleanupExitedSessionAsync(session, watcherToken).ConfigureAwait(false);
                 }
 
@@ -3588,8 +3683,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 {
                     if (!watcherToken.IsCancellationRequested)
                     {
-                        _ = await vmExitTask.ConfigureAwait(false);
-                        LogVmExitedExternally(_logger, session.SandboxId, session.ComputeSystemId);
+                        string? exitEventData = await vmExitTask.ConfigureAwait(false);
+                        RecordExternalVmExit(session, exitEventData);
                         await CleanupExitedSessionAsync(session, watcherToken).ConfigureAwait(false);
                     }
 
@@ -5245,11 +5340,47 @@ internal sealed partial class SandboxRuntimeCoordinator
         Message = "Guest process tree exited in sandbox {SandboxId} (mode={LifecycleMode}); initiating automatic teardown.")]
     private static partial void LogProcessTreeExited(ILogger logger, string sandboxId, LifecycleMode lifecycleMode);
 
+    private void RecordExternalVmExit(ActiveSandboxSession session, string? exitEventData)
+    {
+        string summary = string.IsNullOrWhiteSpace(exitEventData)
+            ? "none"
+            : DiagnosticExceptionFormatter.TruncateSingleLine(exitEventData, 1024);
+
+        bool looksAbnormal = !string.IsNullOrWhiteSpace(exitEventData)
+            && (exitEventData.Contains("Error", StringComparison.OrdinalIgnoreCase)
+                || exitEventData.Contains("Crash", StringComparison.OrdinalIgnoreCase)
+                || exitEventData.Contains("Fault", StringComparison.OrdinalIgnoreCase)
+                || exitEventData.Contains("Unexpected", StringComparison.OrdinalIgnoreCase));
+
+        if (looksAbnormal)
+        {
+            LogVmExitedExternallyAbnormal(_logger, session.SandboxId, session.ComputeSystemId, summary);
+        }
+        else
+        {
+            LogVmExitedExternally(_logger, session.SandboxId, session.ComputeSystemId, summary);
+        }
+    }
+
     [LoggerMessage(
         EventId = 2011,
         Level = LogLevel.Information,
-        Message = "Sandbox {SandboxId} VM {ComputeSystemId} exited externally; cleaning up resources.")]
-    private static partial void LogVmExitedExternally(ILogger logger, string sandboxId, string computeSystemId);
+        Message = "Sandbox {SandboxId} VM {ComputeSystemId} exited externally (exitData={ExitData}); cleaning up resources.")]
+    private static partial void LogVmExitedExternally(
+        ILogger logger,
+        string sandboxId,
+        string computeSystemId,
+        string exitData);
+
+    [LoggerMessage(
+        EventId = 2049,
+        Level = LogLevel.Warning,
+        Message = "Sandbox {SandboxId} VM {ComputeSystemId} exited externally with abnormal HCS payload (exitData={ExitData}); cleaning up resources.")]
+    private static partial void LogVmExitedExternallyAbnormal(
+        ILogger logger,
+        string sandboxId,
+        string computeSystemId,
+        string exitData);
 
     [LoggerMessage(
         EventId = 2012,

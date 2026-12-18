@@ -1,50 +1,170 @@
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Text;
 using Sandvisor.Core.Diagnostics;
 
 namespace Sandvisor.App.Services;
 
 /// <summary>
-/// Process-wide diagnostic logger coordinator for the interactive <c>Sandvisor.App</c> UI process.
-/// Persists to <c>%LocalAppData%\Sandvisor\logs\app.log</c> using <see cref="RollingDiagnosticLogger"/>
-/// without polluting the user-facing Activity timeline.
+/// Zero-allocation interpolated string handler for <see cref="AppDiagnostics.Debug(string, ref AppDebugInterpolatedStringHandler)"/>.
+/// Short-circuits immediately when Debug mode is off so disabled hot-path debug calls
+/// (such as IPC polling) perform zero string formatting and zero heap allocations.
+/// </summary>
+[InterpolatedStringHandler]
+public ref struct AppDebugInterpolatedStringHandler
+{
+    private StringBuilder? _builder;
+
+    public AppDebugInterpolatedStringHandler(
+        int literalLength,
+        int formattedCount,
+        out bool shouldAppend)
+    {
+        if (!AppDiagnostics.IsDebugEnabled)
+        {
+            _builder = null;
+            shouldAppend = false;
+            return;
+        }
+
+        _builder = new StringBuilder(literalLength + (formattedCount * 16));
+        shouldAppend = true;
+    }
+
+    public readonly bool IsEnabled => _builder is not null;
+
+    public void AppendLiteral(string value)
+    {
+        _builder?.Append(value);
+    }
+
+    public void AppendFormatted<T>(T value)
+    {
+        if (_builder is null || value is null)
+        {
+            return;
+        }
+
+        if (value is IFormattable formattable)
+        {
+            _builder.Append(formattable.ToString(null, CultureInfo.InvariantCulture));
+        }
+        else
+        {
+            _builder.Append(value.ToString());
+        }
+    }
+
+    public void AppendFormatted<T>(T value, string? format)
+    {
+        if (_builder is null || value is null)
+        {
+            return;
+        }
+
+        if (value is IFormattable formattable)
+        {
+            _builder.Append(formattable.ToString(format, CultureInfo.InvariantCulture));
+        }
+        else
+        {
+            _builder.Append(value.ToString());
+        }
+    }
+
+    public void AppendFormatted(string? value)
+    {
+        if (_builder is not null && value is not null)
+        {
+            _builder.Append(value);
+        }
+    }
+
+    public void AppendFormatted(ReadOnlySpan<char> value)
+    {
+        _builder?.Append(value);
+    }
+
+    public readonly string ToStringAndClear()
+    {
+        return _builder?.ToString() ?? string.Empty;
+    }
+}
+
+/// <summary>
+/// Process-wide diagnostic logger coordinator for <c>Sandvisor.App</c> processes
+/// (pure BCL + <c>Sandvisor.Core</c>; intentionally references zero Avalonia types so
+/// the thin Win32 tray host stays free of Avalonia/Skia/ANGLE assemblies).
+/// Persists to <c>%LocalAppData%\Sandvisor\logs\&lt;prefix&gt;.log</c> (<c>tray.log</c> or <c>ui.log</c>).
 /// </summary>
 public static class AppDiagnostics
 {
-    private const string LogPrefix = "app";
+    private sealed class AppDiagnosticsSinkAdapter : IDiagnosticSink
+    {
+        public bool IsEnabled(DiagnosticLogSeverity severity)
+        {
+            RollingDiagnosticLogger? logger = Volatile.Read(ref s_logger);
+            return logger is not null && logger.IsEnabled(severity);
+        }
+
+        public void Write(
+            DiagnosticLogSeverity severity,
+            string category,
+            string message,
+            Exception? exception = null)
+        {
+            Volatile.Read(ref s_logger)?.Write(severity, category, message, exception);
+        }
+    }
+
+    private const string DefaultLogPrefix = "app";
 
     private static readonly Lock s_sync = new();
     private static RollingDiagnosticLogger? s_logger;
     private static bool s_debugEnabled;
     private static bool s_handlersAttached;
 
+    public static IDiagnosticSink Sink { get; } = new AppDiagnosticsSinkAdapter();
+
     public static bool IsDebugEnabled
     {
         get
         {
-            lock (s_sync)
-            {
-                return s_logger?.IsDebugEnabled ?? s_debugEnabled;
-            }
+            RollingDiagnosticLogger? logger = Volatile.Read(ref s_logger);
+            return logger is not null ? logger.IsDebugEnabled : Volatile.Read(ref s_debugEnabled);
         }
     }
 
-    public static void Initialize(bool debugEnabled = false)
+    public static void Initialize(bool debugEnabled = false, string filePrefix = DefaultLogPrefix)
     {
+        string normalizedPrefix = string.IsNullOrWhiteSpace(filePrefix)
+            ? DefaultLogPrefix
+            : DiagnosticLogPaths.SanitizeFileToken(filePrefix, DefaultLogPrefix);
+
         lock (s_sync)
         {
             if (debugEnabled)
             {
-                s_debugEnabled = true;
+                Volatile.Write(ref s_debugEnabled, true);
             }
 
-            if (s_logger is not null)
+            RollingDiagnosticLogger? existing = Volatile.Read(ref s_logger);
+            if (existing is not null)
             {
-                s_logger.SetDebugEnabled(s_debugEnabled);
+                existing.SetDebugEnabled(Volatile.Read(ref s_debugEnabled));
                 return;
             }
 
             string logsDirectory = DiagnosticLogPaths.GetUserLogsDirectory();
-            RollingDiagnosticLogger.PrunePrefixFiles(logsDirectory, LogPrefix, RollingDiagnosticLogger.DefaultMaxRetainedFiles);
-            s_logger = new RollingDiagnosticLogger(logsDirectory, LogPrefix, s_debugEnabled);
+            RollingDiagnosticLogger.PrunePrefixFiles(
+                logsDirectory,
+                normalizedPrefix,
+                RollingDiagnosticLogger.DefaultMaxRetainedFiles);
+            var created = new RollingDiagnosticLogger(
+                logsDirectory,
+                normalizedPrefix,
+                Volatile.Read(ref s_debugEnabled));
+            Volatile.Write(ref s_logger, created);
         }
     }
 
@@ -54,9 +174,9 @@ public static class AppDiagnostics
         bool changed;
         lock (s_sync)
         {
-            changed = s_debugEnabled != enabled;
-            s_debugEnabled = enabled;
-            logger = s_logger;
+            changed = Volatile.Read(ref s_debugEnabled) != enabled;
+            Volatile.Write(ref s_debugEnabled, enabled);
+            logger = Volatile.Read(ref s_logger);
             logger?.SetDebugEnabled(enabled);
         }
 
@@ -83,27 +203,45 @@ public static class AppDiagnostics
 
     public static void Debug(string category, string message)
     {
-        GetLogger()?.Debug(category, message);
+        if (!IsDebugEnabled)
+        {
+            return;
+        }
+
+        Volatile.Read(ref s_logger)?.Debug(category, message);
+    }
+
+    public static void Debug(string category, ref AppDebugInterpolatedStringHandler message)
+    {
+        if (message.IsEnabled)
+        {
+            Volatile.Read(ref s_logger)?.Debug(category, message.ToStringAndClear());
+        }
     }
 
     public static void Info(string category, string message)
     {
-        GetLogger()?.Info(category, message);
+        Volatile.Read(ref s_logger)?.Info(category, message);
     }
 
     public static void Warning(string category, string message, Exception? exception = null)
     {
-        GetLogger()?.Warning(category, message, exception);
+        Volatile.Read(ref s_logger)?.Warning(category, message, exception);
     }
 
     public static void Error(string category, string message, Exception? exception = null)
     {
-        GetLogger()?.Error(category, message, exception);
+        Volatile.Read(ref s_logger)?.Error(category, message, exception);
     }
 
     public static void Critical(string category, string message, Exception? exception = null)
     {
-        GetLogger()?.Critical(category, message, exception);
+        Volatile.Read(ref s_logger)?.Critical(category, message, exception);
+    }
+
+    public static void Flush()
+    {
+        Volatile.Read(ref s_logger)?.Flush();
     }
 
     public static void Shutdown()
@@ -118,25 +256,17 @@ public static class AppDiagnostics
                 s_handlersAttached = false;
             }
 
-            loggerToDispose = s_logger;
-            s_logger = null;
+            loggerToDispose = Volatile.Read(ref s_logger);
+            Volatile.Write(ref s_logger, null);
         }
 
-        loggerToDispose?.Info("Shutdown", "Sandvisor.App shutting down.");
+        loggerToDispose?.Info("Shutdown", "Sandvisor.App process shutting down.");
         loggerToDispose?.Dispose();
-    }
-
-    private static RollingDiagnosticLogger? GetLogger()
-    {
-        lock (s_sync)
-        {
-            return s_logger;
-        }
     }
 
     private static void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
     {
-        RollingDiagnosticLogger? logger = GetLogger();
+        RollingDiagnosticLogger? logger = Volatile.Read(ref s_logger);
         if (logger is null)
         {
             return;
@@ -155,10 +285,12 @@ public static class AppDiagnostics
         {
             logger.Error("UnhandledException", message, ex);
         }
+
+        logger.Flush();
     }
 
     private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
     {
-        GetLogger()?.Error("TaskScheduler", "Unobserved task exception.", e.Exception);
+        Volatile.Read(ref s_logger)?.Error("TaskScheduler", "Unobserved task exception.", e.Exception);
     }
 }

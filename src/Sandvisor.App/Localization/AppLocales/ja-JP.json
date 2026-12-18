@@ -442,6 +442,8 @@
   "Settings.ExportDiagnosticsButton": "診断をエクスポート",
   "Settings.ExportDiagnosticsTitle": "診断バンドルをエクスポートしました",
   "Settings.ExportDiagnosticsSuccessFormat": "{0} に保存しました",
+  "Settings.ExportDiagnosticsOfflineTitle": "クライアント診断をエクスポートしました",
+  "Settings.ExportDiagnosticsOfflineSuccessFormat": "サービスログを取得できなかったため、クライアント診断を {0} に保存しました",
   "Settings.SectionAbout": "バージョン情報",
   "Settings.AboutDescription": "ハードウェア仮想化 Windows デスクトップサンドボックス",
   "Nav.Inspector": "インスペクター",
