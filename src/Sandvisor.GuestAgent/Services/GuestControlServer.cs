@@ -144,6 +144,7 @@ public sealed class GuestControlServer : IAsyncDisposable
     private readonly Action? _customStop;
     private readonly string? _railTrackerPipeName;
     private readonly bool _applyGuestSessionHardening;
+    private readonly bool _launchProcessesWithoutWindow;
     private readonly GuestDiagnosticRingBuffer? _diagnosticRingBuffer;
     private readonly ILogger<GuestControlServer>? _logger;
     private readonly string _agentInstanceId;
@@ -188,7 +189,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
         GuestVpnTunnelService? vpnTunnelService = null,
         bool ownsVpnTunnelService = true,
-        string? agentInstanceId = null)
+        string? agentInstanceId = null,
+        bool launchProcessesWithoutWindow = false)
     {
         _mountManager = mountManager ?? new Plan9MountManager();
         _ownsMountManager = mountManager is null || ownsMountManager;
@@ -200,6 +202,7 @@ public sealed class GuestControlServer : IAsyncDisposable
         _scheduleServiceRestartAction = scheduleServiceRestartAction ?? ScheduleDetachedServiceRestart;
         _logger = logger;
         _applyGuestSessionHardening = applyGuestSessionHardening;
+        _launchProcessesWithoutWindow = launchProcessesWithoutWindow;
         _diagnosticRingBuffer = diagnosticRingBuffer;
         _agentInstanceId = string.IsNullOrWhiteSpace(agentInstanceId)
             ? Guid.NewGuid().ToString("N")
@@ -223,7 +226,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
         GuestVpnTunnelService? vpnTunnelService = null,
         bool ownsVpnTunnelService = true,
-        string? agentInstanceId = null)
+        string? agentInstanceId = null,
+        bool launchProcessesWithoutWindow = false)
         : this(
             mountManager,
             ownsMountManager,
@@ -237,7 +241,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             diagnosticRingBuffer: diagnosticRingBuffer,
             vpnTunnelService: vpnTunnelService,
             ownsVpnTunnelService: ownsVpnTunnelService,
-            agentInstanceId: agentInstanceId)
+            agentInstanceId: agentInstanceId,
+            launchProcessesWithoutWindow: launchProcessesWithoutWindow)
     {
         ArgumentNullException.ThrowIfNull(tcpListener);
         _tcpListener = tcpListener;
@@ -258,7 +263,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
         GuestVpnTunnelService? vpnTunnelService = null,
         bool ownsVpnTunnelService = true,
-        string? agentInstanceId = null)
+        string? agentInstanceId = null,
+        bool launchProcessesWithoutWindow = false)
         : this(
             mountManager,
             ownsMountManager,
@@ -272,7 +278,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             diagnosticRingBuffer: diagnosticRingBuffer,
             vpnTunnelService: vpnTunnelService,
             ownsVpnTunnelService: ownsVpnTunnelService,
-            agentInstanceId: agentInstanceId)
+            agentInstanceId: agentInstanceId,
+            launchProcessesWithoutWindow: launchProcessesWithoutWindow)
     {
         ArgumentNullException.ThrowIfNull(acceptClientStreamAsync);
         _customAcceptAsync = acceptClientStreamAsync;
@@ -315,7 +322,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
         GuestVpnTunnelService? vpnTunnelService = null,
         bool ownsVpnTunnelService = true,
-        string? agentInstanceId = null)
+        string? agentInstanceId = null,
+        bool launchProcessesWithoutWindow = false)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(listenPort);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(listenPort, ushort.MaxValue);
@@ -335,7 +343,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             diagnosticRingBuffer: diagnosticRingBuffer,
             vpnTunnelService: vpnTunnelService,
             ownsVpnTunnelService: ownsVpnTunnelService,
-            agentInstanceId: agentInstanceId);
+            agentInstanceId: agentInstanceId,
+            launchProcessesWithoutWindow: launchProcessesWithoutWindow);
     }
 
     internal static void ApplyGuestSessionHardeningBestEffort(ILogger? logger = null)
@@ -1254,7 +1263,8 @@ public sealed class GuestControlServer : IAsyncDisposable
                     request.WorkingDirectory,
                     request.Arguments,
                     forceSeparateExplorer: false,
-                    onProcessCreatedSuspended: onCreatedSuspended);
+                    onProcessCreatedSuspended: onCreatedSuspended,
+                    createNoWindow: _launchProcessesWithoutWindow);
                 launchedPid = launch.ProcessId;
 
                 if (launchedPid > 0 && launchedPid != Environment.ProcessId)
