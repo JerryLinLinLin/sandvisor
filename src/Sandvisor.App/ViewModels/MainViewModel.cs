@@ -499,6 +499,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     // ---------- Unified Live Sidebar Status Block (Positioned Above Settings) ----------
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasWarmStandbyFailure))]
     [NotifyPropertyChangedFor(nameof(IsSidebarStatusBusy))]
     [NotifyPropertyChangedFor(nameof(HasSidebarJumpTarget))]
     [NotifyPropertyChangedFor(nameof(HasNoSidebarJumpTarget))]
@@ -507,6 +508,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsStandbyDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsStandbyDotOff))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconOnly))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusUpdateReadyIcon))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotBlue))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotOff))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusBusyPill))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusWarnPill))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusOfflinePill))]
@@ -525,6 +530,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public partial WarmStandbyStatus WarmStandbyStatus { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasWarmStandbyFailure))]
     [NotifyPropertyChangedFor(nameof(IsSidebarStatusBusy))]
     [NotifyPropertyChangedFor(nameof(HasSidebarJumpTarget))]
     [NotifyPropertyChangedFor(nameof(HasNoSidebarJumpTarget))]
@@ -533,6 +539,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsStandbyDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsStandbyDotOff))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconOnly))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusUpdateReadyIcon))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotBlue))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotOff))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusBusyPill))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusWarnPill))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusOfflinePill))]
@@ -606,14 +616,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         HasAllBaseImagesOutdated || (HasAllTemplatesOutdated && !Library.IsTemplateBuilding);
 
     public bool ShowHomeOverlayNoBaseImageIcon =>
-        _lastState is not null && !HasBaseImageInstalled && !HasAllBaseImagesOutdated;
+        _lastState is not null && !HasBaseImageInstalled && !HasAllBaseImagesOutdated && !Library.IsBuilding;
 
     public bool ShowHomeOverlayBuildingIcon =>
         _lastState is not null
-        && HasBaseImageInstalled
         && !HasAllBaseImagesOutdated
-        && !HasAnyCompatibleSealedTemplate
-        && Library.IsTemplateBuilding;
+        && ((!HasBaseImageInstalled && Library.IsBuilding)
+            || (HasBaseImageInstalled && !HasAnyCompatibleSealedTemplate && Library.IsTemplateBuilding));
 
     public bool ShowHomeOverlayNoTemplateIcon =>
         _lastState is not null
@@ -625,33 +634,39 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public string HomeOutdatedOverlayTitle => HasAllBaseImagesOutdated
         ? Loc.Instance.HomeOutdatedOverlayTitle
-        : (_lastState is not null && !HasBaseImageInstalled)
-            ? Loc.Instance.HomeNoBaseImageOverlayTitle
-            : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
-                ? Loc.Instance.HomeBuildingTemplateOverlayTitle
-                : HasAllTemplatesOutdated
-                    ? Loc.Instance.HomeOutdatedTemplatesOverlayTitle
-                    : Loc.Instance.HomeNoTemplateOverlayTitle;
+        : (_lastState is not null && !HasBaseImageInstalled && Library.IsBuilding)
+            ? Loc.Instance.HomeBuildingBaseImageOverlayTitle
+            : (_lastState is not null && !HasBaseImageInstalled)
+                ? Loc.Instance.HomeNoBaseImageOverlayTitle
+                : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
+                    ? Loc.Instance.HomeBuildingTemplateOverlayTitle
+                    : HasAllTemplatesOutdated
+                        ? Loc.Instance.HomeOutdatedTemplatesOverlayTitle
+                        : Loc.Instance.HomeNoTemplateOverlayTitle;
 
     public string HomeOutdatedOverlaySubtitle => HasAllBaseImagesOutdated
         ? Loc.Instance.HomeOutdatedOverlayDesc
-        : (_lastState is not null && !HasBaseImageInstalled)
-            ? Loc.Instance.HomeNoBaseImageOverlayDesc
-            : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
-                ? Loc.Instance.HomeBuildingTemplateOverlayDesc
-                : HasAllTemplatesOutdated
-                    ? Loc.Instance.HomeOutdatedTemplatesOverlayDesc
-                    : Loc.Instance.HomeNoTemplateOverlayDesc;
+        : (_lastState is not null && !HasBaseImageInstalled && Library.IsBuilding)
+            ? Loc.Instance.HomeBuildingBaseImageOverlayDesc
+            : (_lastState is not null && !HasBaseImageInstalled)
+                ? Loc.Instance.HomeNoBaseImageOverlayDesc
+                : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
+                    ? Loc.Instance.HomeBuildingTemplateOverlayDesc
+                    : HasAllTemplatesOutdated
+                        ? Loc.Instance.HomeOutdatedTemplatesOverlayDesc
+                        : Loc.Instance.HomeNoTemplateOverlayDesc;
 
     public string HomeOutdatedOverlayActionText => HasAllBaseImagesOutdated
         ? Loc.Instance.HomeOutdatedOverlayAction
-        : (_lastState is not null && !HasBaseImageInstalled)
-            ? Loc.Instance.HomeNoBaseImageOverlayAction
-            : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
-                ? Loc.Instance.HomeBuildingTemplateOverlayAction
-                : HasAllTemplatesOutdated
-                    ? Loc.Instance.HomeOutdatedTemplatesOverlayAction
-                    : Loc.Instance.HomeNoTemplateOverlayAction;
+        : (_lastState is not null && !HasBaseImageInstalled && Library.IsBuilding)
+            ? Loc.Instance.HomeBuildingBaseImageOverlayAction
+            : (_lastState is not null && !HasBaseImageInstalled)
+                ? Loc.Instance.HomeNoBaseImageOverlayAction
+                : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
+                    ? Loc.Instance.HomeBuildingTemplateOverlayAction
+                    : HasAllTemplatesOutdated
+                        ? Loc.Instance.HomeOutdatedTemplatesOverlayAction
+                        : Loc.Instance.HomeNoTemplateOverlayAction;
 
     public bool HasSidebarJumpTarget => TryResolveActiveOperation(out _, out _, out _)
         || (IsServiceConnected
@@ -707,6 +722,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         return false;
     }
 
+    public bool HasWarmStandbyFailure =>
+        IsServiceConnected
+        && HasAnyCompatibleBaseImage
+        && HasAnyCompatibleSealedTemplate
+        && !HasAllTemplatesOutdated
+        && WarmStandbyStatus is { Enabled: true, Ready: false, IsPreparing: false }
+        && !string.IsNullOrWhiteSpace(WarmStandbyStatus.LastError);
+
     public bool IsSidebarStatusBusy
     {
         get
@@ -720,7 +743,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 && HasAnyCompatibleBaseImage
                 && HasAnyCompatibleSealedTemplate
                 && !HasAllTemplatesOutdated
-                && WarmStandbyStatus is { Enabled: true, Ready: false };
+                && WarmStandbyStatus is { Enabled: true, Ready: false, IsPreparing: true };
         }
     }
 
@@ -728,11 +751,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public bool IsStandbyDotWarn => !IsSidebarStatusBusy
         && IsServiceConnected
-        && _lastState is not null
-        && (!HasBaseImageInstalled
-            || HasAllBaseImagesOutdated
-            || HasAllTemplatesOutdated
-            || !HasAnyCompatibleSealedTemplate);
+        && ((_lastState is not null
+                && (!HasBaseImageInstalled
+                    || HasAllBaseImagesOutdated
+                    || HasAllTemplatesOutdated
+                    || !HasAnyCompatibleSealedTemplate))
+            || HasWarmStandbyFailure);
 
     public bool IsStandbyDotOn => !IsSidebarStatusBusy && !IsStandbyDotWarn && IsServiceConnected && WarmStandbyStatus is { Enabled: true, Ready: true };
 
@@ -777,7 +801,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return Loc.Instance.StatusPopoverPaused;
             }
 
-            return WarmStandbyStatus.Ready ? Loc.Instance.StatusPopoverReady : Loc.Instance.StandbyPreparing;
+            if (WarmStandbyStatus.Ready)
+            {
+                return Loc.Instance.StatusPopoverReady;
+            }
+
+            if (WarmStandbyStatus.IsPreparing)
+            {
+                return Loc.Instance.StandbyPreparing;
+            }
+
+            return !string.IsNullOrWhiteSpace(WarmStandbyStatus.LastError)
+                ? Loc.Instance.StandbyFailedShort
+                : Loc.Instance.StandbyStandingBy;
         }
     }
 
@@ -867,7 +903,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return Loc.Instance.StandbyDisabled;
             }
 
-            return WarmStandbyStatus.Ready ? Loc.Instance.StandbyReady : Loc.Instance.StandbyPreparing;
+            if (WarmStandbyStatus.Ready)
+            {
+                return Loc.Instance.StandbyReady;
+            }
+
+            if (WarmStandbyStatus.IsPreparing)
+            {
+                return Loc.Instance.StandbyPreparing;
+            }
+
+            return !string.IsNullOrWhiteSpace(WarmStandbyStatus.LastError)
+                ? Loc.Instance.StandbyFailed
+                : Loc.Instance.StandbyStandingBy;
         }
     }
 
@@ -920,12 +968,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return Loc.Instance.HomeNoTemplateOverlayDesc;
             }
 
+            if (HasWarmStandbyFailure)
+            {
+                return Loc.Instance.StandbyFailedTooltip;
+            }
+
             int runningCount = CountRunningUserSandboxes();
             string baseTooltip = !WarmStandbyStatus.Enabled
                 ? Loc.Instance.StandbyDisabledTooltip
                 : WarmStandbyStatus.Ready
                     ? Loc.Instance.StandbyReadyTooltip
-                    : Loc.Instance.StandbyWarmingTooltip;
+                    : WarmStandbyStatus.IsPreparing
+                        ? Loc.Instance.StandbyWarmingTooltip
+                        : Loc.Instance.StandbyIdleTooltip;
 
             return runningCount > 0
                 ? $"{baseTooltip} ({Loc.FormatApp("Standby.RunningCountFormat", runningCount)})"
@@ -1047,6 +1102,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (value)
         {
             IsStatusPopoverOpen = false;
+        }
+        else
+        {
+            Onboarding.CancelBackgroundPolling();
         }
     }
 
@@ -1227,11 +1286,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     state.Settings.ModernContextMenuInstalled);
             }
 
+            bool needsOnboardingBaseImage = state.BaseImages.Count == 0;
+            bool needsOnboardingTemplate = HasAnyCompatibleBaseImage
+                && !HasAnyCompatibleSealedTemplate
+                && !HasAllTemplatesOutdated;
+
             if (!IsOnboardingActive
                 && IsServiceConnected
-                && state.BaseImages.Count == 0
                 && !state.Settings.OnboardingCompleted
-                && !_onboardingDismissedThisSession)
+                && !_onboardingDismissedThisSession
+                && (needsOnboardingBaseImage || needsOnboardingTemplate))
             {
                 IsOnboardingActive = true;
             }
@@ -3239,9 +3303,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task CompleteOnboardingAsync(bool skipped)
+    private async Task CompleteOnboardingAsync(bool skipped, NavigationSection targetSection)
     {
-        _onboardingDismissedThisSession = true;
         await Settings.WaitForPendingSaveAsync();
 
         SandvisorGlobalSettings currentSettings = _lastState?.Settings
@@ -3264,8 +3327,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
         }
 
+        _onboardingDismissedThisSession = true;
         IsOnboardingActive = false;
-        CurrentSection = NavigationSection.Home;
+        CurrentSection = targetSection;
         _isApplyingHomeSettingsFromState = true;
         try
         {
@@ -4387,6 +4451,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HomeOutdatedOverlayTitle));
         OnPropertyChanged(nameof(HomeOutdatedOverlaySubtitle));
         OnPropertyChanged(nameof(HomeOutdatedOverlayActionText));
+        OnPropertyChanged(nameof(HasWarmStandbyFailure));
         OnPropertyChanged(nameof(IsSidebarStatusBusy));
         OnPropertyChanged(nameof(HasSidebarJumpTarget));
         OnPropertyChanged(nameof(HasNoSidebarJumpTarget));

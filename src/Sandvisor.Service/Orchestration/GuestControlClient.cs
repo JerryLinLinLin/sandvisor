@@ -9,6 +9,7 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Service.Diagnostics;
 using Sandvisor.Core.Storage;
 
 namespace Sandvisor.Service.Orchestration;
@@ -407,6 +408,16 @@ internal sealed partial class GuestControlClient
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+
+        string? hostReqId = RollingFileLoggerProvider.CurrentRequestId;
+        if (!string.IsNullOrWhiteSpace(hostReqId)
+            && !string.IsNullOrWhiteSpace(request.RequestId)
+            && !request.RequestId.StartsWith(hostReqId, StringComparison.Ordinal))
+        {
+            string shortHostReq = hostReqId.Length > 8 ? hostReqId[..8] : hostReqId;
+            string shortGuestReq = request.RequestId.Length > 8 ? request.RequestId[..8] : request.RequestId;
+            request = request with { RequestId = $"{shortHostReq}-{shortGuestReq}" };
+        }
 
         TimeSpan effectiveTimeout = timeout ?? s_defaultRequestTimeout;
         long startedAt = Stopwatch.GetTimestamp();

@@ -1,11 +1,13 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 
 namespace Sandvisor.Core.Protocols;
@@ -25,6 +27,7 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
     private readonly Func<int, bool>? _peerProcessValidator;
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly ConcurrentDictionary<long, Task> _activeConnections = new();
+    private readonly IDiagnosticSink? _diagnosticSink;
 
     private TcpListener? _listener;
     private Task? _acceptLoopTask;
@@ -38,7 +41,8 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         IReadOnlyCollection<int>? allowedProcessIds = null,
         string? authorizedUserSid = null,
         bool allowSameUserSid = true,
-        Func<int, bool>? peerProcessValidator = null)
+        Func<int, bool>? peerProcessValidator = null,
+        IDiagnosticSink? diagnosticSink = null)
     {
         ArgumentNullException.ThrowIfNull(upstreamStreamFactory);
 
@@ -66,6 +70,7 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         _allowSameUserSid = allowSameUserSid;
         _peerProcessValidator = peerProcessValidator;
         _upstreamStreamFactory = upstreamStreamFactory;
+        _diagnosticSink = diagnosticSink;
     }
 
     public int LocalPort { get; private set; }
@@ -86,7 +91,8 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         bool allowSameUserSid = true,
         Func<int, bool>? peerProcessValidator = null,
         Func<byte[]?>? sessionKeyProvider = null,
-        HvSocketAuthChannel authChannel = HvSocketAuthChannel.Rdp)
+        HvSocketAuthChannel authChannel = HvSocketAuthChannel.Rdp,
+        IDiagnosticSink? diagnosticSink = null)
     {
         return new LoopbackHvSocketTunnel(
             async ct =>
@@ -115,7 +121,8 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
             allowedProcessIds,
             authorizedUserSid,
             allowSameUserSid,
-            peerProcessValidator);
+            peerProcessValidator,
+            diagnosticSink);
     }
 
     public static string GetCurrentUserSid()
@@ -420,9 +427,12 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
                 continue;
             }
 
-            if (!IsAuthorizedClient(client))
+            if (!IsAuthorizedClient(client, out string? rejectReason))
             {
                 Interlocked.Increment(ref _rejectedConnectionCount);
+                _diagnosticSink?.LogWarning(
+                    "RdpTunnel",
+                    $"Rejected unauthorized loopback RDP tunnel client on port {LocalPort}: {rejectReason ?? "policy denied"}.");
                 client.Dispose();
                 continue;
             }
@@ -441,16 +451,19 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         }
     }
 
-    private bool IsAuthorizedClient(TcpClient client)
+    private bool IsAuthorizedClient(TcpClient client, out string? rejectReason)
     {
+        rejectReason = null;
         if (client.Client.RemoteEndPoint is not IPEndPoint remoteEndPoint
             || !IPAddress.Loopback.Equals(remoteEndPoint.Address))
         {
+            rejectReason = "non-loopback remote endpoint";
             return false;
         }
 
         if (!TryResolveLoopbackPeerPid(remoteEndPoint.Port, LocalPort, out int callerPid))
         {
+            rejectReason = string.Create(CultureInfo.InvariantCulture, $"failed to resolve peer PID for port {remoteEndPoint.Port}");
             return false;
         }
 
@@ -462,6 +475,7 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
                 || callerSid is null
                 || !string.Equals(callerSid, _authorizedUserSid, StringComparison.OrdinalIgnoreCase))
             {
+                rejectReason = string.Create(CultureInfo.InvariantCulture, $"PID {callerPid} SID mismatch");
                 return false;
             }
 
@@ -478,7 +492,13 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
                 }
             }
 
-            return _peerProcessValidator is not null && _peerProcessValidator(callerPid);
+            if (_peerProcessValidator is not null && _peerProcessValidator(callerPid))
+            {
+                return true;
+            }
+
+            rejectReason = string.Create(CultureInfo.InvariantCulture, $"PID {callerPid} not in allowlist");
+            return false;
         }
 
         lock (_policyLock)
@@ -489,7 +509,13 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
             }
         }
 
-        return _peerProcessValidator is not null && _peerProcessValidator(callerPid);
+        if (_peerProcessValidator is not null && _peerProcessValidator(callerPid))
+        {
+            return true;
+        }
+
+        rejectReason = string.Create(CultureInfo.InvariantCulture, $"PID {callerPid} not in allowlist");
+        return false;
     }
 
     private async Task RunConnectionRelayAsync(
@@ -535,13 +561,23 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         {
             // Expected when either side closes or tunnel shuts down.
         }
-        catch (IOException)
+        catch (IOException ex)
         {
-            // Expected when client or upstream resets connection.
+            if (_diagnosticSink?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
+            {
+                _diagnosticSink.LogDebug(
+                    "RdpTunnel",
+                    string.Create(CultureInfo.InvariantCulture, $"Tunnel port={LocalPort} conn={connectionId} I/O closed: {ex.Message}"));
+            }
         }
-        catch (SocketException)
+        catch (SocketException ex)
         {
-            // Expected when HvSocket or loopback socket disconnects.
+            if (_diagnosticSink?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
+            {
+                _diagnosticSink.LogDebug(
+                    "RdpTunnel",
+                    string.Create(CultureInfo.InvariantCulture, $"Tunnel port={LocalPort} conn={connectionId} socket closed ({ex.SocketErrorCode}): {ex.Message}"));
+            }
         }
         catch (ObjectDisposedException)
         {

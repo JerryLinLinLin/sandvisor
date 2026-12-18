@@ -121,7 +121,8 @@ internal static class GuestProcessStarter
         string? arguments = null,
         string? workingDirectory = null,
         bool spoofExplorerParent = true,
-        Action<int>? onProcessCreatedSuspended = null)
+        Action<int>? onProcessCreatedSuspended = null,
+        bool createNoWindow = false)
     {
         ArgumentNullException.ThrowIfNull(tracker);
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
@@ -133,7 +134,8 @@ internal static class GuestProcessStarter
                 fileName,
                 arguments,
                 workingDirectory,
-                onProcessCreatedSuspended);
+                onProcessCreatedSuspended,
+                createNoWindow);
         }
 
         int? explorerPid = TryFindInteractiveExplorerProcessId();
@@ -144,7 +146,8 @@ internal static class GuestProcessStarter
                 fileName,
                 arguments,
                 workingDirectory,
-                onProcessCreatedSuspended);
+                onProcessCreatedSuspended,
+                createNoWindow);
         }
 
         bool fallbackToDirectLaunch = false;
@@ -215,6 +218,15 @@ internal static class GuestProcessStarter
 
                                 GuestSystemNative.StartupInfoExW startupInfoEx = default;
                                 startupInfoEx.StartupInfo.Cb = (uint)sizeof(GuestSystemNative.StartupInfoExW);
+                                if (createNoWindow)
+                                {
+                                    // On Windows 11 with Windows Terminal as the default terminal host,
+                                    // STARTF_USESHOWWINDOW + SW_HIDE is required alongside CREATE_NO_WINDOW
+                                    // when PROC_THREAD_ATTRIBUTE_PARENT_PROCESS spoofs explorer.exe.
+                                    startupInfoEx.StartupInfo.Flags = GuestSystemNative.StartfUseShowWindow;
+                                    startupInfoEx.StartupInfo.ShowWindow = GuestSystemNative.SwHide;
+                                }
+
                                 startupInfoEx.AttributeList = attributeList;
 
                                 GuestSystemNative.ProcessInformation processInfo;
@@ -230,7 +242,7 @@ internal static class GuestProcessStarter
                                         threadAttributes: nint.Zero,
                                         inheritHandles: false,
                                         creationFlags: GuestSystemNative.CreateSuspended
-                                            | GuestSystemNative.CreateNewConsole
+                                            | (createNoWindow ? GuestSystemNative.CreateNoWindow : GuestSystemNative.CreateNewConsole)
                                             | GuestSystemNative.ExtendedStartupInfoPresent,
                                         environment: nint.Zero,
                                         currentDirectory: resolvedWorkingDirectory,
@@ -317,7 +329,8 @@ internal static class GuestProcessStarter
                 fileName,
                 arguments,
                 workingDirectory,
-                onProcessCreatedSuspended)
+                onProcessCreatedSuspended,
+                createNoWindow)
             : throw new InvalidOperationException($"Unexpected process launch state for '{fileName}'.");
     }
 
@@ -328,7 +341,8 @@ internal static class GuestProcessStarter
         string? workingDirectory,
         string? arguments,
         bool forceSeparateExplorer,
-        Action<int>? onProcessCreatedSuspended = null)
+        Action<int>? onProcessCreatedSuspended = null,
+        bool createNoWindow = false)
     {
         ArgumentNullException.ThrowIfNull(tracker);
 
@@ -355,7 +369,8 @@ internal static class GuestProcessStarter
                 targetPath,
                 effectiveArgs,
                 resolvedWorkingDirectory,
-                onProcessCreatedSuspended);
+                onProcessCreatedSuspended,
+                createNoWindow);
         }
 
         return LaunchOrShellOpenFile(
@@ -364,7 +379,8 @@ internal static class GuestProcessStarter
             arguments,
             resolvedWorkingDirectory,
             forceSeparateExplorer,
-            onProcessCreatedSuspended);
+            onProcessCreatedSuspended,
+            createNoWindow);
     }
 
     public static string? ResolveWorkingDirectory(string? explicitWorkingDirectory, string targetPath)
@@ -442,11 +458,12 @@ internal static class GuestProcessStarter
         string fileName,
         string? arguments,
         string? workingDirectory,
-        Action<int>? onProcessCreatedSuspended)
+        Action<int>? onProcessCreatedSuspended,
+        bool createNoWindow)
     {
         if (onProcessCreatedSuspended is null)
         {
-            return tracker.LaunchAndTrackProcess(fileName, arguments, workingDirectory);
+            return tracker.LaunchAndTrackProcess(fileName, arguments, workingDirectory, createNoWindow);
         }
 
         string commandLine = BuildCommandLine(fileName, arguments);
@@ -459,6 +476,14 @@ internal static class GuestProcessStarter
 
         GuestSystemNative.StartupInfoW startupInfo = default;
         startupInfo.Cb = (uint)sizeof(GuestSystemNative.StartupInfoW);
+        if (createNoWindow)
+        {
+            startupInfo.Flags = GuestSystemNative.StartfUseShowWindow;
+            startupInfo.ShowWindow = GuestSystemNative.SwHide;
+        }
+
+        uint creationFlags = GuestSystemNative.CreateSuspended
+            | (createNoWindow ? GuestSystemNative.CreateNoWindow : 0u);
 
         GuestSystemNative.ProcessInformation processInfo;
         fixed (char* commandLinePtr = commandLineBuffer)
@@ -469,7 +494,7 @@ internal static class GuestProcessStarter
                     processAttributes: nint.Zero,
                     threadAttributes: nint.Zero,
                     inheritHandles: false,
-                    creationFlags: GuestSystemNative.CreateSuspended,
+                    creationFlags: creationFlags,
                     environment: nint.Zero,
                     currentDirectory: resolvedWorkingDirectory,
                     ref startupInfo,
@@ -517,7 +542,8 @@ internal static class GuestProcessStarter
         string executablePath,
         string? arguments,
         string? workingDirectory,
-        Action<int>? onProcessCreatedSuspended)
+        Action<int>? onProcessCreatedSuspended,
+        bool createNoWindow)
     {
         try
         {
@@ -526,7 +552,8 @@ internal static class GuestProcessStarter
                 executablePath,
                 arguments,
                 workingDirectory,
-                onProcessCreatedSuspended: onProcessCreatedSuspended);
+                onProcessCreatedSuspended: onProcessCreatedSuspended,
+                createNoWindow: createNoWindow);
             return new GuestProcessLaunchResult(pid);
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorElevationRequired)
@@ -549,7 +576,8 @@ internal static class GuestProcessStarter
         string? arguments,
         string? workingDirectory,
         bool forceSeparateExplorer,
-        Action<int>? onProcessCreatedSuspended)
+        Action<int>? onProcessCreatedSuspended,
+        bool createNoWindow)
     {
         if (Directory.Exists(filePath))
         {
@@ -572,7 +600,8 @@ internal static class GuestProcessStarter
                     explorerArgs,
                     effectiveExplorerWorkingDir,
                     spoofExplorerParent: false,
-                    onProcessCreatedSuspended: onProcessCreatedSuspended));
+                    onProcessCreatedSuspended: onProcessCreatedSuspended,
+                    createNoWindow: createNoWindow));
         }
 
         string extension = Path.GetExtension(filePath);
@@ -587,7 +616,8 @@ internal static class GuestProcessStarter
                 filePath,
                 effectiveArgs,
                 workingDirectory,
-                onProcessCreatedSuspended);
+                onProcessCreatedSuspended,
+                createNoWindow);
         }
 
         if (extension.Equals(".bat", StringComparison.OrdinalIgnoreCase)
@@ -602,7 +632,8 @@ internal static class GuestProcessStarter
                     ResolveSystemShellHostPath(extension),
                     cmdArgs,
                     workingDirectory,
-                    onProcessCreatedSuspended: onProcessCreatedSuspended));
+                    onProcessCreatedSuspended: onProcessCreatedSuspended,
+                    createNoWindow: createNoWindow));
         }
 
         if (extension.Equals(".msi", StringComparison.OrdinalIgnoreCase))
@@ -616,7 +647,8 @@ internal static class GuestProcessStarter
                     ResolveSystemShellHostPath(extension),
                     msiArgs,
                     workingDirectory,
-                    onProcessCreatedSuspended: onProcessCreatedSuspended));
+                    onProcessCreatedSuspended: onProcessCreatedSuspended,
+                    createNoWindow: createNoWindow));
         }
 
         if (extension.Equals(".ps1", StringComparison.OrdinalIgnoreCase))
@@ -630,7 +662,8 @@ internal static class GuestProcessStarter
                     ResolveSystemShellHostPath(extension),
                     psArgs,
                     workingDirectory,
-                    onProcessCreatedSuspended: onProcessCreatedSuspended));
+                    onProcessCreatedSuspended: onProcessCreatedSuspended,
+                    createNoWindow: createNoWindow));
         }
 
         try

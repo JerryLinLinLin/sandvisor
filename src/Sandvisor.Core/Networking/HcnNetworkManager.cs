@@ -1,10 +1,12 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Globalization;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text.Json;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 
@@ -73,16 +75,61 @@ public sealed class HcnNetworkManager : IDisposable
     private readonly WfpIsolationManager _wfpIsolation;
     private readonly string _ownerName;
     private readonly Lock _addressRefreshLock = new();
+    private readonly IDiagnosticSink? _diagnosticSink;
     private CancellationTokenSource? _addressRefreshCts;
     private string? _lastHostIpFingerprint;
     private int _networkChangeSubscribed;
     private bool _disposed;
 
-    public HcnNetworkManager(string ownerName = SandvisorOwner, Guid? wfpSubLayerKey = null)
+    public HcnNetworkManager(
+        string ownerName = SandvisorOwner,
+        Guid? wfpSubLayerKey = null,
+        IDiagnosticSink? diagnosticSink = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(ownerName);
         _ownerName = ownerName;
+        _diagnosticSink = diagnosticSink;
         _wfpIsolation = new WfpIsolationManager(wfpSubLayerKey);
+    }
+
+    public IReadOnlyList<string> EnumerateNetworkSummariesBestEffort()
+    {
+        try
+        {
+            string idsJson = ComputeNetwork.EnumerateNetworks(s_defaultQueryJson);
+            Guid[] networkIds = JsonSerializer.Deserialize(idsJson, HcnJsonContext.Default.GuidArray) ?? [];
+            if (networkIds.Length == 0)
+            {
+                return [];
+            }
+
+            var summaries = new List<string>(networkIds.Length);
+            for (int i = 0; i < networkIds.Length; i++)
+            {
+                Guid id = networkIds[i];
+                try
+                {
+                    using SafeHcnNetworkHandle handle = ComputeNetwork.OpenNetwork(id);
+                    string propsJson = ComputeNetwork.QueryNetworkProperties(handle, s_defaultQueryJson);
+                    HcnNetworkProperties? props = JsonSerializer.Deserialize(
+                        propsJson,
+                        HcnJsonContext.Default.HcnNetworkProperties);
+                    string name = props?.Name ?? "unnamed";
+                    string type = props?.Type ?? "unknown";
+                    summaries.Add(string.Create(CultureInfo.InvariantCulture, $"{id:D} | name={name} | type={type}"));
+                }
+                catch (HcnOperationException)
+                {
+                    summaries.Add(string.Create(CultureInfo.InvariantCulture, $"{id:D} | (properties unavailable)"));
+                }
+            }
+
+            return summaries;
+        }
+        catch (Exception ex) when (ex is HcnOperationException or UnauthorizedAccessException or Win32Exception)
+        {
+            return [$"HCN enumeration unavailable: {ex.Message}"];
+        }
     }
 
     public async Task<HcnEndpointAllocation?> CreateEndpointAsync(
@@ -193,6 +240,15 @@ public sealed class HcnNetworkManager : IDisposable
                 string requestJson = JsonSerializer.Serialize(
                     modifyRequest,
                     HcnJsonContext.Default.HcnModifyEndpointPoliciesRequest);
+
+                if (_diagnosticSink?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
+                {
+                    _diagnosticSink.LogDebug(
+                        "HcnNetworkManager",
+                        string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"UpdateEndpointAcl endpoint={endpointId:D} mode={networkConfig.Mode} json={DiagnosticExceptionFormatter.TruncateSingleLine(requestJson, 2048)}"));
+                }
 
                 ComputeNetwork.ModifyEndpoint(endpointHandle, requestJson);
 
@@ -926,6 +982,15 @@ public sealed class HcnNetworkManager : IDisposable
 
         string settingsJson = JsonSerializer.Serialize(endpointDocument, HcnJsonContext.Default.HcnEndpointDocument);
 
+        if (_diagnosticSink?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
+        {
+            _diagnosticSink.LogDebug(
+                "HcnNetworkManager",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"CreateEndpoint sandbox='{sandboxId}' endpoint={endpointId:D} mode={networkConfig.Mode} json={DiagnosticExceptionFormatter.TruncateSingleLine(settingsJson, 2048)}"));
+        }
+
         bool endpointCreated = false;
         try
         {
@@ -954,8 +1019,12 @@ public sealed class HcnNetworkManager : IDisposable
 
             return new HcnEndpointAllocation(endpointId, networkId, endpointName, networkConfig.Mode);
         }
-        catch
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            _diagnosticSink?.LogWarning(
+                "HcnNetworkManager",
+                $"CreateEndpoint failed for sandbox='{sandboxId}' endpoint={endpointId:D} mode={networkConfig.Mode}.",
+                ex);
             _wfpIsolation.RemoveSandboxPolicy(endpointId);
             _managedEndpoints.TryRemove(endpointId, out _);
 

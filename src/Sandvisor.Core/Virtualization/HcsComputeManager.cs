@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Security.Principal;
 using System.Text.Json;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 
@@ -70,11 +72,15 @@ public sealed class HcsComputeManager
     private readonly ConcurrentDictionary<string, VmDeviceAttachmentState> _vmStates =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly string _ownerName;
+    private readonly IDiagnosticSink? _diagnosticSink;
 
-    public HcsComputeManager(string ownerName = SandvisorOwner)
+    public HcsComputeManager(
+        string ownerName = SandvisorOwner,
+        IDiagnosticSink? diagnosticSink = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(ownerName);
         _ownerName = ownerName;
+        _diagnosticSink = diagnosticSink;
     }
 
     public string BuildComputeSystemDocument(
@@ -353,8 +359,13 @@ public sealed class HcsComputeManager
             ComputeCore.GrantVmAccess(computeSystemId, restoreSaveStatePath);
         }
 
-        // Note: gpuDriverCacheVhdxPath is a shared read-only VHDX already ACL-granted to S-1-5-83-0
-        // via ComputeCore.GrantVmGroupAccess when built; never call per-VM GrantVmAccess on it.
+        // Callers pass a per-VM ephemeral differencing VHDX backed by the immutable shared read-only
+        // cache\gpu-drivers-<hash>.vhdx parent (which already holds S-1-5-83-0 read access), so each
+        // VM gets per-VM access to its own LUN 1 leaf while vhdmp.sys shares the parent chain concurrently.
+        if (!string.IsNullOrWhiteSpace(gpuDriverCacheVhdxPath))
+        {
+            ComputeCore.GrantVmAccess(computeSystemId, gpuDriverCacheVhdxPath);
+        }
         HcsComputeSystemDocument document = CreateComputeSystemDocument(
             profile,
             vhdxPath,
@@ -368,6 +379,15 @@ public sealed class HcsComputeManager
 
         string configurationJson = JsonSerializer.Serialize(document, HcsJsonContext.Default.HcsComputeSystemDocument);
 
+        if (_diagnosticSink?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
+        {
+            _diagnosticSink.LogDebug(
+                "HcsComputeManager",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"CreateAndStartVm '{computeSystemId}' configJson={DiagnosticExceptionFormatter.TruncateSingleLine(configurationJson, 4096)}"));
+        }
+
         int initialPlan9Count = document.VirtualMachine.Devices.Plan9?.Shares?.Count ?? 0;
         bool hasPlan9Device = document.VirtualMachine.Devices.Plan9 is not null;
         _vmStates[computeSystemId] = new VmDeviceAttachmentState(hasGpuPv: false, hasPlan9Device, initialPlan9Count);
@@ -380,8 +400,9 @@ public sealed class HcsComputeManager
                 configurationJson,
                 cancellationToken).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            _diagnosticSink?.LogWarning("HcsComputeManager", $"HcsCreateComputeSystem failed for '{computeSystemId}'.", ex);
             _vmStates.TryRemove(computeSystemId, out _);
             throw;
         }
@@ -395,8 +416,9 @@ public sealed class HcsComputeManager
 
             return systemHandle;
         }
-        catch
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            _diagnosticSink?.LogWarning("HcsComputeManager", $"HcsStartComputeSystem failed for '{computeSystemId}'.", ex);
             try
             {
                 await ComputeCore.TerminateComputeSystemAsync(
@@ -690,6 +712,15 @@ public sealed class HcsComputeManager
             Settings: gpuConfiguration);
 
         string requestJson = JsonSerializer.Serialize(request, HcsJsonContext.Default.HcsModifyGpuRequest);
+        if (_diagnosticSink?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
+        {
+            _diagnosticSink.LogDebug(
+                "HcsComputeManager",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"UpdateGpuRuntime '{computeSystemId ?? "unknown"}' requestJson={DiagnosticExceptionFormatter.TruncateSingleLine(requestJson, 2048)}"));
+        }
+
         await ComputeCore.ModifyComputeSystemAsync(
             computeSystem,
             requestJson,

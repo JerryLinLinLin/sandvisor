@@ -268,7 +268,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         await using GuestControlServer server = GuestControlServer.CreateForTcpLoopback(
             listenPort: 0,
             mountManager: mountManager,
-            ownsMountManager: false);
+            ownsMountManager: false,
+            launchProcessesWithoutWindow: true);
 
         server.Start();
         Assert.True(server.IsRunning);
@@ -840,7 +841,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             listenPort: 0,
             mountManager: mountManager,
             ownsMountManager: false,
-            railTrackerPipeName: pipeName);
+            railTrackerPipeName: pipeName,
+            launchProcessesWithoutWindow: true);
         controlServer.Start();
 
         var stubWatch = Stopwatch.StartNew();
@@ -860,7 +862,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 return stubWatch.ElapsedMilliseconds is >= 600 and < 1400 ? 1 : 0;
             },
             StartupActivationGraceMs: 2500,
-            IdleConfirmationMs: 200);
+            IdleConfirmationMs: 200,
+            CreateNoWindow: true);
 
         int stubExitCode = await RailProcessLauncher.RunAsync(fastStubOptions, ct);
         stubWatch.Stop();
@@ -890,7 +893,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             GracePeriodSeconds: 0,
             MonitorInteractiveDesktopWindows: false,
             StartupActivationGraceMs: 0,
-            IdleConfirmationMs: 100);
+            IdleConfirmationMs: 100,
+            CreateNoWindow: true);
 
         int session0ExitCode = await RailProcessLauncher.RunAsync(session0Options, ct);
         session0Watch.Stop();
@@ -976,7 +980,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 cmdPath,
                 arguments: "/c ping -n 5 127.0.0.1 >nul",
                 workingDirectory: null,
-                spoofExplorerParent: false);
+                spoofExplorerParent: false,
+                createNoWindow: true);
             try
             {
                 int directParentPid = QueryParentProcessId(directPid);
@@ -996,7 +1001,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 cmdPath,
                 arguments: "/c ping -n 5 127.0.0.1 >nul",
                 workingDirectory: null,
-                spoofExplorerParent: true);
+                spoofExplorerParent: true,
+                createNoWindow: true);
             try
             {
                 int actualParentPid = QueryParentProcessId(spoofedPid);
@@ -1302,7 +1308,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 cmdPath,
                 arguments: $"/c echo ready > \"{dumpReadyMarker}\" & ping -n 10 127.0.0.1 >nul",
                 workingDirectory: null,
-                spoofExplorerParent: false);
+                spoofExplorerParent: false,
+                createNoWindow: true);
 
             // Wait until the target process finishes loader/PEB initialization so MiniDumpWriteDump
             // never races LdrInitializeThunk with ERROR_PARTIAL_COPY (0x8007012B) on busy runners.
@@ -1382,7 +1389,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             telemetrySampleCmdPath,
             arguments: "/c ping -n 30 127.0.0.1 >nul",
             workingDirectory: null,
-            spoofExplorerParent: false);
+            spoofExplorerParent: false,
+            createNoWindow: true);
         try
         {
             telemetry.AddWatchedLaunchPaths([@"C:\Users\admin\sample.exe"]);
@@ -1457,7 +1465,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             ownsMountManager: false,
             railTrackerPipeName: railPipeName,
             telemetryCollector: telemetry,
-            ownsTelemetryCollector: false);
+            ownsTelemetryCollector: false,
+            launchProcessesWithoutWindow: true);
         server.Start();
 
         using var client = new TcpClient { NoDelay = true };
@@ -1609,7 +1618,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             cmdPath,
             arguments: "/c ping -n 30 127.0.0.1 >nul",
             workingDirectory: null,
-            spoofExplorerParent: false);
+            spoofExplorerParent: false,
+            createNoWindow: true);
         try
         {
             telemetry.AddExcludedInfraProcessName("sysdisp9a1b2c.exe");
@@ -1758,7 +1768,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 arguments: "/c exit 0",
                 workingDirectory: null,
                 spoofExplorerParent: false,
-                onProcessCreatedSuspended: pid => callbackPid = pid);
+                onProcessCreatedSuspended: pid => callbackPid = pid,
+                createNoWindow: true);
             Assert.True(launchedPid > 0);
             Assert.Equal(launchedPid, callbackPid);
         }
@@ -1879,7 +1890,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             cmdPath,
             arguments: "/c ping -n 30 127.0.0.1 >nul",
             workingDirectory: null,
-            spoofExplorerParent: false);
+            spoofExplorerParent: false,
+            createNoWindow: true);
 
         try
         {
@@ -1941,7 +1953,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 cmdPath,
                 arguments: "/c exit 0",
                 workingDirectory: null,
-                spoofExplorerParent: false);
+                spoofExplorerParent: false,
+                createNoWindow: true);
 
             using (Process exitedProc = Process.GetProcessById(exitedPid))
             {
@@ -1968,7 +1981,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 cmdPath,
                 arguments: "/c ping -n 30 127.0.0.1 >nul",
                 workingDirectory: null,
-                spoofExplorerParent: false);
+                spoofExplorerParent: false,
+                createNoWindow: true);
 
             try
             {
@@ -2070,7 +2084,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             ownsMountManager: false,
             railTrackerPipeName: railPipeName,
             telemetryCollector: telemetry,
-            ownsTelemetryCollector: false);
+            ownsTelemetryCollector: false,
+            launchProcessesWithoutWindow: true);
         server.Start();
 
         using var client = new TcpClient { NoDelay = true };
@@ -2132,7 +2147,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             cmdPath,
             arguments: "/c ping -n 30 127.0.0.1 >nul",
             workingDirectory: null,
-            spoofExplorerParent: false);
+            spoofExplorerParent: false,
+            createNoWindow: true);
         try
         {
             using var railPipe = new System.IO.Pipes.NamedPipeClientStream(
@@ -2306,7 +2322,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 PipeName: pipeName,
                 GracePeriodSeconds: 0,
                 DiagnosticLogPath: diagLog,
-                MonitorInteractiveDesktopWindows: false),
+                MonitorInteractiveDesktopWindows: false,
+                CreateNoWindow: true),
             ct);
 
         Assert.Equal(1, exitCode);
@@ -2344,7 +2361,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 MonitorInteractiveDesktopWindows: false,
                 CustomUserWindowCounter: static () => 1,
                 DisconnectedSessionGraceMs: 400,
-                CustomSessionDisconnectedCheck: static () => true),
+                CustomSessionDisconnectedCheck: static () => true,
+                CreateNoWindow: true),
             ct);
 
         Assert.Equal(0, disconnectedExit);
@@ -2601,7 +2619,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
 
             int rootJobPid = jobTracker.LaunchAndTrackProcess(
                 cmdPath,
-                "/c \"cmd.exe /c ping -n 2 127.0.0.1 >nul\"");
+                "/c \"cmd.exe /c ping -n 2 127.0.0.1 >nul\"",
+                createNoWindow: true);
 
             var observedActivePids = new HashSet<int>();
             DateTimeOffset sampleDeadline = DateTimeOffset.UtcNow.AddSeconds(3);
@@ -2655,7 +2674,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 cmdPath,
                 arguments: "/c ping -n 30 127.0.0.1 >nul",
                 workingDirectory: null,
-                spoofExplorerParent: false);
+                spoofExplorerParent: false,
+                createNoWindow: true);
 
             try
             {
@@ -3308,7 +3328,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 PipeName: $"msipc.sess.nodisk.{Guid.NewGuid():N}",
                 GracePeriodSeconds: 0,
                 DiagnosticLogPath: null,
-                MonitorInteractiveDesktopWindows: false),
+                MonitorInteractiveDesktopWindows: false,
+                CreateNoWindow: true),
             ct);
 
         Assert.Equal(1, exitCode);

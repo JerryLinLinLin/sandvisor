@@ -62,6 +62,7 @@ internal static class Program
                 "stop" => await HandleStopAsync(args[1..], pipeName, logger, stdout, stderr).ConfigureAwait(false),
                 "save-state" => await HandleSaveStateAsync(args[1..], pipeName, logger, stdout, stderr).ConfigureAwait(false),
                 "restart" => await HandleRestartAsync(args[1..], pipeName, logger, stdout, stderr).ConfigureAwait(false),
+                "export-diagnostics" => await HandleExportDiagnosticsAsync(args[1..], pipeName, logger, stdout, stderr).ConfigureAwait(false),
                 "--grant-admin-session" => await HandleGrantAdminSessionAsync(args[1..], pipeName, logger, stderr).ConfigureAwait(false),
                 _ => InvalidCommand(command, logger, stdout, stderr),
             };
@@ -447,6 +448,150 @@ internal static class Program
         return 0;
     }
 
+    private static async Task<int> HandleExportDiagnosticsAsync(
+        string[] args,
+        string pipeName,
+        RollingDiagnosticLogger logger,
+        TextWriter stdout,
+        TextWriter stderr)
+    {
+        string? requestedPath = null;
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            if (string.Equals(arg, "--output", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "-o", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]))
+                {
+                    await stderr.WriteLineAsync("Option '--output' requires a file or directory path.").ConfigureAwait(false);
+                    return 2;
+                }
+
+                requestedPath = args[++i].Trim().Trim('"');
+                continue;
+            }
+
+            if (!arg.StartsWith('-'))
+            {
+                requestedPath = arg.Trim().Trim('"');
+            }
+        }
+
+        string defaultDesktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        if (string.IsNullOrWhiteSpace(defaultDesktop))
+        {
+            defaultDesktop = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        }
+
+        string timestamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+        string resolvedFullPath = ResolveDiagnosticsTargetZipPath(
+            requestedPath,
+            defaultDesktop,
+            $"Sandvisor-Diagnostics-{timestamp}.zip");
+
+        logger.Info(CliLogCategory, $"Exporting diagnostic bundle to '{resolvedFullPath}'.");
+        logger.Flush();
+
+        string? fallbackReason = null;
+        try
+        {
+            IpcResponse response = await SendPipeRequestAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.ExportDiagnostics,
+                    Path: resolvedFullPath),
+                pipeName,
+                logger).ConfigureAwait(false);
+
+            if (response.Success)
+            {
+                string savedPath = string.IsNullOrWhiteSpace(response.DiagnosticBundlePath)
+                    ? resolvedFullPath
+                    : response.DiagnosticBundlePath;
+                logger.Flush();
+                await HostDiagnosticsSnapshot.AppendClientDiagnosticsToZipAsync(
+                    savedPath,
+                    redactionKeyBase64: response.DiagnosticRedactionKey,
+                    clientDebugLoggingEnabled: logger.IsDebugEnabled,
+                    warningSink: logger).ConfigureAwait(false);
+
+                logger.Info(CliLogCategory, $"Diagnostic bundle exported to '{savedPath}'.");
+                await stdout.WriteLineAsync($"Diagnostic bundle saved to: {savedPath}").ConfigureAwait(false);
+                return 0;
+            }
+
+            if (string.Equals(response.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase))
+            {
+                fallbackReason = "ElevationRequired";
+                await stderr.WriteLineAsync(
+                    "Note: Full service and guest diagnostics require an elevated terminal (Run as Administrator). Falling back to offline client diagnostics.").ConfigureAwait(false);
+            }
+            else
+            {
+                fallbackReason = $"ServiceExportFailed ({response.ErrorCode ?? "unknown"}: {response.ErrorMessage ?? "unavailable"})";
+                await stderr.WriteLineAsync(
+                    $"Note: Service diagnostic export failed ({response.ErrorMessage ?? "unavailable"}). Falling back to offline client diagnostics.").ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException)
+        {
+            fallbackReason = $"ServiceUnreachable ({ex.GetType().Name})";
+            await stderr.WriteLineAsync(
+                "Note: Sandvisor.Service is unreachable. Falling back to offline client diagnostics.").ConfigureAwait(false);
+        }
+
+        string offlinePath = ResolveDiagnosticsTargetZipPath(
+            requestedPath,
+            defaultDesktop,
+            $"Sandvisor-Diagnostics-Offline-{timestamp}.zip");
+        if (!string.IsNullOrWhiteSpace(requestedPath)
+            && string.Equals(Path.GetExtension(offlinePath), ".zip", StringComparison.OrdinalIgnoreCase)
+            && !Path.GetFileName(offlinePath).Contains("Offline", StringComparison.OrdinalIgnoreCase))
+        {
+            string? dir = Path.GetDirectoryName(offlinePath);
+            string stem = Path.GetFileNameWithoutExtension(offlinePath);
+            offlinePath = string.IsNullOrWhiteSpace(dir)
+                ? $"{stem}-Offline.zip"
+                : Path.Combine(dir, $"{stem}-Offline.zip");
+        }
+
+        logger.Flush();
+        string savedOfflinePath = await HostDiagnosticsSnapshot.CreateOfflineDiagnosticBundleAsync(
+            offlinePath,
+            reason: fallbackReason ?? "OfflineFallback",
+            callerAssembly: typeof(Program).Assembly,
+            clientDebugLoggingEnabled: logger.IsDebugEnabled,
+            warningSink: logger).ConfigureAwait(false);
+
+        logger.Info(CliLogCategory, $"Offline client diagnostic bundle exported to '{savedOfflinePath}'.");
+        await stdout.WriteLineAsync($"Offline client diagnostic bundle saved to: {savedOfflinePath}").ConfigureAwait(false);
+        return 0;
+    }
+
+    private static string ResolveDiagnosticsTargetZipPath(
+        string? requestedPath,
+        string fallbackDir,
+        string defaultFileName)
+    {
+        if (string.IsNullOrWhiteSpace(requestedPath))
+        {
+            return Path.Combine(fallbackDir, defaultFileName);
+        }
+
+        string fullPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(requestedPath);
+        bool endsWithSeparator = requestedPath.EndsWith(Path.DirectorySeparatorChar)
+            || requestedPath.EndsWith(Path.AltDirectorySeparatorChar);
+        bool lacksZipExtension = !string.Equals(
+            Path.GetExtension(fullPath),
+            ".zip",
+            StringComparison.OrdinalIgnoreCase);
+
+        return Directory.Exists(fullPath) || endsWithSeparator || lacksZipExtension
+            ? Path.Combine(fullPath, defaultFileName)
+            : fullPath;
+    }
+
     private static async Task<int> HandleGrantAdminSessionAsync(
         string[] args,
         string pipeName,
@@ -746,5 +891,6 @@ internal static class Program
         stdout.WriteLine("  sandvisor-cli stop <sandbox-id>");
         stdout.WriteLine("  sandvisor-cli save-state <sandbox-id>");
         stdout.WriteLine("  sandvisor-cli restart <sandbox-id>");
+        stdout.WriteLine("  sandvisor-cli export-diagnostics [output-path]");
     }
 }

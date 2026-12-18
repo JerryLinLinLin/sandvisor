@@ -5,6 +5,7 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
@@ -24,7 +25,8 @@ internal sealed record RailExecOptions(
     int? StartupActivationGraceMs = null,
     int? IdleConfirmationMs = null,
     int? DisconnectedSessionGraceMs = null,
-    Func<bool>? CustomSessionDisconnectedCheck = null);
+    Func<bool>? CustomSessionDisconnectedCheck = null,
+    bool CreateNoWindow = false);
 
 internal static partial class RailProcessLauncher
 {
@@ -83,12 +85,14 @@ internal static partial class RailProcessLauncher
         }
 
         await using (trackerPipe)
+        using (var pipeWriteLock = new SemaphoreSlim(1, 1))
         await using (var jobTracker = new ProcessTreeJobTracker(killOnClose: true))
         {
             if (!string.IsNullOrWhiteSpace(targetPath))
             {
                 _ = await TrySendTrackerMessageAsync(
                     trackerPipe,
+                    pipeWriteLock,
                     new RailTrackerMessage(
                         Action: RailTrackerActions.PreLaunch,
                         SessionId: sessionId,
@@ -124,21 +128,26 @@ internal static partial class RailProcessLauncher
                             GracePeriodSeconds: graceSeconds,
                             TargetPath: targetPath);
                         _ = Task.Run(
-                            () => TrySendTrackerMessageAsync(trackerPipe, suspendedMessage, cancellationToken),
+                            () => TrySendTrackerMessageAsync(trackerPipe, pipeWriteLock, suspendedMessage, cancellationToken),
                             CancellationToken.None).GetAwaiter().GetResult();
-                    });
+                    },
+                    createNoWindow: options.CreateNoWindow);
             }
             catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
             {
                 AppendDiagnosticLog(options, "ERR", "LaunchTarget failed", ex);
                 _ = await TrySendTrackerMessageAsync(
                     trackerPipe,
+                    pipeWriteLock,
                     new RailTrackerMessage(
                         Action: RailTrackerActions.Exited,
                         SessionId: sessionId,
                         ProcessId: Environment.ProcessId,
                         ActiveProcessCount: 0,
-                        GracePeriodSeconds: graceSeconds),
+                        GracePeriodSeconds: graceSeconds,
+                        TargetPath: targetPath,
+                        DiagnosticLevel: "ERR",
+                        DiagnosticMessage: BuildPipeDiagnosticSummary(options, "LaunchTarget failed", ex)),
                     CancellationToken.None).ConfigureAwait(false);
 
                 if (Console.IsErrorRedirected)
@@ -161,6 +170,7 @@ internal static partial class RailProcessLauncher
                 {
                     RailTrackerAck? attachAck = await TrySendTrackerMessageAsync(
                         trackerPipe,
+                        pipeWriteLock,
                         new RailTrackerMessage(
                             Action: RailTrackerActions.AttachPid,
                             SessionId: sessionId,
@@ -176,13 +186,21 @@ internal static partial class RailProcessLauncher
                     }
                     else
                     {
-                        AppendDiagnosticLog(
-                            options,
-                            "WRN",
-                            string.Create(
-                                CultureInfo.InvariantCulture,
-                                $"Session 0 attach-pid for elevated PID {launchedPid} failed: {attachAck?.ErrorMessage ?? "RAIL tracker pipe unavailable"}."),
-                            exception: null);
+                        string attachWarning = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Session 0 attach-pid for elevated PID {launchedPid} failed: {attachAck?.ErrorMessage ?? "RAIL tracker pipe unavailable"}.");
+                        AppendDiagnosticLog(options, "WRN", attachWarning, exception: null);
+                        _ = await TrySendTrackerMessageAsync(
+                            trackerPipe,
+                            pipeWriteLock,
+                            new RailTrackerMessage(
+                                Action: RailTrackerActions.Diagnostic,
+                                SessionId: sessionId,
+                                ProcessId: launchedPid,
+                                TargetPath: targetPath,
+                                DiagnosticLevel: "WRN",
+                                DiagnosticMessage: BuildPipeDiagnosticSummary(options, attachWarning, exception: null)),
+                            CancellationToken.None).ConfigureAwait(false);
                     }
                 }
 
@@ -190,6 +208,7 @@ internal static partial class RailProcessLauncher
 
                 RailTrackerAck? startAck = await TrySendTrackerMessageAsync(
                     trackerPipe,
+                    pipeWriteLock,
                     new RailTrackerMessage(
                         Action: RailTrackerActions.Start,
                         SessionId: sessionId,
@@ -210,6 +229,7 @@ internal static partial class RailProcessLauncher
                     exitedDueToDisconnect = await MonitorSessionUntilIdleAsync(
                         options,
                         trackerPipe,
+                        pipeWriteLock,
                         jobTracker,
                         launch,
                         sessionId,
@@ -222,36 +242,47 @@ internal static partial class RailProcessLauncher
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
                 {
-                    AppendDiagnosticLog(
-                        options,
-                        "ERR",
-                        string.Create(
-                            CultureInfo.InvariantCulture,
-                            $"Unexpected --rail-exec monitoring failure for session {sessionId} (pid={launchedPid})."),
-                        ex);
+                    string monitorError = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Unexpected --rail-exec monitoring failure for session {sessionId} (pid={launchedPid}).");
+                    AppendDiagnosticLog(options, "ERR", monitorError, ex);
+                    _ = await TrySendTrackerMessageAsync(
+                        trackerPipe,
+                        pipeWriteLock,
+                        new RailTrackerMessage(
+                            Action: RailTrackerActions.Diagnostic,
+                            SessionId: sessionId,
+                            ProcessId: launchedPid > 0 ? launchedPid : Environment.ProcessId,
+                            TargetPath: targetPath,
+                            DiagnosticLevel: "ERR",
+                            DiagnosticMessage: BuildPipeDiagnosticSummary(options, monitorError, ex)),
+                        CancellationToken.None).ConfigureAwait(false);
                     throw;
                 }
 
+                string? disconnectDiagnostic = null;
                 if (exitedDueToDisconnect)
                 {
-                    AppendDiagnosticLog(
-                        options,
-                        "WRN",
-                        string.Create(
-                            CultureInfo.InvariantCulture,
-                            $"Interactive RDP session remained disconnected; terminating --rail-exec session {sessionId} (pid={launchedPid})."),
-                        exception: null);
+                    string disconnectWarning = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Interactive RDP session remained disconnected; terminating --rail-exec session {sessionId} (pid={launchedPid}).");
+                    AppendDiagnosticLog(options, "WRN", disconnectWarning, exception: null);
+                    disconnectDiagnostic = BuildPipeDiagnosticSummary(options, disconnectWarning, exception: null);
                 }
 
                 _ = await TrySendTrackerMessageAsync(
                     trackerPipe,
+                    pipeWriteLock,
                     new RailTrackerMessage(
                         Action: RailTrackerActions.Exited,
                         SessionId: sessionId,
                         ProcessId: launchedPid > 0 ? launchedPid : Environment.ProcessId,
                         ActiveProcessCount: 0,
                         GracePeriodSeconds: graceSeconds,
-                        TerminateOrphanedElevated: exitedDueToDisconnect),
+                        TargetPath: targetPath,
+                        TerminateOrphanedElevated: exitedDueToDisconnect,
+                        DiagnosticLevel: disconnectDiagnostic is not null ? "WRN" : null,
+                        DiagnosticMessage: disconnectDiagnostic),
                     CancellationToken.None).ConfigureAwait(false);
             }
         }
@@ -262,6 +293,7 @@ internal static partial class RailProcessLauncher
     private static async Task<bool> MonitorSessionUntilIdleAsync(
         RailExecOptions options,
         NamedPipeClientStream? trackerPipe,
+        SemaphoreSlim pipeWriteLock,
         ProcessTreeJobTracker jobTracker,
         GuestProcessLaunchResult launch,
         string sessionId,
@@ -342,6 +374,7 @@ internal static partial class RailProcessLauncher
                 lastSentCount = localActive;
                 RailTrackerAck? updateAck = await TrySendTrackerMessageAsync(
                     trackerPipe,
+                    pipeWriteLock,
                     new RailTrackerMessage(
                         Action: RailTrackerActions.Update,
                         SessionId: sessionId,
@@ -535,6 +568,7 @@ internal static partial class RailProcessLauncher
 
     private static async Task<RailTrackerAck?> TrySendTrackerMessageAsync(
         NamedPipeClientStream? pipe,
+        SemaphoreSlim pipeWriteLock,
         RailTrackerMessage message,
         CancellationToken cancellationToken)
     {
@@ -543,10 +577,19 @@ internal static partial class RailProcessLauncher
             return null;
         }
 
+        bool lockAcquired = false;
         try
         {
             using var ioCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             ioCts.CancelAfter(s_pipeIoTimeout);
+
+            await pipeWriteLock.WaitAsync(ioCts.Token).ConfigureAwait(false);
+            lockAcquired = true;
+
+            if (!pipe.IsConnected)
+            {
+                return null;
+            }
 
             await IpcFraming.SendAsync(
                 pipe,
@@ -571,6 +614,37 @@ internal static partial class RailProcessLauncher
         {
             return null;
         }
+        finally
+        {
+            if (lockAcquired)
+            {
+                pipeWriteLock.Release();
+            }
+        }
+    }
+
+    private static string BuildPipeDiagnosticSummary(
+        RailExecOptions options,
+        string summary,
+        Exception? exception)
+    {
+        var sb = new StringBuilder(256);
+        sb.Append(summary);
+        sb.Append(" | exe='");
+        sb.Append(options.ExecutablePath ?? string.Empty);
+        sb.Append("' file='");
+        sb.Append(options.FilePath ?? string.Empty);
+        sb.Append("' workdir='");
+        sb.Append(options.WorkingDirectory ?? string.Empty);
+        sb.Append("' hasArgs=");
+        sb.Append(!string.IsNullOrWhiteSpace(options.Arguments));
+
+        if (exception is not null)
+        {
+            DiagnosticExceptionFormatter.AppendException(sb, exception, includeLeadingSeparator: true, maxDepth: 3);
+        }
+
+        return DiagnosticExceptionFormatter.TruncateSingleLine(sb.ToString(), 2048);
     }
 
     private static void AppendDiagnosticLog(

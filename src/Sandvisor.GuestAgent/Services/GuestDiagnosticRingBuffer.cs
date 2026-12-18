@@ -2,11 +2,15 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using Microsoft.Extensions.Logging;
+using Sandvisor.Core.Diagnostics;
 
 namespace Sandvisor.GuestAgent.Services;
 
 /// <summary>
 /// Thread-safe bounded in-memory diagnostic ring buffer for <c>Sandvisor.GuestAgent</c>.
+/// Preserves the first <see cref="PinnedStartupCapacity"/> boot/initialization entries
+/// permanently alongside a rolling tail of <see cref="DefaultCapacity"/> entries so
+/// long sessions or Debug mode verbosity never evict boot, GPU-PV, ETW, or Plan 9 startup logs.
 /// Captures <see cref="LogLevel.Information"/> and above by default, and also captures
 /// <see cref="LogLevel.Debug"/>/<see cref="LogLevel.Trace"/> when debug logging is toggled on.
 /// </summary>
@@ -42,29 +46,42 @@ public sealed class GuestDiagnosticRingBuffer : ILoggerProvider
         }
     }
 
-    public const int DefaultCapacity = 300;
+    public const int DefaultCapacity = 1500;
+    public const int DefaultPinnedStartupCapacity = 64;
     public const int DefaultRailExecTailBytes = 65536;
+    private const int MaxEntryChars = 6144;
 
     private readonly Lock _bufferLock = new();
+    private readonly List<string> _pinnedStartupEntries;
+    private readonly int _pinnedStartupCapacity;
     private readonly string[] _entries;
     private readonly ConcurrentDictionary<string, RingBufferLogger> _loggers = new(StringComparer.Ordinal);
 
+    private long _totalAppended;
     private int _writeIndex;
     private int _count;
     private bool _debugEnabled;
     private int _disposed;
 
-    public GuestDiagnosticRingBuffer(int capacity = DefaultCapacity, bool debugEnabled = false)
+    public GuestDiagnosticRingBuffer(
+        int capacity = DefaultCapacity,
+        bool debugEnabled = false,
+        int pinnedStartupCapacity = DefaultPinnedStartupCapacity)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
+        ArgumentOutOfRangeException.ThrowIfNegative(pinnedStartupCapacity);
 
         _entries = new string[capacity];
+        _pinnedStartupCapacity = Math.Min(pinnedStartupCapacity, capacity);
+        _pinnedStartupEntries = new List<string>(_pinnedStartupCapacity);
         _debugEnabled = debugEnabled;
     }
 
     public bool IsDebugEnabled => Volatile.Read(ref _debugEnabled);
 
     public int Capacity => _entries.Length;
+
+    public int PinnedStartupCapacity => _pinnedStartupCapacity;
 
     public void SetDebugEnabled(bool enabled)
     {
@@ -106,33 +123,69 @@ public sealed class GuestDiagnosticRingBuffer : ILoggerProvider
                 return;
             }
 
-            _entries[_writeIndex] = formatted;
-            _writeIndex = (_writeIndex + 1) % _entries.Length;
-            if (_count < _entries.Length)
+            if (_pinnedStartupEntries.Count < _pinnedStartupCapacity)
             {
-                _count++;
+                _pinnedStartupEntries.Add(formatted);
             }
+            else
+            {
+                _entries[_writeIndex] = formatted;
+                _writeIndex = (_writeIndex + 1) % _entries.Length;
+                if (_count < _entries.Length)
+                {
+                    _count++;
+                }
+            }
+
+            _totalAppended++;
+        }
+    }
+
+    public void GetSplitSnapshot(
+        out IReadOnlyList<string> pinnedStartupEntries,
+        out IReadOnlyList<string> rollingTailEntries,
+        out long evictedCount)
+    {
+        lock (_bufferLock)
+        {
+            pinnedStartupEntries = _pinnedStartupEntries.Count > 0 ? [.. _pinnedStartupEntries] : [];
+            if (_count == 0)
+            {
+                rollingTailEntries = [];
+                evictedCount = 0;
+                return;
+            }
+
+            var tail = new List<string>(_count);
+            int startIndex = _count < _entries.Length ? 0 : _writeIndex;
+            for (int i = 0; i < _count; i++)
+            {
+                tail.Add(_entries[(startIndex + i) % _entries.Length]);
+            }
+
+            rollingTailEntries = tail;
+            long retained = _pinnedStartupEntries.Count + _count;
+            evictedCount = Math.Max(0L, _totalAppended - retained);
         }
     }
 
     public IReadOnlyList<string> GetSnapshot()
     {
-        lock (_bufferLock)
+        GetSplitSnapshot(out IReadOnlyList<string> pinned, out IReadOnlyList<string> tail, out _);
+        if (pinned.Count == 0)
         {
-            if (_count == 0)
-            {
-                return [];
-            }
-
-            var result = new List<string>(_count);
-            int startIndex = _count < _entries.Length ? 0 : _writeIndex;
-            for (int i = 0; i < _count; i++)
-            {
-                result.Add(_entries[(startIndex + i) % _entries.Length]);
-            }
-
-            return result;
+            return tail;
         }
+
+        if (tail.Count == 0)
+        {
+            return pinned;
+        }
+
+        var combined = new List<string>(pinned.Count + tail.Count);
+        combined.AddRange(pinned);
+        combined.AddRange(tail);
+        return combined;
     }
 
     public ILogger CreateLogger(string categoryName)
@@ -341,40 +394,23 @@ public sealed class GuestDiagnosticRingBuffer : ILoggerProvider
         sb.Append(cleanCategory);
         sb.Append("] ");
 
-        if (!string.IsNullOrWhiteSpace(message))
+        bool hasMessage = !string.IsNullOrWhiteSpace(message);
+        if (hasMessage)
         {
-            sb.Append(SanitizeInlineText(message));
+            sb.Append(DiagnosticExceptionFormatter.SanitizeInlineText(message));
         }
 
         if (exception is not null)
         {
-            if (!string.IsNullOrWhiteSpace(message))
-            {
-                sb.Append(" | ");
-            }
-
-            sb.Append(exception.GetType().FullName);
-            sb.Append(": ");
-            sb.Append(SanitizeInlineText(exception.Message));
-            sb.Append(" (HResult=0x");
-            sb.Append(exception.HResult.ToString("X8", CultureInfo.InvariantCulture));
-            sb.Append(')');
-
-            if (!string.IsNullOrWhiteSpace(exception.StackTrace))
-            {
-                sb.AppendLine();
-                sb.Append(exception.StackTrace);
-            }
+            DiagnosticExceptionFormatter.AppendException(sb, exception, includeLeadingSeparator: hasMessage);
         }
 
-        return sb.ToString();
-    }
+        string formatted = sb.ToString();
+        if (formatted.Length > MaxEntryChars)
+        {
+            formatted = formatted[..MaxEntryChars] + " [...entry truncated]";
+        }
 
-    private static string SanitizeInlineText(string text)
-    {
-        return text.Replace("\r\n", "\\n", StringComparison.Ordinal)
-            .Replace('\r', ' ')
-            .Replace('\n', ' ')
-            .Trim();
+        return formatted;
     }
 }

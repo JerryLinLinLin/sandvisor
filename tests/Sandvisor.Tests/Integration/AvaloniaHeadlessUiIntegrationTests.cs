@@ -1728,19 +1728,23 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 ? BuildProgressSequence.Dequeue()
                 : new BuildProgressInfo(
                     OperationId: "op-build-1",
-                    Stage: "Base OS image and Clean System template are ready",
+                    Stage: "Base image is ready",
                     PercentComplete: 100,
                     IsCompleted: true,
-                    StageKey: "BuildStep.Ready");
+                    StageKey: "BuildStep.BaseImageReady");
 
+            BaseImageRecord? builtImage = null;
             if (progress.IsCompleted && string.IsNullOrWhiteSpace(progress.ErrorMessage))
             {
-                AppendBuiltImageAndCleanTemplate(
-                    request.BuildBaseImage!.Name,
-                    createDefaultTemplate: request.BuildBaseImage.CreateDefaultTemplate);
+                builtImage = AppendBuiltBaseImage(request.BuildBaseImage!.Name);
             }
 
-            return new IpcResponse(request.RequestId, Success: true, BuildProgress: progress, State: _state);
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                BuildProgress: progress,
+                BaseImage: builtImage,
+                State: _state);
         }
 
         private IpcResponse HandleGetBuildProgress(IpcRequest request)
@@ -1749,17 +1753,23 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 ? BuildProgressSequence.Dequeue()
                 : new BuildProgressInfo(
                     OperationId: request.Name ?? "op-build-1",
-                    Stage: "Base OS image and Clean System template are ready",
+                    Stage: "Base image is ready",
                     PercentComplete: 100,
                     IsCompleted: true,
-                    StageKey: "BuildStep.Ready");
+                    StageKey: "BuildStep.BaseImageReady");
 
+            BaseImageRecord? builtImage = null;
             if (progress.IsCompleted && string.IsNullOrWhiteSpace(progress.ErrorMessage) && _state.BaseImages.Count == 0)
             {
-                AppendBuiltImageAndCleanTemplate("Windows 11", createDefaultTemplate: true);
+                builtImage = AppendBuiltBaseImage("Windows 11");
             }
 
-            return new IpcResponse(request.RequestId, Success: true, BuildProgress: progress, State: _state);
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                BuildProgress: progress,
+                BaseImage: builtImage,
+                State: _state);
         }
 
         private IpcResponse HandleCreateTemplate(IpcRequest request)
@@ -1920,7 +1930,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             return new IpcResponse(request.RequestId, Success: true, State: _state, LaunchedSandbox: launched);
         }
 
-        private void AppendBuiltImageAndCleanTemplate(string imageName, bool createDefaultTemplate = true)
+        private BaseImageRecord AppendBuiltBaseImage(string imageName)
         {
             DateTimeOffset now = DateTimeOffset.UtcNow;
             string imageId = _state.BaseImages.Any(b => string.Equals(b.Id, "base-win11-built", StringComparison.OrdinalIgnoreCase))
@@ -1938,37 +1948,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 CreatedAtUtc: now,
                 GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
 
-            List<SoftwareTemplateRecord> nextTemplates = [.. _state.Templates];
-            string? nextDefaultTemplateId = _state.Settings.DefaultTemplateId;
-
-            if (createDefaultTemplate)
-            {
-                var cleanTemplate = new SoftwareTemplateRecord(
-                    Id: CleanTemplateId,
-                    Name: "Default Template",
-                    Description: "Clean Windows 11 Pro base layer",
-                    BaseImageId: baseImage.Id,
-                    VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-clean-system.vhdx",
-                    InstalledSoftware: [],
-                    IsSealedReadOnly: true,
-                    CreatedAtUtc: now,
-                    UpdatedAtUtc: now,
-                    TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
-
-                if (!nextTemplates.Any(t => string.Equals(t.Id, CleanTemplateId, StringComparison.OrdinalIgnoreCase)))
-                {
-                    nextTemplates.Add(cleanTemplate);
-                }
-
-                nextDefaultTemplateId ??= cleanTemplate.Id;
-            }
-
             _state = _state with
             {
                 BaseImages = [.. _state.BaseImages, baseImage],
-                Templates = nextTemplates,
-                Settings = _state.Settings with { DefaultTemplateId = nextDefaultTemplateId },
             };
+            return baseImage;
         }
     }
 
@@ -3009,33 +2993,34 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         var backend = new RecordingBackendClient(freshState);
         backend.BuildProgressSequence.Enqueue(new BuildProgressInfo(
             OperationId: "op-ob-1",
-            Stage: "Mounting Windows 11 ISO and verifying image",
+            Stage: "Reading Windows 11 ISO and checking editions",
             PercentComplete: 15,
             IsCompleted: false,
             StageKey: "BuildStep.MountIso",
             CompletedSteps: []));
         backend.BuildProgressSequence.Enqueue(new BuildProgressInfo(
             OperationId: "op-ob-1",
-            Stage: "Applying Windows 11 Pro system image (48%)",
+            Stage: "Installing Windows 11 Pro system files (48%)",
             PercentComplete: 48,
             IsCompleted: false,
             StageKey: "BuildStep.ApplyImage",
             StageArgs: ["Windows 11 Pro", "48"],
             CompletedSteps:
             [
-                new BuildStepProgress("BuildStep.MountIsoDone", "Mounted Windows 11 ISO and verified image"),
+                new BuildStepProgress("BuildStep.MountIsoDone", "Verified Windows 11 ISO"),
             ]));
         backend.BuildProgressSequence.Enqueue(new BuildProgressInfo(
             OperationId: "op-ob-1",
-            Stage: "Base OS image and Clean System template are ready",
+            Stage: "Base image is ready",
             PercentComplete: 100,
             IsCompleted: true,
-            StageKey: "BuildStep.Ready",
+            StageKey: "BuildStep.BaseImageReady",
             CompletedSteps:
             [
-                new BuildStepProgress("BuildStep.MountIsoDone", "Mounted Windows 11 ISO and verified image"),
-                new BuildStepProgress("BuildStep.ApplyImageDone", "Applied Windows 11 Pro system image", ["Windows 11 Pro"]),
-                new BuildStepProgress("BuildStep.SealAndTemplateDone", "Sealed base image and created Clean System template"),
+                new BuildStepProgress("BuildStep.MountIsoDone", "Verified Windows 11 ISO"),
+                new BuildStepProgress("BuildStep.ApplyImageDone", "Installed Windows 11 Pro system files", ["Windows 11 Pro"]),
+                new BuildStepProgress("BuildStep.ConfigureBootDone", "Configured startup and isolation services"),
+                new BuildStepProgress("BuildStep.SealBaseImageDone", "Finalized base image"),
             ]));
 
         using var rail = new RecordingRailSessionController();
@@ -3092,7 +3077,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
             PumpUi(window);
 
-            // Step 1b -> Step 2 (Building) -> automatic advance to Step 3 (TemplateGuide) when complete.
+            // Step 1b -> Step 2 (Pure Base Image Build ONLY) -> automatic advance to Step 3a (TemplateGuide) when complete.
             await viewModel.Onboarding.StartBuildCommand.ExecuteAsync(null);
             PumpUi(window);
 
@@ -3100,9 +3085,72 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(viewModel.Onboarding.IsSeg1Done);
             Assert.True(viewModel.Onboarding.IsSeg2Done);
             Assert.True(viewModel.Onboarding.IsSeg3Active);
-            CaptureIfRequested(window, Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS"), "onboarding-step3.png");
+            Assert.True(viewModel.Onboarding.ShowSkipButton);
+            Assert.Single(viewModel.Library.BaseImages);
+            Assert.Empty(viewModel.Library.Templates);
+            Assert.Equal(Loc.Instance.OnboardingCreateDefaultTemplateButton, viewModel.Onboarding.TemplateStepContinueLabel);
+            string? onboardingScreenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            CaptureIfRequested(window, onboardingScreenshotDir, "oobe-step3-choice-default-light.png");
 
-            // Step 3: Create custom template inline (async progress polling) and advance to Step 4 (Ready).
+            // Capture Custom Template selected state in Dark mode before starting build.
+            viewModel.Onboarding.SelectCustomTemplateChoiceCommand.Execute(null);
+            viewModel.Onboarding.CustomTemplateName = "Office Review";
+            viewModel.Onboarding.CustomTemplateDescription = "PDF & Office tools";
+            viewModel.Onboarding.ToggleThemeCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, onboardingScreenshotDir, "oobe-step3-choice-custom-dark.png");
+            viewModel.Onboarding.ToggleThemeCommand.Execute(null);
+            PumpUi(window);
+
+            // Step 3a -> Step 3b (Dedicated Template Build view): create custom template, verify cancel returns to Step 3a,
+            // then run to completion and advance to Step 4 (Ready) with Skip hidden.
+            backend.TemplateBuildProgressSequence.Enqueue(new BuildProgressInfo(
+                OperationId: "op-ob-tpl-cancel",
+                Stage: "Staging sandbox guest components",
+                PercentComplete: 35,
+                IsCompleted: false,
+                StageKey: "TemplateStep.StagingGuest",
+                CompletedSteps:
+                [
+                    new BuildStepProgress("TemplateStep.CreatingDiskDone", "Created template disk"),
+                ],
+                TargetName: "Office Review"));
+            backend.TemplateBuildProgressSequence.Enqueue(new BuildProgressInfo(
+                OperationId: "op-ob-tpl-cancel",
+                Stage: "Completing first-boot Windows setup (this may take a few minutes)",
+                PercentComplete: 62,
+                IsCompleted: false,
+                StageKey: "TemplateStep.SpecializingWindows",
+                CompletedSteps:
+                [
+                    new BuildStepProgress("TemplateStep.CreatingDiskDone", "Created template disk"),
+                    new BuildStepProgress("TemplateStep.StagingGuestDone", "Staged sandbox guest components"),
+                ],
+                TargetName: "Office Review"));
+
+            Assert.Equal(Loc.Instance.OnboardingCreateTemplateButton, viewModel.Onboarding.TemplateStepContinueLabel);
+
+            viewModel.Onboarding.BuildPollInterval = TimeSpan.FromSeconds(10);
+            Task cancelableBuildTask = viewModel.Onboarding.ContinueFromTemplateStepCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.Equal(OnboardingStep.BuildingTemplate, viewModel.Onboarding.CurrentStep);
+            Assert.True(viewModel.Onboarding.IsSeg3Active);
+            Assert.True(viewModel.Onboarding.IsCreatingTemplate);
+            Assert.True(viewModel.Onboarding.CanCancelTemplateBuild);
+            CaptureIfRequested(window, onboardingScreenshotDir, "oobe-step3-building-light.png");
+
+            await viewModel.Onboarding.CancelTemplateBuildCommand.ExecuteAsync(null);
+            await cancelableBuildTask;
+            PumpUi(window);
+
+            Assert.Equal(OnboardingStep.TemplateGuide, viewModel.Onboarding.CurrentStep);
+            Assert.False(viewModel.Onboarding.IsCreatingTemplate);
+            Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.CancelTemplateBuild);
+
+            // Re-run Step 3a -> Step 3b to completion (using Default Template choice).
+            viewModel.Onboarding.BuildPollInterval = TimeSpan.FromMilliseconds(20);
+            viewModel.Onboarding.SelectCleanTemplateChoiceCommand.Execute(null);
             backend.TemplateBuildProgressSequence.Enqueue(new BuildProgressInfo(
                 OperationId: "op-ob-tpl-1",
                 Stage: "Staging sandbox guest components",
@@ -3113,7 +3161,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 [
                     new BuildStepProgress("TemplateStep.CreatingDiskDone", "Created template disk"),
                 ],
-                TargetName: "Office Review"));
+                TargetName: "Default Template"));
             backend.TemplateBuildProgressSequence.Enqueue(new BuildProgressInfo(
                 OperationId: "op-ob-tpl-1",
                 Stage: "Template is ready",
@@ -3126,18 +3174,23 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                     new BuildStepProgress("TemplateStep.StagingGuestDone", "Staged sandbox guest components"),
                     new BuildStepProgress("TemplateStep.SpecializingWindowsDone", "Completed first-boot Windows setup"),
                 ],
-                TargetName: "Office Review"));
+                TargetName: "Default Template"));
 
-            viewModel.Onboarding.SelectCustomTemplateChoiceCommand.Execute(null);
-            viewModel.Onboarding.CustomTemplateName = "Office Review";
-            viewModel.Onboarding.CustomTemplateDescription = "PDF & Office tools";
             await viewModel.Onboarding.ContinueFromTemplateStepCommand.ExecuteAsync(null);
             PumpUi(window);
 
             Assert.Equal(OnboardingStep.Ready, viewModel.Onboarding.CurrentStep);
-            Assert.Equal("Office Review", viewModel.Onboarding.SummaryDefaultTemplateName);
-            Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.CreateTemplate && r.CreateTemplate?.Name == "Office Review");
+            Assert.True(viewModel.Onboarding.IsSeg3Done);
+            Assert.False(viewModel.Onboarding.ShowSkipButton);
+            Assert.Equal("Default Template", viewModel.Onboarding.SummaryDefaultTemplateName);
+            Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.CreateTemplate && r.CreateTemplate?.Name == "Default Template");
             Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.GetTemplateBuildProgress && r.Name == "op-ob-tpl-1");
+            CaptureIfRequested(window, onboardingScreenshotDir, "oobe-step4-ready-light.png");
+            viewModel.Onboarding.ToggleThemeCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, onboardingScreenshotDir, "oobe-step4-ready-dark.png");
+            viewModel.Onboarding.ToggleThemeCommand.Execute(null);
+            PumpUi(window);
 
             // Step 4 -> Finish seamlessly switches to Home (Target: New) and persists OnboardingCompleted = true.
             await viewModel.Onboarding.FinishOnboardingCommand.ExecuteAsync(null);
@@ -3156,6 +3209,23 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             window.Close();
         }
 
+        // Verify localized Default Template naming collision resolution.
+        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.EnglishLanguageCode))
+        {
+            Assert.Equal("Default Template", OnboardingViewModel.ResolveDefaultTemplateName(["Custom Tools"], "Windows 11 Pro"));
+            Assert.Equal(
+                "Default Template (Windows 11 Pro)",
+                OnboardingViewModel.ResolveDefaultTemplateName(["Default Template"], "Windows 11 Pro"));
+        }
+
+        using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.SimplifiedChineseLanguageCode))
+        {
+            Assert.Equal("默认模板", OnboardingViewModel.ResolveDefaultTemplateName(["Custom Tools"], "Windows 11 Pro"));
+            Assert.Equal(
+                "默认模板 (Windows 11 Pro)",
+                OnboardingViewModel.ResolveDefaultTemplateName(["默认模板"], "Windows 11 Pro"));
+        }
+
         // Verify Skip persists OnboardingCompleted = true and never re-enters onboarding on subsequent refreshes.
         var skipBackend = new RecordingBackendClient(freshState);
         using var skipRail = new RecordingRailSessionController();
@@ -3166,12 +3236,325 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
         await skipVm.Onboarding.SkipOnboardingCommand.ExecuteAsync(null);
         Assert.False(skipVm.IsOnboardingActive);
+        Assert.Equal(NavigationSection.Home, skipVm.CurrentSection);
         Assert.Contains(
             skipBackend.SentRequests,
             r => r.Command == IpcCommands.UpdateSettings && r.Settings?.OnboardingCompleted == true);
 
         await skipVm.RefreshStateAsync();
         Assert.False(skipVm.IsOnboardingActive);
+
+        // Verify Skip during Step 2 (pure Base Image build) routes directly to BaseImages with ONLY base-image progress
+        // and Home shows BuildingBaseImage overlay.
+        BuildProgressInfo? liveBaseBuild = new(
+            OperationId: "op-skip-base",
+            Stage: "Installing Windows 11 Pro system files (54%)",
+            PercentComplete: 54,
+            IsCompleted: false,
+            StageKey: "BuildStep.ApplyImage",
+            StageArgs: ["Windows 11 Pro", "54"],
+            CompletedSteps:
+            [
+                new BuildStepProgress("BuildStep.MountIsoDone", "Verified Windows 11 ISO"),
+            ]);
+        var skipBaseBackend = new RecordingBackendClient(freshState);
+        skipBaseBackend.CustomHandler = (req, _) => req.Command == IpcCommands.GetStatus
+            ? Task.FromResult<IpcResponse?>(new IpcResponse(req.RequestId, Success: true, State: skipBaseBackend.CurrentState, BuildProgress: liveBaseBuild))
+            : Task.FromResult<IpcResponse?>(null);
+        using var skipBaseRail = new RecordingRailSessionController();
+        var skipBaseVm = new MainViewModel(skipBaseBackend, skipBaseRail);
+        skipBaseVm.Onboarding.BuildPollInterval = TimeSpan.FromSeconds(10);
+        skipBaseVm.Library.BaseImageBuildPollInterval = TimeSpan.FromSeconds(10);
+        var skipBaseWindow = new MainWindow(skipBaseVm, ownsViewModel: true, enableBackgroundPolling: false);
+        try
+        {
+            string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            skipBaseWindow.Show();
+            await skipBaseVm.RefreshStateAsync();
+            PumpUi(skipBaseWindow);
+            Assert.True(skipBaseVm.IsOnboardingActive);
+            Assert.Equal(OnboardingStep.Building, skipBaseVm.Onboarding.CurrentStep);
+            CaptureIfRequested(skipBaseWindow, screenshotDir, "oobe-step2-base-light.png");
+
+            await skipBaseVm.Onboarding.SkipOnboardingCommand.ExecuteAsync(null);
+            PumpUi(skipBaseWindow);
+            Assert.False(skipBaseVm.IsOnboardingActive);
+            Assert.Equal(NavigationSection.BaseImages, skipBaseVm.CurrentSection);
+            Assert.True(skipBaseVm.Library.IsBuilding);
+            Assert.False(skipBaseVm.Library.IsTemplateBuilding);
+            Assert.Equal(54, skipBaseVm.Library.BuildProgressPercent);
+            Assert.Equal(Loc.Instance.HomeBuildingBaseImageOverlayTitle, skipBaseVm.HomeOutdatedOverlayTitle);
+            Assert.True(skipBaseVm.ShowHomeOverlayBuildingIcon);
+            Assert.False(skipBaseVm.ShowHomeOverlayNoBaseImageIcon);
+            CaptureIfRequested(skipBaseWindow, screenshotDir, "oobe-skip-step2-baseimages-light.png");
+
+            skipBaseVm.NavigateHomeCommand.Execute(null);
+            PumpUi(skipBaseWindow);
+            CaptureIfRequested(skipBaseWindow, screenshotDir, "oobe-skip-step2-home-light.png");
+        }
+        finally
+        {
+            skipBaseWindow.AllowExit = true;
+            skipBaseWindow.Close();
+        }
+
+        // Verify mid-OOBE restart recovery (compatible base image exists, 0 templates, OnboardingCompleted == false):
+        // automatically resumes at Step 3a (TemplateGuide), and if a template build is running, resumes at Step 3b
+        // (BuildingTemplate); Skip during Step 3b routes directly to Templates (never BaseImages!).
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var builtBase = new BaseImageRecord(
+            Id: "base-ready-1",
+            Name: "Windows 11",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: @"C:\ProgramData\Sandvisor\base-images\base-ready-1.vhdx",
+            VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+            FileSizeBytes: 15L * 1024 * 1024 * 1024,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: now,
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
+        SandvisorStateDocument baseReadyNoTemplateState = freshState with
+        {
+            BaseImages = [builtBase],
+            Templates = [],
+        };
+
+        var resumeGuideBackend = new RecordingBackendClient(baseReadyNoTemplateState);
+        using var resumeGuideRail = new RecordingRailSessionController();
+        using var resumeGuideVm = new MainViewModel(resumeGuideBackend, resumeGuideRail);
+        await resumeGuideVm.RefreshStateAsync();
+        Assert.True(resumeGuideVm.IsOnboardingActive);
+        Assert.Equal(OnboardingStep.TemplateGuide, resumeGuideVm.Onboarding.CurrentStep);
+
+        BuildProgressInfo liveTemplateBuild = new(
+            OperationId: "op-skip-tpl",
+            Stage: "Completing first-boot Windows setup (this may take a few minutes)",
+            PercentComplete: 68,
+            IsCompleted: false,
+            StageKey: "TemplateStep.SpecializingWindows",
+            CompletedSteps:
+            [
+                new BuildStepProgress("TemplateStep.CreatingDiskDone", "Created template disk"),
+                new BuildStepProgress("TemplateStep.StagingGuestDone", "Staged sandbox guest components"),
+            ],
+            TargetName: "Default Template");
+        var skipTplBackend = new RecordingBackendClient(baseReadyNoTemplateState);
+        skipTplBackend.CustomHandler = (req, _) => req.Command == IpcCommands.GetStatus
+            ? Task.FromResult<IpcResponse?>(new IpcResponse(req.RequestId, Success: true, State: skipTplBackend.CurrentState, TemplateBuildProgress: liveTemplateBuild))
+            : Task.FromResult<IpcResponse?>(null);
+        using var skipTplRail = new RecordingRailSessionController();
+        var skipTplVm = new MainViewModel(skipTplBackend, skipTplRail);
+        skipTplVm.Onboarding.BuildPollInterval = TimeSpan.FromSeconds(10);
+        skipTplVm.Library.TemplateBuildPollInterval = TimeSpan.FromSeconds(10);
+        var skipTplWindow = new MainWindow(skipTplVm, ownsViewModel: true, enableBackgroundPolling: false);
+        try
+        {
+            string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            skipTplWindow.Show();
+            await skipTplVm.RefreshStateAsync();
+            PumpUi(skipTplWindow);
+            Assert.True(skipTplVm.IsOnboardingActive);
+            Assert.Equal(OnboardingStep.BuildingTemplate, skipTplVm.Onboarding.CurrentStep);
+            Assert.True(skipTplVm.Onboarding.IsCreatingTemplate);
+
+            // Capture Dark-mode Step 3b before skipping.
+            skipTplVm.Onboarding.ToggleThemeCommand.Execute(null);
+            PumpUi(skipTplWindow);
+            CaptureIfRequested(skipTplWindow, screenshotDir, "oobe-step3-building-dark.png");
+            skipTplVm.Onboarding.ToggleThemeCommand.Execute(null);
+            PumpUi(skipTplWindow);
+
+            await skipTplVm.Onboarding.SkipOnboardingCommand.ExecuteAsync(null);
+            PumpUi(skipTplWindow);
+            Assert.False(skipTplVm.IsOnboardingActive);
+            Assert.Equal(NavigationSection.Templates, skipTplVm.CurrentSection);
+            Assert.True(skipTplVm.Library.IsTemplateBuilding);
+            Assert.False(skipTplVm.Library.IsBuilding);
+            Assert.False(skipTplVm.Library.HasBuildProgress);
+            Assert.Equal(68, skipTplVm.Library.TemplateBuildProgressPercent);
+            Assert.Equal("Default Template", skipTplVm.Library.TemplateBuildTargetName);
+            Assert.Equal(Loc.Instance.HomeBuildingTemplateOverlayTitle, skipTplVm.HomeOutdatedOverlayTitle);
+            Assert.True(skipTplVm.ShowHomeOverlayBuildingIcon);
+            CaptureIfRequested(skipTplWindow, screenshotDir, "oobe-skip-step3-templates-light.png");
+
+            // Also verify BaseImages page has NO template progress mixed in after Step 3 skip.
+            skipTplVm.NavigateBaseImagesCommand.Execute(null);
+            PumpUi(skipTplWindow);
+            CaptureIfRequested(skipTplWindow, screenshotDir, "oobe-skip-step3-baseimages-clean-light.png");
+
+            // Capture Dark-mode Templates page and Home overlay for complete Light/Dark visual proof.
+            skipTplVm.NavigateTemplatesCommand.Execute(null);
+            skipTplVm.ToggleThemeCommand.Execute(null);
+            PumpUi(skipTplWindow);
+            CaptureIfRequested(skipTplWindow, screenshotDir, "oobe-skip-step3-templates-dark.png");
+
+            skipTplVm.NavigateHomeCommand.Execute(null);
+            PumpUi(skipTplWindow);
+            CaptureIfRequested(skipTplWindow, screenshotDir, "oobe-skip-step3-home-dark.png");
+        }
+        finally
+        {
+            skipTplWindow.AllowExit = true;
+            skipTplWindow.Close();
+        }
+
+        // Regression tests for async race conditions verified during independent review:
+        // (a) Cancel racing with clean TemplateStep.Ready completion transitions to Ready (not falsely canceled).
+        var cancelReadyRaceBackend = new RecordingBackendClient(baseReadyNoTemplateState);
+        var readyTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-race-ready",
+            Name: "Default Template",
+            Description: string.Empty,
+            BaseImageId: builtBase.Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-race-ready.vhdx",
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+        cancelReadyRaceBackend.CustomHandler = (req, _) =>
+        {
+            if (req.Command == IpcCommands.CreateTemplate)
+            {
+                return Task.FromResult<IpcResponse?>(new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    State: cancelReadyRaceBackend.CurrentState,
+                    TemplateBuildProgress: new BuildProgressInfo(
+                        OperationId: "op-race-ready",
+                        Stage: "Finalizing template configuration",
+                        PercentComplete: 95,
+                        IsCompleted: false,
+                        StageKey: "TemplateStep.Finalizing",
+                        TargetName: "Default Template")));
+            }
+
+            if (req.Command == IpcCommands.CancelTemplateBuild)
+            {
+                cancelReadyRaceBackend.UpdateState(s => s with { Templates = [readyTemplate] });
+                return Task.FromResult<IpcResponse?>(new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    State: cancelReadyRaceBackend.CurrentState,
+                    Template: readyTemplate,
+                    TemplateBuildProgress: new BuildProgressInfo(
+                        OperationId: "op-race-ready",
+                        Stage: "Template is ready",
+                        PercentComplete: 100,
+                        IsCompleted: true,
+                        StageKey: "TemplateStep.Ready",
+                        TargetName: "Default Template")));
+            }
+
+            return Task.FromResult<IpcResponse?>(null);
+        };
+        using var cancelReadyRaceRail = new RecordingRailSessionController();
+        using var cancelReadyRaceVm = new MainViewModel(cancelReadyRaceBackend, cancelReadyRaceRail);
+        cancelReadyRaceVm.Onboarding.BuildPollInterval = TimeSpan.FromSeconds(10);
+        await cancelReadyRaceVm.RefreshStateAsync();
+        Assert.Equal(OnboardingStep.TemplateGuide, cancelReadyRaceVm.Onboarding.CurrentStep);
+
+        Task raceCreateTask = cancelReadyRaceVm.Onboarding.ContinueFromTemplateStepCommand.ExecuteAsync(null);
+        Assert.Equal(OnboardingStep.BuildingTemplate, cancelReadyRaceVm.Onboarding.CurrentStep);
+        await cancelReadyRaceVm.Onboarding.CancelTemplateBuildCommand.ExecuteAsync(null);
+        await raceCreateTask;
+        Assert.Equal(OnboardingStep.Ready, cancelReadyRaceVm.Onboarding.CurrentStep);
+        Assert.Equal("Default Template", cancelReadyRaceVm.Onboarding.SummaryDefaultTemplateName);
+
+        // (b) Clicking Skip while CreateTemplate IPC is in flight must not start an orphaned OOBE poll loop.
+        var inFlightCreateTcs = new TaskCompletionSource<IpcResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inFlightSkipBackend = new RecordingBackendClient(baseReadyNoTemplateState);
+        inFlightSkipBackend.CustomHandler = (req, _) => req.Command == IpcCommands.CreateTemplate
+            ? inFlightCreateTcs.Task.ContinueWith<IpcResponse?>(t => t.Result, TaskScheduler.Default)
+            : Task.FromResult<IpcResponse?>(null);
+        using var inFlightSkipRail = new RecordingRailSessionController();
+        using var inFlightSkipVm = new MainViewModel(inFlightSkipBackend, inFlightSkipRail);
+        inFlightSkipVm.Onboarding.BuildPollInterval = TimeSpan.FromMilliseconds(20);
+        await inFlightSkipVm.RefreshStateAsync();
+        Assert.Equal(OnboardingStep.TemplateGuide, inFlightSkipVm.Onboarding.CurrentStep);
+
+        Task pendingCreateTask = inFlightSkipVm.Onboarding.ContinueFromTemplateStepCommand.ExecuteAsync(null);
+        Assert.Equal(OnboardingStep.BuildingTemplate, inFlightSkipVm.Onboarding.CurrentStep);
+
+        await inFlightSkipVm.Onboarding.SkipOnboardingCommand.ExecuteAsync(null);
+        Assert.False(inFlightSkipVm.IsOnboardingActive);
+        Assert.Equal(NavigationSection.Templates, inFlightSkipVm.CurrentSection);
+
+        inFlightCreateTcs.SetResult(new IpcResponse(
+            "req-inflight",
+            Success: true,
+            State: inFlightSkipBackend.CurrentState,
+            TemplateBuildProgress: new BuildProgressInfo(
+                OperationId: "op-inflight-skip",
+                Stage: "Staging sandbox guest components",
+                PercentComplete: 40,
+                IsCompleted: false,
+                StageKey: "TemplateStep.StagingGuest",
+                TargetName: "Default Template")));
+        await pendingCreateTask;
+        await Task.Delay(60);
+        Assert.False(inFlightSkipVm.Onboarding.IsCreatingTemplate);
+        Assert.DoesNotContain(inFlightSkipBackend.SentRequests, r => r.Command == IpcCommands.GetTemplateBuildProgress);
+
+        // (c) LibraryViewModel.SyncLiveBuildProgress ignores stale completed op-1 and null progress while op-2 starts/runs.
+        var inFlightLibraryBuildTcs = new TaskCompletionSource<IpcResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var libraryRaceBackend = new RecordingBackendClient(freshState with { Settings = freshState.Settings with { OnboardingCompleted = true } });
+        libraryRaceBackend.CustomHandler = (req, _) => req.Command == IpcCommands.BuildBaseImage
+            ? inFlightLibraryBuildTcs.Task.ContinueWith<IpcResponse?>(t => t.Result, TaskScheduler.Default)
+            : Task.FromResult<IpcResponse?>(null);
+        using var libraryRaceRail = new RecordingRailSessionController();
+        using var libraryRaceVm = new MainViewModel(libraryRaceBackend, libraryRaceRail);
+        libraryRaceVm.Library.BaseImageBuildPollInterval = TimeSpan.FromSeconds(10);
+        libraryRaceVm.Library.IsoPath = @"C:\ISOs\Win11.iso";
+        await libraryRaceVm.Library.InspectIsoCommand.ExecuteAsync(null);
+
+        Task libraryBuildTask = libraryRaceVm.Library.BuildEditionCommand.ExecuteAsync(libraryRaceVm.Library.IsoEditions[0]);
+        Assert.True(libraryRaceVm.Library.IsBuilding);
+
+        // Refresh landing with null or stale completed progress while BuildBaseImage IPC is in flight must not clear IsBuilding.
+        libraryRaceVm.Library.SyncLiveBuildProgress(null);
+        libraryRaceVm.Library.SyncLiveBuildProgress(new BuildProgressInfo(
+            OperationId: "op-old-1",
+            Stage: "Base image is ready",
+            PercentComplete: 100,
+            IsCompleted: true,
+            StageKey: "BuildStep.BaseImageReady"));
+        Assert.True(libraryRaceVm.Library.IsBuilding);
+
+        inFlightLibraryBuildTcs.SetResult(new IpcResponse(
+            "req-lib-build",
+            Success: true,
+            State: libraryRaceBackend.CurrentState,
+            BuildProgress: new BuildProgressInfo(
+                OperationId: "op-new-2",
+                Stage: "Installing Windows 11 Pro system files (22%)",
+                PercentComplete: 22,
+                IsCompleted: false,
+                StageKey: "BuildStep.ApplyImage",
+                StageArgs: ["Windows 11 Pro", "22"])));
+        await Task.Delay(30);
+        Assert.True(libraryRaceVm.Library.IsBuilding);
+        Assert.Equal(22, libraryRaceVm.Library.BuildProgressPercent);
+
+        // Stale completed op-old-1 arriving while op-new-2 is active must not cancel or clear op-new-2.
+        libraryRaceVm.Library.SyncLiveBuildProgress(new BuildProgressInfo(
+            OperationId: "op-old-1",
+            Stage: "Base image is ready",
+            PercentComplete: 100,
+            IsCompleted: true,
+            StageKey: "BuildStep.BaseImageReady"));
+        Assert.True(libraryRaceVm.Library.IsBuilding);
+        Assert.Equal(22, libraryRaceVm.Library.BuildProgressPercent);
+
+        // Matching completion for op-new-2 clears cleanly.
+        libraryRaceVm.Library.SyncLiveBuildProgress(new BuildProgressInfo(
+            OperationId: "op-new-2",
+            Stage: "Base image is ready",
+            PercentComplete: 100,
+            IsCompleted: true,
+            StageKey: "BuildStep.BaseImageReady"));
+        await libraryBuildTask;
+        Assert.False(libraryRaceVm.Library.IsBuilding);
     }
 
     [AvaloniaFact]
@@ -4112,13 +4495,13 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             viewModel.NavigateBaseImagesCommand.Execute(null);
             viewModel.Library.SyncLiveBuildProgress(new BuildProgressInfo(
                 OperationId: "op-no-pct",
-                Stage: "Completing first-boot Windows setup (this may take a few minutes)",
+                Stage: "Finalizing base image",
                 PercentComplete: 72,
                 IsCompleted: false,
-                StageKey: "BuildStep.Specialize",
+                StageKey: "BuildStep.SealBaseImage",
                 CompletedSteps:
                 [
-                    new BuildStepProgress("BuildStep.MountIsoDone", "Mounted Windows 11 ISO"),
+                    new BuildStepProgress("BuildStep.MountIsoDone", "Verified Windows 11 ISO"),
                 ]));
             PumpUi(window);
             BaseImagesView baseImagesView = FindSingleDescendant<BaseImagesView>(window);
@@ -4156,10 +4539,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             viewModel.Onboarding.CurrentStep = OnboardingStep.Building;
             viewModel.Onboarding.ApplyBuildProgress(new BuildProgressInfo(
                 OperationId: "op-ob-nopct",
-                Stage: SandvisorLocalizer.Get("BuildStep.Specialize"),
+                Stage: SandvisorLocalizer.Get("BuildStep.SealBaseImage"),
                 PercentComplete: 78,
                 IsCompleted: false,
-                StageKey: "BuildStep.Specialize",
+                StageKey: "BuildStep.SealBaseImage",
                 CompletedSteps:
                 [
                     new BuildStepProgress("BuildStep.MountIsoDone", SandvisorLocalizer.Get("BuildStep.MountIsoDone")),
@@ -7278,7 +7661,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 tb => tb.IsEffectivelyVisible && string.Equals(tb.Text, Loc.Instance.SandboxesTempSnapshotsUnavailableTitle, StringComparison.Ordinal));
 
             // =========================================================================
-            // 2. ISO Import Default Naming & CreateDefaultTemplate Flag
+            // 2. ISO Import Default Naming (Pure Base Image Build Across Library & OOBE)
             // =========================================================================
             backend.CustomIsoEditions =
             [
@@ -7304,7 +7687,6 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             IpcRequest libraryBuildReq = backend.SentRequests.Last(r => r.Command == IpcCommands.BuildBaseImage);
             Assert.NotNull(libraryBuildReq.BuildBaseImage);
             Assert.Equal("Windows 11", libraryBuildReq.BuildBaseImage.Name);
-            Assert.False(libraryBuildReq.BuildBaseImage.CreateDefaultTemplate);
 
             // Second inspect after "Windows 11" exists must increment cleanly to "Windows 11 (2)".
             viewModel.Library.ToggleImportIsoPanelCommand.Execute(null);
@@ -7314,7 +7696,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             viewModel.Library.CloseImportIsoPanelCommand.Execute(null);
             PumpUi(window);
 
-            // OnboardingViewModel build MUST send CreateDefaultTemplate == true!
+            // OnboardingViewModel Step 2 also sends a pure BuildBaseImage request without creating templates inline.
+            int templateCountBeforeOnboardingBuild = viewModel.Library.Templates.Count;
             await viewModel.Onboarding.InspectIsoAsync(@"C:\ISOs\Win11_24H2_EduPro.iso");
             Assert.DoesNotContain("Education", viewModel.Onboarding.DefaultImageNamePlaceholder, StringComparison.OrdinalIgnoreCase);
             await viewModel.Onboarding.StartBuildCommand.ExecuteAsync(null);
@@ -7322,7 +7705,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             IpcRequest onboardingBuildReq = backend.SentRequests.Last(r => r.Command == IpcCommands.BuildBaseImage);
             Assert.NotNull(onboardingBuildReq.BuildBaseImage);
-            Assert.True(onboardingBuildReq.BuildBaseImage.CreateDefaultTemplate);
+            Assert.Equal("Windows 11", onboardingBuildReq.BuildBaseImage.Name);
+            Assert.Equal(templateCountBeforeOnboardingBuild, viewModel.Library.Templates.Count);
 
             // =========================================================================
             // 3. Inspector True Process Tree (Guides, Provenance, Collapse/Expand)
@@ -10417,7 +10801,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.False(viewModel.ShowHomeOverlayNoBaseImageIcon);
             Assert.Equal(Loc.Instance.HomeBuildingTemplateOverlayTitle, viewModel.HomeOutdatedOverlayTitle);
 
-            // 4. 0 base images (with build cleared) shows NoBaseImage overlay and navigates to BaseImages.
+            // 4. 0 base images with active BuildProgress shows BuildingBaseImage overlay and navigates to BaseImages.
             activeTemplateBuildProgress = null;
             backend.UpdateState(state => state with
             {
@@ -10427,6 +10811,35 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             await viewModel.RefreshStateAsync();
             PumpUi(window);
 
+            viewModel.Library.BaseImageBuildPollInterval = TimeSpan.FromSeconds(10);
+            viewModel.Library.SyncLiveBuildProgress(new BuildProgressInfo(
+                OperationId: "op-r10-base-build",
+                Stage: "Installing Windows 11 Pro system files (38%)",
+                PercentComplete: 38,
+                IsCompleted: false,
+                StageKey: "BuildStep.ApplyImage",
+                StageArgs: ["Windows 11 Pro", "38"]));
+            PumpUi(window);
+
+            Assert.True(viewModel.Library.IsBuilding);
+            Assert.True(viewModel.IsHomeComposerLocked);
+            Assert.True(viewModel.ShowHomeOutdatedComposerOverlay);
+            Assert.True(viewModel.ShowHomeOverlayBuildingIcon);
+            Assert.False(viewModel.ShowHomeOverlayNoBaseImageIcon);
+            Assert.Equal(Loc.Instance.HomeBuildingBaseImageOverlayTitle, viewModel.HomeOutdatedOverlayTitle);
+            Assert.Equal(Loc.Instance.HomeBuildingBaseImageOverlayAction, viewModel.HomeOutdatedOverlayActionText);
+
+            viewModel.NavigateFromHomeOutdatedOverlayCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.BaseImages, viewModel.CurrentSection);
+
+            // 5. 0 base images (with build cleared) shows NoBaseImage overlay and navigates to BaseImages.
+            viewModel.NavigateHomeCommand.Execute(null);
+            viewModel.Library.SyncLiveBuildProgress(null);
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.Library.IsBuilding);
             Assert.False(viewModel.Library.IsTemplateBuilding);
             Assert.True(viewModel.IsHomeComposerLocked);
             Assert.True(viewModel.ShowHomeOutdatedComposerOverlay);
@@ -13183,6 +13596,190 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         }
         finally
         {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task TopBarStatusAndPopoverDistinguishWarmStandbyPreparingFailedIdleAndReadyStates()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+
+        SandvisorStateDocument seedState = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+        WarmStandbyStatus currentStandby = new(
+            Enabled: true,
+            Ready: false,
+            TemplateId: null,
+            TemplateName: null,
+            ComputeSystemId: null,
+            EstimatedMemoryMb: 0,
+            IsPreparing: true,
+            LastError: null);
+
+        var backend = new RecordingBackendClient(seedState, CreateSeedRunning());
+        backend.CustomHandler = (request, _) =>
+        {
+            if (request.Command == IpcCommands.GetStatus)
+            {
+                return Task.FromResult<IpcResponse?>(new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    State: backend.CurrentState,
+                    RunningSandboxes: [.. backend.RunningSandboxes],
+                    StandbyStatus: currentStandby,
+                    HostGpus: backend.HostGpus,
+                    HasAdminAccess: backend.HasAdminAccess,
+                    HasOtherUsersResources: backend.HasOtherUsersResources));
+            }
+
+            return Task.FromResult<IpcResponse?>(null);
+        };
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+            // 1. Preparing state (Enabled=true, Ready=false, IsPreparing=true) -> blue spinner pill.
+            Assert.True(viewModel.IsSidebarStatusBusy);
+            Assert.True(viewModel.IsTopBarStatusBusyPill);
+            Assert.False(viewModel.IsTopBarStatusWarnPill);
+            Assert.False(viewModel.IsStandbyDotWarn);
+            Assert.Equal(Loc.Instance.StandbyPreparing, viewModel.StandbyStatusText);
+            Assert.Equal(Loc.Instance.StandbyPreparing, viewModel.StatusPopoverQuickLaunchValue);
+
+            Button? busyButton = window.FindControl<Button>("TopBarStatusBusyButton");
+            Button? warnButton = window.FindControl<Button>("TopBarStatusWarnButton");
+            Assert.NotNull(busyButton);
+            Assert.NotNull(warnButton);
+            Assert.True(busyButton.IsEffectivelyVisible);
+            Assert.False(warnButton.IsEffectivelyVisible);
+
+            viewModel.ToggleStatusPopoverCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "standby-preparing-popover-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "standby-preparing-popover-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            // 2. Failed state (Enabled=true, Ready=false, IsPreparing=false, LastError!=null) -> amber warning pill & card.
+            currentStandby = new WarmStandbyStatus(
+                Enabled: true,
+                Ready: false,
+                TemplateId: null,
+                TemplateName: null,
+                ComputeSystemId: null,
+                EstimatedMemoryMb: 0,
+                IsPreparing: false,
+                LastError: "HCS operation 'HcsStartComputeSystem' failed with HRESULT 0x80070005: Access is denied.");
+
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.IsSidebarStatusBusy);
+            Assert.False(viewModel.IsTopBarStatusBusyPill);
+            Assert.True(viewModel.HasWarmStandbyFailure);
+            Assert.True(viewModel.IsStandbyDotWarn);
+            Assert.True(viewModel.IsTopBarStatusWarnPill);
+            Assert.True(viewModel.HasStatusPopoverWarningCard);
+            Assert.False(busyButton.IsEffectivelyVisible);
+            Assert.True(warnButton.IsEffectivelyVisible);
+            Assert.Equal(Loc.Instance.StandbyFailed, viewModel.StandbyStatusText);
+            Assert.Equal(Loc.Instance.StandbyFailedShort, viewModel.StatusPopoverQuickLaunchValue);
+            Assert.Equal(Loc.Instance.StandbyFailedTooltip, viewModel.StatusPopoverWarningMessage);
+
+            // Onboarding summary mirrors Failed state accurately when synced during onboarding.
+            viewModel.Onboarding.SyncFromState(seedState, currentStandby);
+            Assert.False(viewModel.Onboarding.IsStandbyDotBlue);
+            Assert.True(viewModel.Onboarding.IsStandbyDotWarn);
+            Assert.False(viewModel.Onboarding.IsStandbyDotOn);
+            Assert.Equal(Loc.Instance.StandbyFailed, viewModel.Onboarding.SummaryStandbyText);
+
+            CaptureIfRequested(window, captureDir, "standby-failed-popover-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "standby-failed-popover-dark.png");
+
+            // Live zh-CN switch refreshes failed pill, popover row, and warning card immediately.
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+            Assert.Equal("快速启动准备失败", viewModel.StandbyStatusText);
+            Assert.Equal("准备失败", viewModel.StatusPopoverQuickLaunchValue);
+            Assert.Equal("后台快速启动准备失败，请在活动日志中查看详情。", viewModel.StatusPopoverWarningMessage);
+            CaptureIfRequested(window, captureDir, "standby-failed-popover-zh-dark.png");
+
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "standby-failed-popover-zh-light.png");
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+
+            // 3. Idle state (Enabled=true, Ready=false, IsPreparing=false, LastError=null) -> calm icon-only, NOT Preparing.
+            currentStandby = new WarmStandbyStatus(
+                Enabled: true,
+                Ready: false,
+                TemplateId: null,
+                TemplateName: null,
+                ComputeSystemId: null,
+                EstimatedMemoryMb: 0,
+                IsPreparing: false,
+                LastError: null);
+
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.IsSidebarStatusBusy);
+            Assert.False(viewModel.HasWarmStandbyFailure);
+            Assert.False(viewModel.IsStandbyDotWarn);
+            Assert.True(viewModel.IsTopBarStatusIconOnly);
+            Assert.Equal(Loc.Instance.StandbyStandingBy, viewModel.StandbyStatusText);
+            Assert.Equal(Loc.Instance.StandbyStandingBy, viewModel.StatusPopoverQuickLaunchValue);
+            viewModel.Onboarding.SyncFromState(seedState, currentStandby);
+            Assert.False(viewModel.Onboarding.IsStandbyDotBlue);
+            Assert.False(viewModel.Onboarding.IsStandbyDotWarn);
+            Assert.True(viewModel.Onboarding.IsStandbyDotOff);
+
+            // 4. Ready state (Enabled=true, Ready=true) -> green dot, icon-only top bar, Ready popover value.
+            currentStandby = new WarmStandbyStatus(
+                Enabled: true,
+                Ready: true,
+                TemplateId: CleanTemplateId,
+                TemplateName: "Clean System",
+                ComputeSystemId: "standby-ready-vm",
+                EstimatedMemoryMb: 128,
+                IsPreparing: false,
+                LastError: null);
+
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.IsSidebarStatusBusy);
+            Assert.False(viewModel.IsStandbyDotWarn);
+            Assert.True(viewModel.IsStandbyDotOn);
+            Assert.True(viewModel.IsTopBarStatusIconOnly);
+            Assert.Equal(Loc.Instance.StatusPopoverReady, viewModel.StatusPopoverQuickLaunchValue);
+            viewModel.Onboarding.SyncFromState(seedState, currentStandby);
+            Assert.True(viewModel.Onboarding.IsStandbyDotOn);
+
+            CaptureIfRequested(window, captureDir, "standby-ready-popover-light.png");
+            viewModel.CloseStatusPopoverCommand.Execute(null);
+            PumpUi(window);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
             window.Close();
         }
     }

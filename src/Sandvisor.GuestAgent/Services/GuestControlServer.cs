@@ -112,7 +112,7 @@ public sealed class GuestControlServer : IAsyncDisposable
 
     private const string FallbackAgentVersion = "1.4.0";
     private const int MaxReadFileChunkBytes = 1024 * 1024;
-    private const int MaxDiagnosticsPayloadBytes = 256 * 1024;
+    private const int MaxDiagnosticsPayloadBytes = 1024 * 1024;
     private const uint TokenQuery = 0x0008u;
     private const uint TokenAdjustPrivileges = 0x0020u;
     private const uint SePrivilegeEnabled = 0x00000002u;
@@ -148,6 +148,7 @@ public sealed class GuestControlServer : IAsyncDisposable
     private readonly Action? _customStop;
     private readonly string? _railTrackerPipeName;
     private readonly bool _applyGuestSessionHardening;
+    private readonly bool _launchProcessesWithoutWindow;
     private readonly GuestDiagnosticRingBuffer? _diagnosticRingBuffer;
     private readonly ILogger<GuestControlServer>? _logger;
     private readonly string _agentInstanceId;
@@ -198,7 +199,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         GuestSessionKeyStore? sessionKeyStore = null,
         bool enforceRailCallerImagePath = false,
         string? vpnExecutablePathForAcl = null,
-        string? allowedUpgradeDirectory = null)
+        string? allowedUpgradeDirectory = null,
+        bool launchProcessesWithoutWindow = false)
     {
         _mountManager = mountManager ?? new Plan9MountManager();
         _ownsMountManager = mountManager is null || ownsMountManager;
@@ -216,6 +218,7 @@ public sealed class GuestControlServer : IAsyncDisposable
         _scheduleServiceRestartAction = scheduleServiceRestartAction ?? ScheduleDetachedServiceRestart;
         _logger = logger;
         _applyGuestSessionHardening = applyGuestSessionHardening;
+        _launchProcessesWithoutWindow = launchProcessesWithoutWindow;
         _diagnosticRingBuffer = diagnosticRingBuffer;
         _agentInstanceId = string.IsNullOrWhiteSpace(agentInstanceId)
             ? Guid.NewGuid().ToString("N")
@@ -242,7 +245,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         string? agentInstanceId = null,
         GuestSessionKeyStore? sessionKeyStore = null,
         bool enforceRailCallerImagePath = false,
-        string? allowedUpgradeDirectory = null)
+        string? allowedUpgradeDirectory = null,
+        bool launchProcessesWithoutWindow = false)
         : this(
             mountManager,
             ownsMountManager,
@@ -259,7 +263,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             agentInstanceId: agentInstanceId,
             sessionKeyStore: sessionKeyStore,
             enforceRailCallerImagePath: enforceRailCallerImagePath,
-            allowedUpgradeDirectory: allowedUpgradeDirectory)
+            allowedUpgradeDirectory: allowedUpgradeDirectory,
+            launchProcessesWithoutWindow: launchProcessesWithoutWindow)
     {
         ArgumentNullException.ThrowIfNull(tcpListener);
         _tcpListener = tcpListener;
@@ -283,7 +288,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         string? agentInstanceId = null,
         GuestSessionKeyStore? sessionKeyStore = null,
         bool enforceRailCallerImagePath = false,
-        string? allowedUpgradeDirectory = null)
+        string? allowedUpgradeDirectory = null,
+        bool launchProcessesWithoutWindow = false)
         : this(
             mountManager,
             ownsMountManager,
@@ -300,7 +306,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             agentInstanceId: agentInstanceId,
             sessionKeyStore: sessionKeyStore,
             enforceRailCallerImagePath: enforceRailCallerImagePath,
-            allowedUpgradeDirectory: allowedUpgradeDirectory)
+            allowedUpgradeDirectory: allowedUpgradeDirectory,
+            launchProcessesWithoutWindow: launchProcessesWithoutWindow)
     {
         ArgumentNullException.ThrowIfNull(acceptClientStreamAsync);
         _customAcceptAsync = acceptClientStreamAsync;
@@ -346,7 +353,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         string? agentInstanceId = null,
         GuestSessionKeyStore? sessionKeyStore = null,
         bool enforceRailCallerImagePath = false,
-        string? allowedUpgradeDirectory = null)
+        string? allowedUpgradeDirectory = null,
+        bool launchProcessesWithoutWindow = false)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(listenPort);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(listenPort, ushort.MaxValue);
@@ -369,7 +377,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             agentInstanceId: agentInstanceId,
             sessionKeyStore: sessionKeyStore,
             enforceRailCallerImagePath: enforceRailCallerImagePath,
-            allowedUpgradeDirectory: allowedUpgradeDirectory);
+            allowedUpgradeDirectory: allowedUpgradeDirectory,
+            launchProcessesWithoutWindow: launchProcessesWithoutWindow);
     }
 
     internal static void ApplyGuestSessionHardeningBestEffort(
@@ -1521,7 +1530,8 @@ public sealed class GuestControlServer : IAsyncDisposable
                     request.WorkingDirectory,
                     request.Arguments,
                     forceSeparateExplorer: false,
-                    onProcessCreatedSuspended: onCreatedSuspended);
+                    onProcessCreatedSuspended: onCreatedSuspended,
+                    createNoWindow: _launchProcessesWithoutWindow);
                 launchedPid = launch.ProcessId;
 
                 if (launchedPid > 0 && launchedPid != Environment.ProcessId)
@@ -1658,53 +1668,71 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
 
         TimeSpan uptime = DateTimeOffset.UtcNow - _startedAtUtc;
-        IReadOnlyList<string> ringEntries = _diagnosticRingBuffer?.GetSnapshot() ?? [];
+        IReadOnlyList<string> pinnedStartup = [];
+        IReadOnlyList<string> rollingTail = [];
+        long evictedCount = 0;
+        _diagnosticRingBuffer?.GetSplitSnapshot(out pinnedStartup, out rollingTail, out evictedCount);
+
         string railExecTail = GuestDiagnosticRingBuffer.ReadRailExecLogTail(
             GuestDiagnosticRingBuffer.DefaultRailExecTailBytes);
 
-        var sb = new StringBuilder(4096);
-        sb.AppendLine("Guest Runtime Diagnostics");
-        sb.AppendLine("=========================");
-        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"CapturedAtUtc: {DateTimeOffset.UtcNow:O}"));
-        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"GuestAgentVersion: {AgentVersion}"));
-        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ProcessId: {Environment.ProcessId}"));
-        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"OSVersion: {Environment.OSVersion}"));
-        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"StartedAtUtc: {_startedAtUtc:O}"));
-        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"UptimeSeconds: {uptime.TotalSeconds:F1}"));
-        sb.AppendLine(string.Create(
+        var headerBuilder = new StringBuilder(4096);
+        headerBuilder.AppendLine("Guest Runtime Diagnostics");
+        headerBuilder.AppendLine("=========================");
+        headerBuilder.AppendLine(string.Create(CultureInfo.InvariantCulture, $"CapturedAtUtc: {DateTimeOffset.UtcNow:O}"));
+        headerBuilder.AppendLine(string.Create(CultureInfo.InvariantCulture, $"GuestAgentVersion: {AgentVersion}"));
+        headerBuilder.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ProcessId: {Environment.ProcessId}"));
+        headerBuilder.AppendLine(string.Create(CultureInfo.InvariantCulture, $"OSVersion: {Environment.OSVersion}"));
+        headerBuilder.AppendLine(string.Create(CultureInfo.InvariantCulture, $"StartedAtUtc: {_startedAtUtc:O}"));
+        headerBuilder.AppendLine(string.Create(CultureInfo.InvariantCulture, $"UptimeSeconds: {uptime.TotalSeconds:F1}"));
+        headerBuilder.AppendLine(string.Create(
             CultureInfo.InvariantCulture,
             $"DebugLoggingEnabled: {_diagnosticRingBuffer?.IsDebugEnabled ?? false}"));
-        sb.AppendLine(string.Create(
+        headerBuilder.AppendLine(string.Create(
             CultureInfo.InvariantCulture,
             $"TelemetryEnabled: {_telemetryCollector.IsTelemetryEnabled} (TrackShellChildren={_telemetryCollector.TrackInteractiveShellChildren})"));
-        sb.AppendLine(string.Create(
+        headerBuilder.AppendLine(string.Create(
             CultureInfo.InvariantCulture,
             $"Sessions: InteractiveRail={interactiveSessionCount}, ActiveProcesses={activeProcesses}, ProcessTreeExited={processTreeExited}, ActiveControlClients={_activeClients.Count}"));
-        sb.AppendLine();
-        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"GuestAgent Log Ring Buffer ({ringEntries.Count} entries)"));
-        sb.AppendLine("----------------------------------------");
+        headerBuilder.AppendLine();
+        headerBuilder.AppendLine("Guest Subsystem Snapshot");
+        headerBuilder.AppendLine("------------------------");
+        headerBuilder.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ETW: {_telemetryCollector.BuildDiagnosticSummary()}"));
+        headerBuilder.AppendLine(string.Create(CultureInfo.InvariantCulture, $"GPU-PV: {GuestGpuDriverService.BuildDiagnosticSummary()}"));
+        headerBuilder.AppendLine(string.Create(CultureInfo.InvariantCulture, $"Plan9: {_mountManager.BuildDiagnosticSummary()}"));
+        headerBuilder.AppendLine();
 
-        if (ringEntries.Count == 0)
+        if (pinnedStartup.Count > 0)
         {
-            sb.AppendLine("(no entries)");
-        }
-        else
-        {
-            for (int i = 0; i < ringEntries.Count; i++)
+            headerBuilder.AppendLine(string.Create(
+                CultureInfo.InvariantCulture,
+                $"GuestAgent Startup Log (pinned {pinnedStartup.Count} entries)"));
+            headerBuilder.AppendLine("----------------------------------------");
+            for (int i = 0; i < pinnedStartup.Count; i++)
             {
-                sb.AppendLine(ringEntries[i]);
+                headerBuilder.AppendLine(pinnedStartup[i]);
             }
+
+            headerBuilder.AppendLine();
         }
 
+        string? railExecSection = null;
         if (!string.IsNullOrWhiteSpace(railExecTail))
         {
-            sb.AppendLine();
-            sb.AppendLine("Session Launcher Log Tail");
-            sb.AppendLine("-------------------------");
-            sb.AppendLine(railExecTail);
+            var railSb = new StringBuilder(railExecTail.Length + 96);
+            railSb.AppendLine();
+            railSb.AppendLine("Session Launcher Log Tail");
+            railSb.AppendLine("-------------------------");
+            railSb.AppendLine(railExecTail);
+            railExecSection = railSb.ToString();
         }
 
-        string combined = CapUtf8Payload(sb.ToString(), MaxDiagnosticsPayloadBytes);
+        string combined = AssembleBudgetedDiagnosticsPayload(
+            headerBuilder.ToString(),
+            rollingTail,
+            evictedCount,
+            railExecSection,
+            MaxDiagnosticsPayloadBytes);
 
         return new GuestControlResponse(
             RequestId: requestId,
@@ -1713,30 +1741,101 @@ public sealed class GuestControlServer : IAsyncDisposable
             DiagnosticsLog: combined);
     }
 
-    private static string CapUtf8Payload(string text, int maxUtf8Bytes)
+    private static string AssembleBudgetedDiagnosticsPayload(
+        string headerAndPinnedSection,
+        IReadOnlyList<string> rollingTail,
+        long evictedCount,
+        string? railExecSection,
+        int maxUtf8Bytes)
+    {
+        const string TailHeaderPrefix = "GuestAgent Rolling Log Tail";
+        const string TruncationMarker = "[... older rolling log entries omitted to fit 1 MB diagnostics payload cap ...]";
+
+        int headerBytes = Encoding.UTF8.GetByteCount(headerAndPinnedSection);
+        int railBytes = string.IsNullOrEmpty(railExecSection) ? 0 : Encoding.UTF8.GetByteCount(railExecSection);
+        int overheadBytes = 256;
+
+        // Always keep header + subsystem snapshot + pinned startup section intact; trim only oldest rolling entries.
+        int remainingForTail = maxUtf8Bytes - headerBytes - railBytes - overheadBytes;
+        if (remainingForTail <= 0)
+        {
+            string fallback = string.IsNullOrEmpty(railExecSection)
+                ? headerAndPinnedSection
+                : headerAndPinnedSection + railExecSection;
+            return CapUtf8PayloadKeepHead(fallback, maxUtf8Bytes);
+        }
+
+        int startIdx = rollingTail.Count;
+        int usedTailBytes = 0;
+        int nlBytes = Encoding.UTF8.GetByteCount(Environment.NewLine);
+        for (int i = rollingTail.Count - 1; i >= 0; i--)
+        {
+            int entryBytes = Encoding.UTF8.GetByteCount(rollingTail[i]) + nlBytes;
+            if (usedTailBytes + entryBytes > remainingForTail)
+            {
+                break;
+            }
+
+            usedTailBytes += entryBytes;
+            startIdx = i;
+        }
+
+        bool omittedRolling = startIdx > 0;
+        var sb = new StringBuilder(Math.Min(maxUtf8Bytes, headerAndPinnedSection.Length + usedTailBytes + 512));
+        sb.Append(headerAndPinnedSection);
+        sb.AppendLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"{TailHeaderPrefix} ({rollingTail.Count - startIdx} of {rollingTail.Count} entries, evicted={evictedCount})"));
+        sb.AppendLine("----------------------------------------");
+
+        if (rollingTail.Count == 0)
+        {
+            sb.AppendLine("(no rolling entries)");
+        }
+        else
+        {
+            if (omittedRolling)
+            {
+                sb.AppendLine(TruncationMarker);
+            }
+
+            for (int i = startIdx; i < rollingTail.Count; i++)
+            {
+                sb.AppendLine(rollingTail[i]);
+            }
+        }
+
+        if (!string.IsNullOrEmpty(railExecSection))
+        {
+            sb.Append(railExecSection);
+        }
+
+        return CapUtf8PayloadKeepHead(sb.ToString(), maxUtf8Bytes);
+    }
+
+    private static string CapUtf8PayloadKeepHead(string text, int maxUtf8Bytes)
     {
         if (string.IsNullOrEmpty(text) || Encoding.UTF8.GetByteCount(text) <= maxUtf8Bytes)
         {
             return text;
         }
 
-        const string TruncationMarker = "\r\n[... truncated to fit 256 KB diagnostics payload cap ...]\r\n";
+        const string TruncationMarker = "\r\n[... truncated to fit 1 MB diagnostics payload cap ...]";
         byte[] fullBytes = Encoding.UTF8.GetBytes(text);
         int markerBytes = Encoding.UTF8.GetByteCount(TruncationMarker);
-        int keepTailBytes = Math.Max(0, maxUtf8Bytes - markerBytes);
-        if (keepTailBytes == 0)
+        int keepHeadBytes = Math.Max(0, maxUtf8Bytes - markerBytes);
+        if (keepHeadBytes == 0)
         {
             return TruncationMarker.Trim();
         }
 
-        int startOffset = fullBytes.Length - keepTailBytes;
-        while (startOffset < fullBytes.Length && (fullBytes[startOffset] & 0xC0) == 0x80)
+        int endOffset = keepHeadBytes;
+        while (endOffset > 0 && (fullBytes[endOffset] & 0xC0) == 0x80)
         {
-            startOffset++;
+            endOffset--;
         }
 
-        string tail = Encoding.UTF8.GetString(fullBytes, startOffset, fullBytes.Length - startOffset);
-        return TruncationMarker.TrimStart() + tail;
+        return Encoding.UTF8.GetString(fullBytes, 0, endOffset) + TruncationMarker;
     }
 
     private static async Task<GuestControlResponse> HandleReadFileAsync(
@@ -2888,6 +2987,34 @@ public sealed class GuestControlServer : IAsyncDisposable
         string sessionId = string.IsNullOrWhiteSpace(message.SessionId)
             ? $"pid-{message.ProcessId}"
             : message.SessionId.Trim();
+
+        if (!string.IsNullOrWhiteSpace(message.DiagnosticMessage))
+        {
+            LogLevel diagLevel = message.DiagnosticLevel?.Trim().ToUpperInvariant() switch
+            {
+                "ERR" or "ERROR" => LogLevel.Error,
+                "WRN" or "WARN" or "WARNING" => LogLevel.Warning,
+                "DBG" or "DEBUG" => LogLevel.Debug,
+                _ => LogLevel.Information,
+            };
+            _diagnosticRingBuffer?.Append(
+                diagLevel,
+                "RailExec",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"[session={sessionId} pid={message.ProcessId}] {message.DiagnosticMessage}"));
+        }
+
+        if (action.Equals(RailTrackerActions.Diagnostic, StringComparison.OrdinalIgnoreCase))
+        {
+            int currentSession0Active;
+            lock (_processLock)
+            {
+                currentSession0Active = _jobTracker is not null ? _jobTracker.GetActiveProcessCount() : 0;
+            }
+
+            return new RailTrackerAck(Success: true, Session0ActiveProcessCount: currentSession0Active);
+        }
 
         if (action.Equals(RailTrackerActions.PreLaunch, StringComparison.OrdinalIgnoreCase))
         {

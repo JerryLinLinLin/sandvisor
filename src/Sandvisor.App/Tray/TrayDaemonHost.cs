@@ -27,6 +27,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
     public const string UiProcessFlag = "--ui";
     public const string TrayBridgeFlag = "--tray-bridge";
     public const string OpenSandboxFlag = "--open-sandbox";
+    public const string DebugFlag = "--debug";
 
     private const int ActivationBatchDelayMs = 180;
     private static readonly TimeSpan s_backgroundWatchdogInterval = TimeSpan.FromSeconds(12);
@@ -117,7 +118,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
             currentVersion: ResolveCurrentAppVersion(),
             stagePackageAsync: StageUpdatePackageViaServiceAsync,
             isServiceConnected: () => _backend.IsServiceConnected,
-            probeServiceConnectedAsync: ProbeServiceConnectedAsync);
+            probeServiceConnectedAsync: ProbeServiceConnectedAsync,
+            diagnosticSink: AppDiagnostics.Sink);
         _updateCoordinator.StateChanged += OnUpdateStateChanged;
         _updateCoordinator.BackgroundUpdateNotifiable += OnBackgroundUpdateNotifiable;
         SyncTrayMenuWithUpdateSnapshot(_updateCoordinator.CurrentSnapshot);
@@ -136,6 +138,19 @@ internal sealed partial class TrayDaemonHost : IDisposable
     {
         using var daemon = new TrayDaemonHost(activationServer, currentUserSid);
         return daemon.RunMessageLoop(initialArgs);
+    }
+
+    public static bool HasDebugFlag(IReadOnlyList<string> args)
+    {
+        for (int i = 0; i < args.Count; i++)
+        {
+            if (string.Equals(args[i], DebugFlag, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public static bool IsUiProcessCommandLine(IReadOnlyList<string> args)
@@ -181,7 +196,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
         for (int i = 0; i < args.Count; i++)
         {
             string arg = args[i];
-            if (string.Equals(arg, UiProcessFlag, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(arg, UiProcessFlag, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, DebugFlag, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -779,6 +795,11 @@ internal sealed partial class TrayDaemonHost : IDisposable
         startInfo.ArgumentList.Add(UiProcessFlag);
         startInfo.ArgumentList.Add(TrayBridgeFlag);
         startInfo.ArgumentList.Add(_bridgeServer.PipeName);
+
+        if (AppDiagnostics.IsDebugEnabled)
+        {
+            startInfo.ArgumentList.Add(DebugFlag);
+        }
 
         if (!string.IsNullOrWhiteSpace(openSandboxId))
         {

@@ -145,6 +145,8 @@ internal static unsafe partial class GuestSystemNative
     internal const uint ExtendedStartupInfoPresent = 0x00080000u;
     internal const uint CreateBreakawayFromJob = 0x01000000u;
     internal const uint CreateNoWindow = 0x08000000u;
+    internal const uint StartfUseShowWindow = 0x00000001u;
+    internal const ushort SwHide = 0;
     internal const nuint ProcThreadAttributeParentProcess = 0x00020000u;
 
     internal const uint ProcessVmRead = 0x0010u;

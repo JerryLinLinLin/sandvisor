@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -107,16 +108,18 @@ public sealed partial class BaseImageBuilder
     ];
 
     private readonly VhdxManager _vhdxManager;
+    private readonly IDiagnosticSink? _diagnosticSink;
 
     public BaseImageBuilder()
         : this(new VhdxManager())
     {
     }
 
-    public BaseImageBuilder(VhdxManager vhdxManager)
+    public BaseImageBuilder(VhdxManager vhdxManager, IDiagnosticSink? diagnosticSink = null)
     {
         ArgumentNullException.ThrowIfNull(vhdxManager);
         _vhdxManager = vhdxManager;
+        _diagnosticSink = diagnosticSink;
     }
 
     public async Task<IReadOnlyList<IsoEditionInfo>> InspectIsoEditionsAsync(
@@ -1377,7 +1380,7 @@ public sealed partial class BaseImageBuilder
         return directoryPath.EndsWith('\\') ? directoryPath : $"{directoryPath}\\";
     }
 
-    private static async Task ApplyWindowsImageAsync(
+    private async Task ApplyWindowsImageAsync(
         string installImagePath,
         int imageIndex,
         string windowsRoot,
@@ -1482,9 +1485,24 @@ public sealed partial class BaseImageBuilder
         string stdErr = await stdErrTask.ConfigureAwait(false);
         if (process.ExitCode != 0)
         {
+            string trimmedTail = TrimDiagnosticOutput(outputLog.ToString(), stdErr);
+            _diagnosticSink?.LogWarning(
+                "BaseImageBuilder",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"dism.exe /Apply-Image failed exitCode={process.ExitCode} outputTail={DiagnosticExceptionFormatter.TruncateSingleLine(trimmedTail, 2048)}"));
             throw new InvalidOperationException(
                 $"dism.exe /Apply-Image failed with exit code {process.ExitCode}. "
-                + $"Output: {TrimDiagnosticOutput(outputLog.ToString(), stdErr)}");
+                + $"Output: {trimmedTail}");
+        }
+
+        if (_diagnosticSink?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
+        {
+            _diagnosticSink.LogDebug(
+                "BaseImageBuilder",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"dism.exe /Apply-Image succeeded exitCode=0 tail={DiagnosticExceptionFormatter.TruncateSingleLine(TrimDiagnosticOutput(outputLog.ToString(), stdErr), 512)}"));
         }
     }
 

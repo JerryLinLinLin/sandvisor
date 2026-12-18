@@ -486,6 +486,8 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
 
         SafeHcsSystemHandle? activeVm = null;
         string? activeVmId = null;
+        SafeHcsSystemHandle? concurrentVm = null;
+        string? concurrentVmId = null;
 
         try
         {
@@ -522,8 +524,11 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             string saveStatePath = Path.Combine(vmDir, "hibernated.vmrs");
             vhdxManager.CreateDifferencingVhdx(activeVhdxPath, templateVhdxPath);
 
-            // Phase A: Boot VM #1 with LUN 1 read-only driver cache attached and NO GPU-PV yet.
-            string vm1Id = $"sv-gpupv-on-{Guid.NewGuid():N}"[..24];
+            // Phase A: Boot VM #1 with a per-VM LUN 1 read-only differencing VHDX backed by the shared
+            // driver cache parent, and NO GPU-PV yet.
+            Guid vm1Guid = Guid.NewGuid();
+            string vm1Id = $"sv-gpupv-on-{vm1Guid:N}"[..24];
+            string vm1Lun1DiffPath = cacheManager.CreateSessionAttachmentVhdx(artifact.VhdxPath, vmDir, vm1Guid);
             SandboxProfile gpuProfile = CreateSampleProfile(
                 gpuMode: GpuMode.Default,
                 networkMode: NetworkIsolationMode.AirGapped,
@@ -541,7 +546,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
                 endpointId: null,
                 plan9Shares: null,
-                gpuDriverCacheVhdxPath: artifact.VhdxPath,
+                gpuDriverCacheVhdxPath: vm1Lun1DiffPath,
                 cancellationToken: ct);
 
             HcsSystemProperties props1 = await hcsManager.QueryPropertiesAsync(activeVm, cancellationToken: ct);
@@ -597,6 +602,58 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             Assert.Contains("DXGI_HARDWARE_ADAPTER_FOUND=True", guestReport, StringComparison.Ordinal);
             Assert.Contains("D3D11_HARDWARE_DEVICE_OK=True", guestReport, StringComparison.Ordinal);
             Assert.Contains("COPYTOVM_READONLY_COUNT=0", guestReport, StringComparison.Ordinal);
+
+            // Phase A2: While VM #1 is STILL RUNNING with LUN 1 attached, concurrently boot VM #2 with
+            // its own per-VM LUN 1 differencing VHDX backed by the SAME shared cache parent (reproducing
+            // warm-standby replenishment after claim) and prove zero 0x80070005 access denied.
+            Guid vm2ConcurrentGuid = Guid.NewGuid();
+            string vm2ConcurrentId = $"sv-gpupv-c2-{vm2ConcurrentGuid:N}"[..24];
+            string vm2ActiveVhdxPath = Path.Combine(vmDir, "active-concurrent.vhdx");
+            string vm2VmgsPath = Path.Combine(vmDir, "guest-concurrent.vmgs");
+            vhdxManager.CreateDifferencingVhdx(vm2ActiveVhdxPath, templateVhdxPath);
+            string vm2Lun1DiffPath = cacheManager.CreateSessionAttachmentVhdx(artifact.VhdxPath, vmDir, vm2ConcurrentGuid);
+
+            concurrentVmId = vm2ConcurrentId;
+            concurrentVm = await hcsManager.CreateAndStartVmAsync(
+                computeSystemId: vm2ConcurrentId,
+                profile: gpuProfile,
+                vhdxPath: vm2ActiveVhdxPath,
+                vmgsPath: vm2VmgsPath,
+                guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
+                endpointId: null,
+                plan9Shares: null,
+                gpuDriverCacheVhdxPath: vm2Lun1DiffPath,
+                cancellationToken: ct);
+
+            HcsSystemProperties concurrentProps = await hcsManager.QueryPropertiesAsync(concurrentVm, cancellationToken: ct);
+            Assert.NotEqual(Guid.Empty, concurrentProps.RuntimeId);
+
+            bool concurrentReady = await guestClient.WaitForGuestAgentReadyAsync(
+                concurrentProps.RuntimeId,
+                timeout: TimeSpan.FromSeconds(120),
+                cancellationToken: ct);
+            Assert.True(concurrentReady, "Concurrent VM #2 GuestAgent did not become ready while VM #1 held LUN 1.");
+
+            await HotUpdateGuestAgentAsync(
+                guestClient,
+                concurrentProps.RuntimeId,
+                aotGuestAgentPath,
+                template,
+                baseImage,
+                ct);
+
+            GuestControlResponse concurrentPrepResp = await guestClient.PrepareGpuDriversAsync(
+                concurrentProps.RuntimeId,
+                artifact.Hash,
+                ct);
+            Assert.True(
+                concurrentPrepResp.Success,
+                $"Concurrent VM #2 PrepareGpuDrivers failed while VM #1 was running: {concurrentPrepResp.ErrorMessage}");
+
+            await hcsManager.TerminateVmAsync(concurrentVm, vm2ConcurrentId, ct);
+            concurrentVm.Dispose();
+            concurrentVm = null;
+            concurrentVmId = null;
 
             // Gracefully shut down VM #1 cleanly so active.vhdx flushes cleanly.
             _ = await guestClient.TryShutdownGuestAsync(props1.RuntimeId, TimeSpan.FromSeconds(15), ct);
@@ -664,6 +721,20 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         }
         finally
         {
+            if (concurrentVm is not null && !string.IsNullOrWhiteSpace(concurrentVmId))
+            {
+                try
+                {
+                    await hcsManager.TerminateVmAsync(concurrentVm, concurrentVmId, CancellationToken.None);
+                }
+                catch (HcsOperationException)
+                {
+                    // Best-effort VM teardown.
+                }
+
+                concurrentVm.Dispose();
+            }
+
             if (activeVm is not null && !string.IsNullOrWhiteSpace(activeVmId))
             {
                 try

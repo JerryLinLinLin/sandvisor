@@ -204,6 +204,9 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
     private async Task<IpcResponse> SendCoreAsync(IpcRequest localizedRequest, CancellationToken cancellationToken)
     {
         long startTimestamp = Stopwatch.GetTimestamp();
+        string shortReq = localizedRequest.RequestId.Length > 8
+            ? localizedRequest.RequestId[..8]
+            : localizedRequest.RequestId;
         try
         {
             IpcResponse? response = await SendWithPooledPipeAsync(localizedRequest, cancellationToken);
@@ -217,7 +220,7 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
                     "IPC",
                     string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Command '{localizedRequest.Command}' returned null response after {elapsedMs:F1}ms."));
+                        $"[req={shortReq}] Command '{localizedRequest.Command}' returned null response after {elapsedMs:F1}ms."));
                 return new IpcResponse(
                     localizedRequest.RequestId,
                     Success: false,
@@ -228,17 +231,13 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
             {
                 AppDiagnostics.Debug(
                     "IPC",
-                    string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"Command '{localizedRequest.Command}' succeeded in {elapsedMs:F1}ms."));
+                    $"[req={shortReq}] Command '{localizedRequest.Command}' succeeded in {elapsedMs:F1}ms.");
             }
             else
             {
                 AppDiagnostics.Debug(
                     "IPC",
-                    string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"Command '{localizedRequest.Command}' returned failure in {elapsedMs:F1}ms: {response.ErrorMessage}"));
+                    $"[req={shortReq}] Command '{localizedRequest.Command}' returned failure in {elapsedMs:F1}ms: {response.ErrorMessage}");
             }
 
             return response;
@@ -256,9 +255,7 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
             {
                 AppDiagnostics.Debug(
                     "IPC",
-                    string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"Command '{localizedRequest.Command}' failed while service is offline after {elapsedMs:F1}ms: {ex.GetType().Name}: {ex.Message}"));
+                    $"[req={shortReq}] Command '{localizedRequest.Command}' failed while service is offline after {elapsedMs:F1}ms: {ex.GetType().Name}: {ex.Message}");
             }
             else
             {
@@ -266,7 +263,7 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
                     "IPC",
                     string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Command '{localizedRequest.Command}' failed after {elapsedMs:F1}ms because the service pipe is unreachable."),
+                        $"[req={shortReq}] Command '{localizedRequest.Command}' failed after {elapsedMs:F1}ms because the service pipe is unreachable."),
                     ex);
             }
 
@@ -282,7 +279,7 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
                 "IPC",
                 string.Create(
                     CultureInfo.InvariantCulture,
-                    $"Unexpected IPC exception for '{localizedRequest.Command}' after {elapsedMs:F1}ms."),
+                    $"[req={shortReq}] Unexpected IPC exception for '{localizedRequest.Command}' after {elapsedMs:F1}ms."),
                 ex);
             throw;
         }

@@ -168,8 +168,7 @@ public sealed record LaunchSandboxRequest(
 public sealed record BuildBaseImageRequest(
     string IsoPath,
     int ImageIndex,
-    string Name,
-    bool CreateDefaultTemplate = false);
+    string Name);
 
 public sealed record CreateTemplateRequest(
     string Name,
@@ -215,7 +214,8 @@ public sealed record IpcResponse(
     bool HasOtherUsersResources = false,
     bool HasOtherUsersRunningSandboxes = false,
     bool HasActiveTemplateMaintenance = false,
-    string? StagedUpdateInstallerPath = null);
+    string? StagedUpdateInstallerPath = null,
+    string? DiagnosticRedactionKey = null);
 
 public sealed record BuildProgressInfo(
     string OperationId,

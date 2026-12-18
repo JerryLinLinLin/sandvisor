@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 
@@ -234,40 +235,17 @@ internal static class SetupDiagnosticLog
         sb.Append(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
         sb.Append("] [Sandvisor.Setup] ");
 
-        if (!string.IsNullOrWhiteSpace(message))
+        bool hasMessage = !string.IsNullOrWhiteSpace(message);
+        if (hasMessage)
         {
-            sb.Append(SanitizeInlineText(message));
+            sb.Append(DiagnosticExceptionFormatter.SanitizeInlineText(message));
         }
 
         if (exception is not null)
         {
-            if (!string.IsNullOrWhiteSpace(message))
-            {
-                sb.Append(" | ");
-            }
-
-            sb.Append(exception.GetType().FullName);
-            sb.Append(": ");
-            sb.Append(SanitizeInlineText(exception.Message));
-            sb.Append(" (HResult=0x");
-            sb.Append(exception.HResult.ToString("X8", CultureInfo.InvariantCulture));
-            sb.Append(')');
-
-            if (!string.IsNullOrWhiteSpace(exception.StackTrace))
-            {
-                sb.AppendLine();
-                sb.Append(exception.StackTrace);
-            }
+            DiagnosticExceptionFormatter.AppendException(sb, exception, includeLeadingSeparator: hasMessage);
         }
 
         return sb.ToString();
-    }
-
-    private static string SanitizeInlineText(string text)
-    {
-        return text.Replace("\r\n", "\\n", StringComparison.Ordinal)
-            .Replace('\r', ' ')
-            .Replace('\n', ' ')
-            .Trim();
     }
 }

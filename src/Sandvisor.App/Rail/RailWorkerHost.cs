@@ -8,6 +8,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Themes.Simple;
 using Avalonia.Threading;
+using Sandvisor.App.Services;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -202,6 +203,8 @@ public static class RailWorkerHost
 
         public override void OnFrameworkInitializationCompleted()
         {
+            AvaloniaDiagnosticsBridge.AttachDispatcherUnhandledHandler(_logger);
+
             if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
             {
                 desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;

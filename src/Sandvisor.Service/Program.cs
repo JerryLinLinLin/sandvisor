@@ -156,23 +156,33 @@ internal static partial class Program
                 {
                     logging.ClearProviders();
                     logging.SetMinimumLevel(LogLevel.Debug);
-                    logging.AddSimpleConsole(console =>
+                    if (options.ConsoleMode)
                     {
-                        console.SingleLine = true;
-                        console.TimestampFormat = "HH:mm:ss ";
-                    });
-                    logging.AddFilter<ConsoleLoggerProvider>(null, LogLevel.Information);
+                        logging.AddSimpleConsole(console =>
+                        {
+                            console.SingleLine = true;
+                            console.TimestampFormat = "HH:mm:ss ";
+                        });
+                        logging.AddFilter<ConsoleLoggerProvider>(null, LogLevel.Information);
+                    }
+
                     logging.AddProvider(fileLoggerProvider);
                 })
                 .ConfigureServices(services =>
                 {
                     services.AddSingleton(options);
                     services.AddSingleton(fileLoggerProvider);
+                    services.AddSingleton<Sandvisor.Core.Diagnostics.IDiagnosticSink>(sp =>
+                        new LoggerDiagnosticSinkAdapter(sp.GetRequiredService<ILoggerFactory>()));
                     services.AddSingleton(_ => new SandvisorConfigStore(options.DataRootPath));
                     services.AddSingleton(_ => new VhdxManager());
-                    services.AddSingleton(sp => new BaseImageBuilder(sp.GetRequiredService<VhdxManager>()));
-                    services.AddSingleton(_ => new HcsComputeManager());
-                    services.AddSingleton(_ => new HcnNetworkManager());
+                    services.AddSingleton(sp => new BaseImageBuilder(
+                        sp.GetRequiredService<VhdxManager>(),
+                        sp.GetRequiredService<Sandvisor.Core.Diagnostics.IDiagnosticSink>()));
+                    services.AddSingleton(sp => new HcsComputeManager(
+                        diagnosticSink: sp.GetRequiredService<Sandvisor.Core.Diagnostics.IDiagnosticSink>()));
+                    services.AddSingleton(sp => new HcnNetworkManager(
+                        diagnosticSink: sp.GetRequiredService<Sandvisor.Core.Diagnostics.IDiagnosticSink>()));
                     services.AddSingleton(sp => new WarmStandbyPool(
                         sp.GetRequiredService<SandvisorConfigStore>(),
                         sp.GetRequiredService<HcsComputeManager>(),
@@ -188,7 +198,8 @@ internal static partial class Program
                         sp.GetRequiredService<WarmStandbyPool>(),
                         sp.GetRequiredService<ILogger<SandboxOrchestrator>>(),
                         ownsDependencies: false,
-                        onDebugLogLevelChanged: fileLoggerProvider.SetDebugEnabled));
+                        onDebugLogLevelChanged: fileLoggerProvider.SetDebugEnabled,
+                        onBeforeDiagnosticsExport: fileLoggerProvider.Flush));
                     services.AddSingleton(sp => new NamedPipeIpcServer(
                         sp.GetRequiredService<SandboxOrchestrator>(),
                         options.PipeName,

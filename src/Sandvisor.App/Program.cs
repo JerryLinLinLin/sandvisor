@@ -26,7 +26,7 @@ public static class Program
             return RunUiProcess(args);
         }
 
-        AppDiagnostics.Initialize();
+        AppDiagnostics.Initialize(debugEnabled: false, filePrefix: "tray");
         AppDiagnostics.AttachGlobalExceptionHandlers();
         try
         {
@@ -70,16 +70,19 @@ public static class Program
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static int RunUiProcess(string[] args)
     {
-        AppDiagnostics.Initialize();
+        bool debugEnabled = TrayDaemonHost.HasDebugFlag(args);
+        AppDiagnostics.Initialize(debugEnabled: debugEnabled, filePrefix: "ui");
         AppDiagnostics.AttachGlobalExceptionHandlers();
+        AvaloniaDiagnosticsBridge.AttachForUiProcess();
         try
         {
             _ = ProcessAppUserModelId.TrySet(ProcessAppUserModelId.DesktopAppId);
-            AppDiagnostics.Info("Startup", $"Sandvisor UI process starting (pid={Environment.ProcessId}, args={args.Length}).");
+            AppDiagnostics.Info("Startup", $"Sandvisor UI process starting (pid={Environment.ProcessId}, args={args.Length}, debug={debugEnabled}).");
             return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         }
         finally
         {
+            AvaloniaDiagnosticsBridge.DetachForUiProcess();
             AppDiagnostics.Shutdown();
         }
     }

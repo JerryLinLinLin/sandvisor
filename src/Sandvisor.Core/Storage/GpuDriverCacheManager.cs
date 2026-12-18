@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 
@@ -50,6 +51,7 @@ public sealed partial class GpuDriverManifestJsonContext : JsonSerializerContext
 public sealed partial class GpuDriverCacheManager
 {
     public const string CacheFilePrefix = "gpu-drivers-";
+    public const string SessionAttachmentFilePrefix = "gpu-lun1-";
     public const string ManifestFileName = "sandvisor-gpu-manifest.json";
     public const int CurrentManifestSchemaVersion = 1;
 
@@ -81,14 +83,19 @@ public sealed partial class GpuDriverCacheManager
 
     private readonly string _cacheDirectory;
     private readonly VhdxManager _vhdxManager;
+    private readonly IDiagnosticSink? _diagnosticSink;
 
-    public GpuDriverCacheManager(string cacheDirectory, VhdxManager vhdxManager)
+    public GpuDriverCacheManager(
+        string cacheDirectory,
+        VhdxManager vhdxManager,
+        IDiagnosticSink? diagnosticSink = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(cacheDirectory);
         ArgumentNullException.ThrowIfNull(vhdxManager);
 
         _cacheDirectory = Path.GetFullPath(cacheDirectory);
         _vhdxManager = vhdxManager;
+        _diagnosticSink = diagnosticSink;
     }
 
     public string CacheDirectory => _cacheDirectory;
@@ -116,6 +123,48 @@ public sealed partial class GpuDriverCacheManager
         ArgumentException.ThrowIfNullOrWhiteSpace(driverHash);
 
         return Path.Combine(Path.GetFullPath(cacheDirectory), $"{CacheFilePrefix}{driverHash}.vhdx");
+    }
+
+    public static string GetSessionAttachmentVhdxPath(string ephemeralDirectory, Guid vmGuid)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(ephemeralDirectory);
+
+        if (vmGuid == Guid.Empty)
+        {
+            throw new ArgumentException("VM identifier must be non-empty.", nameof(vmGuid));
+        }
+
+        return Path.Combine(Path.GetFullPath(ephemeralDirectory), $"{SessionAttachmentFilePrefix}{vmGuid:N}.vhdx");
+    }
+
+    /// <summary>
+    /// Creates an ephemeral per-VM differencing VHDX backed by the immutable shared read-only
+    /// <paramref name="cacheVhdxPath"/> parent so multiple concurrent GPU-ON VMs can attach
+    /// SCSI LUN 1 simultaneously without hitting <c>vhdmp.sys</c> exclusive leaf ownership
+    /// (<c>0x80070005</c>).
+    /// </summary>
+    public string CreateSessionAttachmentVhdx(
+        string cacheVhdxPath,
+        string ephemeralDirectory,
+        Guid vmGuid)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(cacheVhdxPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(ephemeralDirectory);
+
+        string normalizedCachePath = Path.GetFullPath(cacheVhdxPath);
+        if (!File.Exists(normalizedCachePath))
+        {
+            throw new FileNotFoundException(
+                $"GPU driver cache VHDX '{normalizedCachePath}' does not exist.",
+                normalizedCachePath);
+        }
+
+        string normalizedEphemeralDir = Path.GetFullPath(ephemeralDirectory);
+        Directory.CreateDirectory(normalizedEphemeralDir);
+
+        string attachmentPath = GetSessionAttachmentVhdxPath(normalizedEphemeralDir, vmGuid);
+        _vhdxManager.CreateDifferencingVhdx(attachmentPath, normalizedCachePath);
+        return attachmentPath;
     }
 
     /// <summary>
@@ -277,6 +326,15 @@ public sealed partial class GpuDriverCacheManager
         string finalVhdxPath = GetCacheVhdxPath(_cacheDirectory, driverHash);
         if (IsCacheVhdxReady(finalVhdxPath))
         {
+            if (_diagnosticSink?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
+            {
+                _diagnosticSink.LogDebug(
+                    "GpuDriverCache",
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Reusing cached GPU driver VHDX hash={driverHash} packages={packageFolders.Count} copyToVm={copyToVmEntries.Count} payloadBytes={totalPayloadBytes}."));
+            }
+
             return new GpuDriverCacheArtifact(driverHash, finalVhdxPath, targetGpus);
         }
 
@@ -288,6 +346,12 @@ public sealed partial class GpuDriverCacheManager
                 return new GpuDriverCacheArtifact(driverHash, finalVhdxPath, targetGpus);
             }
 
+            _diagnosticSink?.LogInfo(
+                "GpuDriverCache",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Building GPU driver cache VHDX hash={driverHash} gpus={targetGpus.Count} packages={packageFolders.Count} copyToVm={copyToVmEntries.Count} payloadMb={totalPayloadBytes / (1024.0 * 1024.0):F1}."));
+
             Directory.CreateDirectory(_cacheDirectory);
             await BuildCacheVhdxCoreAsync(
                 driverHash,
@@ -297,6 +361,7 @@ public sealed partial class GpuDriverCacheManager
                 totalPayloadBytes,
                 cancellationToken).ConfigureAwait(false);
 
+            _diagnosticSink?.LogInfo("GpuDriverCache", $"Built GPU driver cache VHDX hash={driverHash} at '{finalVhdxPath}'.");
             return new GpuDriverCacheArtifact(driverHash, finalVhdxPath, targetGpus);
         }
         finally

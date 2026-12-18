@@ -1,8 +1,12 @@
+using System.ComponentModel;
+using System.Globalization;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using MSTSCLib;
 using Sandvisor.App.Rail;
@@ -139,17 +143,37 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         logger.Info("TestCat", "info-before-enable");
         logger.Warning("TestCat", "warning-standard-mode");
 
+        // Verify recursive exception chain + AggregateException + Win32 native error formatting.
+        var rootWin32 = new Win32Exception(5, "access-denied-inner");
+        var aggregate = new AggregateException("agg-outer", new InvalidOperationException("middle-wrap", rootWin32));
+        logger.Error("TestCat", "wrapped-failure", aggregate);
+
+        // Verify lazy burst deduplication collapses repeated identical entries cleanly.
+        for (int i = 0; i < 12; i++)
+        {
+            logger.Warning("StormCat", "identical-storm-warning");
+        }
+
+        logger.Info("TestCat", "post-storm-separator");
+
         string initialText = ReadSharedText(logger.ActiveLogPath);
         Assert.DoesNotContain("debug-before-enable", initialText, StringComparison.Ordinal);
-        Assert.DoesNotContain("info-before-enable", initialText, StringComparison.Ordinal);
+        Assert.Contains("[INF]", initialText, StringComparison.Ordinal);
+        Assert.Contains("info-before-enable", initialText, StringComparison.Ordinal);
         Assert.Contains("[WRN]", initialText, StringComparison.Ordinal);
         Assert.Contains("warning-standard-mode", initialText, StringComparison.Ordinal);
+        Assert.Contains("middle-wrap", initialText, StringComparison.Ordinal);
+        Assert.Contains("Win32=5", initialText, StringComparison.Ordinal);
+        Assert.Contains("access-denied-inner", initialText, StringComparison.Ordinal);
+        Assert.Contains("suppressed 11 duplicate entries", initialText, StringComparison.Ordinal);
 
         logger.SetDebugEnabled(true);
         for (int i = 0; i < 40; i++)
         {
             logger.Debug("TestCat", $"debug-after-enable-entry-{i:D3}-" + new string('x', 96));
         }
+
+        logger.Flush();
 
         string[] retainedFiles = Directory.GetFiles(logDir, "service*.log", SearchOption.TopDirectoryOnly);
         Assert.InRange(retainedFiles.Length, 2, 4);
@@ -252,10 +276,10 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.False(fileLoggerProvider.IsDebugEnabled);
 
         ILogger serviceLogger = loggerFactory.CreateLogger("Sandvisor.TestSubsystem");
-        serviceLogger.LogWarning("standard-mode-service-warning-marker");
+        serviceLogger.LogWarning(@"standard-mode-service-warning-marker C:\Users\AliceExample\Downloads\sample.exe S-1-5-21-111-222-333-1001");
         serviceLogger.LogDebug("standard-mode-service-debug-hidden");
 
-        var caller = new CallerIdentityInfo(Environment.ProcessId, "S-1-5-21-0-0-0-1001", IsElevatedAdmin: true);
+        var caller = new CallerIdentityInfo(Environment.ProcessId, "S-1-5-21-111-222-333-1001", IsElevatedAdmin: true);
         IpcResponse statusResp = await orchestrator.HandleRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
             caller,
@@ -274,14 +298,20 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.True(fileLoggerProvider.IsDebugEnabled);
 
         serviceLogger.LogDebug("debug-mode-service-file-only-marker");
+        fileLoggerProvider.Flush();
 
         // Keep client log writers actively open to prove live-locked FileShare snapshot works cleanly.
-        using var appLog = new RollingDiagnosticLogger(clientLogDir, "app", debugEnabled: true);
+        using var trayLog = new RollingDiagnosticLogger(clientLogDir, "tray", debugEnabled: true);
+        using var uiLog = new RollingDiagnosticLogger(clientLogDir, "ui", debugEnabled: true);
         using var workerLog = new RollingDiagnosticLogger(clientLogDir, "rail-worker-eph-123", debugEnabled: true);
-        appLog.Info("AppMain", "live-app-log-marker");
+        trayLog.Info("TrayHost", @"live-tray-log-marker C:\Users\AliceExample\Desktop\tool.exe S-1-5-21-111-222-333-1001");
+        uiLog.Info("UiMain", "live-ui-log-marker");
         workerLog.Debug("RailEvents", "live-rail-worker-marker");
+        trayLog.Flush();
+        uiLog.Flush();
+        workerLog.Flush();
         string msrdpExPath = Path.Combine(clientLogDir, "msrdpex-eph-123.log");
-        await File.WriteAllTextAsync(msrdpExPath, "MsRdpEx native debug line" + Environment.NewLine, ct);
+        await File.WriteAllTextAsync(msrdpExPath, "MsRdpEx native debug line UserName=AliceExample" + Environment.NewLine, ct);
 
         string zipPath = Path.Combine(_tempRoot, "Sandvisor-Diagnostics-Test.zip");
         IpcResponse exportResp = await orchestrator.HandleRequestAsync(
@@ -289,15 +319,25 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
             caller,
             ct);
         Assert.True(exportResp.Success, exportResp.ErrorMessage);
+        Assert.False(string.IsNullOrWhiteSpace(exportResp.DiagnosticRedactionKey));
         Assert.True(File.Exists(zipPath));
 
-        await ClientDiagnosticBundleAppender.AppendClientDiagnosticsAsync(zipPath, clientLogDir, ct);
+        await ClientDiagnosticBundleAppender.AppendClientDiagnosticsAsync(
+            zipPath,
+            clientLogDir,
+            redactionKeyBase64: exportResp.DiagnosticRedactionKey,
+            cancellationToken: ct);
 
         using var archive = ZipFile.OpenRead(zipPath);
         string serviceLogContent = ReadZipEntryText(archive, "logs/service.log");
+        string environmentText = ReadZipEntryText(archive, "environment.txt");
+        string eventLogsText = ReadZipEntryText(archive, "event-logs.txt");
+        string redactionNotice = ReadZipEntryText(archive, DiagnosticRedactor.RedactionNoticeFileName);
+        string stateJsonText = ReadZipEntryText(archive, "state-redacted.json");
         string activityText = ReadZipEntryText(archive, "activity-timeline.txt");
         string displaysText = ReadZipEntryText(archive, "client/displays.txt");
-        string appLogContent = ReadZipEntryText(archive, "client/logs/app.log");
+        string trayLogContent = ReadZipEntryText(archive, "client/logs/tray.log");
+        string uiLogContent = ReadZipEntryText(archive, "client/logs/ui.log");
         string workerLogContent = ReadZipEntryText(archive, "client/logs/rail-worker-eph-123.log");
         string msrdpExContent = ReadZipEntryText(archive, "client/logs/msrdpex-eph-123.log");
 
@@ -305,10 +345,38 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.DoesNotContain("standard-mode-service-debug-hidden", serviceLogContent, StringComparison.Ordinal);
         Assert.Contains("debug-mode-service-file-only-marker", serviceLogContent, StringComparison.Ordinal);
         Assert.DoesNotContain("debug-mode-service-file-only-marker", activityText, StringComparison.Ordinal);
+        Assert.Contains("OSDetail:", environmentText, StringComparison.Ordinal);
+        Assert.Contains("Host Services", environmentText, StringComparison.Ordinal);
+        Assert.Contains("Windows Event Log Summary", eventLogsText, StringComparison.Ordinal);
+        Assert.Contains("automatically redacted", redactionNotice, StringComparison.Ordinal);
+        Assert.NotNull(JsonSerializer.Deserialize(stateJsonText, SandvisorStateJsonContext.Default.SandvisorStateDocument));
         Assert.Contains("VirtualDesktop=", displaysText, StringComparison.Ordinal);
-        Assert.Contains("live-app-log-marker", appLogContent, StringComparison.Ordinal);
+        Assert.Contains("live-tray-log-marker", trayLogContent, StringComparison.Ordinal);
+        Assert.Contains("live-ui-log-marker", uiLogContent, StringComparison.Ordinal);
         Assert.Contains("live-rail-worker-marker", workerLogContent, StringComparison.Ordinal);
         Assert.Contains("MsRdpEx native debug line", msrdpExContent, StringComparison.Ordinal);
+
+        // Verify cross-process deterministic redaction: Service & Client share the exact same anonymous user & SID tokens.
+        Assert.DoesNotContain("AliceExample", serviceLogContent, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("AliceExample", trayLogContent, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("AliceExample", msrdpExContent, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("S-1-5-21-111-222-333-1001", serviceLogContent, StringComparison.Ordinal);
+        Assert.DoesNotContain("S-1-5-21-111-222-333-1001", trayLogContent, StringComparison.Ordinal);
+
+        string serviceMarkerLine = serviceLogContent
+            .Split('\n')
+            .Single(static line => line.Contains("standard-mode-service-warning-marker", StringComparison.Ordinal));
+        Match svcUserToken = Regex.Match(serviceMarkerLine, @"<USER-[0-9a-f]{6}>");
+        Match trayUserToken = Regex.Match(trayLogContent, @"<USER-[0-9a-f]{6}>");
+        Match msrdpUserToken = Regex.Match(msrdpExContent, @"<USER-[0-9a-f]{6}>");
+        Assert.True(svcUserToken.Success);
+        Assert.Equal(svcUserToken.Value, trayUserToken.Value);
+        Assert.Equal(svcUserToken.Value, msrdpUserToken.Value);
+
+        Match svcSidToken = Regex.Match(serviceMarkerLine, @"S-1-5-21-<SID-[0-9a-f]{6}>");
+        Match traySidToken = Regex.Match(trayLogContent, @"S-1-5-21-<SID-[0-9a-f]{6}>");
+        Assert.True(svcSidToken.Success);
+        Assert.Equal(svcSidToken.Value, traySidToken.Value);
     }
 
     [Fact]
@@ -326,6 +394,270 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.True(parsedDebug);
         Assert.True(debugOptions.DebugLoggingEnabled);
         Assert.Equal("sbx-2", debugOptions.SandboxId);
+    }
+
+    [Fact]
+    public async Task DiagnosticRedactorPreservesJsonWellKnownSidsSystemProfilesAndHandlesTailSeekLineBoundary()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var redactor = new DiagnosticRedactor(machineNameOverride: "WORKSTATION-99");
+
+        string sample = """
+            {"path":"C:\\Users\\John Doe\\Downloads\\tool.exe","apostrophePath":"C:\\Users\\O'Brien\\Downloads\\run.exe","apostropheRoot":"C:\\Users\\O'Brien","quotedRoot":"C:\\Users\\John Doe","publicPath":"C:\\Users\\Public\\shared.txt","protectedPasswordBase64":"abc\u002Bdef/ghi=","nested":"{\"protectedPasswordBase64\":\"NESTED\u002BSECRET==\",\"userName\":\"DOMAIN\\\\NestedAlice\",\"path\":\"C:\\\\Users\\\\NestedBob\"}","stjNested":"{\u0022protectedPasswordBase64\u0022:\u0022STJ\u002BSECRET==\u0022,\u0022path\u0022:\u0022C:\\\\Users\\\\StjCarol\u0022}","UserName":"AliceJson","apostropheUser":"UserName=\"O'Brien\"","escapedQuoteUser":"a\"b","ComputerName":"WORKSTATION-42","ownerSid":"S-1-5-21-987-654-321-1005","systemSid":"S-1-5-18","adminSid":"S-1-5-32-544","unc":"\\\\corp-filesrv\\drop\\file.bin","pipe":"\\\\.\\pipe\\SandvisorControl","auth":"Authorization: Bearer tok_abc123","url":"https://alice:hunter2@proxy.corp.local/pkg","email":"alice.smith@corp.example.com","host":"WORKSTATION-99","unicodeQual":"WORKSTATION-99\\张三","ntAuth":"SubjectUserName=NT AUTHORITY\\SYSTEM;","builtIn":"Administrator Sandvisor"}
+            """;
+
+        string redacted = redactor.RedactText(sample);
+        using JsonDocument parsed = JsonDocument.Parse(redacted);
+        JsonElement root = parsed.RootElement;
+
+        // Also verify standalone JSON with escaped quotes, nested escaped auth headers, and apostrophe usernames stays valid JSON.
+        string escapedQuoteJson = redactor.RedactText(
+            "{\"userName\":\"a\\\"b\",\"computerName\":\"c\\\"d\",\"TargetUserName\":\"O'Brien\",\"nestedAuth\":\"{\\\"hdr\\\":\\\"Authorization: Bearer tok_nested999\\\"}\"}");
+        using JsonDocument escapedParsed = JsonDocument.Parse(escapedQuoteJson);
+        Assert.DoesNotContain("O'Brien", escapedQuoteJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("tok_nested999", escapedQuoteJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("a\\\"b", escapedQuoteJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("c\\\"d", escapedQuoteJson, StringComparison.Ordinal);
+
+        // Verify empty unquoted key-value does not consume the next line across newline, and unquoted apostrophe usernames redact cleanly.
+        string multiLineKv = redactor.RedactText("UserName=\nOtherKey=keepme\nUserName=O'Brien");
+        Assert.Contains("OtherKey=keepme", multiLineKv, StringComparison.Ordinal);
+        Assert.DoesNotContain("O'Brien", multiLineKv, StringComparison.Ordinal);
+
+        Assert.DoesNotContain("John Doe", redacted, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("O'Brien", redacted, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Brien", redacted, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("abc\\u002Bdef", redacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("NESTED", redacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("STJ", redacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("NestedAlice", redacted, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("NestedBob", redacted, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("StjCarol", redacted, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("AliceJson", redacted, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("WORKSTATION-42", redacted, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("张三", redacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("S-1-5-21-987-654-321-1005", redacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("corp-filesrv", redacted, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("tok_abc123", redacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("hunter2", redacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("alice.smith@corp.example.com", redacted, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("WORKSTATION-99", redacted, StringComparison.OrdinalIgnoreCase);
+
+        // Preserve relative paths/filenames, system profile dirs, well-known SIDs, Win32 pipes, NT AUTHORITY\SYSTEM, and generic words.
+        Assert.Contains(@"\Downloads\tool.exe", root.GetProperty("path").GetString(), StringComparison.Ordinal);
+        Assert.Contains(@"\Downloads\run.exe", root.GetProperty("apostrophePath").GetString(), StringComparison.Ordinal);
+        Assert.StartsWith(@"C:\Users\<USER-", root.GetProperty("apostropheRoot").GetString(), StringComparison.Ordinal);
+        Assert.StartsWith(@"C:\Users\<USER-", root.GetProperty("quotedRoot").GetString(), StringComparison.Ordinal);
+        Assert.Equal(@"C:\Users\Public\shared.txt", root.GetProperty("publicPath").GetString());
+        Assert.Equal("[REDACTED]", root.GetProperty("protectedPasswordBase64").GetString());
+        Assert.Contains("[REDACTED]", root.GetProperty("nested").GetString(), StringComparison.Ordinal);
+        Assert.Contains("[REDACTED]", root.GetProperty("stjNested").GetString(), StringComparison.Ordinal);
+        Assert.Equal("S-1-5-18", root.GetProperty("systemSid").GetString());
+        Assert.Equal("S-1-5-32-544", root.GetProperty("adminSid").GetString());
+        Assert.Contains(@"\drop\file.bin", root.GetProperty("unc").GetString(), StringComparison.Ordinal);
+        Assert.Equal(@"\\.\pipe\SandvisorControl", root.GetProperty("pipe").GetString());
+        Assert.Equal(@"SubjectUserName=NT AUTHORITY\SYSTEM;", root.GetProperty("ntAuth").GetString());
+        Assert.Equal("Administrator Sandvisor", root.GetProperty("builtIn").GetString());
+
+        // Verify tail-seek skips partial leading line so a split path cannot evade redaction.
+        var bigLog = new StringBuilder();
+        for (int i = 0; i < 40; i++)
+        {
+            bigLog.AppendLine(CultureInfo.InvariantCulture, $@"2026-12-18T00:00:{i:D2}.000Z [INF] Opening C:\Users\SecretTailUser\Desktop\item-{i:D2}.txt");
+        }
+
+        await using var source = new MemoryStream(Encoding.UTF8.GetBytes(bigLog.ToString()));
+        await using var dest = new MemoryStream();
+        await redactor.CopyRedactedLogTailAsync(source, dest, maxTailBytes: 420, ct);
+        string tailOutput = Encoding.UTF8.GetString(dest.ToArray());
+
+        Assert.Contains("[...truncated first ", tailOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("SecretTailUser", tailOutput, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("item-39.txt", tailOutput, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GuestDiagnosticsPinsStartupEntriesReportsSubsystemsAndReceivesRailExecPipeErrors()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string railPipeName = $"SandvisorRailDiagPipe_{Guid.NewGuid():N}";
+        using var ringBuffer = new GuestDiagnosticRingBuffer(capacity: 30, debugEnabled: true, pinnedStartupCapacity: 6);
+        using ILoggerFactory loggerFactory = LoggerFactory.Create(builder =>
+        {
+            builder.SetMinimumLevel(LogLevel.Debug);
+            builder.AddProvider(ringBuffer);
+        });
+
+        ILogger<GuestControlServer> serverLogger = loggerFactory.CreateLogger<GuestControlServer>();
+        await using GuestControlServer server = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            logger: serverLogger,
+            railTrackerPipeName: railPipeName,
+            diagnosticRingBuffer: ringBuffer);
+        server.Start();
+
+        int port = server.LocalListenPort!.Value;
+
+        // Seed early boot entries then flood rolling tail beyond capacity to confirm pinned boot entries survive.
+        ringBuffer.Append(LogLevel.Information, "Boot", "pinned-boot-milestone-001");
+        for (int i = 0; i < 60; i++)
+        {
+            ringBuffer.Append(LogLevel.Debug, "Flood", $"rolling-noise-entry-{i:D3}");
+        }
+
+        // Launch --rail-exec against a guaranteed-missing executable with DiagnosticLogPath=null (zero guest files).
+        string missingExe = Path.Combine(_tempRoot, "does-not-exist-launcher.exe");
+        int exitCode = await RailProcessLauncher.RunAsync(
+            new RailExecOptions(
+                ExecutablePath: missingExe,
+                FilePath: null,
+                WorkingDirectory: _tempRoot,
+                Arguments: null,
+                PipeName: railPipeName,
+                DiagnosticLogPath: null),
+            ct);
+        Assert.Equal(1, exitCode);
+
+        GuestControlResponse diag = await SendGuestTcpRequestAsync(
+            port,
+            new GuestControlRequest(Guid.NewGuid().ToString("N"), GuestControlCommands.GetDiagnostics),
+            ct);
+
+        Assert.True(diag.Success, diag.ErrorMessage);
+        Assert.NotNull(diag.DiagnosticsLog);
+        Assert.Contains("Guest Subsystem Snapshot", diag.DiagnosticsLog, StringComparison.Ordinal);
+        Assert.Contains("ETW:", diag.DiagnosticsLog, StringComparison.Ordinal);
+        Assert.Contains("GPU-PV:", diag.DiagnosticsLog, StringComparison.Ordinal);
+        Assert.Contains("Plan9:", diag.DiagnosticsLog, StringComparison.Ordinal);
+        Assert.Contains("pinned-boot-milestone-001", diag.DiagnosticsLog, StringComparison.Ordinal);
+        Assert.Contains("rolling-noise-entry-059", diag.DiagnosticsLog, StringComparison.Ordinal);
+        Assert.Contains("[RailExec]", diag.DiagnosticsLog, StringComparison.Ordinal);
+        Assert.Contains("LaunchTarget failed", diag.DiagnosticsLog, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CliExportDiagnosticsFallsBackToRedactedOfflineBundleWhenServiceUnreachable()
+    {
+        string requestedZip = Path.Combine(_tempRoot, "cli-diag-export.zip");
+        string expectedOfflineZip = Path.Combine(_tempRoot, "cli-diag-export-Offline.zip");
+
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+
+        int exitCode = await Sandvisor.Cli.Program.RunAsync(
+            ["export-diagnostics", requestedZip],
+            pipeName: $"SandvisorNonExistentPipe_{Guid.NewGuid():N}",
+            outputWriter: stdout,
+            errorWriter: stderr);
+
+        Assert.Equal(0, exitCode);
+        Assert.True(File.Exists(expectedOfflineZip), $"Expected offline bundle at '{expectedOfflineZip}'. stdout={stdout} stderr={stderr}");
+
+        using var archive = ZipFile.OpenRead(expectedOfflineZip);
+        string bundleMode = ReadZipEntryText(archive, HostDiagnosticsSnapshot.BundleModeEntryName);
+        string offlineEnv = ReadZipEntryText(archive, "environment-offline.txt");
+        string redaction = ReadZipEntryText(archive, DiagnosticRedactor.RedactionNoticeFileName);
+        string eventLogs = ReadZipEntryText(archive, "event-logs.txt");
+        string displays = ReadZipEntryText(archive, HostDiagnosticsSnapshot.ClientDisplaysEntryName);
+
+        Assert.Contains("OfflineClientFallback", bundleMode, StringComparison.Ordinal);
+        Assert.Contains("ServiceUnreachable", bundleMode, StringComparison.Ordinal);
+        Assert.Contains("Host Services", offlineEnv, StringComparison.Ordinal);
+        Assert.Contains("SandvisorService:", offlineEnv, StringComparison.Ordinal);
+        Assert.Contains("automatically redacted", redaction, StringComparison.Ordinal);
+        Assert.Contains("Windows Event Log Summary", eventLogs, StringComparison.Ordinal);
+        Assert.Contains("VirtualDesktop=", displays, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LogPrefixQuotaSelectorPreventsNoisyLogsFromEvictingCoreLogs()
+    {
+        DateTime baseTime = new(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc);
+        var candidates = new List<DiagnosticLogFileCandidate>
+        {
+            new(@"C:\logs\tray.log", baseTime.AddMinutes(-30)),
+            new(@"C:\logs\ui.log", baseTime.AddMinutes(-25)),
+            new(@"C:\logs\shellext.log", baseTime.AddMinutes(-20)),
+        };
+
+        for (int i = 0; i < 25; i++)
+        {
+            candidates.Add(new DiagnosticLogFileCandidate($@"C:\logs\msrdpex-{i:D2}.log", baseTime.AddMinutes(i)));
+        }
+
+        List<DiagnosticLogFileCandidate> selected = HostDiagnosticsSnapshot.SelectLogsWithPrefixQuotas(
+            candidates,
+            HostDiagnosticsSnapshot.DefaultClientLogQuotas,
+            maxTotalFiles: 10);
+
+        Assert.Equal(10, selected.Count);
+        Assert.Contains(selected, c => c.FullPath.EndsWith("tray.log", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(selected, c => c.FullPath.EndsWith("ui.log", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(selected, c => c.FullPath.EndsWith("shellext.log", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void WindowsEventLogXmlSummaryPreservesAdjacentEventIdLevelAndAllDataSiblings()
+    {
+        // Mimics real .NET Runtime EventId 1026 and SCM multi-Data XML where elements are direct siblings.
+        const string EventXml = """
+            <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+              <System>
+                <Provider Name=".NET Runtime" />
+                <EventID>1026</EventID><Level>2</Level>
+                <TimeCreated SystemTime="2026-12-18T17:00:00.000Z" />
+                <Computer>TEST-HOST-01</Computer>
+              </System>
+              <EventData>
+                <Data Name="param1">SandvisorService</Data><Data Name="param2">Unexpected crash detail</Data><Data Name="param3">HResult=0x80070005</Data><Data Name="param4">vmcompute</Data>
+              </EventData>
+            </Event>
+            """;
+
+        string summary = WindowsEventLogCollector.FormatEventXmlSummary(EventXml);
+        Assert.Contains("[ERR]", summary, StringComparison.Ordinal);
+        Assert.Contains("[.NET Runtime]", summary, StringComparison.Ordinal);
+        Assert.Contains("EventId=1026", summary, StringComparison.Ordinal);
+        Assert.Contains("param1=SandvisorService", summary, StringComparison.Ordinal);
+        Assert.Contains("param2=Unexpected crash detail", summary, StringComparison.Ordinal);
+        Assert.Contains("param3=HResult=0x80070005", summary, StringComparison.Ordinal);
+        Assert.Contains("param4=vmcompute", summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task PruneExactGuestSandboxLogsDoesNotDeletePrefixOverlappingSandboxes()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string logsDir = Path.Combine(_tempRoot, "guest-prune");
+        Directory.CreateDirectory(logsDir);
+
+        string[] devFiles =
+        [
+            Path.Combine(logsDir, "guest-dev-20261218-100001-001.log"),
+            Path.Combine(logsDir, "guest-dev-20261218-100002-001.log"),
+            Path.Combine(logsDir, "guest-dev-20261218-100003-001.log"),
+        ];
+        string dev2File = Path.Combine(logsDir, "guest-dev-2-20261218-090000-001.log");
+        string dev2NoDashFile = Path.Combine(logsDir, "guest-dev2-20261218-090000-001.log");
+
+        for (int i = 0; i < devFiles.Length; i++)
+        {
+            await File.WriteAllTextAsync(devFiles[i], "dev", ct);
+            File.SetLastWriteTimeUtc(devFiles[i], new DateTime(2026, 12, 18, 10, 0, i + 1, DateTimeKind.Utc));
+        }
+
+        await File.WriteAllTextAsync(dev2File, "dev-2", ct);
+        File.SetLastWriteTimeUtc(dev2File, new DateTime(2026, 12, 18, 9, 0, 0, DateTimeKind.Utc));
+        await File.WriteAllTextAsync(dev2NoDashFile, "dev2", ct);
+        File.SetLastWriteTimeUtc(dev2NoDashFile, new DateTime(2026, 12, 18, 9, 0, 0, DateTimeKind.Utc));
+
+        SandboxRuntimeCoordinator.PruneExactGuestSandboxLogs(logsDir, "dev", maxFilesToKeep: 2);
+
+        Assert.False(File.Exists(devFiles[0]));
+        Assert.True(File.Exists(devFiles[1]));
+        Assert.True(File.Exists(devFiles[2]));
+        Assert.True(File.Exists(dev2File));
+        Assert.True(File.Exists(dev2NoDashFile));
     }
 
     public ValueTask DisposeAsync()

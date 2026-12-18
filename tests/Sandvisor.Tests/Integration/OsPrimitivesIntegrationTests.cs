@@ -123,7 +123,8 @@ public sealed class OsPrimitivesIntegrationTests
         // Parent cmd.exe launches a grandchild ping.exe (~3s duration) in the background and exits immediately.
         int parentPid = tracker.LaunchAndTrackProcess(
             cmdPath,
-            $"/c start /b \"\" \"{pingPath}\" -n 4 127.0.0.1 >nul");
+            $"/c start /b \"\" \"{pingPath}\" -n 4 127.0.0.1 >nul",
+            createNoWindow: true);
 
         Task waitAllExitedTask = tracker.WaitForAllProcessesExitedAsync(TimeSpan.FromMilliseconds(150), ct);
 

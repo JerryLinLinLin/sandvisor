@@ -67,12 +67,16 @@ internal static class Program
                 {
                     logging.ClearProviders();
                     logging.SetMinimumLevel(LogLevel.Debug);
-                    logging.AddSimpleConsole(console =>
+                    if (options.ConsoleMode)
                     {
-                        console.SingleLine = true;
-                        console.TimestampFormat = "HH:mm:ss ";
-                    });
-                    logging.AddFilter<ConsoleLoggerProvider>(null, LogLevel.Information);
+                        logging.AddSimpleConsole(console =>
+                        {
+                            console.SingleLine = true;
+                            console.TimestampFormat = "HH:mm:ss ";
+                        });
+                        logging.AddFilter<ConsoleLoggerProvider>(null, LogLevel.Information);
+                    }
+
                     logging.AddProvider(diagnosticRingBuffer);
                 })
                 .ConfigureServices(services =>

@@ -19,8 +19,6 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
     private readonly SandvisorConfigStore _configStore;
     private readonly VhdxManager _vhdxManager;
     private readonly BaseImageBuilder _baseImageBuilder;
-    private readonly TemplateProvisioningService _templateProvisioningService;
-    private readonly WarmStandbyPool _warmStandbyPool;
     private readonly ILogger _logger;
     private readonly CancellationToken _orchestratorToken;
     private readonly ActivityLogStore? _activityLog;
@@ -36,8 +34,6 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         SandvisorConfigStore configStore,
         VhdxManager vhdxManager,
         BaseImageBuilder baseImageBuilder,
-        TemplateProvisioningService templateProvisioningService,
-        WarmStandbyPool warmStandbyPool,
         ILogger logger,
         CancellationToken orchestratorToken,
         ActivityLogStore? activityLog = null)
@@ -45,15 +41,11 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(vhdxManager);
         ArgumentNullException.ThrowIfNull(baseImageBuilder);
-        ArgumentNullException.ThrowIfNull(templateProvisioningService);
-        ArgumentNullException.ThrowIfNull(warmStandbyPool);
         ArgumentNullException.ThrowIfNull(logger);
 
         _configStore = configStore;
         _vhdxManager = vhdxManager;
         _baseImageBuilder = baseImageBuilder;
-        _templateProvisioningService = templateProvisioningService;
-        _warmStandbyPool = warmStandbyPool;
         _logger = logger;
         _orchestratorToken = orchestratorToken;
         _activityLog = activityLog;
@@ -215,25 +207,6 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         bool handoffToBackground = false;
         try
         {
-            string? resolvedGuestAgentPath = null;
-            string? resolvedWinFspPath = null;
-            if (buildRequest.CreateDefaultTemplate)
-            {
-                if (!_templateProvisioningService.HasCustomProvisioningHook)
-                {
-                    resolvedGuestAgentPath = TemplateProvisioningService.ResolveGuestAgentPath(requestedPath: null);
-                    if (string.IsNullOrWhiteSpace(resolvedGuestAgentPath) || !File.Exists(resolvedGuestAgentPath))
-                    {
-                        return Task.FromResult(new IpcResponse(
-                            requestId,
-                            Success: false,
-                            ErrorMessage: "Sandvisor.GuestAgent.exe was not found. Deploy Sandvisor.GuestAgent.exe alongside Sandvisor.Service.exe."));
-                    }
-                }
-
-                resolvedWinFspPath = _templateProvisioningService.ResolveExistingWinFspPath(requestedPath: null);
-            }
-
             BuildBaseImageRequest effectiveRequest = buildRequest with { IsoPath = finalIsoPath };
 
             string operationId = Guid.NewGuid().ToString("N");
@@ -260,16 +233,6 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
                         BuildProgress: _latestBuildProgress));
                 }
 
-                if (effectiveRequest.CreateDefaultTemplate
-                    && !_templateProvisioningService.TryReserveInlineProvisioning(operationId))
-                {
-                    return Task.FromResult(new IpcResponse(
-                        requestId,
-                        Success: false,
-                        ErrorMessage: SandvisorLocalizer.Get("ServiceErr.TemplateBuildAlreadyRunning"),
-                        TemplateBuildProgress: _templateProvisioningService.GetLatestProgress()));
-                }
-
                 _activeBuildCts?.Dispose();
                 _activeBuildCts = CancellationTokenSource.CreateLinkedTokenSource(_orchestratorToken);
                 _latestBuildProgress = initialProgress;
@@ -281,8 +244,6 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
                         operationId,
                         effectiveRequest,
                         isoHandle,
-                        resolvedGuestAgentPath,
-                        resolvedWinFspPath,
                         buildToken),
                     CancellationToken.None);
                 handoffToBackground = true;
@@ -360,33 +321,10 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         buildCts?.Dispose();
     }
 
-    internal static string ResolveCleanTemplateName(
-        IReadOnlyList<SoftwareTemplateRecord> existingTemplates,
-        string baseImageName)
-    {
-        string defaultName = SandvisorLocalizer.Get("Home.EnvCleanSystem");
-        if (string.IsNullOrWhiteSpace(defaultName))
-        {
-            defaultName = "Default Template";
-        }
-
-        for (int i = 0; i < existingTemplates.Count; i++)
-        {
-            if (string.Equals(existingTemplates[i].Name, defaultName, StringComparison.OrdinalIgnoreCase))
-            {
-                return $"{defaultName} ({baseImageName})";
-            }
-        }
-
-        return defaultName;
-    }
-
     private async Task RunBuildBaseImageBackgroundAsync(
         string operationId,
         BuildBaseImageRequest buildRequest,
         SafeFileHandle lockedIsoHandle,
-        string? resolvedGuestAgentPath,
-        string? resolvedWinFspPath,
         CancellationToken cancellationToken)
     {
         using SafeFileHandle isoHandle = lockedIsoHandle;
@@ -405,7 +343,7 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             titleArgs: [buildRequest.Name],
             diagnosticTrace: string.Create(
                 CultureInfo.InvariantCulture,
-                $"operationId={operationId}\nimageIndex={buildRequest.ImageIndex}\niso={buildRequest.IsoPath}\noutputVhdx={outputVhdxPath}\ncreateDefaultTemplate={buildRequest.CreateDefaultTemplate}")) ?? 0;
+                $"operationId={operationId}\nimageIndex={buildRequest.ImageIndex}\niso={buildRequest.IsoPath}\noutputVhdx={outputVhdxPath}")) ?? 0;
 
         void AddCompletedStep(string stepKey, IReadOnlyList<string>? stepArgs = null)
         {
@@ -501,11 +439,9 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             }
         }
 
-        // Pure BaseImage import maps BaseImageBuilder 0..100% into 5..94%.
-        // Onboarding (CreateDefaultTemplate == true) maps BaseImageBuilder 0..100% into 5..62%
-        // so 65..98% seamlessly tracks inline Default Template staging and first-boot specialization.
-        int maxBaseBuilderPercent = buildRequest.CreateDefaultTemplate ? 62 : 94;
-        double baseBuilderScale = (maxBaseBuilderPercent - 5) / 100.0;
+        // Pure BaseImage import maps BaseImageBuilder 0..100% into 5..94%, leaving 96..100% for sealing.
+        const int MaxBaseBuilderPercent = 94;
+        const double BaseBuilderScale = (MaxBaseBuilderPercent - 5) / 100.0;
 
         var builderProgress = new SynchronousProgress<BuildProgressInfo>(report =>
         {
@@ -523,11 +459,11 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             }
 
             int mappedPercent = 5 + (int)Math.Round(
-                Math.Clamp(report.PercentComplete, 0, 100) * baseBuilderScale,
+                Math.Clamp(report.PercentComplete, 0, 100) * BaseBuilderScale,
                 MidpointRounding.AwayFromZero);
             ReportProgress(
                 report.StageKey ?? "BuildStep.Preparing",
-                Math.Clamp(mappedPercent, 5, maxBaseBuilderPercent),
+                Math.Clamp(mappedPercent, 5, MaxBaseBuilderPercent),
                 stageArgs: report.StageArgs,
                 isCompleted: false);
         });
@@ -548,8 +484,7 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
                 baseImage = baseImage with { FileSizeBytes = new FileInfo(baseImage.VhdxPath).Length };
             }
 
-            int sealBasePercent = buildRequest.CreateDefaultTemplate ? 64 : 96;
-            ReportProgress("BuildStep.SealBaseImage", sealBasePercent);
+            ReportProgress("BuildStep.SealBaseImage", 96);
             _vhdxManager.SetReadOnlyLock(baseImage.VhdxPath, readOnly: true);
             HostEnvironmentService.TryGrantVmGroupAccess(baseImage.VhdxPath, _logger);
 
@@ -562,61 +497,8 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             }
 
             AddCompletedStep("BuildStep.SealBaseImageDone");
-
-            if (buildRequest.CreateDefaultTemplate)
-            {
-                SoftwareTemplateRecord defaultTemplate = await _templateProvisioningService
-                    .ProvisionTemplateInlineAsync(
-                        baseImage,
-                        resolvedGuestAgentPath,
-                        resolvedWinFspPath,
-                        (stageKey, templatePercent, stageArgs, isDone) =>
-                        {
-                            if (isDone)
-                            {
-                                AddCompletedStep(stageKey, stageArgs);
-                            }
-
-                            int mappedPercent = 65 + (int)Math.Round(
-                                Math.Clamp(templatePercent, 0, 100) * 0.33,
-                                MidpointRounding.AwayFromZero);
-                            ReportProgress(
-                                stageKey,
-                                Math.Clamp(mappedPercent, 65, 98),
-                                stageArgs: stageArgs,
-                                isCompleted: false);
-                        },
-                        cancellationToken,
-                        reservationId: operationId)
-                    .ConfigureAwait(false);
-
-                SandvisorStateDocument currentState = await _configStore
-                    .GetStateAsync(cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (!currentState.Settings.OnboardingCompleted)
-                {
-                    await _configStore
-                        .UpdateSettingsAsync(
-                            currentState.Settings with { OnboardingCompleted = true },
-                            cancellationToken)
-                        .ConfigureAwait(false);
-                }
-
-                if (HostEnvironmentService.IsRunningElevated())
-                {
-                    await _warmStandbyPool.ReconcileAsync(cancellationToken).ConfigureAwait(false);
-                }
-
-                AddCompletedStep("BuildStep.SealAndTemplateDone");
-                ReportProgress("BuildStep.Ready", 100, isCompleted: true);
-                LogBaseImageBuilt(_logger, baseImage.Id, defaultTemplate.Id);
-            }
-            else
-            {
-                ReportProgress("BuildStep.BaseImageReady", 100, isCompleted: true);
-                LogBaseImageSealed(_logger, baseImage.Id);
-            }
+            ReportProgress("BuildStep.BaseImageReady", 100, isCompleted: true);
+            LogBaseImageSealed(_logger, baseImage.Id);
         }
         catch (OperationCanceledException)
         {
@@ -641,20 +523,9 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         }
         finally
         {
-            if (buildRequest.CreateDefaultTemplate)
-            {
-                _templateProvisioningService.ReleaseInlineProvisioningReservation(operationId);
-            }
-
             HostEnvironmentService.TryDeleteDirectoryBestEffort(workDir, _logger);
         }
     }
-
-    [LoggerMessage(
-        EventId = 2006,
-        Level = LogLevel.Information,
-        Message = "Base image {BaseImageId} built and sealed; default template {TemplateId} provisioned.")]
-    private static partial void LogBaseImageBuilt(ILogger logger, string baseImageId, string templateId);
 
     [LoggerMessage(
         EventId = 2007,
