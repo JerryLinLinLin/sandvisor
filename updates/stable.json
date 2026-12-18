@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "channel": "stable",
+  "version": "1.2.3",
+  "publishedAtUtc": "2026-12-13T23:55:23Z",
+  "minWindowsBuild": 22000,
+  "minimumSupportedBaseImageFormatVersion": 2,
+  "minimumSupportedTemplateEnvironmentVersion": 2,
+  "asset": {
+    "fileName": "Sandvisor-Setup-1.2.3-win-x64.exe",
+    "sizeBytes": 55950264,
+    "sha256": "9c9059f9eee4821b5b2162037a6ba51fe1eee2fa5b41bba99bc61dd2d291b642"
+  }
+}
