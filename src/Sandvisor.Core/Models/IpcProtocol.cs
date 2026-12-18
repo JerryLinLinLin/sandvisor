@@ -166,8 +166,7 @@ public sealed record LaunchSandboxRequest(
 public sealed record BuildBaseImageRequest(
     string IsoPath,
     int ImageIndex,
-    string Name,
-    bool CreateDefaultTemplate = false);
+    string Name);
 
 public sealed record CreateTemplateRequest(
     string Name,

@@ -616,14 +616,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         HasAllBaseImagesOutdated || (HasAllTemplatesOutdated && !Library.IsTemplateBuilding);
 
     public bool ShowHomeOverlayNoBaseImageIcon =>
-        _lastState is not null && !HasBaseImageInstalled && !HasAllBaseImagesOutdated;
+        _lastState is not null && !HasBaseImageInstalled && !HasAllBaseImagesOutdated && !Library.IsBuilding;
 
     public bool ShowHomeOverlayBuildingIcon =>
         _lastState is not null
-        && HasBaseImageInstalled
         && !HasAllBaseImagesOutdated
-        && !HasAnyCompatibleSealedTemplate
-        && Library.IsTemplateBuilding;
+        && ((!HasBaseImageInstalled && Library.IsBuilding)
+            || (HasBaseImageInstalled && !HasAnyCompatibleSealedTemplate && Library.IsTemplateBuilding));
 
     public bool ShowHomeOverlayNoTemplateIcon =>
         _lastState is not null
@@ -635,33 +634,39 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public string HomeOutdatedOverlayTitle => HasAllBaseImagesOutdated
         ? Loc.Instance.HomeOutdatedOverlayTitle
-        : (_lastState is not null && !HasBaseImageInstalled)
-            ? Loc.Instance.HomeNoBaseImageOverlayTitle
-            : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
-                ? Loc.Instance.HomeBuildingTemplateOverlayTitle
-                : HasAllTemplatesOutdated
-                    ? Loc.Instance.HomeOutdatedTemplatesOverlayTitle
-                    : Loc.Instance.HomeNoTemplateOverlayTitle;
+        : (_lastState is not null && !HasBaseImageInstalled && Library.IsBuilding)
+            ? Loc.Instance.HomeBuildingBaseImageOverlayTitle
+            : (_lastState is not null && !HasBaseImageInstalled)
+                ? Loc.Instance.HomeNoBaseImageOverlayTitle
+                : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
+                    ? Loc.Instance.HomeBuildingTemplateOverlayTitle
+                    : HasAllTemplatesOutdated
+                        ? Loc.Instance.HomeOutdatedTemplatesOverlayTitle
+                        : Loc.Instance.HomeNoTemplateOverlayTitle;
 
     public string HomeOutdatedOverlaySubtitle => HasAllBaseImagesOutdated
         ? Loc.Instance.HomeOutdatedOverlayDesc
-        : (_lastState is not null && !HasBaseImageInstalled)
-            ? Loc.Instance.HomeNoBaseImageOverlayDesc
-            : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
-                ? Loc.Instance.HomeBuildingTemplateOverlayDesc
-                : HasAllTemplatesOutdated
-                    ? Loc.Instance.HomeOutdatedTemplatesOverlayDesc
-                    : Loc.Instance.HomeNoTemplateOverlayDesc;
+        : (_lastState is not null && !HasBaseImageInstalled && Library.IsBuilding)
+            ? Loc.Instance.HomeBuildingBaseImageOverlayDesc
+            : (_lastState is not null && !HasBaseImageInstalled)
+                ? Loc.Instance.HomeNoBaseImageOverlayDesc
+                : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
+                    ? Loc.Instance.HomeBuildingTemplateOverlayDesc
+                    : HasAllTemplatesOutdated
+                        ? Loc.Instance.HomeOutdatedTemplatesOverlayDesc
+                        : Loc.Instance.HomeNoTemplateOverlayDesc;
 
     public string HomeOutdatedOverlayActionText => HasAllBaseImagesOutdated
         ? Loc.Instance.HomeOutdatedOverlayAction
-        : (_lastState is not null && !HasBaseImageInstalled)
-            ? Loc.Instance.HomeNoBaseImageOverlayAction
-            : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
-                ? Loc.Instance.HomeBuildingTemplateOverlayAction
-                : HasAllTemplatesOutdated
-                    ? Loc.Instance.HomeOutdatedTemplatesOverlayAction
-                    : Loc.Instance.HomeNoTemplateOverlayAction;
+        : (_lastState is not null && !HasBaseImageInstalled && Library.IsBuilding)
+            ? Loc.Instance.HomeBuildingBaseImageOverlayAction
+            : (_lastState is not null && !HasBaseImageInstalled)
+                ? Loc.Instance.HomeNoBaseImageOverlayAction
+                : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
+                    ? Loc.Instance.HomeBuildingTemplateOverlayAction
+                    : HasAllTemplatesOutdated
+                        ? Loc.Instance.HomeOutdatedTemplatesOverlayAction
+                        : Loc.Instance.HomeNoTemplateOverlayAction;
 
     public bool HasSidebarJumpTarget => TryResolveActiveOperation(out _, out _, out _)
         || (IsServiceConnected
@@ -1098,6 +1103,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             IsStatusPopoverOpen = false;
         }
+        else
+        {
+            Onboarding.CancelBackgroundPolling();
+        }
     }
 
     partial void OnIsWizardOpenChanged(bool value)
@@ -1277,11 +1286,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     state.Settings.ModernContextMenuInstalled);
             }
 
+            bool needsOnboardingBaseImage = state.BaseImages.Count == 0;
+            bool needsOnboardingTemplate = HasAnyCompatibleBaseImage
+                && !HasAnyCompatibleSealedTemplate
+                && !HasAllTemplatesOutdated;
+
             if (!IsOnboardingActive
                 && IsServiceConnected
-                && state.BaseImages.Count == 0
                 && !state.Settings.OnboardingCompleted
-                && !_onboardingDismissedThisSession)
+                && !_onboardingDismissedThisSession
+                && (needsOnboardingBaseImage || needsOnboardingTemplate))
             {
                 IsOnboardingActive = true;
             }
@@ -3289,9 +3303,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task CompleteOnboardingAsync(bool skipped)
+    private async Task CompleteOnboardingAsync(bool skipped, NavigationSection targetSection)
     {
-        _onboardingDismissedThisSession = true;
         await Settings.WaitForPendingSaveAsync();
 
         SandvisorGlobalSettings currentSettings = _lastState?.Settings
@@ -3314,8 +3327,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
         }
 
+        _onboardingDismissedThisSession = true;
         IsOnboardingActive = false;
-        CurrentSection = NavigationSection.Home;
+        CurrentSection = targetSection;
         _isApplyingHomeSettingsFromState = true;
         try
         {
