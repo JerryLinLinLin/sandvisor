@@ -753,6 +753,495 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         }
     }
 
+    [Fact]
+    public async Task LiveVmHardeningVerifiesWfpStaticOrphanSweepMutualHvSocketAuthClipboardPolicyAndHibernateRestore()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. E4: Verify Static WFP session filter creation and cross-instance CleanupOrphanedFilters()
+        //    on an isolated test sublayer GUID (zero impact on production SandvisorService filters).
+        Guid isolatedSubLayerKey = Guid.NewGuid();
+        Guid fakeEndpointId = Guid.NewGuid();
+        using (var wfp1 = new WfpIsolationManager(isolatedSubLayerKey))
+        using (var wfp2 = new WfpIsolationManager(isolatedSubLayerKey))
+        {
+            wfp1.ApplySandboxPolicy(
+                fakeEndpointId,
+                sandboxSubnetCidr: "172.29.240.0/24",
+                gatewayIpv4: "172.29.240.1",
+                config: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly));
+
+            IReadOnlyList<ulong> filterIds = wfp1.GetActiveFilterIds(fakeEndpointId);
+            Assert.NotEmpty(filterIds);
+            Assert.All(filterIds, id => Assert.True(wfp1.IsFilterActiveInKernel(id)));
+
+            // Second manager sharing the same sublayer sees and sweeps all Static filters cleanly.
+            int swept = wfp2.CleanupOrphanedFilters();
+            Assert.True(swept >= filterIds.Count, $"Expected at least {filterIds.Count} swept WFP filters, got {swept}.");
+            Assert.All(filterIds, id => Assert.False(wfp1.IsFilterActiveInKernel(id)));
+        }
+
+        // 2. If a sealed Windows 11 template + freshly published Native AOT GuestAgent exist,
+        //    boot a live HCS VM to verify A1/A3/E1/Batch 2 end-to-end across Control, RDP, VPN, and .vmrs restore.
+        (SoftwareTemplateRecord? template, BaseImageRecord? baseImage, string? templateVhdxPath) =
+            TryResolveHostTemplate();
+        string? aotGuestAgentPath = TryResolveAotGuestAgentPath();
+        if (string.IsNullOrWhiteSpace(templateVhdxPath) || string.IsNullOrWhiteSpace(aotGuestAgentPath))
+        {
+            return;
+        }
+
+        string tempRoot = Path.Combine(
+            Path.GetTempPath(),
+            $"sandvisor-sec-priv-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+
+        var vhdxManager = new VhdxManager();
+        var hcsManager = new HcsComputeManager();
+        var guestClient = new GuestControlClient(NullLogger<GuestControlClient>.Instance);
+
+        SafeHcsSystemHandle? activeVm = null;
+        string? activeVmId = null;
+
+        try
+        {
+            string activeVhdxPath = Path.Combine(tempRoot, "active.vhdx");
+            string vmgsPath = Path.Combine(tempRoot, "guest.vmgs");
+            string saveStatePath = Path.Combine(tempRoot, "hibernated.vmrs");
+            vhdxManager.CreateDifferencingVhdx(activeVhdxPath, templateVhdxPath);
+
+            SandboxProfile profile = CreateSampleProfile(
+                gpuMode: GpuMode.Disabled,
+                networkMode: NetworkIsolationMode.AirGapped,
+                sharedFolders: []) with
+            {
+                Resources = new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
+            };
+            Assert.True(HcsComputeManager.CanSaveVmState(profile));
+
+            string vm1Id = $"sv-sec-b1-{Guid.NewGuid():N}"[..24];
+            activeVmId = vm1Id;
+            activeVm = await hcsManager.CreateAndStartVmAsync(
+                computeSystemId: vm1Id,
+                profile: profile,
+                vhdxPath: activeVhdxPath,
+                vmgsPath: vmgsPath,
+                guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
+                endpointId: null,
+                plan9Shares: null,
+                gpuDriverCacheVhdxPath: null,
+                cancellationToken: ct);
+
+            HcsSystemProperties props1 = await hcsManager.QueryPropertiesAsync(activeVm, cancellationToken: ct);
+            Guid vm1RuntimeId = props1.RuntimeId;
+            Assert.NotEqual(Guid.Empty, vm1RuntimeId);
+
+            bool ready1 = await guestClient.WaitForGuestAgentReadyAsync(
+                vm1RuntimeId,
+                timeout: TimeSpan.FromSeconds(120),
+                cancellationToken: ct);
+            Assert.True(ready1, "GuestAgent did not become ready on live security hardening VM.");
+
+            // Hot-update to the freshly built Native AOT GuestAgent (verifies A3 UpgradeAgent + HV_GUID_PARENT bind live).
+            await HotUpdateGuestAgentAsync(
+                guestClient,
+                vm1RuntimeId,
+                aotGuestAgentPath,
+                template,
+                baseImage,
+                ct);
+
+            // Bootstrap K_vm once and verify authenticated Control + unauthenticated Control rejection.
+            byte[]? sessionKey = await guestClient.TryBootstrapSessionKeyAsync(vm1RuntimeId, ct);
+            Assert.NotNull(sessionKey);
+            Assert.Equal(HvSocketChannelAuth.SessionKeyBytes, sessionKey.Length);
+
+            GuestAgentIdentity authPing = await guestClient.PingIdentityAsync(vm1RuntimeId, ct);
+            Assert.True(authPing.Ready, "Authenticated Control Ping failed after K_vm bootstrap.");
+
+            // Raw unauthenticated Control connection MUST be rejected after K_vm bootstrap.
+            await using (HvSocketStream unauthControl = await HvSocketClient.ConnectAsync(
+                vm1RuntimeId,
+                SandvisorConstants.ControlChannelServiceId,
+                TimeSpan.FromSeconds(5),
+                ct))
+            {
+                bool rejected;
+                try
+                {
+                    await IpcFraming.SendAsync(
+                        unauthControl,
+                        new GuestControlRequest("raw-unauth-ping", GuestControlCommands.Ping),
+                        SandvisorIpcJsonContext.Default.GuestControlRequest,
+                        ct);
+                    GuestControlResponse? reply = await IpcFraming.ReceiveAsync(
+                        unauthControl,
+                        SandvisorIpcJsonContext.Default.GuestControlResponse,
+                        ct);
+                    rejected = reply is null;
+                }
+                catch (IOException)
+                {
+                    rejected = true;
+                }
+                catch (System.Net.Sockets.SocketException)
+                {
+                    rejected = true;
+                }
+
+                Assert.True(rejected, "Unauthenticated HvSocket Control connection was not rejected after K_vm bootstrap.");
+            }
+
+            // E1 + Batch 2: Enable SCClipLevel=0 and inspect volatile K_vm registry ACL + GuestAgent directory ACL live.
+            bool clipEnabled = await guestClient.ConfigureClipboardPolicyAsync(
+                vm1RuntimeId,
+                restrictGuestToHostClipboard: true,
+                cancellationToken: ct);
+            Assert.True(clipEnabled, "ConfigureClipboardPolicy(true) failed on live VM.");
+
+            string guestSvcName = BaseImageBuilder.ResolveGuestAgentServiceName(template, baseImage);
+            string guestExePath = BaseImageBuilder.ResolveGuestAgentExecutablePath(template, baseImage);
+            string guestSecReport = await RunLiveGuestSecurityInspectionAsync(
+                guestClient,
+                vm1RuntimeId,
+                guestSvcName,
+                guestExePath,
+                tempRoot,
+                ct);
+
+            TestContext.Current.TestOutputHelper?.WriteLine(guestSecReport);
+            Assert.Contains("SCCLIP_LEVEL=0", guestSecReport, StringComparison.Ordinal);
+            Assert.Contains("VOLATILE_KEY_LEN=32", guestSecReport, StringComparison.Ordinal);
+            Assert.Contains("VOLATILE_KEY_SYSTEM_ONLY=True", guestSecReport, StringComparison.Ordinal);
+            Assert.Contains("AGENT_DIR_USERS_WRITE=False", guestSecReport, StringComparison.Ordinal);
+            Assert.Contains("AGENT_DIR_USERS_RX=True", guestSecReport, StringComparison.Ordinal);
+
+            bool clipDisabled = await guestClient.ConfigureClipboardPolicyAsync(
+                vm1RuntimeId,
+                restrictGuestToHostClipboard: false,
+                cancellationToken: ct);
+            Assert.True(clipDisabled, "ConfigureClipboardPolicy(false) failed on live VM.");
+
+            // Live RDP HvSocket channel: reject unauthenticated, accept authenticated + verify real TermService X.224 CC.
+            await VerifyLiveRdpChannelAuthAndX224HandshakeAsync(vm1RuntimeId, sessionKey, ct);
+
+            // Live VPN HvSocket channel: stage VPN runtime into temp child VHDX if not yet present in template,
+            // then verify live VpnTunnelServiceId SDDL, HV_GUID_PARENT bind, mutual SVA1 auth, and rogue rejection.
+            string guestVpnExePath = BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(template, baseImage);
+            (bool vpnExeExists, _) = await guestClient.CheckFileSha256Async(vm1RuntimeId, guestVpnExePath, ct);
+            if (!vpnExeExists)
+            {
+                string? hostVpnDir = TryResolveHostVpnRuntimeDirectory();
+                if (!string.IsNullOrWhiteSpace(hostVpnDir))
+                {
+                    string guestVpnDir = BaseImageBuilder.ResolveGuestVpnDirectory(template, baseImage);
+                    await guestClient.SendFileAsync(
+                        vm1RuntimeId,
+                        Path.Combine(hostVpnDir, SandvisorConstants.HevSocks5TunnelFileName),
+                        guestVpnExePath,
+                        grantUserAccess: false,
+                        cancellationToken: ct);
+                    await guestClient.SendFileAsync(
+                        vm1RuntimeId,
+                        Path.Combine(hostVpnDir, SandvisorConstants.WintunDllFileName),
+                        Path.Combine(guestVpnDir, SandvisorConstants.WintunDllFileName),
+                        grantUserAccess: false,
+                        cancellationToken: ct);
+                    vpnExeExists = true;
+                }
+            }
+
+            if (vpnExeExists)
+            {
+                bool vpnOn = await guestClient.ConfigureVpnTunnelAsync(
+                    vm1RuntimeId,
+                    enabled: true,
+                    SandvisorConstants.GuestVpnMtu,
+                    template,
+                    baseImage,
+                    ct);
+                Assert.True(vpnOn, "ConfigureVpnTunnel(enabled: true) failed on live VM.");
+
+                try
+                {
+                    await using HvSocketStream vpnStream = await HvSocketClient.ConnectAsync(
+                        vm1RuntimeId,
+                        SandvisorConstants.VpnTunnelServiceId,
+                        TimeSpan.FromSeconds(5),
+                        ct);
+                    await HvSocketChannelAuth.AuthenticateClientAsync(
+                        vpnStream,
+                        sessionKey,
+                        HvSocketAuthChannel.Vpn,
+                        cancellationToken: ct);
+
+                    await using var liveMux = new VpnTunnelMux(vpnStream, ownsTransport: false);
+                    Assert.True(liveMux.IsConnected);
+
+                    // Rogue unauthenticated/wrong-key connection to VpnTunnelServiceId must fail without tearing down liveMux.
+                    await using HvSocketStream rogueVpn = await HvSocketClient.ConnectAsync(
+                        vm1RuntimeId,
+                        SandvisorConstants.VpnTunnelServiceId,
+                        TimeSpan.FromSeconds(5),
+                        ct);
+                    await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                        HvSocketChannelAuth.AuthenticateClientAsync(
+                            rogueVpn,
+                            HvSocketChannelAuth.CreateSessionKey(),
+                            HvSocketAuthChannel.Vpn,
+                            cancellationToken: ct));
+
+                    await Task.Delay(150, ct);
+                    Assert.True(liveMux.IsConnected, "Rogue VPN auth attempt disrupted active authenticated VpnTunnelMux.");
+                    TestContext.Current.TestOutputHelper?.WriteLine("LIVE_VPN_HVSOCKET_AUTH=OK");
+                }
+                finally
+                {
+                    _ = await guestClient.ConfigureVpnTunnelAsync(
+                        vm1RuntimeId,
+                        enabled: false,
+                        SandvisorConstants.GuestVpnMtu,
+                        template,
+                        baseImage,
+                        ct);
+                }
+            }
+
+            // Live .vmrs Hibernation + DPAPI .vmrs.key persistence + LIVE .vmrs Restore with the SAME K_vm!
+            await hcsManager.SaveVmStateAsync(activeVm, vm1Id, saveStatePath, profile, ct);
+            HostEnvironmentService.SaveProtectedSavedStateKeyBestEffort(saveStatePath, sessionKey);
+            Assert.True(File.Exists(saveStatePath));
+            Assert.True(File.Exists(HostEnvironmentService.GetSavedStateSessionKeyPath(saveStatePath)));
+
+            await hcsManager.TerminateVmAsync(activeVm, vm1Id, ct);
+            activeVm.Dispose();
+            activeVm = null;
+            activeVmId = null;
+            guestClient.UnregisterVmSessionKey(vm1RuntimeId);
+
+            byte[]? restoredKey = HostEnvironmentService.TryLoadProtectedSavedStateKey(saveStatePath);
+            Assert.NotNull(restoredKey);
+            Assert.Equal(sessionKey, restoredKey);
+
+            string vm2Id = $"sv-sec-res-{Guid.NewGuid():N}"[..24];
+            activeVmId = vm2Id;
+            activeVm = await hcsManager.CreateAndStartVmAsync(
+                computeSystemId: vm2Id,
+                profile: profile,
+                vhdxPath: activeVhdxPath,
+                vmgsPath: vmgsPath,
+                guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
+                endpointId: null,
+                plan9Shares: null,
+                gpuDriverCacheVhdxPath: null,
+                restoreSaveStatePath: saveStatePath,
+                cancellationToken: ct);
+
+            HcsSystemProperties props2 = await hcsManager.QueryPropertiesAsync(activeVm, cancellationToken: ct);
+            Guid vm2RuntimeId = props2.RuntimeId;
+            Assert.NotEqual(Guid.Empty, vm2RuntimeId);
+
+            guestClient.RegisterVmSessionKey(vm2RuntimeId, restoredKey);
+            bool readyAfterRestore = await guestClient.WaitForGuestAgentReadyAsync(
+                vm2RuntimeId,
+                timeout: TimeSpan.FromSeconds(60),
+                cancellationToken: ct);
+            Assert.True(readyAfterRestore, "Authenticated GuestAgent did not respond after live .vmrs hibernate restore.");
+
+            await VerifyLiveRdpChannelAuthAndX224HandshakeAsync(vm2RuntimeId, restoredKey, ct);
+
+            HostEnvironmentService.TryDeleteSavedStateBestEffort(saveStatePath);
+            Assert.False(File.Exists(saveStatePath));
+            Assert.False(File.Exists(HostEnvironmentService.GetSavedStateSessionKeyPath(saveStatePath)));
+
+            guestClient.UnregisterVmSessionKey(vm2RuntimeId);
+            await hcsManager.TerminateVmAsync(activeVm, vm2Id, ct);
+            activeVm.Dispose();
+            activeVm = null;
+            activeVmId = null;
+        }
+        finally
+        {
+            if (activeVm is not null && !string.IsNullOrWhiteSpace(activeVmId))
+            {
+                try
+                {
+                    await hcsManager.TerminateVmAsync(activeVm, activeVmId, CancellationToken.None);
+                }
+                catch (HcsOperationException)
+                {
+                    // Best-effort VM teardown.
+                }
+
+                activeVm.Dispose();
+            }
+
+            TryDeleteDirectoryWithReadOnlyReset(tempRoot);
+        }
+    }
+
+    private static async Task VerifyLiveRdpChannelAuthAndX224HandshakeAsync(
+        Guid runtimeVmId,
+        byte[] sessionKey,
+        CancellationToken ct)
+    {
+        // 1. Unauthenticated raw RDP connection must be rejected by GuestRdpBridge.
+        await using (HvSocketStream unauthRdp = await HvSocketClient.ConnectAsync(
+            runtimeVmId,
+            SandvisorConstants.RdpTunnelServiceId,
+            TimeSpan.FromSeconds(5),
+            ct))
+        {
+            byte[] probe = [0x03, 0x00, 0x00, 0x13, 0x0E, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00];
+            bool rejected;
+            try
+            {
+                await unauthRdp.WriteAsync(probe, ct);
+                byte[] reply = new byte[16];
+                int read = await unauthRdp.ReadAsync(reply, ct);
+                rejected = read == 0;
+            }
+            catch (IOException)
+            {
+                rejected = true;
+            }
+            catch (System.Net.Sockets.SocketException)
+            {
+                rejected = true;
+            }
+
+            Assert.True(rejected, "Unauthenticated RDP HvSocket connection was not rejected.");
+        }
+
+        // 2. Authenticated RDP connection completes mutual SVA1 auth and receives a live X.224 Connection Confirm from guest TermService.
+        await using HvSocketStream authRdp = await HvSocketClient.ConnectAsync(
+            runtimeVmId,
+            SandvisorConstants.RdpTunnelServiceId,
+            TimeSpan.FromSeconds(5),
+            ct);
+        await HvSocketChannelAuth.AuthenticateClientAsync(
+            authRdp,
+            sessionKey,
+            HvSocketAuthChannel.Rdp,
+            cancellationToken: ct);
+
+        byte[] x224Cr =
+        [
+            0x03, 0x00, 0x00, 0x13,
+            0x0E, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00,
+        ];
+        await authRdp.WriteAsync(x224Cr, ct);
+        await authRdp.FlushAsync(ct);
+
+        byte[] tpktHeader = new byte[4];
+        await authRdp.ReadExactlyAsync(tpktHeader, ct);
+        Assert.Equal(0x03, tpktHeader[0]);
+        Assert.Equal(0x00, tpktHeader[1]);
+        int frameLen = (tpktHeader[2] << 8) | tpktHeader[3];
+        Assert.True(frameLen >= 11, $"Unexpected TPKT response length {frameLen}.");
+
+        byte[] x224Body = new byte[frameLen - 4];
+        await authRdp.ReadExactlyAsync(x224Body, ct);
+        Assert.Equal(0xD0, x224Body[1]); // X.224 CC TPDU (Connection Confirm)
+    }
+
+    private static async Task<string> RunLiveGuestSecurityInspectionAsync(
+        GuestControlClient guestClient,
+        Guid vmGuid,
+        string guestServiceName,
+        string guestExePath,
+        string tempRoot,
+        CancellationToken ct)
+    {
+        const string GuestScriptPath = @"C:\Windows\Temp\sv-sec-check.ps1";
+        const string GuestReportPath = @"C:\Windows\Temp\sv-sec-check.txt";
+        const string GuestDonePath = @"C:\Windows\Temp\sv-sec-check.done";
+
+        string agentDir = Path.GetDirectoryName(guestExePath) ?? string.Empty;
+        string scriptContent = $$"""
+            $ErrorActionPreference = 'Continue'
+            $lines = [System.Collections.Generic.List[string]]::new()
+
+            $scClip = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Name 'SCClipLevel' -ErrorAction SilentlyContinue).SCClipLevel
+            $lines.Add("SCCLIP_LEVEL=$scClip")
+
+            $rtPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\{{guestServiceName}}\RuntimeState'
+            $keyBytes = (Get-ItemProperty -LiteralPath $rtPath -Name 'SessionKey' -ErrorAction SilentlyContinue).SessionKey
+            $lines.Add("VOLATILE_KEY_LEN=$(if ($keyBytes) { $keyBytes.Length } else { 0 })")
+
+            $sysOnly = $false
+            try {
+                $rk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services\{{guestServiceName}}\RuntimeState')
+                if ($rk) {
+                    $regAcl = $rk.GetAccessControl()
+                    $sddl = $regAcl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)
+                    $lines.Add("VOLATILE_KEY_SDDL=$sddl")
+                    $sids = @($regAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Select-Object -Unique)
+                    $sysOnly = ($sids.Count -eq 1 -and $sids[0] -eq 'S-1-5-18')
+                    $lines.Add("VOLATILE_KEY_SIDS=$($sids -join ',')")
+                    $rk.Dispose()
+                }
+            } catch {
+                $lines.Add("VOLATILE_KEY_ACL_ERR=$($_.Exception.Message)")
+            }
+            $lines.Add("VOLATILE_KEY_SYSTEM_ONLY=$sysOnly")
+
+            $usersWrite = $true
+            $usersRx = $false
+            try {
+                $dirAcl = [System.IO.Directory]::GetAccessControl('{{agentDir}}')
+                $usersRules = @($dirAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object {
+                    $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+                    $_.IdentityReference.Value -eq 'S-1-5-32-545'
+                })
+                $writeOnlyMask = [int]([System.Security.AccessControl.FileSystemRights]::Write -bor [System.Security.AccessControl.FileSystemRights]::Delete -bor [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor [System.Security.AccessControl.FileSystemRights]::TakeOwnership)
+                $rxMask = [int][System.Security.AccessControl.FileSystemRights]::ReadAndExecute
+                $usersWrite = (@($usersRules | Where-Object { (([int]$_.FileSystemRights) -band $writeOnlyMask) -ne 0 }).Count -gt 0)
+                $usersRx = (@($usersRules | Where-Object { (([int]$_.FileSystemRights) -band $rxMask) -eq $rxMask }).Count -gt 0)
+                $lines.Add("AGENT_DIR_USERS_RIGHTS=$(($usersRules | ForEach-Object { $_.FileSystemRights.ToString() }) -join ';')")
+            } catch {
+                $lines.Add("AGENT_DIR_ACL_ERR=$($_.Exception.Message)")
+            }
+            $lines.Add("AGENT_DIR_USERS_WRITE=$usersWrite")
+            $lines.Add("AGENT_DIR_USERS_RX=$usersRx")
+
+            Set-Content -LiteralPath 'C:\Windows\Temp\sv-sec-check.txt' -Value $lines -Encoding UTF8
+            Set-Content -LiteralPath 'C:\Windows\Temp\sv-sec-check.done' -Value 'ok' -Encoding UTF8
+            """;
+
+        string hostScriptPath = Path.Combine(tempRoot, "sv-sec-check.ps1");
+        string hostReportPath = Path.Combine(tempRoot, "sv-sec-check.txt");
+        await File.WriteAllTextAsync(hostScriptPath, scriptContent, new UTF8Encoding(false), ct);
+        await guestClient.SendFileAsync(vmGuid, hostScriptPath, GuestScriptPath, grantUserAccess: false, cancellationToken: ct);
+
+        GuestControlResponse launchResp = await guestClient.SendRequestAsync(
+            vmGuid,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.LaunchProcess,
+                ExecutablePath: @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                Arguments: $"-NoProfile -ExecutionPolicy Bypass -File \"{GuestScriptPath}\""),
+            TimeSpan.FromSeconds(30),
+            ct);
+        Assert.True(launchResp.Success, $"Failed to launch guest security check: {launchResp.ErrorMessage}");
+
+        DateTime deadline = DateTime.UtcNow.AddSeconds(45);
+        while (DateTime.UtcNow < deadline)
+        {
+            (bool exists, _) = await guestClient.CheckFileSha256Async(vmGuid, GuestDonePath, ct);
+            if (exists)
+            {
+                break;
+            }
+
+            await Task.Delay(400, ct);
+        }
+
+        await guestClient.ReadFileAsync(vmGuid, GuestReportPath, hostReportPath, deleteAfterRead: true, cancellationToken: ct);
+        return await File.ReadAllTextAsync(hostReportPath, ct);
+    }
+
     private static (SoftwareTemplateRecord? Template, BaseImageRecord? BaseImage, string? VhdxPath) TryResolveHostTemplate()
     {
         string? envPath = Environment.GetEnvironmentVariable(TestTemplateVhdxEnvVar);
@@ -805,6 +1294,28 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
         {
             return envPath;
+        }
+
+        return null;
+    }
+
+    private static string? TryResolveHostVpnRuntimeDirectory()
+    {
+        string[] candidates =
+        [
+            AppContext.BaseDirectory,
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Sandvisor"),
+        ];
+
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            string dir = candidates[i];
+            if (!string.IsNullOrWhiteSpace(dir)
+                && File.Exists(Path.Combine(dir, SandvisorConstants.HevSocks5TunnelFileName))
+                && File.Exists(Path.Combine(dir, SandvisorConstants.WintunDllFileName)))
+            {
+                return dir;
+            }
         }
 
         return null;
