@@ -11,6 +11,7 @@ Fixes #
 - [ ] `dotnet build Sandvisor.slnx -c Release -p:TreatWarningsAsErrors=true` succeeds with 0 warnings and 0 errors
 - [ ] Non-privileged integration and UI tests pass (`Category!=PrivilegedHyperV`)
 - [ ] Independent pre-PR code review completed; findings verified against code and PR scope (false positives and out-of-scope items filtered out)
+- [ ] Post-conflict audit pass completed to verify nothing broke and no diversion from the PR's purpose (if merge/rebase conflicts with `main` were resolved)
 - [ ] Real Sandvisor UI state/flow screenshots rendered, visually verified (Light/Dark and relevant states), and presented during review handoff (if UI changed; temporary PNGs not committed)
 
 ## AI Assistance Declaration (Required)
