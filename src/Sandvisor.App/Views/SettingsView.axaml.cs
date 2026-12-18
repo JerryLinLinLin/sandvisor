@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
@@ -8,9 +10,68 @@ namespace Sandvisor.App.Views;
 
 public sealed partial class SettingsView : UserControl
 {
+    private SettingsViewModel? _subscribedViewModel;
+
     public SettingsView()
     {
         InitializeComponent();
+    }
+
+    internal void FocusSearchBox()
+    {
+        SettingsSearchTextBox.Focus();
+        SettingsSearchTextBox.SelectAll();
+    }
+
+    internal void ResetScrollPosition()
+    {
+        SettingsScrollViewer.Offset = Vector.Zero;
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        SyncViewModelSubscription(DataContext as SettingsViewModel);
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        SyncViewModelSubscription(null);
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    protected override void OnDataContextChanged(EventArgs e)
+    {
+        base.OnDataContextChanged(e);
+        SyncViewModelSubscription(DataContext as SettingsViewModel);
+    }
+
+    private void SyncViewModelSubscription(SettingsViewModel? viewModel)
+    {
+        if (ReferenceEquals(_subscribedViewModel, viewModel))
+        {
+            return;
+        }
+
+        if (_subscribedViewModel is not null)
+        {
+            _subscribedViewModel.PropertyChanged -= OnViewModelPropertyChanged;
+        }
+
+        _subscribedViewModel = viewModel;
+
+        if (_subscribedViewModel is not null)
+        {
+            _subscribedViewModel.PropertyChanged += OnViewModelPropertyChanged;
+        }
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (string.Equals(e.PropertyName, nameof(SettingsViewModel.SearchQuery), StringComparison.Ordinal))
+        {
+            SettingsScrollViewer.Offset = Vector.Zero;
+        }
     }
 
     private async void OnBrowseDataRootClick(object? sender, RoutedEventArgs e)

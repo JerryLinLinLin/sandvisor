@@ -456,25 +456,59 @@
                       Spacing="16"
                       Margin="0,-10,0,0"
                       IsVisible="{Binding IsCompleteScreen}">
-            <Panel Width="44"
-                   Height="44"
+            <Panel x:Name="CompleteHeroIcon"
+                   Width="54"
+                   Height="54"
                    HorizontalAlignment="Center">
-              <!-- Install / Upgrade / Repair complete: Apple Pro Blue Lucide CircleCheck -->
-              <Viewbox IsVisible="{Binding !IsUninstallComplete}">
-                <Canvas Width="24" Height="24">
-                  <Path Data="M12,2 A10,10 0 1,1 12,22 A10,10 0 1,1 12,2 Z"
-                        Stroke="{DynamicResource AccentText}"
-                        StrokeThickness="1.65" />
-                  <Path Data="M9,12 L11,14 L15,10"
-                        Stroke="{DynamicResource AccentText}"
-                        StrokeThickness="1.65"
-                        StrokeLineCap="Round"
-                        StrokeJoin="Round" />
-                </Canvas>
-              </Viewbox>
+              <!-- Install / Upgrade / Repair complete: 48x48 Sandvisor Split Cube + bottom-right check badge -->
+              <Panel x:Name="InstallCompleteBadgeHost"
+                     Width="54"
+                     Height="54"
+                     IsVisible="{Binding !IsUninstallComplete}">
+                <Viewbox Width="48"
+                         Height="48"
+                         HorizontalAlignment="Center"
+                         VerticalAlignment="Center">
+                  <Canvas Width="48" Height="48">
+                    <Border Width="48" Height="48" CornerRadius="12" Background="{DynamicResource AccentPrimary}" />
+                    <Path Data="M24,10 L36.5,17.2 V23 L24,30.2 L11.5,23 V17.2 L24,10 Z" Fill="#FFFFFF" />
+                    <Path Data="M11.5,27.2 L22.2,33.4 V38.2 L11.5,32 V27.2 Z" Fill="#FFFFFF" Opacity="0.72" />
+                    <Path Data="M36.5,27.2 L25.8,33.4 V38.2 L36.5,32 V27.2 Z" Fill="#FFFFFF" Opacity="0.48" />
+                  </Canvas>
+                </Viewbox>
+
+                <Border x:Name="InstallCompleteCheckBadge"
+                        Width="22"
+                        Height="22"
+                        CornerRadius="11"
+                        Padding="2.5"
+                        Background="{DynamicResource SurfaceBackground}"
+                        HorizontalAlignment="Right"
+                        VerticalAlignment="Bottom">
+                  <Border CornerRadius="9"
+                          Background="{DynamicResource StatusSuccess}">
+                    <Viewbox Width="10"
+                             Height="10"
+                             HorizontalAlignment="Center"
+                             VerticalAlignment="Center">
+                      <Canvas Width="24" Height="24">
+                        <Path Data="M5,13 L9.5,17.5 L19,7"
+                              Stroke="#FFFFFF"
+                              StrokeThickness="2.8"
+                              StrokeLineCap="Round"
+                              StrokeJoin="Round" />
+                      </Canvas>
+                    </Viewbox>
+                  </Border>
+                </Border>
+              </Panel>
 
               <!-- Uninstall complete: neutral slate Lucide CircleCheck -->
-              <Viewbox IsVisible="{Binding IsUninstallComplete}">
+              <Viewbox Width="44"
+                       Height="44"
+                       HorizontalAlignment="Center"
+                       VerticalAlignment="Center"
+                       IsVisible="{Binding IsUninstallComplete}">
                 <Canvas Width="24" Height="24">
                   <Path Data="M12,2 A10,10 0 1,1 12,22 A10,10 0 1,1 12,2 Z"
                         Stroke="{DynamicResource TextSecondary}"

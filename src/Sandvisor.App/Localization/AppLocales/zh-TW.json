@@ -720,5 +720,14 @@
   "StatusPopover.ConnectedRunningFormat": "已連線（{0} 個執行中）",
   "StatusPopover.Unavailable": "暫時無法使用",
   "StatusPopover.Paused": "已暫停",
-  "StatusPopover.Ready": "已就緒"
+  "StatusPopover.Ready": "已就緒",
+  "Settings.SearchPlaceholder": "搜尋設定…",
+  "Settings.SearchClearTooltip": "清除搜尋",
+  "Settings.SearchResultsFormat": "符合 {0} 項",
+  "Settings.SearchSingleResult": "符合 1 項",
+  "Settings.SearchEmptyTitle": "找不到符合的設定項目",
+  "Settings.SearchClearButton": "清除搜尋",
+  "Settings.AboutRepoTooltip": "GitHub 儲存庫 (JerryLinLinLin/sandvisor)",
+  "Home.PrefBehaviorMonitoring": "行為監視",
+  "Home.PrefGpu": "顯示卡加速"
 }

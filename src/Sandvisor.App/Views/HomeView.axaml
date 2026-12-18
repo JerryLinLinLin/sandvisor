@@ -73,8 +73,8 @@
         <Border Grid.Column="1"
                 Background="{DynamicResource MainBgBrush}"
                 CornerRadius="0,11,11,0"
-                Padding="18,16">
-          <StackPanel VerticalAlignment="Top" Spacing="13">
+                Padding="18,32">
+          <StackPanel VerticalAlignment="Top" Spacing="14">
             <!-- Row 1: Target (New | Existing) -->
             <Grid ColumnDefinitions="*,206" MinHeight="29">
               <TextBlock Grid.Column="0"
@@ -103,7 +103,7 @@
             </Grid>
 
             <!-- Mode A: New Sandbox Options -->
-            <StackPanel IsVisible="{Binding IsTargetNew}" Spacing="13">
+            <StackPanel IsVisible="{Binding IsTargetNew}" Spacing="14">
               <!-- Row 2: After closing (Auto-clean | Keep data) -->
               <Grid ColumnDefinitions="*,206" MinHeight="29">
                 <Grid Grid.Column="0" ColumnDefinitions="*,Auto" VerticalAlignment="Center" Margin="0,0,8,0" HorizontalAlignment="Left">
@@ -209,8 +209,10 @@
                 </Panel>
               </Grid>
 
-              <!-- Hairline Divider Separating Core vs Quick Overrides -->
-              <Border Height="1" Background="{DynamicResource LineBrush}" />
+              <!-- Hairline Divider Separating Core vs Quick Overrides (18px Breathing Room Each Side) -->
+              <Border Height="1"
+                      Margin="0,4,0,4"
+                      Background="{DynamicResource LineBrush}" />
 
               <!-- Row 5: Clipboard -->
               <Grid ColumnDefinitions="*,206" MinHeight="29">
@@ -242,45 +244,64 @@
                 </ComboBox>
               </Grid>
 
-              <!-- Row 6: Behavior monitoring -->
-              <Grid ColumnDefinitions="*,Auto" MinHeight="29">
-                <Grid Grid.Column="0" ColumnDefinitions="*,Auto" VerticalAlignment="Center" Margin="0,0,8,0" HorizontalAlignment="Left">
+              <!-- Row 6: Paired Quick Toggles (Behavior Monitoring | GPU Acceleration) -->
+              <Grid x:Name="HomeQuickTogglesRow"
+                    ColumnDefinitions="*,Auto,*"
+                    MinHeight="24">
+                <Grid Grid.Column="0"
+                      ColumnDefinitions="*,Auto"
+                      VerticalAlignment="Center">
+                  <Grid Grid.Column="0"
+                        ColumnDefinitions="*,Auto"
+                        VerticalAlignment="Center"
+                        Margin="0,0,8,0"
+                        HorizontalAlignment="Left">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding HomePrefBehaviorMonitoring, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="12.5"
+                               FontWeight="Medium"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                    <controls:InfoTip Grid.Column="1"
+                                      Margin="4,0,0,0"
+                                      Tip="{Binding TipSandboxesBehaviorMonitoring, Source={x:Static loc:Loc.Instance}}" />
+                  </Grid>
+                  <ToggleButton x:Name="HomeBehaviorMonitoringToggle"
+                                Grid.Column="1"
+                                Classes="FlatToggle"
+                                VerticalAlignment="Center"
+                                IsChecked="{Binding HomeBehaviorMonitoringEnabled}" />
+                </Grid>
+
+                <Border Grid.Column="1"
+                        Width="1"
+                        Height="16"
+                        Margin="12,0"
+                        Background="{DynamicResource LineBrush}"
+                        VerticalAlignment="Center" />
+
+                <Grid Grid.Column="2"
+                      ColumnDefinitions="*,Auto"
+                      VerticalAlignment="Center">
                   <TextBlock Grid.Column="0"
-                             Text="{Binding SandboxesBehaviorMonitoringLabel, Source={x:Static loc:Loc.Instance}}"
+                             Text="{Binding HomePrefGpu, Source={x:Static loc:Loc.Instance}}"
+                             ToolTip.Tip="{Binding SandboxesGpuEnable, Source={x:Static loc:Loc.Instance}}"
                              FontSize="12.5"
                              FontWeight="Medium"
                              Foreground="{DynamicResource InkSecondaryBrush}"
-                             TextTrimming="CharacterEllipsis"
-                             VerticalAlignment="Center" />
-                  <controls:InfoTip Grid.Column="1"
-                                    Margin="4,0,0,0"
-                                    Tip="{Binding TipSandboxesBehaviorMonitoring, Source={x:Static loc:Loc.Instance}}" />
+                             VerticalAlignment="Center"
+                             Margin="0,0,8,0"
+                             TextTrimming="CharacterEllipsis" />
+                  <ToggleButton x:Name="HomeGpuToggle"
+                                Grid.Column="1"
+                                Classes="FlatToggle"
+                                VerticalAlignment="Center"
+                                IsEnabled="{Binding CanToggleHomeGpu}"
+                                ToolTip.Tip="{Binding HomeGpuTooltip}"
+                                ToolTip.ShowOnDisabled="True"
+                                IsChecked="{Binding HomeGpuEnabled}" />
                 </Grid>
-                <ToggleButton x:Name="HomeBehaviorMonitoringToggle"
-                              Grid.Column="1"
-                              Classes="FlatToggle"
-                              VerticalAlignment="Center"
-                              IsChecked="{Binding HomeBehaviorMonitoringEnabled}" />
-              </Grid>
-
-              <!-- Row 7: GPU acceleration -->
-              <Grid ColumnDefinitions="*,Auto" MinHeight="29">
-                <TextBlock Grid.Column="0"
-                           Text="{Binding SandboxesGpuEnable, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="12.5"
-                           FontWeight="Medium"
-                           Foreground="{DynamicResource InkSecondaryBrush}"
-                           VerticalAlignment="Center"
-                           Margin="0,0,8,0"
-                           TextTrimming="CharacterEllipsis" />
-                <ToggleButton x:Name="HomeGpuToggle"
-                              Grid.Column="1"
-                              Classes="FlatToggle"
-                              VerticalAlignment="Center"
-                              IsEnabled="{Binding CanToggleHomeGpu}"
-                              ToolTip.Tip="{Binding HomeGpuTooltip}"
-                              ToolTip.ShowOnDisabled="True"
-                              IsChecked="{Binding HomeGpuEnabled}" />
               </Grid>
             </StackPanel>
 

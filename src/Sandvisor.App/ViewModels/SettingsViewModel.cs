@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Reflection;
 using System.Security;
 using Avalonia;
@@ -17,6 +18,10 @@ namespace Sandvisor.App.ViewModels;
 
 public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 {
+    public const string GitHubUsername = "JerryLinLinLin";
+    public const string ProjectRepositoryUrl = "https://github.com/JerryLinLinLin/sandvisor";
+    public const string AppAuthorDisplay = $"by {GitHubUsername}";
+
     private const int SliderDebounceDelayMs = 350;
     private const string UnsignedLocalBuildErrorCode = "UnsignedLocalBuild";
 
@@ -204,6 +209,18 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public ObservableCollection<TemplateOptionItem> TemplateOptions { get; } = [];
 
     public string AppVersionDisplay { get; }
+
+    public string AuthorDisplay => AppAuthorDisplay;
+
+    public SettingsSearchFilter Search { get; } = new();
+
+    internal Action<string>? OpenExternalUrlOverride { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasSearchQuery))]
+    public partial string SearchQuery { get; set; } = string.Empty;
+
+    public bool HasSearchQuery => !string.IsNullOrWhiteSpace(SearchQuery);
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsThemeSystem))]
@@ -720,6 +737,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(DefaultCustomNetworkButtonTooltip));
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonTooltip));
+
+        ApplySearchFilter();
     }
 
     public void Dispose()
@@ -1422,9 +1441,47 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
+    private void ClearSearch()
+    {
+        SearchQuery = string.Empty;
+    }
+
+    [RelayCommand]
     private void OpenLicensesDialog()
     {
         RequestOpenLicensesDialog?.Invoke();
+    }
+
+    [RelayCommand]
+    private void OpenProjectRepository()
+    {
+        if (OpenExternalUrlOverride is { } opener)
+        {
+            opener(ProjectRepositoryUrl);
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(ProjectRepositoryUrl)
+            {
+                UseShellExecute = true,
+            });
+        }
+        catch (Win32Exception ex)
+        {
+            AppDiagnostics.Warning("Settings", $"Failed to open project repository URL: {ex.Message}");
+        }
+    }
+
+    partial void OnSearchQueryChanged(string value)
+    {
+        ApplySearchFilter();
+    }
+
+    private void ApplySearchFilter()
+    {
+        Search.Apply(SearchQuery, ContextMenuSubtitle, DataRootPath, AppVersionDisplay);
     }
 
     internal static AppThemeMode ParseThemeMode(string? value)
