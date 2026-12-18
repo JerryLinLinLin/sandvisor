@@ -282,12 +282,17 @@
         <!-- Default GPU Acceleration -->
         <Border Classes="PropRow">
           <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding SettingsDefaultGpuLabel, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <TextBlock Classes="PropKey"
+                         Text="{Binding SettingsDefaultGpuLabel, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <controls:InfoTip Tip="{Binding SettingsDefaultGpuTooltip, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
             <ToggleButton Grid.Column="1"
                           Classes="FlatToggle"
+                          IsEnabled="{Binding CanToggleDefaultGpu}"
+                          ToolTip.Tip="{Binding DefaultGpuToggleTooltip}"
+                          ToolTip.ShowOnDisabled="True"
                           IsChecked="{Binding DefaultGpuEnabled}" />
           </Grid>
         </Border>
@@ -410,19 +415,6 @@
                 </ComboBox.ItemTemplate>
               </ComboBox>
             </StackPanel>
-          </Grid>
-        </Border>
-
-        <!-- Template Default GPU Acceleration -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding SettingsDefaultGpuLabel, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
-            <ToggleButton Grid.Column="1"
-                          Classes="FlatToggle"
-                          IsChecked="{Binding TemplateGpuEnabled}" />
           </Grid>
         </Border>
 

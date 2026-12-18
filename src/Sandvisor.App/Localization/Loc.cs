@@ -189,12 +189,8 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SandboxesBorderAccentLabel => GetApp("Sandboxes.BorderAccentLabel");
     public string SandboxesPinOnHome => GetApp("Sandboxes.PinOnHome");
     public string SandboxesColdDiscardHint => GetApp("Sandboxes.ColdDiscardHint");
-    public string SandboxesGpuModeLabel => GetApp("Sandboxes.GpuModeLabel");
     public string SandboxesGpuDeviceLabel => GetApp("Sandboxes.GpuDeviceLabel");
-    public string SandboxesGpuModeDisabled => GetApp("Sandboxes.GpuModeDisabled");
     public string SandboxesGpuModeDefault => GetApp("Sandboxes.GpuModeDefault");
-    public string SandboxesGpuModeSpecific => GetApp("Sandboxes.GpuModeSpecific");
-    public string SandboxesGpuModeMirrorAll => GetApp("Sandboxes.GpuModeMirrorAll");
     public string SandboxesGpuNoDeviceFound => GetApp("Sandboxes.GpuNoDeviceFound");
     public string SandboxesComPorts => GetApp("Sandboxes.ComPorts");
     public string SandboxesHostPathPlaceholder => GetApp("Sandboxes.HostPathPlaceholder");
@@ -212,6 +208,9 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SandboxesLaunchFocusTooltip => GetApp("Sandboxes.LaunchFocusTooltip");
     public string SandboxesHibernateTooltip => GetApp("Sandboxes.HibernateTooltip");
     public string SandboxesHibernateUnavailableTooltip => GetApp("Sandboxes.HibernateUnavailableTooltip");
+    public string SandboxesHibernateUnavailableGpuTooltip => GetApp("Sandboxes.HibernateUnavailableGpuTooltip");
+    public string SandboxesHibernateUnavailableSharesTooltip => GetApp("Sandboxes.HibernateUnavailableSharesTooltip");
+    public string SandboxesHibernateUnavailablePendingRestartTooltip => GetApp("Sandboxes.HibernateUnavailablePendingRestartTooltip");
     public string SandboxesCreateSnapshotTooltip => GetApp("Sandboxes.CreateSnapshotTooltip");
     public string SandboxesSnapshotStopFirstTooltip => GetApp("Sandboxes.SnapshotStopFirstTooltip");
     public string SandboxesSnapshotPersistentOnlyTooltip => GetApp("Sandboxes.SnapshotPersistentOnlyTooltip");
@@ -338,11 +337,8 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string WizardClipboardLabel => GetApp("Wizard.ClipboardLabel");
     public string WizardPerfProfileLabel => GetApp("Wizard.PerfProfileLabel");
     public string WizardPerfLightTitle => GetApp("Wizard.PerfLightTitle");
-    public string WizardPerfLightDesc => GetApp("Wizard.PerfLightDesc");
     public string WizardPerfBalancedTitle => GetApp("Wizard.PerfBalancedTitle");
-    public string WizardPerfBalancedDesc => GetApp("Wizard.PerfBalancedDesc");
     public string WizardPerfHighTitle => GetApp("Wizard.PerfHighTitle");
-    public string WizardProfileGpuIncluded => GetApp("Wizard.ProfileGpuIncluded");
     public string WizardSummaryNameLabel => GetApp("Wizard.SummaryNameLabel");
     public string WizardSummaryLifecycleLabel => GetApp("Wizard.SummaryLifecycleLabel");
     public string WizardSummaryNetworkLabel => GetApp("Wizard.SummaryNetworkLabel");
@@ -408,6 +404,7 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SettingsSectionSystem => GetApp("Settings.SectionSystem");
     public string SettingsDefaultResourcesLabel => GetApp("Settings.DefaultResourcesLabel");
     public string SettingsDefaultGpuLabel => GetApp("Settings.DefaultGpuLabel");
+    public string SettingsDefaultGpuTooltip => GetApp("Settings.DefaultGpuTooltip");
     public string SettingsDefaultClipboardLabel => GetApp("Settings.DefaultClipboardLabel");
     public string SettingsDefaultBorderColorLabel => GetApp("Settings.DefaultBorderColorLabel");
     public string SettingsServiceStatusLabel => GetApp("Settings.ServiceStatusLabel");

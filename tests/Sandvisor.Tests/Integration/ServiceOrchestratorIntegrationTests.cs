@@ -121,7 +121,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.True(statusResponse.State.Settings.EnableAnimations);
         Assert.Equal(4, statusResponse.State.Settings.TemplateProcessorCount);
         Assert.Equal(4096, statusResponse.State.Settings.TemplateMemoryLimitMb);
-        Assert.Equal(GpuMode.Default, statusResponse.State.Settings.TemplateGpuMode);
+        Assert.Equal(GpuMode.Disabled, statusResponse.State.Settings.DefaultGpuMode);
         Assert.Equal(NetworkIsolationMode.InternetOnly, statusResponse.State.Settings.TemplateNetworkMode);
         Assert.Equal(ClipboardMode.Disabled, statusResponse.State.Settings.DefaultClipboardMode);
         Assert.Equal(ClipboardMode.Bidirectional, statusResponse.State.Settings.TemplateClipboardMode);
@@ -140,7 +140,6 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             EnableAnimations = false,
             TemplateProcessorCount = 6,
             TemplateMemoryLimitMb = 8192,
-            TemplateGpuMode = GpuMode.MirrorAll,
             TemplateNetworkMode = NetworkIsolationMode.AirGapped,
             TemplateClipboardMode = ClipboardMode.HostToGuestOnly,
             EnableBehaviorMonitoring = false,
@@ -162,7 +161,6 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.False(updateResponse.State.Settings.EnableAnimations);
         Assert.Equal(6, updateResponse.State.Settings.TemplateProcessorCount);
         Assert.Equal(8192, updateResponse.State.Settings.TemplateMemoryLimitMb);
-        Assert.Equal(GpuMode.MirrorAll, updateResponse.State.Settings.TemplateGpuMode);
         Assert.Equal(NetworkIsolationMode.AirGapped, updateResponse.State.Settings.TemplateNetworkMode);
         Assert.Equal(ClipboardMode.HostToGuestOnly, updateResponse.State.Settings.TemplateClipboardMode);
         Assert.False(updateResponse.State.Settings.EnableBehaviorMonitoring);
@@ -184,7 +182,6 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.False(reReadResponse.State.Settings.EnableAnimations);
         Assert.Equal(6, reReadResponse.State.Settings.TemplateProcessorCount);
         Assert.Equal(8192, reReadResponse.State.Settings.TemplateMemoryLimitMb);
-        Assert.Equal(GpuMode.MirrorAll, reReadResponse.State.Settings.TemplateGpuMode);
         Assert.Equal(NetworkIsolationMode.AirGapped, reReadResponse.State.Settings.TemplateNetworkMode);
         Assert.Equal(ClipboardMode.HostToGuestOnly, reReadResponse.State.Settings.TemplateClipboardMode);
         Assert.False(reReadResponse.State.Settings.EnableBehaviorMonitoring);
@@ -199,7 +196,6 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.False(diskState.Settings.EnableAnimations);
         Assert.Equal(6, diskState.Settings.TemplateProcessorCount);
         Assert.Equal(8192, diskState.Settings.TemplateMemoryLimitMb);
-        Assert.Equal(GpuMode.MirrorAll, diskState.Settings.TemplateGpuMode);
         Assert.Equal(NetworkIsolationMode.AirGapped, diskState.Settings.TemplateNetworkMode);
         Assert.Equal(ClipboardMode.HostToGuestOnly, diskState.Settings.TemplateClipboardMode);
         Assert.False(diskState.Settings.EnableBehaviorMonitoring);
@@ -255,7 +251,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
                     ActiveVhdxPath: string.Empty,
                     SavedStateFilePath: null,
                     Resources: new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 2048),
-                    Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+                    Gpu: new GpuSettings(GpuMode.Disabled),
                     Network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
                     Redirection: new DeviceRedirectionSettings(),
                     SharedFolders: [],
@@ -1492,7 +1488,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             ActiveVhdxPath: string.Empty,
             SavedStateFilePath: null,
             Resources: new ResourceQuotaSettings(),
-            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Gpu: new GpuSettings(GpuMode.Disabled),
             Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
             Redirection: new DeviceRedirectionSettings(),
             SharedFolders: [],
@@ -2317,8 +2313,8 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
                 VolumeGuidRoot,
                 @"C:\Users\..\..\Windows\System32\cmd.exe"));
 
-        // 2. HcsComputeManager.CreateComputeSystemDocument reserves GPU-PV MMIO apertures when reserveGpuMmioSpace=true
-        //    even if GpuMode is Disabled (required for WarmStandbyPool runtime GPU-PV hot-attach).
+        // 2. HcsComputeManager.CreateComputeSystemDocument attaches the read-only GPU driver cache VHDX on SCSI LUN 1
+        //    with zero Plan 9 HostDriverStore shares and lets HCS manage Gen 2 UEFI MMIO apertures automatically.
         var hcsComputeManager = new HcsComputeManager();
         DateTimeOffset now = DateTimeOffset.UtcNow;
         var disabledGpuProfile = new SandboxProfile(
@@ -2329,7 +2325,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             ActiveVhdxPath: Path.Combine(_tempRoot, "standby-mmio.vhdx"),
             SavedStateFilePath: null,
             Resources: new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 4096),
-            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Gpu: new GpuSettings(GpuMode.Disabled),
             Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
             Redirection: new DeviceRedirectionSettings(),
             SharedFolders: [],
@@ -2339,24 +2335,16 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             CreatedAtUtc: now,
             LastUsedAtUtc: now);
 
-        HcsComputeSystemDocument withoutMmio = hcsComputeManager.CreateComputeSystemDocument(
+        HcsComputeSystemDocument cpuOnlyDoc = hcsComputeManager.CreateComputeSystemDocument(
             disabledGpuProfile,
-            disabledGpuProfile.ActiveVhdxPath,
-            reserveGpuMmioSpace: false);
-        Assert.Null(withoutMmio.VirtualMachine.ComputeTopology.Memory.LowMmioGapInMB);
-        Assert.Null(withoutMmio.VirtualMachine.ComputeTopology.Memory.HighMmioBaseInMB);
-        Assert.Null(withoutMmio.VirtualMachine.ComputeTopology.Memory.HighMmioGapInMB);
+            disabledGpuProfile.ActiveVhdxPath);
+        Assert.NotNull(cpuOnlyDoc.VirtualMachine.Devices.Scsi);
+        Assert.False(cpuOnlyDoc.VirtualMachine.Devices.Scsi["0"].Attachments.ContainsKey("1"));
+        Assert.Null(cpuOnlyDoc.VirtualMachine.Devices.Plan9);
 
-        HcsComputeSystemDocument withReservedMmio = hcsComputeManager.CreateComputeSystemDocument(
-            disabledGpuProfile,
-            disabledGpuProfile.ActiveVhdxPath,
-            reserveGpuMmioSpace: true);
-        Assert.True((withReservedMmio.VirtualMachine.ComputeTopology.Memory.LowMmioGapInMB ?? 0UL) > 0UL);
-        Assert.True((withReservedMmio.VirtualMachine.ComputeTopology.Memory.HighMmioBaseInMB ?? 0UL) > 0UL);
-        Assert.True((withReservedMmio.VirtualMachine.ComputeTopology.Memory.HighMmioGapInMB ?? 0UL) > 0UL);
-
-        // 2b. WarmStandbyPool boots GPU-PV cleanly at UEFI boot (matching Cold Boot), discovers HostDriverStore shares,
-        //     tracks GpuMode + HasGpuPv on ActiveVmHandle, and enforces GpuMode matching on claim.
+        // 2b. WarmStandbyPool uses Option C: read-only SCSI LUN 1 driver cache VHDX + PrepareGpuDrivers before pause,
+        //     deferred UpdateGpuRuntimeAsync on claim, tracks GpuMode + HasGpuPv + GpuDriverCacheHash on ActiveVmHandle,
+        //     and enforces exact GpuMode + GpuDriverCacheHash matching on claim.
         var syntheticHostGpus = new HostGpuDeviceInfo[]
         {
             new(
@@ -2380,25 +2368,20 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             memoryLimitMb: 4096,
             gpuMode: GpuMode.Default);
         Assert.Equal(GpuMode.Default, gpuStandbyProfile.Gpu.Mode);
-        Assert.True(gpuStandbyProfile.Gpu.EnableHostDriverStore);
-        bool gpuStandbyHasGpuPv = HcsComputeManager.BuildGpuConfiguration(gpuStandbyProfile.Gpu, syntheticHostGpus) is not null;
-        Assert.True(gpuStandbyHasGpuPv);
+        HcsGpuConfiguration? standbyGpuConfig = HcsComputeManager.BuildGpuConfiguration(gpuStandbyProfile.Gpu, syntheticHostGpus);
+        Assert.NotNull(standbyGpuConfig);
+        Assert.Equal("List", standbyGpuConfig.AssignmentMode);
 
+        const string FakeStandbyCachePath = @"C:\ProgramData\Sandvisor\cache\gpu-drivers-abcdef0123456789.vhdx";
         HcsComputeSystemDocument gpuStandbyDoc = hcsComputeManager.CreateComputeSystemDocument(
             profile: gpuStandbyProfile,
             vhdxPath: gpuStandbyProfile.ActiveVhdxPath,
             plan9Shares: [seedShare],
-            hostGpus: syntheticHostGpus,
-            reserveGpuMmioSpace: false);
-        Assert.True((gpuStandbyDoc.VirtualMachine.ComputeTopology.Memory.LowMmioGapInMB ?? 0UL) > 0UL);
-        Assert.True((gpuStandbyDoc.VirtualMachine.ComputeTopology.Memory.HighMmioBaseInMB ?? 0UL) > 0UL);
-        Assert.True((gpuStandbyDoc.VirtualMachine.ComputeTopology.Memory.HighMmioGapInMB ?? 0UL) > 0UL);
-
-        List<HcsPlan9Share> standbyDriverShares = SandboxRuntimeCoordinator.ExtractHostDriverStoreShares(gpuStandbyDoc);
-        HcsPlan9Share standbyDriverShare = Assert.Single(standbyDriverShares);
-        Assert.Equal(
-            @"C:\Windows\System32\HostDriverStore\FileRepository\nv_dispig.inf_amd64_test",
-            SandboxRuntimeCoordinator.ResolveHostDriverStoreMountPoint(standbyDriverShare));
+            gpuDriverCacheVhdxPath: FakeStandbyCachePath);
+        Assert.True(gpuStandbyDoc.VirtualMachine.Devices.Scsi!["0"].Attachments.TryGetValue("1", out HcsAttachment? standbyLun1));
+        Assert.Equal(FakeStandbyCachePath, standbyLun1.Path);
+        Assert.True(standbyLun1.ReadOnly);
+        Assert.Single(gpuStandbyDoc.VirtualMachine.Devices.Plan9!.Shares!);
 
         SandboxProfile cpuStandbyProfile = WarmStandbyPool.BuildStandbyProfile(
             templateId: "tpl-standby-gpu",
@@ -2408,17 +2391,15 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             memoryLimitMb: 4096,
             gpuMode: GpuMode.Disabled);
         Assert.Equal(GpuMode.Disabled, cpuStandbyProfile.Gpu.Mode);
-        Assert.False(cpuStandbyProfile.Gpu.EnableHostDriverStore);
         Assert.Null(HcsComputeManager.BuildGpuConfiguration(cpuStandbyProfile.Gpu, syntheticHostGpus));
 
         HcsComputeSystemDocument cpuStandbyDoc = hcsComputeManager.CreateComputeSystemDocument(
             profile: cpuStandbyProfile,
             vhdxPath: cpuStandbyProfile.ActiveVhdxPath,
             plan9Shares: [seedShare],
-            hostGpus: null,
-            reserveGpuMmioSpace: false);
-        Assert.Null(cpuStandbyDoc.VirtualMachine.ComputeTopology.Memory.LowMmioGapInMB);
-        Assert.Empty(SandboxRuntimeCoordinator.ExtractHostDriverStoreShares(cpuStandbyDoc));
+            gpuDriverCacheVhdxPath: null);
+        Assert.False(cpuStandbyDoc.VirtualMachine.Devices.Scsi!["0"].Attachments.ContainsKey("1"));
+        Assert.Single(cpuStandbyDoc.VirtualMachine.Devices.Plan9!.Shares!);
 
         using var standbyDummyHandle = new SafeHcsSystemHandle();
         var gpuStandbyHandle = new ActiveVmHandle(
@@ -2439,7 +2420,10 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             guestAgentReady: true,
             templateVhdxPath: disabledGpuProfile.ActiveVhdxPath,
             gpuMode: GpuMode.Default,
-            hasGpuPv: gpuStandbyHasGpuPv);
+            hasGpuPv: true,
+            gpuDriverCacheHash: "abcdef0123456789",
+            gpuDriverCacheVhdxPath: FakeStandbyCachePath,
+            targetHostGpus: syntheticHostGpus);
 
         Assert.Equal(GpuMode.Default, gpuStandbyHandle.GpuMode);
         Assert.True(gpuStandbyHandle.HasGpuPv);
@@ -2447,7 +2431,14 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             gpuStandbyHandle,
             "tpl-standby-gpu",
             NetworkIsolationMode.InternetOnly,
-            GpuMode.Default));
+            GpuMode.Default,
+            expectedGpuDriverCacheHash: "abcdef0123456789"));
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationMatch(
+            gpuStandbyHandle,
+            "tpl-standby-gpu",
+            NetworkIsolationMode.InternetOnly,
+            GpuMode.Default,
+            expectedGpuDriverCacheHash: "9999999999999999"));
         Assert.False(WarmStandbyPool.IsStandbyConfigurationMatch(
             gpuStandbyHandle,
             "tpl-standby-gpu",
@@ -2457,7 +2448,8 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             gpuStandbyHandle,
             "tpl-standby-gpu",
             NetworkIsolationMode.AirGapped,
-            GpuMode.Default));
+            GpuMode.Default,
+            expectedGpuDriverCacheHash: "abcdef0123456789"));
 
         // 2c. BuildWatchLaunchPaths excludes explorer.exe, and collects delivered files, extra & profile mounts, and guestDropFolder.
         List<string> watchPaths = SandboxRuntimeCoordinator.BuildWatchLaunchPaths(
@@ -2682,15 +2674,15 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             Flags: (int)(HcsPlan9ShareFlags.ReadOnly | HcsPlan9ShareFlags.AllowSubPaths));
 
         // 1. On a 0-GPU host (empty list or null), GpuMode.Default / SpecificDevice / MirrorAll degrade cleanly
-        //    to Disabled with EnableHostDriverStore=false, 0 HostDriverStore Plan 9 shares, and CanSaveVmState=true.
+        //    to Disabled with no SCSI LUN 1 driver cache VHDX, zero Plan 9 HostDriverStore shares, and CanSaveVmState=true.
         IReadOnlyList<HostGpuDeviceInfo>?[] zeroGpuInputs = [[], null];
         const string ExplicitGpuPath = @"\\?\PCI#VEN_10DE&DEV_2684#0000#{064092b3-625e-43bf-9eb5-dc845897dd59}\GPUPARAV";
         GpuSettings[] requestedGpuVariants =
         [
-            new(GpuMode.Default, EnableHostDriverStore: true),
-            new(GpuMode.SpecificDevice, DeviceInterfacePath: ExplicitGpuPath, EnableHostDriverStore: true),
-            new(GpuMode.SpecificDevice, DeviceInterfacePath: null, EnableHostDriverStore: true),
-            new(GpuMode.MirrorAll, EnableHostDriverStore: true),
+            new(GpuMode.Default),
+            new(GpuMode.SpecificDevice, DeviceInterfacePath: ExplicitGpuPath),
+            new(GpuMode.SpecificDevice, DeviceInterfacePath: null),
+            new(GpuMode.MirrorAll),
         ];
 
         for (int g = 0; g < zeroGpuInputs.Length; g++)
@@ -2702,11 +2694,10 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
                     SandboxRuntimeCoordinator.ResolveEffectiveGpuSettings(requestedGpuVariants[r], noHostGpus);
 
                 Assert.Equal(GpuMode.Disabled, effectiveGpu.Mode);
-                Assert.False(effectiveGpu.EnableHostDriverStore);
                 Assert.Null(effectiveHostGpus);
                 Assert.False(hasGpuPv);
 
-                // Warm Standby profile with degraded GPU produces 0 HostDriverStore shares and no GPU MMIO reservation.
+                // Warm Standby profile with degraded GPU attaches no SCSI LUN 1 driver cache VHDX.
                 SandboxProfile standbyProfile = WarmStandbyPool.BuildStandbyProfile(
                     templateId: "tpl-zero-gpu",
                     vhdxPath: testVhdxPath,
@@ -2722,14 +2713,11 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
                     profile: standbyProfile,
                     vhdxPath: testVhdxPath,
                     plan9Shares: [seedShare],
-                    hostGpus: effectiveHostGpus,
-                    reserveGpuMmioSpace: false);
-                Assert.Null(standbyDoc.VirtualMachine.ComputeTopology.Memory.LowMmioGapInMB);
-                Assert.Null(standbyDoc.VirtualMachine.ComputeTopology.Memory.HighMmioBaseInMB);
-                Assert.Null(standbyDoc.VirtualMachine.ComputeTopology.Memory.HighMmioGapInMB);
-                Assert.Empty(SandboxRuntimeCoordinator.ExtractHostDriverStoreShares(standbyDoc));
+                    gpuDriverCacheVhdxPath: null);
+                Assert.False(standbyDoc.VirtualMachine.Devices.Scsi!["0"].Attachments.ContainsKey("1"));
+                Assert.Single(standbyDoc.VirtualMachine.Devices.Plan9!.Shares!);
 
-                // Cold Boot persistent profile without Plan 9 folders preserves CanSaveVmState=true on 0-GPU hosts.
+                // Cold Boot persistent profile without Plan 9 folders preserves CanSaveVmState=true when degraded.
                 var persistentProfile = new SandboxProfile(
                     Id: "sbx-zero-gpu-persist",
                     Name: "Zero GPU Persistent",
@@ -2752,10 +2740,9 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
                 HcsComputeSystemDocument coldDoc = hcsComputeManager.CreateComputeSystemDocument(
                     profile: effectivePersistentProfile,
                     vhdxPath: testVhdxPath,
-                    hostGpus: effectiveHostGpus);
+                    gpuDriverCacheVhdxPath: null);
                 Assert.Null(coldDoc.VirtualMachine.Devices.Plan9);
-                Assert.Empty(SandboxRuntimeCoordinator.ExtractHostDriverStoreShares(coldDoc));
-                Assert.Null(coldDoc.VirtualMachine.ComputeTopology.Memory.LowMmioGapInMB);
+                Assert.False(coldDoc.VirtualMachine.Devices.Scsi!["0"].Attachments.ContainsKey("1"));
                 Assert.True(HcsComputeManager.CanSaveVmState(effectivePersistentProfile));
             }
         }
@@ -2794,7 +2781,8 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             NetworkIsolationMode.InternetOnly,
             GpuMode.Disabled));
 
-        // 2. When a partitionable host GPU is present, Default and SpecificDevice keep HasGpuPv=true and attach HostDriverStore.
+        // 2. When a partitionable host GPU is present, Default and SpecificDevice resolve to AssignmentMode="List"
+        //    with the canonical GPUPARAV interface path, while missing SpecificDevice paths degrade cleanly.
         HostGpuDeviceInfo[] syntheticHostGpus =
         [
             new(
@@ -2805,12 +2793,17 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
 
         (GpuSettings defaultGpu, IReadOnlyList<HostGpuDeviceInfo>? defaultHostGpus, bool defaultHasGpuPv) =
             SandboxRuntimeCoordinator.ResolveEffectiveGpuSettings(
-                new GpuSettings(GpuMode.Default, EnableHostDriverStore: true),
+                new GpuSettings(GpuMode.Default),
                 syntheticHostGpus);
         Assert.Equal(GpuMode.Default, defaultGpu.Mode);
-        Assert.True(defaultGpu.EnableHostDriverStore);
-        Assert.Same(syntheticHostGpus, defaultHostGpus);
+        Assert.NotNull(defaultHostGpus);
+        Assert.Single(defaultHostGpus);
         Assert.True(defaultHasGpuPv);
+
+        HcsGpuConfiguration? defaultHcsGpu = HcsComputeManager.BuildGpuConfiguration(defaultGpu, defaultHostGpus);
+        Assert.NotNull(defaultHcsGpu);
+        Assert.Equal("List", defaultHcsGpu.AssignmentMode);
+        Assert.Equal((ushort)0xFFFF, defaultHcsGpu.AssignmentRequest![ExplicitGpuPath]);
 
         SandboxProfile activeGpuStandbyProfile = WarmStandbyPool.BuildStandbyProfile(
             templateId: "tpl-with-gpu",
@@ -2822,42 +2815,34 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         {
             Gpu = defaultGpu,
         };
-        HcsComputeSystemDocument activeGpuDoc = hcsComputeManager.CreateComputeSystemDocument(
-            profile: activeGpuStandbyProfile,
-            vhdxPath: testVhdxPath,
-            plan9Shares: [seedShare],
-            hostGpus: defaultHostGpus);
-        HcsPlan9Share defaultDriverShare = Assert.Single(SandboxRuntimeCoordinator.ExtractHostDriverStoreShares(activeGpuDoc));
-        Assert.Equal(
-            @"C:\Windows\System32\HostDriverStore\FileRepository\nv_dispig.inf_amd64_test",
-            SandboxRuntimeCoordinator.ResolveHostDriverStoreMountPoint(defaultDriverShare));
-        Assert.True((activeGpuDoc.VirtualMachine.ComputeTopology.Memory.LowMmioGapInMB ?? 0UL) > 0UL);
         Assert.False(HcsComputeManager.CanSaveVmState(activeGpuStandbyProfile));
 
         (GpuSettings specificGpu, IReadOnlyList<HostGpuDeviceInfo>? specificHostGpus, bool specificHasGpuPv) =
             SandboxRuntimeCoordinator.ResolveEffectiveGpuSettings(
-                new GpuSettings(GpuMode.SpecificDevice, DeviceInterfacePath: ExplicitGpuPath, EnableHostDriverStore: true),
+                new GpuSettings(GpuMode.SpecificDevice, DeviceInterfacePath: ExplicitGpuPath),
                 syntheticHostGpus);
         Assert.Equal(GpuMode.SpecificDevice, specificGpu.Mode);
         Assert.Equal(ExplicitGpuPath, specificGpu.DeviceInterfacePath);
-        Assert.Same(syntheticHostGpus, specificHostGpus);
+        Assert.NotNull(specificHostGpus);
+        Assert.Single(specificHostGpus);
         Assert.True(specificHasGpuPv);
 
         HcsGpuConfiguration? specificHcsGpu = HcsComputeManager.BuildGpuConfiguration(specificGpu, specificHostGpus);
         Assert.NotNull(specificHcsGpu);
         Assert.Equal("List", specificHcsGpu.AssignmentMode);
 
-        SandboxProfile specificProfile = activeGpuStandbyProfile with { Gpu = specificGpu };
-        HcsComputeSystemDocument specificDoc = hcsComputeManager.CreateComputeSystemDocument(
-            profile: specificProfile,
-            vhdxPath: testVhdxPath,
-            plan9Shares: [seedShare],
-            hostGpus: specificHostGpus);
-        Assert.Single(SandboxRuntimeCoordinator.ExtractHostDriverStoreShares(specificDoc));
+        // Stale unplugged SpecificDevice path degrades cleanly rather than passing an invalid interface to HCS.
+        (GpuSettings staleGpu, IReadOnlyList<HostGpuDeviceInfo>? staleHostGpus, bool staleHasGpuPv) =
+            SandboxRuntimeCoordinator.ResolveEffectiveGpuSettings(
+                new GpuSettings(GpuMode.SpecificDevice, DeviceInterfacePath: @"\\?\PCI#VEN_9999&DEV_0000#{064092b3-625e-43bf-9eb5-dc845897dd59}\GPUPARAV"),
+                syntheticHostGpus);
+        Assert.Equal(GpuMode.Disabled, staleGpu.Mode);
+        Assert.Null(staleHostGpus);
+        Assert.False(staleHasGpuPv);
 
         (GpuSettings disabledGpu, IReadOnlyList<HostGpuDeviceInfo>? disabledHostGpus, bool disabledHasGpuPv) =
             SandboxRuntimeCoordinator.ResolveEffectiveGpuSettings(
-                new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+                new GpuSettings(GpuMode.Disabled),
                 syntheticHostGpus);
         Assert.Equal(GpuMode.Disabled, disabledGpu.Mode);
         Assert.Null(disabledHostGpus);
@@ -3355,7 +3340,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
                 ActiveVhdxPath: string.Empty,
                 SavedStateFilePath: null,
                 Resources: new ResourceQuotaSettings(),
-                Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+                Gpu: new GpuSettings(GpuMode.Disabled),
                 Network: effectiveNetwork,
                 Redirection: new DeviceRedirectionSettings(),
                 SharedFolders: [sharedFolderRule],
@@ -3585,7 +3570,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         [
             p => p with { Resources = p.Resources with { ProcessorCount = p.Resources.ProcessorCount + 2 } },
             p => p with { Resources = p.Resources with { MemoryLimitMb = p.Resources.MemoryLimitMb + 2048 } },
-            p => p with { Gpu = new GpuSettings(GpuMode.Default, EnableHostDriverStore: true) },
+            p => p with { Gpu = new GpuSettings(GpuMode.Default) },
             p => p with
             {
                 Network = new NetworkProfileConfig(
@@ -3895,6 +3880,234 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
     }
 
     [Fact]
+    public async Task GpuPvV2MigrationInterfaceCanonicalizationCopyToVmValidationAndHibernateGuardsWork()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. SchemaVersion 3 -> 4 forward migration resets implicit Default GPU to Disabled, preserves SpecificDevice,
+        //    converts retired MirrorAll -> Default, ignores legacy templateGpuMode/enableHostDriverStore, and handles gpu:null safely.
+        string v3Dir = Path.Combine(_tempRoot, "state-v3-to-v4-gpu-migration");
+        Directory.CreateDirectory(v3Dir);
+        const string ExplicitDevice = @"\\?\PCI#VEN_10DE&DEV_2684#0000#{064092b3-625e-43bf-9eb5-dc845897dd59}\GPUPARAV";
+        string v3Json = $$"""
+            {
+              "schemaVersion": 3,
+              "settings": {
+                "dataRootPath": "C:\\SandvisorV3",
+                "defaultGpuMode": "Default",
+                "templateGpuMode": "Default"
+              },
+              "baseImages": [],
+              "templates": [],
+              "sandboxes": [
+                {
+                  "id": "sbx-default",
+                  "name": "Implicit Default",
+                  "templateId": "tpl-1",
+                  "lifecycleMode": "Persistent",
+                  "activeVhdxPath": "C:\\SandvisorV3\\sbx-default.vhdx",
+                  "resources": { "processorCount": 4, "memoryLimitMb": 4096 },
+                  "gpu": { "mode": "Default", "enableHostDriverStore": true },
+                  "network": { "mode": "InternetOnly" },
+                  "redirection": {},
+                  "sharedFolders": [],
+                  "snapshots": [],
+                  "borderAccentHex": "#0066CC",
+                  "pinnedOnHome": false,
+                  "createdAtUtc": "2026-01-01T00:00:00Z",
+                  "lastUsedAtUtc": "2026-01-01T00:00:00Z"
+                },
+                {
+                  "id": "sbx-specific",
+                  "name": "Explicit GPU",
+                  "templateId": "tpl-1",
+                  "lifecycleMode": "Persistent",
+                  "activeVhdxPath": "C:\\SandvisorV3\\sbx-specific.vhdx",
+                  "resources": { "processorCount": 4, "memoryLimitMb": 4096 },
+                  "gpu": { "mode": "SpecificDevice", "deviceInterfacePath": "{{ExplicitDevice.Replace("\\", "\\\\")}}", "enableHostDriverStore": true },
+                  "network": { "mode": "InternetOnly" },
+                  "redirection": {},
+                  "sharedFolders": [],
+                  "snapshots": [],
+                  "borderAccentHex": "#0066CC",
+                  "pinnedOnHome": false,
+                  "createdAtUtc": "2026-01-01T00:00:00Z",
+                  "lastUsedAtUtc": "2026-01-01T00:00:00Z"
+                },
+                {
+                  "id": "sbx-mirror",
+                  "name": "Legacy Mirror",
+                  "templateId": "tpl-1",
+                  "lifecycleMode": "Persistent",
+                  "activeVhdxPath": "C:\\SandvisorV3\\sbx-mirror.vhdx",
+                  "resources": { "processorCount": 4, "memoryLimitMb": 4096 },
+                  "gpu": { "mode": "MirrorAll", "enableHostDriverStore": true },
+                  "network": { "mode": "InternetOnly" },
+                  "redirection": {},
+                  "sharedFolders": [],
+                  "snapshots": [],
+                  "borderAccentHex": "#0066CC",
+                  "pinnedOnHome": false,
+                  "createdAtUtc": "2026-01-01T00:00:00Z",
+                  "lastUsedAtUtc": "2026-01-01T00:00:00Z"
+                },
+                {
+                  "id": "sbx-null-gpu",
+                  "name": "Null GPU",
+                  "templateId": "tpl-1",
+                  "lifecycleMode": "Persistent",
+                  "activeVhdxPath": "C:\\SandvisorV3\\sbx-null-gpu.vhdx",
+                  "resources": { "processorCount": 4, "memoryLimitMb": 4096 },
+                  "gpu": null,
+                  "network": { "mode": "InternetOnly" },
+                  "redirection": {},
+                  "sharedFolders": [],
+                  "snapshots": [],
+                  "borderAccentHex": "#0066CC",
+                  "pinnedOnHome": false,
+                  "createdAtUtc": "2026-01-01T00:00:00Z",
+                  "lastUsedAtUtc": "2026-01-01T00:00:00Z"
+                }
+              ]
+            }
+            """;
+        await File.WriteAllTextAsync(Path.Combine(v3Dir, SandvisorConfigStore.StateFileName), v3Json, ct);
+
+        using (var v3Store = new SandvisorConfigStore(v3Dir))
+        {
+            SandvisorStateDocument migrated = await v3Store.GetStateAsync(ct);
+            Assert.Equal(4, migrated.SchemaVersion);
+            Assert.True(File.Exists(Path.Combine(v3Dir, "state.json.bak-v3")));
+            Assert.Equal(GpuMode.Disabled, migrated.Settings.DefaultGpuMode);
+
+            Assert.Equal(GpuMode.Disabled, migrated.Sandboxes.Single(s => s.Id == "sbx-default").Gpu.Mode);
+            SandboxProfile specific = migrated.Sandboxes.Single(s => s.Id == "sbx-specific");
+            Assert.Equal(GpuMode.SpecificDevice, specific.Gpu.Mode);
+            Assert.Equal(ExplicitDevice, specific.Gpu.DeviceInterfacePath);
+            SandboxProfile mirror = migrated.Sandboxes.Single(s => s.Id == "sbx-mirror");
+            Assert.Equal(GpuMode.Default, mirror.Gpu.Mode);
+            Assert.Null(mirror.Gpu.DeviceInterfacePath);
+            Assert.Equal(GpuMode.Disabled, migrated.Sandboxes.Single(s => s.Id == "sbx-null-gpu").Gpu.Mode);
+
+            // Re-enabling GPU after v4 migration must persist intact across reloads.
+            await v3Store.UpdateSandboxAsync("sbx-default", p => p with { Gpu = new GpuSettings(GpuMode.Default) }, ct);
+            SandvisorStateDocument reloaded = await v3Store.ReloadAsync(ct);
+            Assert.Equal(GpuMode.Default, reloaded.Sandboxes.Single(s => s.Id == "sbx-default").Gpu.Mode);
+        }
+
+        // 2. GPUPARAV interface canonicalization preserves prefix casing and uppercases GPUPARAV; rejects non-GPUPARAV paths.
+        Assert.Equal(
+            @"\\?\PCI#Ven_8086&Dev_E20C#{064092b3-625e-43bf-9eb5-dc845897dd59}\GPUPARAV",
+            GpuDiscovery.NormalizeGpuParavInterfacePath(@"\\?\PCI#Ven_8086&Dev_E20C#{064092b3-625e-43bf-9eb5-dc845897dd59}\gpuparav"));
+        Assert.Null(GpuDiscovery.NormalizeGpuParavInterfacePath(@"\\?\PCI#VEN_8086&DEV_E20C#{064092b3-625e-43bf-9eb5-dc845897dd59}"));
+
+        // 3. CopyToVm parser accepts 1-string REG_SZ and 2-string REG_MULTI_SZ while rejecting traversal/rooted/invalid targets.
+        string[] validMultiSz = [@"Sub\vulkan-1-64.dll", "vulkan-1.dll"];
+        string[] escapeMultiSz = ["ok.dll", @"..\escape.dll"];
+        Assert.True(GpuDiscovery.TryParseCopyToVmRegistryValue("ControlLib.dll", out string src1, out string dst1));
+        Assert.Equal("ControlLib.dll", src1);
+        Assert.Equal("ControlLib.dll", dst1);
+        Assert.True(GpuDiscovery.TryParseCopyToVmRegistryValue(validMultiSz, out string src2, out string dst2));
+        Assert.Equal(@"Sub\vulkan-1-64.dll", src2);
+        Assert.Equal("vulkan-1.dll", dst2);
+        Assert.False(GpuDiscovery.TryParseCopyToVmRegistryValue(@"..\evil.dll", out _, out _));
+        Assert.False(GpuDiscovery.TryParseCopyToVmRegistryValue(@"C:\Windows\System32\evil.dll", out _, out _));
+        Assert.False(GpuDiscovery.TryParseCopyToVmRegistryValue(escapeMultiSz, out _, out _));
+
+        // 4. DriverStore file exclusions and diskpart Basic Data partition parser (skipping 16 MB MSR Partition 1).
+        Assert.True(GpuDriverCacheManager.IsExcludedDriverStoreFile("libigd12umd64.so"));
+        Assert.True(GpuDriverCacheManager.IsExcludedDriverStoreFile("libopencl-clang2.so.14"));
+        Assert.True(GpuDriverCacheManager.IsExcludedDriverStoreFile("dxg_on_android.cab"));
+        Assert.True(GpuDriverCacheManager.IsExcludedDriverStoreFile("atikmdag_dce.log"));
+        Assert.False(GpuDriverCacheManager.IsExcludedDriverStoreFile("igd12umd64.dll"));
+        const string SampleDiskpartList = """
+              Partition ###  Type              Size     Offset
+              -------------  ----------------  -------  -------
+              Partition 1    Reserved            16 MB    17 KB
+              Partition 2    Primary           4078 MB    16 MB
+            """;
+        Assert.Equal(2, GpuDriverCacheManager.ParseBasicDataPartitionNumber(SampleDiskpartList));
+
+        // 5. Running GPU-OFF persistent sandbox edited to GPU-ON latches HasPendingHardwareRestart and blocks Hibernate
+        //    with distinct localized errors (preventing orphaned .vmrs files).
+        await StartServiceStackAsync(ct);
+        await DisableWarmStandbyAsync(ct);
+        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-gpu-hib", "GPU Hib Base", ct);
+        SoftwareTemplateRecord template = await CreateTemplateViaPipeAsync("GPU Hib Template", baseImage.Id, ct);
+        SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync("sbx-gpu-hib", "GPU Hib Workspace", template.Id, ct);
+        ActiveSandboxSession runningSession = CreateSyntheticRunningSession(
+            sandboxId: sandbox.Id,
+            name: sandbox.Name,
+            templateId: template.Id,
+            lifecycleMode: LifecycleMode.Persistent,
+            vhdxPath: sandbox.ActiveVhdxPath,
+            network: sandbox.Network,
+            borderAccentHex: sandbox.BorderAccentHex,
+            ownerSid: currentUserSid,
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false,
+            canSaveVmState: true);
+        _orchestrator.RegisterRunningSessionForTesting(runningSession);
+
+        Assert.True(runningSession.CanSaveVmState);
+        Assert.False(runningSession.HasPendingHardwareRestart);
+
+        // Editing GPU while running latches HasPendingHardwareRestart and disables CanSaveVmState immediately.
+        IpcResponse gpuEditResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpsertSandbox,
+                Profile: sandbox with { Gpu = new GpuSettings(GpuMode.Default) }),
+            ct);
+        Assert.True(gpuEditResp.Success, gpuEditResp.ErrorMessage);
+        Assert.True(gpuEditResp.RequiresRestart);
+        Assert.True(runningSession.HasPendingHardwareRestart);
+        Assert.False(runningSession.CanSaveVmState);
+        Assert.True(runningSession.ToRunningInfo().HasPendingHardwareRestart);
+
+        IpcResponse saveBlockedResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.SaveSandboxState, SandboxId: sandbox.Id),
+            ct);
+        Assert.False(saveBlockedResp.Success);
+        Assert.Equal(SandvisorLocalizer.Get("ServiceErr.SandboxCannotSaveStateGpu"), saveBlockedResp.ErrorMessage);
+
+        // Editing CPU on a second GPU-OFF running session blocks Hibernate with PendingRestart error.
+        SandboxProfile cpuSandbox = await CreatePersistentSandboxViaPipeAsync("sbx-cpu-hib", "CPU Hib Workspace", template.Id, ct);
+        ActiveSandboxSession cpuSession = CreateSyntheticRunningSession(
+            sandboxId: cpuSandbox.Id,
+            name: cpuSandbox.Name,
+            templateId: template.Id,
+            lifecycleMode: LifecycleMode.Persistent,
+            vhdxPath: cpuSandbox.ActiveVhdxPath,
+            network: cpuSandbox.Network,
+            borderAccentHex: cpuSandbox.BorderAccentHex,
+            ownerSid: currentUserSid,
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false,
+            canSaveVmState: true);
+        _orchestrator.RegisterRunningSessionForTesting(cpuSession);
+
+        IpcResponse cpuEditResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpsertSandbox,
+                Profile: cpuSandbox with { Resources = cpuSandbox.Resources with { ProcessorCount = cpuSandbox.Resources.ProcessorCount + 2 } }),
+            ct);
+        Assert.True(cpuEditResp.Success, cpuEditResp.ErrorMessage);
+        Assert.True(cpuSession.HasPendingHardwareRestart);
+        Assert.False(cpuSession.CanSaveVmState);
+
+        IpcResponse cpuSaveResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.SaveSandboxState, SandboxId: cpuSandbox.Id),
+            ct);
+        Assert.False(cpuSaveResp.Success);
+        Assert.Equal(SandvisorLocalizer.Get("ServiceErr.SandboxCannotSaveStatePendingRestart"), cpuSaveResp.ErrorMessage);
+    }
+
+    [Fact]
     public async Task ConfigStoreMigratesLegacyV1StateToV2AndMarksLegacyBaseImagesOutdated()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -4076,7 +4289,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             ActiveVhdxPath: outdatedSbxAVhdx,
             SavedStateFilePath: outdatedSbxAVmrs,
             Resources: new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 2048),
-            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Gpu: new GpuSettings(GpuMode.Disabled),
             Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
             Redirection: new DeviceRedirectionSettings(),
             SharedFolders: [],
@@ -4097,7 +4310,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             ActiveVhdxPath: outdatedSbxBVhdx,
             SavedStateFilePath: null,
             Resources: new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 2048),
-            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Gpu: new GpuSettings(GpuMode.Disabled),
             Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
             Redirection: new DeviceRedirectionSettings(),
             SharedFolders: [],
@@ -4708,7 +4921,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             ActiveVhdxPath: derivedSbxVhdx,
             SavedStateFilePath: derivedSbxVmrs,
             Resources: new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 2048),
-            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Gpu: new GpuSettings(GpuMode.Disabled),
             Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
             Redirection: new DeviceRedirectionSettings(),
             SharedFolders: [],
@@ -5856,7 +6069,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             ActiveVhdxPath: string.Empty,
             SavedStateFilePath: null,
             Resources: new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 2048),
-            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Gpu: new GpuSettings(GpuMode.Disabled),
             Network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
             Redirection: new DeviceRedirectionSettings(),
             SharedFolders: [],

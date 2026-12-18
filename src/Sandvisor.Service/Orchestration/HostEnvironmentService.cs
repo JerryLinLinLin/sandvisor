@@ -279,6 +279,7 @@ internal static partial class HostEnvironmentService
                     $"{TemplateProvisioningService.ProvisioningWorkDirPrefix}*",
                     "sandvisor-provision-*",
                     "build-*",
+                    "gpu-cache-work-*",
                 ];
 
                 for (int i = 0; i < provisioningDirectoryPatterns.Length; i++)
@@ -307,6 +308,8 @@ internal static partial class HostEnvironmentService
                         TryDeleteFileBestEffort(vmgsFile, logger);
                     }
                 }
+
+                PruneStaleGpuDriverCachesBestEffort(configStore.CacheDirectory, vhdxManager, logger);
             }
             catch (IOException ex)
             {
@@ -316,6 +319,58 @@ internal static partial class HostEnvironmentService
             {
                 LogOrphanCleanupWarning(logger, configStore.CacheDirectory, ex);
             }
+        }
+    }
+
+    private static void PruneStaleGpuDriverCachesBestEffort(
+        string cacheDirectory,
+        VhdxManager vhdxManager,
+        ILogger logger)
+    {
+        try
+        {
+            foreach (string tmpFile in Directory.EnumerateFiles(
+                cacheDirectory,
+                $"{GpuDriverCacheManager.CacheFilePrefix}*.tmp"))
+            {
+                TryDeleteDiskBestEffort(vhdxManager, tmpFile, logger);
+            }
+
+            // Compute active hashes for current host partitionable GPUs (each single GPU + all GPUs)
+            // so caches matching the live host driver remain intact while stale post-update caches are pruned.
+            var activeFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            IReadOnlyList<HostGpuDeviceInfo> hostGpus = GpuDiscovery.EnumeratePartitionableGpus();
+            for (int i = 0; i < hostGpus.Count; i++)
+            {
+                string? hash = GpuDriverCacheManager.ComputeDriverClosureHash(
+                    [hostGpus[i]],
+                    out _,
+                    out _,
+                    out _);
+                if (!string.IsNullOrWhiteSpace(hash))
+                {
+                    activeFileNames.Add($"{GpuDriverCacheManager.CacheFilePrefix}{hash}.vhdx");
+                }
+            }
+
+            foreach (string cacheVhdx in Directory.EnumerateFiles(
+                cacheDirectory,
+                $"{GpuDriverCacheManager.CacheFilePrefix}*.vhdx"))
+            {
+                string fileName = Path.GetFileName(cacheVhdx);
+                if (!activeFileNames.Contains(fileName))
+                {
+                    TryDeleteDiskBestEffort(vhdxManager, cacheVhdx, logger);
+                }
+            }
+        }
+        catch (IOException ex)
+        {
+            LogOrphanCleanupWarning(logger, cacheDirectory, ex);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            LogOrphanCleanupWarning(logger, cacheDirectory, ex);
         }
     }
 

@@ -193,6 +193,7 @@ public sealed partial class BaseImageBuilder
         string windowsMountDir = Path.Combine(mountRootDir, "win");
 
         MountedIso? mountedIso = null;
+        HostVhdxAttachGate.Lease? vhdxAttachLease = null;
         SafeVirtualDiskHandle? vhdxHandle = null;
         bool vhdxAttached = false;
         bool mountPointsAssigned = false;
@@ -243,6 +244,7 @@ public sealed partial class BaseImageBuilder
             Directory.CreateDirectory(efiMountDir);
             Directory.CreateDirectory(windowsMountDir);
 
+            vhdxAttachLease = await HostVhdxAttachGate.AcquireAsync(cancellationToken).ConfigureAwait(false);
             vhdxHandle = VirtDisk.OpenVhdx(
                 fullOutputVhdxPath,
                 readOnly: false,
@@ -323,6 +325,8 @@ public sealed partial class BaseImageBuilder
             vhdxAttached = false;
             vhdxHandle.Dispose();
             vhdxHandle = null;
+            vhdxAttachLease.Dispose();
+            vhdxAttachLease = null;
 
             mountedIso.Dispose();
             mountedIso = null;
@@ -377,6 +381,7 @@ public sealed partial class BaseImageBuilder
                 }
             }
 
+            vhdxAttachLease?.Dispose();
             mountedIso?.Dispose();
             TryDeleteMountDirectoryBestEffort(mountRootDir, efiMountDir, windowsMountDir);
             TryDeleteFileBestEffort(partitionScriptPath);

@@ -7,7 +7,7 @@ namespace Sandvisor.Core.Protocols;
 
 public sealed class SandvisorConfigStore : IDisposable
 {
-    public const int CurrentSchemaVersion = 3;
+    public const int CurrentSchemaVersion = 4;
     public const string StateFileName = "state.json";
     public const string BaseImagesDirectoryName = "base-images";
     public const string TemplatesDirectoryName = "templates";
@@ -827,8 +827,76 @@ public sealed class SandvisorConfigStore : IDisposable
 
     private static SandvisorStateDocument RunForwardMigrations(SandvisorStateDocument document)
     {
-        // Forward schema migration pipeline: apply step-by-step transforms as CurrentSchemaVersion grows.
-        return document with { SchemaVersion = CurrentSchemaVersion };
+        SandvisorStateDocument current = document;
+
+        // SchemaVersion < 4: GPU acceleration became opt-in (default Disabled) to restore fast CPU-only
+        // background quick launch and .vmrs saved-state hibernation out of the box.
+        // Preserve explicit SpecificDevice selections, convert retired MirrorAll -> Default (opt-in),
+        // and reset implicit v1-v3 Default -> Disabled.
+        if (current.SchemaVersion < 4)
+        {
+            SandvisorGlobalSettings? migratedSettings = current.Settings is not null
+                ? current.Settings with { DefaultGpuMode = GpuMode.Disabled }
+                : null;
+
+            IReadOnlyList<SandboxProfile>? migratedSandboxes = current.Sandboxes;
+            if (current.Sandboxes is { Count: > 0 })
+            {
+                List<SandboxProfile> updatedSandboxes = new(current.Sandboxes.Count);
+                bool anySandboxChanged = false;
+
+                for (int i = 0; i < current.Sandboxes.Count; i++)
+                {
+                    SandboxProfile? profile = current.Sandboxes[i];
+                    if (profile is null)
+                    {
+                        updatedSandboxes.Add(null!);
+                        continue;
+                    }
+
+                    if (profile.Gpu is null)
+                    {
+                        updatedSandboxes.Add(profile);
+                        continue;
+                    }
+
+                    GpuSettings migratedGpu = profile.Gpu.Mode switch
+                    {
+                        GpuMode.Default => new GpuSettings(GpuMode.Disabled, DeviceInterfacePath: null),
+                        GpuMode.MirrorAll => new GpuSettings(GpuMode.Default, DeviceInterfacePath: null),
+                        GpuMode.SpecificDevice => new GpuSettings(
+                            GpuMode.SpecificDevice,
+                            string.IsNullOrWhiteSpace(profile.Gpu.DeviceInterfacePath)
+                                ? null
+                                : profile.Gpu.DeviceInterfacePath.Trim()),
+                        _ => new GpuSettings(GpuMode.Disabled, DeviceInterfacePath: null),
+                    };
+
+                    if (migratedGpu != profile.Gpu)
+                    {
+                        updatedSandboxes.Add(profile with { Gpu = migratedGpu });
+                        anySandboxChanged = true;
+                    }
+                    else
+                    {
+                        updatedSandboxes.Add(profile);
+                    }
+                }
+
+                if (anySandboxChanged)
+                {
+                    migratedSandboxes = updatedSandboxes;
+                }
+            }
+
+            current = current with
+            {
+                Settings = migratedSettings!,
+                Sandboxes = migratedSandboxes!,
+            };
+        }
+
+        return current with { SchemaVersion = CurrentSchemaVersion };
     }
 
     private SandvisorStateDocument NormalizeLoadedState(SandvisorStateDocument loaded)
@@ -901,6 +969,9 @@ public sealed class SandvisorConfigStore : IDisposable
         int resolvedMaxTelemetryMb = settings.MaxTelemetryStorageMb <= 0
             ? 1024
             : settings.MaxTelemetryStorageMb;
+        GpuMode resolvedDefaultGpuMode = settings.DefaultGpuMode == GpuMode.MirrorAll
+            ? GpuMode.Default
+            : settings.DefaultGpuMode;
         string resolvedHomeTargetMode = string.Equals(settings.HomeTargetMode, "existing", StringComparison.OrdinalIgnoreCase)
             ? "existing"
             : "new";
@@ -918,6 +989,7 @@ public sealed class SandvisorConfigStore : IDisposable
             && resolvedGraceSeconds == settings.ProcessExitGracePeriodSeconds
             && resolvedDefaultCpu == settings.DefaultProcessorCount
             && resolvedDefaultMemoryMb == settings.DefaultMemoryLimitMb
+            && resolvedDefaultGpuMode == settings.DefaultGpuMode
             && resolvedTemplateCpu == settings.TemplateProcessorCount
             && resolvedTemplateMemoryMb == settings.TemplateMemoryLimitMb
             && resolvedMaxTelemetryMb == settings.MaxTelemetryStorageMb
@@ -939,6 +1011,7 @@ public sealed class SandvisorConfigStore : IDisposable
             ProcessExitGracePeriodSeconds = resolvedGraceSeconds,
             DefaultProcessorCount = resolvedDefaultCpu,
             DefaultMemoryLimitMb = resolvedDefaultMemoryMb,
+            DefaultGpuMode = resolvedDefaultGpuMode,
             TemplateProcessorCount = resolvedTemplateCpu,
             TemplateMemoryLimitMb = resolvedTemplateMemoryMb,
             MaxTelemetryStorageMb = resolvedMaxTelemetryMb,
@@ -1056,6 +1129,7 @@ public sealed class SandvisorConfigStore : IDisposable
             if (profile is null
                 || profile.Resources is null
                 || profile.Gpu is null
+                || NeedsGpuNormalization(profile.Gpu)
                 || profile.Network is null
                 || profile.Redirection is null
                 || profile.SharedFolders is null
@@ -1095,7 +1169,7 @@ public sealed class SandvisorConfigStore : IDisposable
             cleaned.Add(profile with
             {
                 Resources = profile.Resources ?? new ResourceQuotaSettings(),
-                Gpu = profile.Gpu ?? new GpuSettings(GpuMode.Disabled),
+                Gpu = NormalizeGpuSettings(profile.Gpu),
                 Network = profile.Network ?? new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
                 Redirection = profile.Redirection ?? new DeviceRedirectionSettings(),
                 SharedFolders = normalizedShares,
@@ -1108,6 +1182,43 @@ public sealed class SandvisorConfigStore : IDisposable
         }
 
         return cleaned;
+    }
+
+    private static bool NeedsGpuNormalization(GpuSettings gpu)
+    {
+        if (gpu.Mode == GpuMode.MirrorAll)
+        {
+            return true;
+        }
+
+        if (gpu.Mode != GpuMode.SpecificDevice && !string.IsNullOrEmpty(gpu.DeviceInterfacePath))
+        {
+            return true;
+        }
+
+        if (gpu.Mode == GpuMode.SpecificDevice
+            && gpu.DeviceInterfacePath is not null
+            && (string.IsNullOrWhiteSpace(gpu.DeviceInterfacePath)
+                || !string.Equals(gpu.DeviceInterfacePath, gpu.DeviceInterfacePath.Trim(), StringComparison.Ordinal)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static GpuSettings NormalizeGpuSettings(GpuSettings? gpu)
+    {
+        if (gpu is null)
+        {
+            return new GpuSettings(GpuMode.Disabled);
+        }
+
+        GpuMode mode = gpu.Mode == GpuMode.MirrorAll ? GpuMode.Default : gpu.Mode;
+        string? interfacePath = mode == GpuMode.SpecificDevice && !string.IsNullOrWhiteSpace(gpu.DeviceInterfacePath)
+            ? gpu.DeviceInterfacePath.Trim()
+            : null;
+        return new GpuSettings(mode, interfacePath);
     }
 
     private static bool ContainsNullElement<T>(IReadOnlyList<T> items)

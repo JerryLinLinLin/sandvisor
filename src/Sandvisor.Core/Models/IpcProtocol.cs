@@ -113,6 +113,9 @@ public static class GuestControlCommands
     public const string GetDiagnostics = "GetDiagnostics";
     public const string CheckFileSha256 = "CheckFileSha256";
     public const string ConfigureVpnTunnel = "ConfigureVpnTunnel";
+    public const string PrepareGpuDrivers = "PrepareGpuDrivers";
+    public const string CleanupGpuDrivers = "CleanupGpuDrivers";
+    public const string VerifyGpuReady = "VerifyGpuReady";
     public const string ShutdownGuest = "ShutdownGuest";
 }
 
@@ -251,7 +254,8 @@ public sealed record GuestControlRequest(
     bool? VpnTunnelEnabled = null,
     int? VpnMtu = null,
     string? VpnTunnelExecutablePath = null,
-    string? VpnAdapterName = null);
+    string? VpnAdapterName = null,
+    string? ExpectedGpuDriverHash = null);
 
 public sealed record GuestControlResponse(
     string RequestId,
@@ -271,7 +275,9 @@ public sealed record GuestControlResponse(
     string? FileSha256 = null,
     bool? FileExists = null,
     bool? VpnTunnelActive = null,
-    string? AgentInstanceId = null);
+    string? AgentInstanceId = null,
+    bool? GpuReady = null,
+    string? GpuStatusDetail = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

@@ -37,6 +37,7 @@ internal sealed class VhdxOfflineDiffer
         @"ProgramData\Microsoft\Windows\WER\",
         @"ProgramData\Microsoft\Crypto\",
         @"ProgramData\Microsoft\Network\",
+        @"ProgramData\NVIDIA Corporation\NV_Cache\",
         @"Windows\Temp\MpCmdRun.log",
     ];
 
@@ -49,6 +50,18 @@ internal sealed class VhdxOfflineDiffer
         @"\AppData\Local\Packages\",
         @"\AppData\Local\ConnectedDevicesPlatform\",
         @"\AppData\Local\D3DSCache\",
+        @"\AppData\Local\NVIDIA\DXCache\",
+        @"\AppData\Local\NVIDIA\GLCache\",
+        @"\AppData\Local\NVIDIA Corporation\NV_Cache\",
+        @"\AppData\LocalLow\NVIDIA\PerDriverVersion\DXCache\",
+        @"\AppData\LocalLow\NVIDIA\PerDriverVersion\GLCache\",
+        @"\AppData\Local\AMD\DxCache\",
+        @"\AppData\Local\AMD\DxcCache\",
+        @"\AppData\Local\AMD\GLCache\",
+        @"\AppData\Local\AMD\VkCache\",
+        @"\AppData\LocalLow\AMD\DxCache\",
+        @"\AppData\Local\Intel\ShaderCache\",
+        @"\AppData\LocalLow\Intel\ShaderCache\",
         @"\AppData\Local\Temp\~DF",
     ];
 

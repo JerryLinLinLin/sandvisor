@@ -19,7 +19,6 @@ internal sealed class ActiveSandboxSession
     private readonly Lock _stateLock = new();
     private readonly List<HcsPlan9Share> _extraPlan9Shares = [];
     private readonly List<ActivePlan9Mount> _extraPlan9Mounts = [];
-    private readonly List<ActivePlan9Mount> _gpuDriverStoreMounts = [];
     private readonly List<ActivePlan9Mount> _profilePlan9Mounts = [];
     private readonly HashSet<string> _occupiedGuestMountPoints = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _deliveredDropPaths = new(StringComparer.OrdinalIgnoreCase);
@@ -32,6 +31,7 @@ internal sealed class ActiveSandboxSession
     private string? _lastKnownAgentInstanceId;
     private int _consecutiveProbeFailures;
     private bool _trackInteractiveShellChildren;
+    private bool _hasPendingHardwareRestart;
     private int _isTelemetryEnabled;
     private int _activeWindowCount;
     private int _activeProcessCount;
@@ -178,13 +178,38 @@ internal sealed class ActiveSandboxSession
         set => Volatile.Write(ref _isTelemetryEnabled, value ? 1 : 0);
     }
 
+    public bool HasPendingHardwareRestart
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _hasPendingHardwareRestart;
+            }
+        }
+        set
+        {
+            lock (_stateLock)
+            {
+                if (value)
+                {
+                    _hasPendingHardwareRestart = true;
+                }
+            }
+        }
+    }
+
     public bool CanSaveVmState
     {
         get
         {
             lock (_stateLock)
             {
-                return _canSaveVmState && !HasPlan9Device && _extraPlan9Shares.Count == 0;
+                return _canSaveVmState
+                    && !HasGpuPv
+                    && !HasPlan9Device
+                    && _extraPlan9Shares.Count == 0
+                    && !_hasPendingHardwareRestart;
             }
         }
     }
@@ -476,24 +501,6 @@ internal sealed class ActiveSandboxSession
         }
     }
 
-    public void RecordGpuDriverStoreMount(ActivePlan9Mount mount)
-    {
-        ArgumentNullException.ThrowIfNull(mount);
-
-        lock (_stateLock)
-        {
-            _gpuDriverStoreMounts.Add(mount);
-        }
-    }
-
-    public IReadOnlyList<ActivePlan9Mount> GetGpuDriverStoreMountsSnapshot()
-    {
-        lock (_stateLock)
-        {
-            return [.. _gpuDriverStoreMounts];
-        }
-    }
-
     public IReadOnlyList<ActivePlan9Mount> GetProfilePlan9MountsSnapshot()
     {
         lock (_stateLock)
@@ -644,14 +651,20 @@ internal sealed class ActiveSandboxSession
                 NetworkMode: _effectiveNetwork.Mode,
                 MaintenanceTemplateId: MaintenanceTemplateId,
                 TemplateId: TemplateId,
-                CanSaveState: _canSaveVmState && !HasPlan9Device && _extraPlan9Shares.Count == 0,
+                CanSaveState: _canSaveVmState
+                    && !HasGpuPv
+                    && !HasPlan9Device
+                    && _extraPlan9Shares.Count == 0
+                    && !_hasPendingHardwareRestart,
                 GuestAgentExecutablePath: GuestAgentExecutablePath,
                 HasPlan9Device: HasPlan9Device,
                 IsTelemetryEnabled: IsTelemetryEnabled,
                 EffectiveNetwork: _effectiveNetwork,
                 ActiveSharedFolders: activeSharedFolders,
                 GuestRailTrackerPipeName: GuestRailTrackerPipeName,
-                AgentHealth: _agentHealth);
+                AgentHealth: _agentHealth,
+                HasGpuPv: HasGpuPv,
+                HasPendingHardwareRestart: _hasPendingHardwareRestart);
         }
     }
 }
