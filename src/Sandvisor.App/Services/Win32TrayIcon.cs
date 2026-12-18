@@ -55,6 +55,8 @@ public sealed partial class Win32TrayIcon : IDisposable
 
     public event Action? SessionEnding;
 
+    public event Action? SystemResumed;
+
     internal nint WindowHandle => _hwnd;
 
     internal bool PostToTrayThread(Action action)
@@ -337,6 +339,11 @@ public sealed partial class Win32TrayIcon : IDisposable
                 {
                     instance.SessionEnding?.Invoke();
                     return nint.Zero;
+                }
+                else if (msg == 0x0218u && (uint)wParam == 0x0012u) // WM_POWERBROADCAST / PBT_APMRESUMEAUTOMATIC
+                {
+                    instance.SystemResumed?.Invoke();
+                    return new nint(1);
                 }
                 else if (s_taskbarCreatedMessage != 0 && msg == s_taskbarCreatedMessage)
                 {

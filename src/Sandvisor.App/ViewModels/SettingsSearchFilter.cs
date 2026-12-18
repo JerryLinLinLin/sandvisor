@@ -10,7 +10,7 @@ namespace Sandvisor.App.ViewModels;
 /// </summary>
 public sealed partial class SettingsSearchFilter : ObservableObject
 {
-    private const int TotalSettingsRowCount = 26;
+    private const int TotalSettingsRowCount = 30;
 
     // Section 1: General & Appearance
     [ObservableProperty] public partial bool ShowLanguage { get; set; } = true;
@@ -55,7 +55,14 @@ public sealed partial class SettingsSearchFilter : ObservableObject
     [ObservableProperty] public partial bool ShowDiagnosticsBundle { get; set; } = true;
     [ObservableProperty] public partial bool ShowSectionDiagnostics { get; set; } = true;
 
-    // Section 7: About
+    // Section 7: Software Updates
+    [ObservableProperty] public partial bool ShowUpdateStatus { get; set; } = true;
+    [ObservableProperty] public partial bool ShowUpdateChannel { get; set; } = true;
+    [ObservableProperty] public partial bool ShowUpdateAutoCheck { get; set; } = true;
+    [ObservableProperty] public partial bool ShowUpdateAutoDownload { get; set; } = true;
+    [ObservableProperty] public partial bool ShowSectionUpdates { get; set; } = true;
+
+    // Section 8: About
     [ObservableProperty] public partial bool ShowSectionAbout { get; set; } = true;
 
     // First-visible section flags (keeps top spacing crisp when earlier sections are filtered out)
@@ -65,13 +72,19 @@ public sealed partial class SettingsSearchFilter : ObservableObject
     [ObservableProperty] public partial bool IsBehaviorAnalysisFirstVisible { get; set; }
     [ObservableProperty] public partial bool IsSystemFirstVisible { get; set; }
     [ObservableProperty] public partial bool IsDiagnosticsFirstVisible { get; set; }
+    [ObservableProperty] public partial bool IsUpdatesFirstVisible { get; set; }
     [ObservableProperty] public partial bool IsAboutFirstVisible { get; set; }
 
     [ObservableProperty] public partial int MatchCount { get; set; } = TotalSettingsRowCount;
     [ObservableProperty] public partial string MatchSummaryText { get; set; } = string.Empty;
     [ObservableProperty] public partial bool HasNoMatches { get; set; }
 
-    public void Apply(string? query, string contextMenuSubtitle, string dataRootPath, string versionDisplay)
+    public void Apply(
+        string? query,
+        string contextMenuSubtitle,
+        string dataRootPath,
+        string versionDisplay,
+        string? updateStatusTitle = null)
     {
         string trimmed = query?.Trim() ?? string.Empty;
         if (trimmed.Length == 0)
@@ -107,7 +120,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowSectionSandboxDefaults = ShowDefaultLifecycle || ShowDefaultNetwork || ShowDefaultTemplate || ShowDefaultDropLocation || ShowDefaultResources || ShowDefaultGpu || ShowDefaultClipboard || ShowDefaultBorderColor || ShowGracePeriod;
 
         // Section 3: Template Editor Defaults
-        string secTemplate = $"{loc.SettingsSectionTemplateDefaults} {loc.TipSettingsTemplateDefaults} template editor defaults 模板编辑 模板";
+        string secTemplate = $"{loc.SettingsSectionTemplateDefaults} template editor defaults 模板编辑 模板";
         ShowTemplateResources = Matches(terms, secTemplate, loc.SettingsDefaultResourcesLabel, "cpu memory ram cores resources 内存 核 资源");
         ShowTemplateNetwork = Matches(terms, secTemplate, loc.SettingsDefaultNetworkLabel, $"{loc.HomePrefOffline} {loc.HomePrefInternetOnly} network offline internet nat vpn 网络 断网 仅外网 自定义");
         ShowTemplateClipboard = Matches(terms, secTemplate, loc.SettingsDefaultClipboardLabel, "clipboard copy paste 剪贴板");
@@ -132,7 +145,31 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowDiagnosticsBundle = Matches(terms, secDiag, loc.SettingsDiagnosticsBundleLabel, $"{loc.SettingsDiagnosticsBundleSub} {loc.SettingsExportDiagnosticsButton} diagnostics export zip bundle 诊断日志包 打包");
         ShowSectionDiagnostics = ShowLogLevel || ShowDiagnosticsBundle;
 
-        // Section 7: About
+        // Section 7: Software Updates
+        string secUpdates = $"{loc.SettingsSectionUpdates} software updates update 自动更新 软件更新 更新 アップデート";
+        ShowUpdateStatus = Matches(
+            terms,
+            secUpdates,
+            $"{updateStatusTitle} {loc.UpdateCheckNow} {loc.UpdateDownloadAction} {loc.UpdateRestartAction}",
+            $"{loc.UpdateReleaseNotes} check download restart status release notes 检查更新 下载 重启 更新日志");
+        ShowUpdateChannel = Matches(
+            terms,
+            secUpdates,
+            loc.UpdateChannelLabel,
+            $"{loc.UpdateChannelStable} {loc.UpdateChannelPrerelease} {loc.UpdateChannelTip} channel stable prerelease pre-release rc beta preview 通道 稳定版 预发布版 预览 チャネル");
+        ShowUpdateAutoCheck = Matches(
+            terms,
+            secUpdates,
+            loc.UpdateAutoCheckLabel,
+            "auto check automatic updates 自动检查 自动更新 自動確認");
+        ShowUpdateAutoDownload = Matches(
+            terms,
+            secUpdates,
+            loc.UpdateAutoDownloadLabel,
+            $"{loc.UpdateAutoDownloadTip} pre-download predownload background metered download 后台预下载 预下载 计费 事前ダウンロード");
+        ShowSectionUpdates = ShowUpdateStatus || ShowUpdateChannel || ShowUpdateAutoCheck || ShowUpdateAutoDownload;
+
+        // Section 8: About
         string secAbout = $"{loc.SettingsSectionAbout} about 关于";
         ShowSectionAbout = Matches(
             terms,
@@ -166,6 +203,10 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         if (ShowServiceStatus) { matches++; }
         if (ShowLogLevel) { matches++; }
         if (ShowDiagnosticsBundle) { matches++; }
+        if (ShowUpdateStatus) { matches++; }
+        if (ShowUpdateChannel) { matches++; }
+        if (ShowUpdateAutoCheck) { matches++; }
+        if (ShowUpdateAutoDownload) { matches++; }
         if (ShowSectionAbout) { matches++; }
 
         MatchCount = matches;
@@ -216,6 +257,12 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowDiagnosticsBundle = true;
         ShowSectionDiagnostics = true;
 
+        ShowUpdateStatus = true;
+        ShowUpdateChannel = true;
+        ShowUpdateAutoCheck = true;
+        ShowUpdateAutoDownload = true;
+        ShowSectionUpdates = true;
+
         ShowSectionAbout = true;
 
         MatchCount = TotalSettingsRowCount;
@@ -235,6 +282,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         IsBehaviorAnalysisFirstVisible = ClaimFirst(ShowSectionBehaviorAnalysis, ref seenFirst);
         IsSystemFirstVisible = ClaimFirst(ShowSectionSystem, ref seenFirst);
         IsDiagnosticsFirstVisible = ClaimFirst(ShowSectionDiagnostics, ref seenFirst);
+        IsUpdatesFirstVisible = ClaimFirst(ShowSectionUpdates, ref seenFirst);
         IsAboutFirstVisible = ClaimFirst(ShowSectionAbout, ref seenFirst);
     }
 

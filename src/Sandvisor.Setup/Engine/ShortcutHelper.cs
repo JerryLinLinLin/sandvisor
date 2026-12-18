@@ -12,7 +12,19 @@ internal static class ShortcutHelper
 
     private static readonly StrategyBasedComWrappers s_comWrappers = new();
 
-    public static void CreateShortcuts(string installDir)
+    public static bool DoesDesktopShortcutExist()
+    {
+        string publicDesktop = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
+        if (!string.IsNullOrWhiteSpace(publicDesktop) && File.Exists(Path.Combine(publicDesktop, ShortcutFileName)))
+        {
+            return true;
+        }
+
+        string userDesktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        return !string.IsNullOrWhiteSpace(userDesktop) && File.Exists(Path.Combine(userDesktop, ShortcutFileName));
+    }
+
+    public static void CreateShortcuts(string installDir, bool createStartMenu = true, bool createDesktop = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(installDir);
 
@@ -23,29 +35,35 @@ internal static class ShortcutHelper
             iconPath = targetExe;
         }
 
-        string startMenuFolder = GetStartMenuFolderPath();
-        Directory.CreateDirectory(startMenuFolder);
-        CreateShortcut(
-            shortcutPath: Path.Combine(startMenuFolder, ShortcutFileName),
-            targetPath: targetExe,
-            workingDirectory: installDir,
-            description: "Sandvisor",
-            iconLocation: iconPath,
-            iconIndex: 0,
-            appUserModelId: WindowsToastIdentity.DesktopAppUserModelId,
-            toastActivatorClsid: WindowsToastIdentity.ToastActivatorClsid);
-
-        string publicDesktop = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
-        if (!string.IsNullOrWhiteSpace(publicDesktop) && Directory.Exists(publicDesktop))
+        if (createStartMenu)
         {
+            string startMenuFolder = GetStartMenuFolderPath();
+            Directory.CreateDirectory(startMenuFolder);
             CreateShortcut(
-                shortcutPath: Path.Combine(publicDesktop, ShortcutFileName),
+                shortcutPath: Path.Combine(startMenuFolder, ShortcutFileName),
                 targetPath: targetExe,
                 workingDirectory: installDir,
                 description: "Sandvisor",
                 iconLocation: iconPath,
                 iconIndex: 0,
-                appUserModelId: WindowsToastIdentity.DesktopAppUserModelId);
+                appUserModelId: WindowsToastIdentity.DesktopAppUserModelId,
+                toastActivatorClsid: WindowsToastIdentity.ToastActivatorClsid);
+        }
+
+        if (createDesktop)
+        {
+            string publicDesktop = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
+            if (!string.IsNullOrWhiteSpace(publicDesktop) && Directory.Exists(publicDesktop))
+            {
+                CreateShortcut(
+                    shortcutPath: Path.Combine(publicDesktop, ShortcutFileName),
+                    targetPath: targetExe,
+                    workingDirectory: installDir,
+                    description: "Sandvisor",
+                    iconLocation: iconPath,
+                    iconIndex: 0,
+                    appUserModelId: WindowsToastIdentity.DesktopAppUserModelId);
+            }
         }
     }
 

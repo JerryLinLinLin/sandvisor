@@ -61,7 +61,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         ISandvisorBackendClient? backend = null,
         IRailSessionController? railController = null,
         INativeNotificationService? nativeNotifications = null,
-        IModernContextMenuService? contextMenuService = null)
+        IModernContextMenuService? contextMenuService = null,
+        IUpdateClientService? updateService = null,
+        bool ownsUpdateService = false)
     {
         _ownsBackend = backend is null;
         _ownsRailController = railController is null;
@@ -182,8 +184,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.SandboxDefaultsChanged += OnSettingsSandboxDefaultsChanged;
         Settings.SettingsPersisted += OnSettingsPersisted;
         Settings.SettingsReverted += OnSettingsReverted;
+        Settings.RequestCheckForUpdates += CheckForUpdatesAsync;
+        Settings.RequestDownloadUpdate += DownloadUpdateAsync;
+        Settings.RequestCancelUpdateDownload += CancelUpdateDownloadAsync;
+        Settings.RequestSkipUpdate += SkipUpdateVersionAsync;
+        Settings.RequestRestartToUpdate += RequestRestartToUpdateAsync;
+        Settings.RequestOpenUpdateReleaseNotes += OpenUpdateReleaseNotes;
+        Settings.RequestOpenReleasesPage += OpenReleasesPage;
+        Settings.RequestUpdatePreferencesChanged += UpdatePreferencesFromSettingsAsync;
         Library.ActivityStatusChanged += OnChildActivityStatusChanged;
         Sandboxes.ActivityStatusChanged += OnChildActivityStatusChanged;
+
+        InitializeUpdateService(updateService, ownsUpdateService);
     }
 
     public SandboxesViewModel Sandboxes { get; }
@@ -726,13 +738,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public bool IsStandbyDotOff => !IsSidebarStatusBusy && !IsStandbyDotWarn && !IsStandbyDotOn;
 
-    public bool IsTopBarStatusIconOnly => !IsSidebarStatusBusy && !IsStandbyDotWarn && IsServiceConnected;
+    public bool IsTopBarStatusIconOnly =>
+        IsServiceConnected
+        && !IsSidebarStatusBusy
+        && !IsStandbyDotWarn
+        && !IsManualUpdateDownloadOrVerify
+        && !IsUpdateReadyToRestart;
 
-    public bool IsTopBarStatusBusyPill => IsSidebarStatusBusy;
+    public bool IsTopBarStatusBusyPill =>
+        IsServiceConnected
+        && (IsSidebarStatusBusy || (!IsStandbyDotWarn && IsManualUpdateDownloadOrVerify));
 
-    public bool IsTopBarStatusWarnPill => !IsSidebarStatusBusy && IsStandbyDotWarn;
+    public bool IsTopBarStatusWarnPill => IsServiceConnected && !IsSidebarStatusBusy && IsStandbyDotWarn;
 
-    public bool IsTopBarStatusOfflinePill => !IsSidebarStatusBusy && !IsStandbyDotWarn && !IsServiceConnected;
+    public bool IsTopBarStatusOfflinePill => !IsServiceConnected;
 
     public string StatusPopoverQuickLaunchValue
     {
@@ -806,14 +825,21 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         get
         {
+            if (!IsServiceConnected)
+            {
+                return Loc.Instance.StandbyOffline;
+            }
+
             if (TryResolveActiveOperation(out string activeTitle, out _, out _))
             {
                 return activeTitle;
             }
 
-            if (!IsServiceConnected)
+            if (IsManualUpdateDownloadOrVerify && !IsStandbyDotWarn)
             {
-                return Loc.Instance.StandbyOffline;
+                return IsUpdateVerifying
+                    ? Loc.GetApp("Update.VerifyingPill")
+                    : Loc.FormatApp("Update.DownloadingPillFormat", _updateState.ProgressPercent);
             }
 
             if (_lastState is not null && !HasBaseImageInstalled)
@@ -849,14 +875,29 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         get
         {
+            if (!IsServiceConnected)
+            {
+                return Loc.Instance.StandbyOfflineTooltip;
+            }
+
             if (TryResolveActiveOperation(out string activeTitle, out string activeSub, out _))
             {
                 return string.IsNullOrWhiteSpace(activeSub) ? activeTitle : $"{activeTitle} ({activeSub})";
             }
 
-            if (!IsServiceConnected)
+            if (IsManualUpdateDownloadOrVerify && !IsStandbyDotWarn)
             {
-                return Loc.Instance.StandbyOfflineTooltip;
+                return Loc.FormatApp("Update.TooltipDownloadingFormat", PopoverUpdateVersionText, PopoverUpdateDownloadedText);
+            }
+
+            if (IsTopBarStatusUpdateReadyIcon)
+            {
+                return Loc.FormatApp("Update.TooltipReadyFormat", PopoverUpdateVersionText);
+            }
+
+            if (IsTopBarStatusIconDotBlue)
+            {
+                return Loc.FormatApp("Update.TooltipAvailableFormat", PopoverUpdateVersionText);
             }
 
             if (_lastState is not null && !HasBaseImageInstalled)
@@ -1134,6 +1175,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         HasAdminAccess = response.HasAdminAccess;
         HasOtherUsersResources = response.HasOtherUsersResources;
+        _hasOtherUsersRunningSandboxes = response.HasOtherUsersRunningSandboxes;
+        _hasActiveTemplateMaintenance = response.HasActiveTemplateMaintenance;
         Sandboxes.ShowAdminViewButton = ShowAdminViewButton;
 
         if (response.StandbyStatus is not null)
@@ -1438,6 +1481,33 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         for (int i = 0; i < args.Count; i++)
         {
+            if (string.Equals(args[i], "--open-updates", StringComparison.OrdinalIgnoreCase))
+            {
+                await SyncInitialUpdateStatusAsync(cancellationToken);
+                if (HasStatusPopoverUpdateCard)
+                {
+                    IsStatusPopoverOpen = true;
+                }
+                else
+                {
+                    if (Settings.HasSearchQuery)
+                    {
+                        Settings.ClearSearchCommand.Execute(null);
+                    }
+
+                    CurrentSection = NavigationSection.Settings;
+                }
+
+                return;
+            }
+
+            if (string.Equals(args[i], "--apply-update", StringComparison.OrdinalIgnoreCase))
+            {
+                await SyncInitialUpdateStatusAsync(cancellationToken);
+                await RequestRestartToUpdateAsync();
+                return;
+            }
+
             if (string.Equals(args[i], "--choose", StringComparison.OrdinalIgnoreCase))
             {
                 List<string> rawPaths = CollectFollowingPaths(args, ref i);
@@ -1534,8 +1604,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.SandboxDefaultsChanged -= OnSettingsSandboxDefaultsChanged;
         Settings.SettingsPersisted -= OnSettingsPersisted;
         Settings.SettingsReverted -= OnSettingsReverted;
+        Settings.RequestCheckForUpdates -= CheckForUpdatesAsync;
+        Settings.RequestDownloadUpdate -= DownloadUpdateAsync;
+        Settings.RequestCancelUpdateDownload -= CancelUpdateDownloadAsync;
+        Settings.RequestSkipUpdate -= SkipUpdateVersionAsync;
+        Settings.RequestRestartToUpdate -= RequestRestartToUpdateAsync;
+        Settings.RequestOpenUpdateReleaseNotes -= OpenUpdateReleaseNotes;
+        Settings.RequestOpenReleasesPage -= OpenReleasesPage;
+        Settings.RequestUpdatePreferencesChanged -= UpdatePreferencesFromSettingsAsync;
         Library.ActivityStatusChanged -= OnChildActivityStatusChanged;
         Sandboxes.ActivityStatusChanged -= OnChildActivityStatusChanged;
+
+        DisposeUpdateService();
 
         Onboarding.Dispose();
         Sandboxes.Dispose();
@@ -4330,6 +4410,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasStatusPopoverWarningCard));
         OnPropertyChanged(nameof(StatusPopoverWarningMessage));
         OnPropertyChanged(nameof(HasStatusPopoverWarningJump));
+        Settings.ApplyUpdateSnapshot(_updateState, HasUpdateTierBImpact);
+        NotifyUpdatePropertiesChanged();
     }
 
     private static void RunOnUiThread(Action action)

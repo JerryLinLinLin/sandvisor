@@ -164,4 +164,21 @@
   <Style Selector="Button.TopBarStatusPill.Danger TextBlock">
     <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
   </Style>
+
+  <!-- Top-Bar Ready-to-Restart Update Trigger (30x30 Icon Transform — Zero Width Shift) -->
+  <Style Selector="Button.IconBtn.UpdateReady">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource ToastBorderBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Button.IconBtn.UpdateReady:pointerover">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Button.IconBtn.UpdateReady:pressed">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+    <Setter Property="Opacity" Value="0.88" />
+  </Style>
 </Styles>

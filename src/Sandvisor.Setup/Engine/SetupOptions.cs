@@ -14,7 +14,10 @@ internal sealed record SetupOptions(
     string? UninstallTargetDir,
     int WaitForPid,
     string? InitialLanguage,
-    string? InitialTheme)
+    string? InitialTheme,
+    bool Update = false,
+    bool RelaunchUi = false,
+    bool RelaunchTray = false)
 {
     public static SetupOptions Parse(string[] args)
     {
@@ -24,6 +27,9 @@ internal sealed record SetupOptions(
         bool autoConfirmUninstall = false;
         bool noLaunch = false;
         bool purgeData = false;
+        bool update = false;
+        bool relaunchUi = false;
+        bool relaunchTray = false;
         string? installDirOverride = null;
         string? payloadDirectory = null;
         string? uninstallTargetDir = null;
@@ -37,6 +43,24 @@ internal sealed record SetupOptions(
             if (string.Equals(arg, "--silent", StringComparison.OrdinalIgnoreCase))
             {
                 silent = true;
+                continue;
+            }
+
+            if (string.Equals(arg, "--update", StringComparison.OrdinalIgnoreCase))
+            {
+                update = true;
+                continue;
+            }
+
+            if (string.Equals(arg, "--relaunch-ui", StringComparison.OrdinalIgnoreCase))
+            {
+                relaunchUi = true;
+                continue;
+            }
+
+            if (string.Equals(arg, "--relaunch-tray", StringComparison.OrdinalIgnoreCase))
+            {
+                relaunchTray = true;
                 continue;
             }
 
@@ -123,7 +147,10 @@ internal sealed record SetupOptions(
             UninstallTargetDir: uninstallTargetDir,
             WaitForPid: waitForPid,
             InitialLanguage: initialLanguage,
-            InitialTheme: initialTheme);
+            InitialTheme: initialTheme,
+            Update: update,
+            RelaunchUi: relaunchUi,
+            RelaunchTray: relaunchTray);
     }
 
     private static bool TryReadValueOption(string[] args, ref int index, string optionName, out string? value)

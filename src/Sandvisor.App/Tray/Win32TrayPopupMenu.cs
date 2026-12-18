@@ -55,8 +55,9 @@ internal sealed partial class Win32TrayPopupMenu : IDisposable
     private const int PsNull = 5;
     private const int IdcArrow = 32512;
 
-    private const int ItemOpenIndex = 0;
-    private const int ItemExitIndex = 1;
+    private const int ItemUpdateIndex = 0;
+    private const int ItemOpenIndex = 1;
+    private const int ItemExitIndex = 2;
     private const int MdtEffectiveDpi = 0;
 
     private static readonly string s_windowClassName = "SandvisorWin32TrayPopupMenu";
@@ -76,14 +77,24 @@ internal sealed partial class Win32TrayPopupMenu : IDisposable
     private bool _trackingMouseLeave;
     private bool _isVisible;
     private bool _isDarkMode;
+    private string _updateLabel = string.Empty;
     private string _openLabel = "Open Sandvisor";
     private string _exitLabel = "Exit";
+    private bool _showingReadyUpdate;
+    private volatile string? _readyUpdateVersion;
     private volatile string _themePreference = "system";
     private bool _disposed;
+
+    public event Action? UpdateRequested;
 
     public event Action? OpenRequested;
 
     public event Action? ExitRequested;
+
+    public void SetReadyUpdateVersion(string? version)
+    {
+        _readyUpdateVersion = string.IsNullOrWhiteSpace(version) ? null : version.Trim();
+    }
 
     public void SetThemePreference(string? uiTheme)
     {
@@ -103,6 +114,11 @@ internal sealed partial class Win32TrayPopupMenu : IDisposable
             return;
         }
 
+        string? readyVersion = _readyUpdateVersion;
+        _showingReadyUpdate = !string.IsNullOrWhiteSpace(readyVersion);
+        _updateLabel = _showingReadyUpdate
+            ? AppStrings.Format("Tray.RestartToUpdateFormat", $"v{readyVersion}")
+            : string.Empty;
         _openLabel = AppStrings.Get("Tray.OpenApp");
         _exitLabel = AppStrings.Get("Tray.ExitApp");
         _isDarkMode = ResolveEffectiveDarkMode(_themePreference);
@@ -209,9 +225,15 @@ internal sealed partial class Win32TrayPopupMenu : IDisposable
 
         int minWidth = ScalePx(168, scale);
         int textWidth = Math.Max(MeasureTextWidth(_openLabel), MeasureTextWidth(_exitLabel));
+        if (_showingReadyUpdate)
+        {
+            textWidth = Math.Max(textWidth, MeasureTextWidth(_updateLabel));
+        }
+
         int desiredWidth = Math.Max(minWidth, textWidth + (_paddingPx * 2) + (_itemTextPadXPx * 2) + ScalePx(12, scale));
+        int itemCount = _showingReadyUpdate ? 3 : 2;
         _widthPx = desiredWidth;
-        _heightPx = (_paddingPx * 2) + (_itemHeightPx * 2) + _dividerSlotPx;
+        _heightPx = (_paddingPx * 2) + (_itemHeightPx * itemCount) + _dividerSlotPx;
 
         int gapPx = ScalePx(6, scale);
         posX = anchorX - (_widthPx / 2);
@@ -324,17 +346,49 @@ internal sealed partial class Win32TrayPopupMenu : IDisposable
             uint dangerHoverBgColor = _isDarkMode
                 ? MakeColorRef(0x3B, 0x1E, 0x22)
                 : MakeColorRef(0xFE, 0xF2, 0xF2);
+            uint accentTextColor = _isDarkMode
+                ? MakeColorRef(0x4B, 0x9E, 0xFF) // AccentTextBrush Dark
+                : MakeColorRef(0x00, 0x66, 0xCC); // AccentTextBrush Light
+            uint accentSoftBgColor = _isDarkMode
+                ? MakeColorRef(0x1A, 0x26, 0x36) // AccentSoftBrush Dark
+                : MakeColorRef(0xED, 0xF5, 0xFD); // AccentSoftBrush Light
+            uint accentHoverBgColor = _isDarkMode
+                ? MakeColorRef(0x1C, 0x2A, 0x3B) // ActiveBgBrush Dark
+                : MakeColorRef(0xE8, 0xF2, 0xFC); // ActiveBgBrush Light
 
             var fullRect = new Win32Rect { Left = 0, Top = 0, Right = _widthPx, Bottom = _heightPx };
             FillSolidRect(hdc, in fullRect, bgColor);
 
             nint font = CreateMenuFont(FwNormal);
+            nint mediumFont = CreateMenuFont(FwMedium);
             nint oldFont = font != nint.Zero ? SelectObject(hdc, font) : nint.Zero;
             int prevBkMode = SetBkMode(hdc, TransparentBkMode);
 
             try
             {
-                // Item 0: Open Sandvisor
+                if (_showingReadyUpdate)
+                {
+                    Win32Rect updateRect = GetItemRect(ItemUpdateIndex);
+                    FillRoundedRect(
+                        hdc,
+                        in updateRect,
+                        _itemRadiusPx,
+                        _hoveredIndex == ItemUpdateIndex ? accentHoverBgColor : accentSoftBgColor);
+
+                    if (mediumFont != nint.Zero)
+                    {
+                        _ = SelectObject(hdc, mediumFont);
+                    }
+
+                    DrawItemText(hdc, in updateRect, _updateLabel, accentTextColor);
+
+                    if (font != nint.Zero)
+                    {
+                        _ = SelectObject(hdc, font);
+                    }
+                }
+
+                // Open Sandvisor
                 Win32Rect openRect = GetItemRect(ItemOpenIndex);
                 if (_hoveredIndex == ItemOpenIndex)
                 {
@@ -344,7 +398,8 @@ internal sealed partial class Win32TrayPopupMenu : IDisposable
                 DrawItemText(hdc, in openRect, _openLabel, textColor);
 
                 // Divider hairline
-                int dividerY = _paddingPx + _itemHeightPx + (_dividerSlotPx / 2);
+                int rowsAboveDivider = _showingReadyUpdate ? 2 : 1;
+                int dividerY = _paddingPx + (_itemHeightPx * rowsAboveDivider) + (_dividerSlotPx / 2);
                 int dividerInset = _paddingPx + ScalePx(4, _dpi / 96.0);
                 var dividerRect = new Win32Rect
                 {
@@ -355,7 +410,7 @@ internal sealed partial class Win32TrayPopupMenu : IDisposable
                 };
                 FillSolidRect(hdc, in dividerRect, dividerColor);
 
-                // Item 1: Exit (Danger hover)
+                // Exit (Danger hover)
                 Win32Rect exitRect = GetItemRect(ItemExitIndex);
                 bool exitHovered = _hoveredIndex == ItemExitIndex;
                 if (exitHovered)
@@ -371,6 +426,11 @@ internal sealed partial class Win32TrayPopupMenu : IDisposable
                 if (oldFont != nint.Zero)
                 {
                     _ = SelectObject(hdc, oldFont);
+                }
+
+                if (mediumFont != nint.Zero)
+                {
+                    _ = DeleteObject(mediumFont);
                 }
 
                 if (font != nint.Zero)
@@ -453,9 +513,13 @@ internal sealed partial class Win32TrayPopupMenu : IDisposable
 
     private Win32Rect GetItemRect(int index)
     {
-        int top = index == ItemOpenIndex
-            ? _paddingPx
-            : _paddingPx + _itemHeightPx + _dividerSlotPx;
+        bool hasUpdate = _showingReadyUpdate;
+        int top = index switch
+        {
+            ItemUpdateIndex => _paddingPx,
+            ItemOpenIndex => hasUpdate ? _paddingPx + _itemHeightPx : _paddingPx,
+            _ => _paddingPx + (_itemHeightPx * (hasUpdate ? 2 : 1)) + _dividerSlotPx,
+        };
         return new Win32Rect
         {
             Left = _paddingPx,
@@ -467,6 +531,11 @@ internal sealed partial class Win32TrayPopupMenu : IDisposable
 
     private int HitTestItem(int x, int y)
     {
+        if (_showingReadyUpdate && ContainsPoint(GetItemRect(ItemUpdateIndex), x, y))
+        {
+            return ItemUpdateIndex;
+        }
+
         if (ContainsPoint(GetItemRect(ItemOpenIndex), x, y))
         {
             return ItemOpenIndex;
@@ -487,8 +556,13 @@ internal sealed partial class Win32TrayPopupMenu : IDisposable
 
     private void InvokeItem(int index)
     {
+        bool wasShowingUpdate = _showingReadyUpdate;
         HideMenu();
-        if (index == ItemOpenIndex)
+        if (index == ItemUpdateIndex && wasShowingUpdate)
+        {
+            UpdateRequested?.Invoke();
+        }
+        else if (index == ItemOpenIndex)
         {
             OpenRequested?.Invoke();
         }
@@ -496,6 +570,24 @@ internal sealed partial class Win32TrayPopupMenu : IDisposable
         {
             ExitRequested?.Invoke();
         }
+    }
+
+    private int StepHoveredIndex(bool moveDown)
+    {
+        int[] validIndices = _showingReadyUpdate
+            ? [ItemUpdateIndex, ItemOpenIndex, ItemExitIndex]
+            : [ItemOpenIndex, ItemExitIndex];
+
+        int currentPos = Array.IndexOf(validIndices, _hoveredIndex);
+        if (currentPos < 0)
+        {
+            return moveDown ? validIndices[0] : validIndices[^1];
+        }
+
+        int nextPos = moveDown
+            ? (currentPos + 1) % validIndices.Length
+            : (currentPos - 1 + validIndices.Length) % validIndices.Length;
+        return validIndices[nextPos];
     }
 
     private static bool ResolveEffectiveDarkMode(string themePreference)
@@ -684,7 +776,7 @@ internal sealed partial class Win32TrayPopupMenu : IDisposable
 
                         if (vk is VkUp or VkDown)
                         {
-                            menu._hoveredIndex = menu._hoveredIndex == ItemOpenIndex ? ItemExitIndex : ItemOpenIndex;
+                            menu._hoveredIndex = menu.StepHoveredIndex(moveDown: vk == VkDown);
                             _ = InvalidateRect(hwnd, nint.Zero, erase: false);
                             return nint.Zero;
                         }

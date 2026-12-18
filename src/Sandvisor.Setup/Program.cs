@@ -8,10 +8,13 @@ namespace Sandvisor.Setup;
 
 public static class Program
 {
+    private const string SingleInstanceLockDirName = "Sandvisor-Setup-Lock";
+    private const string SingleInstanceLockFileName = "instance.lock";
+
     [STAThread]
     public static int Main(string[] args)
     {
-        ProcessHardening.HardenDllSearchOrder();
+        ProcessHardening.HardenDllSearchOrder(excludeApplicationDirectory: InstallerEngine.HasEmbeddedPayload());
 
         SetupOptions options;
         try
@@ -28,7 +31,7 @@ public static class Program
 
         SetupDiagnosticLog.Info(string.Create(
             CultureInfo.InvariantCulture,
-            $"Sandvisor Setup v{InstallerEngine.CurrentVersion} started (silent={options.Silent}, uninstall={options.Uninstall}, worker={options.IsUninstallWorker}, purgeData={options.PurgeData}, waitForPid={options.WaitForPid})."));
+            $"Sandvisor Setup v{InstallerEngine.CurrentVersion} started (update={options.Update}, silent={options.Silent}, uninstall={options.Uninstall}, worker={options.IsUninstallWorker}, purgeData={options.PurgeData}, waitForPid={options.WaitForPid})."));
 
         UnhandledExceptionEventHandler unhandledExceptionHandler = (_, eventArgs) =>
         {
@@ -55,13 +58,15 @@ public static class Program
 
         try
         {
-            if (options.WaitForPid > 0)
+            // For uninstall workers, wait synchronously before locking the install directory.
+            // For --update mode, UpdateProgressWindow awaits --wait-pid asynchronously so progress appears immediately.
+            if (options.WaitForPid > 0 && !options.Update)
             {
                 InstallerEngine.WaitForParentProcessExit(options.WaitForPid);
             }
 
-            // Self-removing uninstall handoff: when invoked with --uninstall from inside InstallDir,
-            // copy to a secure random admin-only temp directory and relaunch so InstallDir can be deleted completely.
+            // Self-removing uninstall handoff runs BEFORE acquiring the single-instance mutex so the spawned
+            // uninstall worker never deadlocks against its parent process.
             if (options.Uninstall && !options.IsUninstallWorker)
             {
                 InstalledVersionInfo existing = InstallerEngine.DetectExistingInstallation();
@@ -91,6 +96,19 @@ public static class Program
                         return 1;
                     }
                 }
+            }
+
+            // Use an exclusive lock file inside an Admin+SYSTEM-only directory under %WINDIR%\Temp
+            // so standard users cannot squat or DoS the lock (unlike a Global\ named mutex) and
+            // --uninstall --purge-data on C:\ProgramData\Sandvisor never collides with the lock.
+            using FileStream? instanceLock = TryAcquireAdminInstanceLock(
+                waitTimeout: options.IsUninstallWorker ? TimeSpan.FromSeconds(5) : TimeSpan.Zero);
+            if (instanceLock is null)
+            {
+                SetupDiagnosticLog.Warning("Another Sandvisor Setup instance is already running.");
+                TryAttachParentConsole();
+                Console.Error.WriteLine("Another Sandvisor installer or update is already in progress.");
+                return 4;
             }
 
             try
@@ -161,6 +179,21 @@ public static class Program
                 return 0;
             }
 
+            if (options.Update && !InstallerEngine.IsStrictUpgradeOverInstalled(existing))
+            {
+                SetupDiagnosticLog.Error(
+                    $"Refusing silent --update downgrade from '{existing.InstalledVersion}' to '{InstallerEngine.CurrentVersion}'.");
+                Console.Error.WriteLine(
+                    $"Refusing update: installer version {InstallerEngine.CurrentVersion} is not newer than installed version {existing.InstalledVersion}.");
+                return 5;
+            }
+
+            if (options.Update && options.WaitForPid > 0)
+            {
+                InstallerEngine.WaitForSandvisorAppExitAsync(options.WaitForPid, TimeSpan.FromSeconds(15))
+                    .GetAwaiter().GetResult();
+            }
+
             PrerequisiteReport prerequisites = PrerequisiteChecker.Evaluate(targetDir);
             if (!prerequisites.CanInstall)
             {
@@ -184,14 +217,35 @@ public static class Program
                 return 3;
             }
 
+            bool installContextMenu = options.Update
+                ? InstallerEngine.ReadPersistedContextMenuPreference()
+                : true;
+            bool createDesktopShortcut = options.Update
+                ? ShortcutHelper.DoesDesktopShortcutExist()
+                : true;
+
             var installRequest = new InstallRequest(
                 InstallDirectory: targetDir,
                 InstallService: true,
-                InstallContextMenu: true,
+                InstallContextMenu: installContextMenu,
                 CreateShortcuts: true,
-                PayloadDirectory: options.PayloadDirectory);
+                PayloadDirectory: options.PayloadDirectory,
+                CreateDesktopShortcut: createDesktopShortcut);
 
             engine.InstallAsync(installRequest, progress).GetAwaiter().GetResult();
+
+            if (options.Update && !options.NoLaunch)
+            {
+                if (options.RelaunchUi)
+                {
+                    InstallerEngine.LaunchInstalledApp(targetDir, arguments: null);
+                }
+                else if (options.RelaunchTray)
+                {
+                    InstallerEngine.LaunchInstalledApp(targetDir, arguments: "--tray");
+                }
+            }
+
             Console.WriteLine($"Sandvisor installed successfully to '{targetDir}'.");
             return 0;
         }
@@ -211,6 +265,57 @@ public static class Program
             SetupDiagnosticLog.Error("Silent setup failed.", ex);
             Console.Error.WriteLine($"Sandvisor Setup failed: {ex.Message}");
             return 1;
+        }
+    }
+
+    private static FileStream? TryAcquireAdminInstanceLock(TimeSpan waitTimeout)
+    {
+        string lockRoot = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            "Temp",
+            SingleInstanceLockDirName);
+
+        try
+        {
+            _ = DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
+                lockRoot,
+                quarantineUntrustedExisting: true,
+                takeOwnershipIfExistingRealDirectory: false);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            SetupDiagnosticLog.Warning($"Failed to harden Setup lock directory '{lockRoot}'.", ex);
+            return null;
+        }
+
+        string lockFilePath = Path.Combine(lockRoot, SingleInstanceLockFileName);
+        DateTime deadlineUtc = DateTime.UtcNow + waitTimeout;
+
+        while (true)
+        {
+            try
+            {
+                if (File.Exists(lockFilePath) && (File.GetAttributes(lockFilePath) & FileAttributes.ReparsePoint) != 0)
+                {
+                    File.Delete(lockFilePath);
+                }
+
+                return new FileStream(
+                    lockFilePath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None,
+                    bufferSize: 1,
+                    FileOptions.DeleteOnClose);
+            }
+            catch (IOException) when (DateTime.UtcNow < deadlineUtc)
+            {
+                Thread.Sleep(150);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
         }
     }
 

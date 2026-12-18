@@ -113,5 +113,11 @@
   "Step.RemovingRegistry": "正在清理注册表与 PATH...",
   "Step.RemovingFiles": "正在移除程序文件...",
   "Step.RemovingData": "正在删除沙盒数据与基础镜像...",
-  "Step.Completed": "完成"
+  "Step.Completed": "完成",
+  "Update.Title": "正在更新 Sandvisor",
+  "Update.FailedTitle": "更新失败",
+  "Update.WaitingForExit": "正在等待 Sandvisor 退出...",
+  "Update.DowngradeBlocked": "不允许从 v{1} 降级至 v{0}。",
+  "Update.ViewLog": "查看日志",
+  "Update.RelaunchPrevious": "重新打开 Sandvisor"
 }

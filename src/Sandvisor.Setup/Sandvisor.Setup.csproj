@@ -9,6 +9,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\sandvisor.ico</ApplicationIcon>
     <RootNamespace>Sandvisor.Setup</RootNamespace>
+    <AssemblyTitle>Sandvisor Installer</AssemblyTitle>
     <Description>Sandvisor Installer</Description>
   </PropertyGroup>
 
@@ -18,6 +19,8 @@
     <PackageReference Include="Avalonia.Desktop" />
     <PackageReference Include="Avalonia.Fonts.Inter" />
     <PackageReference Include="CommunityToolkit.Mvvm" />
+    <!-- Enforce LOAD_LIBRARY_SEARCH_SYSTEM32 on static PE imports (e.g. bcrypt.dll) before Main() executes. -->
+    <LinkerArg Include="/DEPENDENTLOADFLAG:0x800" />
   </ItemGroup>
 
   <ItemGroup>

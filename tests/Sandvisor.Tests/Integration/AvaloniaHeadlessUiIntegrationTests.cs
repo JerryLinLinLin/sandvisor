@@ -12671,7 +12671,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(searchHeader.IsEffectivelyVisible);
             Assert.False(emptyState.IsEffectivelyVisible);
             Assert.False(viewModel.Settings.HasSearchQuery);
-            Assert.Equal(26, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(30, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -12764,7 +12764,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(viewModel.Settings.Search.ShowSectionAbout);
             Assert.True(viewModel.Settings.Search.IsAboutFirstVisible);
 
-            // Non-matching query displays empty state and ClearSearch restores all 26 rows.
+            // Non-matching query displays empty state and ClearSearch restores all 30 rows.
             viewModel.Settings.SearchQuery = "nonexistent-setting-xyz";
             PumpUi(window);
             Assert.True(viewModel.Settings.Search.HasNoMatches);
@@ -12774,7 +12774,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
             Assert.False(viewModel.Settings.HasSearchQuery);
             Assert.False(emptyState.IsEffectivelyVisible);
-            Assert.Equal(26, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(30, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
 
             // Ctrl+F focuses the search input cleanly.

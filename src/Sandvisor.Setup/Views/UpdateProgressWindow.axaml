@@ -1,0 +1,117 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="clr-namespace:Sandvisor.Setup.ViewModels"
+        x:Class="Sandvisor.Setup.Views.UpdateProgressWindow"
+        x:DataType="vm:UpdateProgressViewModel"
+        Title="{Binding TitleText}"
+        Icon="avares://Sandvisor.Setup/Assets/sandvisor.ico"
+        Width="440"
+        SizeToContent="Height"
+        MinHeight="170"
+        CanResize="False"
+        WindowStartupLocation="CenterScreen"
+        WindowDecorations="BorderOnly"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaTitleBarHeightHint="40"
+        Background="{DynamicResource SurfaceBackground}">
+
+  <Border Padding="22,20,22,20"
+          Background="{DynamicResource SurfaceBackground}"
+          PointerPressed="OnCardPointerPressed">
+    <StackPanel Spacing="14">
+      <!-- Header: Brand Logo + Title + Version Transition + Percent -->
+      <Grid ColumnDefinitions="Auto,*,Auto">
+        <!-- Brand Mark (Split Cube, matches Sandvisor BrandLogo) -->
+        <Border Grid.Column="0"
+                Width="30"
+                Height="30"
+                CornerRadius="7.5"
+                Background="{DynamicResource AccentPrimary}"
+                Margin="0,0,12,0"
+                VerticalAlignment="Center">
+          <Viewbox Width="30" Height="30">
+            <Canvas Width="48" Height="48">
+              <Path Data="M24,10 L36.5,17.2 L36.5,23 L24,30.2 L11.5,23 L11.5,17.2 Z" Fill="#FFFFFF" />
+              <Path Data="M11.5,27.2 L22.2,33.4 L22.2,38.2 L11.5,32 Z" Fill="#B8FFFFFF" />
+              <Path Data="M36.5,27.2 L25.8,33.4 L25.8,38.2 L36.5,32 Z" Fill="#7AFFFFFF" />
+            </Canvas>
+          </Viewbox>
+        </Border>
+
+        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+          <TextBlock Text="{Binding TitleText}"
+                     FontSize="14.5"
+                     FontWeight="SemiBold"
+                     Foreground="{DynamicResource TextPrimary}" />
+          <TextBlock Text="{Binding VersionTransitionText}"
+                     FontFamily="{DynamicResource MonoFontFamily}"
+                     FontSize="12"
+                     Foreground="{DynamicResource TextMuted}" />
+        </StackPanel>
+
+        <TextBlock Grid.Column="2"
+                   Text="{Binding ProgressPercentText}"
+                   IsVisible="{Binding IsRunning}"
+                   FontFamily="{DynamicResource MonoFontFamily}"
+                   FontSize="12.5"
+                   FontWeight="SemiBold"
+                   Foreground="{DynamicResource AccentText}"
+                   VerticalAlignment="Center" />
+      </Grid>
+
+      <!-- Active Progress View -->
+      <StackPanel Spacing="10" IsVisible="{Binding IsRunning}">
+        <ProgressBar Minimum="0"
+                     Maximum="100"
+                     Value="{Binding ProgressPercent}"
+                     Height="5"
+                     MinHeight="5"
+                     CornerRadius="2.5"
+                     Background="{DynamicResource ProgressTrack}"
+                     Foreground="{DynamicResource AccentPrimary}" />
+
+        <TextBlock Text="{Binding StatusText}"
+                   FontSize="12.5"
+                   Foreground="{DynamicResource TextSecondary}"
+                   TextTrimming="CharacterEllipsis" />
+      </StackPanel>
+
+      <!-- Failure / Rollback View -->
+      <StackPanel Spacing="10" IsVisible="{Binding HasError}">
+        <Border Background="{DynamicResource DangerSoft}"
+                BorderBrush="{DynamicResource StatusError}"
+                BorderThickness="1"
+                CornerRadius="7"
+                Padding="11,9">
+          <StackPanel Spacing="4">
+            <TextBlock Text="{Binding ErrorDetail}"
+                       FontSize="12.5"
+                       LineHeight="18"
+                       Foreground="{DynamicResource TextPrimary}"
+                       TextWrapping="Wrap" />
+            <TextBlock Text="{Binding RollbackNote}"
+                       IsVisible="{Binding RollbackNote, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                       FontSize="12"
+                       Foreground="{DynamicResource TextSecondary}"
+                       TextWrapping="Wrap" />
+          </StackPanel>
+        </Border>
+
+        <StackPanel Orientation="Horizontal"
+                    HorizontalAlignment="Right"
+                    Spacing="8">
+          <Button Classes="InlineLink"
+                  Command="{Binding OpenDiagnosticLogCommand}"
+                  Content="{Binding Loc.UpdateViewLog}" />
+          <Button Classes="Secondary"
+                  IsVisible="{Binding CanRelaunchPrevious}"
+                  Command="{Binding RelaunchPreviousCommand}"
+                  Content="{Binding Loc.UpdateRelaunchPrevious}" />
+          <Button Classes="Primary"
+                  Command="{Binding CloseWindowCommand}"
+                  Content="{Binding Loc.ActionClose}" />
+        </StackPanel>
+      </StackPanel>
+    </StackPanel>
+  </Border>
+</Window>

@@ -689,6 +689,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public void UpdateServiceConnection(bool connected)
     {
         IsServiceConnected = connected;
+        OnPropertyChanged(nameof(CanClickSettingsDownloadButton));
     }
 
     public void ToggleLightDarkTheme()
@@ -737,7 +738,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(DefaultCustomNetworkButtonTooltip));
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonTooltip));
-
+        RefreshUpdateLocalizedText();
         ApplySearchFilter();
     }
 
@@ -1481,7 +1482,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     private void ApplySearchFilter()
     {
-        Search.Apply(SearchQuery, ContextMenuSubtitle, DataRootPath, AppVersionDisplay);
+        Search.Apply(SearchQuery, ContextMenuSubtitle, DataRootPath, AppVersionDisplay, SettingsUpdatePrimaryTitle);
     }
 
     internal static AppThemeMode ParseThemeMode(string? value)

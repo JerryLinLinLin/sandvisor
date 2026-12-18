@@ -14,6 +14,7 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Versioning;
 using Sandvisor.Setup.Interop;
 
 namespace Sandvisor.Setup.Engine;
@@ -56,7 +57,8 @@ internal sealed record InstallRequest(
     bool InstallService,
     bool InstallContextMenu,
     bool CreateShortcuts,
-    string? PayloadDirectory);
+    string? PayloadDirectory,
+    bool CreateDesktopShortcut = true);
 
 internal sealed record UninstallRequest(
     string InstallDirectory,
@@ -75,93 +77,6 @@ internal sealed class InstallerRollbackException : Exception
 
 internal sealed class InstallerEngine
 {
-    private readonly record struct SemanticVersion(Version NumericVersion, string[] PrereleaseIdentifiers)
-    {
-        public int CompareTo(SemanticVersion other)
-        {
-            int numericComparison = NumericVersion.CompareTo(other.NumericVersion);
-            if (numericComparison != 0)
-            {
-                return numericComparison;
-            }
-
-            bool leftHasPrerelease = PrereleaseIdentifiers.Length > 0;
-            bool rightHasPrerelease = other.PrereleaseIdentifiers.Length > 0;
-            if (!leftHasPrerelease && !rightHasPrerelease)
-            {
-                return 0;
-            }
-
-            if (!leftHasPrerelease)
-            {
-                return 1;
-            }
-
-            if (!rightHasPrerelease)
-            {
-                return -1;
-            }
-
-            int sharedLength = Math.Min(PrereleaseIdentifiers.Length, other.PrereleaseIdentifiers.Length);
-            for (int i = 0; i < sharedLength; i++)
-            {
-                int identifierComparison = ComparePrereleaseIdentifier(
-                    PrereleaseIdentifiers[i],
-                    other.PrereleaseIdentifiers[i]);
-                if (identifierComparison != 0)
-                {
-                    return identifierComparison;
-                }
-            }
-
-            return PrereleaseIdentifiers.Length.CompareTo(other.PrereleaseIdentifiers.Length);
-        }
-
-        private static int ComparePrereleaseIdentifier(string left, string right)
-        {
-            bool leftIsNumeric = IsAsciiDigits(left);
-            bool rightIsNumeric = IsAsciiDigits(right);
-
-            if (leftIsNumeric && rightIsNumeric)
-            {
-                ReadOnlySpan<char> leftTrimmed = left.AsSpan().TrimStart('0');
-                ReadOnlySpan<char> rightTrimmed = right.AsSpan().TrimStart('0');
-                int lengthComparison = leftTrimmed.Length.CompareTo(rightTrimmed.Length);
-                if (lengthComparison != 0)
-                {
-                    return lengthComparison;
-                }
-
-                return leftTrimmed.CompareTo(rightTrimmed, StringComparison.Ordinal);
-            }
-
-            if (leftIsNumeric != rightIsNumeric)
-            {
-                return leftIsNumeric ? -1 : 1;
-            }
-
-            return string.Compare(left, right, StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static bool IsAsciiDigits(string value)
-        {
-            if (value.Length == 0)
-            {
-                return false;
-            }
-
-            for (int i = 0; i < value.Length; i++)
-            {
-                if (!char.IsAsciiDigit(value[i]))
-                {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-    }
-
     private sealed class ProcessWaitHandle : WaitHandle
     {
         public ProcessWaitHandle(nint existingProcessHandle)
@@ -248,8 +163,8 @@ internal sealed class InstallerEngine
 
     public static bool TryCompareVersions(string? left, string? right, out int comparison)
     {
-        if (TryParseSemanticVersion(left, out SemanticVersion leftParsed)
-            && TryParseSemanticVersion(right, out SemanticVersion rightParsed))
+        if (SemVer2.TryParseLenient(left, out SemVer2 leftParsed)
+            && SemVer2.TryParseLenient(right, out SemVer2 rightParsed))
         {
             comparison = leftParsed.CompareTo(rightParsed);
             return true;
@@ -269,63 +184,6 @@ internal sealed class InstallerEngine
         return StringComparer.OrdinalIgnoreCase.Compare(
             left?.Trim() ?? string.Empty,
             right?.Trim() ?? string.Empty);
-    }
-
-    private static bool TryParseSemanticVersion(string? rawVersion, out SemanticVersion semanticVersion)
-    {
-        semanticVersion = default;
-        if (string.IsNullOrWhiteSpace(rawVersion))
-        {
-            return false;
-        }
-
-        string candidate = rawVersion.Trim();
-        if (candidate.StartsWith('v') || candidate.StartsWith('V'))
-        {
-            candidate = candidate[1..];
-        }
-
-        int buildMetadataIndex = candidate.IndexOf('+');
-        if (buildMetadataIndex >= 0)
-        {
-            candidate = candidate[..buildMetadataIndex];
-        }
-
-        string numericPart = candidate;
-        string[] prereleaseIdentifiers = [];
-        int prereleaseIndex = candidate.IndexOf('-');
-        if (prereleaseIndex >= 0)
-        {
-            numericPart = candidate[..prereleaseIndex];
-            string prereleasePart = candidate[(prereleaseIndex + 1)..];
-            if (string.IsNullOrEmpty(prereleasePart))
-            {
-                return false;
-            }
-
-            prereleaseIdentifiers = prereleasePart.Split('.');
-            for (int i = 0; i < prereleaseIdentifiers.Length; i++)
-            {
-                if (string.IsNullOrEmpty(prereleaseIdentifiers[i]))
-                {
-                    return false;
-                }
-            }
-        }
-
-        if (!Version.TryParse(numericPart, out Version? parsed))
-        {
-            return false;
-        }
-
-        var normalized = new Version(
-            Math.Max(0, parsed.Major),
-            Math.Max(0, parsed.Minor),
-            Math.Max(0, parsed.Build),
-            Math.Max(0, parsed.Revision));
-
-        semanticVersion = new SemanticVersion(normalized, prereleaseIdentifiers);
-        return true;
     }
 
     public static InstalledVersionInfo DetectExistingInstallation()
@@ -680,7 +538,10 @@ internal sealed class InstallerEngine
             if (request.CreateShortcuts)
             {
                 Report(progress, 94, SetupStep.CreatingShortcuts);
-                ShortcutHelper.CreateShortcuts(installDir);
+                ShortcutHelper.CreateShortcuts(
+                    installDir,
+                    createStartMenu: true,
+                    createDesktop: request.CreateDesktopShortcut);
             }
 
             if (request.InstallContextMenu)
@@ -778,6 +639,15 @@ internal sealed class InstallerEngine
             Report(progress, 82, SetupStep.RemovingFiles);
             ReleaseShellExtensionLocks(installDir, previousInstallDir: null);
             await DeleteDirectoryWithRetryAsync(installDir, allowRebootFallback: true, cancellationToken).ConfigureAwait(false);
+            if (Directory.Exists(SandvisorConstants.DefaultUpdatesStagingRoot)
+                && !DirectoryAclHelper.IsDirectoryReparsePoint(SandvisorConstants.DefaultUpdatesStagingRoot)
+                && DirectoryAclHelper.IsOwnedByAdminOrSystem(SandvisorConstants.DefaultUpdatesStagingRoot))
+            {
+                await DeleteDirectoryWithRetryAsync(
+                    SandvisorConstants.DefaultUpdatesStagingRoot,
+                    allowRebootFallback: true,
+                    cancellationToken).ConfigureAwait(false);
+            }
 
             if (request.PurgeData && Directory.Exists(DefaultDataRoot))
             {
@@ -800,7 +670,7 @@ internal sealed class InstallerEngine
         }
     }
 
-    public static void LaunchInstalledApp(string installDir)
+    public static void LaunchInstalledApp(string installDir, string? arguments = null)
     {
         string appExe = Path.Combine(installDir, "Sandvisor.App.exe");
         if (!File.Exists(appExe))
@@ -808,10 +678,10 @@ internal sealed class InstallerEngine
             return;
         }
 
-        LaunchDeElevated(appExe, installDir);
+        LaunchDeElevated(appExe, installDir, arguments);
     }
 
-    public static void LaunchDeElevated(string exePath, string? workingDirectory = null)
+    public static void LaunchDeElevated(string exePath, string? workingDirectory = null, string? arguments = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(exePath);
 
@@ -821,7 +691,7 @@ internal sealed class InstallerEngine
 
         if (TryLaunchDeElevatedProcess(
                 exePath,
-                arguments: null,
+                arguments: arguments,
                 resolvedWorkingDir,
                 hideWindow: false,
                 out ProcessWaitHandle? launchedProcess,
@@ -834,6 +704,92 @@ internal sealed class InstallerEngine
         // Security invariant: never fall back to launching the desktop UI elevated as Administrator.
         SetupDiagnosticLog.Warning(
             $"Skipping launch of '{exePath}' because de-elevation via the interactive desktop shell token failed ({failureReason}). Refusing to launch elevated as Administrator.");
+    }
+
+    public static async Task WaitForSandvisorAppExitAsync(
+        int pid,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+    {
+        if (pid <= 0 || pid == Environment.ProcessId)
+        {
+            return;
+        }
+
+        try
+        {
+            using Process process = Process.GetProcessById(pid);
+            if (!string.Equals(process.ProcessName, "Sandvisor.App", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(timeout);
+            try
+            {
+                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception)
+        {
+            // Process already exited or inaccessible.
+        }
+    }
+
+    public static bool ReadPersistedContextMenuPreference()
+    {
+        IReadOnlyList<string> dataRoots = ResolveEffectiveDataRoots();
+        for (int i = 0; i < dataRoots.Count; i++)
+        {
+            string dataRoot = dataRoots[i];
+            if (string.IsNullOrWhiteSpace(dataRoot) || DirectoryAclHelper.IsDirectoryReparsePoint(dataRoot))
+            {
+                continue;
+            }
+
+            string stateFile = Path.Combine(dataRoot, SandvisorConfigStore.StateFileName);
+            if (!File.Exists(stateFile) || (File.GetAttributes(stateFile) & FileAttributes.ReparsePoint) != 0)
+            {
+                continue;
+            }
+
+            try
+            {
+                using var stream = new FileStream(
+                    stateFile,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                using JsonDocument doc = JsonDocument.Parse(stream);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object
+                    && TryGetPropertyIgnoreCase(doc.RootElement, "settings", out JsonElement settingsEl)
+                    && settingsEl.ValueKind == JsonValueKind.Object
+                    && TryGetPropertyIgnoreCase(settingsEl, "modernContextMenuInstalled", out JsonElement menuEl)
+                    && menuEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    return menuEl.GetBoolean();
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+            }
+        }
+
+        return true;
+    }
+
+    public static bool IsStrictUpgradeOverInstalled(InstalledVersionInfo existing)
+    {
+        if (!existing.IsInstalled || string.IsNullOrWhiteSpace(existing.InstalledVersion))
+        {
+            return true;
+        }
+
+        return CompareVersions(CurrentVersion, existing.InstalledVersion) > 0;
     }
 
     internal static IReadOnlyList<string> ResolveEffectiveDataRoots()
@@ -1444,7 +1400,10 @@ internal sealed class InstallerEngine
                 {
                     if (!targets[i].HasExited)
                     {
-                        targets[i].Kill(entireProcessTree: true);
+                        // Never kill entireProcessTree: Sandvisor-Setup.exe launched via ShellExecuteEx("runas")
+                        // may inherit Sandvisor.App.exe as its parent process, and all Sandvisor.App workers
+                        // (--tray, --ui, --rail-worker) are already enumerated individually by name.
+                        targets[i].Kill(entireProcessTree: false);
                         _ = targets[i].WaitForExit(3000);
                     }
                 }
@@ -1946,10 +1905,17 @@ internal sealed class InstallerEngine
         bool allowRebootFallback,
         CancellationToken cancellationToken)
     {
-        if (!Directory.Exists(path))
+        if (!Directory.Exists(path) || DirectoryAclHelper.IsDirectoryReparsePoint(path))
         {
             return;
         }
+
+        var safeEnumOptions = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = true,
+        };
 
         for (int attempt = 0; attempt < 6; attempt++)
         {
@@ -1976,11 +1942,16 @@ internal sealed class InstallerEngine
             return;
         }
 
-        // Best-effort per-file cleanup + schedule stubborn locked files and subdirectories for deletion on reboot
-        foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+        // Best-effort per-file cleanup (strictly skipping reparse points/junctions) + schedule stubborn locked entries for reboot
+        foreach (string file in Directory.EnumerateFiles(path, "*", safeEnumOptions))
         {
             try
             {
+                if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
+                {
+                    continue;
+                }
+
                 File.SetAttributes(file, FileAttributes.Normal);
                 File.Delete(file);
             }
@@ -2008,17 +1979,29 @@ internal sealed class InstallerEngine
 
     private static void ClearReadOnlyAttributes(string directory)
     {
-        foreach (string file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+        var safeEnumOptions = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = true,
+        };
+
+        foreach (string file in Directory.EnumerateFiles(directory, "*", safeEnumOptions))
         {
             try
             {
                 FileAttributes attrs = File.GetAttributes(file);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    continue;
+                }
+
                 if ((attrs & FileAttributes.ReadOnly) != 0)
                 {
                     File.SetAttributes(file, attrs & ~FileAttributes.ReadOnly);
                 }
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // Ignore transient file access issues during cleanup.
             }
@@ -2101,26 +2084,42 @@ internal sealed class InstallerEngine
     {
         try
         {
-            if (Directory.Exists(path))
+            if (Directory.Exists(path) && !DirectoryAclHelper.IsDirectoryReparsePoint(path))
             {
                 Directory.Delete(path, recursive: true);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Schedule locked rollback remnants (e.g., self-mapped DLL during in-place Repair) for reboot cleanup.
+            // Schedule locked rollback remnants (e.g., self-mapped DLL during in-place Repair) for reboot cleanup,
+            // strictly refusing to traverse NTFS junctions or symbolic links.
+            var safeEnumOptions = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                AttributesToSkip = FileAttributes.ReparsePoint,
+                IgnoreInaccessible = true,
+            };
+
             try
             {
-                foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+                foreach (string file in Directory.EnumerateFiles(path, "*", safeEnumOptions))
                 {
                     try
                     {
+                        if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
+                        {
+                            continue;
+                        }
+
                         File.SetAttributes(file, FileAttributes.Normal);
                         File.Delete(file);
                     }
                     catch (Exception fileEx) when (fileEx is IOException or UnauthorizedAccessException)
                     {
-                        _ = Kernel32.MoveFileExW(file, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+                        if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0)
+                        {
+                            _ = Kernel32.MoveFileExW(file, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+                        }
                     }
                 }
 
@@ -2136,7 +2135,10 @@ internal sealed class InstallerEngine
                 }
                 catch (Exception dirEx) when (dirEx is IOException or UnauthorizedAccessException)
                 {
-                    _ = Kernel32.MoveFileExW(path, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+                    if (!DirectoryAclHelper.IsDirectoryReparsePoint(path))
+                    {
+                        _ = Kernel32.MoveFileExW(path, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+                    }
                 }
             }
             catch (Exception cleanupEx) when (cleanupEx is IOException or UnauthorizedAccessException)
@@ -2148,7 +2150,19 @@ internal sealed class InstallerEngine
 
     private static void DeleteOrScheduleSubdirectoriesForReboot(string rootPath)
     {
-        var subdirectories = new List<string>(Directory.EnumerateDirectories(rootPath, "*", SearchOption.AllDirectories));
+        if (DirectoryAclHelper.IsDirectoryReparsePoint(rootPath))
+        {
+            return;
+        }
+
+        var safeEnumOptions = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = true,
+        };
+
+        var subdirectories = new List<string>(Directory.EnumerateDirectories(rootPath, "*", safeEnumOptions));
         subdirectories.Sort(static (left, right) => right.Length.CompareTo(left.Length));
 
         for (int i = 0; i < subdirectories.Count; i++)
@@ -2156,6 +2170,11 @@ internal sealed class InstallerEngine
             string dir = subdirectories[i];
             try
             {
+                if (DirectoryAclHelper.IsDirectoryReparsePoint(dir))
+                {
+                    continue;
+                }
+
                 Directory.Delete(dir, recursive: false);
             }
             catch (DirectoryNotFoundException)
@@ -2164,7 +2183,10 @@ internal sealed class InstallerEngine
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                _ = Kernel32.MoveFileExW(dir, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+                if (!DirectoryAclHelper.IsDirectoryReparsePoint(dir))
+                {
+                    _ = Kernel32.MoveFileExW(dir, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+                }
             }
         }
     }

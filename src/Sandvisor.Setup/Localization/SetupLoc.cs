@@ -155,6 +155,10 @@ public sealed partial class SetupLoc : ObservableObject
 
     public string RollbackPartialNote => Get("Error.RollbackPartialNote");
 
+    public string UpdateViewLog => Get("Update.ViewLog");
+
+    public string UpdateRelaunchPrevious => Get("Update.RelaunchPrevious");
+
     public void SetLanguage(string? languageCode)
     {
         string resolved = ResolveEffectiveLanguage(languageCode);

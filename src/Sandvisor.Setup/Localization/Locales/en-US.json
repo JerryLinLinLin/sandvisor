@@ -113,5 +113,11 @@
   "Step.RemovingRegistry": "Cleaning up system registration...",
   "Step.RemovingFiles": "Removing program files...",
   "Step.RemovingData": "Removing sandbox data and base images...",
-  "Step.Completed": "Done"
+  "Step.Completed": "Done",
+  "Update.Title": "Updating Sandvisor",
+  "Update.FailedTitle": "Update failed",
+  "Update.WaitingForExit": "Waiting for Sandvisor to close...",
+  "Update.DowngradeBlocked": "Cannot downgrade from v{1} to v{0}.",
+  "Update.ViewLog": "View log",
+  "Update.RelaunchPrevious": "Reopen Sandvisor"
 }

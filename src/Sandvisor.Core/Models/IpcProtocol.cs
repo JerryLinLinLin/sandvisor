@@ -24,6 +24,8 @@ public static class SandvisorConstants
     public static readonly Guid Plan9ServiceId = new("0000C351-FACB-11E6-BD58-64006A7986D3");
 
     public const string DefaultDataRoot = @"C:\ProgramData\Sandvisor";
+    public const string DefaultUpdatesStagingRoot = @"C:\ProgramData\SandvisorUpdates";
+    public const string ServiceVersionFileName = "service-version.txt";
     public const string InstallOwnerSidFileName = "install-owner.sid";
     public const string DefaultGuestUsername = "admin";
     public const string WinFspDownloadUrl = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi";
@@ -87,6 +89,7 @@ public static class IpcCommandNames
     public const string DumpProcessMemory = "DumpProcessMemory";
     public const string GrantAdminSession = "GrantAdminSession";
     public const string RevokeAdminSession = "RevokeAdminSession";
+    public const string StageVerifiedUpdatePackage = "StageVerifiedUpdatePackage";
 }
 
 public static class IpcErrorCodes
@@ -143,7 +146,8 @@ public sealed record IpcRequest(
     ExtractArtifactsRequest? ExtractArtifacts = null,
     DumpProcessMemoryRequest? DumpProcessMemory = null,
     TelemetryPageQueryRequest? TelemetryPageQuery = null,
-    int? TargetProcessId = null);
+    int? TargetProcessId = null,
+    StageUpdatePackageRequest? StageUpdatePackage = null);
 
 public sealed record LaunchSandboxRequest(
     string? TargetPath,
@@ -206,7 +210,10 @@ public sealed record IpcResponse(
     TelemetryPageResponse? TelemetryPage = null,
     string? ErrorCode = null,
     bool HasAdminAccess = false,
-    bool HasOtherUsersResources = false);
+    bool HasOtherUsersResources = false,
+    bool HasOtherUsersRunningSandboxes = false,
+    bool HasActiveTemplateMaintenance = false,
+    string? StagedUpdateInstallerPath = null);
 
 public sealed record BuildProgressInfo(
     string OperationId,
@@ -314,4 +321,5 @@ public sealed record GuestControlResponse(
 [JsonSerializable(typeof(GuestControlResponse))]
 [JsonSerializable(typeof(HostVpnAdapterInfo))]
 [JsonSerializable(typeof(IReadOnlyList<HostVpnAdapterInfo>))]
+[JsonSerializable(typeof(StageUpdatePackageRequest))]
 public sealed partial class SandvisorIpcJsonContext : JsonSerializerContext;
