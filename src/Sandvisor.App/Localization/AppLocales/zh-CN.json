@@ -440,6 +440,8 @@
   "Settings.ExportDiagnosticsButton": "打包诊断日志",
   "Settings.ExportDiagnosticsTitle": "诊断日志已导出",
   "Settings.ExportDiagnosticsSuccessFormat": "已保存至 {0}",
+  "Settings.ExportDiagnosticsOfflineTitle": "已导出客户端诊断日志",
+  "Settings.ExportDiagnosticsOfflineSuccessFormat": "后台服务日志暂不可用，已将客户端诊断包保存至 {0}",
   "Settings.SectionAbout": "关于",
   "Settings.AboutDescription": "硬件虚拟化 Windows 桌面沙盒",
   "Nav.Inspector": "行为监视",

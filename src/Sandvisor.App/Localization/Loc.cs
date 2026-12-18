@@ -519,6 +519,7 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SettingsDiagnosticsBundleSub => GetApp("Settings.DiagnosticsBundleSub");
     public string SettingsExportDiagnosticsButton => GetApp("Settings.ExportDiagnosticsButton");
     public string SettingsExportDiagnosticsTitle => GetApp("Settings.ExportDiagnosticsTitle");
+    public string SettingsExportDiagnosticsOfflineTitle => GetApp("Settings.ExportDiagnosticsOfflineTitle");
     public string SettingsSectionAbout => GetApp("Settings.SectionAbout");
     public string SettingsAboutDescription => GetApp("Settings.AboutDescription");
 

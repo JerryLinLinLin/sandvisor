@@ -219,6 +219,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
     private GCHandle _selfHandle;
     private bool _dispatcherStarted;
     private bool _mountedViaMountMgrDirectory;
+    private long _lastUnexpectedErrorLogTimestamp;
     private int _disposed;
 
     public Plan9WinFspHost(
@@ -2355,8 +2356,19 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         };
     }
 
-    private static int MapExceptionToNtStatus(Exception exception)
+    private static int MapExceptionToNtStatus(Exception exception, Plan9WinFspHost? host = null)
     {
+        if (host is not null
+            && exception is not P9Exception
+            && exception is not OperationCanceledException
+            && exception is not ObjectDisposedException
+            && exception is not UnauthorizedAccessException
+            && exception is not ArgumentException
+            && exception is not NotSupportedException)
+        {
+            host.LogUnexpectedTransportErrorThrottled(exception);
+        }
+
         return exception switch
         {
             P9Exception p9 => MapP9ErrnoToNtStatus(p9.ErrorCode),
@@ -2366,6 +2378,26 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
             NotSupportedException => WinFspNative.StatusNotImplemented,
             _ => WinFspNative.StatusIoDeviceError,
         };
+    }
+
+    private void LogUnexpectedTransportErrorThrottled(Exception exception)
+    {
+        if (_logger is null || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        long previous = Interlocked.Read(ref _lastUnexpectedErrorLogTimestamp);
+        if (previous != 0 && System.Diagnostics.Stopwatch.GetElapsedTime(previous, now) < TimeSpan.FromSeconds(10))
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _lastUnexpectedErrorLogTimestamp, now, previous) == previous)
+        {
+            Plan9WinFspHostLog.TransportOperationError(_logger, ShareAccessName, MountPoint, exception);
+        }
     }
 
     private static unsafe Plan9WinFspHost? GetHostFromFileSystem(nint fileSystemPtr)
@@ -2815,7 +2847,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
     }
 
@@ -2857,7 +2889,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
     }
 
@@ -2902,7 +2934,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
     }
 
@@ -2940,7 +2972,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
     }
 
@@ -2976,7 +3008,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
     }
 
@@ -3108,7 +3140,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
         finally
         {
@@ -3180,7 +3212,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
         finally
         {
@@ -3209,7 +3241,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                return MapExceptionToNtStatus(ex);
+                return MapExceptionToNtStatus(ex, host);
             }
         }
 
@@ -3233,7 +3265,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
     }
 
@@ -3261,7 +3293,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
     }
 
@@ -3304,7 +3336,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
     }
 
@@ -3337,7 +3369,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
     }
 
@@ -3359,7 +3391,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
     }
 
@@ -3388,7 +3420,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
     }
 
@@ -3418,7 +3450,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
     }
 
@@ -3483,7 +3515,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
     }
 
@@ -3535,7 +3567,7 @@ public sealed class Plan9WinFspHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return MapExceptionToNtStatus(ex);
+            return MapExceptionToNtStatus(ex, host);
         }
     }
 }
@@ -3671,6 +3703,43 @@ public sealed class Plan9MountManager : IAsyncDisposable
         }
     }
 
+    public string BuildDiagnosticSummary()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return "Disposed";
+        }
+
+        if (!_mountLock.Wait(250))
+        {
+            return string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"ActiveMounts={ActiveMountCount} (lock busy)");
+        }
+
+        try
+        {
+            if (_mountsByShareName.Count == 0)
+            {
+                return "ActiveMounts=0";
+            }
+
+            var sb = new StringBuilder(256);
+            sb.Append(System.Globalization.CultureInfo.InvariantCulture, $"ActiveMounts={_mountsByShareName.Count}");
+            foreach (Plan9MountEntry entry in _mountsByShareName.Values)
+            {
+                sb.AppendLine();
+                sb.Append(System.Globalization.CultureInfo.InvariantCulture, $"  - share='{entry.ShareAccessName}' mount='{entry.MountPoint}' readOnly={entry.ReadOnly} port={entry.Plan9Port} openHandles={entry.Host.OpenHandleCount}");
+            }
+
+            return sb.ToString();
+        }
+        finally
+        {
+            _mountLock.Release();
+        }
+    }
+
     public async Task<IReadOnlyList<Plan9MountEntry>> GetActiveMountsAsync(
         CancellationToken cancellationToken = default)
     {
@@ -3775,6 +3844,16 @@ internal static partial class Plan9WinFspHostLog
         Level = LogLevel.Information,
         Message = "Unmounted Plan 9 share '{ShareAccessName}' from '{MountPoint}'.")]
     internal static partial void ShareUnmounted(ILogger logger, string shareAccessName, string mountPoint);
+
+    [LoggerMessage(
+        EventId = 1003,
+        Level = LogLevel.Warning,
+        Message = "Unexpected Plan 9 / WinFsp transport error on share '{ShareAccessName}' ('{MountPoint}').")]
+    internal static partial void TransportOperationError(
+        ILogger logger,
+        string shareAccessName,
+        string mountPoint,
+        Exception exception);
 }
 
 internal static partial class Plan9SecurityNative

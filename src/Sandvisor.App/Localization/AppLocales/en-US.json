@@ -440,6 +440,8 @@
   "Settings.ExportDiagnosticsButton": "Export diagnostics",
   "Settings.ExportDiagnosticsTitle": "Diagnostic bundle exported",
   "Settings.ExportDiagnosticsSuccessFormat": "Saved to {0}",
+  "Settings.ExportDiagnosticsOfflineTitle": "Client diagnostics exported",
+  "Settings.ExportDiagnosticsOfflineSuccessFormat": "Service logs unavailable; saved client diagnostics to {0}",
   "Settings.SectionAbout": "About",
   "Settings.AboutDescription": "Hardware-virtualized Windows desktop sandbox",
   "Nav.Inspector": "Inspector",

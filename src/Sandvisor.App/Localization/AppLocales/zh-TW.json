@@ -440,6 +440,8 @@
   "Settings.ExportDiagnosticsButton": "匯出診斷套件",
   "Settings.ExportDiagnosticsTitle": "診斷套件已匯出",
   "Settings.ExportDiagnosticsSuccessFormat": "已儲存至 {0}",
+  "Settings.ExportDiagnosticsOfflineTitle": "已匯出用戶端診斷套件",
+  "Settings.ExportDiagnosticsOfflineSuccessFormat": "背景服務日誌暫無法取得，已將用戶端診斷套件儲存至 {0}",
   "Settings.SectionAbout": "關於",
   "Settings.AboutDescription": "硬體虛擬化 Windows 桌面沙盒",
   "Nav.Inspector": "行為監視",

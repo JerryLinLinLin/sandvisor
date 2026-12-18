@@ -1395,6 +1395,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 $"Sandvisor-Diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
 
             AppDiagnostics.Info("DiagnosticsExport", $"Requesting diagnostic bundle export to '{targetPath}'.");
+            AppDiagnostics.Flush();
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(
                     Guid.NewGuid().ToString("N"),
@@ -1403,22 +1404,60 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
             if (!response.Success)
             {
-                if (string.Equals(response.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase))
+                bool elevationCancelled = string.Equals(
+                    response.ErrorCode,
+                    IpcErrorCodes.ElevationRequired,
+                    StringComparison.OrdinalIgnoreCase);
+                string fallbackReason = elevationCancelled
+                    ? "ElevationCancelled"
+                    : !_backend.IsServiceConnected
+                        ? "ServiceUnreachable"
+                        : $"ServiceExportFailed ({response.ErrorCode ?? "unknown"}: {response.ErrorMessage ?? "unavailable"})";
+
+                AppDiagnostics.Warning(
+                    "DiagnosticsExport",
+                    $"Full service diagnostic export unavailable ({fallbackReason}); creating offline client diagnostic bundle.");
+
+                string offlinePath = Path.Combine(
+                    desktopDir,
+                    $"Sandvisor-Diagnostics-Offline-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
+
+                try
                 {
-                    AppDiagnostics.Info("DiagnosticsExport", "Diagnostic export elevation prompt was cancelled.");
-                    _showToast(Loc.Instance.SettingsExportDiagnosticsTitle, Loc.Instance.CommonElevationCancelled);
-                    return;
+                    AppDiagnostics.Flush();
+                    string savedOfflinePath = await HostDiagnosticsSnapshot.CreateOfflineDiagnosticBundleAsync(
+                        offlinePath,
+                        reason: fallbackReason,
+                        callerAssembly: typeof(SettingsViewModel).Assembly,
+                        clientDebugLoggingEnabled: AppDiagnostics.IsDebugEnabled,
+                        warningSink: AppDiagnostics.Sink);
+                    AppDiagnostics.Info("DiagnosticsExport", $"Offline diagnostic bundle exported to '{savedOfflinePath}'.");
+                    _showToast(
+                        Loc.Instance.SettingsExportDiagnosticsOfflineTitle,
+                        Loc.FormatApp("Settings.ExportDiagnosticsOfflineSuccessFormat", savedOfflinePath));
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    AppDiagnostics.Error("DiagnosticsExport", $"Offline diagnostic bundle export also failed at '{offlinePath}'.", ex);
+                    if (elevationCancelled)
+                    {
+                        _showToast(Loc.Instance.SettingsExportDiagnosticsTitle, Loc.Instance.CommonElevationCancelled);
+                    }
+                    else
+                    {
+                        _showErrorDialog(response.ErrorMessage ?? ex.Message);
+                    }
                 }
 
-                AppDiagnostics.Warning("DiagnosticsExport", $"Backend diagnostic export failed: {response.ErrorMessage}");
-                _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
 
             string savedPath = string.IsNullOrWhiteSpace(response.DiagnosticBundlePath)
                 ? targetPath
                 : response.DiagnosticBundlePath;
-            await ClientDiagnosticBundleAppender.AppendClientDiagnosticsAsync(savedPath);
+            await ClientDiagnosticBundleAppender.AppendClientDiagnosticsAsync(
+                savedPath,
+                redactionKeyBase64: response.DiagnosticRedactionKey);
             AppDiagnostics.Info("DiagnosticsExport", $"Diagnostic bundle exported with client diagnostics to '{savedPath}'.");
             _showToast(
                 Loc.Instance.SettingsExportDiagnosticsTitle,

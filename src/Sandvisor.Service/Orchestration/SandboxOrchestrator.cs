@@ -16,13 +16,12 @@ using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
+using Sandvisor.Service.Diagnostics;
 
 namespace Sandvisor.Service.Orchestration;
 
 public sealed partial class SandboxOrchestrator : IAsyncDisposable
 {
-    private readonly record struct LogFileCandidate(string FullPath, DateTime LastWriteUtc);
-
     private readonly record struct CachedFileSize(long? SizeBytes, long CapturedAtTimestamp, bool IsImmutableSnapshot);
 
     private const string DiagnosticsDirectoryName = "diagnostics";
@@ -36,7 +35,13 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private static readonly TimeSpan s_runningVhdxSizeCacheTtl = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan s_stoppedVhdxSizeCacheTtl = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan s_immutableVhdxSizeCacheTtl = TimeSpan.FromMinutes(10);
-    private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    private static readonly DiagnosticLogPrefixQuota[] s_serviceLogQuotas =
+    [
+        new("service", 6),
+        new("setup", 4),
+        new("guest", 10),
+    ];
 
     private readonly SandvisorConfigStore _configStore;
     private readonly HcsComputeManager _hcsComputeManager;
@@ -54,6 +59,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly UpdateStagingCoordinator _updateStagingCoordinator;
     private readonly ILogger<SandboxOrchestrator> _logger;
     private readonly Action<bool>? _onDebugLogLevelChanged;
+    private readonly Action? _onBeforeDiagnosticsExport;
     private readonly bool _ownsDependencies;
     private readonly CancellationTokenSource _orchestratorCts = new();
     private readonly Lock _gpuCacheLock = new();
@@ -74,7 +80,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         WarmStandbyPool warmStandbyPool,
         ILogger<SandboxOrchestrator>? logger = null,
         bool ownsDependencies = false,
-        Action<bool>? onDebugLogLevelChanged = null)
+        Action<bool>? onDebugLogLevelChanged = null,
+        Action? onBeforeDiagnosticsExport = null)
         : this(
             configStore,
             hcsComputeManager,
@@ -85,6 +92,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             logger,
             ownsDependencies,
             onDebugLogLevelChanged,
+            onBeforeDiagnosticsExport,
             templateProvisioningHook: null,
             adminSessionLeaseManager: null)
     {
@@ -101,7 +109,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         ILogger<SandboxOrchestrator>? logger = null,
         bool ownsDependencies = false,
         Action<bool>? onDebugLogLevelChanged = null,
-        AdminSessionLeaseManager? adminSessionLeaseManager = null)
+        AdminSessionLeaseManager? adminSessionLeaseManager = null,
+        Action? onBeforeDiagnosticsExport = null)
         : this(
             configStore,
             hcsComputeManager,
@@ -112,6 +121,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             logger,
             ownsDependencies,
             onDebugLogLevelChanged,
+            onBeforeDiagnosticsExport,
             templateProvisioningHook,
             adminSessionLeaseManager)
     {
@@ -127,6 +137,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         ILogger<SandboxOrchestrator>? logger,
         bool ownsDependencies,
         Action<bool>? onDebugLogLevelChanged,
+        Action? onBeforeDiagnosticsExport,
         TemplateProvisioningHook? templateProvisioningHook,
         AdminSessionLeaseManager? adminSessionLeaseManager)
     {
@@ -144,6 +155,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _warmStandbyPool = warmStandbyPool;
         _logger = logger ?? NullLogger<SandboxOrchestrator>.Instance;
         _onDebugLogLevelChanged = onDebugLogLevelChanged;
+        _onBeforeDiagnosticsExport = onBeforeDiagnosticsExport;
         _ownsDependencies = ownsDependencies;
         _adminLeases = adminSessionLeaseManager ?? new AdminSessionLeaseManager();
 
@@ -293,6 +305,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         string command = request.Command?.Trim() ?? string.Empty;
 
         using IDisposable langScope = SandvisorLocalizer.BeginScope(request.ClientLanguage);
+        using IDisposable reqScope = RollingFileLoggerProvider.BeginRequestScope(requestId);
         try
         {
             string normalizedCommand = command.ToUpperInvariant();
@@ -781,6 +794,19 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             .TryCollectAndPersistRunningGuestDiagnosticsAsync(cancellationToken)
             .ConfigureAwait(false);
 
+        _onBeforeDiagnosticsExport?.Invoke();
+
+        var redactor = new DiagnosticRedactor();
+        string environmentSummary = await BuildEnvironmentSummaryAsync(
+            state,
+            runningSandboxes,
+            standbyStatus,
+            activityEntries.Count,
+            cancellationToken).ConfigureAwait(false);
+        string eventLogSummary = await WindowsEventLogCollector
+            .CollectSummaryAsync(cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+
         int exportedLogFiles = 0;
         string stagingDir = DirectoryAclHelper.CreateSecureAdminTempDirectory("sandvisor-diag");
         string stagedZipPath = Path.Combine(stagingDir, "diagnostics.zip");
@@ -798,39 +824,47 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 leaveOpen: false,
                 entryNameEncoding: Encoding.UTF8))
             {
-                await WriteTextZipEntryAsync(
+                await redactor.WriteRedactedTextEntryAsync(
                     archive,
                     "environment.txt",
-                    BuildEnvironmentSummary(state, runningSandboxes, standbyStatus, activityEntries.Count),
+                    environmentSummary,
                     cancellationToken).ConfigureAwait(false);
 
-                ZipArchiveEntry stateEntry = archive.CreateEntry("state-redacted.json", CompressionLevel.Optimal);
-                await using (Stream stateStream = stateEntry.Open())
-                {
-                    await JsonSerializer.SerializeAsync(
-                        stateStream,
-                        redactedState,
-                        SandvisorStateJsonContext.Default.SandvisorStateDocument,
-                        cancellationToken).ConfigureAwait(false);
-                }
+                string redactedStateJson = JsonSerializer.Serialize(
+                    redactedState,
+                    SandvisorStateJsonContext.Default.SandvisorStateDocument);
+                await redactor.WriteRedactedTextEntryAsync(
+                    archive,
+                    "state-redacted.json",
+                    redactedStateJson,
+                    cancellationToken).ConfigureAwait(false);
 
-                await WriteTextZipEntryAsync(
+                await redactor.WriteRedactedTextEntryAsync(
                     archive,
                     "activity-timeline.txt",
                     BuildActivityTimelineText(activityEntries),
                     cancellationToken).ConfigureAwait(false);
 
-                ZipArchiveEntry timelineJsonEntry = archive.CreateEntry("activity-timeline.json", CompressionLevel.Optimal);
-                await using (Stream timelineJsonStream = timelineJsonEntry.Open())
-                {
-                    await JsonSerializer.SerializeAsync(
-                        timelineJsonStream,
-                        activityEntries,
-                        SandvisorStateJsonContext.Default.IReadOnlyListActivityLogEntry,
-                        cancellationToken).ConfigureAwait(false);
-                }
+                string timelineJson = JsonSerializer.Serialize(
+                    activityEntries,
+                    SandvisorStateJsonContext.Default.IReadOnlyListActivityLogEntry);
+                await redactor.WriteRedactedTextEntryAsync(
+                    archive,
+                    "activity-timeline.json",
+                    timelineJson,
+                    cancellationToken).ConfigureAwait(false);
 
-                exportedLogFiles = await AppendRecentLogFilesAsync(archive, cancellationToken).ConfigureAwait(false);
+                await redactor.WriteRedactedTextEntryAsync(
+                    archive,
+                    "event-logs.txt",
+                    eventLogSummary,
+                    cancellationToken).ConfigureAwait(false);
+
+                exportedLogFiles = await AppendRecentLogFilesAsync(archive, redactor, cancellationToken)
+                    .ConfigureAwait(false);
+
+                await DiagnosticRedactor.EnsureRedactionNoticeEntryAsync(archive, cancellationToken)
+                    .ConfigureAwait(false);
             }
 
             try
@@ -899,33 +933,44 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         return new IpcResponse(
             RequestId: requestId,
             Success: true,
-            DiagnosticBundlePath: outputZipPath);
+            DiagnosticBundlePath: outputZipPath,
+            DiagnosticRedactionKey: redactor.KeyBase64);
     }
 
-    private string BuildEnvironmentSummary(
+    private async Task<string> BuildEnvironmentSummaryAsync(
         SandvisorStateDocument state,
         IReadOnlyList<RunningSandboxInfo> runningSandboxes,
         WarmStandbyStatus standbyStatus,
-        int activityEntryCount)
+        int activityEntryCount,
+        CancellationToken cancellationToken)
     {
-        Version? assemblyVersion = typeof(SandboxOrchestrator).Assembly.GetName().Version;
+        string sandvisorVersion = HostDiagnosticsSnapshot.GetInformationalVersion(typeof(SandboxOrchestrator).Assembly);
         GCMemoryInfo gcMemory = GC.GetGCMemoryInfo();
         long totalRamBytes = gcMemory.TotalAvailableMemoryBytes;
         double totalRamGb = totalRamBytes / (1024.0 * 1024.0 * 1024.0);
         bool isElevated = HostEnvironmentService.IsRunningElevated();
 
-        var sb = new StringBuilder(1024);
+        var sb = new StringBuilder(2048);
         sb.AppendLine("Sandvisor Diagnostic Environment Summary");
         sb.AppendLine("========================================");
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ExportedAtUtc: {DateTimeOffset.UtcNow:O}"));
-        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"SandvisorVersion: {assemblyVersion?.ToString() ?? "unknown"}"));
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"SandvisorVersion: {sandvisorVersion}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"OSVersion: {Environment.OSVersion}"));
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"OSDetail: {HostDiagnosticsSnapshot.ReadWindowsOsSummary()}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"OSDescription: {RuntimeInformation.OSDescription}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"OSArchitecture: {RuntimeInformation.OSArchitecture}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ProcessorCount: {Environment.ProcessorCount}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"TotalAvailableMemoryBytes: {totalRamBytes} ({totalRamGb:F2} GB)"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"IsElevated: {isElevated}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"DataRootPath: {_configStore.DataRootPath}"));
+        sb.AppendLine();
+        sb.AppendLine("Host Services");
+        sb.AppendLine("-------------");
+        sb.AppendLine(HostDiagnosticsSnapshot.FormatHostServicesSummary());
+        sb.AppendLine();
+        sb.AppendLine("Disk Space");
+        sb.AppendLine("----------");
+        sb.AppendLine(HostDiagnosticsSnapshot.FormatDriveSpaceSummary([Environment.SystemDirectory, _configStore.DataRootPath]));
         sb.AppendLine();
         sb.AppendLine("Settings");
         sb.AppendLine("--------");
@@ -940,6 +985,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"DefaultDropLocation: {state.Settings.DefaultDropLocation}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"EnableBehaviorMonitoring: {state.Settings.EnableBehaviorMonitoring}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"MaxTelemetryStorageMb: {state.Settings.MaxTelemetryStorageMb}"));
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ModernContextMenuInstalled: {state.Settings.ModernContextMenuInstalled}"));
         sb.AppendLine();
         sb.AppendLine("Runtime State");
         sb.AppendLine("-------------");
@@ -952,6 +998,14 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             CultureInfo.InvariantCulture,
             $"WarmStandby: Enabled={standbyStatus.Enabled}, Ready={standbyStatus.Ready}, TemplateId={standbyStatus.TemplateId ?? "none"}, TemplateName={standbyStatus.TemplateName ?? "none"}, ComputeSystemId={standbyStatus.ComputeSystemId ?? "none"}, EstimatedMemoryMb={standbyStatus.EstimatedMemoryMb}"));
 
+        AppendGpuAndCacheSummary(sb);
+        AppendStagedUpdatesSummary(sb);
+
+        if (isElevated)
+        {
+            await AppendVirtualizationStateSummaryAsync(sb, cancellationToken).ConfigureAwait(false);
+        }
+
         if (runningSandboxes.Count > 0)
         {
             sb.AppendLine();
@@ -962,77 +1016,278 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 RunningSandboxInfo info = runningSandboxes[i];
                 sb.AppendLine(string.Create(
                     CultureInfo.InvariantCulture,
-                    $"- {info.SandboxId} | vmId={info.ComputeSystemId} | state={info.State} | agentHealth={info.AgentHealth} | mode={info.LifecycleMode} | network={info.NetworkMode} | templateId={info.TemplateId ?? "none"} | rdpPort={info.LocalRdpTunnelPort} | canSaveState={info.CanSaveState}"));
+                    $"- {info.SandboxId} | vmId={info.ComputeSystemId} | state={info.State} | agentHealth={info.AgentHealth} | mode={info.LifecycleMode} | network={info.NetworkMode} | hasGpuPv={info.HasGpuPv} | templateId={info.TemplateId ?? "none"} | rdpPort={info.LocalRdpTunnelPort} | canSaveState={info.CanSaveState}"));
             }
         }
 
         return sb.ToString();
     }
 
-    private async Task<int> AppendRecentLogFilesAsync(ZipArchive archive, CancellationToken cancellationToken)
+    private void AppendGpuAndCacheSummary(StringBuilder sb)
     {
-        string logsDirectory = DiagnosticLogPaths.GetServiceLogsDirectory(_configStore.DataRootPath);
-        if (!Directory.Exists(logsDirectory))
-        {
-            return 0;
-        }
-
-        List<LogFileCandidate> candidates = [];
+        sb.AppendLine();
+        sb.AppendLine("Host GPUs & Driver Cache");
+        sb.AppendLine("------------------------");
         try
         {
-            var enumerationOptions = new EnumerationOptions
+            IReadOnlyList<HostGpuDeviceInfo> gpus = GetCachedHostGpusBestEffort();
+            if (gpus.Count == 0)
             {
-                RecurseSubdirectories = true,
-                IgnoreInaccessible = true,
-            };
-
-            foreach (string filePath in Directory.EnumerateFiles(logsDirectory, "*", enumerationOptions))
+                sb.AppendLine("(no partitionable GPUs detected)");
+            }
+            else
             {
-                string extension = Path.GetExtension(filePath);
-                if (!string.Equals(extension, ".log", StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(extension, ".txt", StringComparison.OrdinalIgnoreCase))
+                for (int i = 0; i < gpus.Count; i++)
                 {
-                    continue;
-                }
-
-                try
-                {
-                    DateTime lastWriteUtc = File.GetLastWriteTimeUtc(filePath);
-                    candidates.Add(new LogFileCandidate(filePath, lastWriteUtc));
-                }
-                catch (IOException)
-                {
-                    // Skip files that disappeared or cannot be queried during enumeration.
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    // Skip inaccessible log files.
+                    HostGpuDeviceInfo gpu = gpus[i];
+                    int folderCount = gpu.DriverStoreFolderPaths?.Count
+                        ?? (string.IsNullOrWhiteSpace(gpu.DriverStoreFolderPath) ? 0 : 1);
+                    sb.AppendLine(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"- {gpu.Name} | instanceId={gpu.DeviceInstanceId ?? "none"} | driverFolders={folderCount}"));
                 }
             }
         }
-        catch (IOException ex)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            LogDiagnosticsLogScanWarning(_logger, logsDirectory, ex);
-            return 0;
+            sb.AppendLine(CultureInfo.InvariantCulture, $"(GPU enumeration unavailable: {ex.GetType().Name}: {ex.Message})");
         }
-        catch (UnauthorizedAccessException ex)
+
+        try
         {
-            LogDiagnosticsLogScanWarning(_logger, logsDirectory, ex);
+            if (Directory.Exists(_configStore.CacheDirectory))
+            {
+                string[] cacheFiles = Directory.GetFiles(
+                    _configStore.CacheDirectory,
+                    $"{GpuDriverCacheManager.CacheFilePrefix}*.vhdx",
+                    SearchOption.TopDirectoryOnly);
+                sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"CachedGpuDriverVhdxCount: {cacheFiles.Length}"));
+                for (int i = 0; i < cacheFiles.Length && i < 8; i++)
+                {
+                    var fi = new FileInfo(cacheFiles[i]);
+                    sb.AppendLine(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"  - {fi.Name} ({fi.Length / (1024.0 * 1024.0):F1} MB, utc={fi.LastWriteTimeUtc:O})"));
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"(GPU cache scan failed: {ex.Message})");
+        }
+    }
+
+    private IReadOnlyList<HostGpuDeviceInfo> GetCachedHostGpusBestEffort()
+    {
+        long nowMs = Environment.TickCount64;
+        lock (_gpuCacheLock)
+        {
+            if (_cachedHostGpus is not null && nowMs < _gpuCacheExpiresAtMs)
+            {
+                return _cachedHostGpus;
+            }
+        }
+
+        IReadOnlyList<HostGpuDeviceInfo> discovered = GpuDiscovery.EnumeratePartitionableGpus();
+        lock (_gpuCacheLock)
+        {
+            _cachedHostGpus = discovered;
+            _gpuCacheExpiresAtMs = Environment.TickCount64 + (long)s_gpuCacheTtl.TotalMilliseconds;
+        }
+
+        return discovered;
+    }
+
+    private static void AppendStagedUpdatesSummary(StringBuilder sb)
+    {
+        sb.AppendLine();
+        sb.AppendLine("Staged Updates");
+        sb.AppendLine("--------------");
+        string stagingRoot = SandvisorConstants.DefaultUpdatesStagingRoot;
+        try
+        {
+            if (!Directory.Exists(stagingRoot))
+            {
+                sb.AppendLine("(no staged updates directory)");
+                return;
+            }
+
+            string[] dirs = Directory.GetDirectories(stagingRoot);
+            sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"StagingRoot: {stagingRoot} (subdirectories={dirs.Length})"));
+            for (int i = 0; i < dirs.Length && i < 8; i++)
+            {
+                sb.AppendLine(CultureInfo.InvariantCulture, $"  - {Path.GetFileName(dirs[i])}");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"(staged updates scan unavailable: {ex.Message})");
+        }
+    }
+
+    private async Task AppendVirtualizationStateSummaryAsync(StringBuilder sb, CancellationToken cancellationToken)
+    {
+        sb.AppendLine();
+        sb.AppendLine("Active HCS Sandvisor VMs");
+        sb.AppendLine("------------------------");
+        try
+        {
+            IReadOnlyList<HcsComputeSystemSummary> vms = await _hcsComputeManager
+                .EnumerateSandvisorVmsAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (vms.Count == 0)
+            {
+                sb.AppendLine("(none)");
+            }
+            else
+            {
+                for (int i = 0; i < vms.Count && i < 20; i++)
+                {
+                    HcsComputeSystemSummary vm = vms[i];
+                    sb.AppendLine(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"- {vm.Id} | state={vm.State} | runtimeId={vm.RuntimeId:D}"));
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"(HCS enumeration unavailable: {ex.Message})");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("Host HCN Networks");
+        sb.AppendLine("-----------------");
+        IReadOnlyList<string> networks = _hcnNetworkManager.EnumerateNetworkSummariesBestEffort();
+        if (networks.Count == 0)
+        {
+            sb.AppendLine("(none)");
+        }
+        else
+        {
+            for (int i = 0; i < networks.Count && i < 20; i++)
+            {
+                sb.AppendLine(CultureInfo.InvariantCulture, $"- {networks[i]}");
+            }
+        }
+    }
+
+    private async Task<int> AppendRecentLogFilesAsync(
+        ZipArchive archive,
+        DiagnosticRedactor redactor,
+        CancellationToken cancellationToken)
+    {
+        string logsDirectory = DiagnosticLogPaths.GetServiceLogsDirectory(_configStore.DataRootPath);
+        string defaultLogsDirectory = DiagnosticLogPaths.GetServiceLogsDirectory(SandvisorConstants.DefaultDataRoot);
+        bool scanDefaultSetupLogs = !string.Equals(
+            NormalizeDirectoryForCompare(logsDirectory),
+            NormalizeDirectoryForCompare(defaultLogsDirectory),
+            StringComparison.OrdinalIgnoreCase);
+
+        var candidates = new List<DiagnosticLogFileCandidate>();
+        var entryNameByPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (Directory.Exists(logsDirectory))
+        {
+            try
+            {
+                var enumerationOptions = new EnumerationOptions
+                {
+                    RecurseSubdirectories = true,
+                    IgnoreInaccessible = true,
+                };
+
+                foreach (string filePath in Directory.EnumerateFiles(logsDirectory, "*", enumerationOptions))
+                {
+                    string extension = Path.GetExtension(filePath);
+                    if (!string.Equals(extension, ".log", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(extension, ".txt", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (HostDiagnosticsSnapshot.IsFileReparsePoint(filePath))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        DateTime lastWriteUtc = File.GetLastWriteTimeUtc(filePath);
+                        candidates.Add(new DiagnosticLogFileCandidate(filePath, lastWriteUtc));
+                        string relativePath = Path.GetRelativePath(logsDirectory, filePath).Replace('\\', '/');
+                        entryNameByPath[filePath] = $"logs/{relativePath}";
+                    }
+                    catch (IOException)
+                    {
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                    }
+                }
+            }
+            catch (IOException ex)
+            {
+                LogDiagnosticsLogScanWarning(_logger, logsDirectory, ex);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                LogDiagnosticsLogScanWarning(_logger, logsDirectory, ex);
+            }
+        }
+
+        // Sandvisor.Setup always writes to C:\ProgramData\Sandvisor\logs\setup*.log even when DataRootPath is customized.
+        if (scanDefaultSetupLogs && Directory.Exists(defaultLogsDirectory) && !DirectoryAclHelper.IsDirectoryReparsePoint(defaultLogsDirectory))
+        {
+            try
+            {
+                foreach (string setupPath in Directory.EnumerateFiles(defaultLogsDirectory, "setup*.log", SearchOption.TopDirectoryOnly))
+                {
+                    if (HostDiagnosticsSnapshot.IsFileReparsePoint(setupPath))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        DateTime lastWriteUtc = File.GetLastWriteTimeUtc(setupPath);
+                        candidates.Add(new DiagnosticLogFileCandidate(setupPath, lastWriteUtc));
+                        entryNameByPath[setupPath] = $"logs/setup-default/{Path.GetFileName(setupPath)}";
+                    }
+                    catch (IOException)
+                    {
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                    }
+                }
+            }
+            catch (IOException ex)
+            {
+                LogDiagnosticsLogScanWarning(_logger, defaultLogsDirectory, ex);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                LogDiagnosticsLogScanWarning(_logger, defaultLogsDirectory, ex);
+            }
+        }
+
+        if (candidates.Count == 0)
+        {
             return 0;
         }
 
-        candidates.Sort(static (left, right) => right.LastWriteUtc.CompareTo(left.LastWriteUtc));
+        List<DiagnosticLogFileCandidate> selected = HostDiagnosticsSnapshot.SelectLogsWithPrefixQuotas(
+            candidates,
+            s_serviceLogQuotas,
+            MaxDiagnosticLogFiles);
 
-        int fileLimit = Math.Min(candidates.Count, MaxDiagnosticLogFiles);
-        byte[] copyBuffer = new byte[DiagnosticCopyBufferSizeBytes];
         int copiedFiles = 0;
-
-        for (int i = 0; i < fileLimit; i++)
+        for (int i = 0; i < selected.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            string sourcePath = candidates[i].FullPath;
-            string relativePath = Path.GetRelativePath(logsDirectory, sourcePath).Replace('\\', '/');
-            string entryName = $"logs/{relativePath}";
+            string sourcePath = selected[i].FullPath;
+            string entryName = entryNameByPath[sourcePath];
 
             try
             {
@@ -1044,32 +1299,13 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     bufferSize: DiagnosticCopyBufferSizeBytes,
                     FileOptions.Asynchronous | FileOptions.SequentialScan);
 
-                long fileLength = sourceStream.Length;
-                long remainingToCopy = Math.Min(fileLength, MaxDiagnosticLogFileBytes);
-                if (fileLength > MaxDiagnosticLogFileBytes)
-                {
-                    sourceStream.Seek(fileLength - MaxDiagnosticLogFileBytes, SeekOrigin.Begin);
-                }
-
                 ZipArchiveEntry entry = archive.CreateEntry(entryName, CompressionLevel.Optimal);
                 await using Stream entryStream = entry.Open();
-
-                while (remainingToCopy > 0)
-                {
-                    int toRead = (int)Math.Min(copyBuffer.Length, remainingToCopy);
-                    int bytesRead = await sourceStream
-                        .ReadAsync(copyBuffer.AsMemory(0, toRead), cancellationToken)
-                        .ConfigureAwait(false);
-                    if (bytesRead <= 0)
-                    {
-                        break;
-                    }
-
-                    await entryStream
-                        .WriteAsync(copyBuffer.AsMemory(0, bytesRead), cancellationToken)
-                        .ConfigureAwait(false);
-                    remainingToCopy -= bytesRead;
-                }
+                await redactor.CopyRedactedLogTailAsync(
+                    sourceStream,
+                    entryStream,
+                    MaxDiagnosticLogFileBytes,
+                    cancellationToken).ConfigureAwait(false);
 
                 copiedFiles++;
             }
@@ -1508,18 +1744,6 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         }
 
         return sb.ToString();
-    }
-
-    private static async Task WriteTextZipEntryAsync(
-        ZipArchive archive,
-        string entryName,
-        string content,
-        CancellationToken cancellationToken)
-    {
-        ZipArchiveEntry entry = archive.CreateEntry(entryName, CompressionLevel.Optimal);
-        await using Stream entryStream = entry.Open();
-        byte[] utf8Bytes = s_utf8NoBom.GetBytes(content);
-        await entryStream.WriteAsync(utf8Bytes, cancellationToken).ConfigureAwait(false);
     }
 
     private static IpcResponse HandleEnumerateHostAdapters(string requestId)

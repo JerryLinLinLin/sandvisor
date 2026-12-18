@@ -16,6 +16,7 @@ public sealed partial class KernelTelemetryCollector
     private const uint WnodeFlagTracedGuid = 0x00020000u;
     private const uint WnodeClientContextSystemTime = 2u;
     private const uint EventTraceRealTimeMode = 0x00000100u;
+    private const uint EventTraceControlQuery = 0u;
     private const uint EventTraceControlStop = 1u;
     private const uint EventControlCodeEnableProvider = 1u;
     private const byte TraceLevelInformation = 4;
@@ -393,6 +394,46 @@ public sealed partial class KernelTelemetryCollector
             {
                 KernelTelemetryLog.EtwProviderEnableFailed(_logger, providerId, status);
             }
+        }
+    }
+
+    public unsafe string BuildDiagnosticSummary()
+    {
+        bool enabled = IsTelemetryEnabled;
+        ulong handle = Volatile.Read(ref _sessionHandle);
+        if (handle == 0ul)
+        {
+            return string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"Enabled={enabled}, Session='{_sessionName}', Active=false, TrackShellChildren={TrackInteractiveShellChildren}");
+        }
+
+        uint propsSize = (uint)sizeof(EtwNative.EventTraceProperties);
+        uint extraBytes = Math.Max(2048u, (uint)((_sessionName.Length + 1) * sizeof(char) * 2));
+        uint totalBytes = propsSize + extraBytes;
+
+        byte* buffer = (byte*)NativeMemory.AllocZeroed(totalBytes);
+        try
+        {
+            EtwNative.EventTraceProperties* props = (EtwNative.EventTraceProperties*)buffer;
+            props->Wnode.BufferSize = totalBytes;
+            props->LoggerNameOffset = propsSize;
+
+            uint status = EtwNative.ControlTraceW(handle, _sessionName, buffer, EventTraceControlQuery);
+            if (status != ErrorSuccess)
+            {
+                return string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"Enabled={enabled}, Session='{_sessionName}', Active=true, QueryStatus={status}");
+            }
+
+            return string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"Enabled={enabled}, Session='{_sessionName}', Active=true, Buffers={props->NumberOfBuffers}, FreeBuffers={props->FreeBuffers}, BuffersWritten={props->BuffersWritten}, EventsLost={props->EventsLost}, LogBuffersLost={props->LogBuffersLost}, RealTimeBuffersLost={props->RealTimeBuffersLost}");
+        }
+        finally
+        {
+            NativeMemory.Free(buffer);
         }
     }
 

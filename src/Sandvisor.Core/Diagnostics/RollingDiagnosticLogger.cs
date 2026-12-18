@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace Sandvisor.Core.Diagnostics;
@@ -14,14 +15,24 @@ public enum DiagnosticLogSeverity
 
 /// <summary>
 /// Thread-safe, Native AOT-compatible size-capped rolling file logger shared across
-/// Sandvisor host processes. In Standard mode only Warning/Error/Critical events are
-/// written; in Debug mode full Debug/Info diagnostics are also persisted without
-/// polluting the interactive Activity timeline.
+/// Sandvisor host processes. In Standard mode low-frequency <see cref="DiagnosticLogSeverity.Info"/>
+/// lifecycle milestones plus all Warning/Error/Critical events are persisted; in Debug mode
+/// full Debug diagnostics are also recorded without polluting the interactive Activity timeline.
 /// </summary>
-public sealed class RollingDiagnosticLogger : IDisposable
+public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
 {
+    private readonly record struct DeduplicationKey(
+        DiagnosticLogSeverity Severity,
+        string Category,
+        string Message,
+        string? ExceptionType,
+        int ExceptionHResult);
+
     public const long DefaultMaxFileBytes = 5L * 1024 * 1024;
     public const int DefaultMaxRetainedFiles = 8;
+    public static readonly TimeSpan DefaultDeduplicationWindow = TimeSpan.FromSeconds(5);
+
+    private const int MaxSuppressedBeforeCheckpoint = 1000;
 
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -30,9 +41,14 @@ public sealed class RollingDiagnosticLogger : IDisposable
     private readonly string _filePrefix;
     private readonly long _maxFileBytes;
     private readonly int _maxRetainedFiles;
+    private readonly TimeSpan _deduplicationWindow;
 
     private StreamWriter? _writer;
     private long _currentFileBytes;
+    private DeduplicationKey? _lastKey;
+    private DateTimeOffset _lastWindowStartUtc;
+    private DateTimeOffset _lastEntryUtc;
+    private int _suppressedDuplicates;
     private bool _debugEnabled;
     private bool _disposed;
 
@@ -41,7 +57,8 @@ public sealed class RollingDiagnosticLogger : IDisposable
         string filePrefix,
         bool debugEnabled = false,
         long maxFileBytes = DefaultMaxFileBytes,
-        int maxRetainedFiles = DefaultMaxRetainedFiles)
+        int maxRetainedFiles = DefaultMaxRetainedFiles,
+        TimeSpan? deduplicationWindow = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(logDirectory);
         ArgumentException.ThrowIfNullOrWhiteSpace(filePrefix);
@@ -52,6 +69,7 @@ public sealed class RollingDiagnosticLogger : IDisposable
         _filePrefix = DiagnosticLogPaths.SanitizeFileToken(filePrefix, "sandvisor");
         _maxFileBytes = maxFileBytes;
         _maxRetainedFiles = maxRetainedFiles;
+        _deduplicationWindow = deduplicationWindow ?? DefaultDeduplicationWindow;
         _debugEnabled = debugEnabled;
         ActiveLogPath = Path.Combine(_logDirectory, $"{_filePrefix}.log");
     }
@@ -76,12 +94,22 @@ public sealed class RollingDiagnosticLogger : IDisposable
             return false;
         }
 
-        return severity >= DiagnosticLogSeverity.Warning || Volatile.Read(ref _debugEnabled);
+        return severity >= DiagnosticLogSeverity.Info || Volatile.Read(ref _debugEnabled);
     }
 
     public void Debug(string category, string message)
     {
         Write(DiagnosticLogSeverity.Debug, category, message);
+    }
+
+    public void Debug(
+        string category,
+        [InterpolatedStringHandlerArgument("")] ref DiagnosticLogInterpolatedStringHandler message)
+    {
+        if (message.IsEnabled)
+        {
+            Write(DiagnosticLogSeverity.Debug, category, message.ToStringAndClear());
+        }
     }
 
     public void Info(string category, string message)
@@ -120,7 +148,18 @@ public sealed class RollingDiagnosticLogger : IDisposable
             return;
         }
 
-        string formattedLine = FormatEntry(severity, category, message, exception);
+        string cleanCategory = string.IsNullOrWhiteSpace(category) ? "General" : category.Trim();
+        string normalizedMessage = string.IsNullOrWhiteSpace(message) ? string.Empty : message;
+        DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
+
+        var dedupKey = new DeduplicationKey(
+            severity,
+            cleanCategory,
+            normalizedMessage,
+            exception?.GetType().FullName,
+            exception?.HResult ?? 0);
+
+        string? formattedLine = null;
 
         lock (_writeLock)
         {
@@ -129,33 +168,53 @@ public sealed class RollingDiagnosticLogger : IDisposable
                 return;
             }
 
-            try
+            if (_deduplicationWindow > TimeSpan.Zero
+                && severity != DiagnosticLogSeverity.Critical
+                && _lastKey.HasValue
+                && _lastKey.Value.Equals(dedupKey)
+                && (nowUtc - _lastWindowStartUtc) <= _deduplicationWindow)
             {
-                EnsureWriterLocked();
-                if (_writer is null)
+                _suppressedDuplicates++;
+                _lastEntryUtc = nowUtc;
+
+                if (_suppressedDuplicates >= MaxSuppressedBeforeCheckpoint)
                 {
-                    return;
+                    FlushSuppressedSummaryLocked(nowUtc);
+                    _lastWindowStartUtc = nowUtc;
                 }
 
-                int byteCount = s_utf8NoBom.GetByteCount(formattedLine) + Environment.NewLine.Length;
-                if (_currentFileBytes > 0 && _currentFileBytes + byteCount > _maxFileBytes)
-                {
-                    RotateActiveFileLocked();
-                    EnsureWriterLocked();
-                    if (_writer is null)
-                    {
-                        return;
-                    }
-                }
+                return;
+            }
 
-                _writer.WriteLine(formattedLine);
-                _writer.Flush();
-                _currentFileBytes += byteCount;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+            if (_suppressedDuplicates > 0)
             {
-                CloseWriterLocked();
+                FlushSuppressedSummaryLocked(nowUtc);
             }
+
+            _lastKey = dedupKey;
+            _lastWindowStartUtc = nowUtc;
+            _lastEntryUtc = nowUtc;
+
+            formattedLine ??= FormatEntry(nowUtc, severity, cleanCategory, normalizedMessage, exception);
+            WriteFormattedLineLocked(formattedLine);
+        }
+    }
+
+    public void Flush()
+    {
+        lock (_writeLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (_suppressedDuplicates > 0)
+            {
+                FlushSuppressedSummaryLocked(DateTimeOffset.UtcNow);
+            }
+
+            FlushWriterLocked();
         }
     }
 
@@ -216,7 +275,79 @@ public sealed class RollingDiagnosticLogger : IDisposable
                 return;
             }
 
+            if (_suppressedDuplicates > 0)
+            {
+                FlushSuppressedSummaryLocked(DateTimeOffset.UtcNow);
+            }
+
             _disposed = true;
+            CloseWriterLocked();
+        }
+    }
+
+    private void FlushSuppressedSummaryLocked(DateTimeOffset nowUtc)
+    {
+        int count = _suppressedDuplicates;
+        if (count <= 0 || !_lastKey.HasValue)
+        {
+            _suppressedDuplicates = 0;
+            return;
+        }
+
+        DeduplicationKey key = _lastKey.Value;
+        _suppressedDuplicates = 0;
+
+        string summaryMessage = string.Create(
+            CultureInfo.InvariantCulture,
+            $"[suppressed {count} duplicate {(count == 1 ? "entry" : "entries")} between {_lastWindowStartUtc:HH:mm:ss.fff}Z and {_lastEntryUtc:HH:mm:ss.fff}Z] {DiagnosticExceptionFormatter.TruncateSingleLine(key.Message, 160)}");
+        string summaryLine = FormatEntry(nowUtc, key.Severity, key.Category, summaryMessage, exception: null);
+        WriteFormattedLineLocked(summaryLine);
+    }
+
+    private void WriteFormattedLineLocked(string formattedLine)
+    {
+        try
+        {
+            EnsureWriterLocked();
+            if (_writer is null)
+            {
+                return;
+            }
+
+            int byteCount = s_utf8NoBom.GetByteCount(formattedLine) + Environment.NewLine.Length;
+            if (_currentFileBytes > 0 && _currentFileBytes + byteCount > _maxFileBytes)
+            {
+                RotateActiveFileLocked();
+                EnsureWriterLocked();
+                if (_writer is null)
+                {
+                    return;
+                }
+            }
+
+            _writer.WriteLine(formattedLine);
+            _writer.Flush();
+            _currentFileBytes += byteCount;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            CloseWriterLocked();
+        }
+    }
+
+    private void FlushWriterLocked()
+    {
+        if (_writer is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _writer.Flush();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
             CloseWriterLocked();
         }
     }
@@ -282,9 +413,10 @@ public sealed class RollingDiagnosticLogger : IDisposable
         {
             try
             {
+                _writer.Flush();
                 _writer.Dispose();
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
             {
             }
 
@@ -293,6 +425,7 @@ public sealed class RollingDiagnosticLogger : IDisposable
     }
 
     private static string FormatEntry(
+        DateTimeOffset timestampUtc,
         DiagnosticLogSeverity severity,
         string category,
         string message,
@@ -308,8 +441,7 @@ public sealed class RollingDiagnosticLogger : IDisposable
             _ => "INF",
         };
 
-        string cleanCategory = string.IsNullOrWhiteSpace(category) ? "General" : category.Trim();
-        string timestamp = DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+        string timestamp = timestampUtc.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
         int pid = Environment.ProcessId;
         int tid = Environment.CurrentManagedThreadId;
 
@@ -322,43 +454,20 @@ public sealed class RollingDiagnosticLogger : IDisposable
         sb.Append(" tid=");
         sb.Append(tid.ToString(CultureInfo.InvariantCulture));
         sb.Append("] [");
-        sb.Append(cleanCategory);
+        sb.Append(category);
         sb.Append("] ");
 
-        if (!string.IsNullOrWhiteSpace(message))
+        bool hasMessage = !string.IsNullOrWhiteSpace(message);
+        if (hasMessage)
         {
-            sb.Append(SanitizeInlineText(message));
+            sb.Append(DiagnosticExceptionFormatter.SanitizeInlineText(message));
         }
 
         if (exception is not null)
         {
-            if (!string.IsNullOrWhiteSpace(message))
-            {
-                sb.Append(" | ");
-            }
-
-            sb.Append(exception.GetType().FullName);
-            sb.Append(": ");
-            sb.Append(SanitizeInlineText(exception.Message));
-            sb.Append(" (HResult=0x");
-            sb.Append(exception.HResult.ToString("X8", CultureInfo.InvariantCulture));
-            sb.Append(')');
-
-            if (!string.IsNullOrWhiteSpace(exception.StackTrace))
-            {
-                sb.AppendLine();
-                sb.Append(exception.StackTrace);
-            }
+            DiagnosticExceptionFormatter.AppendException(sb, exception, includeLeadingSeparator: hasMessage);
         }
 
         return sb.ToString();
-    }
-
-    private static string SanitizeInlineText(string text)
-    {
-        return text.Replace("\r\n", "\\n", StringComparison.Ordinal)
-            .Replace('\r', ' ')
-            .Replace('\n', ' ')
-            .Trim();
     }
 }

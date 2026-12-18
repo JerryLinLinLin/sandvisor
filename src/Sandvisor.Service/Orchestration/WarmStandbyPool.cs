@@ -11,6 +11,7 @@ using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
+using Sandvisor.Service.Diagnostics;
 
 namespace Sandvisor.Service.Orchestration;
 
@@ -209,7 +210,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         _hcsComputeManager = hcsComputeManager;
         _hcnNetworkManager = hcnNetworkManager;
         _vhdxManager = vhdxManager;
-        _gpuDriverCacheManager = new GpuDriverCacheManager(configStore.CacheDirectory, vhdxManager);
+        _gpuDriverCacheManager = new GpuDriverCacheManager(
+            configStore.CacheDirectory,
+            vhdxManager,
+            new LoggerDiagnosticSinkAdapter(logger ?? NullLogger<WarmStandbyPool>.Instance));
         _logger = logger ?? NullLogger<WarmStandbyPool>.Instance;
         _guestControlClient = new GuestControlClient(_logger);
     }
@@ -1267,13 +1271,13 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         try
         {
             // Pure event-driven HCS exit notification: zero periodic polling wakeups while the standby VM is paused.
-            _ = await _hcsComputeManager
+            string? exitEventData = await _hcsComputeManager
                 .WaitForExitAsync(entry.Handle.SystemHandle, computeSystemId: null, cancellationToken: token)
                 .ConfigureAwait(false);
 
             if (!token.IsCancellationRequested)
             {
-                await HandleUnexpectedStandbyExitAsync(entry, token).ConfigureAwait(false);
+                await HandleUnexpectedStandbyExitAsync(entry, exitEventData, token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -1286,7 +1290,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         {
             if (!token.IsCancellationRequested)
             {
-                await HandleUnexpectedStandbyExitAsync(entry, token).ConfigureAwait(false);
+                await HandleUnexpectedStandbyExitAsync(entry, ex.Message, token).ConfigureAwait(false);
             }
         }
         catch (ObjectDisposedException)
@@ -1301,6 +1305,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
     private async Task HandleUnexpectedStandbyExitAsync(
         StandbyEntry exitedEntry,
+        string? exitEventData,
         CancellationToken cancellationToken)
     {
         bool shouldReplenish = false;
@@ -1321,7 +1326,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 return;
             }
 
-            LogStandbyUnexpectedExit(_logger, exitedEntry.Handle.ComputeSystemId);
+            string exitSummary = string.IsNullOrWhiteSpace(exitEventData)
+                ? "none"
+                : DiagnosticExceptionFormatter.TruncateSingleLine(exitEventData, 1024);
+            LogStandbyUnexpectedExit(_logger, exitedEntry.Handle.ComputeSystemId, exitSummary);
             _standby = null;
             Volatile.Write(ref _estimatedMemoryMb, 0);
             Volatile.Write(ref _lastMemoryQueryTimestamp, 0);
@@ -1927,10 +1935,11 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     [LoggerMessage(
         EventId = 1004,
         Level = LogLevel.Warning,
-        Message = "Warm standby VM {ComputeSystemId} exited unexpectedly while idle; cleaning up and replenishing.")]
+        Message = "Warm standby VM {ComputeSystemId} exited unexpectedly while idle (exitData={ExitData}); cleaning up and replenishing.")]
     private static partial void LogStandbyUnexpectedExit(
         ILogger logger,
-        string computeSystemId);
+        string computeSystemId,
+        string exitData);
 
     [LoggerMessage(
         EventId = 1005,

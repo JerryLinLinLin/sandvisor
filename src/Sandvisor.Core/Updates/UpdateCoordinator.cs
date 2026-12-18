@@ -5,6 +5,7 @@ using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.Win32;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Versioning;
@@ -72,6 +73,7 @@ public sealed class UpdateCoordinator : IDisposable
     private readonly Func<string, long> _freeDiskBytesProvider;
     private readonly Func<string, string, UpdateApplyLaunchResult> _elevatedLauncher;
     private readonly TimeSpan _checkInterval;
+    private readonly IDiagnosticSink? _diagnosticSink;
 
     private readonly SemaphoreSlim _operationGate = new(1, 1);
     private readonly Lock _stateLock = new();
@@ -106,11 +108,14 @@ public sealed class UpdateCoordinator : IDisposable
         TimeSpan? checkInterval = null,
         bool enableAutoScheduling = true,
         Func<CancellationToken, Task<bool>>? probeServiceConnectedAsync = null,
-        string? expectedStagingRoot = null)
+        string? expectedStagingRoot = null,
+        IDiagnosticSink? diagnosticSink = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(currentVersion);
         ArgumentNullException.ThrowIfNull(stagePackageAsync);
         ArgumentNullException.ThrowIfNull(isServiceConnected);
+
+        _diagnosticSink = diagnosticSink;
 
         _currentVersion = NormalizeVersionString(currentVersion);
         _ = SemVer2.TryParseLenient(_currentVersion, out _currentSemVer);
@@ -588,6 +593,11 @@ public sealed class UpdateCoordinator : IDisposable
                     PausedForServiceOffline = pausedServiceOffline,
                 };
                 PublishSnapshot(availableSnap);
+                _diagnosticSink?.LogInfo(
+                    "Updater",
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Update available: v{manifest.Version} (channel={channel}, current=v{_currentVersion}, autoDownload={autoDownloadManifest is not null}, pausedOffline={pausedServiceOffline}, pausedMetered={pausedMetered}, pausedLowDisk={pausedLowDisk})."));
 
                 if (autoDownloadManifest is null && !isManual && ShouldNotifyVersion(targetVer.NormalizedString))
                 {
@@ -605,6 +615,10 @@ public sealed class UpdateCoordinator : IDisposable
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 _consecutiveFailures = Math.Min(_consecutiveFailures + 1, 8);
+                _diagnosticSink?.LogWarning(
+                    "Updater",
+                    string.Create(CultureInfo.InvariantCulture, $"Update check failed (manual={isManual}, consecutiveFailures={_consecutiveFailures})."),
+                    ex);
                 RearmScheduleLocked(useBackoff: true);
 
                 if (isManual)
@@ -809,6 +823,11 @@ public sealed class UpdateCoordinator : IDisposable
                         StagedSha256 = verifiedDownloadSha,
                     };
                     PublishSnapshot(readySnap);
+                    _diagnosticSink?.LogInfo(
+                        "Updater",
+                        string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Update v{manifest.Version} downloaded and staged (channel={channel}, bytes={manifest.Asset.SizeBytes})."));
 
                     if (isBackground && ShouldNotifyVersion(manifest.Version))
                     {
@@ -826,6 +845,10 @@ public sealed class UpdateCoordinator : IDisposable
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
                 {
+                    _diagnosticSink?.LogWarning(
+                        "Updater",
+                        string.Create(CultureInfo.InvariantCulture, $"Update download/stage failed for v{manifest.Version} (background={isBackground})."),
+                        ex);
                     if (isBackground)
                     {
                         UpdateStateSnapshot fallbackSnap = BuildManifestSnapshot(UpdatePhase.Available, manifest);
@@ -961,6 +984,9 @@ public sealed class UpdateCoordinator : IDisposable
 
             if (!verify.IsValid)
             {
+                _diagnosticSink?.LogWarning(
+                    "Updater",
+                    $"Pre-launch re-verification failed for staged update v{stagedVersion} ({verify.FailureCode ?? "VerifyFailed"}): {verify.FailureReason}");
                 _persistedState = ClearStagedFields(_persistedState);
                 PersistStateBestEffort(_persistedState);
                 PublishSnapshot(BuildBaseSnapshot(UpdatePhase.Error) with
@@ -979,16 +1005,21 @@ public sealed class UpdateCoordinator : IDisposable
             UpdateApplyLaunchResult launchResult = _elevatedLauncher(stagedPath, args);
             if (launchResult.Status == UpdateApplyLaunchStatus.UserCancelled)
             {
+                _diagnosticSink?.LogInfo("Updater", $"User cancelled UAC elevation while applying update v{stagedVersion}.");
                 PublishSnapshot(priorReadySnapshot);
                 return launchResult;
             }
 
             if (launchResult.Status != UpdateApplyLaunchStatus.Launched)
             {
+                _diagnosticSink?.LogWarning(
+                    "Updater",
+                    $"Failed to launch staged update installer v{stagedVersion}: {launchResult.ErrorMessage}");
                 PublishSnapshot(priorReadySnapshot);
                 return launchResult;
             }
 
+            _diagnosticSink?.LogInfo("Updater", $"Launched elevated update installer for v{stagedVersion}.");
             return launchResult;
         }
         finally
@@ -1568,6 +1599,11 @@ public sealed class UpdateCoordinator : IDisposable
         {
             return null;
         }
+    }
+
+    public static string GetDefaultStateFilePath()
+    {
+        return Path.Combine(ResolveDefaultLocalCacheDirectory(), "updater-state.json");
     }
 
     private static string ResolveDefaultLocalCacheDirectory()
