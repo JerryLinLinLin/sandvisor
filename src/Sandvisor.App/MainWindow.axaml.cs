@@ -696,6 +696,32 @@ public sealed partial class MainWindow : Window
                 e.Handled = true;
                 return;
             }
+
+            if (_viewModel.IsSettingsSelected && _viewModel.Settings.HasSearchQuery)
+            {
+                _viewModel.Settings.ClearSearchCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+        }
+
+        if (e.Key == Key.F
+            && e.KeyModifiers.HasFlag(KeyModifiers.Control)
+            && _viewModel.IsSettingsSelected
+            && !_viewModel.IsOnboardingActive
+            && !_viewModel.HasActiveDialog
+            && !_viewModel.IsStatusPopoverOpen
+            && !_viewModel.IsWizardOpen
+            && !_viewModel.IsCustomNetworkDialogOpen
+            && !_viewModel.IsLicensesDialogOpen)
+        {
+            if (EnsureSectionViewMounted(NavigationSection.Settings) is SettingsView settingsView)
+            {
+                settingsView.FocusSearchBox();
+                e.Handled = true;
+            }
+
+            return;
         }
 
         if (e.Key != Key.V || !e.KeyModifiers.HasFlag(KeyModifiers.Control))
@@ -841,6 +867,10 @@ public sealed partial class MainWindow : Window
         if (_viewModel.IsScrollableStageVisible)
         {
             StageScrollViewer.Offset = Vector.Zero;
+        }
+        else if (activeControl is SettingsView activeSettingsView)
+        {
+            activeSettingsView.ResetScrollPosition();
         }
 
         if (!_viewModel.EnableAnimations || !IsVisible)

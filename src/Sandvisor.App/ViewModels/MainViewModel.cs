@@ -286,7 +286,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public bool IsSettingsSelected => CurrentSection == NavigationSection.Settings;
 
-    public bool IsScrollableStageVisible => !IsSandboxesSelected && !IsInspectorSelected && !IsActivitySelected;
+    public bool IsScrollableStageVisible =>
+        !IsSandboxesSelected && !IsInspectorSelected && !IsActivitySelected && !IsSettingsSelected;
 
     public bool EnableAnimations => Settings.EnableAnimations;
 

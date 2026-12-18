@@ -4100,9 +4100,9 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             // Scroll Settings to bottom to capture clean Logging & Diagnostics + About.
             viewModel.Notifications.Clear();
-            ScrollViewer? stageScroll = window.FindControl<ScrollViewer>("StageScrollViewer");
-            Assert.NotNull(stageScroll);
-            stageScroll.Offset = new Vector(0, 1200);
+            ScrollViewer? settingsScroll = FindSingleDescendant<SettingsView>(window).FindControl<ScrollViewer>("SettingsScrollViewer");
+            Assert.NotNull(settingsScroll);
+            settingsScroll.Offset = new Vector(0, 1200);
             PumpUi(window);
             CaptureIfRequested(window, screenshotDir, "v136-settings-bottom.png");
 
@@ -4281,9 +4281,9 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal("443,8443", persistedTplRule.RemotePorts);
             Assert.Equal(ClipboardMode.HostToGuestOnly, savedTplSettings.TemplateClipboardMode);
 
-            ScrollViewer? stageScroll = window.FindControl<ScrollViewer>("StageScrollViewer");
-            Assert.NotNull(stageScroll);
-            stageScroll.Offset = new Vector(0, 620);
+            ScrollViewer? settingsScroll = FindSingleDescendant<SettingsView>(window).FindControl<ScrollViewer>("SettingsScrollViewer");
+            Assert.NotNull(settingsScroll);
+            settingsScroll.Offset = new Vector(0, 620);
             PumpUi(window);
             viewModel.Notifications.Clear();
             CaptureIfRequested(window, screenshotDir, "v140-settings-tpl-defaults.png");
@@ -4983,9 +4983,9 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             Assert.True(viewModel.Settings.EnableBehaviorMonitoring);
             Assert.Equal(1024, viewModel.Settings.SelectedMaxTelemetryStorage?.ValueMb);
-            ScrollViewer? stageScroll = window.FindControl<ScrollViewer>("StageScrollViewer");
-            Assert.NotNull(stageScroll);
-            stageScroll.Offset = new Vector(0, 760);
+            ScrollViewer? settingsScroll = FindSingleDescendant<SettingsView>(window).FindControl<ScrollViewer>("SettingsScrollViewer");
+            Assert.NotNull(settingsScroll);
+            settingsScroll.Offset = new Vector(0, 760);
             PumpUi(window);
             viewModel.Notifications.Clear();
             CaptureIfRequested(window, screenshotDir, "v142-settings-behavior.png");
@@ -6512,10 +6512,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
             Assert.Equal(2048, backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings?.MaxTelemetryStorageMb);
 
-            ScrollViewer? stageScroll = window.FindControl<ScrollViewer>("StageScrollViewer");
-            if (stageScroll is not null)
+            ScrollViewer? settingsScroll = FindSingleDescendant<SettingsView>(window).FindControl<ScrollViewer>("SettingsScrollViewer");
+            if (settingsScroll is not null)
             {
-                stageScroll.Offset = new Vector(0, 820);
+                settingsScroll.Offset = new Vector(0, 820);
                 PumpUi(window);
             }
 
@@ -12599,6 +12599,283 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
             window.AllowExit = true;
             window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SettingsSearchAboutAndHomePairedTogglesWorkEndToEnd()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+
+        var backend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.SimplifiedChineseLanguageCode));
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            // 1. Home drop card right pane pairs Behavior monitoring & GPU toggles on the same horizontal row.
+            HomeView homeView = FindSingleDescendant<HomeView>(window);
+            Grid quickTogglesRow = Assert.IsType<Grid>(homeView.FindControl<Grid>("HomeQuickTogglesRow"));
+            ToggleButton monitoringToggle = Assert.IsType<ToggleButton>(homeView.FindControl<ToggleButton>("HomeBehaviorMonitoringToggle"));
+            ToggleButton gpuToggle = Assert.IsType<ToggleButton>(homeView.FindControl<ToggleButton>("HomeGpuToggle"));
+            Assert.True(quickTogglesRow.IsEffectivelyVisible);
+            Assert.True(monitoringToggle.IsEffectivelyVisible);
+            Assert.True(gpuToggle.IsEffectivelyVisible);
+
+            Point? monOrigin = monitoringToggle.TranslatePoint(new Point(0, 0), homeView);
+            Point? gpuOrigin = gpuToggle.TranslatePoint(new Point(0, 0), homeView);
+            Assert.NotNull(monOrigin);
+            Assert.NotNull(gpuOrigin);
+            Assert.True(Math.Abs(monOrigin.Value.Y - gpuOrigin.Value.Y) <= 1.0, "Paired toggles should sit on the same horizontal row.");
+            Assert.True(gpuOrigin.Value.X > monOrigin.Value.X + 40.0, "GPU toggle should sit to the right of Behavior monitoring toggle.");
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "ui-home-1160-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-home-1160-zh-dark.png");
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-home-1160-en-light.png");
+
+                window.Width = 1920;
+                window.Height = 1080;
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-home-1920-en-light.png");
+
+                window.Width = 1160;
+                window.Height = 700;
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+                PumpUi(window);
+            }
+
+            // 2. Settings sticky search bar filters live across sections/languages and keeps header pinned while scrolling.
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+            Border searchHeader = Assert.IsType<Border>(settingsView.FindControl<Border>("SettingsSearchHeader"));
+            ScrollViewer settingsScroll = Assert.IsType<ScrollViewer>(settingsView.FindControl<ScrollViewer>("SettingsScrollViewer"));
+            TextBox searchInput = Assert.IsType<TextBox>(settingsView.FindControl<TextBox>("SettingsSearchTextBox"));
+            StackPanel emptyState = Assert.IsType<StackPanel>(settingsView.FindControl<StackPanel>("SettingsSearchEmptyState"));
+
+            Assert.True(searchHeader.IsEffectivelyVisible);
+            Assert.False(emptyState.IsEffectivelyVisible);
+            Assert.False(viewModel.Settings.HasSearchQuery);
+            Assert.Equal(26, viewModel.Settings.Search.MatchCount);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "ui-settings-top-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-settings-top-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            Point? headerBeforeScroll = searchHeader.TranslatePoint(new Point(0, 0), window);
+            settingsScroll.Offset = new Vector(0, 1400);
+            PumpUi(window);
+            Point? headerAfterScroll = searchHeader.TranslatePoint(new Point(0, 0), window);
+            Assert.NotNull(headerBeforeScroll);
+            Assert.NotNull(headerAfterScroll);
+            Assert.Equal(headerBeforeScroll.Value.Y, headerAfterScroll.Value.Y, precision: 1);
+
+            // 3. About section shows GitHub author credit and ExternalLink repository button opening the exact repo URL.
+            TextBlock authorText = Assert.IsType<TextBlock>(settingsView.FindControl<TextBlock>("AboutAuthorText"));
+            Button repoButton = Assert.IsType<Button>(settingsView.FindControl<Button>("OpenProjectRepoButton"));
+            Assert.Equal(SettingsViewModel.AppAuthorDisplay, authorText.Text);
+            Assert.True(repoButton.IsEffectivelyVisible);
+            Assert.NotNull(repoButton.Command);
+
+            string? openedUrl = null;
+            viewModel.Settings.OpenExternalUrlOverride = url => openedUrl = url;
+            repoButton.Command.Execute(repoButton.CommandParameter);
+            Assert.Equal(SettingsViewModel.ProjectRepositoryUrl, openedUrl);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "ui-settings-about-bottom-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-settings-about-bottom-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            // Cross-language search ("network" in Chinese UI matches Default Network and Template Network).
+            viewModel.Settings.SearchQuery = "network";
+            PumpUi(window);
+            Assert.True(viewModel.Settings.HasSearchQuery);
+            Assert.True(viewModel.Settings.Search.ShowSectionSandboxDefaults);
+            Assert.True(viewModel.Settings.Search.ShowDefaultNetwork);
+            Assert.True(viewModel.Settings.Search.ShowSectionTemplateDefaults);
+            Assert.True(viewModel.Settings.Search.ShowTemplateNetwork);
+            Assert.False(viewModel.Settings.Search.ShowSectionGeneral);
+            Assert.True(viewModel.Settings.Search.IsSandboxDefaultsFirstVisible);
+            Assert.Equal(0.0, settingsScroll.Offset.Y, precision: 1);
+
+            // Cross-language search ("GPU" in Chinese UI matches Default GPU).
+            viewModel.Settings.SearchQuery = "GPU";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowSectionSandboxDefaults);
+            Assert.True(viewModel.Settings.Search.ShowDefaultGpu);
+            Assert.False(viewModel.Settings.Search.ShowSectionTemplateDefaults);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "ui-settings-search-gpu-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-settings-search-gpu-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            // Multi-term search narrows to Template Network only.
+            viewModel.Settings.SearchQuery = "模板 网络";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.False(viewModel.Settings.Search.ShowSectionSandboxDefaults);
+            Assert.True(viewModel.Settings.Search.ShowSectionTemplateDefaults);
+            Assert.True(viewModel.Settings.Search.ShowTemplateNetwork);
+            Assert.True(viewModel.Settings.Search.IsTemplateDefaultsFirstVisible);
+
+            // Live language switch refreshes match summary text cleanly.
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+            Assert.Equal("1 result", viewModel.Settings.Search.MatchSummaryText);
+
+            // Author username matches About section.
+            viewModel.Settings.SearchQuery = SettingsViewModel.GitHubUsername;
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowSectionAbout);
+            Assert.True(viewModel.Settings.Search.IsAboutFirstVisible);
+
+            // Non-matching query displays empty state and ClearSearch restores all 26 rows.
+            viewModel.Settings.SearchQuery = "nonexistent-setting-xyz";
+            PumpUi(window);
+            Assert.True(viewModel.Settings.Search.HasNoMatches);
+            Assert.True(emptyState.IsEffectivelyVisible);
+
+            viewModel.Settings.ClearSearchCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.Settings.HasSearchQuery);
+            Assert.False(emptyState.IsEffectivelyVisible);
+            Assert.Equal(26, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
+
+            // Ctrl+F focuses the search input cleanly.
+            searchInput.Text = string.Empty;
+            window.RaiseEvent(new KeyEventArgs
+            {
+                RoutedEvent = InputElement.KeyDownEvent,
+                Key = Key.F,
+                KeyModifiers = KeyModifiers.Control,
+            });
+            PumpUi(window);
+            Assert.True(searchInput.IsFocused);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public void SetupCompleteScreenShowsSandvisorIconWithBottomRightCheckBadge()
+    {
+        Assembly setupAssembly = SetupAndCliSecurityIntegrationTests.LoadSetupAssembly();
+        Type optionsType = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
+        Type vmType = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupViewModel", throwOnError: true)!;
+        Type screenEnum = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupScreen", throwOnError: true)!;
+        Type opModeEnum = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupOperationMode", throwOnError: true)!;
+        Type windowType = setupAssembly.GetType("Sandvisor.Setup.MainWindow", throwOnError: true)!;
+
+        string[] setupArgs = ["--lang", "zh-CN", "--theme", "light"];
+        object options = optionsType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!
+            .Invoke(null, [setupArgs])!;
+        object vm = Activator.CreateInstance(
+            vmType,
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+            binder: null,
+            args: [options],
+            culture: null)!;
+
+        Window setupWindow = (Window)Activator.CreateInstance(
+            windowType,
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+            binder: null,
+            args: [vm],
+            culture: null)!;
+        setupWindow.Styles.Add(new global::Avalonia.Markup.Xaml.Styling.StyleInclude(new Uri("avares://Sandvisor.Setup/App.axaml"))
+        {
+            Source = new Uri("avares://Sandvisor.Setup/Styles/SetupTheme.axaml"),
+        });
+
+        setupWindow.Show();
+        try
+        {
+            PropertyInfo currentScreenProp = vmType.GetProperty("CurrentScreen")!;
+            PropertyInfo opModeProp = vmType.GetProperty("OperationMode")!;
+            object installMode = Enum.Parse(opModeEnum, "Install");
+            object uninstallMode = Enum.Parse(opModeEnum, "Uninstall");
+            object completeScreen = Enum.Parse(screenEnum, "Complete");
+
+            opModeProp.SetValue(vm, installMode);
+            currentScreenProp.SetValue(vm, completeScreen);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            setupWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Light;
+            PumpUi(setupWindow);
+
+            Panel badgeHost = Assert.IsType<Panel>(setupWindow.FindControl<Panel>("InstallCompleteBadgeHost"));
+            Border checkBadge = Assert.IsType<Border>(setupWindow.FindControl<Border>("InstallCompleteCheckBadge"));
+            Assert.True(badgeHost.IsEffectivelyVisible);
+            Assert.True(checkBadge.IsEffectivelyVisible);
+
+            Point? hostOrigin = badgeHost.TranslatePoint(new Point(0, 0), setupWindow);
+            Point? badgeOrigin = checkBadge.TranslatePoint(new Point(0, 0), setupWindow);
+            Assert.NotNull(hostOrigin);
+            Assert.NotNull(badgeOrigin);
+            Assert.True(badgeOrigin.Value.X > hostOrigin.Value.X + 20.0, "Check badge should sit at the right edge of the Sandvisor icon.");
+            Assert.True(badgeOrigin.Value.Y > hostOrigin.Value.Y + 20.0, "Check badge should sit at the bottom edge of the Sandvisor icon.");
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(setupWindow, captureDir, "ui-setup-complete-light.png", minWidth: 500, minHeight: 400);
+
+                setupWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Dark;
+                PumpUi(setupWindow);
+                CaptureIfRequested(setupWindow, captureDir, "ui-setup-complete-dark.png", minWidth: 500, minHeight: 400);
+                setupWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Light;
+                PumpUi(setupWindow);
+            }
+
+            // Uninstall complete keeps neutral slate check instead of install brand badge.
+            opModeProp.SetValue(vm, uninstallMode);
+            PumpUi(setupWindow);
+            Assert.False(badgeHost.IsEffectivelyVisible);
+        }
+        finally
+        {
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            setupWindow.Close();
         }
     }
 

@@ -56,6 +56,7 @@ public enum IconKind
     Sliders,
     AlertTriangle,
     Unplug,
+    ExternalLink,
 }
 
 /// <summary>
@@ -462,6 +463,15 @@ public sealed class SvgIcon : Control
                     "M7.5 13.5L10 11",
                     "M10.5 16.5L13 14",
                     "M12 6l6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z",
+                ],
+                [],
+                []),
+
+            IconKind.ExternalLink => new(
+                [
+                    "M15 3H21V9",
+                    "M10 14L21 3",
+                    "M18 13V19A2 2 0 0 1 16 21H5A2 2 0 0 1 3 19V8A2 2 0 0 1 5 6H11",
                 ],
                 [],
                 []),

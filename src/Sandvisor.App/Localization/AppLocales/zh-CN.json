@@ -720,5 +720,14 @@
   "StatusPopover.ConnectedRunningFormat": "已连接（{0} 个运行中）",
   "StatusPopover.Unavailable": "暂不可用",
   "StatusPopover.Paused": "已暂停",
-  "StatusPopover.Ready": "已就绪"
+  "StatusPopover.Ready": "已就绪",
+  "Settings.SearchPlaceholder": "搜索设置…",
+  "Settings.SearchClearTooltip": "清除搜索",
+  "Settings.SearchResultsFormat": "匹配 {0} 项",
+  "Settings.SearchSingleResult": "匹配 1 项",
+  "Settings.SearchEmptyTitle": "未找到匹配的设置项",
+  "Settings.SearchClearButton": "清除搜索",
+  "Settings.AboutRepoTooltip": "GitHub 仓库 (JerryLinLinLin/sandvisor)",
+  "Home.PrefBehaviorMonitoring": "行为监视",
+  "Home.PrefGpu": "显卡加速"
 }

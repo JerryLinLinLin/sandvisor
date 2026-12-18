@@ -1,0 +1,268 @@
+using CommunityToolkit.Mvvm.ComponentModel;
+using Sandvisor.App.Localization;
+
+namespace Sandvisor.App.ViewModels;
+
+/// <summary>
+/// Tracks live search visibility across all Settings sections and rows using compiled
+/// Native AOT bindings. Matches localized section titles, row labels, subtitles, and
+/// cross-language aliases across space-separated query terms.
+/// </summary>
+public sealed partial class SettingsSearchFilter : ObservableObject
+{
+    private const int TotalSettingsRowCount = 26;
+
+    // Section 1: General & Appearance
+    [ObservableProperty] public partial bool ShowLanguage { get; set; } = true;
+    [ObservableProperty] public partial bool ShowAppearance { get; set; } = true;
+    [ObservableProperty] public partial bool ShowSidebarMica { get; set; } = true;
+    [ObservableProperty] public partial bool ShowToastPosition { get; set; } = true;
+    [ObservableProperty] public partial bool ShowAnimations { get; set; } = true;
+    [ObservableProperty] public partial bool ShowExplorerMenu { get; set; } = true;
+    [ObservableProperty] public partial bool ShowSectionGeneral { get; set; } = true;
+
+    // Section 2: Sandbox Defaults
+    [ObservableProperty] public partial bool ShowDefaultLifecycle { get; set; } = true;
+    [ObservableProperty] public partial bool ShowDefaultNetwork { get; set; } = true;
+    [ObservableProperty] public partial bool ShowDefaultTemplate { get; set; } = true;
+    [ObservableProperty] public partial bool ShowDefaultDropLocation { get; set; } = true;
+    [ObservableProperty] public partial bool ShowDefaultResources { get; set; } = true;
+    [ObservableProperty] public partial bool ShowDefaultGpu { get; set; } = true;
+    [ObservableProperty] public partial bool ShowDefaultClipboard { get; set; } = true;
+    [ObservableProperty] public partial bool ShowDefaultBorderColor { get; set; } = true;
+    [ObservableProperty] public partial bool ShowGracePeriod { get; set; } = true;
+    [ObservableProperty] public partial bool ShowSectionSandboxDefaults { get; set; } = true;
+
+    // Section 3: Template Editor Defaults
+    [ObservableProperty] public partial bool ShowTemplateResources { get; set; } = true;
+    [ObservableProperty] public partial bool ShowTemplateNetwork { get; set; } = true;
+    [ObservableProperty] public partial bool ShowTemplateClipboard { get; set; } = true;
+    [ObservableProperty] public partial bool ShowSectionTemplateDefaults { get; set; } = true;
+
+    // Section 4: Behavior Analysis
+    [ObservableProperty] public partial bool ShowBehaviorMonitoring { get; set; } = true;
+    [ObservableProperty] public partial bool ShowMaxTelemetryStorage { get; set; } = true;
+    [ObservableProperty] public partial bool ShowSectionBehaviorAnalysis { get; set; } = true;
+
+    // Section 5: Quick Launch & Storage
+    [ObservableProperty] public partial bool ShowWarmStandby { get; set; } = true;
+    [ObservableProperty] public partial bool ShowStorageLocation { get; set; } = true;
+    [ObservableProperty] public partial bool ShowServiceStatus { get; set; } = true;
+    [ObservableProperty] public partial bool ShowSectionSystem { get; set; } = true;
+
+    // Section 6: Logging & Diagnostics
+    [ObservableProperty] public partial bool ShowLogLevel { get; set; } = true;
+    [ObservableProperty] public partial bool ShowDiagnosticsBundle { get; set; } = true;
+    [ObservableProperty] public partial bool ShowSectionDiagnostics { get; set; } = true;
+
+    // Section 7: About
+    [ObservableProperty] public partial bool ShowSectionAbout { get; set; } = true;
+
+    // First-visible section flags (keeps top spacing crisp when earlier sections are filtered out)
+    [ObservableProperty] public partial bool IsGeneralFirstVisible { get; set; } = true;
+    [ObservableProperty] public partial bool IsSandboxDefaultsFirstVisible { get; set; }
+    [ObservableProperty] public partial bool IsTemplateDefaultsFirstVisible { get; set; }
+    [ObservableProperty] public partial bool IsBehaviorAnalysisFirstVisible { get; set; }
+    [ObservableProperty] public partial bool IsSystemFirstVisible { get; set; }
+    [ObservableProperty] public partial bool IsDiagnosticsFirstVisible { get; set; }
+    [ObservableProperty] public partial bool IsAboutFirstVisible { get; set; }
+
+    [ObservableProperty] public partial int MatchCount { get; set; } = TotalSettingsRowCount;
+    [ObservableProperty] public partial string MatchSummaryText { get; set; } = string.Empty;
+    [ObservableProperty] public partial bool HasNoMatches { get; set; }
+
+    public void Apply(string? query, string contextMenuSubtitle, string dataRootPath, string versionDisplay)
+    {
+        string trimmed = query?.Trim() ?? string.Empty;
+        if (trimmed.Length == 0)
+        {
+            ShowAll();
+            return;
+        }
+
+        string[] terms = trimmed.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        Loc loc = Loc.Instance;
+
+        // Section 1: General & Appearance
+        string secGeneral = $"{loc.SettingsSectionGeneral} general appearance 通用 外观";
+        ShowLanguage = Matches(terms, secGeneral, loc.SettingsLanguage, "language locale english chinese 显示语言 中文 英文");
+        ShowAppearance = Matches(terms, secGeneral, loc.SettingsAppearanceLabel, $"{loc.SettingsThemeSystem} {loc.SettingsThemeLight} {loc.SettingsThemeDark} theme light dark system 主题 浅色 深色 跟随系统");
+        ShowSidebarMica = Matches(terms, secGeneral, loc.SettingsSidebarMicaLabel, $"{loc.SettingsSidebarMicaSub} mica backdrop sidebar translucent 侧边栏 材质 半透明");
+        ShowToastPosition = Matches(terms, secGeneral, loc.SettingsToastPositionLabel, $"{loc.SettingsToastPosBottomRight} {loc.SettingsToastPosTopRight} {loc.SettingsToastPosBottomLeft} {loc.SettingsToastPosTopLeft} toast notification position corner 通知 弹窗 位置");
+        ShowAnimations = Matches(terms, secGeneral, loc.SettingsAnimationsLabel, $"{loc.SettingsAnimationsSub} animation transition motion 界面动画 过渡");
+        ShowExplorerMenu = Matches(terms, secGeneral, loc.SettingsExplorerMenuLabel, $"{contextMenuSubtitle} explorer context menu right click shell 资源管理器 右键菜单");
+        ShowSectionGeneral = ShowLanguage || ShowAppearance || ShowSidebarMica || ShowToastPosition || ShowAnimations || ShowExplorerMenu;
+
+        // Section 2: Sandbox Defaults
+        string secSandbox = $"{loc.SettingsSectionSandboxDefaults} sandbox defaults 新沙盒 默认配置";
+        ShowDefaultLifecycle = Matches(terms, secSandbox, loc.SettingsDefaultLifecycleLabel, $"{loc.HomePrefAutoClean} {loc.HomePrefKeepData} {loc.TipHomeLifecycle} lifecycle ephemeral persistent auto clean keep data 关闭后 自动清理 保留数据");
+        ShowDefaultNetwork = Matches(terms, secSandbox, loc.SettingsDefaultNetworkLabel, $"{loc.HomePrefOffline} {loc.HomePrefInternetOnly} {loc.TipHomeNetwork} network offline internet nat vpn bridge 网络 断网 仅外网 自定义");
+        ShowDefaultTemplate = Matches(terms, secSandbox, loc.SettingsDefaultTemplateLabel, "template software 软件模板 模板");
+        ShowDefaultDropLocation = Matches(terms, secSandbox, loc.SettingsDefaultDropLocationLabel, $"{loc.SettingsDefaultDropLocationSub} {loc.SettingsDropLocationDownloads} {loc.SettingsDropLocationDesktop} drop location folder downloads desktop 文件放入 下载 桌面");
+        ShowDefaultResources = Matches(terms, secSandbox, loc.SettingsDefaultResourcesLabel, "cpu memory ram cores resources 内存 核 资源");
+        ShowDefaultGpu = Matches(terms, secSandbox, loc.SettingsDefaultGpuLabel, $"{loc.SettingsDefaultGpuTooltip} gpu graphics acceleration 显卡 加速");
+        ShowDefaultClipboard = Matches(terms, secSandbox, loc.SettingsDefaultClipboardLabel, $"{loc.SandboxesClipboardDisabled} {loc.SandboxesClipboardHostToGuest} {loc.SandboxesClipboardBidirectional} clipboard copy paste 剪贴板");
+        ShowDefaultBorderColor = Matches(terms, secSandbox, loc.SettingsDefaultBorderColorLabel, "border color accent window 窗口边框 颜色");
+        ShowGracePeriod = Matches(terms, secSandbox, loc.SettingsGracePeriodLabel, $"{loc.TipSettingsGracePeriod} grace delay exit auto clean 延迟清理 关闭后");
+        ShowSectionSandboxDefaults = ShowDefaultLifecycle || ShowDefaultNetwork || ShowDefaultTemplate || ShowDefaultDropLocation || ShowDefaultResources || ShowDefaultGpu || ShowDefaultClipboard || ShowDefaultBorderColor || ShowGracePeriod;
+
+        // Section 3: Template Editor Defaults
+        string secTemplate = $"{loc.SettingsSectionTemplateDefaults} {loc.TipSettingsTemplateDefaults} template editor defaults 模板编辑 模板";
+        ShowTemplateResources = Matches(terms, secTemplate, loc.SettingsDefaultResourcesLabel, "cpu memory ram cores resources 内存 核 资源");
+        ShowTemplateNetwork = Matches(terms, secTemplate, loc.SettingsDefaultNetworkLabel, $"{loc.HomePrefOffline} {loc.HomePrefInternetOnly} network offline internet nat vpn 网络 断网 仅外网 自定义");
+        ShowTemplateClipboard = Matches(terms, secTemplate, loc.SettingsDefaultClipboardLabel, "clipboard copy paste 剪贴板");
+        ShowSectionTemplateDefaults = ShowTemplateResources || ShowTemplateNetwork || ShowTemplateClipboard;
+
+        // Section 4: Behavior Analysis
+        string secBehavior = $"{loc.SettingsSectionBehaviorAnalysis} behavior analysis inspector telemetry 行为监视 行为分析";
+        ShowBehaviorMonitoring = Matches(terms, secBehavior, loc.SettingsEnableBehaviorMonitoringLabel, $"{loc.TipSettingsBehaviorMonitoring} monitoring process file registry network 进程 文件 注册表");
+        ShowMaxTelemetryStorage = Matches(terms, secBehavior, loc.SettingsMaxTelemetryStorageLabel, $"{loc.TipSettingsMaxTelemetryStorage} storage quota limit trace sqlite 容量 上限 记录");
+        ShowSectionBehaviorAnalysis = ShowBehaviorMonitoring || ShowMaxTelemetryStorage;
+
+        // Section 5: Quick Launch & Storage
+        string secSystem = $"{loc.SettingsSectionSystem} quick launch storage system 快速启动 存储 系统";
+        ShowWarmStandby = Matches(terms, secSystem, loc.SettingsWarmStandby, $"{loc.TipSettingsWarmStandby} warm standby quick launch background 后台快速启动 待命");
+        ShowStorageLocation = Matches(terms, secSystem, loc.SettingsStorageLocationLabel, $"{dataRootPath} {loc.TipSettingsDataRoot} storage folder directory data root vhdx disk 存储位置 目录 磁盘");
+        ShowServiceStatus = Matches(terms, secSystem, loc.SettingsServiceStatusLabel, $"{loc.SettingsServiceConnected} {loc.SettingsServiceDisconnected} service daemon status 后台服务 状态");
+        ShowSectionSystem = ShowWarmStandby || ShowStorageLocation || ShowServiceStatus;
+
+        // Section 6: Logging & Diagnostics
+        string secDiag = $"{loc.SettingsSectionDiagnostics} logging diagnostics 日志 诊断";
+        ShowLogLevel = Matches(terms, secDiag, loc.SettingsLogLevelLabel, $"{loc.SettingsLogLevelSub} {loc.SettingsLogLevelStandard} {loc.SettingsLogLevelDebug} log level debug standard 日志级别 标准 调试");
+        ShowDiagnosticsBundle = Matches(terms, secDiag, loc.SettingsDiagnosticsBundleLabel, $"{loc.SettingsDiagnosticsBundleSub} {loc.SettingsExportDiagnosticsButton} diagnostics export zip bundle 诊断日志包 打包");
+        ShowSectionDiagnostics = ShowLogLevel || ShowDiagnosticsBundle;
+
+        // Section 7: About
+        string secAbout = $"{loc.SettingsSectionAbout} about 关于";
+        ShowSectionAbout = Matches(
+            terms,
+            secAbout,
+            $"{loc.AppTitle} {SettingsViewModel.AppAuthorDisplay} {SettingsViewModel.GitHubUsername}",
+            $"{loc.SettingsAboutDescription} {loc.SettingsViewLicensesButton} {loc.SettingsAboutRepoTooltip} {versionDisplay} {SettingsViewModel.ProjectRepositoryUrl} github license open source repository author 版本 开源许可 仓库 作者");
+
+        int matches = 0;
+        if (ShowLanguage) { matches++; }
+        if (ShowAppearance) { matches++; }
+        if (ShowSidebarMica) { matches++; }
+        if (ShowToastPosition) { matches++; }
+        if (ShowAnimations) { matches++; }
+        if (ShowExplorerMenu) { matches++; }
+        if (ShowDefaultLifecycle) { matches++; }
+        if (ShowDefaultNetwork) { matches++; }
+        if (ShowDefaultTemplate) { matches++; }
+        if (ShowDefaultDropLocation) { matches++; }
+        if (ShowDefaultResources) { matches++; }
+        if (ShowDefaultGpu) { matches++; }
+        if (ShowDefaultClipboard) { matches++; }
+        if (ShowDefaultBorderColor) { matches++; }
+        if (ShowGracePeriod) { matches++; }
+        if (ShowTemplateResources) { matches++; }
+        if (ShowTemplateNetwork) { matches++; }
+        if (ShowTemplateClipboard) { matches++; }
+        if (ShowBehaviorMonitoring) { matches++; }
+        if (ShowMaxTelemetryStorage) { matches++; }
+        if (ShowWarmStandby) { matches++; }
+        if (ShowStorageLocation) { matches++; }
+        if (ShowServiceStatus) { matches++; }
+        if (ShowLogLevel) { matches++; }
+        if (ShowDiagnosticsBundle) { matches++; }
+        if (ShowSectionAbout) { matches++; }
+
+        MatchCount = matches;
+        HasNoMatches = matches == 0;
+        MatchSummaryText = matches == 1
+            ? Loc.GetApp("Settings.SearchSingleResult")
+            : Loc.FormatApp("Settings.SearchResultsFormat", matches);
+
+        UpdateFirstVisibleSectionFlags();
+    }
+
+    private void ShowAll()
+    {
+        ShowLanguage = true;
+        ShowAppearance = true;
+        ShowSidebarMica = true;
+        ShowToastPosition = true;
+        ShowAnimations = true;
+        ShowExplorerMenu = true;
+        ShowSectionGeneral = true;
+
+        ShowDefaultLifecycle = true;
+        ShowDefaultNetwork = true;
+        ShowDefaultTemplate = true;
+        ShowDefaultDropLocation = true;
+        ShowDefaultResources = true;
+        ShowDefaultGpu = true;
+        ShowDefaultClipboard = true;
+        ShowDefaultBorderColor = true;
+        ShowGracePeriod = true;
+        ShowSectionSandboxDefaults = true;
+
+        ShowTemplateResources = true;
+        ShowTemplateNetwork = true;
+        ShowTemplateClipboard = true;
+        ShowSectionTemplateDefaults = true;
+
+        ShowBehaviorMonitoring = true;
+        ShowMaxTelemetryStorage = true;
+        ShowSectionBehaviorAnalysis = true;
+
+        ShowWarmStandby = true;
+        ShowStorageLocation = true;
+        ShowServiceStatus = true;
+        ShowSectionSystem = true;
+
+        ShowLogLevel = true;
+        ShowDiagnosticsBundle = true;
+        ShowSectionDiagnostics = true;
+
+        ShowSectionAbout = true;
+
+        MatchCount = TotalSettingsRowCount;
+        HasNoMatches = false;
+        MatchSummaryText = string.Empty;
+
+        UpdateFirstVisibleSectionFlags();
+    }
+
+    private void UpdateFirstVisibleSectionFlags()
+    {
+        bool seenFirst = false;
+
+        IsGeneralFirstVisible = ClaimFirst(ShowSectionGeneral, ref seenFirst);
+        IsSandboxDefaultsFirstVisible = ClaimFirst(ShowSectionSandboxDefaults, ref seenFirst);
+        IsTemplateDefaultsFirstVisible = ClaimFirst(ShowSectionTemplateDefaults, ref seenFirst);
+        IsBehaviorAnalysisFirstVisible = ClaimFirst(ShowSectionBehaviorAnalysis, ref seenFirst);
+        IsSystemFirstVisible = ClaimFirst(ShowSectionSystem, ref seenFirst);
+        IsDiagnosticsFirstVisible = ClaimFirst(ShowSectionDiagnostics, ref seenFirst);
+        IsAboutFirstVisible = ClaimFirst(ShowSectionAbout, ref seenFirst);
+    }
+
+    private static bool ClaimFirst(bool isVisible, ref bool seenFirst)
+    {
+        if (!isVisible || seenFirst)
+        {
+            return false;
+        }
+
+        seenFirst = true;
+        return true;
+    }
+
+    private static bool Matches(string[] terms, string sectionText, string primaryText, string extraText)
+    {
+        for (int i = 0; i < terms.Length; i++)
+        {
+            string term = terms[i];
+            bool hit = sectionText.Contains(term, StringComparison.OrdinalIgnoreCase)
+                || primaryText.Contains(term, StringComparison.OrdinalIgnoreCase)
+                || extraText.Contains(term, StringComparison.OrdinalIgnoreCase);
+            if (!hit)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+}

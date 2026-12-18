@@ -313,6 +313,12 @@
   <Style Selector="TextBlock.SettingsSectionHeader.First">
     <Setter Property="Margin" Value="2,0,0,10" />
   </Style>
+  <Style Selector="StackPanel.SettingsSectionHeaderRow">
+    <Setter Property="Margin" Value="2,32,0,10" />
+  </Style>
+  <Style Selector="StackPanel.SettingsSectionHeaderRow.First">
+    <Setter Property="Margin" Value="2,0,0,10" />
+  </Style>
   <Style Selector="TextBlock.SecTitle">
     <Setter Property="FontSize" Value="13" />
     <Setter Property="FontWeight" Value="SemiBold" />

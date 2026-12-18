@@ -806,6 +806,14 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string StatusPopoverPaused => GetApp("StatusPopover.Paused");
     public string StatusPopoverReady => GetApp("StatusPopover.Ready");
 
+    public string SettingsSearchPlaceholder => GetApp("Settings.SearchPlaceholder");
+    public string SettingsSearchClearTooltip => GetApp("Settings.SearchClearTooltip");
+    public string SettingsSearchEmptyTitle => GetApp("Settings.SearchEmptyTitle");
+    public string SettingsSearchClearButton => GetApp("Settings.SearchClearButton");
+    public string SettingsAboutRepoTooltip => GetApp("Settings.AboutRepoTooltip");
+    public string HomePrefBehaviorMonitoring => GetApp("Home.PrefBehaviorMonitoring");
+    public string HomePrefGpu => GetApp("Home.PrefGpu");
+
     public static bool HasAppKey(string? key) => AppStrings.HasKey(key);
 
     public static string GetApp(string key) => AppStrings.Get(key);

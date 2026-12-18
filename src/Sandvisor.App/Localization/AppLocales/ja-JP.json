@@ -720,5 +720,14 @@
   "StatusPopover.ConnectedRunningFormat": "接続済み（{0} 件実行中）",
   "StatusPopover.Unavailable": "利用不可",
   "StatusPopover.Paused": "一時停止中",
-  "StatusPopover.Ready": "準備完了"
+  "StatusPopover.Ready": "準備完了",
+  "Settings.SearchPlaceholder": "設定を検索…",
+  "Settings.SearchClearTooltip": "検索をクリア",
+  "Settings.SearchResultsFormat": "{0} 件一致",
+  "Settings.SearchSingleResult": "1 件一致",
+  "Settings.SearchEmptyTitle": "一致する設定が見つかりません",
+  "Settings.SearchClearButton": "検索をクリア",
+  "Settings.AboutRepoTooltip": "GitHub リポジトリ (JerryLinLinLin/sandvisor)",
+  "Home.PrefBehaviorMonitoring": "動作監視",
+  "Home.PrefGpu": "GPU"
 }

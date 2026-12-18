@@ -720,5 +720,14 @@
   "StatusPopover.ConnectedRunningFormat": "Connected ({0} running)",
   "StatusPopover.Unavailable": "Unavailable",
   "StatusPopover.Paused": "Paused",
-  "StatusPopover.Ready": "Ready"
+  "StatusPopover.Ready": "Ready",
+  "Settings.SearchPlaceholder": "Search settings…",
+  "Settings.SearchClearTooltip": "Clear search",
+  "Settings.SearchResultsFormat": "{0} results",
+  "Settings.SearchSingleResult": "1 result",
+  "Settings.SearchEmptyTitle": "No matching settings",
+  "Settings.SearchClearButton": "Clear search",
+  "Settings.AboutRepoTooltip": "GitHub repository (JerryLinLinLin/sandvisor)",
+  "Home.PrefBehaviorMonitoring": "Monitoring",
+  "Home.PrefGpu": "GPU"
 }
