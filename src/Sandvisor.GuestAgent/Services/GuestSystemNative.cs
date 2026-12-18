@@ -132,6 +132,14 @@ internal static unsafe partial class GuestSystemNative
             ((long)DwHighDateTime << 32) | DwLowDateTime;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct SecurityAttributes
+    {
+        public uint Length;
+        public nint SecurityDescriptor;
+        public int InheritHandle;
+    }
+
     internal const uint CreateSuspended = 0x00000004u;
     internal const uint CreateNewConsole = 0x00000010u;
     internal const uint ExtendedStartupInfoPresent = 0x00080000u;
@@ -175,6 +183,12 @@ internal static unsafe partial class GuestSystemNative
 
     internal const uint SidTypeUser = 1u;
     internal const int HResultAlreadyExists = unchecked((int)0x800700B7);
+    internal const uint SddlRevision1 = 1u;
+    internal const uint RegOptionVolatile = 0x00000001u;
+    internal const uint RegBinary = 3u;
+    internal const uint KeyQueryValue = 0x0001u;
+    internal const uint KeySetValue = 0x0002u;
+    internal const uint KeyWow6464Key = 0x0100u;
 
     internal static readonly nint s_hkeyLocalMachine = new(unchecked((int)0x80000002));
     internal static readonly nint s_hkeyUsers = new(unchecked((int)0x80000003));
@@ -184,6 +198,11 @@ internal static unsafe partial class GuestSystemNative
         if (sizeof(nint) == 8 && sizeof(ProcessEntry32W) != 568)
         {
             throw new InvalidOperationException($"ProcessEntry32W size mismatch: {sizeof(ProcessEntry32W)} != 568.");
+        }
+
+        if (sizeof(nint) == 8 && sizeof(SecurityAttributes) != 24)
+        {
+            throw new InvalidOperationException($"SecurityAttributes size mismatch: {sizeof(SecurityAttributes)} != 24.");
         }
     }
 
@@ -195,6 +214,11 @@ internal static unsafe partial class GuestSystemNative
     [LibraryImport("kernel32.dll", EntryPoint = "GetProcessId", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial uint GetProcessId(SafeKernelHandle processHandle);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "ProcessIdToSessionId", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool ProcessIdToSessionId(uint processId, out uint sessionId);
 
     [LibraryImport("kernel32.dll", EntryPoint = "GetCurrentProcess")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -455,6 +479,77 @@ internal static unsafe partial class GuestSystemNative
     [LibraryImport("advapi32.dll", EntryPoint = "RegFlushKey")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial int RegFlushKey(nint keyHandle);
+
+    [LibraryImport(
+        "advapi32.dll",
+        EntryPoint = "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+        StringMarshalling = StringMarshalling.Utf16,
+        SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string stringSecurityDescriptor,
+        uint stringSdRevision,
+        out nint securityDescriptor,
+        out uint securityDescriptorSize);
+
+    [LibraryImport(
+        "advapi32.dll",
+        EntryPoint = "RegCreateKeyExW",
+        StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial int RegCreateKeyExW(
+        nint hKey,
+        string lpSubKey,
+        uint reserved,
+        string? lpClass,
+        uint dwOptions,
+        uint samDesired,
+        SecurityAttributes* lpSecurityAttributes,
+        out nint phkResult,
+        out uint lpdwDisposition);
+
+    [LibraryImport(
+        "advapi32.dll",
+        EntryPoint = "RegOpenKeyExW",
+        StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial int RegOpenKeyExW(
+        nint hKey,
+        string lpSubKey,
+        uint ulOptions,
+        uint samDesired,
+        out nint phkResult);
+
+    [LibraryImport(
+        "advapi32.dll",
+        EntryPoint = "RegSetValueExW",
+        StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial int RegSetValueExW(
+        nint hKey,
+        string lpValueName,
+        uint reserved,
+        uint dwType,
+        byte* lpData,
+        uint cbData);
+
+    [LibraryImport(
+        "advapi32.dll",
+        EntryPoint = "RegQueryValueExW",
+        StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial int RegQueryValueExW(
+        nint hKey,
+        string lpValueName,
+        nint reserved,
+        out uint lpType,
+        byte* lpData,
+        ref uint lpcbData);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "RegCloseKey")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial int RegCloseKey(nint hKey);
 
     [LibraryImport("dnsapi.dll", EntryPoint = "DnsFlushResolverCache", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

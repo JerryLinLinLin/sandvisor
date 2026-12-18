@@ -119,6 +119,8 @@ public static class GuestControlCommands
     public const string PrepareGpuDrivers = "PrepareGpuDrivers";
     public const string CleanupGpuDrivers = "CleanupGpuDrivers";
     public const string VerifyGpuReady = "VerifyGpuReady";
+    public const string BootstrapSessionKey = "BootstrapSessionKey";
+    public const string ConfigureClipboardPolicy = "ConfigureClipboardPolicy";
     public const string ShutdownGuest = "ShutdownGuest";
 }
 
@@ -262,7 +264,9 @@ public sealed record GuestControlRequest(
     int? VpnMtu = null,
     string? VpnTunnelExecutablePath = null,
     string? VpnAdapterName = null,
-    string? ExpectedGpuDriverHash = null);
+    string? ExpectedGpuDriverHash = null,
+    string? SessionKeyBase64 = null,
+    bool? RestrictGuestToHostClipboard = null);
 
 public sealed record GuestControlResponse(
     string RequestId,
@@ -284,7 +288,8 @@ public sealed record GuestControlResponse(
     bool? VpnTunnelActive = null,
     string? AgentInstanceId = null,
     bool? GpuReady = null,
-    string? GpuStatusDetail = null);
+    string? GpuStatusDetail = null,
+    int? AuthProtocolVersion = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

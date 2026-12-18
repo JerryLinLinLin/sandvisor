@@ -53,6 +53,12 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     private const int MinStorageMb = 64;
     private const int MaxStorageMb = 16384;
     private const int CopyBufferSizeBytes = 65536;
+    private const long MaxArtifactFileBytes = 512L * 1024 * 1024;
+    private const long MaxArtifactBatchBytes = 2L * 1024 * 1024 * 1024;
+    private const long MaxMemoryDumpBytes = 8L * 1024 * 1024 * 1024;
+    private const long MinHostFreeDiskReserveBytes = 1024L * 1024 * 1024;
+
+    private static readonly TimeSpan s_memoryDumpTransferTimeout = TimeSpan.FromMinutes(10);
 
     private static readonly TimeSpan s_defaultIdleDatabaseTimeout = TimeSpan.FromSeconds(90);
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -1066,21 +1072,30 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
             try
             {
+                long remainingBatchBytes = MaxArtifactBatchBytes;
                 if (isRunning)
                 {
                     for (int i = 0; i < requestedGuestPaths.Count; i++)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         string guestPath = requestedGuestPaths[i];
+                        if (remainingBatchBytes <= 0)
+                        {
+                            skippedEntries.Add($"{guestPath} (Exceeded artifact batch size limit)");
+                            continue;
+                        }
+
                         string stagedFile = Path.Combine(stagingDir, $"item-{i:D4}.bin");
 
                         try
                         {
+                            long perFileLimit = Math.Min(MaxArtifactFileBytes, remainingBatchBytes);
                             await _guestControlClient
                                 .ReadFileAsync(
                                     runningSession!.RuntimeVmId,
                                     guestPath,
                                     stagedFile,
+                                    maxBytes: perFileLimit,
                                     cancellationToken: cancellationToken)
                                 .ConfigureAwait(false);
 
@@ -1089,13 +1104,18 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                                 stagedFile,
                                 DateTimeOffset.UtcNow,
                                 cancellationToken).ConfigureAwait(false);
+                            remainingBatchBytes = Math.Max(0L, remainingBatchBytes - artifact.SizeBytes);
                             stagedArtifacts.Add(artifact);
                         }
                         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                         {
                             throw;
                         }
-                        catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException or UnauthorizedAccessException)
+                        catch (Exception ex) when (ex is IOException
+                            or InvalidDataException
+                            or TimeoutException
+                            or InvalidOperationException
+                            or UnauthorizedAccessException)
                         {
                             LogArtifactExtractionSkipped(_logger, trimmedId, guestPath, ex);
                             skippedEntries.Add($"{guestPath} ({ex.Message})");
@@ -1146,17 +1166,26 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                             continue;
                         }
 
+                        if (remainingBatchBytes <= 0)
+                        {
+                            skippedEntries.Add($"{guestPath} (Exceeded artifact batch size limit)");
+                            continue;
+                        }
+
                         string stagedFile = Path.Combine(stagingDir, $"item-{i:D4}.bin");
                         try
                         {
                             DateTime lastWriteUtc = File.GetLastWriteTimeUtc(resolvedSourcePath);
-                            await CopyFileAsync(resolvedSourcePath, stagedFile, cancellationToken).ConfigureAwait(false);
+                            long perFileLimit = Math.Min(MaxArtifactFileBytes, remainingBatchBytes);
+                            await CopyFileAsync(resolvedSourcePath, stagedFile, perFileLimit, cancellationToken)
+                                .ConfigureAwait(false);
 
                             StagedArtifact artifact = await BuildStagedArtifactMetadataAsync(
                                 guestPath,
                                 stagedFile,
                                 new DateTimeOffset(DateTime.SpecifyKind(lastWriteUtc, DateTimeKind.Utc)),
                                 cancellationToken).ConfigureAwait(false);
+                            remainingBatchBytes = Math.Max(0L, remainingBatchBytes - artifact.SizeBytes);
                             stagedArtifacts.Add(artifact);
                         }
                         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1359,6 +1388,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             {
                 await using (destinationStream.ConfigureAwait(false))
                 {
+                    GuestControlClient.EnsureHostFreeSpaceReserve(outputPath, MinHostFreeDiskReserveBytes);
+
                     guestDumpPath = await _guestControlClient
                         .DumpProcessMemoryAsync(runningSession.RuntimeVmId, dumpRequest.ProcessId, cancellationToken)
                         .ConfigureAwait(false);
@@ -1369,6 +1400,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                             guestDumpPath,
                             destinationStream,
                             deleteAfterRead: true,
+                            maxBytes: MaxMemoryDumpBytes,
+                            overallTimeout: s_memoryDumpTransferTimeout,
                             cancellationToken: cancellationToken)
                         .ConfigureAwait(false);
 
@@ -1395,6 +1428,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     guestDumpPath,
                     outputPath,
                     deleteAfterRead: true,
+                    maxBytes: MaxMemoryDumpBytes,
+                    overallTimeout: s_memoryDumpTransferTimeout,
                     cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -1848,8 +1883,18 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     private static async Task CopyFileAsync(
         string sourcePath,
         string destinationPath,
+        long maxBytes,
         CancellationToken cancellationToken)
     {
+        GuestControlClient.EnsureHostFreeSpaceReserve(destinationPath, MinHostFreeDiskReserveBytes);
+
+        var sourceInfo = new FileInfo(sourcePath);
+        if (sourceInfo.Length > maxBytes)
+        {
+            throw new IOException(
+                $"File '{sourcePath}' ({sourceInfo.Length} bytes) exceeds the maximum allowed extraction limit ({maxBytes} bytes).");
+        }
+
         await using var sourceStream = new FileStream(
             sourcePath,
             FileMode.Open,
@@ -1866,7 +1911,26 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             bufferSize: CopyBufferSizeBytes,
             FileOptions.Asynchronous);
 
-        await sourceStream.CopyToAsync(destStream, CopyBufferSizeBytes, cancellationToken).ConfigureAwait(false);
+        byte[] buffer = new byte[CopyBufferSizeBytes];
+        long totalCopied = 0;
+        while (true)
+        {
+            int bytesRead = await sourceStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (bytesRead <= 0)
+            {
+                break;
+            }
+
+            totalCopied += bytesRead;
+            if (totalCopied > maxBytes)
+            {
+                throw new IOException(
+                    $"File '{sourcePath}' exceeded the maximum allowed extraction limit ({maxBytes} bytes) during copy.");
+            }
+
+            await destStream.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken).ConfigureAwait(false);
+        }
+
         await destStream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 

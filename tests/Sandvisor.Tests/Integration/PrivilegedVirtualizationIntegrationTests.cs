@@ -69,7 +69,8 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         // Verify VFP Switch ACL policy generation for InternetOnly and StandardNat whitelist/IPv6/PortMapping ordering.
         IReadOnlyList<HcnAclPolicyDocument> internetOnlyPolicies = HcnNetworkManager.BuildAclPolicies(
             new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
-            hostIpv4AddressesOverride: ["192.168.50.10"]);
+            hostIpv4AddressesOverride: ["192.168.50.10"],
+            hostIpv6AddressesOverride: []);
 
         Assert.Contains(
             internetOnlyPolicies,
@@ -264,7 +265,8 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             Assert.Contains(
                 liveAcls,
                 acl => string.Equals(acl.Id, "sandvisor-block-ipv6-private", StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(acl.RemoteAddresses, HcnNetworkManager.Ipv6BlockedPrivateAndLinkLocalPrefixes, StringComparison.OrdinalIgnoreCase));
+                    && !string.IsNullOrWhiteSpace(acl.RemoteAddresses)
+                    && acl.RemoteAddresses.StartsWith(HcnNetworkManager.Ipv6BlockedPrivateAndLinkLocalPrefixes, StringComparison.OrdinalIgnoreCase));
             Assert.Contains(
                 liveAcls,
                 acl => string.Equals(acl.Id, "sandvisor-whitelist-proxy", StringComparison.OrdinalIgnoreCase));
@@ -961,7 +963,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             await Task.Delay(500, ct);
         }
 
-        await guestClient.ReadFileAsync(vmGuid, GuestReportPath, hostReportPath, deleteAfterRead: true, ct);
+        await guestClient.ReadFileAsync(vmGuid, GuestReportPath, hostReportPath, deleteAfterRead: true, cancellationToken: ct);
         return await File.ReadAllTextAsync(hostReportPath, ct);
     }
 
@@ -998,7 +1000,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         }
 
         string hostReportPath = Path.Combine(tempRoot, "sv-gpupv-cleanup.txt");
-        await guestClient.ReadFileAsync(vmGuid, GuestReportPath, hostReportPath, deleteAfterRead: true, ct);
+        await guestClient.ReadFileAsync(vmGuid, GuestReportPath, hostReportPath, deleteAfterRead: true, cancellationToken: ct);
         return await File.ReadAllTextAsync(hostReportPath, ct);
     }
 

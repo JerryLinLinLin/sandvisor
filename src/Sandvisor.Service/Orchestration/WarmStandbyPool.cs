@@ -40,7 +40,8 @@ public sealed class ActiveVmHandle
         bool vpnTunnelPrewarmed = false,
         string? gpuDriverCacheHash = null,
         string? gpuDriverCacheVhdxPath = null,
-        IReadOnlyList<HostGpuDeviceInfo>? targetHostGpus = null)
+        IReadOnlyList<HostGpuDeviceInfo>? targetHostGpus = null,
+        byte[]? guestSessionKey = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(computeSystemId);
         ArgumentNullException.ThrowIfNull(systemHandle);
@@ -75,6 +76,7 @@ public sealed class ActiveVmHandle
         GpuDriverCacheHash = gpuDriverCacheHash;
         GpuDriverCacheVhdxPath = gpuDriverCacheVhdxPath;
         TargetHostGpus = targetHostGpus is { Count: > 0 } ? [.. targetHostGpus] : [];
+        GuestSessionKey = guestSessionKey;
     }
 
     public string ComputeSystemId { get; }
@@ -124,6 +126,8 @@ public sealed class ActiveVmHandle
     public string? GpuDriverCacheVhdxPath { get; }
 
     public IReadOnlyList<HostGpuDeviceInfo> TargetHostGpus { get; }
+
+    public byte[]? GuestSessionKey { get; }
 }
 
 public sealed partial class WarmStandbyPool : IAsyncDisposable
@@ -726,6 +730,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
         HcnEndpointAllocation? endpoint = null;
         SafeHcsSystemHandle? systemHandle = null;
+        Guid runtimeVmId = Guid.Empty;
         bool committedToPool = false;
         long standbyOpId = 0;
         string networkKey = ActivityLogStore.GetNetworkKey(networkMode);
@@ -844,7 +849,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 .QueryPropertiesAsync(systemHandle, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
 
-            Guid runtimeVmId = properties.RuntimeId != Guid.Empty ? properties.RuntimeId : vmGuid;
+            runtimeVmId = properties.RuntimeId != Guid.Empty ? properties.RuntimeId : vmGuid;
+            byte[]? standbySessionKey = null;
 
             using var exitMonitorCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             Task<string?> vmExitTask = _hcsComputeManager.WaitForExitAsync(
@@ -911,6 +917,12 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     .IsIdentityUpToDateAsync(fallbackIdentity, cancellationToken)
                     .ConfigureAwait(false);
             }
+
+            // Bootstrap a per-boot 256-bit K_vm while the standby VM is still pre-userland so
+            // subsequent Control/VPN/RDP HvSocket channels authenticate mutually with zero launch latency.
+            standbySessionKey = await _guestControlClient
+                .TryBootstrapSessionKeyAsync(runtimeVmId, cancellationToken)
+                .ConfigureAwait(false);
 
             // Prepare native kernel NTFS HostDriverStore + CopyToVm files before pausing standby.
             // Actual GPU-PV attachment (UpdateGpuRuntimeAsync) runs after ResumeVmAsync upon claim.
@@ -1024,7 +1036,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 vpnTunnelPrewarmed: vpnTunnelPrewarmed,
                 gpuDriverCacheHash: hasGpuDriversReady ? gpuDriverCache?.Hash : null,
                 gpuDriverCacheVhdxPath: hasGpuDriversReady ? gpuDriverCache?.VhdxPath : null,
-                targetHostGpus: hasGpuDriversReady ? effectiveHostGpus : null);
+                targetHostGpus: hasGpuDriversReady ? effectiveHostGpus : null,
+                guestSessionKey: standbySessionKey);
 
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
@@ -1035,6 +1048,18 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     || _standby is not null)
                 {
                     return;
+                }
+
+                // Release the pre-warm client key atomically under _gate BEFORE exposing _standby,
+                // so a concurrent TryClaimStandbyAsync + RegisterVmSessionKey can never race with finally cleanup.
+                if (runtimeVmId != Guid.Empty)
+                {
+                    _guestControlClient.UnregisterVmSessionKey(runtimeVmId);
+                }
+
+                if (vmGuid != Guid.Empty && vmGuid != runtimeVmId)
+                {
+                    _guestControlClient.UnregisterVmSessionKey(vmGuid);
                 }
 
                 var monitorCts = CancellationTokenSource.CreateLinkedTokenSource(_poolCts.Token);
@@ -1094,6 +1119,16 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         {
             if (!committedToPool)
             {
+                if (runtimeVmId != Guid.Empty)
+                {
+                    _guestControlClient.UnregisterVmSessionKey(runtimeVmId);
+                }
+
+                if (vmGuid != Guid.Empty && vmGuid != runtimeVmId)
+                {
+                    _guestControlClient.UnregisterVmSessionKey(vmGuid);
+                }
+
                 await TeardownVmResourcesAsync(
                     systemHandle,
                     computeSystemId,

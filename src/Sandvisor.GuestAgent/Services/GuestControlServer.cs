@@ -138,6 +138,10 @@ public sealed class GuestControlServer : IAsyncDisposable
     private readonly bool _ownsTelemetryCollector;
     private readonly GuestVpnTunnelService _vpnTunnelService;
     private readonly bool _ownsVpnTunnelService;
+    private readonly GuestSessionKeyStore? _sessionKeyStore;
+    private readonly bool _enforceRailCallerImagePath;
+    private readonly string? _vpnExecutablePathForAcl;
+    private readonly string? _allowedUpgradeDirectory;
     private readonly Func<CancellationToken, Task> _shutdownAction;
     private readonly Action<string> _scheduleServiceRestartAction;
     private readonly Func<CancellationToken, Task<Stream?>>? _customAcceptAsync;
@@ -152,6 +156,8 @@ public sealed class GuestControlServer : IAsyncDisposable
     private readonly ConcurrentDictionary<long, Task> _activeClients = new();
     private readonly ConcurrentDictionary<long, Task> _activeRailPipeClients = new();
     private readonly Dictionary<string, InteractiveRailSession> _interactiveRailSessions =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> _railSessionOwners =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _processLock = new();
 
@@ -188,14 +194,24 @@ public sealed class GuestControlServer : IAsyncDisposable
         GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
         GuestVpnTunnelService? vpnTunnelService = null,
         bool ownsVpnTunnelService = true,
-        string? agentInstanceId = null)
+        string? agentInstanceId = null,
+        GuestSessionKeyStore? sessionKeyStore = null,
+        bool enforceRailCallerImagePath = false,
+        string? vpnExecutablePathForAcl = null,
+        string? allowedUpgradeDirectory = null)
     {
         _mountManager = mountManager ?? new Plan9MountManager();
         _ownsMountManager = mountManager is null || ownsMountManager;
         _telemetryCollector = telemetryCollector ?? new KernelTelemetryCollector();
         _ownsTelemetryCollector = telemetryCollector is null || ownsTelemetryCollector;
-        _vpnTunnelService = vpnTunnelService ?? new GuestVpnTunnelService(_telemetryCollector);
+        _vpnTunnelService = vpnTunnelService ?? new GuestVpnTunnelService(_telemetryCollector, sessionKeyStore: sessionKeyStore);
         _ownsVpnTunnelService = vpnTunnelService is null || ownsVpnTunnelService;
+        _sessionKeyStore = sessionKeyStore;
+        _enforceRailCallerImagePath = enforceRailCallerImagePath;
+        _vpnExecutablePathForAcl = vpnExecutablePathForAcl;
+        _allowedUpgradeDirectory = string.IsNullOrWhiteSpace(allowedUpgradeDirectory)
+            ? null
+            : Path.GetFullPath(allowedUpgradeDirectory);
         _shutdownAction = shutdownAction ?? InitiateWindowsShutdownAsync;
         _scheduleServiceRestartAction = scheduleServiceRestartAction ?? ScheduleDetachedServiceRestart;
         _logger = logger;
@@ -223,7 +239,10 @@ public sealed class GuestControlServer : IAsyncDisposable
         GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
         GuestVpnTunnelService? vpnTunnelService = null,
         bool ownsVpnTunnelService = true,
-        string? agentInstanceId = null)
+        string? agentInstanceId = null,
+        GuestSessionKeyStore? sessionKeyStore = null,
+        bool enforceRailCallerImagePath = false,
+        string? allowedUpgradeDirectory = null)
         : this(
             mountManager,
             ownsMountManager,
@@ -237,7 +256,10 @@ public sealed class GuestControlServer : IAsyncDisposable
             diagnosticRingBuffer: diagnosticRingBuffer,
             vpnTunnelService: vpnTunnelService,
             ownsVpnTunnelService: ownsVpnTunnelService,
-            agentInstanceId: agentInstanceId)
+            agentInstanceId: agentInstanceId,
+            sessionKeyStore: sessionKeyStore,
+            enforceRailCallerImagePath: enforceRailCallerImagePath,
+            allowedUpgradeDirectory: allowedUpgradeDirectory)
     {
         ArgumentNullException.ThrowIfNull(tcpListener);
         _tcpListener = tcpListener;
@@ -258,7 +280,10 @@ public sealed class GuestControlServer : IAsyncDisposable
         GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
         GuestVpnTunnelService? vpnTunnelService = null,
         bool ownsVpnTunnelService = true,
-        string? agentInstanceId = null)
+        string? agentInstanceId = null,
+        GuestSessionKeyStore? sessionKeyStore = null,
+        bool enforceRailCallerImagePath = false,
+        string? allowedUpgradeDirectory = null)
         : this(
             mountManager,
             ownsMountManager,
@@ -272,7 +297,10 @@ public sealed class GuestControlServer : IAsyncDisposable
             diagnosticRingBuffer: diagnosticRingBuffer,
             vpnTunnelService: vpnTunnelService,
             ownsVpnTunnelService: ownsVpnTunnelService,
-            agentInstanceId: agentInstanceId)
+            agentInstanceId: agentInstanceId,
+            sessionKeyStore: sessionKeyStore,
+            enforceRailCallerImagePath: enforceRailCallerImagePath,
+            allowedUpgradeDirectory: allowedUpgradeDirectory)
     {
         ArgumentNullException.ThrowIfNull(acceptClientStreamAsync);
         _customAcceptAsync = acceptClientStreamAsync;
@@ -315,7 +343,10 @@ public sealed class GuestControlServer : IAsyncDisposable
         GuestDiagnosticRingBuffer? diagnosticRingBuffer = null,
         GuestVpnTunnelService? vpnTunnelService = null,
         bool ownsVpnTunnelService = true,
-        string? agentInstanceId = null)
+        string? agentInstanceId = null,
+        GuestSessionKeyStore? sessionKeyStore = null,
+        bool enforceRailCallerImagePath = false,
+        string? allowedUpgradeDirectory = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(listenPort);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(listenPort, ushort.MaxValue);
@@ -335,10 +366,15 @@ public sealed class GuestControlServer : IAsyncDisposable
             diagnosticRingBuffer: diagnosticRingBuffer,
             vpnTunnelService: vpnTunnelService,
             ownsVpnTunnelService: ownsVpnTunnelService,
-            agentInstanceId: agentInstanceId);
+            agentInstanceId: agentInstanceId,
+            sessionKeyStore: sessionKeyStore,
+            enforceRailCallerImagePath: enforceRailCallerImagePath,
+            allowedUpgradeDirectory: allowedUpgradeDirectory);
     }
 
-    internal static void ApplyGuestSessionHardeningBestEffort(ILogger? logger = null)
+    internal static void ApplyGuestSessionHardeningBestEffort(
+        ILogger? logger = null,
+        string? vpnExecutablePath = null)
     {
         if (!OperatingSystem.IsWindows() || !WindowsServiceHelpers.IsWindowsService())
         {
@@ -356,6 +392,7 @@ public sealed class GuestControlServer : IAsyncDisposable
 
             using RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
             ApplyGuestSessionHardeningToHive(hklm, disableTimeZoneScheduledTask: true);
+            HardenGuestBinaryDirectoriesBestEffort(Environment.ProcessPath, vpnExecutablePath);
             if (logger is not null)
             {
                 GuestControlServerLog.GuestSessionHardeningApplied(logger);
@@ -372,6 +409,107 @@ public sealed class GuestControlServer : IAsyncDisposable
         catch (IOException)
         {
             // Best-effort guest policy hardening.
+        }
+    }
+
+    internal static void HardenGuestBinaryDirectoriesBestEffort(
+        string? guestAgentExecutablePath,
+        string? guestVpnExecutablePath)
+    {
+        // GuestAgent directory retains Users:ReadAndExecute so interactive Medium-Integrity
+        // "--rail-exec" launches continue working, while stripping Users write/create rights
+        // (especially under C:\ProgramData) to block staging or DLL-hijack tampering.
+        string? agentDirectory = !string.IsNullOrWhiteSpace(guestAgentExecutablePath)
+            ? Path.GetDirectoryName(Path.GetFullPath(guestAgentExecutablePath.Trim().Trim('"')))
+            : null;
+        if (!string.IsNullOrWhiteSpace(agentDirectory) && Directory.Exists(agentDirectory))
+        {
+            ApplyRestrictedDirectoryAclBestEffort(agentDirectory, allowUsersReadAndExecute: true);
+        }
+
+        // VPN runtime binaries (hev-socks5-tunnel + wintun.dll) are launched exclusively by
+        // LocalSystem Session 0, so non-elevated Users need zero directory access.
+        string? vpnDirectory = !string.IsNullOrWhiteSpace(guestVpnExecutablePath)
+            ? Path.GetDirectoryName(Path.GetFullPath(guestVpnExecutablePath.Trim().Trim('"')))
+            : null;
+        if (!string.IsNullOrWhiteSpace(vpnDirectory)
+            && Directory.Exists(vpnDirectory)
+            && !string.Equals(vpnDirectory, agentDirectory, StringComparison.OrdinalIgnoreCase))
+        {
+            ApplyRestrictedDirectoryAclBestEffort(vpnDirectory, allowUsersReadAndExecute: false);
+        }
+    }
+
+    internal static void ApplyClipboardPolicyToHive(RegistryKey rootHive, bool restrictGuestToHostClipboard)
+    {
+        ArgumentNullException.ThrowIfNull(rootHive);
+
+        if (restrictGuestToHostClipboard)
+        {
+            // Windows 11 22H2+ native RDS policy: SCClipLevel = 0 disables server (guest) -> client (host)
+            // clipboard transfer while keeping host -> guest copy/paste active.
+            EnsureRegistryDwordBestEffort(rootHive, TerminalServicesPoliciesSubKey, "SCClipLevel", 0);
+        }
+        else
+        {
+            try
+            {
+                using RegistryKey? key = rootHive.OpenSubKey(TerminalServicesPoliciesSubKey, writable: true);
+                key?.DeleteValue("SCClipLevel", throwOnMissingValue: false);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+            {
+                // Best-effort cleanup of guest-to-host clipboard restriction.
+            }
+        }
+    }
+
+    private static void ApplyRestrictedDirectoryAclBestEffort(
+        string directoryPath,
+        bool allowUsersReadAndExecute)
+    {
+        try
+        {
+            var dirInfo = new DirectoryInfo(directoryPath);
+            if (!dirInfo.Exists || (dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                return;
+            }
+
+            DirectorySecurity security = new();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            security.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+            security.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+
+            if (allowUsersReadAndExecute)
+            {
+                security.AddAccessRule(new FileSystemAccessRule(
+                    s_builtinUsersSid,
+                    FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+            }
+
+            dirInfo.SetAccessControl(security);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException
+            or IOException
+            or IdentityNotMappedException
+            or InvalidOperationException
+            or PlatformNotSupportedException)
+        {
+            // Best-effort guest directory ACL hardening.
         }
     }
 
@@ -542,8 +680,9 @@ public sealed class GuestControlServer : IAsyncDisposable
             else if (_customAcceptAsync is null)
             {
                 _hvSocketListener = new HvSocketListener(
-                    HvSocket.HvGuidWildcard,
-                    SandvisorConstants.ControlChannelServiceId);
+                    HvSocket.HvGuidParent,
+                    SandvisorConstants.ControlChannelServiceId,
+                    rejectLoopbackPeers: true);
 
                 if (_logger is not null)
                 {
@@ -571,7 +710,7 @@ public sealed class GuestControlServer : IAsyncDisposable
 
             if (IsGuestServiceRuntime)
             {
-                ApplyGuestSessionHardeningBestEffort(_logger);
+                ApplyGuestSessionHardeningBestEffort(_logger, _vpnExecutablePathForAcl);
                 _ = GuestProfileInitializer.EnsureUserProfileInitializedBestEffort(
                     SandvisorConstants.DefaultGuestUsername,
                     _logger);
@@ -598,17 +737,45 @@ public sealed class GuestControlServer : IAsyncDisposable
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token, cancellationToken);
         CancellationToken effectiveToken = linkedCts.Token;
 
+        bool connectionAuthenticated = false;
+        if (_sessionKeyStore is not null && _sessionKeyStore.TryGetKey(out byte[]? initialSessionKey))
+        {
+            bool authenticated = await HvSocketChannelAuth.AuthenticateServerAsync(
+                stream,
+                initialSessionKey,
+                HvSocketAuthChannel.Control,
+                cancellationToken: effectiveToken).ConfigureAwait(false);
+            if (!authenticated)
+            {
+                return;
+            }
+
+            connectionAuthenticated = true;
+        }
+
         var openReceiveStreams = new Dictionary<string, FileStream>(StringComparer.OrdinalIgnoreCase);
         try
         {
             while (!effectiveToken.IsCancellationRequested)
             {
+                // If another connection bootstrapped and locked K_vm while this unauthenticated
+                // connection was open, terminate immediately so no unauthenticated command executes.
+                if (!connectionAuthenticated && _sessionKeyStore is { IsInitialized: true })
+                {
+                    break;
+                }
+
                 GuestControlRequest? request = await IpcFraming.ReceiveAsync(
                     stream,
                     SandvisorIpcJsonContext.Default.GuestControlRequest,
                     effectiveToken).ConfigureAwait(false);
 
                 if (request is null)
+                {
+                    break;
+                }
+
+                if (!connectionAuthenticated && _sessionKeyStore is { IsInitialized: true })
                 {
                     break;
                 }
@@ -623,6 +790,15 @@ public sealed class GuestControlServer : IAsyncDisposable
                     response,
                     SandvisorIpcJsonContext.Default.GuestControlResponse,
                     effectiveToken).ConfigureAwait(false);
+
+                if (!connectionAuthenticated
+                    && string.Equals(request.Command?.Trim(), GuestControlCommands.BootstrapSessionKey, StringComparison.OrdinalIgnoreCase)
+                    && response.Success)
+                {
+                    // Close the one-shot bootstrap stream immediately so all subsequent requests
+                    // authenticate via HvSocketChannelAuth with K_vm.
+                    break;
+                }
             }
         }
         finally
@@ -699,6 +875,10 @@ public sealed class GuestControlServer : IAsyncDisposable
                     HandleCleanupGpuDrivers(requestId),
                 string c when c.Equals(GuestControlCommands.VerifyGpuReady, StringComparison.OrdinalIgnoreCase) =>
                     await HandleVerifyGpuReadyAsync(requestId, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.BootstrapSessionKey, StringComparison.OrdinalIgnoreCase) =>
+                    HandleBootstrapSessionKey(request),
+                string c when c.Equals(GuestControlCommands.ConfigureClipboardPolicy, StringComparison.OrdinalIgnoreCase) =>
+                    HandleConfigureClipboardPolicy(request),
                 string c when c.Equals(GuestControlCommands.ShutdownGuest, StringComparison.OrdinalIgnoreCase) =>
                     await HandleShutdownGuestAsync(requestId, cancellationToken).ConfigureAwait(false),
                 _ => new GuestControlResponse(
@@ -784,6 +964,7 @@ public sealed class GuestControlServer : IAsyncDisposable
             _jobTracker = null;
             _monitoredJobTracker = null;
             _interactiveRailSessions.Clear();
+            _railSessionOwners.Clear();
         }
 
         if (monitorCts is not null)
@@ -840,7 +1021,93 @@ public sealed class GuestControlServer : IAsyncDisposable
             ProcessTreeExited: exited,
             GuestAgentVersion: AgentVersion,
             AgentSha256: AgentSha256,
-            AgentInstanceId: _agentInstanceId);
+            AgentInstanceId: _agentInstanceId,
+            AuthProtocolVersion: _sessionKeyStore is not null ? HvSocketChannelAuth.ProtocolVersion : null);
+    }
+
+    private GuestControlResponse HandleBootstrapSessionKey(GuestControlRequest request)
+    {
+        if (_sessionKeyStore is null)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "Session key authentication is not enabled on this GuestAgent instance.");
+        }
+
+        if (string.IsNullOrWhiteSpace(request.SessionKeyBase64))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "SessionKeyBase64 is required for BootstrapSessionKey.");
+        }
+
+        byte[] keyBytes;
+        try
+        {
+            keyBytes = Convert.FromBase64String(request.SessionKeyBase64.Trim());
+        }
+        catch (FormatException)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "SessionKeyBase64 is not valid Base64.");
+        }
+
+        if (keyBytes.Length != HvSocketChannelAuth.SessionKeyBytes)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: $"Session key must be {HvSocketChannelAuth.SessionKeyBytes} bytes.");
+        }
+
+        if (!_sessionKeyStore.TryInitializeKey(keyBytes))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "GuestAgent session key has already been bootstrapped and locked.");
+        }
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            GuestAgentVersion: AgentVersion,
+            AgentSha256: AgentSha256,
+            AgentInstanceId: _agentInstanceId,
+            AuthProtocolVersion: HvSocketChannelAuth.ProtocolVersion);
+    }
+
+    private GuestControlResponse HandleConfigureClipboardPolicy(GuestControlRequest request)
+    {
+        if (!request.RestrictGuestToHostClipboard.HasValue)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "RestrictGuestToHostClipboard is required for ConfigureClipboardPolicy.");
+        }
+
+        if (IsGuestServiceRuntime)
+        {
+            try
+            {
+                using RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                ApplyClipboardPolicyToHive(hklm, request.RestrictGuestToHostClipboard.Value);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+            {
+                return new GuestControlResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: ex.Message);
+            }
+        }
+
+        return new GuestControlResponse(request.RequestId, Success: true);
     }
 
     private async Task<GuestControlResponse> HandleMountPlan9ShareAsync(
@@ -1723,16 +1990,6 @@ public sealed class GuestControlServer : IAsyncDisposable
                 ErrorMessage: $"Staged upgrade binary not found: '{stagedPath}'.");
         }
 
-        string expectedHash = request.ExpectedSha256.Trim().Replace("-", string.Empty, StringComparison.Ordinal);
-        string actualHash = await ComputeFileSha256HexAsync(stagedPath, cancellationToken).ConfigureAwait(false);
-        if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
-        {
-            return new GuestControlResponse(
-                request.RequestId,
-                Success: false,
-                ErrorMessage: $"Staged binary SHA-256 mismatch (expected '{expectedHash}', actual '{actualHash}').");
-        }
-
         string serviceName = string.IsNullOrWhiteSpace(request.ServiceName)
             ? SandvisorConstants.GuestAgentServiceName
             : request.ServiceName.Trim();
@@ -1755,6 +2012,16 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
 
         string normalizedCurrentExe = Path.GetFullPath(currentExePath);
+        string? currentAgentDirectory = _allowedUpgradeDirectory ?? Path.GetDirectoryName(normalizedCurrentExe);
+        if (string.IsNullOrWhiteSpace(currentAgentDirectory)
+            || !IsDirectChildFileWithoutReparsePoint(stagedPath, currentAgentDirectory))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "Staged upgrade binary must reside directly inside the GuestAgent directory without symbolic links.");
+        }
+
         if (string.Equals(stagedPath, normalizedCurrentExe, StringComparison.OrdinalIgnoreCase))
         {
             return new GuestControlResponse(
@@ -1763,9 +2030,31 @@ public sealed class GuestControlServer : IAsyncDisposable
                 ErrorMessage: "Staged upgrade binary path cannot match the running executable path.");
         }
 
-        // Strip any explicit user-writable ACEs before promoting so the LocalSystem binary
-        // strictly inherits its target directory DACL without any writable window.
+        // Lock down staged file ACL BEFORE hashing to eliminate the check-then-promote TOCTOU window.
         TryResetToInheritedAcl(stagedPath);
+
+        string expectedHash = request.ExpectedSha256.Trim().Replace("-", string.Empty, StringComparison.Ordinal);
+        string actualHash;
+        await using (var lockedStagedStream = new FileStream(
+            stagedPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 65536,
+            FileOptions.Asynchronous | FileOptions.SequentialScan))
+        {
+            byte[] computedBytes = await SHA256.HashDataAsync(lockedStagedStream, cancellationToken)
+                .ConfigureAwait(false);
+            actualHash = Convert.ToHexStringLower(computedBytes);
+        }
+
+        if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: $"Staged binary SHA-256 mismatch (expected '{expectedHash}', actual '{actualHash}').");
+        }
 
         string previousExePath = $"{normalizedCurrentExe}.prev";
         if (!GuestSystemNative.MoveFileExW(
@@ -1782,7 +2071,7 @@ public sealed class GuestControlServer : IAsyncDisposable
         if (!GuestSystemNative.MoveFileExW(
                 stagedPath,
                 normalizedCurrentExe,
-                GuestSystemNative.MoveFileReplaceExisting | GuestSystemNative.MoveFileCopyAllowed))
+                GuestSystemNative.MoveFileReplaceExisting))
         {
             int moveError = Marshal.GetLastPInvokeError();
             _ = GuestSystemNative.MoveFileExW(
@@ -2420,15 +2709,21 @@ public sealed class GuestControlServer : IAsyncDisposable
         {
             await using (pipe.ConfigureAwait(false))
             {
+                CallerIdentityInfo caller;
                 try
                 {
-                    _ = PipeSecurityHelper.VerifyClientCaller(pipe, expectedUserSid: null);
+                    caller = PipeSecurityHelper.VerifyClientCaller(pipe, expectedUserSid: null);
                 }
                 catch (UnauthorizedAccessException)
                 {
                     return;
                 }
                 catch (Win32Exception)
+                {
+                    return;
+                }
+
+                if (!IsAuthorizedRailPipeCaller(caller))
                 {
                     return;
                 }
@@ -2466,7 +2761,7 @@ public sealed class GuestControlServer : IAsyncDisposable
                     }
 
                     lastGracePeriod = TimeSpan.FromSeconds(Math.Max(0, message.GracePeriodSeconds));
-                    RailTrackerAck ack = ProcessRailTrackerMessage(message, ownedSessions, lastGracePeriod);
+                    RailTrackerAck ack = ProcessRailTrackerMessage(clientId, message, caller, ownedSessions, lastGracePeriod);
 
                     try
                     {
@@ -2501,6 +2796,10 @@ public sealed class GuestControlServer : IAsyncDisposable
                     foreach (string sessionId in ownedSessions)
                     {
                         _interactiveRailSessions.Remove(sessionId);
+                        if (_railSessionOwners.TryGetValue(sessionId, out long ownerId) && ownerId == clientId)
+                        {
+                            _railSessionOwners.Remove(sessionId);
+                        }
                     }
 
                     previousGraceCts = ScheduleExitGraceIfIdleLocked(lastGracePeriod);
@@ -2513,8 +2812,75 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
     }
 
+    private bool IsAuthorizedRailPipeCaller(CallerIdentityInfo caller)
+    {
+        if (caller.ProcessId <= 0 || string.IsNullOrWhiteSpace(caller.Sid))
+        {
+            return false;
+        }
+
+        if (IsGuestServiceRuntime || _enforceRailCallerImagePath)
+        {
+            if (caller.SessionId <= 0)
+            {
+                return false;
+            }
+
+            string? selfExePath = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(selfExePath) || string.IsNullOrWhiteSpace(caller.ProcessImagePath))
+            {
+                return false;
+            }
+
+            string normalizedSelf = Path.GetFullPath(selfExePath);
+            string normalizedCaller = Path.GetFullPath(caller.ProcessImagePath);
+            if (!string.Equals(normalizedSelf, normalizedCaller, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsDirectChildFileWithoutReparsePoint(string candidateFilePath, string parentDirectoryPath)
+    {
+        try
+        {
+            string normalizedParent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(parentDirectoryPath));
+            string normalizedCandidate = Path.GetFullPath(candidateFilePath);
+            string? candidateParent = Path.GetDirectoryName(normalizedCandidate);
+            if (string.IsNullOrWhiteSpace(candidateParent)
+                || !string.Equals(
+                    Path.TrimEndingDirectorySeparator(candidateParent),
+                    normalizedParent,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if ((File.GetAttributes(normalizedParent) & FileAttributes.ReparsePoint) != 0)
+            {
+                return false;
+            }
+
+            if ((File.GetAttributes(normalizedCandidate) & FileAttributes.ReparsePoint) != 0)
+            {
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
     private RailTrackerAck ProcessRailTrackerMessage(
+        long clientId,
         RailTrackerMessage message,
+        CallerIdentityInfo caller,
         HashSet<string> ownedSessions,
         TimeSpan gracePeriod)
     {
@@ -2525,24 +2891,32 @@ public sealed class GuestControlServer : IAsyncDisposable
 
         if (action.Equals(RailTrackerActions.PreLaunch, StringComparison.OrdinalIgnoreCase))
         {
-            if (!string.IsNullOrWhiteSpace(message.TargetPath))
-            {
-                _telemetryCollector.AddWatchedLaunchPaths([message.TargetPath]);
-            }
-
             CancellationTokenSource? preLaunchPreviousGraceCts = null;
             int preLaunchSession0Active;
             lock (_processLock)
             {
+                if (_railSessionOwners.TryGetValue(sessionId, out long ownerId) && ownerId != clientId)
+                {
+                    return new RailTrackerAck(
+                        Success: false,
+                        ErrorMessage: "Cannot modify a RAIL tracker session owned by another connection.");
+                }
+
                 // Reserve a pending interactive RAIL session before LaunchTarget so blocking
                 // ShellExecuteExW("runas") UAC prompts cannot race with an active exit-grace timer
                 // and cancelled UAC prompts still trigger clean idle teardown on disconnect/exit.
                 _interactiveRailSessions[sessionId] = new InteractiveRailSession(1, gracePeriod);
+                _railSessionOwners[sessionId] = clientId;
                 ownedSessions.Add(sessionId);
                 _hasLaunchedProcess = true;
                 _processTreeExited = false;
                 preLaunchPreviousGraceCts = CancelExitGraceLocked();
                 preLaunchSession0Active = _jobTracker is not null ? _jobTracker.GetActiveProcessCount() : 0;
+            }
+
+            if (!string.IsNullOrWhiteSpace(message.TargetPath))
+            {
+                _telemetryCollector.AddWatchedLaunchPaths([message.TargetPath]);
             }
 
             DisposeCancellationSourceBestEffort(preLaunchPreviousGraceCts);
@@ -2557,7 +2931,35 @@ public sealed class GuestControlServer : IAsyncDisposable
 
         if (action.Equals(RailTrackerActions.AttachPid, StringComparison.OrdinalIgnoreCase))
         {
-            return AttachExistingProcessToJobTracker(message.ProcessId, sessionId, gracePeriod, message.TargetPath);
+            lock (_processLock)
+            {
+                if (_railSessionOwners.TryGetValue(sessionId, out long ownerId) && ownerId != clientId)
+                {
+                    return new RailTrackerAck(
+                        Success: false,
+                        ErrorMessage: "Cannot attach a process to a RAIL tracker session owned by another connection.");
+                }
+            }
+
+            RailTrackerAck attachAck = AttachExistingProcessToJobTracker(
+                message.ProcessId,
+                caller,
+                sessionId,
+                gracePeriod,
+                message.TargetPath);
+            if (attachAck.Success)
+            {
+                lock (_processLock)
+                {
+                    if (!_railSessionOwners.TryGetValue(sessionId, out long existingOwner) || existingOwner == clientId)
+                    {
+                        _railSessionOwners[sessionId] = clientId;
+                        ownedSessions.Add(sessionId);
+                    }
+                }
+            }
+
+            return attachAck;
         }
 
         CancellationTokenSource? previousGraceCts = null;
@@ -2572,8 +2974,16 @@ public sealed class GuestControlServer : IAsyncDisposable
                 || action.Equals(RailTrackerActions.Register, StringComparison.OrdinalIgnoreCase)
                 || action.Equals(RailTrackerActions.RegisterSuspended, StringComparison.OrdinalIgnoreCase))
             {
+                if (_railSessionOwners.TryGetValue(sessionId, out long ownerId) && ownerId != clientId)
+                {
+                    return new RailTrackerAck(
+                        Success: false,
+                        ErrorMessage: "Cannot hijack a RAIL tracker session owned by another connection.");
+                }
+
                 int count = Math.Max(1, message.ActiveProcessCount);
                 _interactiveRailSessions[sessionId] = new InteractiveRailSession(count, gracePeriod);
+                _railSessionOwners[sessionId] = clientId;
                 ownedSessions.Add(sessionId);
 
                 if (!string.IsNullOrWhiteSpace(message.TargetPath))
@@ -2613,12 +3023,27 @@ public sealed class GuestControlServer : IAsyncDisposable
                 int count = Math.Max(0, message.ActiveProcessCount);
                 if (_interactiveRailSessions.TryGetValue(sessionId, out InteractiveRailSession? existing))
                 {
+                    if (!ownedSessions.Contains(sessionId))
+                    {
+                        return new RailTrackerAck(
+                            Success: false,
+                            ErrorMessage: "Cannot update a RAIL tracker session owned by another connection.");
+                    }
+
                     existing.ActiveProcessCount = count;
                     existing.GracePeriod = gracePeriod;
                 }
                 else if (count > 0)
                 {
+                    if (_railSessionOwners.TryGetValue(sessionId, out long ownerId) && ownerId != clientId)
+                    {
+                        return new RailTrackerAck(
+                            Success: false,
+                            ErrorMessage: "Cannot update a RAIL tracker session owned by another connection.");
+                    }
+
                     _interactiveRailSessions[sessionId] = new InteractiveRailSession(count, gracePeriod);
+                    _railSessionOwners[sessionId] = clientId;
                     ownedSessions.Add(sessionId);
                     _hasLaunchedProcess = true;
                 }
@@ -2632,10 +3057,18 @@ public sealed class GuestControlServer : IAsyncDisposable
             }
             else if (action.Equals(RailTrackerActions.Exited, StringComparison.OrdinalIgnoreCase))
             {
-                _interactiveRailSessions.Remove(sessionId);
-                ownedSessions.Remove(sessionId);
+                bool callerOwnedSession = ownedSessions.Remove(sessionId);
+                if (callerOwnedSession)
+                {
+                    _interactiveRailSessions.Remove(sessionId);
+                    if (_railSessionOwners.TryGetValue(sessionId, out long ownerId) && ownerId == clientId)
+                    {
+                        _railSessionOwners.Remove(sessionId);
+                    }
+                }
 
                 if (message.TerminateOrphanedElevated
+                    && callerOwnedSession
                     && _interactiveRailSessions.Count == 0
                     && _jobTracker is not null)
                 {
@@ -2679,15 +3112,46 @@ public sealed class GuestControlServer : IAsyncDisposable
 
     private RailTrackerAck AttachExistingProcessToJobTracker(
         int processId,
+        CallerIdentityInfo caller,
         string sessionId,
         TimeSpan gracePeriod,
         string? targetPath)
     {
-        if (processId <= 0)
+        if (processId <= 4 || processId == Environment.ProcessId)
         {
             return new RailTrackerAck(
                 Success: false,
-                ErrorMessage: "ProcessId must be positive for attach-pid.");
+                ErrorMessage: "Target ProcessId is not eligible for RAIL job tracking.");
+        }
+
+        if (!GuestSystemNative.ProcessIdToSessionId((uint)processId, out uint targetSessionId))
+        {
+            return new RailTrackerAck(
+                Success: false,
+                ErrorMessage: $"Unable to resolve Windows session for target PID {processId}.");
+        }
+
+        if (targetSessionId == 0)
+        {
+            return new RailTrackerAck(
+                Success: false,
+                ErrorMessage: "Cannot attach Session 0 processes to the RAIL job tracker.");
+        }
+
+        if (caller.SessionId > 0 && targetSessionId != (uint)caller.SessionId)
+        {
+            return new RailTrackerAck(
+                Success: false,
+                ErrorMessage: "Cannot attach a process belonging to another Windows session.");
+        }
+
+        if (!LoopbackHvSocketTunnel.TryGetProcessUserSid(processId, out string? targetUserSid)
+            || string.IsNullOrWhiteSpace(targetUserSid)
+            || !string.Equals(targetUserSid, caller.Sid, StringComparison.OrdinalIgnoreCase))
+        {
+            return new RailTrackerAck(
+                Success: false,
+                ErrorMessage: "Target process user SID does not match the interactive RAIL caller.");
         }
 
         if (!string.IsNullOrWhiteSpace(targetPath))

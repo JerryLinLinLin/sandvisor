@@ -303,14 +303,20 @@ public sealed class HvSocketListener : IDisposable
     private readonly SafeSocketHandle _listenSocket;
     private readonly SafeWsaEventHandle _acceptEvent;
     private readonly SafeWsaEventHandle _disposeWakeEvent;
+    private readonly bool _rejectLoopbackPeers;
     private int _disposed;
 
-    public unsafe HvSocketListener(Guid vmId, Guid serviceId, int backlog = 64)
+    public unsafe HvSocketListener(
+        Guid vmId,
+        Guid serviceId,
+        int backlog = 64,
+        bool rejectLoopbackPeers = false)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(backlog);
 
         VmId = vmId;
         ServiceId = serviceId;
+        _rejectLoopbackPeers = rejectLoopbackPeers;
 
         SafeSocketHandle socket = HvSocket.CreateRawHvSocket();
         SafeWsaEventHandle? acceptEvent = null;
@@ -460,15 +466,21 @@ public sealed class HvSocketListener : IDisposable
 
     private unsafe bool TryAcceptOnce(out HvSocketStream acceptedStream)
     {
-        SOCKADDR_HV remoteAddress = default;
-        int addressLength = Unsafe.SizeOf<SOCKADDR_HV>();
-
         while (true)
         {
+            SOCKADDR_HV remoteAddress = default;
+            int addressLength = Unsafe.SizeOf<SOCKADDR_HV>();
+
             nint acceptedRaw = Winsock2.Accept(_listenSocket, &remoteAddress, &addressLength);
             if (acceptedRaw != Winsock2.InvalidSocket)
             {
                 var acceptedHandle = new SafeSocketHandle(acceptedRaw, ownsHandle: true);
+                if (_rejectLoopbackPeers && remoteAddress.VmId == HvSocket.HvGuidLoopback)
+                {
+                    acceptedHandle.Dispose();
+                    continue;
+                }
+
                 try
                 {
                     // Rebind the accepted socket onto its own dedicated WSAEventSelect event object.

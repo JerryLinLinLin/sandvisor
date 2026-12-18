@@ -497,6 +497,94 @@ internal static partial class HostEnvironmentService
         }
     }
 
+    public static string GetSavedStateSessionKeyPath(string savedStateFilePath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(savedStateFilePath);
+        return savedStateFilePath + ".key";
+    }
+
+    public static void TryDeleteSavedStateBestEffort(string? savedStateFilePath, ILogger? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(savedStateFilePath))
+        {
+            return;
+        }
+
+        TryDeleteFileBestEffort(savedStateFilePath, logger);
+        TryDeleteFileBestEffort(GetSavedStateSessionKeyPath(savedStateFilePath), logger);
+    }
+
+    public static void SaveProtectedSavedStateKeyBestEffort(
+        string savedStateFilePath,
+        byte[]? sessionKey,
+        ILogger? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(savedStateFilePath))
+        {
+            return;
+        }
+
+        string keyPath = GetSavedStateSessionKeyPath(savedStateFilePath);
+        if (sessionKey is null || sessionKey.Length != Sandvisor.Core.Protocols.HvSocketChannelAuth.SessionKeyBytes)
+        {
+            TryDeleteFileBestEffort(keyPath, logger);
+            return;
+        }
+
+        try
+        {
+            string protectedBase64 = DpapiProtector.ProtectString(
+                Convert.ToBase64String(sessionKey),
+                localMachineScope: true);
+            string tempPath = keyPath + $".{Guid.NewGuid():N}.tmp";
+            File.WriteAllText(tempPath, protectedBase64);
+            File.Move(tempPath, keyPath, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            if (logger is not null)
+            {
+                LogBestEffortCleanupWarning(logger, keyPath, ex);
+            }
+        }
+    }
+
+    public static byte[]? TryLoadProtectedSavedStateKey(string? savedStateFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(savedStateFilePath))
+        {
+            return null;
+        }
+
+        string keyPath = GetSavedStateSessionKeyPath(savedStateFilePath);
+        if (!File.Exists(keyPath))
+        {
+            return null;
+        }
+
+        try
+        {
+            string protectedBase64 = File.ReadAllText(keyPath).Trim();
+            if (string.IsNullOrEmpty(protectedBase64))
+            {
+                return null;
+            }
+
+            string rawKeyBase64 = DpapiProtector.UnprotectString(protectedBase64);
+            byte[] keyBytes = Convert.FromBase64String(rawKeyBase64);
+            return keyBytes.Length == Sandvisor.Core.Protocols.HvSocketChannelAuth.SessionKeyBytes
+                ? keyBytes
+                : null;
+        }
+        catch (Exception ex) when (ex is IOException
+            or UnauthorizedAccessException
+            or FormatException
+            or System.ComponentModel.Win32Exception)
+        {
+            return null;
+        }
+    }
+
     public static void TryDeleteDirectoryBestEffort(string directoryPath, ILogger? logger = null)
     {
         if (string.IsNullOrWhiteSpace(directoryPath))

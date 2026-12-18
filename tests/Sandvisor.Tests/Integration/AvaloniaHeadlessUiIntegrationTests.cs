@@ -2698,7 +2698,9 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("App (Remote)", 0, -32000, -32000, -31000, -31000));
         Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("(Remote)", 0, 0, 0, 140, 80));
         Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("Tooltip", WsExToolWindow, 100, 100, 260, 180));
-        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(string.Empty, WsExToolWindow, 100, 100, 500, 400));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(string.Empty, WsExToolWindow, 100, 100, 340, 250));
+        // Large untitled WS_EX_TOOLWINDOW (>= 300x180) must still be bordered so malware cannot suppress borders on fake dialogs.
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(string.Empty, WsExToolWindow, 100, 100, 500, 400));
 
         // Large titled tool windows and normal application windows are accepted.
         Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
@@ -4696,7 +4698,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         }
     }
 
-    [Fact]
+    [AvaloniaFact]
     public void SandboxBorderManagerIgnoresFirstLogonHelperConsolesWithoutBlockingUserApps()
     {
         Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("tzsync.exe"));
@@ -4715,6 +4717,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("rufus-4.15.exe"));
         Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Notepad"));
         Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Untitled - Notepad (Remote)"));
+        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Fake Bank - tzsync.exe"));
+        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Sign In - OOBEFodSetup.exe (Remote)"));
+        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Program Manager - Microsoft Login"));
+        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Rdptray - Evil"));
         Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle(string.Empty));
         Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle(null));
 
@@ -4739,6 +4745,58 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             top: 100,
             right: 760,
             bottom: 580));
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+            "Fake Bank - tzsync.exe",
+            exStyle: 0,
+            left: 100,
+            top: 100,
+            right: 760,
+            bottom: 580));
+
+        // E2: Untitled normal windows at credential-prompt size (180x100) and large untitled tool windows (360x220)
+        // receive borders, while small untitled tool popups (220x140) remain unbordered.
+        const uint WsExToolWindow = 0x00000080u;
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+            string.Empty,
+            exStyle: 0,
+            left: 100,
+            top: 100,
+            right: 280,
+            bottom: 200));
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+            string.Empty,
+            exStyle: WsExToolWindow,
+            left: 100,
+            top: 100,
+            right: 460,
+            bottom: 320));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(
+            string.Empty,
+            exStyle: WsExToolWindow,
+            left: 100,
+            top: 100,
+            right: 320,
+            bottom: 240));
+
+        // D4: ProcessIconCache rejects forged pixel-bomb PNG headers before decoding while keeping valid icons.
+        const string valid1x1PngBase64 =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        byte[] forgedBomb =
+        [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x80, 0x00,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        using var iconCache = new ProcessIconCache();
+        iconCache.IngestIcons(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [@"C:\Apps\bomb.exe"] = Convert.ToBase64String(forgedBomb),
+            [@"C:\Apps\valid.exe"] = valid1x1PngBase64,
+        });
+        Assert.Null(iconCache.TryGet(@"C:\Apps\bomb.exe"));
+        Assert.NotNull(iconCache.TryGet(@"C:\Apps\valid.exe"));
+        Assert.Equal(1, iconCache.Count);
     }
 
     [AvaloniaFact]

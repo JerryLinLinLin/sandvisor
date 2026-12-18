@@ -31,6 +31,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
 
     private readonly KernelTelemetryCollector? _telemetryCollector;
     private readonly ILogger<GuestVpnTunnelService>? _logger;
+    private readonly GuestSessionKeyStore? _sessionKeyStore;
     private readonly Func<CancellationToken, Task<Stream?>>? _customMuxAcceptAsync;
     private readonly Action? _customMuxStop;
     private readonly bool _enforceTunnelProcessPid;
@@ -67,10 +68,12 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
         KernelTelemetryCollector? telemetryCollector = null,
         ILogger<GuestVpnTunnelService>? logger = null,
         string? tunnelExecutablePath = null,
-        string? adapterName = null)
+        string? adapterName = null,
+        GuestSessionKeyStore? sessionKeyStore = null)
     {
         _telemetryCollector = telemetryCollector;
         _logger = logger;
+        _sessionKeyStore = sessionKeyStore;
         _enforceTunnelProcessPid = true;
         _launchTunnelBinary = true;
         _defaultTunnelExecutablePath = string.IsNullOrWhiteSpace(tunnelExecutablePath)
@@ -97,7 +100,8 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
         string? runtimeDirectory = null,
         ILogger<GuestVpnTunnelService>? logger = null,
         string? tunnelExecutablePath = null,
-        string? adapterName = null)
+        string? adapterName = null,
+        GuestSessionKeyStore? sessionKeyStore = null)
     {
         ArgumentNullException.ThrowIfNull(muxTcpListener);
 
@@ -116,6 +120,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
             : adapterName.Trim();
         _activeAdapterName = _defaultAdapterName;
         _logger = logger;
+        _sessionKeyStore = sessionKeyStore;
     }
 
     public GuestVpnTunnelService(
@@ -127,12 +132,14 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
         string? runtimeDirectory = null,
         ILogger<GuestVpnTunnelService>? logger = null,
         string? tunnelExecutablePath = null,
-        string? adapterName = null)
+        string? adapterName = null,
+        GuestSessionKeyStore? sessionKeyStore = null)
     {
         ArgumentNullException.ThrowIfNull(acceptMuxTransportAsync);
 
         _customMuxAcceptAsync = acceptMuxTransportAsync;
         _telemetryCollector = telemetryCollector;
+        _sessionKeyStore = sessionKeyStore;
         _customMuxStop = onStop;
         _enforceTunnelProcessPid = enforceTunnelProcessPid;
         _launchTunnelBinary = launchTunnelBinary;
@@ -449,8 +456,9 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
         else if (_customMuxAcceptAsync is null && _hvSocketListener is null)
         {
             _hvSocketListener = new HvSocketListener(
-                HvSocket.HvGuidWildcard,
-                SandvisorConstants.VpnTunnelServiceId);
+                HvSocket.HvGuidParent,
+                SandvisorConstants.VpnTunnelServiceId,
+                rejectLoopbackPeers: true);
         }
 
         _muxAcceptLoopTask = Task.Run(() => AcceptMuxLoopAsync(sessionToken), CancellationToken.None);
@@ -812,29 +820,89 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
                 break;
             }
 
-            var newMux = new VpnTunnelMux(transportStream, incomingStreamHandler: null, ownsTransport: true);
-            VpnTunnelMux? previousMux;
-            lock (_muxStateLock)
+            if (_sessionKeyStore is not null)
             {
-                if (sessionToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
-                {
-                    _ = DisposeMuxBestEffortAsync(newMux);
-                    break;
-                }
-
-                previousMux = _activeMux;
-                _activeMux = newMux;
-                _muxConnectedSignal.TrySetResult();
+                // Authenticate incoming mux transports asynchronously so a stalled unauthenticated
+                // peer can never block acceptance or reset the active authenticated mux.
+                _ = Task.Run(
+                    () => AuthenticateAndPromoteMuxAsync(transportStream, sessionToken),
+                    CancellationToken.None);
             }
-
-            if (previousMux is not null)
+            else
             {
-                previousMux.ResetAllActiveStreams();
-                _ = DisposeMuxBestEffortAsync(previousMux);
+                PromoteAuthenticatedMux(transportStream, sessionToken);
             }
-
-            _ = WatchMuxCompletionAsync(newMux);
         }
+    }
+
+    private async Task AuthenticateAndPromoteMuxAsync(Stream transportStream, CancellationToken sessionToken)
+    {
+        bool authenticated = false;
+        try
+        {
+            if (_sessionKeyStore!.TryGetKey(out byte[]? sessionKey))
+            {
+                authenticated = await HvSocketChannelAuth.AuthenticateServerAsync(
+                    transportStream,
+                    sessionKey,
+                    HvSocketAuthChannel.Vpn,
+                    cancellationToken: sessionToken).ConfigureAwait(false);
+            }
+            else if (!_sessionKeyStore.RequireAuthenticatedChannelsForVpnAndRdp)
+            {
+                authenticated = true;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            authenticated = false;
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or SocketException)
+        {
+            authenticated = false;
+        }
+
+        if (!authenticated)
+        {
+            try
+            {
+                await transportStream.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException or SocketException)
+            {
+                // Best-effort cleanup of rejected transport.
+            }
+
+            return;
+        }
+
+        PromoteAuthenticatedMux(transportStream, sessionToken);
+    }
+
+    private void PromoteAuthenticatedMux(Stream transportStream, CancellationToken sessionToken)
+    {
+        var newMux = new VpnTunnelMux(transportStream, incomingStreamHandler: null, ownsTransport: true);
+        VpnTunnelMux? previousMux;
+        lock (_muxStateLock)
+        {
+            if (sessionToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+            {
+                _ = DisposeMuxBestEffortAsync(newMux);
+                return;
+            }
+
+            previousMux = _activeMux;
+            _activeMux = newMux;
+            _muxConnectedSignal.TrySetResult();
+        }
+
+        if (previousMux is not null)
+        {
+            previousMux.ResetAllActiveStreams();
+            _ = DisposeMuxBestEffortAsync(previousMux);
+        }
+
+        _ = WatchMuxCompletionAsync(newMux);
     }
 
     private async Task WatchMuxCompletionAsync(VpnTunnelMux mux)

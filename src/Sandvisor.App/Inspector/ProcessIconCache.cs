@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Avalonia.Media.Imaging;
+using Sandvisor.Core.Protocols;
 
 namespace Sandvisor.App.Services;
 
@@ -135,8 +136,7 @@ public sealed class ProcessIconCache : IDisposable
     {
         try
         {
-            byte[] bytes = Convert.FromBase64String(base64);
-            if (bytes.Length < 16)
+            if (!PngHeaderValidator.TryValidateAndDecodeBase64(base64, out byte[] bytes))
             {
                 return null;
             }

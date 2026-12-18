@@ -1407,6 +1407,180 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
             memoryLimitMb: 4096));
     }
 
+    [Fact]
+    public async Task VpnTunnelEnforcesZeroBoundAddrIpv6IsolationDnsValidationAndReceiveBufferBudget()
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(20));
+        CancellationToken ct = timeoutCts.Token;
+
+        // 1. E5b: VpnEgressAccessPolicy blocks ULA, NAT64, and non-VPN host IPv6 prefixes while allowing public IPv6.
+        var ipv6Policy = new VpnEgressAccessPolicy(
+            blockedIpv4Rules: [],
+            blockedIpv6Addresses: [],
+            allowedDnsAddresses: [IPAddress.Parse("10.66.0.1")],
+            blockedIpv6Prefixes:
+            [
+                Ipv6PrefixRule.FromAddressAndPrefixLength(IPAddress.Parse("fc00::"), 7),
+                Ipv6PrefixRule.FromAddressAndPrefixLength(IPAddress.Parse("64:ff9b::"), 96),
+                Ipv6PrefixRule.FromAddressAndPrefixLength(IPAddress.Parse("64:ff9b:1::"), 48),
+                Ipv6PrefixRule.FromAddressAndPrefixLength(IPAddress.Parse("2001:db8:abcd::"), 64),
+            ]);
+
+        Assert.True(ipv6Policy.IsBlocked(IPAddress.Parse("fd12:3456:789a::1")));
+        Assert.True(ipv6Policy.IsBlocked(IPAddress.Parse("64:ff9b::192.168.1.1")));
+        Assert.True(ipv6Policy.IsBlocked(IPAddress.Parse("64:ff9b:1::10.0.0.1")));
+        Assert.True(ipv6Policy.IsBlocked(IPAddress.Parse("2001:db8:abcd::42")));
+        Assert.False(ipv6Policy.IsBlocked(IPAddress.Parse("2606:4700:4700::1111")));
+        Assert.True(ipv6Policy.IsAllowedDnsAddress(IPAddress.Parse("10.66.0.1")));
+        Assert.False(ipv6Policy.IsAllowedDnsAddress(IPAddress.Parse("10.66.0.2")));
+
+        // 2. E5a: Port-53 DNS query validation accepts RFC 1035 DNS queries and rejects arbitrary payloads.
+        byte[] validDnsQuery = BuildDnsQueryPacket("example.com", 0x4242);
+        Assert.True(HostVpnTunnelBridge.IsPlausibleDnsQueryPayload(validDnsQuery));
+        Assert.False(HostVpnTunnelBridge.IsPlausibleDnsQueryPayload("GET / HTTP/1.1\r\n\r\n"u8));
+        Assert.False(HostVpnTunnelBridge.IsPlausibleDnsQueryPayload(new byte[8]));
+
+        byte[] dnsResponseNotQuery = LoopbackDnsStubServer.BuildExpectedResponse(validDnsQuery);
+        Assert.False(HostVpnTunnelBridge.IsPlausibleDnsQueryPayload(dnsResponseNotQuery));
+
+        // 3. L3: SOCKS5 TCP CONNECT reply masks BND.ADDR and BND.PORT to 0.0.0.0:0 (zero host IP/port leak).
+        await using var tcpEchoServer = new LoopbackTcpEchoServer();
+        var muxListener = new TcpListener(IPAddress.Loopback, 0);
+        await using var guestTunnel = new GuestVpnTunnelService(
+            muxListener,
+            ownsListener: true,
+            enforceTunnelProcessPid: false,
+            launchTunnelBinary: false);
+        await guestTunnel.EnableAsync(SandvisorConstants.GuestVpnMtu, ct);
+
+        int socksPort = guestTunnel.LocalSocksPort!.Value;
+        int muxPort = guestTunnel.MuxTcpListenPort!.Value;
+        var adapter = new ResolvedHostVpnAdapter(
+            Id: "{sandvisor-l3-test}",
+            Name: "L3 Test VPN",
+            Description: "WireGuard Tunnel",
+            IsUp: true,
+            IsLikelyVpn: true,
+            Ipv4InterfaceIndex: 42,
+            Ipv6InterfaceIndex: null,
+            Ipv4Address: IPAddress.Parse("10.8.0.2"),
+            Ipv6Address: null,
+            DnsServersV4: [IPAddress.Loopback],
+            DnsServersV6: [],
+            HasIpv4DefaultRoute: true,
+            HasIpv6DefaultRoute: false);
+
+        await using var hostBridge = new HostVpnTunnelBridge(
+            transportFactory: token => ConnectLoopbackStreamAsync(muxPort, token),
+            adapterResolver: (_, _) => adapter,
+            policyBuilder: HostVpnAdapterDiscovery.BuildHostAndNonVpnBlockedPolicy,
+            vpnAdapterId: adapter.Id,
+            vpnAdapterName: adapter.Name,
+            allowLoopbackForTests: true);
+        hostBridge.Start();
+        await WaitUntilAsync(() => hostBridge.IsMuxConnected && guestTunnel.IsMuxConnected, TimeSpan.FromSeconds(5), ct);
+
+        using (var rawSocksClient = new TcpClient { NoDelay = true })
+        {
+            await rawSocksClient.ConnectAsync(IPAddress.Loopback, socksPort, ct);
+            NetworkStream s = rawSocksClient.GetStream();
+
+            // Greeting: VER=5, NMETHODS=1, NOAUTH=0.
+            await s.WriteAsync(new byte[] { 0x05, 0x01, 0x00 }, ct);
+            byte[] methodSel = await ReadExactBytesAsync(s, 2, ct);
+            Assert.Equal(new byte[] { 0x05, 0x00 }, methodSel);
+
+            // CONNECT 127.0.0.1:<tcpEchoServer.Port>.
+            byte[] connectReq = new byte[10];
+            connectReq[0] = 0x05;
+            connectReq[1] = VpnSocks5Protocol.CmdConnect;
+            connectReq[2] = 0x00;
+            connectReq[3] = 0x01; // IPv4
+            connectReq[4] = 127;
+            connectReq[5] = 0;
+            connectReq[6] = 0;
+            connectReq[7] = 1;
+            BinaryPrimitives.WriteUInt16BigEndian(connectReq.AsSpan(8, 2), checked((ushort)tcpEchoServer.Port));
+            await s.WriteAsync(connectReq, ct);
+
+            // Reply must be VER=5, REP=0 (Succeeded), RSV=0, ATYP=1 (IPv4), BND.ADDR=0.0.0.0, BND.PORT=0.
+            byte[] reply = await ReadExactBytesAsync(s, 10, ct);
+            Assert.Equal(0x05, reply[0]);
+            Assert.Equal(VpnSocks5Protocol.ReplySucceeded, reply[1]);
+            Assert.Equal(0x01, reply[3]);
+            Assert.Equal(new byte[] { 0, 0, 0, 0 }, reply[4..8]);
+            Assert.Equal(0, BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(8, 2)));
+        }
+
+        // 4. D5: VpnTunnelMux exposes bounded global receive budget and releases accounting cleanly on read/dispose.
+        Assert.Equal(512, VpnTunnelMux.MaxConcurrentStreams);
+        Assert.Equal(32L * 1024 * 1024, VpnTunnelMux.MaxTotalQueuedReceiveBytes);
+
+        using var pairListener = new TcpListener(IPAddress.Loopback, 0);
+        pairListener.Start();
+        int pairPort = ((IPEndPoint)pairListener.LocalEndpoint).Port;
+
+        using var muxClientTcp = new TcpClient { NoDelay = true };
+        Task<TcpClient> acceptTask = pairListener.AcceptTcpClientAsync(ct).AsTask();
+        await muxClientTcp.ConnectAsync(IPAddress.Loopback, pairPort, ct);
+        using TcpClient muxServerTcp = await acceptTask;
+
+        byte[] payload = CreateDeterministicPayload(32_768);
+        var receivedBytesTcs = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var serverMux = new VpnTunnelMux(
+            muxServerTcp.GetStream(),
+            incomingStreamHandler: async (incoming, token) =>
+            {
+                byte[] bytes = await ReadExactBytesAsync(incoming, payload.Length, token).ConfigureAwait(false);
+                receivedBytesTcs.TrySetResult(bytes);
+            },
+            ownsTransport: false);
+        await using var clientMux = new VpnTunnelMux(muxClientTcp.GetStream(), ownsTransport: false);
+
+        await using VpnMuxStream senderStream = await clientMux.OpenStreamAsync(ct);
+        await senderStream.WriteAsync(payload, ct);
+        byte[] readBack = await receivedBytesTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Equal(payload, readBack);
+        await WaitUntilAsync(() => serverMux.TotalQueuedReceiveBytes == 0L, TimeSpan.FromSeconds(5), ct);
+
+        // 5. Reconnect loop survives a transient UnauthorizedAccessException during HvSocketChannelAuth
+        //    (e.g. peer restart or delayed key sync) and connects cleanly once valid key is provided.
+        byte[] validAuthKey = HvSocketChannelAuth.CreateSessionKey();
+        byte[] badAuthKey = HvSocketChannelAuth.CreateSessionKey();
+        var authStore = new GuestSessionKeyStore(
+            enableVolatileRegistryPersistence: false,
+            requireAuthenticatedChannelsForVpnAndRdp: true);
+        Assert.True(authStore.TryInitializeKey(validAuthKey));
+
+        var authMuxListener = new TcpListener(IPAddress.Loopback, 0);
+        await using var authGuestTunnel = new GuestVpnTunnelService(
+            authMuxListener,
+            ownsListener: true,
+            enforceTunnelProcessPid: false,
+            launchTunnelBinary: false,
+            sessionKeyStore: authStore);
+        await authGuestTunnel.EnableAsync(SandvisorConstants.GuestVpnMtu, ct);
+        int authMuxPort = authGuestTunnel.MuxTcpListenPort!.Value;
+
+        int authAttempts = 0;
+        await using var resilientBridge = new HostVpnTunnelBridge(
+            transportFactory: token => ConnectLoopbackStreamAsync(authMuxPort, token),
+            adapterResolver: (_, _) => adapter,
+            policyBuilder: HostVpnAdapterDiscovery.BuildHostAndNonVpnBlockedPolicy,
+            vpnAdapterId: adapter.Id,
+            vpnAdapterName: adapter.Name,
+            allowLoopbackForTests: true,
+            sessionKeyProvider: () => Interlocked.Increment(ref authAttempts) == 1 ? badAuthKey : validAuthKey);
+        resilientBridge.Start();
+
+        await WaitUntilAsync(
+            () => resilientBridge.IsMuxConnected && authGuestTunnel.IsMuxConnected,
+            TimeSpan.FromSeconds(5),
+            ct);
+        Assert.True(Volatile.Read(ref authAttempts) >= 2);
+    }
+
     public ValueTask DisposeAsync()
     {
         for (int attempt = 0; attempt < 5; attempt++)

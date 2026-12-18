@@ -22,6 +22,7 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
     private readonly HashSet<int> _allowedProcessIds = [];
     private readonly string? _authorizedUserSid;
     private readonly bool _allowSameUserSid;
+    private readonly Func<int, bool>? _peerProcessValidator;
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly ConcurrentDictionary<long, Task> _activeConnections = new();
 
@@ -36,7 +37,8 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         Func<CancellationToken, Task<Stream>> upstreamStreamFactory,
         IReadOnlyCollection<int>? allowedProcessIds = null,
         string? authorizedUserSid = null,
-        bool allowSameUserSid = true)
+        bool allowSameUserSid = true,
+        Func<int, bool>? peerProcessValidator = null)
     {
         ArgumentNullException.ThrowIfNull(upstreamStreamFactory);
 
@@ -62,6 +64,7 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         }
 
         _allowSameUserSid = allowSameUserSid;
+        _peerProcessValidator = peerProcessValidator;
         _upstreamStreamFactory = upstreamStreamFactory;
     }
 
@@ -80,13 +83,39 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         Guid serviceId,
         IReadOnlyCollection<int>? allowedProcessIds = null,
         string? authorizedUserSid = null,
-        bool allowSameUserSid = true)
+        bool allowSameUserSid = true,
+        Func<int, bool>? peerProcessValidator = null,
+        Func<byte[]?>? sessionKeyProvider = null,
+        HvSocketAuthChannel authChannel = HvSocketAuthChannel.Rdp)
     {
         return new LoopbackHvSocketTunnel(
-            async ct => await HvSocketClient.ConnectAsync(vmId, serviceId, ct).ConfigureAwait(false),
+            async ct =>
+            {
+                HvSocketStream stream = await HvSocketClient.ConnectAsync(vmId, serviceId, ct).ConfigureAwait(false);
+                byte[]? sessionKey = sessionKeyProvider?.Invoke();
+                if (sessionKey is not null)
+                {
+                    try
+                    {
+                        await HvSocketChannelAuth.AuthenticateClientAsync(
+                            stream,
+                            sessionKey,
+                            authChannel,
+                            cancellationToken: ct).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        await stream.DisposeAsync().ConfigureAwait(false);
+                        throw;
+                    }
+                }
+
+                return stream;
+            },
             allowedProcessIds,
             authorizedUserSid,
-            allowSameUserSid);
+            allowSameUserSid,
+            peerProcessValidator);
     }
 
     public static string GetCurrentUserSid()
@@ -443,14 +472,24 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
 
             lock (_policyLock)
             {
-                return _allowedProcessIds.Contains(callerPid);
+                if (_allowedProcessIds.Contains(callerPid))
+                {
+                    return true;
+                }
             }
+
+            return _peerProcessValidator is not null && _peerProcessValidator(callerPid);
         }
 
         lock (_policyLock)
         {
-            return _allowedProcessIds.Contains(callerPid);
+            if (_allowedProcessIds.Contains(callerPid))
+            {
+                return true;
+            }
         }
+
+        return _peerProcessValidator is not null && _peerProcessValidator(callerPid);
     }
 
     private async Task RunConnectionRelayAsync(

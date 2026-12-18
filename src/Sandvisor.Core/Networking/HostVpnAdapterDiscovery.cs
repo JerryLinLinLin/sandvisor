@@ -59,22 +59,105 @@ public readonly record struct Ipv4SubnetRule(uint NetworkHostOrder, uint MaskHos
     }
 }
 
+public readonly record struct Ipv6PrefixRule(ulong HighBits, ulong LowBits, int PrefixLength)
+{
+    public bool Contains(IPAddress address)
+    {
+        if (address.AddressFamily != AddressFamily.InterNetworkV6)
+        {
+            return false;
+        }
+
+        (ulong addrHigh, ulong addrLow) = ReadIpv6HostOrder(address);
+        if (PrefixLength <= 0)
+        {
+            return true;
+        }
+
+        if (PrefixLength <= 64)
+        {
+            ulong highMask = PrefixLength == 64
+                ? ulong.MaxValue
+                : unchecked(ulong.MaxValue << (64 - PrefixLength));
+            return (addrHigh & highMask) == HighBits;
+        }
+
+        int lowPrefix = Math.Min(64, PrefixLength - 64);
+        ulong lowMask = lowPrefix == 64
+            ? ulong.MaxValue
+            : unchecked(ulong.MaxValue << (64 - lowPrefix));
+        return addrHigh == HighBits && (addrLow & lowMask) == LowBits;
+    }
+
+    public static Ipv6PrefixRule FromAddressAndPrefixLength(IPAddress address, int prefixLength)
+    {
+        int clamped = Math.Clamp(prefixLength, 0, 128);
+        (ulong addrHigh, ulong addrLow) = ReadIpv6HostOrder(address);
+
+        if (clamped == 0)
+        {
+            return new Ipv6PrefixRule(0UL, 0UL, 0);
+        }
+
+        if (clamped <= 64)
+        {
+            ulong highMask = clamped == 64
+                ? ulong.MaxValue
+                : unchecked(ulong.MaxValue << (64 - clamped));
+            return new Ipv6PrefixRule(addrHigh & highMask, 0UL, clamped);
+        }
+
+        int lowPrefix = clamped - 64;
+        ulong lowMask = lowPrefix == 64
+            ? ulong.MaxValue
+            : unchecked(ulong.MaxValue << (64 - lowPrefix));
+        return new Ipv6PrefixRule(addrHigh, addrLow & lowMask, clamped);
+    }
+
+    internal static (ulong High, ulong Low) ReadIpv6HostOrder(IPAddress address)
+    {
+        Span<byte> bytes = stackalloc byte[16];
+        if (!address.TryWriteBytes(bytes, out int written) || written != 16)
+        {
+            throw new ArgumentException("Address must be IPv6.", nameof(address));
+        }
+
+        return (
+            BinaryPrimitives.ReadUInt64BigEndian(bytes[..8]),
+            BinaryPrimitives.ReadUInt64BigEndian(bytes[8..16]));
+    }
+}
+
 public sealed class VpnEgressAccessPolicy
 {
     private readonly IReadOnlyList<Ipv4SubnetRule> _blockedIpv4Rules;
     private readonly HashSet<IPAddress> _blockedIpv6Addresses;
+    private readonly IReadOnlyList<Ipv6PrefixRule> _blockedIpv6Prefixes;
     private readonly HashSet<IPAddress> _allowedDnsAddresses;
 
     public VpnEgressAccessPolicy(
         IReadOnlyList<Ipv4SubnetRule> blockedIpv4Rules,
         IReadOnlyCollection<IPAddress> blockedIpv6Addresses,
-        IReadOnlyCollection<IPAddress>? allowedDnsAddresses = null)
+        IReadOnlyCollection<IPAddress>? allowedDnsAddresses = null,
+        IReadOnlyList<Ipv6PrefixRule>? blockedIpv6Prefixes = null)
     {
         _blockedIpv4Rules = blockedIpv4Rules;
         _blockedIpv6Addresses = new HashSet<IPAddress>(blockedIpv6Addresses);
+        _blockedIpv6Prefixes = blockedIpv6Prefixes ?? [];
         _allowedDnsAddresses = allowedDnsAddresses is not null
             ? new HashSet<IPAddress>(allowedDnsAddresses)
             : [];
+    }
+
+    public bool IsAllowedDnsAddress(IPAddress address)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        if (address.IsIPv4MappedToIPv6)
+        {
+            address = address.MapToIPv4();
+        }
+
+        return _allowedDnsAddresses.Contains(address);
     }
 
     public bool IsBlocked(IPAddress address, bool isDnsQuery = false)
@@ -126,15 +209,70 @@ public sealed class VpnEgressAccessPolicy
                 || address.Equals(IPAddress.IPv6None)
                 || address.IsIPv6LinkLocal
                 || address.IsIPv6Multicast
-                || address.IsIPv6SiteLocal)
+                || address.IsIPv6SiteLocal
+                || IsIpv6UniqueLocalOrNat64(address))
             {
                 return true;
             }
 
-            return _blockedIpv6Addresses.Contains(address);
+            if (_blockedIpv6Addresses.Contains(address))
+            {
+                return true;
+            }
+
+            for (int i = 0; i < _blockedIpv6Prefixes.Count; i++)
+            {
+                if (_blockedIpv6Prefixes[i].Contains(address))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         return true;
+    }
+
+    private static bool IsIpv6UniqueLocalOrNat64(IPAddress address)
+    {
+        Span<byte> bytes = stackalloc byte[16];
+        if (!address.TryWriteBytes(bytes, out int written) || written != 16)
+        {
+            return true;
+        }
+
+        // ULA: fc00::/7
+        if ((bytes[0] & 0xFE) == 0xFC)
+        {
+            return true;
+        }
+
+        // NAT64 well-known prefix (64:ff9b::/96) and local-use prefix (64:ff9b:1::/48)
+        if (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B)
+        {
+            if (bytes[4] == 0x00 && bytes[5] == 0x01)
+            {
+                return true;
+            }
+
+            bool allZeroMiddle = true;
+            for (int i = 4; i < 12; i++)
+            {
+                if (bytes[i] != 0)
+                {
+                    allZeroMiddle = false;
+                    break;
+                }
+            }
+
+            if (allZeroMiddle)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
 
@@ -335,6 +473,7 @@ public static partial class HostVpnAdapterDiscovery
     {
         var blockedIpv4 = new List<Ipv4SubnetRule>();
         var blockedIpv6 = new HashSet<IPAddress>();
+        var blockedIpv6Prefixes = new List<Ipv6PrefixRule>();
         var allowedDns = new HashSet<IPAddress>();
 
         if (targetVpnAdapter is not null)
@@ -413,6 +552,13 @@ public static partial class HostVpnAdapterDiscovery
                     else if (addr.AddressFamily == AddressFamily.InterNetworkV6 && !addr.IsIPv6LinkLocal)
                     {
                         blockedIpv6.Add(addr);
+                        if (!isTargetVpn)
+                        {
+                            int prefixLen = unicast.PrefixLength is >= 48 and <= 128
+                                ? unicast.PrefixLength
+                                : 64;
+                            blockedIpv6Prefixes.Add(Ipv6PrefixRule.FromAddressAndPrefixLength(addr, prefixLen));
+                        }
                     }
                 }
             }
@@ -422,7 +568,7 @@ public static partial class HostVpnAdapterDiscovery
             // Keep collected rules.
         }
 
-        return new VpnEgressAccessPolicy(blockedIpv4, blockedIpv6, allowedDns);
+        return new VpnEgressAccessPolicy(blockedIpv4, blockedIpv6, allowedDns, blockedIpv6Prefixes);
     }
 
     internal static bool IsLikelyVpnAdapter(
