@@ -11,889 +11,1008 @@
     <conv:HexColorToBrushConverter x:Key="HexToBrush" />
   </UserControl.Resources>
 
-  <StackPanel Spacing="0">
-    <!-- SECTION 1: GENERAL & APPEARANCE -->
-    <TextBlock Classes="SettingsSectionHeader First"
-               Text="{Binding SettingsSectionGeneral, Source={x:Static loc:Loc.Instance}}" />
-
-    <Border Classes="FlatListHeader">
-      <StackPanel Spacing="0">
-        <!-- Display Language -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding SettingsLanguage, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
-            <ComboBox Grid.Column="1"
-                      Classes="SelectField"
-                      Width="210"
-                      ItemsSource="{Binding LanguageOptions}"
-                      SelectedItem="{Binding SelectedLanguageOption}">
-              <ComboBox.ItemTemplate>
-                <DataTemplate x:DataType="vm:LanguageOptionItem">
-                  <TextBlock Text="{Binding Label}" />
-                </DataTemplate>
-              </ComboBox.ItemTemplate>
-            </ComboBox>
-          </Grid>
-        </Border>
-
-        <!-- Appearance (System | Light | Dark) -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding SettingsAppearanceLabel, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
-            <Border Grid.Column="1" Classes="SegTrack">
-              <StackPanel Orientation="Horizontal" Spacing="2">
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsThemeSystem}"
-                        Command="{Binding SetThemeSystemCommand}"
-                        Content="{Binding SettingsThemeSystem, Source={x:Static loc:Loc.Instance}}" />
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsThemeLight}"
-                        Command="{Binding SetThemeLightCommand}"
-                        Content="{Binding SettingsThemeLight, Source={x:Static loc:Loc.Instance}}" />
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsThemeDark}"
-                        Command="{Binding SetThemeDarkCommand}"
-                        Content="{Binding SettingsThemeDark, Source={x:Static loc:Loc.Instance}}" />
-              </StackPanel>
-            </Border>
-          </Grid>
-        </Border>
-
-        <!-- Sidebar Mica Backdrop (Default ON) -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-              <TextBlock Classes="PropKey"
-                         Text="{Binding SettingsSidebarMicaLabel, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <TextBlock Classes="PropSub"
-                         Text="{Binding SettingsSidebarMicaSub, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
-            <ToggleButton x:Name="SidebarMicaToggle"
-                          Grid.Column="1"
-                          Classes="FlatToggle"
-                          IsChecked="{Binding EnableSidebarMica}" />
-          </Grid>
-        </Border>
-
-        <!-- Notification Position -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding SettingsToastPositionLabel, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
-            <ComboBox Grid.Column="1"
-                      Classes="SelectField"
-                      Width="210"
-                      ItemsSource="{Binding ToastPositionOptions}"
-                      SelectedItem="{Binding SelectedToastPositionOption}">
-              <ComboBox.ItemTemplate>
-                <DataTemplate x:DataType="vm:ToastPositionOptionItem">
-                  <TextBlock Text="{Binding Label}" />
-                </DataTemplate>
-              </ComboBox.ItemTemplate>
-            </ComboBox>
-          </Grid>
-        </Border>
-
-        <!-- UI Animations -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-              <TextBlock Classes="PropKey"
-                         Text="{Binding SettingsAnimationsLabel, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <TextBlock Classes="PropSub"
-                         Text="{Binding SettingsAnimationsSub, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
-            <ToggleButton Grid.Column="1"
-                          Classes="FlatToggle"
-                          IsChecked="{Binding EnableAnimations}" />
-          </Grid>
-        </Border>
-
-        <!-- Explorer Context Menu (Single Clean Enable/Disable Switch) -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-              <TextBlock Classes="PropKey"
-                         Text="{Binding SettingsExplorerMenuLabel, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <TextBlock x:Name="ExplorerContextMenuSubtitle"
-                         Classes="PropSub"
-                         Text="{Binding ContextMenuSubtitle}" />
-            </StackPanel>
-            <ToggleButton x:Name="ExplorerContextMenuToggle"
-                          Grid.Column="1"
-                          Classes="FlatToggle"
-                          IsEnabled="{Binding CanToggleContextMenu}"
-                          ToolTip.Tip="{Binding ContextMenuDisabledTooltip}"
-                          ToolTip.ShowOnDisabled="True"
-                          IsChecked="{Binding IsContextMenuInstalled}" />
-          </Grid>
-        </Border>
-      </StackPanel>
-    </Border>
-
-    <!-- SECTION 2: SANDBOX DEFAULTS -->
-    <TextBlock Classes="SettingsSectionHeader"
-               Text="{Binding SettingsSectionSandboxDefaults, Source={x:Static loc:Loc.Instance}}" />
-
-    <Border Classes="FlatListHeader">
-      <StackPanel Spacing="0">
-        <!-- Default Lifecycle -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-              <TextBlock Classes="PropKey"
-                         Text="{Binding SettingsDefaultLifecycleLabel, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <controls:InfoTip Tip="{Binding TipHomeLifecycle, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
-            <Border Grid.Column="1" Classes="SegTrack">
-              <StackPanel Orientation="Horizontal" Spacing="2">
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsDefaultAutoClean}"
-                        Command="{Binding SetDefaultLifecycleEphemeralCommand}"
-                        Content="{Binding HomePrefAutoClean, Source={x:Static loc:Loc.Instance}}" />
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsDefaultKeepData}"
-                        Command="{Binding SetDefaultLifecyclePersistentCommand}"
-                        Content="{Binding HomePrefKeepData, Source={x:Static loc:Loc.Instance}}" />
-              </StackPanel>
-            </Border>
-          </Grid>
-        </Border>
-
-        <!-- Default Network -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-              <TextBlock Classes="PropKey"
-                         Text="{Binding SettingsDefaultNetworkLabel, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <controls:InfoTip Tip="{Binding TipHomeNetwork, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
-            <Border Grid.Column="1" Classes="SegTrack">
-              <StackPanel Orientation="Horizontal" Spacing="2">
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsDefaultNetOffline}"
-                        Command="{Binding SetDefaultNetworkOfflineCommand}"
-                        Content="{Binding HomePrefOffline, Source={x:Static loc:Loc.Instance}}" />
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsDefaultNetInternet}"
-                        Command="{Binding SetDefaultNetworkInternetCommand}"
-                        Content="{Binding HomePrefInternetOnly, Source={x:Static loc:Loc.Instance}}" />
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsDefaultNetNat}"
-                        Command="{Binding SetDefaultNetworkCustomCommand}"
-                        Content="{Binding DefaultCustomNetworkButtonLabel}"
-                        ToolTip.Tip="{Binding DefaultCustomNetworkButtonTooltip}" />
-              </StackPanel>
-            </Border>
-          </Grid>
-        </Border>
-
-        <!-- Default Template -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding SettingsDefaultTemplateLabel, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
-            <ComboBox Grid.Column="1"
-                      Classes="SelectField"
-                      Width="210"
-                      ItemsSource="{Binding TemplateOptions}"
-                      SelectedItem="{Binding DefaultTemplateOption}">
-              <ComboBox.ItemTemplate>
-                <DataTemplate x:DataType="vm:TemplateOptionItem">
-                  <TextBlock Text="{Binding DisplayName}" />
-                </DataTemplate>
-              </ComboBox.ItemTemplate>
-            </ComboBox>
-          </Grid>
-        </Border>
-
-        <!-- Default Drop Location -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-              <TextBlock Classes="PropKey"
-                         Text="{Binding SettingsDefaultDropLocationLabel, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <TextBlock Classes="PropSub"
-                         Text="{Binding SettingsDefaultDropLocationSub, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
-            <Border Grid.Column="1" Classes="SegTrack" VerticalAlignment="Center">
-              <StackPanel Orientation="Horizontal" Spacing="2">
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsDropLocationDownloads}"
-                        Command="{Binding SetDropLocationDownloadsCommand}"
-                        Content="{Binding SettingsDropLocationDownloads, Source={x:Static loc:Loc.Instance}}" />
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsDropLocationDesktop}"
-                        Command="{Binding SetDropLocationDesktopCommand}"
-                        Content="{Binding SettingsDropLocationDesktop, Source={x:Static loc:Loc.Instance}}" />
-              </StackPanel>
-            </Border>
-          </Grid>
-        </Border>
-
-        <!-- Default CPU & Memory -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding SettingsDefaultResourcesLabel, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-              <ComboBox Classes="SelectField"
-                        Width="104"
-                        ItemsSource="{Binding CpuOptions}"
-                        SelectedItem="{Binding SelectedCpuOption}">
-                <ComboBox.ItemTemplate>
-                  <DataTemplate x:DataType="vm:CpuOptionItem">
-                    <TextBlock Text="{Binding Label}" />
-                  </DataTemplate>
-                </ComboBox.ItemTemplate>
-              </ComboBox>
-              <ComboBox Classes="SelectField"
-                        Width="124"
-                        ItemsSource="{Binding MemoryGbOptions}"
-                        SelectedItem="{Binding SelectedMemoryGbOption}">
-                <ComboBox.ItemTemplate>
-                  <DataTemplate x:DataType="vm:MemoryGbOptionItem">
-                    <TextBlock Text="{Binding Label}" />
-                  </DataTemplate>
-                </ComboBox.ItemTemplate>
-              </ComboBox>
-            </StackPanel>
-          </Grid>
-        </Border>
-
-        <!-- Default GPU Acceleration -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding SettingsDefaultGpuLabel, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
-            <ToggleButton Grid.Column="1"
-                          Classes="FlatToggle"
-                          IsChecked="{Binding DefaultGpuEnabled}" />
-          </Grid>
-        </Border>
-
-        <!-- Default Clipboard Policy -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding SettingsDefaultClipboardLabel, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
-            <ComboBox Grid.Column="1"
-                      Classes="SelectField"
-                      Width="210"
-                      ItemsSource="{Binding ClipboardOptions}"
-                      SelectedItem="{Binding SelectedDefaultClipboard}">
-              <ComboBox.ItemTemplate>
-                <DataTemplate x:DataType="vm:ClipboardOptionItem">
-                  <TextBlock Text="{Binding Label}" />
-                </DataTemplate>
-              </ComboBox.ItemTemplate>
-            </ComboBox>
-          </Grid>
-        </Border>
-
-        <!-- Default Border Color -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding SettingsDefaultBorderColorLabel, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
-            <ItemsControl Grid.Column="1" ItemsSource="{Binding BorderColorSwatches}">
-              <ItemsControl.ItemsPanel>
-                <ItemsPanelTemplate>
-                  <StackPanel Orientation="Horizontal" Spacing="6" />
-                </ItemsPanelTemplate>
-              </ItemsControl.ItemsPanel>
-              <ItemsControl.ItemTemplate>
-                <DataTemplate x:DataType="vm:ColorSwatchItem">
-                  <Button Classes="SwatchBtn"
-                          Classes.Selected="{Binding IsSelected}"
-                          Command="{Binding $parent[UserControl].((vm:SettingsViewModel)DataContext).SelectBorderColorCommand}"
-                          CommandParameter="{Binding}">
-                    <Ellipse Width="16"
-                             Height="16"
-                             Fill="{Binding Hex, Converter={StaticResource HexToBrush}}" />
-                  </Button>
-                </DataTemplate>
-              </ItemsControl.ItemTemplate>
-            </ItemsControl>
-          </Grid>
-        </Border>
-
-        <!-- Exit Grace Period -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-              <TextBlock Classes="PropKey"
-                         Text="{Binding SettingsGracePeriodLabel, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <controls:InfoTip Tip="{Binding TipSettingsGracePeriod, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
-              <Slider Classes="FlatSlider"
-                      Minimum="10"
-                      Maximum="300"
-                      TickFrequency="10"
-                      IsSnapToTickEnabled="True"
-                      Value="{Binding ProcessExitGracePeriodSeconds}" />
-              <TextBlock Text="{Binding GracePeriodDisplay}"
-                         MinWidth="68"
-                         TextAlignment="Right"
-                         FontSize="13"
-                         FontWeight="Medium"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-          </Grid>
-        </Border>
-      </StackPanel>
-    </Border>
-
-    <!-- SECTION 2B: TEMPLATE EDITOR DEFAULTS -->
-    <StackPanel Orientation="Horizontal" Spacing="6" Margin="2,32,0,10">
-      <TextBlock Classes="SettingsSectionHeader"
-                 Margin="0"
-                 VerticalAlignment="Center"
-                 Text="{Binding SettingsSectionTemplateDefaults, Source={x:Static loc:Loc.Instance}}" />
-      <controls:InfoTip Tip="{Binding TipSettingsTemplateDefaults, Source={x:Static loc:Loc.Instance}}" />
-    </StackPanel>
-
-    <Border Classes="FlatListHeader">
-      <StackPanel Spacing="0">
-        <!-- Template Default CPU & Memory -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding SettingsDefaultResourcesLabel, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-              <ComboBox Classes="SelectField"
-                        Width="104"
-                        ItemsSource="{Binding CpuOptions}"
-                        SelectedItem="{Binding TemplateCpuOption}">
-                <ComboBox.ItemTemplate>
-                  <DataTemplate x:DataType="vm:CpuOptionItem">
-                    <TextBlock Text="{Binding Label}" />
-                  </DataTemplate>
-                </ComboBox.ItemTemplate>
-              </ComboBox>
-              <ComboBox Classes="SelectField"
-                        Width="124"
-                        ItemsSource="{Binding MemoryGbOptions}"
-                        SelectedItem="{Binding TemplateMemoryGbOption}">
-                <ComboBox.ItemTemplate>
-                  <DataTemplate x:DataType="vm:MemoryGbOptionItem">
-                    <TextBlock Text="{Binding Label}" />
-                  </DataTemplate>
-                </ComboBox.ItemTemplate>
-              </ComboBox>
-            </StackPanel>
-          </Grid>
-        </Border>
-
-        <!-- Template Default GPU Acceleration -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding SettingsDefaultGpuLabel, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
-            <ToggleButton Grid.Column="1"
-                          Classes="FlatToggle"
-                          IsChecked="{Binding TemplateGpuEnabled}" />
-          </Grid>
-        </Border>
-
-        <!-- Template Default Network -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding SettingsDefaultNetworkLabel, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
-            <Border Grid.Column="1" Classes="SegTrack">
-              <StackPanel Orientation="Horizontal" Spacing="2">
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsTemplateNetOffline}"
-                        Command="{Binding SetTemplateNetworkOfflineCommand}"
-                        Content="{Binding HomePrefOffline, Source={x:Static loc:Loc.Instance}}" />
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsTemplateNetInternet}"
-                        Command="{Binding SetTemplateNetworkInternetCommand}"
-                        Content="{Binding HomePrefInternetOnly, Source={x:Static loc:Loc.Instance}}" />
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsTemplateNetNat}"
-                        Command="{Binding SetTemplateNetworkCustomCommand}"
-                        Content="{Binding TemplateCustomNetworkButtonLabel}"
-                        ToolTip.Tip="{Binding TemplateCustomNetworkButtonTooltip}" />
-              </StackPanel>
-            </Border>
-          </Grid>
-        </Border>
-
-        <!-- Template Default Clipboard -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding SettingsDefaultClipboardLabel, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
-            <ComboBox Grid.Column="1"
-                      Classes="SelectField"
-                      Width="210"
-                      ItemsSource="{Binding ClipboardOptions}"
-                      SelectedItem="{Binding SelectedTemplateClipboard}">
-              <ComboBox.ItemTemplate>
-                <DataTemplate x:DataType="vm:ClipboardOptionItem">
-                  <TextBlock Text="{Binding Label}" />
-                </DataTemplate>
-              </ComboBox.ItemTemplate>
-            </ComboBox>
-          </Grid>
-        </Border>
-      </StackPanel>
-    </Border>
-
-    <!-- SECTION 2C: BEHAVIOR ANALYSIS -->
-    <TextBlock Classes="SettingsSectionHeader"
-               Text="{Binding SettingsSectionBehaviorAnalysis, Source={x:Static loc:Loc.Instance}}" />
-
-    <Border Classes="FlatListHeader">
-      <StackPanel Spacing="0">
-        <!-- Enable Behavior Monitoring -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-              <TextBlock Classes="PropKey"
-                         Text="{Binding SettingsEnableBehaviorMonitoringLabel, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <controls:InfoTip Tip="{Binding TipSettingsBehaviorMonitoring, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
-            <ToggleButton x:Name="EnableBehaviorMonitoringToggle"
-                          Grid.Column="1"
-                          Classes="FlatToggle"
-                          IsChecked="{Binding EnableBehaviorMonitoring}" />
-          </Grid>
-        </Border>
-
-        <!-- Max Trace Storage per Sandbox -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-              <TextBlock Classes="PropKey"
-                         Text="{Binding SettingsMaxTelemetryStorageLabel, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <controls:InfoTip Tip="{Binding TipSettingsMaxTelemetryStorage, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
-            <ComboBox x:Name="MaxTelemetryStorageComboBox"
-                      Grid.Column="1"
-                      Classes="SelectField"
-                      Width="210"
-                      ItemsSource="{Binding TelemetryStorageQuotaOptions}"
-                      SelectedItem="{Binding SelectedMaxTelemetryStorage}">
-              <ComboBox.ItemTemplate>
-                <DataTemplate x:DataType="vm:TelemetryStorageQuotaOptionItem">
-                  <TextBlock Text="{Binding Label}" />
-                </DataTemplate>
-              </ComboBox.ItemTemplate>
-            </ComboBox>
-          </Grid>
-        </Border>
-      </StackPanel>
-    </Border>
-
-    <!-- SECTION 3: VIRTUALIZATION & STORAGE -->
-    <TextBlock Classes="SettingsSectionHeader"
-               Text="{Binding SettingsSectionSystem, Source={x:Static loc:Loc.Instance}}" />
-
-    <Border Classes="FlatListHeader">
-      <StackPanel Spacing="0">
-        <!-- Warm Standby -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-              <TextBlock Classes="PropKey"
-                         Text="{Binding SettingsWarmStandby, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <controls:InfoTip Tip="{Binding TipSettingsWarmStandby, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
-            <ToggleButton Grid.Column="1"
-                          Classes="FlatToggle"
-                          IsChecked="{Binding EnableWarmStandby}" />
-          </Grid>
-        </Border>
-
-        <!-- Storage Location -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-              <StackPanel Orientation="Horizontal" Spacing="6">
-                <TextBlock Classes="PropKey"
-                           Text="{Binding SettingsStorageLocationLabel, Source={x:Static loc:Loc.Instance}}"
-                           VerticalAlignment="Center" />
-                <controls:InfoTip Tip="{Binding TipSettingsDataRoot, Source={x:Static loc:Loc.Instance}}" />
-              </StackPanel>
-              <TextBlock Classes="PropSub" Text="{Binding DataRootPath}" />
-            </StackPanel>
-            <Button Grid.Column="1"
-                    Classes="BtnSecondary"
-                    VerticalAlignment="Center"
-                    Click="OnBrowseDataRootClick"
-                    Content="{Binding SettingsChangeFolderTooltip, Source={x:Static loc:Loc.Instance}}" />
-          </Grid>
-        </Border>
-
-        <!-- Background Service Status -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding SettingsServiceStatusLabel, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-              <Ellipse Classes="StatusDot"
-                       Classes.On="{Binding IsServiceConnected}"
-                       Classes.Danger="{Binding IsServiceDisconnected}" />
-              <TextBlock Text="{Binding ServiceStatusText}"
-                         FontSize="13"
-                         Foreground="{DynamicResource InkSecondaryBrush}"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-          </Grid>
-        </Border>
-      </StackPanel>
-    </Border>
-
-    <!-- SECTION 4: LOGGING & DIAGNOSTICS -->
-    <TextBlock Classes="SettingsSectionHeader"
-               Text="{Binding SettingsSectionDiagnostics, Source={x:Static loc:Loc.Instance}}" />
-
-    <Border Classes="FlatListHeader">
-      <StackPanel Spacing="0">
-        <!-- Log Level -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-              <TextBlock Classes="PropKey"
-                         Text="{Binding SettingsLogLevelLabel, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <TextBlock Classes="PropSub"
-                         Text="{Binding SettingsLogLevelSub, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
-            <Border Grid.Column="1" Classes="SegTrack" VerticalAlignment="Center">
-              <StackPanel Orientation="Horizontal" Spacing="2">
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsLogLevelStandard}"
-                        Command="{Binding SetLogLevelStandardCommand}"
-                        Content="{Binding SettingsLogLevelStandard, Source={x:Static loc:Loc.Instance}}" />
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsLogLevelDebug}"
-                        Command="{Binding SetLogLevelDebugCommand}"
-                        Content="{Binding SettingsLogLevelDebug, Source={x:Static loc:Loc.Instance}}" />
-              </StackPanel>
-            </Border>
-          </Grid>
-        </Border>
-
-        <!-- Diagnostic Bundle Export -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-              <TextBlock Classes="PropKey"
-                         Text="{Binding SettingsDiagnosticsBundleLabel, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <TextBlock Classes="PropSub"
-                         Text="{Binding SettingsDiagnosticsBundleSub, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
-            <Button Grid.Column="1"
-                    Classes="BtnSecondary"
-                    VerticalAlignment="Center"
-                    IsEnabled="{Binding CanExportDiagnostics}"
-                    Command="{Binding ExportDiagnosticsCommand}"
-                    Content="{Binding SettingsExportDiagnosticsButton, Source={x:Static loc:Loc.Instance}}" />
-          </Grid>
-        </Border>
-      </StackPanel>
-    </Border>
-
-    <!-- SECTION 5: SOFTWARE UPDATES (Deduplicated Single-Line Rows) -->
-    <TextBlock Classes="SettingsSectionHeader"
-               Text="{Binding SettingsSectionUpdates, Source={x:Static loc:Loc.Instance}}" />
-
-    <Border Classes="FlatListHeader">
-      <StackPanel Spacing="0">
-        <!-- Row 1: Dynamic Update State Row -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center" Margin="0,0,16,0">
-              <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <!-- Inline Spinner when Checking -->
-                <Panel Width="14" Height="14" IsVisible="{Binding IsSettingsUpdateChecking}" VerticalAlignment="Center">
-                  <Ellipse Width="14"
-                           Height="14"
-                           Stroke="{DynamicResource LineStrongBrush}"
-                           StrokeThickness="1.7" />
-                  <Arc Classes="OnboardingSpinner"
-                       Width="14"
-                       Height="14"
-                       StartAngle="0"
-                       SweepAngle="105"
-                       Stroke="{DynamicResource AccentTextBrush}"
-                       StrokeThickness="1.7"
-                       StrokeLineCap="Round" />
-                </Panel>
-
-                <TextBlock x:Name="SettingsUpdatePrimaryTitleText"
-                           Classes="PropKey"
-                           Text="{Binding SettingsUpdatePrimaryTitle}"
-                           MaxWidth="480"
-                           TextTrimming="CharacterEllipsis"
-                           VerticalAlignment="Center" />
-
-                <controls:InfoTip IsVisible="{Binding IsSettingsUpdateDisabled}"
-                                  Tip="{Binding UpdateDisabledTip, Source={x:Static loc:Loc.Instance}}" />
-
-                <Border IsVisible="{Binding SettingsUpdateTargetIsPrerelease}"
-                        Background="{DynamicResource WarnSoftBrush}"
-                        CornerRadius="4"
-                        Padding="5,1"
-                        VerticalAlignment="Center">
-                  <TextBlock Text="{Binding UpdatePrereleaseBadge, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="10.5"
-                             FontWeight="Medium"
-                             Foreground="{DynamicResource DotWarnBrush}" />
-                </Border>
-
-                <TextBlock Text="{Binding SettingsUpdateDownloadStatsText}"
-                           IsVisible="{Binding IsSettingsUpdateDownloading}"
+  <Grid RowDefinitions="Auto,*">
+    <!-- STICKY SEARCH BAR -->
+    <Border x:Name="SettingsSearchHeader"
+            Grid.Row="0"
+            Padding="32,12,32,12"
+            Background="{DynamicResource MainBgBrush}"
+            BorderBrush="{DynamicResource LineBrush}"
+            BorderThickness="0,0,0,1">
+      <Grid ColumnDefinitions="Auto,*">
+        <Border x:Name="SettingsSearchBoxShell"
+                Grid.Column="0"
+                Classes="SearchBoxShell"
+                Width="320">
+          <Grid ColumnDefinitions="Auto,*,Auto">
+            <controls:SvgIcon Grid.Column="0"
+                              Kind="Search"
+                              IconSize="14"
+                              Margin="9,0,6,0"
+                              Foreground="{DynamicResource InkMutedBrush}"
+                              VerticalAlignment="Center" />
+            <TextBox x:Name="SettingsSearchTextBox"
+                     Grid.Column="1"
+                     Classes="SearchInnerInput"
+                     Text="{Binding SearchQuery}"
+                     PlaceholderText="{Binding SettingsSearchPlaceholder, Source={x:Static loc:Loc.Instance}}" />
+            <Panel Grid.Column="2" Margin="4,0,6,0" VerticalAlignment="Center">
+              <Border Classes="ShortcutHintBadge"
+                      IsVisible="{Binding !HasSearchQuery}">
+                <TextBlock Text="Ctrl+F"
                            FontFamily="{StaticResource MonoFontFamily}"
-                           FontSize="11.5"
+                           FontSize="10.5"
                            Foreground="{DynamicResource InkMutedBrush}"
                            VerticalAlignment="Center" />
-
-                <Button Classes="BtnQuietLink"
-                        Height="22"
-                        Padding="4,0"
-                        IsVisible="{Binding IsSettingsUpdateReady}"
-                        Command="{Binding OpenUpdateReleaseNotesFromSettingsCommand}"
-                        Content="{Binding UpdateReleaseNotes, Source={x:Static loc:Loc.Instance}}" />
-
-                <StackPanel Orientation="Horizontal"
-                            Spacing="4"
-                            IsVisible="{Binding ShowSettingsUpdateTierBWarning}"
-                            VerticalAlignment="Center">
-                  <controls:SvgIcon Kind="AlertTriangle"
-                                    IconSize="12.5"
-                                    Foreground="{DynamicResource DotWarnBrush}"
-                                    VerticalAlignment="Center" />
-                  <TextBlock Text="{Binding UpdateTierBShort, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="11.5"
-                             Foreground="{DynamicResource DotWarnBrush}"
-                             VerticalAlignment="Center" />
-                  <controls:InfoTip Tip="{Binding UpdateTierBFullTip, Source={x:Static loc:Loc.Instance}}" />
-                </StackPanel>
-              </StackPanel>
-
-              <!-- Conditional quiet sub-lines (shown only when adding non-obvious context) -->
-              <TextBlock Classes="PropSub"
-                         IsVisible="{Binding ShowSettingsUpdateLastChecked}"
-                         Text="{Binding SettingsUpdateLastCheckedText}" />
-
-              <TextBlock Classes="PropSub"
-                         IsVisible="{Binding ShowSettingsUpdateMinWindowsBlocked}"
-                         Text="{Binding SettingsUpdateMinWindowsBlockedText}" />
-
-              <StackPanel Orientation="Horizontal"
-                          Spacing="10"
-                          IsVisible="{Binding IsSettingsUpdateAvailable}"
-                          VerticalAlignment="Center">
-                <TextBlock Classes="PropSub"
-                           FontFamily="{StaticResource MonoFontFamily}"
-                           Text="{Binding SettingsUpdateAvailableSizeText}"
-                           VerticalAlignment="Center" />
-                <Button Classes="BtnQuietLink"
-                        Height="20"
-                        Padding="0"
-                        Command="{Binding OpenUpdateReleaseNotesFromSettingsCommand}"
-                        Content="{Binding UpdateReleaseNotes, Source={x:Static loc:Loc.Instance}}" />
-                <Button Classes="BtnQuiet"
-                        Height="20"
-                        Padding="4,0"
-                        FontSize="12"
-                        Command="{Binding SkipUpdateFromSettingsCommand}"
-                        Content="{Binding UpdateSkipAction, Source={x:Static loc:Loc.Instance}}" />
-              </StackPanel>
-
-              <ProgressBar Classes="FlatProgress"
-                           IsVisible="{Binding IsSettingsUpdateDownloading}"
-                           IsIndeterminate="{Binding IsSettingsUpdateVerifying}"
-                           Width="260"
-                           HorizontalAlignment="Left"
-                           Height="4"
-                           MinHeight="4"
-                           Margin="0,3,0,0"
-                           Minimum="0"
-                           Maximum="100"
-                           Value="{Binding SettingsUpdateDownloadProgress}" />
-
-              <StackPanel Orientation="Horizontal"
-                          Spacing="5"
-                          IsVisible="{Binding IsSettingsUpdateChannelAhead}"
-                          VerticalAlignment="Center">
-                <TextBlock Classes="PropSub"
-                           Text="{Binding SettingsUpdateChannelAheadSubText}"
-                           VerticalAlignment="Center" />
-                <controls:InfoTip Tip="{Binding SettingsUpdateChannelAheadTipText}" />
-              </StackPanel>
-            </StackPanel>
-
-            <!-- Right-aligned action button -->
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-              <Button x:Name="SettingsCheckForUpdatesButton"
-                      Classes="BtnSecondary"
-                      IsVisible="{Binding ShowSettingsUpdateCheckButton}"
-                      IsEnabled="{Binding CanClickSettingsCheckButton}"
-                      Command="{Binding CheckForUpdatesFromSettingsCommand}"
-                      Content="{Binding SettingsUpdateCheckButtonText}" />
-              <Button x:Name="SettingsDownloadUpdateButton"
-                      Classes="BtnPrimary"
-                      IsVisible="{Binding IsSettingsUpdateAvailable}"
-                      IsEnabled="{Binding CanClickSettingsDownloadButton}"
-                      Command="{Binding DownloadUpdateFromSettingsCommand}"
-                      Content="{Binding UpdateDownloadAction, Source={x:Static loc:Loc.Instance}}" />
-              <Button x:Name="SettingsCancelUpdateButton"
-                      Classes="BtnSecondary"
-                      IsVisible="{Binding IsSettingsUpdateDownloading}"
-                      IsEnabled="{Binding CanCancelSettingsDownload}"
-                      Command="{Binding CancelUpdateDownloadFromSettingsCommand}"
-                      Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
-              <Button x:Name="SettingsRestartUpdateButton"
-                      Classes="BtnPrimary"
-                      IsVisible="{Binding IsSettingsUpdateReady}"
-                      Command="{Binding RestartToUpdateFromSettingsCommand}"
-                      Content="{Binding UpdateRestartAction, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
+              </Border>
+              <Button x:Name="SettingsSearchClearButton"
+                      Classes="SearchClearBtn"
+                      IsVisible="{Binding HasSearchQuery}"
+                      Command="{Binding ClearSearchCommand}"
+                      ToolTip.Tip="{Binding SettingsSearchClearTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Close" IconSize="11.5" />
+              </Button>
+            </Panel>
           </Grid>
         </Border>
 
-        <!-- Row 2: Update Channel (Stable | Pre-release) -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-              <TextBlock Classes="PropKey"
-                         Text="{Binding UpdateChannelLabel, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <controls:InfoTip Tip="{Binding UpdateChannelTip, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
-            <Border Grid.Column="1" Classes="SegTrack" IsEnabled="{Binding CanSwitchUpdateChannel}">
-              <StackPanel Orientation="Horizontal" Spacing="2">
-                <Button x:Name="UpdateChannelStableButton"
-                        Classes="SegBtn"
-                        Classes.Active="{Binding IsUpdateChannelStable}"
-                        Command="{Binding SetUpdateChannelStableCommand}"
-                        Content="{Binding UpdateChannelStable, Source={x:Static loc:Loc.Instance}}" />
-                <Button x:Name="UpdateChannelPrereleaseButton"
-                        Classes="SegBtn"
-                        Classes.Active="{Binding IsUpdateChannelPrerelease}"
-                        Command="{Binding SetUpdateChannelPrereleaseCommand}"
-                        Content="{Binding UpdateChannelPrerelease, Source={x:Static loc:Loc.Instance}}" />
+        <TextBlock x:Name="SettingsSearchResultCount"
+                   Grid.Column="1"
+                   Text="{Binding Search.MatchSummaryText}"
+                   IsVisible="{Binding HasSearchQuery}"
+                   FontSize="12"
+                   Foreground="{DynamicResource InkMutedBrush}"
+                   HorizontalAlignment="Right"
+                   VerticalAlignment="Center"
+                   Margin="12,0,0,0" />
+      </Grid>
+    </Border>
+
+    <!-- SCROLLABLE SETTINGS SECTIONS -->
+    <ScrollViewer x:Name="SettingsScrollViewer"
+                  Grid.Row="1"
+                  HorizontalScrollBarVisibility="Disabled"
+                  VerticalScrollBarVisibility="Auto">
+      <Border Padding="32,22,32,32">
+        <Panel>
+          <!-- EMPTY SEARCH STATE -->
+          <StackPanel x:Name="SettingsSearchEmptyState"
+                      IsVisible="{Binding Search.HasNoMatches}"
+                      HorizontalAlignment="Center"
+                      VerticalAlignment="Top"
+                      Spacing="10"
+                      Margin="0,56,0,0">
+            <TextBlock Text="{Binding SettingsSearchEmptyTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="13.5"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       HorizontalAlignment="Center" />
+            <Button x:Name="SettingsSearchEmptyClearButton"
+                    Classes="BtnSecondary Compact"
+                    HorizontalAlignment="Center"
+                    Command="{Binding ClearSearchCommand}"
+                    Content="{Binding SettingsSearchClearButton, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+
+          <StackPanel Spacing="0" IsVisible="{Binding !Search.HasNoMatches}">
+            <!-- SECTION 1: GENERAL & APPEARANCE -->
+            <TextBlock Classes="SettingsSectionHeader"
+                       Classes.First="{Binding Search.IsGeneralFirstVisible}"
+                       IsVisible="{Binding Search.ShowSectionGeneral}"
+                       Text="{Binding SettingsSectionGeneral, Source={x:Static loc:Loc.Instance}}" />
+
+            <Border Classes="FlatListHeader"
+                    IsVisible="{Binding Search.ShowSectionGeneral}">
+              <StackPanel Spacing="0">
+                <!-- Display Language -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowLanguage}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding SettingsLanguage, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <ComboBox Grid.Column="1"
+                              Classes="SelectField"
+                              Width="210"
+                              ItemsSource="{Binding LanguageOptions}"
+                              SelectedItem="{Binding SelectedLanguageOption}">
+                      <ComboBox.ItemTemplate>
+                        <DataTemplate x:DataType="vm:LanguageOptionItem">
+                          <TextBlock Text="{Binding Label}" />
+                        </DataTemplate>
+                      </ComboBox.ItemTemplate>
+                    </ComboBox>
+                  </Grid>
+                </Border>
+
+                <!-- Appearance (System | Light | Dark) -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowAppearance}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding SettingsAppearanceLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <Border Grid.Column="1" Classes="SegTrack">
+                      <StackPanel Orientation="Horizontal" Spacing="2">
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsThemeSystem}"
+                                Command="{Binding SetThemeSystemCommand}"
+                                Content="{Binding SettingsThemeSystem, Source={x:Static loc:Loc.Instance}}" />
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsThemeLight}"
+                                Command="{Binding SetThemeLightCommand}"
+                                Content="{Binding SettingsThemeLight, Source={x:Static loc:Loc.Instance}}" />
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsThemeDark}"
+                                Command="{Binding SetThemeDarkCommand}"
+                                Content="{Binding SettingsThemeDark, Source={x:Static loc:Loc.Instance}}" />
+                      </StackPanel>
+                    </Border>
+                  </Grid>
+                </Border>
+
+                <!-- Sidebar Mica Backdrop (Default ON) -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowSidebarMica}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsSidebarMicaLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Classes="PropSub"
+                                 Text="{Binding SettingsSidebarMicaSub, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ToggleButton x:Name="SidebarMicaToggle"
+                                  Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsChecked="{Binding EnableSidebarMica}" />
+                  </Grid>
+                </Border>
+
+                <!-- Notification Position -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowToastPosition}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding SettingsToastPositionLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <ComboBox Grid.Column="1"
+                              Classes="SelectField"
+                              Width="210"
+                              ItemsSource="{Binding ToastPositionOptions}"
+                              SelectedItem="{Binding SelectedToastPositionOption}">
+                      <ComboBox.ItemTemplate>
+                        <DataTemplate x:DataType="vm:ToastPositionOptionItem">
+                          <TextBlock Text="{Binding Label}" />
+                        </DataTemplate>
+                      </ComboBox.ItemTemplate>
+                    </ComboBox>
+                  </Grid>
+                </Border>
+
+                <!-- UI Animations -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowAnimations}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsAnimationsLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Classes="PropSub"
+                                 Text="{Binding SettingsAnimationsSub, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ToggleButton Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsChecked="{Binding EnableAnimations}" />
+                  </Grid>
+                </Border>
+
+                <!-- Explorer Context Menu (Single Clean Enable/Disable Switch) -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowExplorerMenu}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsExplorerMenuLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <TextBlock x:Name="ExplorerContextMenuSubtitle"
+                                 Classes="PropSub"
+                                 Text="{Binding ContextMenuSubtitle}" />
+                    </StackPanel>
+                    <ToggleButton x:Name="ExplorerContextMenuToggle"
+                                  Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsEnabled="{Binding CanToggleContextMenu}"
+                                  ToolTip.Tip="{Binding ContextMenuDisabledTooltip}"
+                                  ToolTip.ShowOnDisabled="True"
+                                  IsChecked="{Binding IsContextMenuInstalled}" />
+                  </Grid>
+                </Border>
               </StackPanel>
             </Border>
-          </Grid>
-        </Border>
 
-        <!-- Row 3: Auto-Check Toggle (Pure Single Line) -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0"
-                       Classes="PropKey"
-                       Text="{Binding UpdateAutoCheckLabel, Source={x:Static loc:Loc.Instance}}"
-                       VerticalAlignment="Center" />
-            <ToggleButton x:Name="AutoCheckUpdatesToggle"
-                          Grid.Column="1"
-                          Classes="FlatToggle"
-                          IsEnabled="{Binding CanToggleAutoCheckUpdates}"
-                          IsChecked="{Binding AutoCheckForUpdates}" />
-          </Grid>
-        </Border>
+            <!-- SECTION 2: SANDBOX DEFAULTS -->
+            <TextBlock Classes="SettingsSectionHeader"
+                       Classes.First="{Binding Search.IsSandboxDefaultsFirstVisible}"
+                       IsVisible="{Binding Search.ShowSectionSandboxDefaults}"
+                       Text="{Binding SettingsSectionSandboxDefaults, Source={x:Static loc:Loc.Instance}}" />
 
-        <!-- Row 4: Pre-Download Toggle (Single Line + InfoTip) -->
-        <Border Classes="PropRow">
-          <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-              <TextBlock Classes="PropKey"
-                         Text="{Binding UpdateAutoDownloadLabel, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <controls:InfoTip Tip="{Binding UpdateAutoDownloadTip, Source={x:Static loc:Loc.Instance}}" />
+            <Border Classes="FlatListHeader"
+                    IsVisible="{Binding Search.ShowSectionSandboxDefaults}">
+              <StackPanel Spacing="0">
+                <!-- Default Lifecycle -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowDefaultLifecycle}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsDefaultLifecycleLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip Tip="{Binding TipHomeLifecycle, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <Border Grid.Column="1" Classes="SegTrack">
+                      <StackPanel Orientation="Horizontal" Spacing="2">
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsDefaultAutoClean}"
+                                Command="{Binding SetDefaultLifecycleEphemeralCommand}"
+                                Content="{Binding HomePrefAutoClean, Source={x:Static loc:Loc.Instance}}" />
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsDefaultKeepData}"
+                                Command="{Binding SetDefaultLifecyclePersistentCommand}"
+                                Content="{Binding HomePrefKeepData, Source={x:Static loc:Loc.Instance}}" />
+                      </StackPanel>
+                    </Border>
+                  </Grid>
+                </Border>
+
+                <!-- Default Network -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowDefaultNetwork}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsDefaultNetworkLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip Tip="{Binding TipHomeNetwork, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <Border Grid.Column="1" Classes="SegTrack">
+                      <StackPanel Orientation="Horizontal" Spacing="2">
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsDefaultNetOffline}"
+                                Command="{Binding SetDefaultNetworkOfflineCommand}"
+                                Content="{Binding HomePrefOffline, Source={x:Static loc:Loc.Instance}}" />
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsDefaultNetInternet}"
+                                Command="{Binding SetDefaultNetworkInternetCommand}"
+                                Content="{Binding HomePrefInternetOnly, Source={x:Static loc:Loc.Instance}}" />
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsDefaultNetNat}"
+                                Command="{Binding SetDefaultNetworkCustomCommand}"
+                                Content="{Binding DefaultCustomNetworkButtonLabel}"
+                                ToolTip.Tip="{Binding DefaultCustomNetworkButtonTooltip}" />
+                      </StackPanel>
+                    </Border>
+                  </Grid>
+                </Border>
+
+                <!-- Default Template -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowDefaultTemplate}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding SettingsDefaultTemplateLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <ComboBox Grid.Column="1"
+                              Classes="SelectField"
+                              Width="210"
+                              ItemsSource="{Binding TemplateOptions}"
+                              SelectedItem="{Binding DefaultTemplateOption}">
+                      <ComboBox.ItemTemplate>
+                        <DataTemplate x:DataType="vm:TemplateOptionItem">
+                          <TextBlock Text="{Binding DisplayName}" />
+                        </DataTemplate>
+                      </ComboBox.ItemTemplate>
+                    </ComboBox>
+                  </Grid>
+                </Border>
+
+                <!-- Default Drop Location -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowDefaultDropLocation}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsDefaultDropLocationLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Classes="PropSub"
+                                 Text="{Binding SettingsDefaultDropLocationSub, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <Border Grid.Column="1" Classes="SegTrack" VerticalAlignment="Center">
+                      <StackPanel Orientation="Horizontal" Spacing="2">
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsDropLocationDownloads}"
+                                Command="{Binding SetDropLocationDownloadsCommand}"
+                                Content="{Binding SettingsDropLocationDownloads, Source={x:Static loc:Loc.Instance}}" />
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsDropLocationDesktop}"
+                                Command="{Binding SetDropLocationDesktopCommand}"
+                                Content="{Binding SettingsDropLocationDesktop, Source={x:Static loc:Loc.Instance}}" />
+                      </StackPanel>
+                    </Border>
+                  </Grid>
+                </Border>
+
+                <!-- Default CPU & Memory -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowDefaultResources}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding SettingsDefaultResourcesLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                      <ComboBox Classes="SelectField"
+                                Width="104"
+                                ItemsSource="{Binding CpuOptions}"
+                                SelectedItem="{Binding SelectedCpuOption}">
+                        <ComboBox.ItemTemplate>
+                          <DataTemplate x:DataType="vm:CpuOptionItem">
+                            <TextBlock Text="{Binding Label}" />
+                          </DataTemplate>
+                        </ComboBox.ItemTemplate>
+                      </ComboBox>
+                      <ComboBox Classes="SelectField"
+                                Width="124"
+                                ItemsSource="{Binding MemoryGbOptions}"
+                                SelectedItem="{Binding SelectedMemoryGbOption}">
+                        <ComboBox.ItemTemplate>
+                          <DataTemplate x:DataType="vm:MemoryGbOptionItem">
+                            <TextBlock Text="{Binding Label}" />
+                          </DataTemplate>
+                        </ComboBox.ItemTemplate>
+                      </ComboBox>
+                    </StackPanel>
+                  </Grid>
+                </Border>
+
+                <!-- Default GPU Acceleration -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowDefaultGpu}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsDefaultGpuLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip Tip="{Binding SettingsDefaultGpuTooltip, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ToggleButton Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsEnabled="{Binding CanToggleDefaultGpu}"
+                                  ToolTip.Tip="{Binding DefaultGpuToggleTooltip}"
+                                  ToolTip.ShowOnDisabled="True"
+                                  IsChecked="{Binding DefaultGpuEnabled}" />
+                  </Grid>
+                </Border>
+
+                <!-- Default Clipboard Policy -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowDefaultClipboard}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding SettingsDefaultClipboardLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <ComboBox Grid.Column="1"
+                              Classes="SelectField"
+                              Width="210"
+                              ItemsSource="{Binding ClipboardOptions}"
+                              SelectedItem="{Binding SelectedDefaultClipboard}">
+                      <ComboBox.ItemTemplate>
+                        <DataTemplate x:DataType="vm:ClipboardOptionItem">
+                          <TextBlock Text="{Binding Label}" />
+                        </DataTemplate>
+                      </ComboBox.ItemTemplate>
+                    </ComboBox>
+                  </Grid>
+                </Border>
+
+                <!-- Default Border Color -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowDefaultBorderColor}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding SettingsDefaultBorderColorLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <ItemsControl Grid.Column="1" ItemsSource="{Binding BorderColorSwatches}">
+                      <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                          <StackPanel Orientation="Horizontal" Spacing="6" />
+                        </ItemsPanelTemplate>
+                      </ItemsControl.ItemsPanel>
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:ColorSwatchItem">
+                          <Button Classes="SwatchBtn"
+                                  Classes.Selected="{Binding IsSelected}"
+                                  Command="{Binding $parent[UserControl].((vm:SettingsViewModel)DataContext).SelectBorderColorCommand}"
+                                  CommandParameter="{Binding}">
+                            <Ellipse Width="16"
+                                     Height="16"
+                                     Fill="{Binding Hex, Converter={StaticResource HexToBrush}}" />
+                          </Button>
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                  </Grid>
+                </Border>
+
+                <!-- Exit Grace Period -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowGracePeriod}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsGracePeriodLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip Tip="{Binding TipSettingsGracePeriod, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                      <Slider Classes="FlatSlider"
+                              Minimum="10"
+                              Maximum="300"
+                              TickFrequency="10"
+                              IsSnapToTickEnabled="True"
+                              Value="{Binding ProcessExitGracePeriodSeconds}" />
+                      <TextBlock Text="{Binding GracePeriodDisplay}"
+                                 MinWidth="68"
+                                 TextAlignment="Right"
+                                 FontSize="13"
+                                 FontWeight="Medium"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Grid>
+                </Border>
+              </StackPanel>
+            </Border>
+
+            <!-- SECTION 2B: TEMPLATE EDITOR DEFAULTS -->
+            <StackPanel Orientation="Horizontal"
+                        Spacing="6"
+                        Classes="SettingsSectionHeaderRow"
+                        Classes.First="{Binding Search.IsTemplateDefaultsFirstVisible}"
+                        IsVisible="{Binding Search.ShowSectionTemplateDefaults}">
+              <TextBlock Classes="SettingsSectionHeader"
+                         Margin="0"
+                         VerticalAlignment="Center"
+                         Text="{Binding SettingsSectionTemplateDefaults, Source={x:Static loc:Loc.Instance}}" />
+              <controls:InfoTip Tip="{Binding TipSettingsTemplateDefaults, Source={x:Static loc:Loc.Instance}}" />
             </StackPanel>
-            <ToggleButton x:Name="AutoDownloadUpdatesToggle"
-                          Grid.Column="1"
-                          Classes="FlatToggle"
-                          IsEnabled="{Binding CanToggleAutoDownloadUpdates}"
-                          IsChecked="{Binding AutoDownloadUpdates}" />
-          </Grid>
-        </Border>
-      </StackPanel>
-    </Border>
 
-    <!-- SECTION 6: ABOUT -->
-    <TextBlock Classes="SettingsSectionHeader"
-               Text="{Binding SettingsSectionAbout, Source={x:Static loc:Loc.Instance}}" />
+            <Border Classes="FlatListHeader"
+                    IsVisible="{Binding Search.ShowSectionTemplateDefaults}">
+              <StackPanel Spacing="0">
+                <!-- Template Default CPU & Memory -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowTemplateResources}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding SettingsDefaultResourcesLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                      <ComboBox Classes="SelectField"
+                                Width="104"
+                                ItemsSource="{Binding CpuOptions}"
+                                SelectedItem="{Binding TemplateCpuOption}">
+                        <ComboBox.ItemTemplate>
+                          <DataTemplate x:DataType="vm:CpuOptionItem">
+                            <TextBlock Text="{Binding Label}" />
+                          </DataTemplate>
+                        </ComboBox.ItemTemplate>
+                      </ComboBox>
+                      <ComboBox Classes="SelectField"
+                                Width="124"
+                                ItemsSource="{Binding MemoryGbOptions}"
+                                SelectedItem="{Binding TemplateMemoryGbOption}">
+                        <ComboBox.ItemTemplate>
+                          <DataTemplate x:DataType="vm:MemoryGbOptionItem">
+                            <TextBlock Text="{Binding Label}" />
+                          </DataTemplate>
+                        </ComboBox.ItemTemplate>
+                      </ComboBox>
+                    </StackPanel>
+                  </Grid>
+                </Border>
 
-    <Border Classes="FlatListHeader">
-      <Border Classes="PropRow">
-        <Grid ColumnDefinitions="*,Auto">
-          <StackPanel Grid.Column="0"
-                      Orientation="Horizontal"
-                      Spacing="12"
-                      VerticalAlignment="Center">
-            <controls:BrandLogo Width="30" Height="30" VerticalAlignment="Center" />
-            <StackPanel Spacing="2" VerticalAlignment="Center">
-              <TextBlock Text="{Binding AppTitle, Source={x:Static loc:Loc.Instance}}"
-                         FontSize="14"
-                         FontWeight="SemiBold" />
-              <TextBlock Classes="PropSub"
-                         Text="{Binding SettingsAboutDescription, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
+                <!-- Template Default Network -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowTemplateNetwork}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding SettingsDefaultNetworkLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <Border Grid.Column="1" Classes="SegTrack">
+                      <StackPanel Orientation="Horizontal" Spacing="2">
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsTemplateNetOffline}"
+                                Command="{Binding SetTemplateNetworkOfflineCommand}"
+                                Content="{Binding HomePrefOffline, Source={x:Static loc:Loc.Instance}}" />
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsTemplateNetInternet}"
+                                Command="{Binding SetTemplateNetworkInternetCommand}"
+                                Content="{Binding HomePrefInternetOnly, Source={x:Static loc:Loc.Instance}}" />
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsTemplateNetNat}"
+                                Command="{Binding SetTemplateNetworkCustomCommand}"
+                                Content="{Binding TemplateCustomNetworkButtonLabel}"
+                                ToolTip.Tip="{Binding TemplateCustomNetworkButtonTooltip}" />
+                      </StackPanel>
+                    </Border>
+                  </Grid>
+                </Border>
+
+                <!-- Template Default Clipboard -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowTemplateClipboard}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding SettingsDefaultClipboardLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <ComboBox Grid.Column="1"
+                              Classes="SelectField"
+                              Width="210"
+                              ItemsSource="{Binding ClipboardOptions}"
+                              SelectedItem="{Binding SelectedTemplateClipboard}">
+                      <ComboBox.ItemTemplate>
+                        <DataTemplate x:DataType="vm:ClipboardOptionItem">
+                          <TextBlock Text="{Binding Label}" />
+                        </DataTemplate>
+                      </ComboBox.ItemTemplate>
+                    </ComboBox>
+                  </Grid>
+                </Border>
+              </StackPanel>
+            </Border>
+
+            <!-- SECTION 2C: BEHAVIOR ANALYSIS -->
+            <TextBlock Classes="SettingsSectionHeader"
+                       Classes.First="{Binding Search.IsBehaviorAnalysisFirstVisible}"
+                       IsVisible="{Binding Search.ShowSectionBehaviorAnalysis}"
+                       Text="{Binding SettingsSectionBehaviorAnalysis, Source={x:Static loc:Loc.Instance}}" />
+
+            <Border Classes="FlatListHeader"
+                    IsVisible="{Binding Search.ShowSectionBehaviorAnalysis}">
+              <StackPanel Spacing="0">
+                <!-- Enable Behavior Monitoring -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowBehaviorMonitoring}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsEnableBehaviorMonitoringLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip Tip="{Binding TipSettingsBehaviorMonitoring, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ToggleButton x:Name="EnableBehaviorMonitoringToggle"
+                                  Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsChecked="{Binding EnableBehaviorMonitoring}" />
+                  </Grid>
+                </Border>
+
+                <!-- Max Trace Storage per Sandbox -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowMaxTelemetryStorage}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsMaxTelemetryStorageLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip Tip="{Binding TipSettingsMaxTelemetryStorage, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ComboBox x:Name="MaxTelemetryStorageComboBox"
+                              Grid.Column="1"
+                              Classes="SelectField"
+                              Width="210"
+                              ItemsSource="{Binding TelemetryStorageQuotaOptions}"
+                              SelectedItem="{Binding SelectedMaxTelemetryStorage}">
+                      <ComboBox.ItemTemplate>
+                        <DataTemplate x:DataType="vm:TelemetryStorageQuotaOptionItem">
+                          <TextBlock Text="{Binding Label}" />
+                        </DataTemplate>
+                      </ComboBox.ItemTemplate>
+                    </ComboBox>
+                  </Grid>
+                </Border>
+              </StackPanel>
+            </Border>
+
+            <!-- SECTION 3: VIRTUALIZATION & STORAGE -->
+            <TextBlock Classes="SettingsSectionHeader"
+                       Classes.First="{Binding Search.IsSystemFirstVisible}"
+                       IsVisible="{Binding Search.ShowSectionSystem}"
+                       Text="{Binding SettingsSectionSystem, Source={x:Static loc:Loc.Instance}}" />
+
+            <Border Classes="FlatListHeader"
+                    IsVisible="{Binding Search.ShowSectionSystem}">
+              <StackPanel Spacing="0">
+                <!-- Warm Standby -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowWarmStandby}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsWarmStandby, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip Tip="{Binding TipSettingsWarmStandby, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ToggleButton Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsChecked="{Binding EnableWarmStandby}" />
+                  </Grid>
+                </Border>
+
+                <!-- Storage Location -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowStorageLocation}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                      <StackPanel Orientation="Horizontal" Spacing="6">
+                        <TextBlock Classes="PropKey"
+                                   Text="{Binding SettingsStorageLocationLabel, Source={x:Static loc:Loc.Instance}}"
+                                   VerticalAlignment="Center" />
+                        <controls:InfoTip Tip="{Binding TipSettingsDataRoot, Source={x:Static loc:Loc.Instance}}" />
+                      </StackPanel>
+                      <TextBlock Classes="PropSub" Text="{Binding DataRootPath}" />
+                    </StackPanel>
+                    <Button Grid.Column="1"
+                            Classes="BtnSecondary"
+                            VerticalAlignment="Center"
+                            Click="OnBrowseDataRootClick"
+                            Content="{Binding SettingsChangeFolderTooltip, Source={x:Static loc:Loc.Instance}}" />
+                  </Grid>
+                </Border>
+
+                <!-- Background Service Status -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowServiceStatus}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding SettingsServiceStatusLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                      <Ellipse Classes="StatusDot"
+                               Classes.On="{Binding IsServiceConnected}"
+                               Classes.Danger="{Binding IsServiceDisconnected}" />
+                      <TextBlock Text="{Binding ServiceStatusText}"
+                                 FontSize="13"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Grid>
+                </Border>
+              </StackPanel>
+            </Border>
+
+            <!-- SECTION 4: LOGGING & DIAGNOSTICS -->
+            <TextBlock Classes="SettingsSectionHeader"
+                       Classes.First="{Binding Search.IsDiagnosticsFirstVisible}"
+                       IsVisible="{Binding Search.ShowSectionDiagnostics}"
+                       Text="{Binding SettingsSectionDiagnostics, Source={x:Static loc:Loc.Instance}}" />
+
+            <Border Classes="FlatListHeader"
+                    IsVisible="{Binding Search.ShowSectionDiagnostics}">
+              <StackPanel Spacing="0">
+                <!-- Log Level -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowLogLevel}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsLogLevelLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Classes="PropSub"
+                                 Text="{Binding SettingsLogLevelSub, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <Border Grid.Column="1" Classes="SegTrack" VerticalAlignment="Center">
+                      <StackPanel Orientation="Horizontal" Spacing="2">
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsLogLevelStandard}"
+                                Command="{Binding SetLogLevelStandardCommand}"
+                                Content="{Binding SettingsLogLevelStandard, Source={x:Static loc:Loc.Instance}}" />
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsLogLevelDebug}"
+                                Command="{Binding SetLogLevelDebugCommand}"
+                                Content="{Binding SettingsLogLevelDebug, Source={x:Static loc:Loc.Instance}}" />
+                      </StackPanel>
+                    </Border>
+                  </Grid>
+                </Border>
+
+                <!-- Diagnostic Bundle Export -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowDiagnosticsBundle}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsDiagnosticsBundleLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Classes="PropSub"
+                                 Text="{Binding SettingsDiagnosticsBundleSub, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <Button Grid.Column="1"
+                            Classes="BtnSecondary"
+                            VerticalAlignment="Center"
+                            IsEnabled="{Binding CanExportDiagnostics}"
+                            Command="{Binding ExportDiagnosticsCommand}"
+                            Content="{Binding SettingsExportDiagnosticsButton, Source={x:Static loc:Loc.Instance}}" />
+                  </Grid>
+                </Border>
+              </StackPanel>
+            </Border>
+
+            <!-- SECTION 5: SOFTWARE UPDATES (Deduplicated Single-Line Rows) -->
+            <TextBlock Classes="SettingsSectionHeader"
+                       Classes.First="{Binding Search.IsUpdatesFirstVisible}"
+                       IsVisible="{Binding Search.ShowSectionUpdates}"
+                       Text="{Binding SettingsSectionUpdates, Source={x:Static loc:Loc.Instance}}" />
+
+            <Border Classes="FlatListHeader"
+                    IsVisible="{Binding Search.ShowSectionUpdates}">
+              <StackPanel Spacing="0">
+                <!-- Row 1: Dynamic Update State Row -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowUpdateStatus}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center" Margin="0,0,16,0">
+                      <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <!-- Inline Spinner when Checking -->
+                        <Panel Width="14" Height="14" IsVisible="{Binding IsSettingsUpdateChecking}" VerticalAlignment="Center">
+                          <Ellipse Width="14"
+                                   Height="14"
+                                   Stroke="{DynamicResource LineStrongBrush}"
+                                   StrokeThickness="1.7" />
+                          <Arc Classes="OnboardingSpinner"
+                               Width="14"
+                               Height="14"
+                               StartAngle="0"
+                               SweepAngle="105"
+                               Stroke="{DynamicResource AccentTextBrush}"
+                               StrokeThickness="1.7"
+                               StrokeLineCap="Round" />
+                        </Panel>
+
+                        <TextBlock x:Name="SettingsUpdatePrimaryTitleText"
+                                   Classes="PropKey"
+                                   Text="{Binding SettingsUpdatePrimaryTitle}"
+                                   MaxWidth="480"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+
+                        <controls:InfoTip IsVisible="{Binding IsSettingsUpdateDisabled}"
+                                          Tip="{Binding UpdateDisabledTip, Source={x:Static loc:Loc.Instance}}" />
+
+                        <Border IsVisible="{Binding SettingsUpdateTargetIsPrerelease}"
+                                Background="{DynamicResource WarnSoftBrush}"
+                                CornerRadius="4"
+                                Padding="5,1"
+                                VerticalAlignment="Center">
+                          <TextBlock Text="{Binding UpdatePrereleaseBadge, Source={x:Static loc:Loc.Instance}}"
+                                     FontSize="10.5"
+                                     FontWeight="Medium"
+                                     Foreground="{DynamicResource DotWarnBrush}" />
+                        </Border>
+
+                        <TextBlock Text="{Binding SettingsUpdateDownloadStatsText}"
+                                   IsVisible="{Binding IsSettingsUpdateDownloading}"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="11.5"
+                                   Foreground="{DynamicResource InkMutedBrush}"
+                                   VerticalAlignment="Center" />
+
+                        <Button Classes="BtnQuietLink"
+                                Height="22"
+                                Padding="4,0"
+                                IsVisible="{Binding IsSettingsUpdateReady}"
+                                Command="{Binding OpenUpdateReleaseNotesFromSettingsCommand}"
+                                Content="{Binding UpdateReleaseNotes, Source={x:Static loc:Loc.Instance}}" />
+
+                        <StackPanel Orientation="Horizontal"
+                                    Spacing="4"
+                                    IsVisible="{Binding ShowSettingsUpdateTierBWarning}"
+                                    VerticalAlignment="Center">
+                          <controls:SvgIcon Kind="AlertTriangle"
+                                            IconSize="12.5"
+                                            Foreground="{DynamicResource DotWarnBrush}"
+                                            VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding UpdateTierBShort, Source={x:Static loc:Loc.Instance}}"
+                                     FontSize="11.5"
+                                     Foreground="{DynamicResource DotWarnBrush}"
+                                     VerticalAlignment="Center" />
+                          <controls:InfoTip Tip="{Binding UpdateTierBFullTip, Source={x:Static loc:Loc.Instance}}" />
+                        </StackPanel>
+                      </StackPanel>
+
+                      <!-- Conditional quiet sub-lines (shown only when adding non-obvious context) -->
+                      <TextBlock Classes="PropSub"
+                                 IsVisible="{Binding ShowSettingsUpdateLastChecked}"
+                                 Text="{Binding SettingsUpdateLastCheckedText}" />
+
+                      <TextBlock Classes="PropSub"
+                                 IsVisible="{Binding ShowSettingsUpdateMinWindowsBlocked}"
+                                 Text="{Binding SettingsUpdateMinWindowsBlockedText}" />
+
+                      <StackPanel Orientation="Horizontal"
+                                  Spacing="10"
+                                  IsVisible="{Binding IsSettingsUpdateAvailable}"
+                                  VerticalAlignment="Center">
+                        <TextBlock Classes="PropSub"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   Text="{Binding SettingsUpdateAvailableSizeText}"
+                                   VerticalAlignment="Center" />
+                        <Button Classes="BtnQuietLink"
+                                Height="20"
+                                Padding="0"
+                                Command="{Binding OpenUpdateReleaseNotesFromSettingsCommand}"
+                                Content="{Binding UpdateReleaseNotes, Source={x:Static loc:Loc.Instance}}" />
+                        <Button Classes="BtnQuiet"
+                                Height="20"
+                                Padding="4,0"
+                                FontSize="12"
+                                Command="{Binding SkipUpdateFromSettingsCommand}"
+                                Content="{Binding UpdateSkipAction, Source={x:Static loc:Loc.Instance}}" />
+                      </StackPanel>
+
+                      <ProgressBar Classes="FlatProgress"
+                                   IsVisible="{Binding IsSettingsUpdateDownloading}"
+                                   IsIndeterminate="{Binding IsSettingsUpdateVerifying}"
+                                   Width="260"
+                                   HorizontalAlignment="Left"
+                                   Height="4"
+                                   MinHeight="4"
+                                   Margin="0,3,0,0"
+                                   Minimum="0"
+                                   Maximum="100"
+                                   Value="{Binding SettingsUpdateDownloadProgress}" />
+
+                      <StackPanel Orientation="Horizontal"
+                                  Spacing="5"
+                                  IsVisible="{Binding IsSettingsUpdateChannelAhead}"
+                                  VerticalAlignment="Center">
+                        <TextBlock Classes="PropSub"
+                                   Text="{Binding SettingsUpdateChannelAheadSubText}"
+                                   VerticalAlignment="Center" />
+                        <controls:InfoTip Tip="{Binding SettingsUpdateChannelAheadTipText}" />
+                      </StackPanel>
+                    </StackPanel>
+
+                    <!-- Right-aligned action button -->
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                      <Button x:Name="SettingsCheckForUpdatesButton"
+                              Classes="BtnSecondary"
+                              IsVisible="{Binding ShowSettingsUpdateCheckButton}"
+                              IsEnabled="{Binding CanClickSettingsCheckButton}"
+                              Command="{Binding CheckForUpdatesFromSettingsCommand}"
+                              Content="{Binding SettingsUpdateCheckButtonText}" />
+                      <Button x:Name="SettingsDownloadUpdateButton"
+                              Classes="BtnPrimary"
+                              IsVisible="{Binding IsSettingsUpdateAvailable}"
+                              IsEnabled="{Binding CanClickSettingsDownloadButton}"
+                              Command="{Binding DownloadUpdateFromSettingsCommand}"
+                              Content="{Binding UpdateDownloadAction, Source={x:Static loc:Loc.Instance}}" />
+                      <Button x:Name="SettingsCancelUpdateButton"
+                              Classes="BtnSecondary"
+                              IsVisible="{Binding IsSettingsUpdateDownloading}"
+                              IsEnabled="{Binding CanCancelSettingsDownload}"
+                              Command="{Binding CancelUpdateDownloadFromSettingsCommand}"
+                              Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+                      <Button x:Name="SettingsRestartUpdateButton"
+                              Classes="BtnPrimary"
+                              IsVisible="{Binding IsSettingsUpdateReady}"
+                              Command="{Binding RestartToUpdateFromSettingsCommand}"
+                              Content="{Binding UpdateRestartAction, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                  </Grid>
+                </Border>
+
+                <!-- Row 2: Update Channel (Stable | Pre-release) -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowUpdateChannel}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding UpdateChannelLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip Tip="{Binding UpdateChannelTip, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <Border Grid.Column="1" Classes="SegTrack" IsEnabled="{Binding CanSwitchUpdateChannel}">
+                      <StackPanel Orientation="Horizontal" Spacing="2">
+                        <Button x:Name="UpdateChannelStableButton"
+                                Classes="SegBtn"
+                                Classes.Active="{Binding IsUpdateChannelStable}"
+                                Command="{Binding SetUpdateChannelStableCommand}"
+                                Content="{Binding UpdateChannelStable, Source={x:Static loc:Loc.Instance}}" />
+                        <Button x:Name="UpdateChannelPrereleaseButton"
+                                Classes="SegBtn"
+                                Classes.Active="{Binding IsUpdateChannelPrerelease}"
+                                Command="{Binding SetUpdateChannelPrereleaseCommand}"
+                                Content="{Binding UpdateChannelPrerelease, Source={x:Static loc:Loc.Instance}}" />
+                      </StackPanel>
+                    </Border>
+                  </Grid>
+                </Border>
+
+                <!-- Row 3: Auto-Check Toggle (Pure Single Line) -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowUpdateAutoCheck}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding UpdateAutoCheckLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <ToggleButton x:Name="AutoCheckUpdatesToggle"
+                                  Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsEnabled="{Binding CanToggleAutoCheckUpdates}"
+                                  IsChecked="{Binding AutoCheckForUpdates}" />
+                  </Grid>
+                </Border>
+
+                <!-- Row 4: Pre-Download Toggle (Single Line + InfoTip) -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowUpdateAutoDownload}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding UpdateAutoDownloadLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip Tip="{Binding UpdateAutoDownloadTip, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ToggleButton x:Name="AutoDownloadUpdatesToggle"
+                                  Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsEnabled="{Binding CanToggleAutoDownloadUpdates}"
+                                  IsChecked="{Binding AutoDownloadUpdates}" />
+                  </Grid>
+                </Border>
+              </StackPanel>
+            </Border>
+
+            <!-- SECTION 6: ABOUT (Single-Row Compact Merge: Author + External Repo Icon Button + Licenses) -->
+            <TextBlock Classes="SettingsSectionHeader"
+                       Classes.First="{Binding Search.IsAboutFirstVisible}"
+                       IsVisible="{Binding Search.ShowSectionAbout}"
+                       Text="{Binding SettingsSectionAbout, Source={x:Static loc:Loc.Instance}}" />
+
+            <Border Classes="FlatListHeader"
+                    IsVisible="{Binding Search.ShowSectionAbout}">
+              <Border Classes="PropRow">
+                <Grid ColumnDefinitions="*,Auto">
+                  <StackPanel Grid.Column="0"
+                              Orientation="Horizontal"
+                              Spacing="12"
+                              VerticalAlignment="Center">
+                    <controls:BrandLogo Width="30" Height="30" VerticalAlignment="Center" />
+                    <StackPanel Spacing="2" VerticalAlignment="Center">
+                      <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding AppTitle, Source={x:Static loc:Loc.Instance}}"
+                                   FontSize="14"
+                                   FontWeight="SemiBold"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="AboutAuthorText"
+                                   Text="{Binding AuthorDisplay}"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource InkMutedBrush}"
+                                   VerticalAlignment="Center" />
+                      </StackPanel>
+                      <TextBlock Classes="PropSub"
+                                 Text="{Binding SettingsAboutDescription, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                  </StackPanel>
+                  <StackPanel Grid.Column="1"
+                              Orientation="Horizontal"
+                              Spacing="8"
+                              VerticalAlignment="Center">
+                    <TextBlock Text="{Binding AppVersionDisplay}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="12.5"
+                               Foreground="{DynamicResource InkMutedBrush}"
+                               Margin="0,0,4,0"
+                               VerticalAlignment="Center" />
+                    <Button x:Name="OpenProjectRepoButton"
+                            Classes="IconBtn"
+                            Command="{Binding OpenProjectRepositoryCommand}"
+                            ToolTip.Tip="{Binding SettingsAboutRepoTooltip, Source={x:Static loc:Loc.Instance}}">
+                      <controls:SvgIcon Kind="ExternalLink" IconSize="15" />
+                    </Button>
+                    <Button x:Name="ViewLicensesButton"
+                            Classes="BtnSecondary"
+                            Command="{Binding OpenLicensesDialogCommand}"
+                            Content="{Binding SettingsViewLicensesButton, Source={x:Static loc:Loc.Instance}}" />
+                  </StackPanel>
+                </Grid>
+              </Border>
+            </Border>
           </StackPanel>
-          <StackPanel Grid.Column="1"
-                      Orientation="Horizontal"
-                      Spacing="12"
-                      VerticalAlignment="Center">
-            <TextBlock Text="{Binding AppVersionDisplay}"
-                       FontFamily="{StaticResource MonoFontFamily}"
-                       FontSize="12.5"
-                       Foreground="{DynamicResource InkMutedBrush}"
-                       VerticalAlignment="Center" />
-            <Button x:Name="ViewLicensesButton"
-                    Classes="BtnSecondary"
-                    Command="{Binding OpenLicensesDialogCommand}"
-                    Content="{Binding SettingsViewLicensesButton, Source={x:Static loc:Loc.Instance}}" />
-          </StackPanel>
-        </Grid>
+        </Panel>
       </Border>
-    </Border>
-  </StackPanel>
+    </ScrollViewer>
+  </Grid>
 </UserControl>

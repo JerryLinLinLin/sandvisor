@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Reflection;
 using System.Security;
 using Avalonia;
@@ -17,6 +18,10 @@ namespace Sandvisor.App.ViewModels;
 
 public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 {
+    public const string GitHubUsername = "JerryLinLinLin";
+    public const string ProjectRepositoryUrl = "https://github.com/JerryLinLinLin/sandvisor";
+    public const string AppAuthorDisplay = $"by {GitHubUsername}";
+
     private const int SliderDebounceDelayMs = 350;
     private const string UnsignedLocalBuildErrorCode = "UnsignedLocalBuild";
 
@@ -138,13 +143,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             DefaultProcessorCount = SelectedCpuOption.Value;
             SelectedMemoryGbOption = MemoryGbOptions[1];
             DefaultMemoryGb = SelectedMemoryGbOption.Value;
-            DefaultGpuEnabled = true;
+            DefaultGpuEnabled = false;
             SelectedDefaultClipboard = ClipboardOptions[0];
             DefaultBorderAccentHex = "#0066CC";
             ProcessExitGracePeriodSeconds = 30;
             TemplateCpuOption = CpuOptions[1];
             TemplateMemoryGbOption = MemoryGbOptions[1];
-            TemplateGpuEnabled = true;
             TemplateNetworkMode = NetworkIsolationMode.InternetOnly;
             SelectedTemplateClipboard = ClipboardOptions[2];
             EnableBehaviorMonitoring = true;
@@ -205,6 +209,18 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public ObservableCollection<TemplateOptionItem> TemplateOptions { get; } = [];
 
     public string AppVersionDisplay { get; }
+
+    public string AuthorDisplay => AppAuthorDisplay;
+
+    public SettingsSearchFilter Search { get; } = new();
+
+    internal Action<string>? OpenExternalUrlOverride { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasSearchQuery))]
+    public partial string SearchQuery { get; set; } = string.Empty;
+
+    public bool HasSearchQuery => !string.IsNullOrWhiteSpace(SearchQuery);
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsThemeSystem))]
@@ -324,7 +340,20 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public partial int DefaultMemoryGb { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanToggleDefaultGpu))]
+    [NotifyPropertyChangedFor(nameof(DefaultGpuToggleTooltip))]
     public partial bool DefaultGpuEnabled { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanToggleDefaultGpu))]
+    [NotifyPropertyChangedFor(nameof(DefaultGpuToggleTooltip))]
+    public partial bool HasHostGpus { get; set; }
+
+    public bool CanToggleDefaultGpu => HasHostGpus || DefaultGpuEnabled;
+
+    public string DefaultGpuToggleTooltip => HasHostGpus
+        ? Loc.Instance.SettingsDefaultGpuTooltip
+        : Loc.Instance.SandboxesGpuNoDeviceFound;
 
     [ObservableProperty]
     public partial ClipboardOptionItem? SelectedDefaultClipboard { get; set; }
@@ -337,9 +366,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     public partial MemoryGbOptionItem? TemplateMemoryGbOption { get; set; }
-
-    [ObservableProperty]
-    public partial bool TemplateGpuEnabled { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsTemplateNetOffline))]
@@ -482,9 +508,16 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
     }
 
-    public void UpdateFromState(SandvisorStateDocument state, bool isServiceConnected)
+    public void UpdateFromState(
+        SandvisorStateDocument state,
+        bool isServiceConnected,
+        IReadOnlyList<HostGpuDeviceInfo>? hostGpus = null)
     {
         IsServiceConnected = isServiceConnected;
+        if (hostGpus is not null)
+        {
+            HasHostGpus = hostGpus.Count > 0;
+        }
 
         _suppressAutoSave = true;
         try
@@ -666,6 +699,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     public void RefreshLocalizedText()
     {
+        OnPropertyChanged(nameof(DefaultGpuToggleTooltip));
         for (int i = 0; i < LanguageOptions.Count; i++)
         {
             LanguageOptions[i].RefreshLocalizedText();
@@ -705,6 +739,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonTooltip));
         RefreshUpdateLocalizedText();
+        ApplySearchFilter();
     }
 
     public void Dispose()
@@ -1149,17 +1184,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         TriggerAutoSave(debounce: false);
     }
 
-    partial void OnTemplateGpuEnabledChanged(bool value)
-    {
-        if (_suppressAutoSave)
-        {
-            return;
-        }
-
-        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.TemplateGpuMode));
-        TriggerAutoSave(debounce: false);
-    }
-
     partial void OnTemplateNetworkModeChanged(NetworkIsolationMode value)
     {
         if (_suppressAutoSave)
@@ -1418,9 +1442,47 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
+    private void ClearSearch()
+    {
+        SearchQuery = string.Empty;
+    }
+
+    [RelayCommand]
     private void OpenLicensesDialog()
     {
         RequestOpenLicensesDialog?.Invoke();
+    }
+
+    [RelayCommand]
+    private void OpenProjectRepository()
+    {
+        if (OpenExternalUrlOverride is { } opener)
+        {
+            opener(ProjectRepositoryUrl);
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(ProjectRepositoryUrl)
+            {
+                UseShellExecute = true,
+            });
+        }
+        catch (Win32Exception ex)
+        {
+            AppDiagnostics.Warning("Settings", $"Failed to open project repository URL: {ex.Message}");
+        }
+    }
+
+    partial void OnSearchQueryChanged(string value)
+    {
+        ApplySearchFilter();
+    }
+
+    private void ApplySearchFilter()
+    {
+        Search.Apply(SearchQuery, ContextMenuSubtitle, DataRootPath, AppVersionDisplay, SettingsUpdatePrimaryTitle);
     }
 
     internal static AppThemeMode ParseThemeMode(string? value)
@@ -1731,7 +1793,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
         TemplateCpuOption = FindNearestCpuOption(settings.TemplateProcessorCount);
         TemplateMemoryGbOption = FindNearestMemoryOption(Math.Max(2, settings.TemplateMemoryLimitMb / 1024));
-        TemplateGpuEnabled = settings.TemplateGpuMode != GpuMode.Disabled;
         TemplateCustomNetworkProfile = settings.TemplateCustomNetworkProfile;
         TemplateNetworkMode = settings.TemplateNetworkMode;
         SelectedTemplateClipboard = FindClipboardOption(settings.TemplateClipboardMode);
@@ -1840,9 +1901,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             TemplateMemoryLimitMb = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateMemoryLimitMb))
                 ? Math.Clamp(templateMemoryGb, 2, 64) * 1024
                 : _loadedSettings.TemplateMemoryLimitMb,
-            TemplateGpuMode = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateGpuMode))
-                ? (TemplateGpuEnabled ? GpuMode.Default : GpuMode.Disabled)
-                : _loadedSettings.TemplateGpuMode,
             TemplateNetworkMode = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateNetworkMode))
                 ? TemplateNetworkMode
                 : _loadedSettings.TemplateNetworkMode,
@@ -1893,7 +1951,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             && left.EnableAnimations == right.EnableAnimations
             && left.TemplateProcessorCount == right.TemplateProcessorCount
             && left.TemplateMemoryLimitMb == right.TemplateMemoryLimitMb
-            && left.TemplateGpuMode == right.TemplateGpuMode
             && left.TemplateNetworkMode == right.TemplateNetworkMode
             && SandboxesViewModel.AreNetworksEquivalent(left.TemplateCustomNetworkProfile, right.TemplateCustomNetworkProfile)
             && left.TemplateClipboardMode == right.TemplateClipboardMode

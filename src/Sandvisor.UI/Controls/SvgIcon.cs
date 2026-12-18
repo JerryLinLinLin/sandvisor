@@ -57,6 +57,7 @@ public enum IconKind
     AlertTriangle,
     Unplug,
     CircleArrowUp,
+    ExternalLink,
 }
 
 /// <summary>
@@ -473,6 +474,15 @@ public sealed class SvgIcon : Control
                     "M12 16V8",
                 ],
                 [new(12, 12, 10)],
+                []),
+
+            IconKind.ExternalLink => new(
+                [
+                    "M15 3H21V9",
+                    "M10 14L21 3",
+                    "M18 13V19A2 2 0 0 1 16 21H5A2 2 0 0 1 3 19V8A2 2 0 0 1 5 6H11",
+                ],
+                [],
                 []),
 
             _ => new(["M12 16V12", "M12 8H12.01"], [new(12, 12, 10)], []),

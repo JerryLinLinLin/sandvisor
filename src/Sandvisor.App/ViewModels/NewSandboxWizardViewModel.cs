@@ -13,7 +13,7 @@ public enum WizardHardwareProfile
     Performance = 2,
 }
 
-public readonly record struct WizardHardwareSpec(int ProcessorCount, int MemoryGb, GpuMode GpuMode);
+public readonly record struct WizardHardwareSpec(int ProcessorCount, int MemoryGb);
 
 public sealed partial class NewSandboxWizardViewModel : ObservableObject
 {
@@ -149,6 +149,23 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
     };
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SummaryResources))]
+    [NotifyPropertyChangedFor(nameof(CanToggleGpu))]
+    [NotifyPropertyChangedFor(nameof(GpuToggleTooltip))]
+    public partial bool EnableGpu { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanToggleGpu))]
+    [NotifyPropertyChangedFor(nameof(GpuToggleTooltip))]
+    public partial bool HasHostGpus { get; set; }
+
+    public bool CanToggleGpu => HasHostGpus || EnableGpu;
+
+    public string GpuToggleTooltip => HasHostGpus
+        ? Loc.Instance.TipSandboxesGpu
+        : Loc.Instance.SandboxesGpuNoDeviceFound;
+
+    [ObservableProperty]
     public partial string SelectedBorderHex { get; set; }
 
     [ObservableProperty]
@@ -167,7 +184,7 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
     public string SummaryNetwork => SandboxListItemViewModel.FormatShortNetworkMode(NetworkEditor.SelectedMode);
 
     public string SummaryResources => Loc.FormatApp(
-        "Wizard.SummaryResourcesFormat",
+        EnableGpu ? "Wizard.SummaryResourcesGpuFormat" : "Wizard.SummaryResourcesFormat",
         SelectedSpec.ProcessorCount,
         SelectedSpec.MemoryGb);
 
@@ -190,7 +207,8 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         bool defaultBehaviorMonitoring = true,
         IReadOnlyList<string>? hostPhysicalAdapters = null,
         IReadOnlyList<HostVpnAdapterInfo>? hostVpnAdapters = null,
-        IReadOnlyList<BaseImageRecord>? baseImages = null)
+        IReadOnlyList<BaseImageRecord>? baseImages = null,
+        IReadOnlyList<HostGpuDeviceInfo>? hostGpus = null)
     {
         CurrentStep = 1;
         _defaultSandboxSequenceNumber = Math.Max(1, existingSandboxCount + 1);
@@ -202,6 +220,8 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
             : defaultLifecycleMode;
         SelectedClipboard = FindClipboardOption(defaultClipboardMode);
         SelectedHardwareProfile = WizardHardwareProfile.Balanced;
+        HasHostGpus = hostGpus is { Count: > 0 };
+        EnableGpu = false;
         SelectedBorderHex = string.IsNullOrWhiteSpace(defaultBorderHex) ? "#0066CC" : defaultBorderHex;
         ColorSwatchItem.UpdateSelection(ColorSwatches, SelectedBorderHex);
 
@@ -266,6 +286,7 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         OnPropertyChanged(nameof(BalancedSpecText));
         OnPropertyChanged(nameof(PerformanceSpecText));
         OnPropertyChanged(nameof(DefaultNamePlaceholder));
+        OnPropertyChanged(nameof(GpuToggleTooltip));
         NotifySummaryChanged();
     }
 
@@ -290,9 +311,9 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
         int perfRamGb = Math.Clamp(RoundEven(safeRamGb * 0.50), balRamGb, perfMaxRamGb);
 
         return (
-            new WizardHardwareSpec(lightCores, lightRamGb, GpuMode.Default),
-            new WizardHardwareSpec(balCores, balRamGb, GpuMode.Default),
-            new WizardHardwareSpec(perfCores, perfRamGb, GpuMode.Default));
+            new WizardHardwareSpec(lightCores, lightRamGb),
+            new WizardHardwareSpec(balCores, balRamGb),
+            new WizardHardwareSpec(perfCores, perfRamGb));
     }
 
     partial void OnSelectedBorderHexChanged(string value)
@@ -405,9 +426,8 @@ public sealed partial class NewSandboxWizardViewModel : ObservableObject
                     AllowMemoryOvercommit: true,
                     EnableColdDiscardHint: true),
                 Gpu: new GpuSettings(
-                    Mode: spec.GpuMode,
-                    DeviceInterfacePath: null,
-                    EnableHostDriverStore: spec.GpuMode != GpuMode.Disabled),
+                    Mode: EnableGpu ? GpuMode.Default : GpuMode.Disabled,
+                    DeviceInterfacePath: null),
                 Network: NetworkEditor.BuildNetworkProfileConfig(),
                 Redirection: new DeviceRedirectionSettings(
                     Clipboard: SelectedClipboard?.Value ?? ClipboardMode.Disabled,

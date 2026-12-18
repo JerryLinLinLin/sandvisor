@@ -9,6 +9,7 @@ using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Sandvisor.App;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Rail;
@@ -526,7 +527,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
             viewModel.ActiveDialog.ExecuteCancelCommand.Execute(null);
             PumpUi(window);
 
-            // 6. Settings -> Updates section (Light theme, scrolled to bottom to show Updates + About).
+            // 6. Settings -> Updates section (Light & Dark themes scrolled to Updates + About, plus sticky search filter).
             viewModel.Settings.SetThemeLightCommand.Execute(null);
             fakeUpdater.Push(new UpdateStateSnapshot(
                 Phase: UpdatePhase.ReadyToRestart,
@@ -543,16 +544,44 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
             viewModel.NavigateSettingsCommand.Execute(null);
             PumpUi(window);
 
-            ScrollViewer? stageScroll = window.FindControl<ScrollViewer>("StageScrollViewer");
-            if (stageScroll is not null)
-            {
-                stageScroll.Offset = new Avalonia.Vector(0, 10000);
-                PumpUi(window);
-            }
+            ScrollViewer? settingsScroll = window.GetVisualDescendants()
+                .OfType<ScrollViewer>()
+                .FirstOrDefault(static sv => string.Equals(sv.Name, "SettingsScrollViewer", StringComparison.Ordinal));
+            Assert.NotNull(settingsScroll);
+            settingsScroll.Offset = new Avalonia.Vector(0, 10000);
+            PumpUi(window);
 
             Assert.True(viewModel.Settings.IsUpdateChannelStable);
             Assert.True(viewModel.Settings.IsSettingsUpdateReady);
             CaptureFrameIfRequested(window, screenshotDir, "real-ui-06-settings-updates-light.png");
+
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            PumpUi(window);
+            settingsScroll.Offset = new Avalonia.Vector(0, 10000);
+            PumpUi(window);
+            CaptureFrameIfRequested(window, screenshotDir, "real-ui-07-settings-updates-dark.png");
+
+            // Settings sticky search indexes Software Updates (cross-language + single-row channel query).
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            viewModel.Settings.SearchQuery = "更新";
+            PumpUi(window);
+            Assert.True(viewModel.Settings.Search.ShowSectionUpdates);
+            Assert.True(viewModel.Settings.Search.IsUpdatesFirstVisible);
+            Assert.False(viewModel.Settings.Search.ShowSectionGeneral);
+            Assert.False(viewModel.Settings.Search.ShowSectionAbout);
+            Assert.Equal(4, viewModel.Settings.Search.MatchCount);
+            CaptureFrameIfRequested(window, screenshotDir, "real-ui-08-settings-search-updates-light.png");
+
+            viewModel.Settings.SearchQuery = "prerelease";
+            PumpUi(window);
+            Assert.True(viewModel.Settings.Search.ShowSectionUpdates);
+            Assert.True(viewModel.Settings.Search.ShowUpdateChannel);
+            Assert.False(viewModel.Settings.Search.ShowUpdateAutoCheck);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+
+            viewModel.Settings.ClearSearchCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(30, viewModel.Settings.Search.MatchCount);
 
             // 7. P1 Service Offline strictly beats P4 Manual Download & P5 ReadyToRestart.
             backend.IsServiceConnected = false;

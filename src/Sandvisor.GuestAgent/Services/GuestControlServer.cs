@@ -693,6 +693,12 @@ public sealed class GuestControlServer : IAsyncDisposable
                     await HandleCheckFileSha256Async(request, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.ConfigureVpnTunnel, StringComparison.OrdinalIgnoreCase) =>
                     await HandleConfigureVpnTunnelAsync(request, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.PrepareGpuDrivers, StringComparison.OrdinalIgnoreCase) =>
+                    await HandlePrepareGpuDriversAsync(request, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.CleanupGpuDrivers, StringComparison.OrdinalIgnoreCase) =>
+                    HandleCleanupGpuDrivers(requestId),
+                string c when c.Equals(GuestControlCommands.VerifyGpuReady, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleVerifyGpuReadyAsync(requestId, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.ShutdownGuest, StringComparison.OrdinalIgnoreCase) =>
                     await HandleShutdownGuestAsync(requestId, cancellationToken).ConfigureAwait(false),
                 _ => new GuestControlResponse(
@@ -2091,6 +2097,41 @@ public sealed class GuestControlServer : IAsyncDisposable
         {
             // Best-effort cleanup.
         }
+    }
+
+    private async Task<GuestControlResponse> HandlePrepareGpuDriversAsync(
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        string detail = await GuestGpuDriverService
+            .PrepareGpuDriversAsync(request.ExpectedGpuDriverHash, _logger, cancellationToken)
+            .ConfigureAwait(false);
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            GpuStatusDetail: detail);
+    }
+
+    private GuestControlResponse HandleCleanupGpuDrivers(string requestId)
+    {
+        GuestGpuDriverService.CleanupDanglingHostDriverStoreMount();
+        return new GuestControlResponse(RequestId: requestId, Success: true);
+    }
+
+    private async Task<GuestControlResponse> HandleVerifyGpuReadyAsync(
+        string requestId,
+        CancellationToken cancellationToken)
+    {
+        GuestGpuVerificationResult result = await GuestGpuDriverService
+            .VerifyGpuReadyAsync(_logger, cancellationToken)
+            .ConfigureAwait(false);
+
+        return new GuestControlResponse(
+            RequestId: requestId,
+            Success: true,
+            GpuReady: result.Ready,
+            GpuStatusDetail: result.Detail);
     }
 
     private async Task<GuestControlResponse> HandleShutdownGuestAsync(

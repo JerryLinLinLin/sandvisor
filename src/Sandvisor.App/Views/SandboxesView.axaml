@@ -1128,57 +1128,40 @@
                            Text="{Binding SandboxesGpuEnable, Source={x:Static loc:Loc.Instance}}"
                            VerticalAlignment="Center" />
                 <controls:InfoTip Tip="{Binding TipSandboxesGpu, Source={x:Static loc:Loc.Instance}}" />
+                <TextBlock Text="{Binding SingleHostGpuName}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkMutedBrush}"
+                           VerticalAlignment="Center"
+                           IsVisible="{Binding ShowSingleHostGpuName}"
+                           TextTrimming="CharacterEllipsis" />
               </StackPanel>
-              <ToggleButton Grid.Column="1"
+              <ToggleButton x:Name="SandboxGpuToggle"
+                            Grid.Column="1"
                             Classes="FlatToggle"
+                            IsEnabled="{Binding CanToggleGpu}"
+                            ToolTip.Tip="{Binding GpuToggleTooltip}"
+                            ToolTip.ShowOnDisabled="True"
                             IsChecked="{Binding EditGpuEnabled}" />
             </Grid>
           </Border>
 
-          <Border Classes="PropRow" IsVisible="{Binding EditGpuEnabled}">
-            <Grid ColumnDefinitions="*,Auto">
-              <TextBlock Grid.Column="0"
-                         Classes="PropKey"
-                         Text="{Binding SandboxesGpuModeLabel, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <ComboBox Grid.Column="1"
-                        Classes="SelectField"
-                        Width="210"
-                        ItemsSource="{Binding GpuModeOptions}"
-                        SelectedItem="{Binding EditSelectedGpuMode}">
-                <ComboBox.ItemTemplate>
-                  <DataTemplate x:DataType="vm:GpuModeOptionItem">
-                    <TextBlock Text="{Binding Label}" />
-                  </DataTemplate>
-                </ComboBox.ItemTemplate>
-              </ComboBox>
-            </Grid>
-          </Border>
-
-          <Border Classes="PropRow" IsVisible="{Binding IsSpecificGpuDeviceMode}">
+          <Border Classes="PropRow" IsVisible="{Binding ShowGpuDevicePicker}">
             <Grid ColumnDefinitions="*,Auto">
               <TextBlock Grid.Column="0"
                          Classes="PropKey"
                          Text="{Binding SandboxesGpuDeviceLabel, Source={x:Static loc:Loc.Instance}}"
                          VerticalAlignment="Center" />
-              <Panel Grid.Column="1">
-                <ComboBox Classes="SelectField"
-                          Width="240"
-                          IsVisible="{Binding HasHostGpus}"
-                          ItemsSource="{Binding HostGpus}"
-                          SelectedItem="{Binding EditSelectedGpuDevice}">
-                  <ComboBox.ItemTemplate>
-                    <DataTemplate x:DataType="vm:HostGpuOptionItem">
-                      <TextBlock Text="{Binding Name}" />
-                    </DataTemplate>
-                  </ComboBox.ItemTemplate>
-                </ComboBox>
-                <TextBlock Text="{Binding SandboxesGpuNoDeviceFound, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="12.5"
-                           Foreground="{DynamicResource InkMutedBrush}"
-                           VerticalAlignment="Center"
-                           IsVisible="{Binding HasNoHostGpus}" />
-              </Panel>
+              <ComboBox Grid.Column="1"
+                        Classes="SelectField"
+                        Width="240"
+                        ItemsSource="{Binding GpuDeviceOptions}"
+                        SelectedItem="{Binding EditSelectedGpuDevice}">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:HostGpuOptionItem">
+                    <TextBlock Text="{Binding DisplayName}" />
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
             </Grid>
           </Border>
           </StackPanel>

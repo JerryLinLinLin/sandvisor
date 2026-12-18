@@ -368,7 +368,11 @@
           <ContentControl x:Name="ActivityViewHost"
                           IsVisible="{Binding IsActivitySelected}" />
 
-          <!-- Fluid Full-Width Scrollable Stage for Home, Base Images, Templates, Settings -->
+          <!-- Settings Sticky Search Header + Independent Scrollable Stage -->
+          <ContentControl x:Name="SettingsViewHost"
+                          IsVisible="{Binding IsSettingsSelected}" />
+
+          <!-- Fluid Full-Width Scrollable Stage for Home, Base Images, Templates -->
           <ScrollViewer x:Name="StageScrollViewer"
                         HorizontalScrollBarVisibility="Disabled"
                         VerticalScrollBarVisibility="Auto"
@@ -381,8 +385,6 @@
                                 IsVisible="{Binding IsBaseImagesSelected}" />
                 <ContentControl x:Name="TemplatesViewHost"
                                 IsVisible="{Binding IsTemplatesSelected}" />
-                <ContentControl x:Name="SettingsViewHost"
-                                IsVisible="{Binding IsSettingsSelected}" />
               </Grid>
             </Border>
           </ScrollViewer>

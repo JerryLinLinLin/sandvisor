@@ -47,6 +47,10 @@ public sealed partial class SettingsViewModel
         try
         {
             OnUpdateSnapshotPropertiesChanged();
+            if (HasSearchQuery)
+            {
+                ApplySearchFilter();
+            }
         }
         finally
         {

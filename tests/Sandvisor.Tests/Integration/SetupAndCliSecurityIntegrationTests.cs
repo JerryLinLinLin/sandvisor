@@ -23,6 +23,8 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
 {
     private static readonly Lazy<Assembly> s_setupAssembly = new(LoadUpToDateSetupAssembly);
 
+    internal static Assembly LoadSetupAssembly() => s_setupAssembly.Value;
+
     private readonly string _tempRoot;
     private readonly List<string> _junctionPaths = [];
     private readonly List<string> _hardenedDirectories = [];
@@ -883,6 +885,8 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         string[] trackedSources =
         [
             Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Program.cs"),
+            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "MainWindow.axaml"),
+            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Styles", "SetupTheme.axaml"),
             Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "RuntimeBootstrap.cs"),
             Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "InstallerEngine.cs"),
             Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "ServiceControlManager.cs"),

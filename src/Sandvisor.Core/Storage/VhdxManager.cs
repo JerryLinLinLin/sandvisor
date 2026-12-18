@@ -355,9 +355,12 @@ public sealed class VhdxManager
 
         long beforeSize = new FileInfo(fullPath).Length;
 
-        await Task.Run(
-            () => CompactSynchronously(fullPath, cancellationToken),
-            cancellationToken).ConfigureAwait(false);
+        using (await HostVhdxAttachGate.AcquireAsync(cancellationToken).ConfigureAwait(false))
+        {
+            await Task.Run(
+                () => CompactSynchronously(fullPath, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+        }
 
         long afterSize = new FileInfo(fullPath).Length;
         return Math.Max(0L, beforeSize - afterSize);

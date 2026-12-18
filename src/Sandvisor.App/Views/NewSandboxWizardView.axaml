@@ -173,9 +173,6 @@
                              FontSize="11.5"
                              Foreground="{DynamicResource InkSecondaryBrush}"
                              TextWrapping="Wrap" />
-                  <TextBlock Text="{Binding WizardProfileGpuIncluded, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="11"
-                             Foreground="{DynamicResource InkMutedBrush}" />
                 </StackPanel>
               </Button>
 
@@ -192,9 +189,6 @@
                              FontSize="11.5"
                              Foreground="{DynamicResource InkSecondaryBrush}"
                              TextWrapping="Wrap" />
-                  <TextBlock Text="{Binding WizardProfileGpuIncluded, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="11"
-                             Foreground="{DynamicResource InkMutedBrush}" />
                 </StackPanel>
               </Button>
 
@@ -211,11 +205,26 @@
                              FontSize="11.5"
                              Foreground="{DynamicResource InkSecondaryBrush}"
                              TextWrapping="Wrap" />
-                  <TextBlock Text="{Binding WizardProfileGpuIncluded, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="11"
-                             Foreground="{DynamicResource InkMutedBrush}" />
                 </StackPanel>
               </Button>
+            </Grid>
+
+            <Grid ColumnDefinitions="*,Auto" Margin="0,12,0,14">
+              <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <TextBlock Text="{Binding SandboxesGpuEnable, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="13"
+                           FontWeight="Medium"
+                           Foreground="{DynamicResource InkPrimaryBrush}"
+                           VerticalAlignment="Center" />
+                <controls:InfoTip Tip="{Binding TipSandboxesGpu, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+              <ToggleButton x:Name="WizardGpuToggle"
+                            Grid.Column="1"
+                            Classes="FlatToggle"
+                            IsEnabled="{Binding CanToggleGpu}"
+                            ToolTip.Tip="{Binding GpuToggleTooltip}"
+                            ToolTip.ShowOnDisabled="True"
+                            IsChecked="{Binding EnableGpu}" />
             </Grid>
 
             <TextBlock Classes="WizLabel"

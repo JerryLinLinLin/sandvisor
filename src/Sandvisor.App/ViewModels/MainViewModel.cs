@@ -89,7 +89,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             SelectedNetworkMode = NetworkIsolationMode.InternetOnly;
             SelectedHomeClipboardOption = HomeClipboardOptions[0];
             HomeBehaviorMonitoringEnabled = true;
-            HomeGpuEnabled = true;
+            HomeGpuEnabled = false;
         }
         finally
         {
@@ -298,7 +298,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public bool IsSettingsSelected => CurrentSection == NavigationSection.Settings;
 
-    public bool IsScrollableStageVisible => !IsSandboxesSelected && !IsInspectorSelected && !IsActivitySelected;
+    public bool IsScrollableStageVisible =>
+        !IsSandboxesSelected && !IsInspectorSelected && !IsActivitySelected && !IsSettingsSelected;
 
     public bool EnableAnimations => Settings.EnableAnimations;
 
@@ -448,8 +449,23 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     public partial bool HomeBehaviorMonitoringEnabled { get; set; }
 
+    private IReadOnlyList<HostGpuDeviceInfo> _lastHostGpus = [];
+
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanToggleHomeGpu))]
+    [NotifyPropertyChangedFor(nameof(HomeGpuTooltip))]
     public partial bool HomeGpuEnabled { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanToggleHomeGpu))]
+    [NotifyPropertyChangedFor(nameof(HomeGpuTooltip))]
+    public partial bool HasHostGpus { get; set; }
+
+    public bool CanToggleHomeGpu => HasHostGpus || HomeGpuEnabled;
+
+    public string HomeGpuTooltip => HasHostGpus
+        ? Loc.Instance.TipSandboxesGpu
+        : Loc.Instance.SandboxesGpuNoDeviceFound;
 
     // ---------- Modal Dialogs & New Sandbox Wizard ----------
 
@@ -1193,10 +1209,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 _isApplyingHomeSettingsFromState = false;
             }
 
-            Sandboxes.UpdateFromState(state, _lastRunning, response.HostGpus ?? []);
+            _lastHostGpus = response.HostGpus ?? [];
+            HasHostGpus = _lastHostGpus.Count > 0;
+            Sandboxes.UpdateFromState(state, _lastRunning, _lastHostGpus);
             Inspector.UpdateSandboxes(state, _lastRunning);
             Library.UpdateFromState(state, _lastRunning);
-            Settings.UpdateFromState(state, IsServiceConnected);
+            Settings.UpdateFromState(state, IsServiceConnected, _lastHostGpus);
             SyncHomeSettingsFromState(state);
             bool debugEnabled = Settings.IsLogLevelDebug;
             AppDiagnostics.SetDebugEnabled(debugEnabled);
@@ -1472,6 +1490,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 }
                 else
                 {
+                    if (Settings.HasSearchQuery)
+                    {
+                        Settings.ClearSearchCommand.Execute(null);
+                    }
+
                     CurrentSection = NavigationSection.Settings;
                 }
 
@@ -1728,7 +1751,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             settings?.DefaultBorderAccentHex,
             settings?.DefaultClipboardMode ?? ClipboardMode.Disabled,
             settings?.EnableBehaviorMonitoring ?? true,
-            baseImages: _lastState?.BaseImages);
+            baseImages: _lastState?.BaseImages,
+            hostGpus: _lastHostGpus);
 
         IsWizardOpen = true;
         _ = NewSandboxWizard.RefreshAdaptersAsync();
@@ -4323,6 +4347,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(HomeDropHeading));
             OnPropertyChanged(nameof(HomeCustomNetworkButtonLabel));
             OnPropertyChanged(nameof(HomeCustomNetworkButtonTooltip));
+            OnPropertyChanged(nameof(HomeGpuTooltip));
             OnPropertyChanged(nameof(SelectedExistingSandboxSummary));
             OnPropertyChanged(nameof(ThirdPartyLicensesText));
             NotifySidebarStatusChanged();

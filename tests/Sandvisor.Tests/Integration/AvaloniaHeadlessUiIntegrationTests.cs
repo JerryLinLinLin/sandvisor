@@ -308,6 +308,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 HasOtherUsersResources: HasOtherUsersResources);
         }
 
+        public IReadOnlyList<HostGpuDeviceInfo> HostGpus { get; set; } =
+        [
+            new HostGpuDeviceInfo("NVIDIA GeForce RTX 4080", @"\\?\PCI#VEN_10DE", null),
+        ];
+
         private IpcResponse HandleGetStatus(IpcRequest request)
         {
             bool hasCompatibleBaseImage = GuestEnvironmentCompatibility.HasAnyCompatibleBaseImage(_state);
@@ -325,10 +330,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                     TemplateName: "Clean System",
                     ComputeSystemId: standbyEligible ? "standby-test" : null,
                     EstimatedMemoryMb: standbyEligible ? 128 : 0),
-                HostGpus:
-                [
-                    new HostGpuDeviceInfo("NVIDIA GeForce RTX 4080", @"\\?\PCI#VEN_10DE", null),
-                ],
+                HostGpus: HostGpus,
                 HasAdminAccess: HasAdminAccess,
                 HasOtherUsersResources: HasOtherUsersResources);
         }
@@ -2511,7 +2513,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal(NetworkIsolationMode.StandardNat, saveReq.Profile.Network.Mode);
             Assert.Equal(expectedSpec.ProcessorCount, saveReq.Profile.Resources.ProcessorCount);
             Assert.Equal(expectedSpec.MemoryGb * 1024, saveReq.Profile.Resources.MemoryLimitMb);
-            Assert.Equal(GpuMode.Default, saveReq.Profile.Gpu.Mode);
+            Assert.Equal(GpuMode.Disabled, saveReq.Profile.Gpu.Mode);
             Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.LaunchSandbox);
         }
         finally
@@ -3542,21 +3544,21 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
         string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
 
-        // 1. Dynamic hardware profile math across representative host specifications (GPU ON for all 3).
+        // 1. Dynamic hardware profile math across representative host specifications (CPU/RAM only; GPU is opt-in).
         var (light8, bal8, perf8) = NewSandboxWizardViewModel.ComputeDynamicProfiles(hostCores: 8, hostRamGb: 16);
-        Assert.Equal(new WizardHardwareSpec(2, 2, GpuMode.Default), light8);
-        Assert.Equal(new WizardHardwareSpec(4, 4, GpuMode.Default), bal8);
-        Assert.Equal(new WizardHardwareSpec(6, 8, GpuMode.Default), perf8);
+        Assert.Equal(new WizardHardwareSpec(2, 2), light8);
+        Assert.Equal(new WizardHardwareSpec(4, 4), bal8);
+        Assert.Equal(new WizardHardwareSpec(6, 8), perf8);
 
         var (light16, bal16, perf16) = NewSandboxWizardViewModel.ComputeDynamicProfiles(hostCores: 16, hostRamGb: 32);
-        Assert.Equal(new WizardHardwareSpec(4, 4, GpuMode.Default), light16);
-        Assert.Equal(new WizardHardwareSpec(8, 8, GpuMode.Default), bal16);
-        Assert.Equal(new WizardHardwareSpec(12, 16, GpuMode.Default), perf16);
+        Assert.Equal(new WizardHardwareSpec(4, 4), light16);
+        Assert.Equal(new WizardHardwareSpec(8, 8), bal16);
+        Assert.Equal(new WizardHardwareSpec(12, 16), perf16);
 
         var (light32, bal32, perf32) = NewSandboxWizardViewModel.ComputeDynamicProfiles(hostCores: 32, hostRamGb: 64);
-        Assert.Equal(new WizardHardwareSpec(4, 4, GpuMode.Default), light32);
-        Assert.Equal(new WizardHardwareSpec(8, 8, GpuMode.Default), bal32);
-        Assert.Equal(new WizardHardwareSpec(16, 16, GpuMode.Default), perf32);
+        Assert.Equal(new WizardHardwareSpec(4, 4), light32);
+        Assert.Equal(new WizardHardwareSpec(8, 8), bal32);
+        Assert.Equal(new WizardHardwareSpec(16, 16), perf32);
 
         // 2. Seed state with custom defaults so Home initial default sync is verified end-to-end.
         DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -4098,9 +4100,9 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             // Scroll Settings to bottom to capture clean Logging & Diagnostics + About.
             viewModel.Notifications.Clear();
-            ScrollViewer? stageScroll = window.FindControl<ScrollViewer>("StageScrollViewer");
-            Assert.NotNull(stageScroll);
-            stageScroll.Offset = new Vector(0, 1200);
+            ScrollViewer? settingsScroll = FindSingleDescendant<SettingsView>(window).FindControl<ScrollViewer>("SettingsScrollViewer");
+            Assert.NotNull(settingsScroll);
+            settingsScroll.Offset = new Vector(0, 1200);
             PumpUi(window);
             CaptureIfRequested(window, screenshotDir, "v136-settings-bottom.png");
 
@@ -4233,7 +4235,6 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             Assert.Equal(4, viewModel.Settings.TemplateCpuOption?.Value);
             Assert.Equal(4, viewModel.Settings.TemplateMemoryGbOption?.Value);
-            Assert.True(viewModel.Settings.TemplateGpuEnabled);
             Assert.Equal(NetworkIsolationMode.InternetOnly, viewModel.Settings.TemplateNetworkMode);
             Assert.Equal(Loc.Instance.HomePrefCustomNet, viewModel.Settings.TemplateCustomNetworkButtonLabel);
             Assert.Null(viewModel.Settings.TemplateCustomNetworkButtonTooltip);
@@ -4241,7 +4242,6 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             viewModel.Settings.TemplateCpuOption = viewModel.Settings.CpuOptions.Single(c => c.Value == 8);
             viewModel.Settings.TemplateMemoryGbOption = viewModel.Settings.MemoryGbOptions.Single(m => m.Value == 8);
-            viewModel.Settings.TemplateGpuEnabled = false;
             viewModel.Settings.SelectedTemplateClipboard = viewModel.Settings.ClipboardOptions.Single(c => c.Value == ClipboardMode.HostToGuestOnly);
 
             await viewModel.Settings.SetTemplateNetworkCustomCommand.ExecuteAsync(null);
@@ -4273,7 +4273,6 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             SandvisorGlobalSettings savedTplSettings = backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings!;
             Assert.Equal(Math.Min(8, Environment.ProcessorCount), savedTplSettings.TemplateProcessorCount);
             Assert.Equal(8192, savedTplSettings.TemplateMemoryLimitMb);
-            Assert.Equal(GpuMode.Disabled, savedTplSettings.TemplateGpuMode);
             Assert.Equal(NetworkIsolationMode.StandardNat, savedTplSettings.TemplateNetworkMode);
             Assert.NotNull(savedTplSettings.TemplateCustomNetworkProfile);
             Assert.Equal(NetworkIsolationMode.StandardNat, savedTplSettings.TemplateCustomNetworkProfile.Mode);
@@ -4282,9 +4281,9 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal("443,8443", persistedTplRule.RemotePorts);
             Assert.Equal(ClipboardMode.HostToGuestOnly, savedTplSettings.TemplateClipboardMode);
 
-            ScrollViewer? stageScroll = window.FindControl<ScrollViewer>("StageScrollViewer");
-            Assert.NotNull(stageScroll);
-            stageScroll.Offset = new Vector(0, 620);
+            ScrollViewer? settingsScroll = FindSingleDescendant<SettingsView>(window).FindControl<ScrollViewer>("SettingsScrollViewer");
+            Assert.NotNull(settingsScroll);
+            settingsScroll.Offset = new Vector(0, 620);
             PumpUi(window);
             viewModel.Notifications.Clear();
             CaptureIfRequested(window, screenshotDir, "v140-settings-tpl-defaults.png");
@@ -4984,9 +4983,9 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             Assert.True(viewModel.Settings.EnableBehaviorMonitoring);
             Assert.Equal(1024, viewModel.Settings.SelectedMaxTelemetryStorage?.ValueMb);
-            ScrollViewer? stageScroll = window.FindControl<ScrollViewer>("StageScrollViewer");
-            Assert.NotNull(stageScroll);
-            stageScroll.Offset = new Vector(0, 760);
+            ScrollViewer? settingsScroll = FindSingleDescendant<SettingsView>(window).FindControl<ScrollViewer>("SettingsScrollViewer");
+            Assert.NotNull(settingsScroll);
+            settingsScroll.Offset = new Vector(0, 760);
             PumpUi(window);
             viewModel.Notifications.Clear();
             CaptureIfRequested(window, screenshotDir, "v142-settings-behavior.png");
@@ -6513,10 +6512,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
             Assert.Equal(2048, backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings?.MaxTelemetryStorageMb);
 
-            ScrollViewer? stageScroll = window.FindControl<ScrollViewer>("StageScrollViewer");
-            if (stageScroll is not null)
+            ScrollViewer? settingsScroll = FindSingleDescendant<SettingsView>(window).FindControl<ScrollViewer>("SettingsScrollViewer");
+            if (settingsScroll is not null)
             {
-                stageScroll.Offset = new Vector(0, 820);
+                settingsScroll.Offset = new Vector(0, 820);
                 PumpUi(window);
             }
 
@@ -7676,7 +7675,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 ActiveVhdxPath: $@"C:\ProgramData\Sandvisor\sandboxes\{sandboxId}\active.vhdx",
                 SavedStateFilePath: null,
                 Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
-                Gpu: new GpuSettings(GpuMode.Default, EnableHostDriverStore: true),
+                Gpu: new GpuSettings(GpuMode.Default),
                 Network: new NetworkProfileConfig(mode),
                 Redirection: new DeviceRedirectionSettings(),
                 SharedFolders: [],
@@ -8436,7 +8435,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-v2-lab\active.vhdx",
             SavedStateFilePath: null,
             Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
-            Gpu: new GpuSettings(GpuMode.Default, EnableHostDriverStore: true),
+            Gpu: new GpuSettings(GpuMode.Default),
             Network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
             Redirection: new DeviceRedirectionSettings(),
             SharedFolders: [],
@@ -8454,7 +8453,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-v1-legacy\active.vhdx",
             SavedStateFilePath: null,
             Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
-            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Gpu: new GpuSettings(GpuMode.Disabled),
             Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
             Redirection: new DeviceRedirectionSettings(),
             SharedFolders: [],
@@ -8778,7 +8777,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-v1-only\active.vhdx",
             SavedStateFilePath: null,
             Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
-            Gpu: new GpuSettings(GpuMode.Default, EnableHostDriverStore: true),
+            Gpu: new GpuSettings(GpuMode.Default),
             Network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
             Redirection: new DeviceRedirectionSettings(),
             SharedFolders: [],
@@ -9317,7 +9316,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-v1-tpl-outdated\active.vhdx",
             SavedStateFilePath: null,
             Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
-            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Gpu: new GpuSettings(GpuMode.Disabled),
             Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
             Redirection: new DeviceRedirectionSettings(),
             SharedFolders: [],
@@ -9767,7 +9766,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-outdated-home-target\active.vhdx",
             SavedStateFilePath: null,
             Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
-            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Gpu: new GpuSettings(GpuMode.Disabled),
             Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
             Redirection: new DeviceRedirectionSettings(),
             SharedFolders: [],
@@ -12513,13 +12512,14 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal(18.0, homeGpuToggle.Height);
 
             // 8. Home quick overrides (Clipboard, GPU, Behavior monitoring) sync cleanly & forward to LaunchSandboxRequest.
+            Assert.False(viewModel.HomeGpuEnabled);
             viewModel.SelectedHomeClipboardOption = viewModel.HomeClipboardOptions
                 .Single(static o => o.Value == ClipboardMode.Bidirectional);
-            viewModel.HomeGpuEnabled = false;
+            viewModel.HomeGpuEnabled = true;
             viewModel.HomeBehaviorMonitoringEnabled = false;
             await viewModel.Settings.WaitForPendingSaveAsync();
             Assert.Equal(ClipboardMode.Bidirectional, backend.CurrentState.Settings.DefaultClipboardMode);
-            Assert.Equal(GpuMode.Disabled, backend.CurrentState.Settings.DefaultGpuMode);
+            Assert.Equal(GpuMode.Default, backend.CurrentState.Settings.DefaultGpuMode);
             // Global admin-protected EnableBehaviorMonitoring remains untouched when toggled on Home.
             Assert.True(backend.CurrentState.Settings.EnableBehaviorMonitoring);
 
@@ -12557,7 +12557,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             IpcRequest launchIpc = backend.SentRequests.Last(static r => r.Command == IpcCommands.LaunchSandbox);
             Assert.NotNull(launchIpc.Launch);
             Assert.Equal(ClipboardMode.Bidirectional, launchIpc.Launch.ClipboardOverride);
-            Assert.Equal(GpuMode.Disabled, launchIpc.Launch.GpuModeOverride);
+            Assert.Equal(GpuMode.Default, launchIpc.Launch.GpuModeOverride);
             Assert.False(launchIpc.Launch.BehaviorMonitoringOverride);
 
             // 9. Proposal C Top-Bar adaptive status icon & compact dropdown popover navigate to Activity and close on onboarding.
@@ -12599,6 +12599,283 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
             window.AllowExit = true;
             window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SettingsSearchAboutAndHomePairedTogglesWorkEndToEnd()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+
+        var backend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.SimplifiedChineseLanguageCode));
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            // 1. Home drop card right pane pairs Behavior monitoring & GPU toggles on the same horizontal row.
+            HomeView homeView = FindSingleDescendant<HomeView>(window);
+            Grid quickTogglesRow = Assert.IsType<Grid>(homeView.FindControl<Grid>("HomeQuickTogglesRow"));
+            ToggleButton monitoringToggle = Assert.IsType<ToggleButton>(homeView.FindControl<ToggleButton>("HomeBehaviorMonitoringToggle"));
+            ToggleButton gpuToggle = Assert.IsType<ToggleButton>(homeView.FindControl<ToggleButton>("HomeGpuToggle"));
+            Assert.True(quickTogglesRow.IsEffectivelyVisible);
+            Assert.True(monitoringToggle.IsEffectivelyVisible);
+            Assert.True(gpuToggle.IsEffectivelyVisible);
+
+            Point? monOrigin = monitoringToggle.TranslatePoint(new Point(0, 0), homeView);
+            Point? gpuOrigin = gpuToggle.TranslatePoint(new Point(0, 0), homeView);
+            Assert.NotNull(monOrigin);
+            Assert.NotNull(gpuOrigin);
+            Assert.True(Math.Abs(monOrigin.Value.Y - gpuOrigin.Value.Y) <= 1.0, "Paired toggles should sit on the same horizontal row.");
+            Assert.True(gpuOrigin.Value.X > monOrigin.Value.X + 40.0, "GPU toggle should sit to the right of Behavior monitoring toggle.");
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "ui-home-1160-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-home-1160-zh-dark.png");
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-home-1160-en-light.png");
+
+                window.Width = 1920;
+                window.Height = 1080;
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-home-1920-en-light.png");
+
+                window.Width = 1160;
+                window.Height = 700;
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+                PumpUi(window);
+            }
+
+            // 2. Settings sticky search bar filters live across sections/languages and keeps header pinned while scrolling.
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+            Border searchHeader = Assert.IsType<Border>(settingsView.FindControl<Border>("SettingsSearchHeader"));
+            ScrollViewer settingsScroll = Assert.IsType<ScrollViewer>(settingsView.FindControl<ScrollViewer>("SettingsScrollViewer"));
+            TextBox searchInput = Assert.IsType<TextBox>(settingsView.FindControl<TextBox>("SettingsSearchTextBox"));
+            StackPanel emptyState = Assert.IsType<StackPanel>(settingsView.FindControl<StackPanel>("SettingsSearchEmptyState"));
+
+            Assert.True(searchHeader.IsEffectivelyVisible);
+            Assert.False(emptyState.IsEffectivelyVisible);
+            Assert.False(viewModel.Settings.HasSearchQuery);
+            Assert.Equal(30, viewModel.Settings.Search.MatchCount);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "ui-settings-top-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-settings-top-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            Point? headerBeforeScroll = searchHeader.TranslatePoint(new Point(0, 0), window);
+            settingsScroll.Offset = new Vector(0, 1400);
+            PumpUi(window);
+            Point? headerAfterScroll = searchHeader.TranslatePoint(new Point(0, 0), window);
+            Assert.NotNull(headerBeforeScroll);
+            Assert.NotNull(headerAfterScroll);
+            Assert.Equal(headerBeforeScroll.Value.Y, headerAfterScroll.Value.Y, precision: 1);
+
+            // 3. About section shows GitHub author credit and ExternalLink repository button opening the exact repo URL.
+            TextBlock authorText = Assert.IsType<TextBlock>(settingsView.FindControl<TextBlock>("AboutAuthorText"));
+            Button repoButton = Assert.IsType<Button>(settingsView.FindControl<Button>("OpenProjectRepoButton"));
+            Assert.Equal(SettingsViewModel.AppAuthorDisplay, authorText.Text);
+            Assert.True(repoButton.IsEffectivelyVisible);
+            Assert.NotNull(repoButton.Command);
+
+            string? openedUrl = null;
+            viewModel.Settings.OpenExternalUrlOverride = url => openedUrl = url;
+            repoButton.Command.Execute(repoButton.CommandParameter);
+            Assert.Equal(SettingsViewModel.ProjectRepositoryUrl, openedUrl);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "ui-settings-about-bottom-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-settings-about-bottom-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            // Cross-language search ("network" in Chinese UI matches Default Network and Template Network).
+            viewModel.Settings.SearchQuery = "network";
+            PumpUi(window);
+            Assert.True(viewModel.Settings.HasSearchQuery);
+            Assert.True(viewModel.Settings.Search.ShowSectionSandboxDefaults);
+            Assert.True(viewModel.Settings.Search.ShowDefaultNetwork);
+            Assert.True(viewModel.Settings.Search.ShowSectionTemplateDefaults);
+            Assert.True(viewModel.Settings.Search.ShowTemplateNetwork);
+            Assert.False(viewModel.Settings.Search.ShowSectionGeneral);
+            Assert.True(viewModel.Settings.Search.IsSandboxDefaultsFirstVisible);
+            Assert.Equal(0.0, settingsScroll.Offset.Y, precision: 1);
+
+            // Cross-language search ("GPU" in Chinese UI matches Default GPU).
+            viewModel.Settings.SearchQuery = "GPU";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowSectionSandboxDefaults);
+            Assert.True(viewModel.Settings.Search.ShowDefaultGpu);
+            Assert.False(viewModel.Settings.Search.ShowSectionTemplateDefaults);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "ui-settings-search-gpu-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-settings-search-gpu-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            // Multi-term search narrows to Template Network only.
+            viewModel.Settings.SearchQuery = "模板 网络";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.False(viewModel.Settings.Search.ShowSectionSandboxDefaults);
+            Assert.True(viewModel.Settings.Search.ShowSectionTemplateDefaults);
+            Assert.True(viewModel.Settings.Search.ShowTemplateNetwork);
+            Assert.True(viewModel.Settings.Search.IsTemplateDefaultsFirstVisible);
+
+            // Live language switch refreshes match summary text cleanly.
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+            Assert.Equal("1 result", viewModel.Settings.Search.MatchSummaryText);
+
+            // Author username matches About section.
+            viewModel.Settings.SearchQuery = SettingsViewModel.GitHubUsername;
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowSectionAbout);
+            Assert.True(viewModel.Settings.Search.IsAboutFirstVisible);
+
+            // Non-matching query displays empty state and ClearSearch restores all 30 rows.
+            viewModel.Settings.SearchQuery = "nonexistent-setting-xyz";
+            PumpUi(window);
+            Assert.True(viewModel.Settings.Search.HasNoMatches);
+            Assert.True(emptyState.IsEffectivelyVisible);
+
+            viewModel.Settings.ClearSearchCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.Settings.HasSearchQuery);
+            Assert.False(emptyState.IsEffectivelyVisible);
+            Assert.Equal(30, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
+
+            // Ctrl+F focuses the search input cleanly.
+            searchInput.Text = string.Empty;
+            window.RaiseEvent(new KeyEventArgs
+            {
+                RoutedEvent = InputElement.KeyDownEvent,
+                Key = Key.F,
+                KeyModifiers = KeyModifiers.Control,
+            });
+            PumpUi(window);
+            Assert.True(searchInput.IsFocused);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public void SetupCompleteScreenShowsSandvisorIconWithBottomRightCheckBadge()
+    {
+        Assembly setupAssembly = SetupAndCliSecurityIntegrationTests.LoadSetupAssembly();
+        Type optionsType = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
+        Type vmType = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupViewModel", throwOnError: true)!;
+        Type screenEnum = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupScreen", throwOnError: true)!;
+        Type opModeEnum = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupOperationMode", throwOnError: true)!;
+        Type windowType = setupAssembly.GetType("Sandvisor.Setup.MainWindow", throwOnError: true)!;
+
+        string[] setupArgs = ["--lang", "zh-CN", "--theme", "light"];
+        object options = optionsType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!
+            .Invoke(null, [setupArgs])!;
+        object vm = Activator.CreateInstance(
+            vmType,
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+            binder: null,
+            args: [options],
+            culture: null)!;
+
+        Window setupWindow = (Window)Activator.CreateInstance(
+            windowType,
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+            binder: null,
+            args: [vm],
+            culture: null)!;
+        setupWindow.Styles.Add(new global::Avalonia.Markup.Xaml.Styling.StyleInclude(new Uri("avares://Sandvisor.Setup/App.axaml"))
+        {
+            Source = new Uri("avares://Sandvisor.Setup/Styles/SetupTheme.axaml"),
+        });
+
+        setupWindow.Show();
+        try
+        {
+            PropertyInfo currentScreenProp = vmType.GetProperty("CurrentScreen")!;
+            PropertyInfo opModeProp = vmType.GetProperty("OperationMode")!;
+            object installMode = Enum.Parse(opModeEnum, "Install");
+            object uninstallMode = Enum.Parse(opModeEnum, "Uninstall");
+            object completeScreen = Enum.Parse(screenEnum, "Complete");
+
+            opModeProp.SetValue(vm, installMode);
+            currentScreenProp.SetValue(vm, completeScreen);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            setupWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Light;
+            PumpUi(setupWindow);
+
+            Panel badgeHost = Assert.IsType<Panel>(setupWindow.FindControl<Panel>("InstallCompleteBadgeHost"));
+            Border checkBadge = Assert.IsType<Border>(setupWindow.FindControl<Border>("InstallCompleteCheckBadge"));
+            Assert.True(badgeHost.IsEffectivelyVisible);
+            Assert.True(checkBadge.IsEffectivelyVisible);
+
+            Point? hostOrigin = badgeHost.TranslatePoint(new Point(0, 0), setupWindow);
+            Point? badgeOrigin = checkBadge.TranslatePoint(new Point(0, 0), setupWindow);
+            Assert.NotNull(hostOrigin);
+            Assert.NotNull(badgeOrigin);
+            Assert.True(badgeOrigin.Value.X > hostOrigin.Value.X + 20.0, "Check badge should sit at the right edge of the Sandvisor icon.");
+            Assert.True(badgeOrigin.Value.Y > hostOrigin.Value.Y + 20.0, "Check badge should sit at the bottom edge of the Sandvisor icon.");
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(setupWindow, captureDir, "ui-setup-complete-light.png", minWidth: 500, minHeight: 400);
+
+                setupWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Dark;
+                PumpUi(setupWindow);
+                CaptureIfRequested(setupWindow, captureDir, "ui-setup-complete-dark.png", minWidth: 500, minHeight: 400);
+                setupWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Light;
+                PumpUi(setupWindow);
+            }
+
+            // Uninstall complete keeps neutral slate check instead of install brand badge.
+            opModeProp.SetValue(vm, uninstallMode);
+            PumpUi(setupWindow);
+            Assert.False(badgeHost.IsEffectivelyVisible);
+        }
+        finally
+        {
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            setupWindow.Close();
         }
     }
 
@@ -12711,6 +12988,147 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         }
     }
 
+    [AvaloniaFact]
+    public async Task GpuAccelerationUiAdaptsToZeroOneTwoGpusAndWizardOptInDefaultOff()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        SandvisorStateDocument seed = CreateSeedState("en-US");
+        List<RunningSandboxInfo> running =
+        [
+            new(
+                SandboxId: ReviewSandboxId,
+                ComputeSystemId: "vm-gpu-running",
+                Name: "7-Zip Review Lab",
+                LifecycleMode: LifecycleMode.Persistent,
+                State: SandboxInstanceState.Running,
+                ActiveWindowCount: 1,
+                ActiveProcessCount: 1,
+                LocalRdpTunnelPort: 55101,
+                BorderAccentHex: "#0066CC",
+                GuestUsername: "admin",
+                ProtectedPasswordBase64: null,
+                StartedAtUtc: DateTimeOffset.UtcNow,
+                TemplateId: CleanTemplateId,
+                CanSaveState: false,
+                HasPlan9Device: false,
+                HasGpuPv: true,
+                HasPendingHardwareRestart: false),
+        ];
+
+        var backend = new RecordingBackendClient(seed, running)
+        {
+            HostGpus = [],
+        };
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Sandboxes.AutoSaveDebounceDelayMs = 10;
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await window.InitializeAsync();
+            PumpUi(window);
+
+            // 1. 0-GPU host: toggles disabled cleanly across Home, Settings, Wizard, and Sandboxes (when GPU is OFF).
+            Assert.False(viewModel.HasHostGpus);
+            Assert.False(viewModel.CanToggleHomeGpu);
+            Assert.False(viewModel.Settings.CanToggleDefaultGpu);
+            Assert.False(viewModel.Sandboxes.HasHostGpus);
+
+            // Running GPU-PV sandbox shows specific GPU Hibernate unavailable tooltip.
+            viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
+            PumpUi(window);
+            Assert.Equal(Loc.Instance.SandboxesHibernateUnavailableGpuTooltip, viewModel.Sandboxes.HibernateTooltip);
+
+            // 0-GPU escape hatch: a previously GPU-ON sandbox can still be toggled OFF even on a 0-GPU host.
+            Assert.True(viewModel.Sandboxes.EditGpuEnabled);
+            Assert.True(viewModel.Sandboxes.CanToggleGpu);
+            CaptureIfRequested(window, captureDir, "gpu-home-0gpu-light.png");
+
+            // 2. 1-GPU host: single toggle + GPU name shown, no Graphics device dropdown.
+            const string Gpu1Path = @"\\?\PCI#VEN_8086&DEV_E20C#{064092b3-625e-43bf-9eb5-dc845897dd59}\GPUPARAV";
+            const string Gpu2Path = @"\\?\PCI#VEN_10DE&DEV_2704#{064092b3-625e-43bf-9eb5-dc845897dd59}\GPUPARAV";
+            backend.HostGpus = [new HostGpuDeviceInfo("Intel(R) Arc(TM) B570 Graphics", Gpu1Path, null)];
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.True(viewModel.HasHostGpus);
+            Assert.True(viewModel.Settings.CanToggleDefaultGpu);
+            Assert.True(viewModel.Sandboxes.HasSingleHostGpu);
+            Assert.False(viewModel.Sandboxes.HasMultipleHostGpus);
+            Assert.True(viewModel.Sandboxes.ShowSingleHostGpuName);
+            Assert.Equal("Intel(R) Arc(TM) B570 Graphics", viewModel.Sandboxes.SingleHostGpuName);
+            Assert.False(viewModel.Sandboxes.ShowGpuDevicePicker);
+            CaptureIfRequested(window, captureDir, "gpu-home-default-off-light.png");
+
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            viewModel.Sandboxes.SelectedDetailTab = SandboxDetailTab.Compute;
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "gpu-sandboxes-1gpu-light.png");
+
+            // 3. 2-GPU host: single Graphics device dropdown shows Auto + 2 GPUs; polling does not reset list.
+            backend.HostGpus =
+            [
+                new HostGpuDeviceInfo("Intel(R) Arc(TM) B570 Graphics", Gpu1Path, null),
+                new HostGpuDeviceInfo("NVIDIA GeForce RTX 4080", Gpu2Path, null),
+            ];
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.True(viewModel.Sandboxes.HasMultipleHostGpus);
+            Assert.True(viewModel.Sandboxes.ShowGpuDevicePicker);
+            Assert.Equal(3, viewModel.Sandboxes.GpuDeviceOptions.Count);
+            Assert.True(viewModel.Sandboxes.GpuDeviceOptions[0].IsAuto);
+            Assert.Equal("NVIDIA GeForce RTX 4080", viewModel.Sandboxes.GpuDeviceOptions[2].DisplayName);
+            CaptureIfRequested(window, captureDir, "gpu-sandboxes-2gpu-light.png");
+
+            // Capture Settings GPU row (single Default GPU toggle, Template GPU row removed).
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+            ScrollViewer? settingsScroller = window.GetVisualDescendants()
+                .OfType<ScrollViewer>()
+                .FirstOrDefault(static sv => sv.IsEffectivelyVisible && sv.Extent.Height > sv.Viewport.Height);
+            if (settingsScroller is not null)
+            {
+                settingsScroller.Offset = new Vector(0, settingsScroller.Extent.Height * 0.28);
+                PumpUi(window);
+            }
+
+            CaptureIfRequested(window, captureDir, "gpu-settings-light.png");
+
+            // 4. Wizard Step 3 defaults GPU OFF and lets user opt in explicitly.
+            viewModel.OpenNewSandboxWizardCommand.Execute(null);
+            viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
+            viewModel.NewSandboxWizard.NextStepCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.NewSandboxWizard.HasHostGpus);
+            Assert.False(viewModel.NewSandboxWizard.EnableGpu);
+            Assert.DoesNotContain("GPU", viewModel.NewSandboxWizard.SummaryResources, StringComparison.OrdinalIgnoreCase);
+            CaptureIfRequested(window, captureDir, "gpu-wizard-step3-light.png");
+
+            viewModel.NewSandboxWizard.EnableGpu = true;
+            PumpUi(window);
+            Assert.Contains("GPU", viewModel.NewSandboxWizard.SummaryResources, StringComparison.OrdinalIgnoreCase);
+            CaptureIfRequested(window, captureDir, "gpu-wizard-step3-on-light.png");
+
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "gpu-wizard-step3-dark.png");
+            viewModel.NewSandboxWizard.CancelCommand.Execute(null);
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "gpu-sandboxes-2gpu-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
     private static SandvisorStateDocument CreateSeedState(string uiLanguage)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -12759,7 +13177,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-review-lab\active.vhdx",
             SavedStateFilePath: null,
             Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
-            Gpu: new GpuSettings(GpuMode.Default, EnableHostDriverStore: true),
+            Gpu: new GpuSettings(GpuMode.Default),
             Network: new NetworkProfileConfig(
                 NetworkIsolationMode.InternetOnly,
                 WhitelistRules:
@@ -12788,7 +13206,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-malware-triage\active.vhdx",
             SavedStateFilePath: null,
             Resources: new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 2048),
-            Gpu: new GpuSettings(GpuMode.Disabled, EnableHostDriverStore: false),
+            Gpu: new GpuSettings(GpuMode.Disabled),
             Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
             Redirection: new DeviceRedirectionSettings(Clipboard: ClipboardMode.Disabled),
             SharedFolders: [],
@@ -12806,7 +13224,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sbx-dev-workspace\active.vhdx",
             SavedStateFilePath: null,
             Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
-            Gpu: new GpuSettings(GpuMode.Default, EnableHostDriverStore: true),
+            Gpu: new GpuSettings(GpuMode.Default),
             Network: new NetworkProfileConfig(NetworkIsolationMode.StandardNat),
             Redirection: new DeviceRedirectionSettings(),
             SharedFolders: [],

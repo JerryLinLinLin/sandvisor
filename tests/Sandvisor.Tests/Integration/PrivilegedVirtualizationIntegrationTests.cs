@@ -1,9 +1,14 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
+using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
+using Sandvisor.Service.Orchestration;
 using Xunit;
 
 namespace Sandvisor.Tests.Integration;
@@ -12,6 +17,8 @@ namespace Sandvisor.Tests.Integration;
 public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
 {
     private const string TestIsoEnvVar = "SANDVISOR_TEST_ISO";
+    private const string TestTemplateVhdxEnvVar = "SANDVISOR_TEST_TEMPLATE_VHDX";
+    private const string TestAotGuestAgentEnvVar = "SANDVISOR_TEST_AOT_GUEST_AGENT";
 
     private static readonly string s_hcnDefaultQueryJson =
         JsonSerializer.Serialize(new HcnQuery(new SchemaVersion(2, 0)), HcnJsonContext.Default.HcnQuery);
@@ -313,7 +320,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
 
         SandboxProfile gpuProfile = plainProfile with
         {
-            Gpu = new GpuSettings(GpuMode.Default, EnableHostDriverStore: true),
+            Gpu = new GpuSettings(GpuMode.Default),
             Network = new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
         };
 
@@ -358,10 +365,12 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         Assert.DoesNotContain(SandvisorConstants.Plan9ServiceId.ToString("D"), serviceTable.Keys);
 
         Guid endpointId = Guid.NewGuid();
+        const string FakeGpuCacheVhdx = @"C:\ProgramData\Sandvisor\cache\gpu-drivers-deadbeef12345678.vhdx";
         string gpuJson = manager.BuildComputeSystemDocument(
             gpuProfile,
             vhdxPath: @"C:\ProgramData\Sandvisor\Instances\gpu-test.vhdx",
-            endpointId: endpointId);
+            endpointId: endpointId,
+            gpuDriverCacheVhdxPath: FakeGpuCacheVhdx);
 
         HcsComputeSystemDocument? gpuDoc = JsonSerializer.Deserialize(
             gpuJson,
@@ -369,29 +378,30 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         Assert.NotNull(gpuDoc);
         Assert.NotNull(gpuDoc.VirtualMachine.Devices.NetworkAdapters);
         Assert.Equal(endpointId, gpuDoc.VirtualMachine.Devices.NetworkAdapters["0"].EndpointId);
-        // GPU-PV is applied via HcsModifyComputeSystem("VirtualMachine/ComputeTopology/Gpu", "Update") after start.
-        Assert.Null(gpuDoc.VirtualMachine.ComputeTopology.Gpu);
-        HcsGpuConfiguration? runtimeGpu = HcsComputeManager.BuildGpuConfiguration(gpuProfile.Gpu, hostGpus: null);
-        Assert.NotNull(runtimeGpu);
-        Assert.Equal("Default", runtimeGpu.AssignmentMode);
-        Assert.NotNull(gpuDoc.VirtualMachine.ComputeTopology.Memory.HighMmioGapInMB);
-        Assert.NotNull(gpuDoc.VirtualMachine.Devices.Plan9?.Shares);
-        Assert.Contains(
-            gpuDoc.VirtualMachine.Devices.Plan9.Shares,
-            share => share.Name.StartsWith("HostDriverStore", StringComparison.OrdinalIgnoreCase)
-                && (share.Flags & (int)HcsPlan9ShareFlags.ReadOnly) != 0);
+        // GPU driver cache attaches read-only at Scsi["0"]["1"] with zero Plan 9 shares for GPU-PV.
+        Assert.NotNull(gpuDoc.VirtualMachine.Devices.Scsi);
+        Assert.True(gpuDoc.VirtualMachine.Devices.Scsi["0"].Attachments.TryGetValue("1", out HcsAttachment? lun1));
+        Assert.Equal(FakeGpuCacheVhdx, lun1.Path);
+        Assert.True(lun1.ReadOnly);
+        Assert.Null(gpuDoc.VirtualMachine.Devices.Plan9);
 
-        // Verify BuildGpuDriverStoreShares and duplicate Plan 9 AccessName deduplication.
-        IReadOnlyList<HcsPlan9Share> driverShares = HcsComputeManager.BuildGpuDriverStoreShares(
+        // GPU-PV is applied post-boot via HcsModifyComputeSystem using explicit AssignmentMode="List"
+        // with canonical uppercase GPUPARAV interface path (never AssignmentMode="Default").
+        Assert.Null(HcsComputeManager.BuildGpuConfiguration(gpuProfile.Gpu, hostGpus: null));
+        HostGpuDeviceInfo[] sampleGpus =
         [
-            new HostGpuDeviceInfo(
+            new(
                 Name: "Test GPU",
-                DeviceInterfacePath: @"\\?\PCI#VEN_10DE",
+                DeviceInterfacePath: @"\\?\PCI#VEN_10DE&DEV_2684#0000#{064092b3-625e-43bf-9eb5-dc845897dd59}\gpuparav",
                 DriverStoreFolderPath: @"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_test"),
-        ]);
-        HcsPlan9Share singleDriverShare = Assert.Single(driverShares);
-        Assert.Equal("HostDriverStore/nv_dispi.inf_amd64_test", singleDriverShare.AccessName);
-        Assert.NotEqual(0, singleDriverShare.Flags & (int)HcsPlan9ShareFlags.ReadOnly);
+        ];
+        HcsGpuConfiguration? runtimeGpu = HcsComputeManager.BuildGpuConfiguration(gpuProfile.Gpu, sampleGpus);
+        Assert.NotNull(runtimeGpu);
+        Assert.Equal("List", runtimeGpu.AssignmentMode);
+        Assert.NotNull(runtimeGpu.AssignmentRequest);
+        Assert.Equal(
+            (ushort)0xFFFF,
+            runtimeGpu.AssignmentRequest[@"\\?\PCI#VEN_10DE&DEV_2684#0000#{064092b3-625e-43bf-9eb5-dc845897dd59}\GPUPARAV"]);
 
         // User-configured profile.SharedFolders are intentionally excluded from initial CreateComputeSystemDocument
         // (they are attached at runtime with a verified caller identity token), while CanSaveVmState remains false
@@ -446,6 +456,583 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             editions,
             edition => edition.IsSupportedForRail && edition.ImageSizeBytes > 0);
         Assert.All(editions, edition => Assert.True(edition.ImageIndex >= 1));
+    }
+
+    [Fact]
+    public async Task GpuPvV2BuildsReadOnlyDriverCacheHotPlugsLiveVmVerifiesVrdAdapterAndCleansUpOnGpuOff()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        IReadOnlyList<HostGpuDeviceInfo> hostGpus = GpuDiscovery.EnumeratePartitionableGpus();
+        if (hostGpus.Count == 0)
+        {
+            Assert.Skip("No GPU-PV capable host GPU detected on this machine.");
+        }
+
+        string tempRoot = Path.Combine(
+            Path.GetTempPath(),
+            $"sandvisor-gpupv-priv-{Guid.NewGuid():N}");
+        string cacheDir = Path.Combine(tempRoot, "cache");
+        string vmDir = Path.Combine(tempRoot, "vm");
+        Directory.CreateDirectory(cacheDir);
+        Directory.CreateDirectory(vmDir);
+
+        var vhdxManager = new VhdxManager();
+        var cacheManager = new GpuDriverCacheManager(cacheDir, vhdxManager);
+        var hcsManager = new HcsComputeManager();
+        var guestClient = new GuestControlClient(NullLogger<GuestControlClient>.Instance);
+
+        SafeHcsSystemHandle? activeVm = null;
+        string? activeVmId = null;
+
+        try
+        {
+            // 1. Build real content-addressed read-only NTFS driver cache VHDX from the live host GPU.
+            GpuDriverCacheArtifact? artifact = await cacheManager.EnsureDriverCacheVhdxAsync(hostGpus, ct);
+            Assert.NotNull(artifact);
+            Assert.False(string.IsNullOrWhiteSpace(artifact.Hash));
+            Assert.True(File.Exists(artifact.VhdxPath));
+            var cacheFileInfo = new FileInfo(artifact.VhdxPath);
+            Assert.True(cacheFileInfo.Length > 0);
+            Assert.True((cacheFileInfo.Attributes & FileAttributes.ReadOnly) != 0);
+
+            // Second call must hit the content-addressed cache without rebuilding.
+            DateTime firstWriteUtc = cacheFileInfo.LastWriteTimeUtc;
+            GpuDriverCacheArtifact? cachedArtifact = await cacheManager.EnsureDriverCacheVhdxAsync(hostGpus, ct);
+            Assert.NotNull(cachedArtifact);
+            Assert.Equal(artifact.Hash, cachedArtifact.Hash);
+            Assert.Equal(artifact.VhdxPath, cachedArtifact.VhdxPath);
+            Assert.Equal(firstWriteUtc, File.GetLastWriteTimeUtc(cachedArtifact.VhdxPath));
+
+            // 2. If a sealed Windows 11 Sandvisor template + Native AOT GuestAgent exist on this host,
+            //    boot a real live HCS VM to prove end-to-end GPU-PV v2 + DXGI/D3D11 + GPU-OFF cleanup + .vmrs save.
+            (SoftwareTemplateRecord? template, BaseImageRecord? baseImage, string? templateVhdxPath) =
+                TryResolveHostTemplate();
+            string? aotGuestAgentPath = TryResolveAotGuestAgentPath();
+
+            if (string.IsNullOrWhiteSpace(templateVhdxPath) || string.IsNullOrWhiteSpace(aotGuestAgentPath))
+            {
+                return;
+            }
+
+            string activeVhdxPath = Path.Combine(vmDir, "active.vhdx");
+            string vmgsPath = Path.Combine(vmDir, "guest.vmgs");
+            string saveStatePath = Path.Combine(vmDir, "hibernated.vmrs");
+            vhdxManager.CreateDifferencingVhdx(activeVhdxPath, templateVhdxPath);
+
+            // Phase A: Boot VM #1 with LUN 1 read-only driver cache attached and NO GPU-PV yet.
+            string vm1Id = $"sv-gpupv-on-{Guid.NewGuid():N}"[..24];
+            SandboxProfile gpuProfile = CreateSampleProfile(
+                gpuMode: GpuMode.Default,
+                networkMode: NetworkIsolationMode.AirGapped,
+                sharedFolders: []) with
+            {
+                Resources = new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
+            };
+
+            activeVmId = vm1Id;
+            activeVm = await hcsManager.CreateAndStartVmAsync(
+                computeSystemId: vm1Id,
+                profile: gpuProfile,
+                vhdxPath: activeVhdxPath,
+                vmgsPath: vmgsPath,
+                guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
+                endpointId: null,
+                plan9Shares: null,
+                gpuDriverCacheVhdxPath: artifact.VhdxPath,
+                cancellationToken: ct);
+
+            HcsSystemProperties props1 = await hcsManager.QueryPropertiesAsync(activeVm, cancellationToken: ct);
+            Assert.NotEqual(Guid.Empty, props1.RuntimeId);
+
+            bool ready1 = await guestClient.WaitForGuestAgentReadyAsync(
+                props1.RuntimeId,
+                timeout: TimeSpan.FromSeconds(120),
+                cancellationToken: ct);
+            Assert.True(ready1, "GuestAgent did not become ready on live GPU-PV test VM.");
+
+            // Tier A hot-update inside the temporary child differencing disk using freshly built Native AOT GuestAgent.
+            await HotUpdateGuestAgentAsync(
+                guestClient,
+                props1.RuntimeId,
+                aotGuestAgentPath,
+                template,
+                baseImage,
+                ct);
+
+            // Mount native kernel NTFS HostDriverStore + sync CopyToVm* DLLs BEFORE GPU-PV hot-plug.
+            GuestControlResponse prepResp = await guestClient.PrepareGpuDriversAsync(
+                props1.RuntimeId,
+                artifact.Hash,
+                ct);
+            Assert.True(prepResp.Success, $"PrepareGpuDrivers failed: {prepResp.ErrorMessage}");
+
+            // Hot-plug GPU-PV using explicit AssignmentMode="List" with canonical uppercase GPUPARAV interface path.
+            HcsGpuConfiguration? runtimeGpu = HcsComputeManager.BuildGpuConfiguration(gpuProfile.Gpu, hostGpus);
+            Assert.NotNull(runtimeGpu);
+            Assert.Equal("List", runtimeGpu.AssignmentMode);
+
+            await hcsManager.UpdateGpuRuntimeAsync(activeVm, runtimeGpu, vm1Id, ct);
+
+            // Verify vrd.inf (PCI\VEN_1414&DEV_008E) reaches DN_STARTED with Problem=0.
+            GuestControlResponse verifyResp = await guestClient.VerifyGpuReadyAsync(props1.RuntimeId, ct);
+            Assert.True(
+                verifyResp.Success && verifyResp.GpuReady == true,
+                $"VerifyGpuReady failed: Success={verifyResp.Success}, GpuReady={verifyResp.GpuReady}, Detail={verifyResp.GpuStatusDetail}, Error={verifyResp.ErrorMessage}");
+
+            // Run live inside-guest verification script checking NTFS mount point, PnP vrd.inf, DXGI hardware adapter,
+            // D3D11CreateDevice hardware feature level, and non-ReadOnly CopyToVm* DLLs.
+            string guestReport = await RunGuestGpuDiagnosticScriptAsync(
+                guestClient,
+                props1.RuntimeId,
+                tempRoot,
+                ct);
+
+            TestContext.Current.TestOutputHelper?.WriteLine(guestReport);
+            Assert.Contains("HOST_DRIVER_STORE_REPARSE=True", guestReport, StringComparison.Ordinal);
+            Assert.Contains("HOST_DRIVER_STORE_MANIFEST=True", guestReport, StringComparison.Ordinal);
+            Assert.Contains("VRD_PNP_OK=True", guestReport, StringComparison.Ordinal);
+            Assert.Contains("DXGI_HARDWARE_ADAPTER_FOUND=True", guestReport, StringComparison.Ordinal);
+            Assert.Contains("D3D11_HARDWARE_DEVICE_OK=True", guestReport, StringComparison.Ordinal);
+            Assert.Contains("COPYTOVM_READONLY_COUNT=0", guestReport, StringComparison.Ordinal);
+
+            // Gracefully shut down VM #1 cleanly so active.vhdx flushes cleanly.
+            _ = await guestClient.TryShutdownGuestAsync(props1.RuntimeId, TimeSpan.FromSeconds(15), ct);
+            try
+            {
+                await hcsManager.ShutdownVmAsync(activeVm, vm1Id, ct);
+            }
+            catch (HcsOperationException)
+            {
+                await hcsManager.TerminateVmAsync(activeVm, vm1Id, ct);
+            }
+
+            activeVm.Dispose();
+            activeVm = null;
+            activeVmId = null;
+
+            // Phase B: Re-boot the SAME active.vhdx with GPU OFF (no LUN 1), verify CleanupGpuDrivers removes
+            // the dangling HostDriverStore mount point AND real .vmrs hibernation succeeds cleanly.
+            string vm2Id = $"sv-gpupv-off-{Guid.NewGuid():N}"[..24];
+            SandboxProfile gpuOffProfile = gpuProfile with
+            {
+                Gpu = new GpuSettings(GpuMode.Disabled),
+            };
+            Assert.True(HcsComputeManager.CanSaveVmState(gpuOffProfile));
+
+            activeVmId = vm2Id;
+            activeVm = await hcsManager.CreateAndStartVmAsync(
+                computeSystemId: vm2Id,
+                profile: gpuOffProfile,
+                vhdxPath: activeVhdxPath,
+                vmgsPath: vmgsPath,
+                guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
+                endpointId: null,
+                plan9Shares: null,
+                gpuDriverCacheVhdxPath: null,
+                cancellationToken: ct);
+
+            HcsSystemProperties props2 = await hcsManager.QueryPropertiesAsync(activeVm, cancellationToken: ct);
+            bool ready2 = await guestClient.WaitForGuestAgentReadyAsync(
+                props2.RuntimeId,
+                timeout: TimeSpan.FromSeconds(120),
+                cancellationToken: ct);
+            Assert.True(ready2, "GuestAgent did not become ready on GPU-OFF reboot VM.");
+
+            GuestControlResponse cleanupResp = await guestClient.CleanupGpuDriversAsync(props2.RuntimeId, ct);
+            Assert.True(cleanupResp.Success, $"CleanupGpuDrivers failed: {cleanupResp.ErrorMessage}");
+
+            // Confirm HostDriverStore was removed inside the guest.
+            string cleanupReport = await RunGuestHostDriverStoreCleanupCheckAsync(
+                guestClient,
+                props2.RuntimeId,
+                tempRoot,
+                ct);
+            Assert.Contains("HOST_DRIVER_STORE_EXISTS=False", cleanupReport, StringComparison.Ordinal);
+
+            // Real .vmrs hibernation save must succeed once GPU is disabled.
+            await hcsManager.SaveVmStateAsync(activeVm, vm2Id, saveStatePath, gpuOffProfile, ct);
+            Assert.True(File.Exists(saveStatePath));
+            Assert.True(new FileInfo(saveStatePath).Length > 0);
+
+            await hcsManager.TerminateVmAsync(activeVm, vm2Id, ct);
+            activeVm.Dispose();
+            activeVm = null;
+            activeVmId = null;
+        }
+        finally
+        {
+            if (activeVm is not null && !string.IsNullOrWhiteSpace(activeVmId))
+            {
+                try
+                {
+                    await hcsManager.TerminateVmAsync(activeVm, activeVmId, CancellationToken.None);
+                }
+                catch (HcsOperationException)
+                {
+                    // Best-effort VM teardown.
+                }
+
+                activeVm.Dispose();
+            }
+
+            TryDeleteDirectoryWithReadOnlyReset(tempRoot);
+        }
+    }
+
+    private static (SoftwareTemplateRecord? Template, BaseImageRecord? BaseImage, string? VhdxPath) TryResolveHostTemplate()
+    {
+        string? envPath = Environment.GetEnvironmentVariable(TestTemplateVhdxEnvVar);
+        if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
+        {
+            return (null, null, envPath);
+        }
+
+        string statePath = Path.Combine(SandvisorConstants.DefaultDataRoot, "state.json");
+        if (!File.Exists(statePath))
+        {
+            return (null, null, null);
+        }
+
+        try
+        {
+            string json = File.ReadAllText(statePath);
+            SandvisorStateDocument? doc = JsonSerializer.Deserialize(
+                json,
+                SandvisorStateJsonContext.Default.SandvisorStateDocument);
+            if (doc is null || doc.Templates.Count == 0)
+            {
+                return (null, null, null);
+            }
+
+            SoftwareTemplateRecord? template = doc.Templates.FirstOrDefault(
+                static t => !string.IsNullOrWhiteSpace(t.VhdxPath) && File.Exists(t.VhdxPath));
+            if (template is null)
+            {
+                return (null, null, null);
+            }
+
+            BaseImageRecord? baseImage = doc.BaseImages.FirstOrDefault(
+                b => string.Equals(b.Id, template.BaseImageId, StringComparison.OrdinalIgnoreCase));
+            return (template, baseImage, template.VhdxPath);
+        }
+        catch (IOException)
+        {
+            return (null, null, null);
+        }
+        catch (JsonException)
+        {
+            return (null, null, null);
+        }
+    }
+
+    private static string? TryResolveAotGuestAgentPath()
+    {
+        string? envPath = Environment.GetEnvironmentVariable(TestAotGuestAgentEnvVar);
+        if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
+        {
+            return envPath;
+        }
+
+        return null;
+    }
+
+    private static async Task HotUpdateGuestAgentAsync(
+        GuestControlClient guestClient,
+        Guid vmGuid,
+        string aotGuestAgentPath,
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage,
+        CancellationToken ct)
+    {
+        byte[] agentBytes = await File.ReadAllBytesAsync(aotGuestAgentPath, ct);
+        string expectedSha256 = Convert.ToHexString(SHA256.HashData(agentBytes)).ToLowerInvariant();
+
+        GuestAgentIdentity before = await guestClient.PingIdentityAsync(vmGuid, ct);
+        Assert.True(before.Ready);
+
+        if (string.Equals(before.AgentSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        string guestExePath = BaseImageBuilder.ResolveGuestAgentExecutablePath(template, baseImage);
+        string guestSvcName = BaseImageBuilder.ResolveGuestAgentServiceName(template, baseImage);
+        string stagedPath = guestExePath + ".next";
+
+        await guestClient.SendFileAsync(vmGuid, aotGuestAgentPath, stagedPath, grantUserAccess: false, cancellationToken: ct);
+
+        try
+        {
+            GuestControlResponse upgradeResp = await guestClient.UpgradeAgentAsync(
+                vmGuid,
+                stagedPath,
+                expectedSha256,
+                guestSvcName,
+                ct);
+            Assert.True(upgradeResp.Success, $"UpgradeAgent failed: {upgradeResp.ErrorMessage}");
+        }
+        catch (IOException)
+        {
+            // Expected when the GuestAgent service restarts mid-response.
+        }
+
+        DateTime deadline = DateTime.UtcNow.AddSeconds(45);
+        while (DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(500, ct);
+            GuestAgentIdentity after = await guestClient.PingIdentityAsync(vmGuid, ct);
+            if (after.Ready
+                && string.Equals(after.AgentSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        Assert.Fail($"GuestAgent did not restart with expected Native AOT SHA-256 '{expectedSha256}' within 45s.");
+    }
+
+    private static async Task<string> RunGuestGpuDiagnosticScriptAsync(
+        GuestControlClient guestClient,
+        Guid vmGuid,
+        string tempRoot,
+        CancellationToken ct)
+    {
+        const string GuestScriptPath = @"C:\Windows\Temp\sv-gpupv-diag.ps1";
+        const string GuestReportPath = @"C:\Windows\Temp\sv-gpupv-diag.txt";
+        const string GuestDonePath = @"C:\Windows\Temp\sv-gpupv-diag.done";
+
+        const string ScriptContent = """
+            $ErrorActionPreference = 'Continue'
+            $lines = [System.Collections.Generic.List[string]]::new()
+            $hds = 'C:\Windows\System32\HostDriverStore'
+            $reparse = $false
+            if (Test-Path -LiteralPath $hds) {
+                $attr = (Get-Item -LiteralPath $hds -Force).Attributes
+                $reparse = (($attr -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+            }
+            $lines.Add("HOST_DRIVER_STORE_REPARSE=$reparse")
+            $manifestPath = Join-Path $hds 'sandvisor-gpu-manifest.json'
+            $manifestExists = Test-Path -LiteralPath $manifestPath
+            $lines.Add("HOST_DRIVER_STORE_MANIFEST=$manifestExists")
+
+            $roCount = 0
+            if ($manifestExists) {
+                $m = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+                foreach ($e in $m.copyToVmEntries) {
+                    $dir = if ($e.isWow64) { 'C:\Windows\SysWOW64' } else { 'C:\Windows\System32' }
+                    $p = Join-Path $dir $e.destinationFileName
+                    if (Test-Path -LiteralPath $p) {
+                        $a = (Get-Item -LiteralPath $p -Force).Attributes
+                        if (($a -band [IO.FileAttributes]::ReadOnly) -ne 0) { $roCount++ }
+                    }
+                }
+            }
+            $lines.Add("COPYTOVM_READONLY_COUNT=$roCount")
+
+            $vrd = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like '*VEN_1414&DEV_008E*' })
+            $vrdOk = $false
+            foreach ($d in $vrd) {
+                $lines.Add("VRD_DEVICE=$($d.FriendlyName)|Status=$($d.Status)|Problem=$($d.Problem)|Id=$($d.InstanceId)")
+                if ($d.Status -eq 'OK') { $vrdOk = $true }
+            }
+            $lines.Add("VRD_PNP_OK=$vrdOk")
+
+            foreach ($vc in @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)) {
+                $lines.Add("WMI_VIDEO=$($vc.Name)|Driver=$($vc.DriverVersion)|Status=$($vc.Status)")
+            }
+
+            $cs = @'
+            using System;
+            using System.Collections.Generic;
+            using System.Runtime.InteropServices;
+            public static class DxgiProbe {
+                [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+                public struct DXGI_ADAPTER_DESC1 {
+                    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
+                    public uint VendorId;
+                    public uint DeviceId;
+                    public uint SubSysId;
+                    public uint Revision;
+                    public UIntPtr DedicatedVideoMemory;
+                    public UIntPtr DedicatedSystemMemory;
+                    public UIntPtr SharedSystemMemory;
+                    public long AdapterLuid;
+                    public uint Flags;
+                }
+                [DllImport("dxgi.dll")]
+                private static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr ppFactory);
+                [DllImport("d3d11.dll")]
+                private static extern int D3D11CreateDevice(
+                    IntPtr pAdapter, int driverType, IntPtr software, uint flags,
+                    [In] int[] pFeatureLevels, uint featureLevels, uint sdkVersion,
+                    out IntPtr ppDevice, out int pFeatureLevel, out IntPtr ppImmediateContext);
+                [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+                private delegate int EnumAdapters1Del(IntPtr factory, uint index, out IntPtr adapter);
+                [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+                private delegate int GetDesc1Del(IntPtr adapter, out DXGI_ADAPTER_DESC1 desc);
+                [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+                private delegate uint ReleaseDel(IntPtr obj);
+                public static string[] Run() {
+                    var res = new List<string>();
+                    bool hwFound = false;
+                    bool d3dOk = false;
+                    Guid iid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+                    IntPtr factory;
+                    int hr = CreateDXGIFactory1(ref iid, out factory);
+                    res.Add("DXGI_FACTORY_HR=0x" + hr.ToString("X8"));
+                    if (hr == 0 && factory != IntPtr.Zero) {
+                        IntPtr vtbl = Marshal.ReadIntPtr(factory);
+                        var enumAdapters1 = (EnumAdapters1Del)Marshal.GetDelegateForFunctionPointer(
+                            Marshal.ReadIntPtr(vtbl, 12 * IntPtr.Size), typeof(EnumAdapters1Del));
+                        for (uint i = 0; i < 16; i++) {
+                            IntPtr adapter;
+                            if (enumAdapters1(factory, i, out adapter) != 0) break;
+                            try {
+                                IntPtr avtbl = Marshal.ReadIntPtr(adapter);
+                                var getDesc1 = (GetDesc1Del)Marshal.GetDelegateForFunctionPointer(
+                                    Marshal.ReadIntPtr(avtbl, 10 * IntPtr.Size), typeof(GetDesc1Del));
+                                DXGI_ADAPTER_DESC1 desc;
+                                if (getDesc1(adapter, out desc) == 0) {
+                                    bool isSw = (desc.Flags & 2u) != 0;
+                                    res.Add(string.Format("DXGI_ADAPTER[{0}]={1}|Vendor=0x{2:X4}|Device=0x{3:X4}|Sw={4}|SharedMB={5}",
+                                        i, desc.Description, desc.VendorId, desc.DeviceId, isSw, (ulong)desc.SharedSystemMemory / (1024UL * 1024UL)));
+                                    if (!isSw && desc.VendorId != 0x1414) {
+                                        hwFound = true;
+                                        int[] levels = new int[] { 0xc100, 0xc000, 0xb100, 0xb000 };
+                                        IntPtr dev, ctx;
+                                        int fl;
+                                        int dhr = D3D11CreateDevice(adapter, 0, IntPtr.Zero, 0, levels, (uint)levels.Length, 7, out dev, out fl, out ctx);
+                                        res.Add("D3D11_CREATE_HR=0x" + dhr.ToString("X8") + "|FL=0x" + fl.ToString("X4"));
+                                        if (dhr == 0) {
+                                            d3dOk = true;
+                                            if (ctx != IntPtr.Zero) ((ReleaseDel)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(Marshal.ReadIntPtr(ctx), 2 * IntPtr.Size), typeof(ReleaseDel)))(ctx);
+                                            if (dev != IntPtr.Zero) ((ReleaseDel)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(Marshal.ReadIntPtr(dev), 2 * IntPtr.Size), typeof(ReleaseDel)))(dev);
+                                        }
+                                    }
+                                }
+                            } finally {
+                                ((ReleaseDel)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(Marshal.ReadIntPtr(adapter), 2 * IntPtr.Size), typeof(ReleaseDel)))(adapter);
+                            }
+                        }
+                        ((ReleaseDel)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vtbl, 2 * IntPtr.Size), typeof(ReleaseDel)))(factory);
+                    }
+                    res.Add("DXGI_HARDWARE_ADAPTER_FOUND=" + hwFound);
+                    res.Add("D3D11_HARDWARE_DEVICE_OK=" + d3dOk);
+                    return res.ToArray();
+                }
+            }
+            '@
+            try {
+                Add-Type -TypeDefinition $cs -ErrorAction Stop
+                foreach ($l in [DxgiProbe]::Run()) { $lines.Add($l) }
+            } catch {
+                $lines.Add("DXGI_PROBE_ERROR=$($_.Exception.Message)")
+            }
+            Set-Content -LiteralPath 'C:\Windows\Temp\sv-gpupv-diag.txt' -Value $lines -Encoding UTF8
+            Set-Content -LiteralPath 'C:\Windows\Temp\sv-gpupv-diag.done' -Value 'ok' -Encoding UTF8
+            """;
+
+        string hostScriptPath = Path.Combine(tempRoot, "sv-gpupv-diag.ps1");
+        string hostReportPath = Path.Combine(tempRoot, "sv-gpupv-diag.txt");
+        await File.WriteAllTextAsync(hostScriptPath, ScriptContent, new UTF8Encoding(false), ct);
+        await guestClient.SendFileAsync(vmGuid, hostScriptPath, GuestScriptPath, grantUserAccess: false, cancellationToken: ct);
+
+        GuestControlResponse launchResp = await guestClient.SendRequestAsync(
+            vmGuid,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.LaunchProcess,
+                ExecutablePath: @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                Arguments: $"-NoProfile -ExecutionPolicy Bypass -File \"{GuestScriptPath}\""),
+            TimeSpan.FromSeconds(30),
+            ct);
+        Assert.True(launchResp.Success, $"Failed to launch guest GPU diagnostic script: {launchResp.ErrorMessage}");
+
+        DateTime deadline = DateTime.UtcNow.AddSeconds(60);
+        while (DateTime.UtcNow < deadline)
+        {
+            (bool exists, _) = await guestClient.CheckFileSha256Async(vmGuid, GuestDonePath, ct);
+            if (exists)
+            {
+                break;
+            }
+
+            await Task.Delay(500, ct);
+        }
+
+        await guestClient.ReadFileAsync(vmGuid, GuestReportPath, hostReportPath, deleteAfterRead: true, ct);
+        return await File.ReadAllTextAsync(hostReportPath, ct);
+    }
+
+    private static async Task<string> RunGuestHostDriverStoreCleanupCheckAsync(
+        GuestControlClient guestClient,
+        Guid vmGuid,
+        string tempRoot,
+        CancellationToken ct)
+    {
+        const string GuestReportPath = @"C:\Windows\Temp\sv-gpupv-cleanup.txt";
+        const string GuestDonePath = @"C:\Windows\Temp\sv-gpupv-cleanup.done";
+
+        GuestControlResponse launchResp = await guestClient.SendRequestAsync(
+            vmGuid,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.LaunchProcess,
+                ExecutablePath: @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                Arguments: "-NoProfile -Command \"$e = Test-Path -LiteralPath 'C:\\Windows\\System32\\HostDriverStore'; Set-Content -LiteralPath 'C:\\Windows\\Temp\\sv-gpupv-cleanup.txt' -Value ('HOST_DRIVER_STORE_EXISTS=' + $e) -Encoding UTF8; Set-Content -LiteralPath 'C:\\Windows\\Temp\\sv-gpupv-cleanup.done' -Value 'ok' -Encoding UTF8\""),
+            TimeSpan.FromSeconds(30),
+            ct);
+        Assert.True(launchResp.Success, $"Failed to launch guest cleanup check: {launchResp.ErrorMessage}");
+
+        DateTime deadline = DateTime.UtcNow.AddSeconds(30);
+        while (DateTime.UtcNow < deadline)
+        {
+            (bool exists, _) = await guestClient.CheckFileSha256Async(vmGuid, GuestDonePath, ct);
+            if (exists)
+            {
+                break;
+            }
+
+            await Task.Delay(400, ct);
+        }
+
+        string hostReportPath = Path.Combine(tempRoot, "sv-gpupv-cleanup.txt");
+        await guestClient.ReadFileAsync(vmGuid, GuestReportPath, hostReportPath, deleteAfterRead: true, ct);
+        return await File.ReadAllTextAsync(hostReportPath, ct);
+    }
+
+    private static void TryDeleteDirectoryWithReadOnlyReset(string path)
+    {
+        if (!Directory.Exists(path))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    File.SetAttributes(file, FileAttributes.Normal);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+
+            Directory.Delete(path, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
     }
 
     private static string? TryResolveTestIsoPath()

@@ -454,7 +454,9 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
         bool canSaveState = false,
         bool hasPlan9Device = false,
         bool isOutdated = false,
-        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy)
+        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy,
+        bool hasGpuPv = false,
+        bool hasPendingHardwareRestart = false)
     {
         Profile = profile;
         IsRunning = isRunning;
@@ -463,6 +465,8 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
         HasPlan9Device = hasPlan9Device;
         IsOutdated = isOutdated;
         AgentHealth = agentHealth;
+        HasGpuPv = hasGpuPv;
+        HasPendingHardwareRestart = hasPendingHardwareRestart;
     }
 
     public bool IsTemporaryEphemeral { get; }
@@ -474,6 +478,12 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
 
     [ObservableProperty]
     public partial bool HasPlan9Device { get; set; }
+
+    [ObservableProperty]
+    public partial bool HasGpuPv { get; set; }
+
+    [ObservableProperty]
+    public partial bool HasPendingHardwareRestart { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(Id))]
@@ -1665,49 +1675,45 @@ public sealed partial class ClipboardOptionItem : ObservableObject
     }
 }
 
-public sealed partial class GpuModeOptionItem : ObservableObject
+public sealed partial class HostGpuOptionItem : ObservableObject
 {
-    public GpuModeOptionItem(GpuMode value)
-    {
-        Value = value;
-    }
-
-    public GpuMode Value { get; }
-
-    public string Label => Value switch
-    {
-        GpuMode.Default => Loc.Instance.SandboxesGpuModeDefault,
-        GpuMode.SpecificDevice => Loc.Instance.SandboxesGpuModeSpecific,
-        GpuMode.MirrorAll => Loc.Instance.SandboxesGpuModeMirrorAll,
-        _ => Loc.Instance.SandboxesGpuModeDisabled,
-    };
-
-    public void RefreshLocalizedText()
-    {
-        OnPropertyChanged(nameof(Label));
-    }
-
-    public override string ToString()
-    {
-        return Label;
-    }
-}
-
-public sealed class HostGpuOptionItem
-{
-    public HostGpuOptionItem(string name, string deviceInterfacePath)
+    public HostGpuOptionItem(
+        string name,
+        string? deviceInterfacePath,
+        bool isAuto = false,
+        bool isMissing = false)
     {
         Name = name;
         DeviceInterfacePath = deviceInterfacePath;
+        IsAuto = isAuto;
+        IsMissing = isMissing;
     }
 
     public string Name { get; }
 
-    public string DeviceInterfacePath { get; }
+    public string? DeviceInterfacePath { get; }
+
+    public bool IsAuto { get; }
+
+    public bool IsMissing { get; }
+
+    public string DisplayName => IsAuto
+        ? Loc.Instance.SandboxesGpuModeDefault
+        : IsMissing
+            ? Loc.FormatApp("Sandboxes.GpuMissingDeviceFormat", Name)
+            : Name;
+
+    public static HostGpuOptionItem CreateAuto() =>
+        new(string.Empty, deviceInterfacePath: null, isAuto: true, isMissing: false);
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(DisplayName));
+    }
 
     public override string ToString()
     {
-        return Name;
+        return DisplayName;
     }
 }
 
