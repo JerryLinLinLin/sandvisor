@@ -230,6 +230,8 @@
   "TemplateStep.Ready": "Template is ready",
   "Activity.ServiceReady": "Sandvisor service ready",
   "Activity.ServiceReadyDetail": "{0} templates, {1} sandboxes",
+  "Activity.ServiceUpdated": "Updated to {0}",
+  "Activity.ServiceUpdatedDetail": "Upgraded from {0} to {1}",
   "Activity.CommandFailed": "Action failed ({0})",
   "Activity.StandbyClaimed": "Quick launch started ({0})",
   "Activity.StandbyClaimedDetail": "Preparing the next standby in the background",

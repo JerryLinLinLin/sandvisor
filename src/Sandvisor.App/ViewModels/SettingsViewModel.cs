@@ -656,6 +656,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public void UpdateServiceConnection(bool connected)
     {
         IsServiceConnected = connected;
+        OnPropertyChanged(nameof(CanClickSettingsDownloadButton));
     }
 
     public void ToggleLightDarkTheme()
@@ -703,6 +704,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(DefaultCustomNetworkButtonTooltip));
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonTooltip));
+        RefreshUpdateLocalizedText();
     }
 
     public void Dispose()

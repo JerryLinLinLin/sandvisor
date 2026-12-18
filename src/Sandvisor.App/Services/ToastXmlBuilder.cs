@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Sandvisor.Core.Models;
 
 namespace Sandvisor.App.Services;
 
@@ -14,7 +15,12 @@ public static class ToastXmlBuilder
     public const string ProgressStatusKey = "progressStatus";
     public const string IndeterminateProgressValue = "indeterminate";
 
+    public const string ActionOpenApp = "open-app";
+    public const string ActionOpenSandbox = "open-sandbox";
+    public const string ActionOpenUpdates = "open-updates";
+
     private const string OpenAppArguments = "action=open-app";
+    private const string OpenUpdatesArguments = "action=open-updates";
     private const string OpenSandboxPrefix = "action=open-sandbox&sandboxId=";
 
     public static string BuildLaunchArguments(string? sandboxIdToOpen)
@@ -27,13 +33,17 @@ public static class ToastXmlBuilder
         return OpenSandboxPrefix + Uri.EscapeDataString(sandboxIdToOpen.Trim());
     }
 
-    public static bool TryParseSandboxIdFromArguments(string? arguments, out string? sandboxId)
+    public static string BuildOpenUpdatesArguments() => OpenUpdatesArguments;
+
+    public static ToastActivationPayload ParseActivationArguments(string? arguments)
     {
-        sandboxId = null;
         if (string.IsNullOrWhiteSpace(arguments))
         {
-            return false;
+            return new ToastActivationPayload(ActionOpenApp);
         }
+
+        string action = ActionOpenApp;
+        string? sandboxId = null;
 
         ReadOnlySpan<char> remaining = arguments.AsSpan().Trim();
         while (!remaining.IsEmpty)
@@ -49,34 +59,45 @@ public static class ToastXmlBuilder
             }
 
             ReadOnlySpan<char> key = pair[..equalsIndex].Trim();
-            if (!key.Equals("sandboxId", StringComparison.OrdinalIgnoreCase))
+            string rawValue = pair[(equalsIndex + 1)..].Trim().ToString();
+            if (string.IsNullOrWhiteSpace(rawValue))
             {
                 continue;
             }
 
-            string rawValue = pair[(equalsIndex + 1)..].Trim().ToString();
-            if (string.IsNullOrWhiteSpace(rawValue))
-            {
-                return false;
-            }
-
+            string decoded;
             try
             {
-                string decoded = Uri.UnescapeDataString(rawValue).Trim();
-                if (!string.IsNullOrWhiteSpace(decoded))
-                {
-                    sandboxId = decoded;
-                    return true;
-                }
+                decoded = Uri.UnescapeDataString(rawValue).Trim();
             }
             catch (UriFormatException)
             {
-                sandboxId = rawValue;
-                return true;
+                decoded = rawValue;
+            }
+
+            if (key.Equals("action", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(decoded))
+            {
+                action = decoded;
+            }
+            else if (key.Equals("sandboxId", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(decoded))
+            {
+                sandboxId = decoded;
             }
         }
 
-        return false;
+        if (!string.IsNullOrWhiteSpace(sandboxId) && string.Equals(action, ActionOpenApp, StringComparison.OrdinalIgnoreCase))
+        {
+            action = ActionOpenSandbox;
+        }
+
+        return new ToastActivationPayload(action, sandboxId);
+    }
+
+    public static bool TryParseSandboxIdFromArguments(string? arguments, out string? sandboxId)
+    {
+        ToastActivationPayload payload = ParseActivationArguments(arguments);
+        sandboxId = payload.SandboxId;
+        return !string.IsNullOrWhiteSpace(sandboxId);
     }
 
     public static string FormatProgressValue(double progressValue, bool isIndeterminate)
@@ -96,9 +117,18 @@ public static class ToastXmlBuilder
         NativeNotificationSeverity severity,
         string? sandboxIdToOpen = null)
     {
+        return BuildCustomActionToastXml(title, message, severity, BuildLaunchArguments(sandboxIdToOpen));
+    }
+
+    public static string BuildCustomActionToastXml(
+        string title,
+        string message,
+        NativeNotificationSeverity severity,
+        string launchArguments)
+    {
         string safeTitle = EscapeXml(title ?? string.Empty);
         string safeMessage = EscapeXml(string.IsNullOrEmpty(message) ? (title ?? string.Empty) : message);
-        string launchArgs = EscapeXml(BuildLaunchArguments(sandboxIdToOpen));
+        string launchArgs = EscapeXml(string.IsNullOrWhiteSpace(launchArguments) ? OpenAppArguments : launchArguments);
 
         var xml = new StringBuilder(384);
         xml.Append("<toast launch=\"").Append(launchArgs).Append("\">");

@@ -156,7 +156,19 @@ public sealed partial class MainWindow : Window
             WindowState = WindowState.Maximized;
         }
 
-        if (!string.IsNullOrWhiteSpace(saved.ActiveSection)
+        bool hasUpdateStartupNavigation = false;
+        for (int i = 0; i < _startupArgs.Count; i++)
+        {
+            if (string.Equals(_startupArgs[i], "--open-updates", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(_startupArgs[i], "--apply-update", StringComparison.OrdinalIgnoreCase))
+            {
+                hasUpdateStartupNavigation = true;
+                break;
+            }
+        }
+
+        if (!hasUpdateStartupNavigation
+            && !string.IsNullOrWhiteSpace(saved.ActiveSection)
             && Enum.TryParse(saved.ActiveSection, ignoreCase: true, out NavigationSection parsedSection)
             && parsedSection != _viewModel.CurrentSection
             && !_viewModel.IsOnboardingActive)

@@ -69,8 +69,16 @@ public sealed partial class App : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            var viewModel = new SetupViewModel(CurrentOptions);
-            desktop.MainWindow = new MainWindow(viewModel);
+            if (CurrentOptions.Update)
+            {
+                var updateViewModel = new UpdateProgressViewModel(CurrentOptions);
+                desktop.MainWindow = new Views.UpdateProgressWindow(updateViewModel);
+            }
+            else
+            {
+                var viewModel = new SetupViewModel(CurrentOptions);
+                desktop.MainWindow = new MainWindow(viewModel);
+            }
         }
 
         base.OnFrameworkInitializationCompleted();

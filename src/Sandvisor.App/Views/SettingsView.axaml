@@ -638,7 +638,227 @@
       </StackPanel>
     </Border>
 
-    <!-- SECTION 5: ABOUT -->
+    <!-- SECTION 5: SOFTWARE UPDATES (Deduplicated Single-Line Rows) -->
+    <TextBlock Classes="SettingsSectionHeader"
+               Text="{Binding SettingsSectionUpdates, Source={x:Static loc:Loc.Instance}}" />
+
+    <Border Classes="FlatListHeader">
+      <StackPanel Spacing="0">
+        <!-- Row 1: Dynamic Update State Row -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center" Margin="0,0,16,0">
+              <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <!-- Inline Spinner when Checking -->
+                <Panel Width="14" Height="14" IsVisible="{Binding IsSettingsUpdateChecking}" VerticalAlignment="Center">
+                  <Ellipse Width="14"
+                           Height="14"
+                           Stroke="{DynamicResource LineStrongBrush}"
+                           StrokeThickness="1.7" />
+                  <Arc Classes="OnboardingSpinner"
+                       Width="14"
+                       Height="14"
+                       StartAngle="0"
+                       SweepAngle="105"
+                       Stroke="{DynamicResource AccentTextBrush}"
+                       StrokeThickness="1.7"
+                       StrokeLineCap="Round" />
+                </Panel>
+
+                <TextBlock x:Name="SettingsUpdatePrimaryTitleText"
+                           Classes="PropKey"
+                           Text="{Binding SettingsUpdatePrimaryTitle}"
+                           MaxWidth="480"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+
+                <controls:InfoTip IsVisible="{Binding IsSettingsUpdateDisabled}"
+                                  Tip="{Binding UpdateDisabledTip, Source={x:Static loc:Loc.Instance}}" />
+
+                <Border IsVisible="{Binding SettingsUpdateTargetIsPrerelease}"
+                        Background="{DynamicResource WarnSoftBrush}"
+                        CornerRadius="4"
+                        Padding="5,1"
+                        VerticalAlignment="Center">
+                  <TextBlock Text="{Binding UpdatePrereleaseBadge, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="10.5"
+                             FontWeight="Medium"
+                             Foreground="{DynamicResource DotWarnBrush}" />
+                </Border>
+
+                <TextBlock Text="{Binding SettingsUpdateDownloadStatsText}"
+                           IsVisible="{Binding IsSettingsUpdateDownloading}"
+                           FontFamily="{StaticResource MonoFontFamily}"
+                           FontSize="11.5"
+                           Foreground="{DynamicResource InkMutedBrush}"
+                           VerticalAlignment="Center" />
+
+                <Button Classes="BtnQuietLink"
+                        Height="22"
+                        Padding="4,0"
+                        IsVisible="{Binding IsSettingsUpdateReady}"
+                        Command="{Binding OpenUpdateReleaseNotesFromSettingsCommand}"
+                        Content="{Binding UpdateReleaseNotes, Source={x:Static loc:Loc.Instance}}" />
+
+                <StackPanel Orientation="Horizontal"
+                            Spacing="4"
+                            IsVisible="{Binding ShowSettingsUpdateTierBWarning}"
+                            VerticalAlignment="Center">
+                  <controls:SvgIcon Kind="AlertTriangle"
+                                    IconSize="12.5"
+                                    Foreground="{DynamicResource DotWarnBrush}"
+                                    VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding UpdateTierBShort, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource DotWarnBrush}"
+                             VerticalAlignment="Center" />
+                  <controls:InfoTip Tip="{Binding UpdateTierBFullTip, Source={x:Static loc:Loc.Instance}}" />
+                </StackPanel>
+              </StackPanel>
+
+              <!-- Conditional quiet sub-lines (shown only when adding non-obvious context) -->
+              <TextBlock Classes="PropSub"
+                         IsVisible="{Binding ShowSettingsUpdateLastChecked}"
+                         Text="{Binding SettingsUpdateLastCheckedText}" />
+
+              <TextBlock Classes="PropSub"
+                         IsVisible="{Binding ShowSettingsUpdateMinWindowsBlocked}"
+                         Text="{Binding SettingsUpdateMinWindowsBlockedText}" />
+
+              <StackPanel Orientation="Horizontal"
+                          Spacing="10"
+                          IsVisible="{Binding IsSettingsUpdateAvailable}"
+                          VerticalAlignment="Center">
+                <TextBlock Classes="PropSub"
+                           FontFamily="{StaticResource MonoFontFamily}"
+                           Text="{Binding SettingsUpdateAvailableSizeText}"
+                           VerticalAlignment="Center" />
+                <Button Classes="BtnQuietLink"
+                        Height="20"
+                        Padding="0"
+                        Command="{Binding OpenUpdateReleaseNotesFromSettingsCommand}"
+                        Content="{Binding UpdateReleaseNotes, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="BtnQuiet"
+                        Height="20"
+                        Padding="4,0"
+                        FontSize="12"
+                        Command="{Binding SkipUpdateFromSettingsCommand}"
+                        Content="{Binding UpdateSkipAction, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+
+              <ProgressBar Classes="FlatProgress"
+                           IsVisible="{Binding IsSettingsUpdateDownloading}"
+                           IsIndeterminate="{Binding IsSettingsUpdateVerifying}"
+                           Width="260"
+                           HorizontalAlignment="Left"
+                           Height="4"
+                           MinHeight="4"
+                           Margin="0,3,0,0"
+                           Minimum="0"
+                           Maximum="100"
+                           Value="{Binding SettingsUpdateDownloadProgress}" />
+
+              <StackPanel Orientation="Horizontal"
+                          Spacing="5"
+                          IsVisible="{Binding IsSettingsUpdateChannelAhead}"
+                          VerticalAlignment="Center">
+                <TextBlock Classes="PropSub"
+                           Text="{Binding SettingsUpdateChannelAheadSubText}"
+                           VerticalAlignment="Center" />
+                <controls:InfoTip Tip="{Binding SettingsUpdateChannelAheadTipText}" />
+              </StackPanel>
+            </StackPanel>
+
+            <!-- Right-aligned action button -->
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+              <Button x:Name="SettingsCheckForUpdatesButton"
+                      Classes="BtnSecondary"
+                      IsVisible="{Binding ShowSettingsUpdateCheckButton}"
+                      IsEnabled="{Binding CanClickSettingsCheckButton}"
+                      Command="{Binding CheckForUpdatesFromSettingsCommand}"
+                      Content="{Binding SettingsUpdateCheckButtonText}" />
+              <Button x:Name="SettingsDownloadUpdateButton"
+                      Classes="BtnPrimary"
+                      IsVisible="{Binding IsSettingsUpdateAvailable}"
+                      IsEnabled="{Binding CanClickSettingsDownloadButton}"
+                      Command="{Binding DownloadUpdateFromSettingsCommand}"
+                      Content="{Binding UpdateDownloadAction, Source={x:Static loc:Loc.Instance}}" />
+              <Button x:Name="SettingsCancelUpdateButton"
+                      Classes="BtnSecondary"
+                      IsVisible="{Binding IsSettingsUpdateDownloading}"
+                      IsEnabled="{Binding CanCancelSettingsDownload}"
+                      Command="{Binding CancelUpdateDownloadFromSettingsCommand}"
+                      Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+              <Button x:Name="SettingsRestartUpdateButton"
+                      Classes="BtnPrimary"
+                      IsVisible="{Binding IsSettingsUpdateReady}"
+                      Command="{Binding RestartToUpdateFromSettingsCommand}"
+                      Content="{Binding UpdateRestartAction, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- Row 2: Update Channel (Stable | Pre-release) -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <TextBlock Classes="PropKey"
+                         Text="{Binding UpdateChannelLabel, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <controls:InfoTip Tip="{Binding UpdateChannelTip, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <Border Grid.Column="1" Classes="SegTrack" IsEnabled="{Binding CanSwitchUpdateChannel}">
+              <StackPanel Orientation="Horizontal" Spacing="2">
+                <Button x:Name="UpdateChannelStableButton"
+                        Classes="SegBtn"
+                        Classes.Active="{Binding IsUpdateChannelStable}"
+                        Command="{Binding SetUpdateChannelStableCommand}"
+                        Content="{Binding UpdateChannelStable, Source={x:Static loc:Loc.Instance}}" />
+                <Button x:Name="UpdateChannelPrereleaseButton"
+                        Classes="SegBtn"
+                        Classes.Active="{Binding IsUpdateChannelPrerelease}"
+                        Command="{Binding SetUpdateChannelPrereleaseCommand}"
+                        Content="{Binding UpdateChannelPrerelease, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+            </Border>
+          </Grid>
+        </Border>
+
+        <!-- Row 3: Auto-Check Toggle (Pure Single Line) -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Classes="PropKey"
+                       Text="{Binding UpdateAutoCheckLabel, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <ToggleButton x:Name="AutoCheckUpdatesToggle"
+                          Grid.Column="1"
+                          Classes="FlatToggle"
+                          IsEnabled="{Binding CanToggleAutoCheckUpdates}"
+                          IsChecked="{Binding AutoCheckForUpdates}" />
+          </Grid>
+        </Border>
+
+        <!-- Row 4: Pre-Download Toggle (Single Line + InfoTip) -->
+        <Border Classes="PropRow">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <TextBlock Classes="PropKey"
+                         Text="{Binding UpdateAutoDownloadLabel, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <controls:InfoTip Tip="{Binding UpdateAutoDownloadTip, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <ToggleButton x:Name="AutoDownloadUpdatesToggle"
+                          Grid.Column="1"
+                          Classes="FlatToggle"
+                          IsEnabled="{Binding CanToggleAutoDownloadUpdates}"
+                          IsChecked="{Binding AutoDownloadUpdates}" />
+          </Grid>
+        </Border>
+      </StackPanel>
+    </Border>
+
+    <!-- SECTION 6: ABOUT -->
     <TextBlock Classes="SettingsSectionHeader"
                Text="{Binding SettingsSectionAbout, Source={x:Static loc:Loc.Instance}}" />
 

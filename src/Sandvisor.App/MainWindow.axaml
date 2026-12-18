@@ -195,7 +195,7 @@
                         VerticalAlignment="Center">
               <!-- ADAPTIVE TOP-BAR STATUS TRIGGER (Proposal C: Icon-Only When Idle, Compact Pill When Busy/Warning/Offline) -->
               <Panel x:Name="TopBarStatusTriggerHost" VerticalAlignment="Center">
-                <!-- Idle / Disabled: Silent 30x30 Outline Activity Icon + Corner Status Dot Badge -->
+                <!-- Idle / Disabled / Update Available (Blue Dot): Silent 30x30 Outline Activity Icon + Corner Status Dot Badge -->
                 <Button x:Name="TopBarStatusIconButton"
                         Classes="IconBtn"
                         IsVisible="{Binding IsTopBarStatusIconOnly}"
@@ -215,8 +215,37 @@
                       <Ellipse Width="6"
                                Height="6"
                                Classes="StatusDot"
-                               Classes.On="{Binding IsStandbyDotOn}"
-                               Classes.Off="{Binding IsStandbyDotOff}"
+                               Classes.On="{Binding IsTopBarStatusIconDotOn}"
+                               Classes.Blue="{Binding IsTopBarStatusIconDotBlue}"
+                               Classes.Off="{Binding IsTopBarStatusIconDotOff}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center" />
+                    </Border>
+                  </Panel>
+                </Button>
+
+                <!-- Update Ready to Restart: Transformed 30x30 CircleArrowUp Icon in Apple Pro Blue (Zero Width Shift) -->
+                <Button x:Name="TopBarStatusUpdateReadyButton"
+                        Classes="IconBtn UpdateReady"
+                        IsVisible="{Binding IsTopBarStatusUpdateReadyIcon}"
+                        Command="{Binding ToggleStatusPopoverCommand}"
+                        ToolTip.Tip="{Binding StandbyTooltipText}">
+                  <Panel Width="20" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="CircleArrowUp"
+                                      IconSize="16"
+                                      StrokeThickness="1.75"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center" />
+                    <Border Width="9"
+                            Height="9"
+                            CornerRadius="4.5"
+                            Background="{DynamicResource AccentSoftBrush}"
+                            IsVisible="{Binding HasUpdateTierBImpact}"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Top">
+                      <Ellipse Width="6"
+                               Height="6"
+                               Classes="StatusDot Warn"
                                HorizontalAlignment="Center"
                                VerticalAlignment="Center" />
                     </Border>
@@ -494,6 +523,237 @@
                           Content="{Binding StatusPopoverViewDetails, Source={x:Static loc:Loc.Instance}}" />
                 </StackPanel>
               </Border>
+
+              <!-- Conditional Auto-Update Block (Minimal 292px Card — Hidden When Up-to-Date) -->
+              <Panel x:Name="StatusPopoverUpdateHost"
+                     IsVisible="{Binding HasStatusPopoverUpdateCard}"
+                     Margin="0,2,0,0">
+                <!-- Available -->
+                <Border x:Name="StatusPopoverUpdateAvailableCard"
+                        IsVisible="{Binding IsPopoverUpdateAvailable}"
+                        Background="{DynamicResource SubtleBgBrush}"
+                        BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="1"
+                        CornerRadius="7"
+                        Padding="10,9">
+                  <StackPanel Spacing="8">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <controls:SvgIcon Kind="Download"
+                                          IconSize="14"
+                                          Foreground="{DynamicResource AccentTextBrush}"
+                                          VerticalAlignment="Center" />
+                        <TextBlock Text="{Binding UpdateAvailableTitle, Source={x:Static loc:Loc.Instance}}"
+                                   FontSize="12.5"
+                                   FontWeight="SemiBold"
+                                   VerticalAlignment="Center" />
+                        <Border IsVisible="{Binding PopoverUpdateIsPrerelease}"
+                                Background="{DynamicResource WarnSoftBrush}"
+                                CornerRadius="4"
+                                Padding="5,1"
+                                VerticalAlignment="Center">
+                          <TextBlock Text="{Binding UpdatePrereleaseBadge, Source={x:Static loc:Loc.Instance}}"
+                                     FontSize="10.5"
+                                     FontWeight="Medium"
+                                     Foreground="{DynamicResource DotWarnBrush}" />
+                        </Border>
+                      </StackPanel>
+                      <TextBlock Grid.Column="1"
+                                 Text="{Binding PopoverUpdateVersionText}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11.5"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 VerticalAlignment="Center" />
+                    </Grid>
+
+                    <Grid ColumnDefinitions="Auto,*,Auto">
+                      <TextBlock Grid.Column="0"
+                                 Text="{Binding PopoverUpdateSizeText}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11.5"
+                                 Foreground="{DynamicResource InkMutedBrush}"
+                                 VerticalAlignment="Center" />
+                      <StackPanel Grid.Column="2"
+                                  Orientation="Horizontal"
+                                  Spacing="4"
+                                  IsVisible="{Binding HasPopoverUpdatePauseBadge}"
+                                  VerticalAlignment="Center">
+                        <TextBlock Text="{Binding PopoverUpdatePauseBadgeText}"
+                                   FontSize="11.5"
+                                   Foreground="{DynamicResource InkSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <controls:InfoTip Tip="{Binding PopoverUpdatePauseBadgeTooltip}" />
+                      </StackPanel>
+                    </Grid>
+
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                      <Button x:Name="StatusPopoverDownloadUpdateButton"
+                              Classes="BtnPrimary Compact"
+                              IsEnabled="{Binding CanDownloadUpdateFromUi}"
+                              Command="{Binding DownloadUpdateCommand}"
+                              Content="{Binding UpdateDownloadAction, Source={x:Static loc:Loc.Instance}}" />
+                      <Button Classes="BtnQuiet Compact"
+                              Command="{Binding OpenUpdateReleaseNotesCommand}"
+                              Content="{Binding UpdateReleaseNotes, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                  </StackPanel>
+                </Border>
+
+                <!-- Downloading / Verifying -->
+                <Border x:Name="StatusPopoverUpdateDownloadingCard"
+                        IsVisible="{Binding IsPopoverUpdateDownloadingOrVerifying}"
+                        Background="{DynamicResource SubtleBgBrush}"
+                        BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="1"
+                        CornerRadius="7"
+                        Padding="10,9">
+                  <StackPanel Spacing="7">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <TextBlock Grid.Column="0"
+                                 Text="{Binding PopoverUpdateDownloadingTitle}"
+                                 FontSize="12.5"
+                                 FontWeight="SemiBold"
+                                 TextTrimming="CharacterEllipsis"
+                                 Margin="0,0,8,0"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="1"
+                                 Text="{Binding PopoverUpdateProgressPercentText}"
+                                 IsVisible="{Binding IsUpdateDownloading}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11.5"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 VerticalAlignment="Center" />
+                    </Grid>
+                    <ProgressBar Classes="FlatProgress"
+                                 Height="4"
+                                 MinHeight="4"
+                                 Minimum="0"
+                                 Maximum="100"
+                                 IsIndeterminate="{Binding IsUpdateVerifying}"
+                                 Value="{Binding PopoverUpdateProgressPercent}" />
+                    <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding IsUpdateDownloading}">
+                      <TextBlock Grid.Column="0"
+                                 Text="{Binding PopoverUpdateDownloadedText}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11.5"
+                                 Foreground="{DynamicResource InkMutedBrush}"
+                                 VerticalAlignment="Center" />
+                      <Button Grid.Column="1"
+                              Classes="BtnQuietLink"
+                              Height="22"
+                              Padding="4,0"
+                              Command="{Binding CancelUpdateDownloadCommand}"
+                              Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+                    </Grid>
+                  </StackPanel>
+                </Border>
+
+                <!-- Ready to Restart -->
+                <Border x:Name="StatusPopoverUpdateReadyCard"
+                        IsVisible="{Binding IsPopoverUpdateReady}"
+                        Background="{DynamicResource AccentSoftBrush}"
+                        BorderBrush="{DynamicResource ToastBorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="7"
+                        Padding="10,9">
+                  <StackPanel Spacing="8">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <controls:SvgIcon Kind="CircleArrowUp"
+                                          IconSize="14"
+                                          StrokeThickness="1.8"
+                                          Foreground="{DynamicResource AccentTextBrush}"
+                                          VerticalAlignment="Center" />
+                        <TextBlock Text="{Binding UpdateReadyTitle, Source={x:Static loc:Loc.Instance}}"
+                                   FontSize="12.5"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource AccentTextBrush}"
+                                   VerticalAlignment="Center" />
+                        <controls:InfoTip IsVisible="{Binding HasPopoverReadyRunningTip}"
+                                          Tip="{Binding UpdateReadyRunningTip, Source={x:Static loc:Loc.Instance}}" />
+                        <Border IsVisible="{Binding PopoverUpdateIsPrerelease}"
+                                Background="{DynamicResource WarnSoftBrush}"
+                                CornerRadius="4"
+                                Padding="5,1"
+                                VerticalAlignment="Center">
+                          <TextBlock Text="{Binding UpdatePrereleaseBadge, Source={x:Static loc:Loc.Instance}}"
+                                     FontSize="10.5"
+                                     FontWeight="Medium"
+                                     Foreground="{DynamicResource DotWarnBrush}" />
+                        </Border>
+                      </StackPanel>
+                      <TextBlock Grid.Column="1"
+                                 Text="{Binding PopoverUpdateVersionText}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11.5"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 VerticalAlignment="Center" />
+                    </Grid>
+
+                    <!-- Single-line Tier B notice (full explanation inside InfoTip) -->
+                    <Border IsVisible="{Binding ShowPopoverTierBWarning}"
+                            Background="{DynamicResource WarnSoftBrush}"
+                            BorderBrush="{DynamicResource ToastWarningBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="6"
+                            Padding="8,5">
+                      <Grid ColumnDefinitions="Auto,*,Auto">
+                        <controls:SvgIcon Grid.Column="0"
+                                          Kind="AlertTriangle"
+                                          IconSize="12.5"
+                                          Foreground="{DynamicResource DotWarnBrush}"
+                                          Margin="0,0,6,0"
+                                          VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="1"
+                                   Text="{Binding UpdateTierBShort, Source={x:Static loc:Loc.Instance}}"
+                                   FontSize="11.5"
+                                   Foreground="{DynamicResource DotWarnBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                        <controls:InfoTip Grid.Column="2"
+                                          Margin="6,0,0,0"
+                                          Tip="{Binding UpdateTierBFullTip, Source={x:Static loc:Loc.Instance}}" />
+                      </Grid>
+                    </Border>
+
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                      <Button x:Name="StatusPopoverRestartUpdateButton"
+                              Classes="BtnPrimary Compact"
+                              Command="{Binding RequestRestartToUpdateCommand}"
+                              Content="{Binding UpdateRestartAction, Source={x:Static loc:Loc.Instance}}" />
+                      <Button Classes="BtnQuiet Compact"
+                              Command="{Binding OpenUpdateReleaseNotesCommand}"
+                              Content="{Binding UpdateReleaseNotes, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                  </StackPanel>
+                </Border>
+
+                <!-- Error -->
+                <Border x:Name="StatusPopoverUpdateErrorCard"
+                        IsVisible="{Binding IsPopoverUpdateError}"
+                        Background="{DynamicResource DangerSoftBrush}"
+                        BorderBrush="{DynamicResource ToastErrorBorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="7"
+                        Padding="10,9">
+                  <StackPanel Spacing="7">
+                    <TextBlock Text="{Binding PopoverUpdateErrorText}"
+                               FontSize="12"
+                               LineHeight="17"
+                               TextWrapping="Wrap" />
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                      <Button Classes="BtnSecondary Compact"
+                              Command="{Binding CheckForUpdatesCommand}"
+                              Content="{Binding UpdateRetryAction, Source={x:Static loc:Loc.Instance}}" />
+                      <Button Classes="BtnQuietLink"
+                              Height="26"
+                              Padding="6,0"
+                              Command="{Binding OpenReleasesPageCommand}"
+                              Content="{Binding UpdateOpenReleasesPage, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                  </StackPanel>
+                </Border>
+              </Panel>
             </StackPanel>
           </Border>
 

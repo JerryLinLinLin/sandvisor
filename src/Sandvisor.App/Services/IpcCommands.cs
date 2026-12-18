@@ -41,4 +41,5 @@ public static class IpcCommands
     public const string DumpProcessMemory = IpcCommandNames.DumpProcessMemory;
     public const string GrantAdminSession = IpcCommandNames.GrantAdminSession;
     public const string RevokeAdminSession = IpcCommandNames.RevokeAdminSession;
+    public const string StageVerifiedUpdatePackage = IpcCommandNames.StageVerifiedUpdatePackage;
 }

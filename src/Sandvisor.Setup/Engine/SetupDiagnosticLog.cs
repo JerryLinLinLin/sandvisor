@@ -24,6 +24,8 @@ internal static class SetupDiagnosticLog
     private static readonly string s_logsDirectory = Path.Combine(s_dataRoot, LogsDirectoryName);
     private static readonly string s_activeLogPath = Path.Combine(s_logsDirectory, $"{FilePrefix}.log");
 
+    public static string LogFilePath => s_activeLogPath;
+
     public static void Info(string message)
     {
         Write("INF", message, exception: null);

@@ -24,6 +24,7 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
     private readonly Func<bool> _isMainWindowFocusedProvider;
     private readonly Func<bool>? _isRailWindowFocusedProvider;
     private readonly Action<string?> _onNotificationActivated;
+    private readonly Action<Sandvisor.Core.Models.ToastActivationPayload>? _onActionActivated;
     private readonly string _appUserModelId;
     private readonly Lock _registrationSync = new();
 
@@ -39,7 +40,8 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
         Func<bool> isMainWindowFocusedProvider,
         Action<string?> onNotificationActivated,
         Func<bool>? isRailWindowFocusedProvider = null,
-        string? appUserModelId = null)
+        string? appUserModelId = null,
+        Action<Sandvisor.Core.Models.ToastActivationPayload>? onActionActivated = null)
     {
         ArgumentNullException.ThrowIfNull(isMainWindowFocusedProvider);
         ArgumentNullException.ThrowIfNull(onNotificationActivated);
@@ -47,6 +49,7 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
         _isMainWindowFocusedProvider = isMainWindowFocusedProvider;
         _isRailWindowFocusedProvider = isRailWindowFocusedProvider;
         _onNotificationActivated = onNotificationActivated;
+        _onActionActivated = onActionActivated;
         _appUserModelId = string.IsNullOrWhiteSpace(appUserModelId)
             ? WindowsToastIdentity.DesktopAppUserModelId
             : appUserModelId.Trim();
@@ -79,6 +82,30 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
         }
 
         string xml = ToastXmlBuilder.BuildStandardToastXml(safeTitle, safeMessage, severity, sandboxIdToOpen);
+        TryShowToastXml(xml, tag, group, dataValues: null, sequenceNumber: 0);
+    }
+
+    public void ShowActionToast(
+        string title,
+        string message,
+        string launchArguments,
+        NativeNotificationSeverity severity = NativeNotificationSeverity.Info,
+        string? tag = null,
+        string? group = null)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        string safeTitle = title ?? string.Empty;
+        string safeMessage = string.IsNullOrEmpty(message) ? safeTitle : message;
+        if (string.IsNullOrEmpty(safeTitle) && string.IsNullOrEmpty(safeMessage))
+        {
+            return;
+        }
+
+        string xml = ToastXmlBuilder.BuildCustomActionToastXml(safeTitle, safeMessage, severity, launchArguments);
         TryShowToastXml(xml, tag, group, dataValues: null, sequenceNumber: 0);
     }
 
@@ -754,8 +781,14 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
             return;
         }
 
-        _ = ToastXmlBuilder.TryParseSandboxIdFromArguments(arguments, out string? sandboxId);
-        _onNotificationActivated(sandboxId);
+        Sandvisor.Core.Models.ToastActivationPayload payload = ToastXmlBuilder.ParseActivationArguments(arguments);
+        if (_onActionActivated is not null)
+        {
+            _onActionActivated(payload);
+            return;
+        }
+
+        _onNotificationActivated(payload.SandboxId);
     }
 
     private static string NormalizeIdentifier(string value)

@@ -158,6 +158,13 @@ jobs:
     environment: release-signing
     permissions:
       contents: write
+    outputs:
+      installer_size_bytes: ${{ steps.sign-installer.outputs.installer_size_bytes }}
+      installer_sha256: ${{ steps.sign-installer.outputs.installer_sha256 }}
+      published_at_utc: ${{ steps.sign-installer.outputs.published_at_utc }}
+      min_windows_build: ${{ steps.sign-installer.outputs.min_windows_build }}
+      min_base_image_ver: ${{ steps.sign-installer.outputs.min_base_image_ver }}
+      min_template_ver: ${{ steps.sign-installer.outputs.min_template_ver }}
     env:
       JSIGN_COMMIT: af7c796bca9039922c4ad1152730456eb906afd6
     steps:
@@ -581,6 +588,7 @@ jobs:
           }
 
       - name: Sign Final Installer & Regenerate SHA256SUMS.txt
+        id: sign-installer
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
@@ -656,7 +664,24 @@ jobs:
           [System.IO.File]::WriteAllText($sumsPath, "$finalHash  $exeFileName`n", $utf8NoBom)
 
           $vi = (Get-Item -LiteralPath $exePath).VersionInfo
-          Write-Host "Signed $exeFileName | ProductVersion=$($vi.ProductVersion) | FileVersion=$($vi.FileVersion)"
+          $fileSizeBytes = (Get-Item -LiteralPath $exePath).Length
+          $publishedAtUtc = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+
+          $prereqText = Get-Content -LiteralPath 'src\Sandvisor.Setup\Engine\PrerequisiteChecker.cs' -Raw
+          $minWinBuild = if ($prereqText -match 'Windows11MinBuild\s*=\s*(\d+)') { [int]$Matches[1] } else { 22000 }
+
+          $layoutText = Get-Content -LiteralPath 'src\Sandvisor.Core\Models\GuestEnvironmentLayout.cs' -Raw
+          $minBaseVer = if ($layoutText -match 'MinimumSupportedBaseImageFormatVersion\s*=\s*(\d+)') { [int]$Matches[1] } else { 2 }
+          $minTplVer = if ($layoutText -match 'MinimumSupportedTemplateEnvironmentVersion\s*=\s*(\d+)') { [int]$Matches[1] } else { 2 }
+
+          "installer_size_bytes=$fileSizeBytes" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "installer_sha256=$finalHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "published_at_utc=$publishedAtUtc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "min_windows_build=$minWinBuild" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "min_base_image_ver=$minBaseVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "min_template_ver=$minTplVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          Write-Host "Signed $exeFileName | ProductVersion=$($vi.ProductVersion) | FileVersion=$($vi.FileVersion) | Size=$fileSizeBytes"
           Write-Host "  Signer : $($sig.SignerCertificate.Subject)"
           Write-Host "  TSA    : $($sig.TimeStamperCertificate.Subject)"
           Get-Content -LiteralPath $sumsPath
@@ -694,6 +719,157 @@ jobs:
           files: |
             artifacts/installer/Sandvisor-Setup-${{ needs.verify-ci.outputs.version }}-win-x64.exe
             artifacts/installer/SHA256SUMS.txt
+
+  publish-update-manifest:
+    name: Publish Update Channel Manifests (GitHub Pages)
+    needs: [verify-ci, build-and-release]
+    if: needs.verify-ci.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: publish-update-manifests
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout gh-pages Branch
+        uses: actions/checkout@v7
+        with:
+          ref: gh-pages
+          fetch-depth: 1
+
+      - name: Update Channel JSON Manifests & Push
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
+          IS_PRERELEASE: ${{ needs.verify-ci.outputs.is_prerelease }}
+          INSTALLER_SIZE: ${{ needs.build-and-release.outputs.installer_size_bytes }}
+          INSTALLER_SHA256: ${{ needs.build-and-release.outputs.installer_sha256 }}
+          PUBLISHED_AT_UTC: ${{ needs.build-and-release.outputs.published_at_utc }}
+          MIN_WIN_BUILD: ${{ needs.build-and-release.outputs.min_windows_build }}
+          MIN_BASE_VER: ${{ needs.build-and-release.outputs.min_base_image_ver }}
+          MIN_TPL_VER: ${{ needs.build-and-release.outputs.min_template_ver }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          function Compare-SemVer2 {
+            param([string]$Left, [string]$Right)
+            $parse = {
+              param([string]$v)
+              $v = ($v ?? '').Trim() -replace '^[vV]', '' -replace '\+.*$', ''
+              $parts = $v.Split('-', 2)
+              $nums = @($parts[0].Split('.') | ForEach-Object { [int]$_ })
+              $pre = if ($parts.Length -gt 1) { @($parts[1].Split('.')) } else { @() }
+              [pscustomobject]@{ Major = $nums[0]; Minor = $nums[1]; Patch = $nums[2]; Pre = $pre }
+            }
+            $a = & $parse $Left
+            $b = & $parse $Right
+            foreach ($prop in @('Major', 'Minor', 'Patch')) {
+              if ($a.$prop -ne $b.$prop) { return $a.$prop.CompareTo($b.$prop) }
+            }
+            if ($a.Pre.Count -eq 0 -and $b.Pre.Count -eq 0) { return 0 }
+            if ($a.Pre.Count -eq 0) { return 1 }
+            if ($b.Pre.Count -eq 0) { return -1 }
+            $len = [Math]::Min($a.Pre.Count, $b.Pre.Count)
+            for ($i = 0; $i -lt $len; $i++) {
+              $la = $a.Pre[$i]; $rb = $b.Pre[$i]
+              $aNum = $la -match '^[0-9]+$'; $bNum = $rb -match '^[0-9]+$'
+              if ($aNum -and $bNum) {
+                $c = [bigint]::Parse($la).CompareTo([bigint]::Parse($rb))
+                if ($c -ne 0) { return $c }
+              } elseif ($aNum -ne $bNum) {
+                return $(if ($aNum) { -1 } else { 1 })
+              } else {
+                $c = [string]::CompareOrdinal($la, $rb)
+                if ($c -ne 0) { return $c }
+              }
+            }
+            return $a.Pre.Count.CompareTo($b.Pre.Count)
+          }
+
+          function Update-ChannelFile {
+            param([string]$ChannelName, [string]$RelativePath)
+            if (Test-Path -LiteralPath $RelativePath) {
+              $existing = Get-Content -LiteralPath $RelativePath -Raw | ConvertFrom-Json
+              if ($existing.version -and (Compare-SemVer2 $env:RELEASE_VERSION $existing.version) -lt 0) {
+                Write-Host "Skipping $RelativePath because existing $($existing.version) > $env:RELEASE_VERSION."
+                return $false
+              }
+            }
+
+            $manifest = [ordered]@{
+              schemaVersion                              = 1
+              channel                                    = $ChannelName
+              version                                    = $env:RELEASE_VERSION
+              publishedAtUtc                             = $env:PUBLISHED_AT_UTC
+              minWindowsBuild                            = [int]$env:MIN_WIN_BUILD
+              minimumSupportedBaseImageFormatVersion     = [int]$env:MIN_BASE_VER
+              minimumSupportedTemplateEnvironmentVersion = [int]$env:MIN_TPL_VER
+              asset                                      = [ordered]@{
+                fileName  = "Sandvisor-Setup-$($env:RELEASE_VERSION)-win-x64.exe"
+                sizeBytes = [long]$env:INSTALLER_SIZE
+                sha256    = $env:INSTALLER_SHA256
+              }
+            }
+
+            $parent = Split-Path -Path $RelativePath -Parent
+            if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+              New-Item -ItemType Directory -Path $parent -Force | Out-Null
+            }
+
+            $json = ($manifest | ConvertTo-Json -Depth 4) + "`n"
+            [System.IO.File]::WriteAllText((Join-Path (Get-Location) $RelativePath), $json, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "Updated $RelativePath -> v$env:RELEASE_VERSION"
+            return $true
+          }
+
+          if (-not (Test-Path -LiteralPath '.nojekyll')) {
+            New-Item -ItemType File -Path '.nojekyll' -Force | Out-Null
+          }
+
+          $changed = $false
+          if (Update-ChannelFile -ChannelName 'prerelease' -RelativePath 'updates/prerelease.json') {
+            $changed = $true
+          }
+          if ($env:IS_PRERELEASE -ne 'true') {
+            if (Update-ChannelFile -ChannelName 'stable' -RelativePath 'updates/stable.json') {
+              $changed = $true
+            }
+          }
+
+          if (-not $changed) {
+            Write-Host 'No update manifests needed updating.'
+            exit 0
+          }
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add .nojekyll updates/
+          $PSNativeCommandUseErrorActionPreference = $false
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host 'Update channel manifests are already up to date.'
+            exit 0
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+          git commit -m "chore(updates): publish v$($env:RELEASE_VERSION) channel manifest"
+          if ($LASTEXITCODE -ne 0) {
+            throw "git commit failed with exit code $LASTEXITCODE."
+          }
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            git push origin gh-pages
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 3) { throw 'Failed to push updated manifests to gh-pages after 3 attempts.' }
+            git pull --rebase origin gh-pages
+            if ($LASTEXITCODE -ne 0) {
+              git rebase --abort 2>$null
+              throw "git pull --rebase origin gh-pages failed with exit code $LASTEXITCODE."
+            }
+          }
 
   build-unsigned:
     name: Build Unsigned Test Installer (Manual Dispatch)

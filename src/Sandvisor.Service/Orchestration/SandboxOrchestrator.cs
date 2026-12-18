@@ -51,6 +51,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly SandboxRuntimeCoordinator _runtimeCoordinator;
     private readonly SandboxStorageCoordinator _storageCoordinator;
     private readonly SandboxTelemetryCoordinator _telemetryCoordinator;
+    private readonly UpdateStagingCoordinator _updateStagingCoordinator;
     private readonly ILogger<SandboxOrchestrator> _logger;
     private readonly Action<bool>? _onDebugLogLevelChanged;
     private readonly bool _ownsDependencies;
@@ -205,6 +206,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _telemetryCoordinator.NotifyAgentRestarted);
         _runtimeCoordinator.AttachBackgroundDiskMutationHook(InvalidateVhdxSizeCache);
         _storageCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
+        _updateStagingCoordinator = new UpdateStagingCoordinator(_configStore.DataRootPath, _logger);
     }
 
     internal ActivityLogStore ActivityLog => _activityLog;
@@ -272,6 +274,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             detailKey: "Activity.ServiceReadyDetail",
             detailArgs: [templateCount, sandboxCount],
             diagnosticTrace: readyTrace);
+        _updateStagingCoordinator.RecordVersionTransitionAndScheduleCleanup(_activityLog, _orchestratorCts.Token);
     }
 
     public async Task<IpcResponse> HandleRequestAsync(
@@ -398,6 +401,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     await _telemetryCoordinator.HandleExtractArtifactsAsync(requestId, request.ExtractArtifacts, caller, cancellationToken).ConfigureAwait(false),
                 "DUMPPROCESSMEMORY" =>
                     await _telemetryCoordinator.HandleDumpProcessMemoryAsync(requestId, request.DumpProcessMemory, caller, cancellationToken).ConfigureAwait(false),
+                "STAGEVERIFIEDUPDATEPACKAGE" =>
+                    await _updateStagingCoordinator.HandleStageVerifiedUpdatePackageAsync(requestId, request.StageUpdatePackage, caller, cancellationToken).ConfigureAwait(false),
                 _ => new IpcResponse(
                     requestId,
                     Success: false,
@@ -458,6 +463,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         await _runtimeCoordinator.StopAllSessionsBestEffortAsync().ConfigureAwait(false);
         await _warmStandbyPool.DisposeAsync().ConfigureAwait(false);
         _telemetryCoordinator.Dispose();
+        _updateStagingCoordinator.Dispose();
 
         if (_ownsDependencies)
         {
@@ -593,7 +599,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         IReadOnlyList<RunningSandboxInfo> running = _runtimeCoordinator.GetRunningSandboxesSnapshotForCaller(
             caller,
             isAdmin,
-            out bool hasOtherUsersRunning);
+            out bool hasOtherUsersRunning,
+            out bool hasActiveTemplateMaintenance);
 
         bool hasOtherUsersPersisted = false;
         if (!isAdmin)
@@ -625,7 +632,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             TemplateBuildProgress: templateBuildProgress,
             ActiveLaunchPhase: _runtimeCoordinator.CurrentLaunchPhase,
             HasAdminAccess: isAdmin,
-            HasOtherUsersResources: hasOtherUsersResources);
+            HasOtherUsersResources: hasOtherUsersResources,
+            HasOtherUsersRunningSandboxes: hasOtherUsersRunning,
+            HasActiveTemplateMaintenance: hasActiveTemplateMaintenance);
     }
 
     private IReadOnlyList<HostGpuDeviceInfo> GetCachedHostGpus()

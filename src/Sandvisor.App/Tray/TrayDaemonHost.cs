@@ -1,14 +1,17 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
+using Sandvisor.App.ViewModels;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Updates;
 
 namespace Sandvisor.App.Tray;
 
@@ -50,6 +53,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private readonly Win32TrayIcon _trayIcon;
     private readonly Win32TrayPopupMenu _popupMenu;
     private readonly WinRtToastNotificationService _toastNotifications;
+    private readonly UpdateCoordinator _updateCoordinator;
     private readonly Timer _watchdogTimer;
     private readonly Lock _uiProcessLock = new();
     private readonly Lock _batchLock = new();
@@ -65,6 +69,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private int _activeBackgroundLaunches;
     private int _lastKnownRunningCount;
     private int _gracePeriodSeconds = 30;
+    private volatile string _currentUiTheme = "system";
     private bool _watchdogArmed;
     private int _watchdogPollInFlight;
     private bool _exiting;
@@ -95,15 +100,27 @@ internal sealed partial class TrayDaemonHost : IDisposable
         _trayIcon.LeftClicked += OnTrayLeftClicked;
         _trayIcon.RightClicked += OnTrayRightClicked;
         _trayIcon.SessionEnding += OnSessionEnding;
+        _trayIcon.SystemResumed += OnSystemResumed;
 
         _toastNotifications = new WinRtToastNotificationService(
             isMainWindowFocusedProvider: static () => false,
             onNotificationActivated: OnToastNotificationActivated,
-            isRailWindowFocusedProvider: IsRailWorkerWindowCurrentlyFocused);
+            isRailWindowFocusedProvider: IsRailWorkerWindowCurrentlyFocused,
+            onActionActivated: OnToastActionActivated);
 
         _popupMenu = new Win32TrayPopupMenu();
+        _popupMenu.UpdateRequested += OnMenuUpdateRequested;
         _popupMenu.OpenRequested += OnMenuOpenRequested;
         _popupMenu.ExitRequested += OnMenuExitRequested;
+
+        _updateCoordinator = new UpdateCoordinator(
+            currentVersion: ResolveCurrentAppVersion(),
+            stagePackageAsync: StageUpdatePackageViaServiceAsync,
+            isServiceConnected: () => _backend.IsServiceConnected,
+            probeServiceConnectedAsync: ProbeServiceConnectedAsync);
+        _updateCoordinator.StateChanged += OnUpdateStateChanged;
+        _updateCoordinator.BackgroundUpdateNotifiable += OnBackgroundUpdateNotifiable;
+        SyncTrayMenuWithUpdateSnapshot(_updateCoordinator.CurrentSnapshot);
 
         _watchdogTimer = new Timer(
             OnBackgroundWatchdogTick,
@@ -237,6 +254,11 @@ internal sealed partial class TrayDaemonHost : IDisposable
         _railController.SessionDisconnected -= OnRailSessionDisconnected;
         _railController.Dispose();
 
+        _updateCoordinator.StateChanged -= OnUpdateStateChanged;
+        _updateCoordinator.BackgroundUpdateNotifiable -= OnBackgroundUpdateNotifiable;
+        _updateCoordinator.Dispose();
+
+        _popupMenu.UpdateRequested -= OnMenuUpdateRequested;
         _popupMenu.OpenRequested -= OnMenuOpenRequested;
         _popupMenu.ExitRequested -= OnMenuExitRequested;
         _popupMenu.Dispose();
@@ -246,6 +268,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
         _trayIcon.LeftClicked -= OnTrayLeftClicked;
         _trayIcon.RightClicked -= OnTrayRightClicked;
         _trayIcon.SessionEnding -= OnSessionEnding;
+        _trayIcon.SystemResumed -= OnSystemResumed;
         _trayIcon.Dispose();
 
         _backend.Dispose();
@@ -320,7 +343,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
         if (!string.IsNullOrWhiteSpace(uiTheme))
         {
-            _popupMenu.SetThemePreference(uiTheme);
+            _currentUiTheme = uiTheme.Trim().ToLowerInvariant();
+            _popupMenu.SetThemePreference(_currentUiTheme);
         }
 
         if (debugLogging.HasValue)
@@ -355,6 +379,19 @@ internal sealed partial class TrayDaemonHost : IDisposable
         // Pure --tray startup stays silent with zero UI process spawned.
         if (IsPureTrayFlagOnly(args))
         {
+            if (isInitialLaunch && _updateCoordinator.CurrentSnapshot.JustUpdatedFromVersion is not null)
+            {
+                string currentVer = $"v{_updateCoordinator.CurrentSnapshot.CurrentVersion}";
+                _updateCoordinator.ClearJustUpdatedFlag();
+                _toastNotifications.ShowActionToast(
+                    AppStrings.Format("Update.ToastUpdatedTitleFormat", currentVer),
+                    AppStrings.Get("Update.ToastUpdatedBody"),
+                    ToastXmlBuilder.BuildOpenUpdatesArguments(),
+                    NativeNotificationSeverity.Info,
+                    tag: "update-complete",
+                    group: "sandvisor-updates");
+            }
+
             return;
         }
 
@@ -401,6 +438,220 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private void OnToastNotificationActivated(string? sandboxId)
     {
         OpenOrActivateUi([], openSandboxId: sandboxId);
+    }
+
+    private void OnToastActionActivated(ToastActivationPayload payload)
+    {
+        if (string.Equals(payload.Action, ToastXmlBuilder.ActionOpenUpdates, StringComparison.OrdinalIgnoreCase))
+        {
+            OpenOrActivateUi(["--open-updates"], openSandboxId: null);
+            return;
+        }
+
+        OpenOrActivateUi([], openSandboxId: payload.SandboxId);
+    }
+
+    private void OnSystemResumed()
+    {
+        _updateCoordinator.NotifySystemResumedOrReconnected();
+    }
+
+    private void OnMenuUpdateRequested()
+    {
+        _ = Task.Run(() => HandleTrayMenuUpdateRequestedAsync(_shutdownCts.Token));
+    }
+
+    private async Task HandleTrayMenuUpdateRequestedAsync(CancellationToken cancellationToken)
+    {
+        UpdateStateSnapshot snap = _updateCoordinator.CurrentSnapshot;
+        if (snap.Phase != UpdatePhase.ReadyToRestart)
+        {
+            OpenOrActivateUi(["--open-updates"], openSandboxId: null);
+            return;
+        }
+
+        // Enforce all safety gates before applying silently from the tray:
+        // any running sandbox (own or other user), template maintenance, active build, offline service,
+        // or Tier B template/base-image impact escalates to --ui --apply-update for explicit confirmation.
+        bool needsInteractiveConfirmation = true;
+        try
+        {
+            IpcResponse status = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+                cancellationToken).ConfigureAwait(false);
+
+            if (status.Success && status.State is SandvisorStateDocument state)
+            {
+                bool hasRunning = (status.RunningSandboxes?.Count ?? 0) > 0
+                    || status.HasOtherUsersRunningSandboxes
+                    || status.HasActiveTemplateMaintenance;
+                bool hasActiveBuild = (status.BuildProgress is { IsCompleted: false })
+                    || (status.TemplateBuildProgress is { IsCompleted: false });
+                bool hasTierBImpact = HasTierBImpactOnInstalledResources(state, snap);
+                needsInteractiveConfirmation = hasRunning || hasActiveBuild || hasTierBImpact;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Updater", "Status probe before tray-initiated update failed; escalating to UI.", ex);
+        }
+
+        if (needsInteractiveConfirmation)
+        {
+            OpenOrActivateUi(["--apply-update"], openSandboxId: null);
+            return;
+        }
+
+        UpdateApplyLaunchResult result = await _updateCoordinator.TryLaunchStagedUpdateAsync(
+            waitForPid: Environment.ProcessId,
+            language: SandvisorLocalizer.ConfiguredLanguage,
+            theme: _currentUiTheme,
+            relaunchUi: _bridgeServer.IsUiConnected,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        if (result.Status == UpdateApplyLaunchStatus.Launched)
+        {
+            RequestExit();
+        }
+        else if (result.Status != UpdateApplyLaunchStatus.UserCancelled)
+        {
+            OpenOrActivateUi(["--open-updates"], openSandboxId: null);
+        }
+    }
+
+    internal static bool HasTierBImpactOnInstalledResources(SandvisorStateDocument state, UpdateStateSnapshot snap)
+    {
+        for (int i = 0; i < state.BaseImages.Count; i++)
+        {
+            if (state.BaseImages[i].GuestEnvironmentVersion < snap.MinimumSupportedBaseImageFormatVersion)
+            {
+                return true;
+            }
+        }
+
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            if (state.Templates[i].TemplateEnvironmentVersion < snap.MinimumSupportedTemplateEnvironmentVersion)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void OnUpdateStateChanged(UpdateStateSnapshot snapshot)
+    {
+        SyncTrayMenuWithUpdateSnapshot(snapshot);
+        if (_bridgeServer.IsUiConnected && !_uiProcessClosing)
+        {
+            _ = _bridgeServer.TryPushEventAsync(
+                new TrayBridgeEvent(
+                    Kind: TrayBridgeEvents.UpdateStateChanged,
+                    UpdateState: snapshot),
+                _shutdownCts.Token);
+        }
+    }
+
+    private void SyncTrayMenuWithUpdateSnapshot(UpdateStateSnapshot snapshot)
+    {
+        string? readyVer = snapshot.Phase == UpdatePhase.ReadyToRestart ? snapshot.TargetVersion : null;
+        _popupMenu.SetReadyUpdateVersion(readyVer);
+    }
+
+    private void OnBackgroundUpdateNotifiable(UpdateStateSnapshot snapshot)
+    {
+        if (_disposed || _exiting || _bridgeServer.IsUiConnected || string.IsNullOrWhiteSpace(snapshot.TargetVersion))
+        {
+            return;
+        }
+
+        string verDisplay = $"v{snapshot.TargetVersion}";
+        if (snapshot.Phase == UpdatePhase.ReadyToRestart)
+        {
+            _toastNotifications.ShowActionToast(
+                AppStrings.Format("Update.ToastReadyTitleFormat", verDisplay),
+                AppStrings.Get("Update.ToastReadyBody"),
+                ToastXmlBuilder.BuildOpenUpdatesArguments(),
+                NativeNotificationSeverity.Info,
+                tag: "update-ready",
+                group: "sandvisor-updates");
+        }
+        else if (snapshot.Phase == UpdatePhase.Available)
+        {
+            _toastNotifications.ShowActionToast(
+                AppStrings.Format("Update.ToastAvailableTitleFormat", verDisplay),
+                AppStrings.Get("Update.ToastAvailableBody"),
+                ToastXmlBuilder.BuildOpenUpdatesArguments(),
+                NativeNotificationSeverity.Info,
+                tag: "update-available",
+                group: "sandvisor-updates");
+        }
+    }
+
+    private async Task<bool> ProbeServiceConnectedAsync(CancellationToken cancellationToken)
+    {
+        if (_backend.IsServiceConnected)
+        {
+            return true;
+        }
+
+        try
+        {
+            IpcResponse resp = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+                cancellationToken).ConfigureAwait(false);
+            return resp.Success || _backend.IsServiceConnected;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return false;
+        }
+    }
+
+    private async Task<UpdateStageOutcome> StageUpdatePackageViaServiceAsync(
+        StageUpdatePackageRequest request,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.StageVerifiedUpdatePackage,
+                    StageUpdatePackage: request),
+                cancellationToken).ConfigureAwait(false);
+
+            return response.Success && !string.IsNullOrWhiteSpace(response.StagedUpdateInstallerPath)
+                ? new UpdateStageOutcome(true, response.StagedUpdateInstallerPath)
+                : new UpdateStageOutcome(false, ErrorMessage: response.ErrorMessage ?? "Update staging failed.");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return new UpdateStageOutcome(false, ErrorMessage: ex.Message);
+        }
+    }
+
+    private static string ResolveCurrentAppVersion()
+    {
+        Assembly assembly = typeof(App).Assembly;
+        string? informational = assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+            ?.InformationalVersion;
+        string formatted = SettingsViewModel.FormatVersionDisplay(informational, assembly.GetName().Version);
+        return formatted.StartsWith('v') || formatted.StartsWith('V') ? formatted[1..] : formatted;
     }
 
     private bool IsRailWorkerWindowCurrentlyFocused()
@@ -665,6 +916,13 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 }
             });
         }
+
+        // Always sync the latest update snapshot (including buffered JustUpdatedFromVersion) once UI connects.
+        _ = _bridgeServer.TryPushEventAsync(
+            new TrayBridgeEvent(
+                Kind: TrayBridgeEvents.UpdateStateChanged,
+                UpdateState: _updateCoordinator.CurrentSnapshot),
+            _shutdownCts.Token);
     }
 
     private void ShutdownUiProcessBestEffort()
@@ -850,6 +1108,88 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
             case TrayBridgeCommands.SyncPreferences:
                 ApplyPreferences(request.UiTheme, request.UiLanguage, request.DebugLoggingEnabled, request.GracePeriodSeconds);
+                return new TrayBridgeResponse(request.RequestId, Success: true);
+
+            case TrayBridgeCommands.GetUpdateStatus:
+                return new TrayBridgeResponse(
+                    request.RequestId,
+                    Success: true,
+                    UpdateState: _updateCoordinator.CurrentSnapshot);
+
+            case TrayBridgeCommands.CheckForUpdates:
+            {
+                UpdateStateSnapshot snap = await _updateCoordinator.CheckForUpdatesAsync(isManual: true, cancellationToken)
+                    .ConfigureAwait(false);
+                return new TrayBridgeResponse(request.RequestId, Success: true, UpdateState: snap);
+            }
+
+            case TrayBridgeCommands.DownloadUpdate:
+            {
+                UpdateStateSnapshot snap = await _updateCoordinator.DownloadCurrentUpdateAsync(isBackground: false, cancellationToken)
+                    .ConfigureAwait(false);
+                return new TrayBridgeResponse(request.RequestId, Success: true, UpdateState: snap);
+            }
+
+            case TrayBridgeCommands.CancelUpdateDownload:
+                _updateCoordinator.CancelDownload();
+                return new TrayBridgeResponse(
+                    request.RequestId,
+                    Success: true,
+                    UpdateState: _updateCoordinator.CurrentSnapshot);
+
+            case TrayBridgeCommands.SkipUpdateVersion:
+            {
+                UpdateStateSnapshot snap = await _updateCoordinator.SkipCurrentUpdateAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                return new TrayBridgeResponse(request.RequestId, Success: true, UpdateState: snap);
+            }
+
+            case TrayBridgeCommands.SetUpdatePreferences:
+            {
+                UpdateStateSnapshot snap = await _updateCoordinator.UpdatePreferencesAsync(
+                    channel: request.UpdateChannel,
+                    autoCheckEnabled: request.AutoCheckUpdates,
+                    autoDownloadEnabled: request.AutoDownloadUpdates,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                return new TrayBridgeResponse(request.RequestId, Success: true, UpdateState: snap);
+            }
+
+            case TrayBridgeCommands.ApplyUpdateAndShutdown:
+            {
+                string effectiveLang = !string.IsNullOrWhiteSpace(request.UiLanguage)
+                    ? request.UiLanguage
+                    : SandvisorLocalizer.ConfiguredLanguage;
+                string effectiveTheme = !string.IsNullOrWhiteSpace(request.UiTheme)
+                    ? request.UiTheme
+                    : _currentUiTheme;
+
+                UpdateApplyLaunchResult launchResult = await _updateCoordinator.TryLaunchStagedUpdateAsync(
+                    waitForPid: Environment.ProcessId,
+                    language: effectiveLang,
+                    theme: effectiveTheme,
+                    relaunchUi: true,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                if (launchResult.Status == UpdateApplyLaunchStatus.Launched)
+                {
+                    // Delay slightly so the bridge response reaches --ui before tray shuts down UI and exits.
+                    _ = Task.Run(async () =>
+                    {
+                        await Task.Delay(120, CancellationToken.None).ConfigureAwait(false);
+                        RequestExit();
+                    }, CancellationToken.None);
+                }
+
+                return new TrayBridgeResponse(
+                    request.RequestId,
+                    Success: launchResult.Status == UpdateApplyLaunchStatus.Launched,
+                    ErrorMessage: launchResult.ErrorMessage,
+                    UpdateState: _updateCoordinator.CurrentSnapshot,
+                    UpdateApplyStatus: (int)launchResult.Status);
+            }
+
+            case TrayBridgeCommands.ClearJustUpdatedFlag:
+                _updateCoordinator.ClearJustUpdatedFlag();
                 return new TrayBridgeResponse(request.RequestId, Success: true);
 
             default:

@@ -544,6 +544,78 @@ public static class PipeSecurityHelper
         }
     }
 
+    public static (SafeFileHandle Handle, string FinalPath, long FileLength) OpenFileHandleExclusiveWriteLockedNoReparseAsCaller(
+        CallerIdentityInfo caller,
+        string hostPath)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+
+        string fullPath = ValidateCallerHostPathSyntax(hostPath);
+
+        return RunAsCaller(caller, () =>
+        {
+            SafeFileHandle handle = PipeSecurityNative.CreateFileW(
+                fullPath,
+                PipeSecurityNative.GenericRead,
+                PipeSecurityNative.FileShareRead,
+                nint.Zero,
+                PipeSecurityNative.OpenExisting,
+                PipeSecurityNative.FileAttributeNormal | PipeSecurityNative.FileFlagOpenReparsePoint,
+                nint.Zero);
+
+            if (handle.IsInvalid)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                handle.Dispose();
+                throw CreateOpenPathException(fullPath, isDirectory: false, error);
+            }
+
+            try
+            {
+                uint fileType = PipeSecurityNative.GetFileType(handle);
+                if (fileType != PipeSecurityNative.FileTypeDisk)
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Host path '{fullPath}' does not refer to a regular disk file.");
+                }
+
+                if (!PipeSecurityNative.GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION fileInfo))
+                {
+                    int error = Marshal.GetLastPInvokeError();
+                    throw new Win32Exception(
+                        error,
+                        $"GetFileInformationByHandle failed for '{fullPath}' with Win32 error {error}.");
+                }
+
+                if ((fileInfo.dwFileAttributes & PipeSecurityNative.FileAttributeDirectory) != 0)
+                {
+                    throw new UnauthorizedAccessException($"Host path '{fullPath}' is a directory, not a file.");
+                }
+
+                if ((fileInfo.dwFileAttributes & PipeSecurityNative.FileAttributeReparsePoint) != 0)
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Host path '{fullPath}' is a reparse point or symbolic link, which is not permitted.");
+                }
+
+                string finalPath = ResolveFinalPathByHandle(handle);
+                if (!string.Equals(finalPath, fullPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Host path '{fullPath}' resolved through a link or junction to '{finalPath}', which is not permitted.");
+                }
+
+                long length = ((long)fileInfo.nFileSizeHigh << 32) | fileInfo.nFileSizeLow;
+                return (handle, finalPath, length);
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        });
+    }
+
     public static (SafeFileHandle Handle, string FinalPath) OpenPathHandleLockedForReadAsCaller(
         CallerIdentityInfo caller,
         string hostPath,
@@ -1109,7 +1181,10 @@ internal static partial class PipeSecurityNative
     internal const uint OpenExisting = 3u;
     internal const uint FileAttributeDirectory = 0x00000010u;
     internal const uint FileAttributeNormal = 0x00000080u;
+    internal const uint FileAttributeReparsePoint = 0x00000400u;
+    internal const uint FileFlagOpenReparsePoint = 0x00200000u;
     internal const uint FileFlagBackupSemantics = 0x02000000u;
+    internal const uint FileTypeDisk = 0x0001u;
     internal const uint VolumeNameDos = 0x00000000u;
 
     internal const int ErrorFileNotFound = 2;
@@ -1176,6 +1251,10 @@ internal static partial class PipeSecurityNative
         uint dwCreationDisposition,
         uint dwFlagsAndAttributes,
         nint hTemplateFile);
+
+    [LibraryImport(Kernel32Dll, EntryPoint = "GetFileType", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial uint GetFileType(SafeFileHandle hFile);
 
     [LibraryImport(Kernel32Dll, EntryPoint = "GetFileInformationByHandle", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

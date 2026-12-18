@@ -113,5 +113,11 @@
   "Step.RemovingRegistry": "システム登録をクリーンアップしています...",
   "Step.RemovingFiles": "プログラムファイルを削除しています...",
   "Step.RemovingData": "サンドボックスデータとベースイメージを削除しています...",
-  "Step.Completed": "完了"
+  "Step.Completed": "完了",
+  "Update.Title": "Sandvisor を更新中",
+  "Update.FailedTitle": "更新に失敗しました",
+  "Update.WaitingForExit": "Sandvisor の終了を待機しています...",
+  "Update.DowngradeBlocked": "v{1} から v{0} へのダウングレードはできません。",
+  "Update.ViewLog": "ログを表示",
+  "Update.RelaunchPrevious": "Sandvisor を再開"
 }

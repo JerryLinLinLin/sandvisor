@@ -31,6 +31,7 @@ public sealed partial class App : Application, IDisposable
 
     private readonly ISandvisorBackendClient? _injectedBackend;
     private readonly IRailSessionController? _injectedRailController;
+    private readonly IUpdateClientService? _injectedUpdateService;
     private readonly bool _enableBackgroundPolling;
 
     private IClassicDesktopStyleApplicationLifetime? _desktopLifetime;
@@ -46,20 +47,24 @@ public sealed partial class App : Application, IDisposable
 
     public static Func<IRailSessionController>? RailControllerFactory { get; set; }
 
+    public static Func<IUpdateClientService>? UpdateServiceFactory { get; set; }
+
     public static MainViewModel? CurrentMainViewModel { get; private set; }
 
     public App()
-        : this(backendClient: null, railController: null, enableBackgroundPolling: true)
+        : this(backendClient: null, railController: null, enableBackgroundPolling: true, updateService: null)
     {
     }
 
     public App(
         ISandvisorBackendClient? backendClient,
         IRailSessionController? railController = null,
-        bool enableBackgroundPolling = true)
+        bool enableBackgroundPolling = true,
+        IUpdateClientService? updateService = null)
     {
         _injectedBackend = backendClient;
         _injectedRailController = railController;
+        _injectedUpdateService = updateService;
         _enableBackgroundPolling = enableBackgroundPolling;
     }
 
@@ -171,6 +176,15 @@ public sealed partial class App : Application, IDisposable
             desktop.ShutdownMode = ShutdownMode.OnMainWindowClose;
 
             IReadOnlyList<string> effectiveArgs = TrayDaemonHost.StripInternalUiFlags(rawArgs, out string? openSandboxId);
+            IUpdateClientService? updateService = _injectedUpdateService ?? UpdateServiceFactory?.Invoke();
+            bool ownsUpdateService = false;
+            if (updateService is null && isManagedByTrayHost && bridgeClient is not null)
+            {
+                string currentVer = SettingsViewModel.ResolveCurrentVersionNumber();
+                updateService = new TrayBridgeUpdateClientService(bridgeClient, currentVer);
+                ownsUpdateService = true;
+            }
+
             INativeNotificationService notificationService;
             if (isManagedByTrayHost && bridgeClient is not null && bridgeRail is not null)
             {
@@ -182,11 +196,17 @@ public sealed partial class App : Application, IDisposable
                 _standaloneToastService = new WinRtToastNotificationService(
                     IsMainWindowCurrentlyFocused,
                     OnStandaloneNotificationActivated,
-                    isRailWindowFocusedProvider: () => IsRailWorkerWindowCurrentlyFocused(directTracker));
+                    isRailWindowFocusedProvider: () => IsRailWorkerWindowCurrentlyFocused(directTracker),
+                    onActionActivated: OnStandaloneActionActivated);
                 notificationService = _standaloneToastService;
             }
 
-            var mainViewModel = new MainViewModel(backend, rail, notificationService);
+            var mainViewModel = new MainViewModel(
+                backend,
+                rail,
+                notificationService,
+                updateService: updateService,
+                ownsUpdateService: ownsUpdateService);
             CurrentMainViewModel = mainViewModel;
             mainViewModel.RequestRestoreWindow += OnRequestRestoreWindow;
 
@@ -359,6 +379,7 @@ public sealed partial class App : Application, IDisposable
         try
         {
             await bridgeRail.SyncInitialWindowCountsAsync();
+            await viewModel.SyncInitialUpdateStatusAsync();
 
             TrayBridgeResponse stateResp = await bridgeClient.SendRequestAsync(
                 new TrayBridgeRequest(Guid.NewGuid().ToString("N"), TrayBridgeCommands.GetSavedUiWindowState));
@@ -453,6 +474,17 @@ public sealed partial class App : Application, IDisposable
     private void OnStandaloneNotificationActivated(string? sandboxId)
     {
         Dispatcher.UIThread.Post(() => _ = HandleTrayBridgeActivationAsync([], sandboxId));
+    }
+
+    private void OnStandaloneActionActivated(Sandvisor.Core.Models.ToastActivationPayload payload)
+    {
+        if (string.Equals(payload.Action, ToastXmlBuilder.ActionOpenUpdates, StringComparison.OrdinalIgnoreCase))
+        {
+            Dispatcher.UIThread.Post(() => _ = HandleTrayBridgeActivationAsync(["--open-updates"], null));
+            return;
+        }
+
+        Dispatcher.UIThread.Post(() => _ = HandleTrayBridgeActivationAsync([], payload.SandboxId));
     }
 
     private void OnTrayBridgeActivateWindowRequested(IReadOnlyList<string> args, string? openSandboxId)

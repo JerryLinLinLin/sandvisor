@@ -114,6 +114,11 @@
   <Style Selector="Button.BtnQuiet TextBlock">
     <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
   </Style>
+  <Style Selector="Button.BtnQuiet.Compact">
+    <Setter Property="Height" Value="28" />
+    <Setter Property="Padding" Value="10,0" />
+    <Setter Property="FontSize" Value="12.5" />
+  </Style>
 
   <!-- Quiet Link Button (e.g. Status -> Open in Inspector) -->
   <Style Selector="Button.BtnQuietLink">

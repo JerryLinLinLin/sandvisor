@@ -5,13 +5,18 @@ namespace Sandvisor.Core.Interop;
 public static partial class ProcessHardening
 {
     private const string Kernel32Dll = "kernel32.dll";
+    private const uint LoadLibrarySearchUserDirs = 0x00000400u;
+    private const uint LoadLibrarySearchSystem32 = 0x00000800u;
     private const uint LoadLibrarySearchDefaultDirs = 0x00001000u;
 
-    public static void HardenDllSearchOrder()
+    public static void HardenDllSearchOrder(bool excludeApplicationDirectory = false)
     {
         try
         {
-            _ = SetDefaultDllDirectories(LoadLibrarySearchDefaultDirs);
+            uint flags = excludeApplicationDirectory
+                ? (LoadLibrarySearchSystem32 | LoadLibrarySearchUserDirs)
+                : LoadLibrarySearchDefaultDirs;
+            _ = SetDefaultDllDirectories(flags);
         }
         catch (EntryPointNotFoundException)
         {

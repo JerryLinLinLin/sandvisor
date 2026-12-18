@@ -427,14 +427,25 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool isAdmin,
         out bool hasOtherUsersRunning)
     {
+        return GetRunningSandboxesSnapshotForCaller(caller, isAdmin, out hasOtherUsersRunning, out _);
+    }
+
+    public IReadOnlyList<RunningSandboxInfo> GetRunningSandboxesSnapshotForCaller(
+        CallerIdentityInfo caller,
+        bool isAdmin,
+        out bool hasOtherUsersRunning,
+        out bool hasActiveTemplateMaintenance)
+    {
         ArgumentNullException.ThrowIfNull(caller);
 
         hasOtherUsersRunning = false;
+        hasActiveTemplateMaintenance = false;
         var results = new List<RunningSandboxInfo>(_runningSessions.Count);
         foreach (ActiveSandboxSession session in _runningSessions.Values)
         {
             if (session.IsTemplateMaintenance)
             {
+                hasActiveTemplateMaintenance = true;
                 if (isAdmin)
                 {
                     results.Add(session.ToRunningInfo());

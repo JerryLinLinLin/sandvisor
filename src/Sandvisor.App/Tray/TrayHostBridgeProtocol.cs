@@ -34,6 +34,14 @@ internal static class TrayBridgeCommands
     public const string SaveUiWindowState = "SaveUiWindowState";
     public const string SyncPreferences = "SyncPreferences";
     public const string GetSavedUiWindowState = "GetSavedUiWindowState";
+    public const string GetUpdateStatus = "GetUpdateStatus";
+    public const string CheckForUpdates = "CheckForUpdates";
+    public const string DownloadUpdate = "DownloadUpdate";
+    public const string CancelUpdateDownload = "CancelUpdateDownload";
+    public const string SkipUpdateVersion = "SkipUpdateVersion";
+    public const string SetUpdatePreferences = "SetUpdatePreferences";
+    public const string ApplyUpdateAndShutdown = "ApplyUpdateAndShutdown";
+    public const string ClearJustUpdatedFlag = "ClearJustUpdatedFlag";
 }
 
 internal static class TrayBridgeEvents
@@ -44,6 +52,7 @@ internal static class TrayBridgeEvents
     public const string SessionDisconnected = "SessionDisconnected";
     public const string ActivateWindow = "ActivateWindow";
     public const string ShutdownUi = "ShutdownUi";
+    public const string UpdateStateChanged = "UpdateStateChanged";
 }
 
 public sealed record TrayUiWindowState(
@@ -85,7 +94,10 @@ internal sealed record TrayBridgeRequest(
     TrayUiWindowState? WindowState = null,
     bool? IsClosingToTray = null,
     string? UiTheme = null,
-    string? UiLanguage = null);
+    string? UiLanguage = null,
+    UpdateChannel? UpdateChannel = null,
+    bool? AutoCheckUpdates = null,
+    bool? AutoDownloadUpdates = null);
 
 internal sealed record TrayBridgeResponse(
     string RequestId,
@@ -93,7 +105,9 @@ internal sealed record TrayBridgeResponse(
     string? ErrorMessage = null,
     Dictionary<string, int>? TrackedWindowCounts = null,
     IReadOnlyList<int>? WorkerProcessIds = null,
-    TrayUiWindowState? WindowState = null);
+    TrayUiWindowState? WindowState = null,
+    UpdateStateSnapshot? UpdateState = null,
+    int? UpdateApplyStatus = null);
 
 internal sealed record TrayBridgeEvent(
     string Kind,
@@ -104,7 +118,8 @@ internal sealed record TrayBridgeEvent(
     int? ExtendedDisconnectReason = null,
     IReadOnlyList<string>? ActivationArguments = null,
     string? OpenSandboxId = null,
-    IReadOnlyList<int>? WorkerProcessIds = null);
+    IReadOnlyList<int>? WorkerProcessIds = null,
+    UpdateStateSnapshot? UpdateState = null);
 
 internal sealed record TrayBridgeEnvelope(
     string Kind,
@@ -120,6 +135,7 @@ internal sealed record TrayBridgeEnvelope(
 [JsonSerializable(typeof(TrayBridgeResponse))]
 [JsonSerializable(typeof(TrayBridgeEvent))]
 [JsonSerializable(typeof(TrayUiWindowState))]
+[JsonSerializable(typeof(UpdateStateSnapshot))]
 internal sealed partial class TrayBridgeJsonContext : JsonSerializerContext;
 
 /// <summary>
@@ -585,6 +601,8 @@ internal sealed class TrayHostBridgeClient : IDisposable
 
     public event Action? ShutdownRequested;
 
+    public event Action<UpdateStateSnapshot>? UpdateStateChanged;
+
     public TrayHostBridgeClient(string pipeName)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
@@ -812,6 +830,10 @@ internal sealed class TrayHostBridgeClient : IDisposable
 
             case TrayBridgeEvents.ShutdownUi:
                 ShutdownRequested?.Invoke();
+                break;
+
+            case TrayBridgeEvents.UpdateStateChanged when evt.UpdateState is not null:
+                UpdateStateChanged?.Invoke(evt.UpdateState);
                 break;
         }
     }

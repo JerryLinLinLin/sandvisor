@@ -357,6 +357,67 @@ public static class DirectoryAclHelper
 
     public static void HardenInstallDirectoryAcl(string installDir)
     {
+        HardenInstallDirectoryAclCore(installDir, recurseSubtree: true);
+    }
+
+    public static void EnsureInstallReadableDirectoryRootAtomically(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+
+        string fullPath = NormalizePathWithoutTrailingSeparator(Path.GetFullPath(path));
+        bool isElevated = PipeSecurityHelper.IsCurrentProcessElevatedAdmin();
+        if (!isElevated)
+        {
+            Directory.CreateDirectory(fullPath);
+            return;
+        }
+
+        for (int attempt = 0; attempt < MaxEnsureDirectoryAttempts; attempt++)
+        {
+            bool existsAsDirectory = Directory.Exists(fullPath);
+            bool existsAny = existsAsDirectory || File.Exists(fullPath) || Path.Exists(fullPath);
+
+            if (existsAny)
+            {
+                bool trustedExisting = existsAsDirectory
+                    && !IsDirectoryReparsePoint(fullPath)
+                    && IsOwnedByAdminOrSystem(fullPath);
+                if (!trustedExisting)
+                {
+                    string quarantine = $"{fullPath}.untrusted-{Guid.NewGuid():N}";
+                    if (existsAsDirectory)
+                    {
+                        Directory.Move(fullPath, quarantine);
+                    }
+                    else
+                    {
+                        File.Move(fullPath, quarantine);
+                    }
+                }
+            }
+
+            if (!Directory.Exists(fullPath))
+            {
+                _ = FileSystemAclExtensions.CreateDirectory(CreateInstallDirectorySecurity(), fullPath);
+            }
+
+            if (Directory.Exists(fullPath)
+                && !IsDirectoryReparsePoint(fullPath)
+                && IsOwnedByAdminOrSystem(fullPath))
+            {
+                // Harden only the root directory so protected Admin-only subfolders (e.g. '.tmp')
+                // preserve their own protected DACL without any transient exposure window.
+                HardenInstallDirectoryAclCore(fullPath, recurseSubtree: false);
+                return;
+            }
+        }
+
+        throw new UnauthorizedAccessException(
+            $"Staging root directory '{fullPath}' could not be verified as an administrator-owned non-reparse directory.");
+    }
+
+    private static void HardenInstallDirectoryAclCore(string installDir, bool recurseSubtree)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(installDir);
 
         string fullPath = NormalizePathWithoutTrailingSeparator(Path.GetFullPath(installDir));
@@ -374,9 +435,17 @@ public static class DirectoryAclHelper
 
         try
         {
-            EnsureNoReparsePointsInReadableSubtree(fullPath, ignoreUnreadableDirectories: true);
+            if (recurseSubtree)
+            {
+                EnsureNoReparsePointsInReadableSubtree(fullPath, ignoreUnreadableDirectories: true);
+            }
+
             TakeOwnershipAndApplySecurity(fullPath, CreateInstallDirectorySecurity());
-            HardenExistingSubtreeNoReparse(fullPath, isElevated: true);
+
+            if (recurseSubtree)
+            {
+                HardenExistingSubtreeNoReparse(fullPath, isElevated: true);
+            }
         }
         catch (ReparsePointDetectedException ex)
         {
