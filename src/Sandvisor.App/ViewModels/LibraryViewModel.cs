@@ -21,6 +21,10 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     private CancellationTokenSource? _buildPollCts;
     private BuildProgressInfo? _lastBuildProgress;
+    private string? _activeBuildOperationId;
+    private string? _completedBuildOperationId;
+    private bool _buildPollInitiatedByBuild;
+    private bool _isStartingBuild;
     private CancellationTokenSource? _templateBuildPollCts;
     private BuildProgressInfo? _lastTemplateBuildProgress;
     private string? _activeTemplateBuildOperationId;
@@ -70,6 +74,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     public ObservableCollection<OnboardingBuildStepItem> BuildSteps { get; } = [];
 
     public ObservableCollection<OnboardingBuildStepItem> TemplateBuildSteps { get; } = [];
+
+    public TimeSpan BaseImageBuildPollInterval { get; set; } = TimeSpan.FromMilliseconds(1000);
 
     public TimeSpan TemplateBuildPollInterval { get; set; } = TimeSpan.FromMilliseconds(1000);
 
@@ -675,22 +681,67 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     {
         if (progress is not null && !progress.IsCompleted)
         {
+            if (string.Equals(_completedBuildOperationId, progress.OperationId, StringComparison.Ordinal))
+            {
+                _completedBuildOperationId = null;
+            }
+
+            bool isSameOperationPolling = _buildPollCts is not null
+                && string.Equals(_activeBuildOperationId, progress.OperationId, StringComparison.Ordinal);
+
+            _activeBuildOperationId = progress.OperationId;
             if (!IsBuilding)
             {
                 IsBuilding = true;
             }
 
             ApplyBuildProgress(progress);
-            ActivityStatusChanged?.Invoke();
+
+            if (!isSameOperationPolling)
+            {
+                _ = PollBuildProgressAsync(progress.OperationId, initiatedByBuild: false);
+            }
+
+            return;
         }
-        else if (_buildPollCts is null
-            && (IsBuilding || !string.IsNullOrWhiteSpace(BuildProgressStage) || BuildSteps.Count > 0))
+
+        if (progress is { IsCompleted: true })
         {
-            IsBuilding = false;
-            BuildProgressStage = string.Empty;
-            BuildSteps.Clear();
-            OnPropertyChanged(nameof(HasBuildSteps));
-            ActivityStatusChanged?.Invoke();
+            if (_isStartingBuild)
+            {
+                return;
+            }
+
+            bool isStaleOtherOperation = !string.IsNullOrWhiteSpace(_activeBuildOperationId)
+                && !string.IsNullOrWhiteSpace(progress.OperationId)
+                && !string.Equals(_activeBuildOperationId, progress.OperationId, StringComparison.Ordinal);
+            if (isStaleOtherOperation)
+            {
+                return;
+            }
+
+            CancelBuildPolling();
+
+            if (IsBuilding)
+            {
+                _ = HandleBuildCompletedAsync(progress, shouldRefreshState: false);
+            }
+            else if (HasBuildProgress || BuildSteps.Count > 0)
+            {
+                ClearBuildProgress();
+            }
+
+            return;
+        }
+
+        // progress is null: clear when we are not actively starting or polling a build started by BuildEditionAsync.
+        if (!_isStartingBuild && (_buildPollCts is null || !_buildPollInitiatedByBuild))
+        {
+            CancelBuildPolling();
+            if (IsBuilding || !string.IsNullOrWhiteSpace(BuildProgressStage) || BuildSteps.Count > 0)
+            {
+                ClearBuildProgress();
+            }
         }
     }
 
@@ -827,9 +878,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
-        _buildPollCts?.Cancel();
-        _buildPollCts?.Dispose();
-        _buildPollCts = null;
+        CancelBuildPolling();
         CancelTemplateBuildPolling();
     }
 
@@ -1333,18 +1382,26 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
         BuildProgressPercent = 0;
         BuildProgressStage = Loc.Instance.LibraryBuildProgressTitle;
+        _isStartingBuild = true;
         IsBuilding = true;
         ActivityStatusChanged?.Invoke();
 
         var request = new BuildBaseImageRequest(
             IsoPath: isoPath,
             ImageIndex: edition.ImageIndex,
-            Name: name,
-            CreateDefaultTemplate: false);
+            Name: name);
 
         AppDiagnostics.Debug("Library", $"Starting base image build '{name}' from '{isoPath}' index={edition.ImageIndex}.");
-        IpcResponse response = await _backend.SendAsync(
-            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.BuildBaseImage, BuildBaseImage: request));
+        IpcResponse response;
+        try
+        {
+            response = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.BuildBaseImage, BuildBaseImage: request));
+        }
+        finally
+        {
+            _isStartingBuild = false;
+        }
 
         if (!response.Success)
         {
@@ -1373,20 +1430,26 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
         if (response.BuildProgress is BuildProgressInfo progress)
         {
-            ApplyBuildProgress(progress);
+            if (string.Equals(_completedBuildOperationId, progress.OperationId, StringComparison.Ordinal))
+            {
+                _completedBuildOperationId = null;
+            }
+
+            _activeBuildOperationId = progress.OperationId;
             if (!progress.IsCompleted)
             {
-                await PollBuildProgressAsync(progress.OperationId);
+                IsBuilding = true;
+                ApplyBuildProgress(progress);
+                await PollBuildProgressAsync(progress.OperationId, initiatedByBuild: true);
                 return;
             }
+
+            ApplyBuildProgress(progress);
+            await HandleBuildCompletedAsync(progress, shouldRefreshState: true);
+            return;
         }
 
-        IsBuilding = false;
-        BuildProgressPercent = 100;
-        BuildProgressStage = string.Empty;
-        BuildSteps.Clear();
-        OnPropertyChanged(nameof(HasBuildSteps));
-        ActivityStatusChanged?.Invoke();
+        ClearBuildProgress();
         ShowToast(name, Loc.Instance.LibraryBuildCompleted);
         await _refreshStateAsync();
     }
@@ -1520,19 +1583,19 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task PollBuildProgressAsync(string operationId)
+    private async Task PollBuildProgressAsync(string operationId, bool initiatedByBuild)
     {
         var cts = new CancellationTokenSource();
-        _buildPollCts?.Cancel();
-        _buildPollCts?.Dispose();
+        CancelBuildPolling();
         _buildPollCts = cts;
+        _buildPollInitiatedByBuild = initiatedByBuild;
         CancellationToken ct = cts.Token;
 
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                await Task.Delay(1000, ct);
+                await Task.Delay(BaseImageBuildPollInterval, ct);
                 IpcResponse pollResponse = await _backend.SendAsync(
                     new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetBuildProgress, Name: operationId),
                     ct);
@@ -1540,48 +1603,119 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
                 if (!pollResponse.Success)
                 {
                     AppDiagnostics.Warning("Library", $"GetBuildProgress failed for op='{operationId}': {pollResponse.ErrorMessage}");
+                    ClearBuildProgress();
                     _showErrorDialog(pollResponse.ErrorMessage ?? Loc.Instance.CommonError);
                     break;
                 }
 
                 if (pollResponse.BuildProgress is BuildProgressInfo progress)
                 {
-                    ApplyBuildProgress(progress);
                     if (progress.IsCompleted)
                     {
-                        if (!string.IsNullOrWhiteSpace(progress.ErrorMessage))
-                        {
-                            AppDiagnostics.Error("Library", $"Base image build op='{operationId}' failed: {progress.ErrorMessage}");
-                            _showErrorDialog(progress.ErrorMessage);
-                        }
-                        else
-                        {
-                            AppDiagnostics.Debug("Library", $"Base image build op='{operationId}' completed.");
-                            ShowToast(Loc.Instance.LibraryTabBaseImages, Loc.Instance.LibraryBuildCompleted);
-                            await _refreshStateAsync();
-                        }
-
+                        await HandleBuildCompletedAsync(progress, shouldRefreshState: true);
                         break;
                     }
+
+                    ApplyBuildProgress(progress);
+                }
+                else
+                {
+                    ClearBuildProgress();
+                    await _refreshStateAsync();
+                    break;
                 }
             }
         }
         catch (OperationCanceledException)
         {
         }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Library", $"PollBuildProgressAsync failed for op='{operationId}': {ex.Message}", ex);
+            if (!ct.IsCancellationRequested)
+            {
+                ClearBuildProgress();
+                ShowToast(Loc.Instance.LibraryTabBaseImages, ex.Message, ToastSeverity.Error);
+            }
+        }
         finally
         {
             if (ReferenceEquals(_buildPollCts, cts))
             {
                 _buildPollCts = null;
+                _buildPollInitiatedByBuild = false;
             }
 
             cts.Dispose();
-            IsBuilding = false;
-            BuildProgressStage = string.Empty;
-            BuildSteps.Clear();
-            OnPropertyChanged(nameof(HasBuildSteps));
-            ActivityStatusChanged?.Invoke();
+        }
+    }
+
+    private async Task HandleBuildCompletedAsync(BuildProgressInfo progress, bool shouldRefreshState)
+    {
+        if (!string.IsNullOrWhiteSpace(_activeBuildOperationId)
+            && !string.IsNullOrWhiteSpace(progress.OperationId)
+            && !string.Equals(_activeBuildOperationId, progress.OperationId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        bool alreadyHandled = !string.IsNullOrWhiteSpace(progress.OperationId)
+            && string.Equals(_completedBuildOperationId, progress.OperationId, StringComparison.Ordinal);
+        if (!string.IsNullOrWhiteSpace(progress.OperationId))
+        {
+            _completedBuildOperationId = progress.OperationId;
+        }
+
+        ClearBuildProgress();
+
+        if (alreadyHandled)
+        {
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(progress.ErrorMessage))
+        {
+            AppDiagnostics.Error("Library", $"Base image build op='{progress.OperationId}' failed: {progress.ErrorMessage}");
+            _showErrorDialog(progress.ErrorMessage);
+        }
+        else
+        {
+            AppDiagnostics.Debug("Library", $"Base image build op='{progress.OperationId}' completed.");
+            ShowToast(Loc.Instance.LibraryTabBaseImages, Loc.Instance.LibraryBuildCompleted);
+        }
+
+        if (shouldRefreshState)
+        {
+            await _refreshStateAsync();
+        }
+    }
+
+    private void ClearBuildProgress()
+    {
+        _lastBuildProgress = null;
+        _activeBuildOperationId = null;
+        IsBuilding = false;
+        BuildProgressStage = string.Empty;
+        BuildProgressPercent = 0;
+        BuildSteps.Clear();
+        OnPropertyChanged(nameof(HasBuildSteps));
+        ActivityStatusChanged?.Invoke();
+    }
+
+    private void CancelBuildPolling()
+    {
+        CancellationTokenSource? cts = _buildPollCts;
+        _buildPollCts = null;
+        _buildPollInitiatedByBuild = false;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 

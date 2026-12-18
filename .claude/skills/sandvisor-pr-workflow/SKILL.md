@@ -2,9 +2,10 @@
 name: sandvisor-pr-workflow
 description: |
   Defines the mandatory pre-PR verification, independent code review and finding
-  triage, real-app UI state/flow visual feedback, and Pull Request formatting
-  workflow for Sandvisor. Use whenever preparing, reviewing, or opening any pull
-  request in this repository.
+  triage, post-conflict audit after syncing with main, real-app UI state/flow
+  visual feedback, and Pull Request formatting workflow for Sandvisor. Use
+  whenever preparing, reviewing, syncing, or opening any pull request in this
+  repository.
 ---
 
 # Sandvisor Pull Request Workflow & Verification Standard
@@ -37,6 +38,16 @@ Review agents can report false positives, speculative edge cases, or out-of-scop
 2. **Fix** every directly verified, in-scope bug or functional regression, add focused regression test coverage, and re-run the build and test suite.
 3. **Reject / filter out** false positives, unverified speculation, and out-of-scope suggestions that conflict with the agreed threat model or PR scope.
 4. Briefly report to the user which findings were verified and fixed versus rejected (and why).
+
+### Post-Conflict Audit Pass (After Syncing With Updated `main`)
+
+Whenever syncing a branch with upstream `main` (via merge or rebase) requires resolving conflicts because `main` received new updates, re-run the local build and test gate (for code changes) and run **1 independent read-only audit pass** before pushing or merging.
+
+The post-conflict audit pass must explicitly check two things:
+1. **Did conflict resolution break anything?**: Verify that no regressions, dropped or overwritten changes (from either `main` or the PR branch), duplicated logic, or subtle semantic defects were introduced while resolving conflicts.
+2. **Did the branch divert from the PR's purpose?**: Verify that the resolved diff stays faithful to the PR's original goal and scope, without distorting the intended behavior or accidentally altering newly merged functionality from `main`.
+
+Apply the same Critical Triage Rule above to every reported finding (report only concrete, verifiable issues backed by exact code evidence; zero findings is expected when conflict resolution is clean).
 
 ## 3. Mandatory Real-App UI State & Flow Screenshots (When UI Changes)
 

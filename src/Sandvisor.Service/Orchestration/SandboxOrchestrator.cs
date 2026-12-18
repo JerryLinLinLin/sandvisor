@@ -176,8 +176,6 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _configStore,
             _vhdxManager,
             baseImageBuilder,
-            _templateProvisioningService,
-            _warmStandbyPool,
             _logger,
             _orchestratorCts.Token,
             _activityLog);

@@ -122,7 +122,8 @@ public sealed class ProcessTreeJobTracker : IAsyncDisposable, IDisposable
     public unsafe int LaunchAndTrackProcess(
         string fileName,
         string? arguments = null,
-        string? workingDirectory = null)
+        string? workingDirectory = null,
+        bool createNoWindow = false)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
@@ -137,6 +138,14 @@ public sealed class ProcessTreeJobTracker : IAsyncDisposable, IDisposable
 
         STARTUPINFOW startupInfo = default;
         startupInfo.cb = (uint)sizeof(STARTUPINFOW);
+        if (createNoWindow)
+        {
+            startupInfo.dwFlags = JobObjectNative.StartfUseShowWindow;
+            startupInfo.wShowWindow = JobObjectNative.SwHide;
+        }
+
+        uint creationFlags = JobObjectNative.CreateSuspended
+            | (createNoWindow ? JobObjectNative.CreateNoWindow : 0u);
 
         PROCESS_INFORMATION processInfo;
         fixed (char* commandLinePtr = commandLineBuffer)
@@ -147,7 +156,7 @@ public sealed class ProcessTreeJobTracker : IAsyncDisposable, IDisposable
                     nint.Zero,
                     nint.Zero,
                     false,
-                    JobObjectNative.CreateSuspended,
+                    creationFlags,
                     nint.Zero,
                     resolvedWorkingDirectory,
                     ref startupInfo,
@@ -688,6 +697,9 @@ internal static partial class JobObjectNative
     internal const uint ProcessTerminate = 0x0001;
     internal const uint ProcessSetQuota = 0x0100;
     internal const uint CreateSuspended = 0x00000004;
+    internal const uint CreateNoWindow = 0x08000000;
+    internal const uint StartfUseShowWindow = 0x00000001;
+    internal const ushort SwHide = 0;
     internal const uint Infinite = uint.MaxValue;
 
     internal const int ErrorInvalidHandle = 6;
