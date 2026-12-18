@@ -33,7 +33,7 @@ internal sealed partial class GuestControlClient
 
     private const string FallbackGuestAgentVersion = "1.4.0";
     private const int FileTransferChunkBytes = 1024 * 1024;
-    private const int MaxDiagnosticsChars = 256 * 1024;
+    private const int MaxDiagnosticsChars = 1024 * 1024;
     internal const long DefaultMaxReadFileBytes = 512L * 1024 * 1024;
     internal const long MinHostFreeDiskReserveBytes = 1024L * 1024 * 1024;
 
@@ -1506,9 +1506,18 @@ internal sealed partial class GuestControlClient
             return rawLog;
         }
 
-        const string Prefix = "[... truncated oversized guest diagnostics log ...]\n";
-        int tailChars = Math.Max(0, maxChars - Prefix.Length);
-        return Prefix + rawLog[^tailChars..];
+        const string Marker = "\n[... truncated oversized guest diagnostics log ...]\n";
+        int remaining = Math.Max(0, maxChars - Marker.Length);
+        if (remaining == 0)
+        {
+            return Marker.Trim();
+        }
+
+        // Preserve both the head (runtime header, subsystem snapshot, pinned startup log)
+        // and the latest tail entries when capping rogue oversized guest responses.
+        int headChars = Math.Min(64 * 1024, remaining / 4);
+        int tailChars = remaining - headChars;
+        return string.Concat(rawLog.AsSpan(0, headChars), Marker, rawLog.AsSpan(rawLog.Length - tailChars));
     }
 
     internal static byte[] DecodeValidatedReadChunk(string? contentBase64, string guestFilePath)

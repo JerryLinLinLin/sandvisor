@@ -1355,9 +1355,10 @@ public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
         Assert.Throws<InvalidDataException>(() => GuestControlClient.DecodeValidatedReadChunk("!!!not-base64!!!", @"C:\a.bin"));
         Assert.Throws<InvalidDataException>(() => GuestControlClient.DecodeValidatedReadChunk(new string('A', 2_000_000), @"C:\a.bin"));
 
-        string oversizedDiag = new string('X', 300_000) + "TAIL-SENTINEL";
+        string oversizedDiag = "HEAD-SENTINEL" + new string('X', 1_200_000) + "TAIL-SENTINEL";
         string truncatedDiag = GuestControlClient.TruncateDiagnosticsLog(oversizedDiag);
-        Assert.True(truncatedDiag.Length <= 256 * 1024);
+        Assert.True(truncatedDiag.Length <= 1024 * 1024);
+        Assert.StartsWith("HEAD-SENTINEL", truncatedDiag, StringComparison.Ordinal);
         Assert.EndsWith("TAIL-SENTINEL", truncatedDiag, StringComparison.Ordinal);
 
         string vmrsPath = Path.Combine(_tempRoot, "saved-state.vmrs");
