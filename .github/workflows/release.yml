@@ -761,7 +761,10 @@ jobs:
               $v = ($v ?? '').Trim() -replace '^[vV]', '' -replace '\+.*$', ''
               $parts = $v.Split('-', 2)
               $nums = @($parts[0].Split('.') | ForEach-Object { [int]$_ })
-              $pre = if ($parts.Length -gt 1) { @($parts[1].Split('.')) } else { @() }
+              [string[]]$pre = @()
+              if ($parts.Length -gt 1 -and -not [string]::IsNullOrEmpty($parts[1])) {
+                $pre = [string[]]$parts[1].Split('.')
+              }
               [pscustomobject]@{ Major = $nums[0]; Minor = $nums[1]; Patch = $nums[2]; Pre = $pre }
             }
             $a = & $parse $Left
@@ -769,10 +772,10 @@ jobs:
             foreach ($prop in @('Major', 'Minor', 'Patch')) {
               if ($a.$prop -ne $b.$prop) { return $a.$prop.CompareTo($b.$prop) }
             }
-            if ($a.Pre.Count -eq 0 -and $b.Pre.Count -eq 0) { return 0 }
-            if ($a.Pre.Count -eq 0) { return 1 }
-            if ($b.Pre.Count -eq 0) { return -1 }
-            $len = [Math]::Min($a.Pre.Count, $b.Pre.Count)
+            if ($a.Pre.Length -eq 0 -and $b.Pre.Length -eq 0) { return 0 }
+            if ($a.Pre.Length -eq 0) { return 1 }
+            if ($b.Pre.Length -eq 0) { return -1 }
+            $len = [Math]::Min($a.Pre.Length, $b.Pre.Length)
             for ($i = 0; $i -lt $len; $i++) {
               $la = $a.Pre[$i]; $rb = $b.Pre[$i]
               $aNum = $la -match '^[0-9]+$'; $bNum = $rb -match '^[0-9]+$'
@@ -786,14 +789,14 @@ jobs:
                 if ($c -ne 0) { return $c }
               }
             }
-            return $a.Pre.Count.CompareTo($b.Pre.Count)
+            return $a.Pre.Length.CompareTo($b.Pre.Length)
           }
 
           function Update-ChannelFile {
             param([string]$ChannelName, [string]$RelativePath)
             if (Test-Path -LiteralPath $RelativePath) {
               $existing = Get-Content -LiteralPath $RelativePath -Raw | ConvertFrom-Json
-              if ($existing.version -and (Compare-SemVer2 $env:RELEASE_VERSION $existing.version) -lt 0) {
+              if ($existing -and $existing.PSObject.Properties['version'] -and $existing.version -and (Compare-SemVer2 $env:RELEASE_VERSION $existing.version) -lt 0) {
                 Write-Host "Skipping $RelativePath because existing $($existing.version) > $env:RELEASE_VERSION."
                 return $false
               }
