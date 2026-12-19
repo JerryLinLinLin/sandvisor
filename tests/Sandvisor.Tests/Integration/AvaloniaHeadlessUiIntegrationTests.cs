@@ -13204,12 +13204,15 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 PumpUi(window);
             }
 
-            Point? headerBeforeScroll = searchHeader.TranslatePoint(new Point(0, 0), window);
+            // Measure relative to settingsView (not window) so MainWindow's 150ms page-entrance TranslateTransform.Y
+            // animation on settingsView cannot race with scroll-pinning verification when screenshot capture is off.
+            Point? headerBeforeScroll = searchHeader.TranslatePoint(new Point(0, 0), settingsView);
             settingsScroll.Offset = new Vector(0, 1400);
             PumpUi(window);
-            Point? headerAfterScroll = searchHeader.TranslatePoint(new Point(0, 0), window);
+            Point? headerAfterScroll = searchHeader.TranslatePoint(new Point(0, 0), settingsView);
             Assert.NotNull(headerBeforeScroll);
             Assert.NotNull(headerAfterScroll);
+            Assert.True(settingsScroll.Offset.Y > 0.0, "Settings ScrollViewer should scroll before verifying header pinning.");
             Assert.Equal(headerBeforeScroll.Value.Y, headerAfterScroll.Value.Y, precision: 1);
 
             // 3. About section shows GitHub author credit and ExternalLink repository button opening the exact repo URL.
