@@ -22,11 +22,38 @@ using Sandvisor.GuestAgent.Services;
 using Sandvisor.Service.Diagnostics;
 using Sandvisor.Service.Orchestration;
 using Xunit;
+using BinaryString = MsRdpEx.Interop.BinaryString;
 
 namespace Sandvisor.Tests.Integration;
 
 public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDisposable
 {
+    private sealed record ClientSettingsSnapshot(
+        string Server,
+        string UserName,
+        int DesktopWidth,
+        int DesktopHeight,
+        int RdpPort,
+        int DisableRdpdr,
+        bool SmartSizing,
+        bool RedirectClipboard,
+        uint AudioRedirectionMode,
+        bool AudioCaptureRedirectionMode,
+        bool RedirectPrinters,
+        bool RedirectPorts,
+        bool RedirectDrives,
+        bool RedirectSmartCards,
+        bool RedirectDevices,
+        bool RedirectPosDevices,
+        bool RedirectDynamicDevices,
+        bool RedirectDynamicDrives,
+        bool EnableLocationRedirection,
+        uint DesktopScaleFactor,
+        int ContainerHandledFullScreen,
+        int KeyboardHookMode,
+        bool UseMultimon,
+        bool RemoteProgramMode);
+
     private const uint DwmwaCloaked = 14u;
 
     private readonly string _tempRoot;
@@ -126,6 +153,111 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         string logContent = ReadSharedText(logger.ActiveLogPath);
         Assert.Contains("Created hidden host HWND=", logContent, StringComparison.Ordinal);
         Assert.Contains("Disposed native hidden RAIL host", logContent, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ConfigureClientSettingsPreservesRdpdrForRailDvcWhileEnforcingRedirectionIsolation()
+    {
+        var defaultRailSandbox = new RunningSandboxInfo(
+            SandboxId: "rail-default",
+            ComputeSystemId: "vm-rail-default",
+            Name: "Default RAIL",
+            LifecycleMode: LifecycleMode.Ephemeral,
+            State: SandboxInstanceState.Running,
+            ActiveWindowCount: 0,
+            ActiveProcessCount: 0,
+            LocalRdpTunnelPort: 54321,
+            BorderAccentHex: "#3B82F6",
+            GuestUsername: null,
+            ProtectedPasswordBase64: null,
+            StartedAtUtc: DateTimeOffset.UtcNow,
+            UseFullDesktopRdp: false);
+
+        var desktopOptInSandbox = new RunningSandboxInfo(
+            SandboxId: "desktop-optin",
+            ComputeSystemId: "vm-desktop-optin",
+            Name: "Template Editor",
+            LifecycleMode: LifecycleMode.Persistent,
+            State: SandboxInstanceState.Running,
+            ActiveWindowCount: 0,
+            ActiveProcessCount: 0,
+            LocalRdpTunnelPort: 54322,
+            BorderAccentHex: "#10B981",
+            GuestUsername: "custom-admin",
+            ProtectedPasswordBase64: null,
+            StartedAtUtc: DateTimeOffset.UtcNow,
+            UseFullDesktopRdp: true);
+
+        var defaultRedirection = new DeviceRedirectionSettings();
+        var optInRedirection = new DeviceRedirectionSettings(
+            Clipboard: ClipboardMode.HostToGuestOnly,
+            RedirectAudioOutput: false,
+            RedirectMicrophone: true,
+            RedirectPrinters: true,
+            RedirectComPorts: true);
+
+        ClientSettingsSnapshot railSnapshot = await CaptureConfiguredClientSettingsAsync(
+            defaultRailSandbox,
+            defaultRedirection,
+            new VirtualDesktopSize(2560, 1440),
+            scalePercent: 150u);
+
+        // Regression guard for Windows 11 mstscax.dll: DisableRdpdr must remain 0 even when
+        // clipboard, printers, and COM ports are all disabled, otherwise DynVCPluginLoader
+        // aborts with E_POINTER (m_spRdpDrConfig == null) and breaks RDPGFX + RAIL.
+        Assert.Equal(0, railSnapshot.DisableRdpdr);
+        Assert.Equal("127.0.0.1", railSnapshot.Server);
+        Assert.Equal(SandvisorConstants.DefaultGuestUsername, railSnapshot.UserName);
+        Assert.Equal(2560, railSnapshot.DesktopWidth);
+        Assert.Equal(1440, railSnapshot.DesktopHeight);
+        Assert.Equal(54321, railSnapshot.RdpPort);
+        Assert.False(railSnapshot.SmartSizing);
+        Assert.False(railSnapshot.RedirectClipboard);
+        Assert.Equal(0u, railSnapshot.AudioRedirectionMode);
+        Assert.False(railSnapshot.AudioCaptureRedirectionMode);
+        Assert.False(railSnapshot.RedirectPrinters);
+        Assert.False(railSnapshot.RedirectPorts);
+        Assert.False(railSnapshot.RedirectDrives);
+        Assert.False(railSnapshot.RedirectSmartCards);
+        Assert.False(railSnapshot.RedirectDevices);
+        Assert.False(railSnapshot.RedirectPosDevices);
+        Assert.False(railSnapshot.RedirectDynamicDevices);
+        Assert.False(railSnapshot.RedirectDynamicDrives);
+        Assert.False(railSnapshot.EnableLocationRedirection);
+        Assert.Equal(150u, railSnapshot.DesktopScaleFactor);
+        Assert.Equal(0xFFFF, railSnapshot.ContainerHandledFullScreen);
+        Assert.Equal(0, railSnapshot.KeyboardHookMode);
+        Assert.True(railSnapshot.UseMultimon);
+        Assert.True(railSnapshot.RemoteProgramMode);
+
+        ClientSettingsSnapshot desktopSnapshot = await CaptureConfiguredClientSettingsAsync(
+            desktopOptInSandbox,
+            optInRedirection,
+            new VirtualDesktopSize(1920, 1080),
+            scalePercent: 100u);
+
+        Assert.Equal(0, desktopSnapshot.DisableRdpdr);
+        Assert.Equal("custom-admin", desktopSnapshot.UserName);
+        Assert.Equal(1920, desktopSnapshot.DesktopWidth);
+        Assert.Equal(1080, desktopSnapshot.DesktopHeight);
+        Assert.Equal(54322, desktopSnapshot.RdpPort);
+        Assert.True(desktopSnapshot.SmartSizing);
+        Assert.True(desktopSnapshot.RedirectClipboard);
+        Assert.Equal(2u, desktopSnapshot.AudioRedirectionMode);
+        Assert.True(desktopSnapshot.AudioCaptureRedirectionMode);
+        Assert.True(desktopSnapshot.RedirectPrinters);
+        Assert.True(desktopSnapshot.RedirectPorts);
+        Assert.False(desktopSnapshot.RedirectDrives);
+        Assert.False(desktopSnapshot.RedirectSmartCards);
+        Assert.False(desktopSnapshot.RedirectDevices);
+        Assert.False(desktopSnapshot.RedirectPosDevices);
+        Assert.False(desktopSnapshot.RedirectDynamicDevices);
+        Assert.False(desktopSnapshot.RedirectDynamicDrives);
+        Assert.False(desktopSnapshot.EnableLocationRedirection);
+        Assert.Equal(100u, desktopSnapshot.DesktopScaleFactor);
+        Assert.Equal(0, desktopSnapshot.ContainerHandledFullScreen);
+        Assert.False(desktopSnapshot.UseMultimon);
+        Assert.False(desktopSnapshot.RemoteProgramMode);
     }
 
     [Fact]
@@ -677,6 +809,87 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         }
 
         return ValueTask.CompletedTask;
+    }
+
+    private static async Task<ClientSettingsSnapshot> CaptureConfiguredClientSettingsAsync(
+        RunningSandboxInfo sandbox,
+        DeviceRedirectionSettings redirection,
+        VirtualDesktopSize desktopSize,
+        uint scalePercent)
+    {
+        Exception? staException = null;
+        ClientSettingsSnapshot? snapshot = null;
+
+        var staThread = new Thread(() =>
+        {
+            try
+            {
+                using var host = new NativeHiddenRailHost(sandboxId: sandbox.SandboxId);
+                host.Start();
+
+                IMsRdpClient10? client = host.Client;
+                Assert.NotNull(client);
+
+                RailSessionManager.ConfigureClientSettings(
+                    client,
+                    sandbox,
+                    redirection,
+                    password: "test-password",
+                    desktopSize,
+                    scalePercent);
+
+                IMsRdpClientAdvancedSettings8 adv = client.AdvancedSettings9;
+                Assert.True(MSTSCLibExtensions.TryGetInterface(client, out IMsRdpClientNonScriptable5? nonScriptable5));
+                Assert.NotNull(nonScriptable5);
+                Assert.True(MSTSCLibExtensions.TryGetInterface(client, out IMsRdpExtendedSettings? extended));
+                Assert.NotNull(extended);
+
+                object? locationProp = extended.GetProperty(new BinaryString("EnableLocationRedirection"));
+                object? scaleProp = extended.GetProperty(new BinaryString("DesktopScaleFactor"));
+
+                snapshot = new ClientSettingsSnapshot(
+                    Server: client.Server.ToString(),
+                    UserName: client.UserName.ToString(),
+                    DesktopWidth: client.DesktopWidth,
+                    DesktopHeight: client.DesktopHeight,
+                    RdpPort: adv.RDPPort,
+                    DisableRdpdr: adv.DisableRdpdr & 0xFFFF,
+                    SmartSizing: adv.SmartSizing,
+                    RedirectClipboard: adv.RedirectClipboard,
+                    AudioRedirectionMode: adv.AudioRedirectionMode,
+                    AudioCaptureRedirectionMode: adv.AudioCaptureRedirectionMode,
+                    RedirectPrinters: adv.RedirectPrinters,
+                    RedirectPorts: adv.RedirectPorts,
+                    RedirectDrives: adv.RedirectDrives,
+                    RedirectSmartCards: adv.RedirectSmartCards,
+                    RedirectDevices: adv.RedirectDevices,
+                    RedirectPosDevices: adv.RedirectPOSDevices,
+                    RedirectDynamicDevices: nonScriptable5.RedirectDynamicDevices,
+                    RedirectDynamicDrives: nonScriptable5.RedirectDynamicDrives,
+                    EnableLocationRedirection: Convert.ToBoolean(locationProp, CultureInfo.InvariantCulture),
+                    DesktopScaleFactor: Convert.ToUInt32(scaleProp, CultureInfo.InvariantCulture),
+                    ContainerHandledFullScreen: adv.ContainerHandledFullScreen & 0xFFFF,
+                    KeyboardHookMode: client.SecuredSettings3.KeyboardHookMode,
+                    UseMultimon: nonScriptable5.UseMultimon,
+                    RemoteProgramMode: client.RemoteProgram3.RemoteProgramMode);
+            }
+            catch (Exception ex)
+            {
+                staException = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = $"Sandvisor.RailConfigTest.{sandbox.SandboxId}",
+        };
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+
+        bool exited = await Task.Run(() => staThread.Join(TimeSpan.FromSeconds(15)), TestContext.Current.CancellationToken);
+        Assert.True(exited, $"STA thread for '{sandbox.SandboxId}' did not complete within timeout.");
+        Assert.Null(staException);
+        Assert.NotNull(snapshot);
+        return snapshot;
     }
 
     private static async Task<GuestControlResponse> SendGuestTcpRequestAsync(

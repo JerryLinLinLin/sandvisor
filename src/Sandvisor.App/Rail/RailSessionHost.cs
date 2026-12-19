@@ -313,6 +313,90 @@ public sealed partial class RailSessionManager : IDisposable
         return Math.Clamp(percent, 100u, 500u);
     }
 
+    internal static void ConfigureClientSettings(
+        IMsRdpClient10 client,
+        RunningSandboxInfo sandbox,
+        DeviceRedirectionSettings redirection,
+        string password,
+        VirtualDesktopSize desktopSize,
+        uint scalePercent)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(sandbox);
+        ArgumentNullException.ThrowIfNull(redirection);
+        ArgumentNullException.ThrowIfNull(password);
+
+        bool isFullDesktopMode = sandbox.UseFullDesktopRdp;
+
+        client.Server = new BinaryString("127.0.0.1");
+        client.UserName = new BinaryString(string.IsNullOrWhiteSpace(sandbox.GuestUsername)
+            ? SandvisorConstants.DefaultGuestUsername
+            : sandbox.GuestUsername);
+        client.DesktopWidth = desktopSize.Width;
+        client.DesktopHeight = desktopSize.Height;
+
+        IMsRdpClientAdvancedSettings8 adv = client.AdvancedSettings9;
+        adv.RDPPort = sandbox.LocalRdpTunnelPort;
+        adv.EnableCredSspSupport = true;
+        adv.AuthenticationLevel = 0; // Local loopback-to-HvSocket tunnel; skip untrusted CA dialog
+        adv.SmartSizing = isFullDesktopMode;
+        adv.RedirectClipboard = redirection.Clipboard != ClipboardMode.Disabled;
+        adv.AudioRedirectionMode = redirection.RedirectAudioOutput ? 0u : 2u;
+        adv.AudioCaptureRedirectionMode = redirection.RedirectMicrophone;
+        adv.RedirectPrinters = redirection.RedirectPrinters;
+        adv.RedirectPorts = redirection.RedirectComPorts;
+        adv.RedirectDrives = false;
+        adv.RedirectSmartCards = false;
+        adv.RedirectDevices = false;
+        adv.RedirectPOSDevices = false;
+
+        // Do not set adv.DisableRdpdr = 1. In Windows 11 mstscax.dll, DisableRDPDR skips
+        // CRdpDeviceRedirectionConfig registration (leaving m_spRdpDrConfig null), which causes
+        // DynVCPluginLoader to abort with E_POINTER before loading RDPGFX and RemoteApp dynamic
+        // virtual channels, breaking RAIL seamless sessions. Keep granular per-device flags
+        // explicitly disabled above and below instead.
+        adv.Compress = 1;
+        adv.BitmapPeristence = 1;
+        adv.EnableAutoReconnect = false;
+        adv.MaxReconnectAttempts = 0;
+        adv.DisplayConnectionBar = false;
+        if (!isFullDesktopMode)
+        {
+            // Prevent mstscax from calling SetParent(UIMainClass, NULL) on multi-monitor UseMultimon start.
+            adv.ContainerHandledFullScreen = 1;
+        }
+
+        if (!isFullDesktopMode)
+        {
+            client.SecuredSettings3.KeyboardHookMode = 0;
+        }
+
+        if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpClientNonScriptable5? nonScriptable5) && nonScriptable5 is not null)
+        {
+            nonScriptable5.UseMultimon = !isFullDesktopMode;
+            nonScriptable5.DisableRemoteAppCapsCheck = true;
+            nonScriptable5.AllowPromptingForCredentials = false;
+            nonScriptable5.DisableConnectionBar = true;
+            nonScriptable5.RedirectDynamicDevices = false;
+            nonScriptable5.RedirectDynamicDrives = false;
+        }
+
+        if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpClientNonScriptable? nonScriptable) && nonScriptable is not null)
+        {
+            nonScriptable.ClearTextPassword = new BinaryString(password);
+        }
+
+        if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpExtendedSettings? extended) && extended is not null)
+        {
+            extended.SetProperty(new BinaryString("DesktopScaleFactor"), scalePercent);
+            extended.SetProperty(new BinaryString("EnableHardwareMode"), true);
+            extended.SetProperty(new BinaryString("EnableLocationRedirection"), false);
+        }
+
+        ITSRemoteProgram3 remoteProgram = client.RemoteProgram3;
+        remoteProgram.RemoteProgramMode = !isFullDesktopMode;
+    }
+
     private static string QuoteWindowsArgument(string value)
     {
         var sb = new StringBuilder(value.Length + 4);
@@ -625,7 +709,7 @@ public sealed partial class RailSessionManager : IDisposable
 
                 VirtualDesktopSize desktopSize = QueryVirtualDesktopSize();
                 uint scalePercent = QueryDesktopScaleFactorPercent();
-                ConfigureClientSettings(_client, desktopSize, scalePercent);
+                ConfigureClientSettings(_client, _sandbox, _redirection, _password, desktopSize, scalePercent);
                 SubscribeToClientEvents(_client, subscribeLoginCompleted: true);
 
                 _diagnosticLogger?.Info(
@@ -660,7 +744,7 @@ public sealed partial class RailSessionManager : IDisposable
                 uint scalePercent = QueryDesktopScaleFactorPercent();
 
                 _client = _rdpView.GetClient<IMsRdpClient10>();
-                ConfigureClientSettings(_client, desktopSize, scalePercent);
+                ConfigureClientSettings(_client, _sandbox, _redirection, _password, desktopSize, scalePercent);
                 SubscribeToClientEvents(_client, subscribeLoginCompleted: false);
 
                 _diagnosticLogger?.Info(
@@ -680,81 +764,6 @@ public sealed partial class RailSessionManager : IDisposable
                 _loginCompletedTcs.TrySetException(ex);
                 _onError(ex.Message);
             }
-        }
-
-        private void ConfigureClientSettings(
-            IMsRdpClient10 client,
-            VirtualDesktopSize desktopSize,
-            uint scalePercent)
-        {
-            client.Server = new BinaryString("127.0.0.1");
-            client.UserName = new BinaryString(string.IsNullOrWhiteSpace(_sandbox.GuestUsername)
-                ? SandvisorConstants.DefaultGuestUsername
-                : _sandbox.GuestUsername);
-            client.DesktopWidth = desktopSize.Width;
-            client.DesktopHeight = desktopSize.Height;
-
-            IMsRdpClientAdvancedSettings8 adv = client.AdvancedSettings9;
-            adv.RDPPort = _sandbox.LocalRdpTunnelPort;
-            adv.EnableCredSspSupport = true;
-            adv.AuthenticationLevel = 0; // Local loopback-to-HvSocket tunnel; skip untrusted CA dialog
-            adv.SmartSizing = IsFullDesktopMode;
-            adv.RedirectClipboard = _redirection.Clipboard != ClipboardMode.Disabled;
-            adv.AudioRedirectionMode = _redirection.RedirectAudioOutput ? 0u : 2u;
-            adv.AudioCaptureRedirectionMode = _redirection.RedirectMicrophone;
-            adv.RedirectPrinters = _redirection.RedirectPrinters;
-            adv.RedirectPorts = _redirection.RedirectComPorts;
-            adv.RedirectDrives = false;
-            adv.RedirectSmartCards = false;
-            adv.RedirectDevices = false;
-            adv.RedirectPOSDevices = false;
-            if (_redirection.Clipboard == ClipboardMode.Disabled
-                && !_redirection.RedirectPrinters
-                && !_redirection.RedirectComPorts)
-            {
-                adv.DisableRdpdr = 1;
-            }
-
-            adv.Compress = 1;
-            adv.BitmapPeristence = 1;
-            adv.EnableAutoReconnect = false;
-            adv.MaxReconnectAttempts = 0;
-            adv.DisplayConnectionBar = false;
-            if (!IsFullDesktopMode)
-            {
-                // Prevent mstscax from calling SetParent(UIMainClass, NULL) on multi-monitor UseMultimon start.
-                adv.ContainerHandledFullScreen = 1;
-            }
-
-            if (!IsFullDesktopMode)
-            {
-                client.SecuredSettings3.KeyboardHookMode = 0;
-            }
-
-            if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpClientNonScriptable5? nonScriptable5) && nonScriptable5 is not null)
-            {
-                nonScriptable5.UseMultimon = !IsFullDesktopMode;
-                nonScriptable5.DisableRemoteAppCapsCheck = true;
-                nonScriptable5.AllowPromptingForCredentials = false;
-                nonScriptable5.DisableConnectionBar = true;
-                nonScriptable5.RedirectDynamicDevices = false;
-                nonScriptable5.RedirectDynamicDrives = false;
-            }
-
-            if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpClientNonScriptable? nonScriptable) && nonScriptable is not null)
-            {
-                nonScriptable.ClearTextPassword = new BinaryString(_password);
-            }
-
-            if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpExtendedSettings? extended) && extended is not null)
-            {
-                extended.SetProperty(new BinaryString("DesktopScaleFactor"), scalePercent);
-                extended.SetProperty(new BinaryString("EnableHardwareMode"), true);
-                extended.SetProperty(new BinaryString("EnableLocationRedirection"), false);
-            }
-
-            ITSRemoteProgram3 remoteProgram = client.RemoteProgram3;
-            remoteProgram.RemoteProgramMode = !IsFullDesktopMode;
         }
 
         private void SubscribeToClientEvents(IMsRdpClient10 client, bool subscribeLoginCompleted)
