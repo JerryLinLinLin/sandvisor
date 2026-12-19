@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
@@ -31,6 +32,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
     private const int ActivationBatchDelayMs = 180;
     private static readonly TimeSpan s_backgroundWatchdogInterval = TimeSpan.FromSeconds(12);
+    private static readonly TimeSpan s_flyoutRefreshInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_uiGracefulShutdownTimeout = TimeSpan.FromSeconds(2);
 
     private sealed class PendingBackgroundBatch(LifecycleMode lifecycle)
@@ -53,12 +55,17 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private readonly TrayHostBridgeServer _bridgeServer;
     private readonly Win32TrayIcon _trayIcon;
     private readonly Win32TrayPopupMenu _popupMenu;
+    private readonly Win32TrayStatusFlyout _statusFlyout;
     private readonly WinRtToastNotificationService _toastNotifications;
     private readonly UpdateCoordinator _updateCoordinator;
     private readonly Timer _watchdogTimer;
+    private readonly Timer _flyoutRefreshTimer;
     private readonly Lock _uiProcessLock = new();
     private readonly Lock _batchLock = new();
     private readonly Lock _watchdogLock = new();
+    private readonly Lock _flyoutRefreshTimerLock = new();
+    private readonly Lock _flyoutStateLock = new();
+    private readonly ConcurrentDictionary<string, TraySandboxBusyKind> _flyoutBusyBySandboxId = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<(IReadOnlyList<string> Args, string? OpenSandboxId)> _pendingUiActivations = new();
     private readonly HashSet<string> _notifiedUnresponsiveSandboxIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _shutdownCts = new();
@@ -67,12 +74,19 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private bool _uiProcessClosing;
     private TrayUiWindowState? _savedWindowState;
     private PendingBackgroundBatch? _pendingBackgroundBatch;
+    private SandvisorStateDocument? _lastKnownState;
+    private IReadOnlyList<RunningSandboxInfo> _lastKnownRunningSandboxes = [];
+    private WarmStandbyStatus? _lastKnownStandbyStatus;
+    private bool _lastKnownServiceConnected = true;
     private int _activeBackgroundLaunches;
     private int _lastKnownRunningCount;
     private int _gracePeriodSeconds = 30;
     private volatile string _currentUiTheme = "system";
     private bool _watchdogArmed;
+    private bool _flyoutRefreshTimerDisposed;
     private int _watchdogPollInFlight;
+    private int _flyoutRefreshInFlight;
+    private int _trayQuickLaunchInFlight;
     private bool _exiting;
     private bool _disposed;
 
@@ -98,7 +112,9 @@ internal sealed partial class TrayDaemonHost : IDisposable
         _railController.SessionDisconnected += OnRailSessionDisconnected;
 
         _trayIcon = new Win32TrayIcon("Sandvisor", iconStreamFactory: null);
-        _trayIcon.LeftClicked += OnTrayLeftClicked;
+        _trayIcon.Hovered += OnTrayHovered;
+        _trayIcon.LeftClickedWithAnchor += OnTrayLeftClickedWithAnchor;
+        _trayIcon.LeftDoubleClicked += OnTrayLeftDoubleClicked;
         _trayIcon.RightClicked += OnTrayRightClicked;
         _trayIcon.SessionEnding += OnSessionEnding;
         _trayIcon.SystemResumed += OnSystemResumed;
@@ -114,6 +130,16 @@ internal sealed partial class TrayDaemonHost : IDisposable
         _popupMenu.OpenRequested += OnMenuOpenRequested;
         _popupMenu.ExitRequested += OnMenuExitRequested;
 
+        _statusFlyout = new Win32TrayStatusFlyout();
+        _statusFlyout.VisibilityChanged += OnFlyoutVisibilityChanged;
+        _statusFlyout.UpdateRequested += OnMenuUpdateRequested;
+        _statusFlyout.OpenAppRequested += OnMenuOpenRequested;
+        _statusFlyout.QuickLaunchRequested += OnFlyoutQuickLaunchRequested;
+        _statusFlyout.ExitRequested += OnMenuExitRequested;
+        _statusFlyout.SandboxActionRequested += OnFlyoutSandboxActionRequested;
+
+        _trayIcon.SetHoverSuppression(() => _popupMenu.IsVisible || _statusFlyout.IsVisible);
+
         _updateCoordinator = new UpdateCoordinator(
             currentVersion: ResolveCurrentAppVersion(),
             stagePackageAsync: StageUpdatePackageViaServiceAsync,
@@ -126,6 +152,12 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
         _watchdogTimer = new Timer(
             OnBackgroundWatchdogTick,
+            state: null,
+            dueTime: Timeout.InfiniteTimeSpan,
+            period: Timeout.InfiniteTimeSpan);
+
+        _flyoutRefreshTimer = new Timer(
+            OnFlyoutRefreshTick,
             state: null,
             dueTime: Timeout.InfiniteTimeSpan,
             period: Timeout.InfiniteTimeSpan);
@@ -249,6 +281,13 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
         _watchdogTimer.Dispose();
 
+        lock (_flyoutRefreshTimerLock)
+        {
+            _flyoutRefreshTimerDisposed = true;
+            _flyoutRefreshTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            _flyoutRefreshTimer.Dispose();
+        }
+
         lock (_batchLock)
         {
             if (_pendingBackgroundBatch is { Sealed: false } pending)
@@ -274,6 +313,14 @@ internal sealed partial class TrayDaemonHost : IDisposable
         _updateCoordinator.BackgroundUpdateNotifiable -= OnBackgroundUpdateNotifiable;
         _updateCoordinator.Dispose();
 
+        _statusFlyout.VisibilityChanged -= OnFlyoutVisibilityChanged;
+        _statusFlyout.UpdateRequested -= OnMenuUpdateRequested;
+        _statusFlyout.OpenAppRequested -= OnMenuOpenRequested;
+        _statusFlyout.QuickLaunchRequested -= OnFlyoutQuickLaunchRequested;
+        _statusFlyout.ExitRequested -= OnMenuExitRequested;
+        _statusFlyout.SandboxActionRequested -= OnFlyoutSandboxActionRequested;
+        _statusFlyout.Dispose();
+
         _popupMenu.UpdateRequested -= OnMenuUpdateRequested;
         _popupMenu.OpenRequested -= OnMenuOpenRequested;
         _popupMenu.ExitRequested -= OnMenuExitRequested;
@@ -281,7 +328,10 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
         _toastNotifications.Dispose();
 
-        _trayIcon.LeftClicked -= OnTrayLeftClicked;
+        _trayIcon.SetHoverSuppression(null);
+        _trayIcon.Hovered -= OnTrayHovered;
+        _trayIcon.LeftClickedWithAnchor -= OnTrayLeftClickedWithAnchor;
+        _trayIcon.LeftDoubleClicked -= OnTrayLeftDoubleClicked;
         _trayIcon.RightClicked -= OnTrayRightClicked;
         _trayIcon.SessionEnding -= OnSessionEnding;
         _trayIcon.SystemResumed -= OnSystemResumed;
@@ -321,6 +371,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
             if (!response.Success)
             {
+                UpdateCachedServiceSnapshot(connected: false, state: null, running: null, standby: null);
                 return;
             }
 
@@ -333,10 +384,16 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     settings.ProcessExitGracePeriodSeconds);
             }
 
+            UpdateCachedServiceSnapshot(
+                connected: true,
+                state: response.State,
+                running: response.RunningSandboxes,
+                standby: response.StandbyStatus);
+
             int runningCount = response.RunningSandboxes?.Count ?? 0;
             Volatile.Write(ref _lastKnownRunningCount, runningCount);
             UpdateBackgroundWatchdogSchedule();
-            if (runningCount == 0 && !_bridgeServer.IsUiConnected)
+            if (runningCount == 0 && !_bridgeServer.IsUiConnected && !_statusFlyout.IsVisible)
             {
                 _backend.CloseIdleConnections();
             }
@@ -352,15 +409,24 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
     private void ApplyPreferences(string? uiTheme, string? uiLanguage, bool? debugLogging, int? gracePeriodSeconds)
     {
+        bool visualsChanged = false;
         if (!string.IsNullOrWhiteSpace(uiLanguage))
         {
             SandvisorLocalizer.SetLanguage(uiLanguage);
+            visualsChanged = true;
         }
 
         if (!string.IsNullOrWhiteSpace(uiTheme))
         {
             _currentUiTheme = uiTheme.Trim().ToLowerInvariant();
             _popupMenu.SetThemePreference(_currentUiTheme);
+            _statusFlyout.SetThemePreference(_currentUiTheme);
+            visualsChanged = true;
+        }
+
+        if (visualsChanged && _statusFlyout.IsVisible)
+        {
+            PostFlyoutSnapshotRefresh();
         }
 
         if (debugLogging.HasValue)
@@ -440,15 +506,754 @@ internal sealed partial class TrayDaemonHost : IDisposable
         }
     }
 
-    private void OnTrayLeftClicked()
+    private void OnTrayHovered(int iconLeft, int iconTop, int iconRight, int iconBottom)
     {
+        if (_disposed || _exiting || _popupMenu.IsVisible || _statusFlyout.IsVisible)
+        {
+            return;
+        }
+
+        _statusFlyout.UpdateSnapshot(BuildFlyoutSnapshot());
+        _statusFlyout.ShowHover(iconLeft, iconTop, iconRight, iconBottom);
+        TriggerFlyoutStatusRefresh();
+    }
+
+    private void OnTrayLeftClickedWithAnchor(int iconLeft, int iconTop, int iconRight, int iconBottom)
+    {
+        if (_disposed || _exiting)
+        {
+            return;
+        }
+
         _popupMenu.HideMenu();
+
+        if (_statusFlyout.WasJustDismissedByTrayClick())
+        {
+            _trayIcon.SuppressHoverUntilCursorExitsIcon();
+            return;
+        }
+
+        if (_statusFlyout.IsPinned)
+        {
+            _statusFlyout.HideFlyout();
+            _trayIcon.SuppressHoverUntilCursorExitsIcon();
+            return;
+        }
+
+        if (_statusFlyout.IsHoverOpen)
+        {
+            _statusFlyout.PromoteToPinned();
+            TriggerFlyoutStatusRefresh();
+            return;
+        }
+
+        _statusFlyout.UpdateSnapshot(BuildFlyoutSnapshot());
+        _statusFlyout.ShowPinned(iconLeft, iconTop, iconRight, iconBottom);
+        TriggerFlyoutStatusRefresh();
+    }
+
+    private void OnTrayLeftDoubleClicked()
+    {
+        if (_disposed || _exiting)
+        {
+            return;
+        }
+
+        _popupMenu.HideMenu();
+        _statusFlyout.HideFlyout();
         OpenOrActivateUi([], openSandboxId: null);
     }
 
     private void OnTrayRightClicked(int screenX, int screenY)
     {
+        _statusFlyout.HideFlyout();
         _popupMenu.ShowAt(screenX, screenY);
+    }
+
+    private void OnFlyoutVisibilityChanged(bool isVisible)
+    {
+        if (_disposed || _exiting)
+        {
+            return;
+        }
+
+        lock (_flyoutRefreshTimerLock)
+        {
+            if (_disposed || _exiting || _flyoutRefreshTimerDisposed)
+            {
+                return;
+            }
+
+            if (isVisible)
+            {
+                _flyoutRefreshTimer.Change(s_flyoutRefreshInterval, s_flyoutRefreshInterval);
+            }
+            else
+            {
+                _flyoutRefreshTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            }
+        }
+
+        if (!isVisible && Volatile.Read(ref _lastKnownRunningCount) == 0 && !_bridgeServer.IsUiConnected)
+        {
+            _backend.CloseIdleConnections();
+        }
+    }
+
+    private void OnFlyoutRefreshTick(object? state)
+    {
+        if (_disposed || _exiting)
+        {
+            return;
+        }
+
+        if (!_statusFlyout.IsVisible)
+        {
+            lock (_flyoutRefreshTimerLock)
+            {
+                if (!_disposed && !_exiting && !_flyoutRefreshTimerDisposed && !_statusFlyout.IsVisible)
+                {
+                    _flyoutRefreshTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                }
+            }
+
+            return;
+        }
+
+        TriggerFlyoutStatusRefresh();
+    }
+
+    private void TriggerFlyoutStatusRefresh()
+    {
+        if (_disposed || _exiting)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _flyoutRefreshInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await RefreshFlyoutStatusCoreAsync(_shutdownCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                AppDiagnostics.Debug("TrayFlyout", $"Status refresh failed: {ex.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _flyoutRefreshInFlight, 0);
+            }
+        });
+    }
+
+    private async Task RefreshFlyoutStatusCoreAsync(CancellationToken cancellationToken)
+    {
+        IpcResponse response = await _backend.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success)
+        {
+            UpdateCachedServiceSnapshot(connected: false, state: null, running: null, standby: null);
+            PostFlyoutSnapshotRefresh();
+            return;
+        }
+
+        if (response.State?.Settings is { } settings)
+        {
+            ApplyPreferences(
+                settings.UiTheme,
+                settings.UiLanguage,
+                DiagnosticLogPaths.IsDebugLogLevel(settings.LogLevel),
+                settings.ProcessExitGracePeriodSeconds);
+        }
+
+        UpdateCachedServiceSnapshot(
+            connected: true,
+            state: response.State,
+            running: response.RunningSandboxes,
+            standby: response.StandbyStatus);
+
+        int runningCount = response.RunningSandboxes?.Count ?? 0;
+        Volatile.Write(ref _lastKnownRunningCount, runningCount);
+        UpdateBackgroundWatchdogSchedule();
+        PostFlyoutSnapshotRefresh();
+    }
+
+    private void UpdateCachedServiceSnapshot(
+        bool connected,
+        SandvisorStateDocument? state,
+        IReadOnlyList<RunningSandboxInfo>? running,
+        WarmStandbyStatus? standby)
+    {
+        lock (_flyoutStateLock)
+        {
+            _lastKnownServiceConnected = connected;
+            if (connected)
+            {
+                if (state is not null)
+                {
+                    _lastKnownState = state;
+                }
+
+                _lastKnownRunningSandboxes = running ?? [];
+                _lastKnownStandbyStatus = standby;
+            }
+            else
+            {
+                _lastKnownRunningSandboxes = [];
+                _lastKnownStandbyStatus = null;
+            }
+        }
+    }
+
+    private void PostFlyoutSnapshotRefresh()
+    {
+        if (_disposed || _exiting)
+        {
+            return;
+        }
+
+        TrayFlyoutSnapshot snapshot = BuildFlyoutSnapshot();
+        _ = _trayIcon.PostToTrayThread(() =>
+        {
+            if (!_disposed && !_exiting)
+            {
+                _statusFlyout.UpdateSnapshot(snapshot);
+            }
+        });
+    }
+
+    private TrayFlyoutSnapshot BuildFlyoutSnapshot()
+    {
+        bool connected;
+        SandvisorStateDocument? state;
+        IReadOnlyList<RunningSandboxInfo> running;
+        WarmStandbyStatus? standby;
+
+        lock (_flyoutStateLock)
+        {
+            connected = _lastKnownServiceConnected;
+            state = _lastKnownState;
+            running = _lastKnownRunningSandboxes;
+            standby = _lastKnownStandbyStatus;
+        }
+
+        Dictionary<string, int> trackedWindowCounts = _railController.GetTrackedWindowCountsSnapshot();
+        var items = new List<TrayFlyoutSandboxItem>(running.Count);
+        for (int i = 0; i < running.Count; i++)
+        {
+            RunningSandboxInfo info = running[i];
+            if (info.State is SandboxInstanceState.Maintenance or SandboxInstanceState.WarmStandby)
+            {
+                continue;
+            }
+
+            trackedWindowCounts.TryGetValue(info.SandboxId, out int trackedWindows);
+            int windowCount = Math.Max(info.ActiveWindowCount, trackedWindows);
+            _flyoutBusyBySandboxId.TryGetValue(info.SandboxId, out TraySandboxBusyKind localBusy);
+
+            items.Add(new TrayFlyoutSandboxItem(
+                SandboxId: info.SandboxId,
+                Name: info.Name,
+                LifecycleMode: info.LifecycleMode,
+                State: info.State,
+                NetworkMode: info.EffectiveNetwork?.Mode ?? info.NetworkMode,
+                ActiveWindowCount: windowCount,
+                CanSaveState: info.CanSaveState,
+                HasGpuPv: info.HasGpuPv,
+                HasPlan9Device: info.HasPlan9Device,
+                HasPendingHardwareRestart: info.HasPendingHardwareRestart,
+                AgentHealth: info.AgentHealth,
+                LocalBusyKind: localBusy));
+        }
+
+        TrayQuickLaunchStatus quickStatus = !connected
+            ? TrayQuickLaunchStatus.Offline
+            : standby is { Enabled: true, Ready: true }
+                ? TrayQuickLaunchStatus.Ready
+                : standby is { Enabled: true, IsPreparing: true }
+                    ? TrayQuickLaunchStatus.Preparing
+                    : TrayQuickLaunchStatus.StandingBy;
+
+        bool canQuickLaunchNew = connected
+            && state is not null
+            && GuestEnvironmentCompatibility.HasAnyCompatibleSealedTemplate(state);
+
+        UpdateStateSnapshot updateSnap = _updateCoordinator.CurrentSnapshot;
+        string? readyUpdateVersion = updateSnap.Phase == UpdatePhase.ReadyToRestart
+            ? updateSnap.TargetVersion
+            : null;
+
+        return new TrayFlyoutSnapshot(
+            IsServiceConnected: connected,
+            QuickLaunchStatus: quickStatus,
+            CanQuickLaunchNew: canQuickLaunchNew,
+            IsLaunchingNewSandbox: Volatile.Read(ref _trayQuickLaunchInFlight) != 0,
+            ReadyUpdateVersion: readyUpdateVersion,
+            RunningSandboxes: items);
+    }
+
+    private void OnFlyoutSandboxActionRequested(string sandboxId, TraySandboxActionKind action)
+    {
+        if (_disposed || _exiting || string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return;
+        }
+
+        if (action == TraySandboxActionKind.OpenDetail)
+        {
+            OpenOrActivateUi([], openSandboxId: sandboxId);
+            return;
+        }
+
+        _ = Task.Run(() => ExecuteFlyoutSandboxActionAsync(sandboxId, action, _shutdownCts.Token));
+    }
+
+    private async Task ExecuteFlyoutSandboxActionAsync(
+        string sandboxId,
+        TraySandboxActionKind action,
+        CancellationToken cancellationToken)
+    {
+        TraySandboxBusyKind busyKind = action switch
+        {
+            TraySandboxActionKind.OpenNewWindow => TraySandboxBusyKind.OpeningWindow,
+            TraySandboxActionKind.Hibernate => TraySandboxBusyKind.SavingState,
+            TraySandboxActionKind.Restart => TraySandboxBusyKind.Restarting,
+            TraySandboxActionKind.Stop => TraySandboxBusyKind.Stopping,
+            _ => TraySandboxBusyKind.None,
+        };
+
+        if (busyKind == TraySandboxBusyKind.None || !_flyoutBusyBySandboxId.TryAdd(sandboxId, busyKind))
+        {
+            return;
+        }
+
+        RunningSandboxInfo? cachedRunning = FindCachedRunningSandbox(sandboxId);
+        string sandboxName = cachedRunning?.Name ?? sandboxId;
+
+        PostFlyoutSnapshotRefresh();
+        try
+        {
+            switch (action)
+            {
+                case TraySandboxActionKind.OpenNewWindow:
+                    await ExecuteFlyoutOpenNewWindowAsync(sandboxId, sandboxName, cachedRunning, cancellationToken).ConfigureAwait(false);
+                    break;
+
+                case TraySandboxActionKind.Hibernate:
+                    await ExecuteFlyoutHibernateAsync(sandboxId, sandboxName, cancellationToken).ConfigureAwait(false);
+                    break;
+
+                case TraySandboxActionKind.Restart:
+                    await ExecuteFlyoutRestartAsync(sandboxId, sandboxName, cancellationToken).ConfigureAwait(false);
+                    break;
+
+                case TraySandboxActionKind.Stop:
+                    await ExecuteFlyoutStopAsync(sandboxId, sandboxName, cancellationToken).ConfigureAwait(false);
+                    break;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("TrayFlyout", $"Tray action '{action}' failed for sandbox '{sandboxId}'.", ex);
+            ShowTrayNotification(
+                AppStrings.Get("Notify.FailedTitle"),
+                ex.Message,
+                NativeNotificationSeverity.Error,
+                sandboxIdToOpen: sandboxId);
+        }
+        finally
+        {
+            _flyoutBusyBySandboxId.TryRemove(sandboxId, out _);
+            try
+            {
+                await RefreshFlyoutStatusCoreAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                AppDiagnostics.Debug("TrayFlyout", $"Post-action status refresh skipped: {ex.Message}");
+                PostFlyoutSnapshotRefresh();
+            }
+        }
+    }
+
+    private async Task ExecuteFlyoutOpenNewWindowAsync(
+        string sandboxId,
+        string sandboxName,
+        RunningSandboxInfo? cachedRunning,
+        CancellationToken cancellationToken)
+    {
+        LifecycleMode lifecycle = cachedRunning?.LifecycleMode ?? LifecycleMode.Persistent;
+        var launchReq = new LaunchSandboxRequest(
+            TargetPath: null,
+            Arguments: null,
+            LifecycleMode: lifecycle,
+            SandboxId: sandboxId,
+            TemplateId: cachedRunning?.TemplateId,
+            NetworkOverride: cachedRunning?.EffectiveNetwork?.Mode ?? cachedRunning?.NetworkMode);
+
+        IpcResponse response = await _backend.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.LaunchSandbox, Launch: launchReq),
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success || response.LaunchedSandbox is null)
+        {
+            ShowTrayNotification(
+                AppStrings.Get("Notify.FailedTitle"),
+                response.ErrorMessage ?? SandvisorLocalizer.Get("Common.Error"),
+                NativeNotificationSeverity.Error,
+                sandboxIdToOpen: sandboxId);
+            return;
+        }
+
+        RunningSandboxInfo launched = response.LaunchedSandbox;
+        if (launched.LocalRdpTunnelPort > 0)
+        {
+            DeviceRedirectionSettings redirection = ResolveRedirectionForSandbox(sandboxId);
+            GuestLaunchDescriptor? cmd = launched.LaunchCommand;
+            int graceSeconds = Volatile.Read(ref _gracePeriodSeconds);
+
+            await _railController.ConnectAndLaunchAsync(
+                launched,
+                redirection,
+                guestExecutablePath: cmd?.ExecutablePath,
+                guestFilePath: cmd?.FilePath,
+                guestWorkingDirectory: cmd?.WorkingDirectory,
+                arguments: cmd?.Arguments,
+                gracePeriodSeconds: graceSeconds,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            PushWorkerProcessIdsToUi();
+        }
+
+        if (!string.IsNullOrWhiteSpace(response.WarningMessage))
+        {
+            ShowTrayNotification(
+                AppStrings.Get("Network.VpnWarningTitle"),
+                response.WarningMessage,
+                NativeNotificationSeverity.Warning,
+                sandboxIdToOpen: sandboxId);
+        }
+
+        AppDiagnostics.Info("TrayFlyout", $"Opened new window in sandbox '{sandboxId}' ({sandboxName}).");
+    }
+
+    private async Task ExecuteFlyoutHibernateAsync(
+        string sandboxId,
+        string sandboxName,
+        CancellationToken cancellationToken)
+    {
+        await _railController.DisconnectSandboxAsync(sandboxId).ConfigureAwait(false);
+        PushWorkerProcessIdsToUi();
+
+        IpcResponse response = await _backend.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.SaveSandboxState, SandboxId: sandboxId),
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success)
+        {
+            ShowTrayNotification(
+                AppStrings.Get("Notify.FailedTitle"),
+                response.ErrorMessage ?? SandvisorLocalizer.Get("Common.Error"),
+                NativeNotificationSeverity.Error,
+                sandboxIdToOpen: sandboxId);
+            return;
+        }
+
+        if (!_statusFlyout.IsVisible)
+        {
+            ShowTrayNotification(
+                sandboxName,
+                AppStrings.Format("Sandboxes.HibernatedStatus", sandboxName),
+                NativeNotificationSeverity.Info,
+                sandboxIdToOpen: sandboxId);
+        }
+    }
+
+    private async Task ExecuteFlyoutRestartAsync(
+        string sandboxId,
+        string sandboxName,
+        CancellationToken cancellationToken)
+    {
+        await _railController.DisconnectSandboxAsync(sandboxId).ConfigureAwait(false);
+        PushWorkerProcessIdsToUi();
+
+        IpcResponse response = await _backend.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.RestartSandbox, SandboxId: sandboxId),
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success)
+        {
+            ShowTrayNotification(
+                AppStrings.Get("Notify.FailedTitle"),
+                response.ErrorMessage ?? SandvisorLocalizer.Get("Common.Error"),
+                NativeNotificationSeverity.Error,
+                sandboxIdToOpen: sandboxId);
+            return;
+        }
+
+        if (response.LaunchedSandbox is { LocalRdpTunnelPort: > 0 } restarted)
+        {
+            DeviceRedirectionSettings redirection = ResolveRedirectionForSandbox(sandboxId);
+            GuestLaunchDescriptor? cmd = restarted.LaunchCommand;
+            int graceSeconds = Volatile.Read(ref _gracePeriodSeconds);
+
+            await _railController.ConnectAndLaunchAsync(
+                restarted,
+                redirection,
+                guestExecutablePath: cmd?.ExecutablePath,
+                guestFilePath: cmd?.FilePath,
+                guestWorkingDirectory: cmd?.WorkingDirectory,
+                arguments: cmd?.Arguments,
+                gracePeriodSeconds: graceSeconds,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            PushWorkerProcessIdsToUi();
+        }
+
+        if (!string.IsNullOrWhiteSpace(response.WarningMessage))
+        {
+            ShowTrayNotification(
+                AppStrings.Get("Network.VpnWarningTitle"),
+                response.WarningMessage,
+                NativeNotificationSeverity.Warning,
+                sandboxIdToOpen: sandboxId);
+        }
+        else if (!_statusFlyout.IsVisible)
+        {
+            ShowTrayNotification(
+                sandboxName,
+                AppStrings.Format("Sandboxes.RestartedStatus", sandboxName),
+                NativeNotificationSeverity.Info,
+                sandboxIdToOpen: sandboxId);
+        }
+    }
+
+    private async Task ExecuteFlyoutStopAsync(
+        string sandboxId,
+        string sandboxName,
+        CancellationToken cancellationToken)
+    {
+        await _railController.DisconnectSandboxAsync(sandboxId).ConfigureAwait(false);
+        PushWorkerProcessIdsToUi();
+
+        IpcResponse response = await _backend.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.StopSandbox, SandboxId: sandboxId),
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success)
+        {
+            ShowTrayNotification(
+                AppStrings.Get("Notify.FailedTitle"),
+                response.ErrorMessage ?? SandvisorLocalizer.Get("Common.Error"),
+                NativeNotificationSeverity.Error,
+                sandboxIdToOpen: sandboxId);
+            return;
+        }
+
+        if (!_statusFlyout.IsVisible)
+        {
+            ShowTrayNotification(
+                sandboxName,
+                AppStrings.Format("Sandboxes.StoppedStatus", sandboxName),
+                NativeNotificationSeverity.Info);
+        }
+    }
+
+    private void OnFlyoutQuickLaunchRequested()
+    {
+        if (_disposed || _exiting)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _trayQuickLaunchInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
+        PostFlyoutSnapshotRefresh();
+        _ = Task.Run(() => ExecuteFlyoutQuickLaunchAsync(_shutdownCts.Token));
+    }
+
+    private async Task ExecuteFlyoutQuickLaunchAsync(CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref _activeBackgroundLaunches);
+        UpdateBackgroundWatchdogSchedule();
+        try
+        {
+            IpcResponse statusResp = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+                cancellationToken).ConfigureAwait(false);
+
+            if (!statusResp.Success || statusResp.State is not SandvisorStateDocument state)
+            {
+                ShowTrayNotification(
+                    AppStrings.Get("Notify.FailedTitle"),
+                    statusResp.ErrorMessage ?? AppStrings.Get("Service.OfflineOperationBlocked"),
+                    NativeNotificationSeverity.Error);
+                return;
+            }
+
+            UpdateCachedServiceSnapshot(
+                connected: true,
+                state: state,
+                running: statusResp.RunningSandboxes,
+                standby: statusResp.StandbyStatus);
+
+            if ((state.BaseImages.Count == 0 && !state.Settings.OnboardingCompleted)
+                || !GuestEnvironmentCompatibility.HasAnyCompatibleSealedTemplate(state))
+            {
+                _ = _trayIcon.PostToTrayThread(_statusFlyout.HideFlyout);
+                OpenOrActivateUi([], openSandboxId: null);
+                return;
+            }
+
+            IReadOnlyList<SoftwareTemplateRecord> compatibleTemplates =
+                GuestEnvironmentCompatibility.GetCompatibleSealedTemplates(state);
+            string? templateId = ResolveDefaultTemplateId(state.Settings.DefaultTemplateId, compatibleTemplates);
+            NetworkIsolationMode networkMode = state.Settings.DefaultNetworkMode;
+            NetworkProfileConfig? customNet = networkMode is NetworkIsolationMode.StandardNat
+                or NetworkIsolationMode.Transparent
+                or NetworkIsolationMode.VpnTunnel
+                ? (state.Settings.DefaultCustomNetworkProfile is { } saved && saved.Mode == networkMode
+                    ? saved
+                    : new NetworkProfileConfig(networkMode))
+                : null;
+
+            var launchRequest = new LaunchSandboxRequest(
+                TargetPath: null,
+                Arguments: null,
+                LifecycleMode: LifecycleMode.Ephemeral,
+                SandboxId: null,
+                TemplateId: templateId,
+                NetworkOverride: networkMode,
+                ForceHostInstalledRun: false,
+                CustomNetworkProfile: customNet);
+
+            IpcResponse launchResp = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.LaunchSandbox, Launch: launchRequest),
+                cancellationToken).ConfigureAwait(false);
+
+            if (!launchResp.Success || launchResp.LaunchedSandbox is null)
+            {
+                ShowTrayNotification(
+                    AppStrings.Get("Notify.FailedTitle"),
+                    launchResp.ErrorMessage ?? SandvisorLocalizer.Get("Common.Error"),
+                    NativeNotificationSeverity.Error);
+                return;
+            }
+
+            RunningSandboxInfo launched = launchResp.LaunchedSandbox;
+            Volatile.Write(ref _lastKnownRunningCount, Math.Max(1, Volatile.Read(ref _lastKnownRunningCount)));
+
+            if (launched.LocalRdpTunnelPort > 0)
+            {
+                var redirection = new DeviceRedirectionSettings(Clipboard: state.Settings.DefaultClipboardMode);
+                GuestLaunchDescriptor? cmd = launched.LaunchCommand;
+                int graceSeconds = Math.Clamp(state.Settings.ProcessExitGracePeriodSeconds, 10, 300);
+
+                await _railController.ConnectAndLaunchAsync(
+                    launched,
+                    redirection,
+                    guestExecutablePath: cmd?.ExecutablePath,
+                    guestFilePath: cmd?.FilePath,
+                    guestWorkingDirectory: cmd?.WorkingDirectory,
+                    arguments: cmd?.Arguments,
+                    gracePeriodSeconds: graceSeconds,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                PushWorkerProcessIdsToUi();
+            }
+
+            if (!string.IsNullOrWhiteSpace(launchResp.WarningMessage))
+            {
+                ShowTrayNotification(
+                    AppStrings.Get("Network.VpnWarningTitle"),
+                    launchResp.WarningMessage,
+                    NativeNotificationSeverity.Warning,
+                    sandboxIdToOpen: launched.SandboxId);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("TrayFlyout", "Quick launch from tray flyout failed.", ex);
+            ShowTrayNotification(
+                AppStrings.Get("Notify.FailedTitle"),
+                ex.Message,
+                NativeNotificationSeverity.Error);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _trayQuickLaunchInFlight, 0);
+            Interlocked.Decrement(ref _activeBackgroundLaunches);
+            UpdateBackgroundWatchdogSchedule();
+            try
+            {
+                await RefreshFlyoutStatusCoreAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                AppDiagnostics.Debug("TrayFlyout", $"Post-quick-launch refresh skipped: {ex.Message}");
+                PostFlyoutSnapshotRefresh();
+            }
+        }
+    }
+
+    private RunningSandboxInfo? FindCachedRunningSandbox(string sandboxId)
+    {
+        lock (_flyoutStateLock)
+        {
+            for (int i = 0; i < _lastKnownRunningSandboxes.Count; i++)
+            {
+                if (string.Equals(_lastKnownRunningSandboxes[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return _lastKnownRunningSandboxes[i];
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private DeviceRedirectionSettings ResolveRedirectionForSandbox(string sandboxId)
+    {
+        lock (_flyoutStateLock)
+        {
+            if (_lastKnownState is { } state)
+            {
+                for (int i = 0; i < state.Sandboxes.Count; i++)
+                {
+                    if (string.Equals(state.Sandboxes[i].Id, sandboxId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return state.Sandboxes[i].Redirection ?? new DeviceRedirectionSettings();
+                    }
+                }
+
+                return new DeviceRedirectionSettings(Clipboard: state.Settings.DefaultClipboardMode);
+            }
+        }
+
+        return new DeviceRedirectionSettings();
     }
 
     private void OnToastNotificationActivated(string? sandboxId)
@@ -577,6 +1382,10 @@ internal sealed partial class TrayDaemonHost : IDisposable
     {
         string? readyVer = snapshot.Phase == UpdatePhase.ReadyToRestart ? snapshot.TargetVersion : null;
         _popupMenu.SetReadyUpdateVersion(readyVer);
+        if (_statusFlyout.IsVisible)
+        {
+            PostFlyoutSnapshotRefresh();
+        }
     }
 
     private void OnBackgroundUpdateNotifiable(UpdateStateSnapshot snapshot)
@@ -1232,6 +2041,11 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     WindowCount: count),
                 _shutdownCts.Token);
         }
+
+        if (_statusFlyout.IsVisible)
+        {
+            PostFlyoutSnapshotRefresh();
+        }
     }
 
     private void OnRailSessionError(string sandboxId, string message)
@@ -1758,8 +2572,15 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
                 if (!response.Success)
                 {
+                    UpdateCachedServiceSnapshot(connected: false, state: null, running: null, standby: null);
                     return;
                 }
+
+                UpdateCachedServiceSnapshot(
+                    connected: true,
+                    state: response.State,
+                    running: response.RunningSandboxes,
+                    standby: response.StandbyStatus);
 
                 IReadOnlyList<RunningSandboxInfo> running = response.RunningSandboxes ?? [];
                 Volatile.Write(ref _lastKnownRunningCount, running.Count);
