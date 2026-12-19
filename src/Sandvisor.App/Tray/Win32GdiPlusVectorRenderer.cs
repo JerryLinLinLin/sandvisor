@@ -18,16 +18,15 @@ internal enum TrayVectorIcon
     Network,
     ExternalLink,
     Plus,
-    Box,
     CircleArrowUp,
     ChevronRight,
 }
 
 /// <summary>
 /// Zero-Avalonia, Native AOT-safe GDI+ Flat C API vector renderer for the Win32 system tray flyout.
-/// Renders the locked Sandvisor <c>BrandLogo</c> Split Cube, antialiased 1.65px Lucide outline icons
-/// (sharing identical SVG path geometry with <c>Sandvisor.UI.Controls.SvgIcon</c>), crisp rounded rectangles,
-/// status dots, and rotating Arc spinners with zero GPU memory or COM dependencies.
+/// Renders antialiased 1.65px Lucide outline icons (sharing identical SVG path geometry with
+/// <c>Sandvisor.UI.Controls.SvgIcon</c>), crisp rounded rectangles, status dots, and rotating Arc spinners
+/// with zero GPU memory or COM dependencies.
 /// </summary>
 internal static partial class Win32GdiPlusVectorRenderer
 {
@@ -42,32 +41,6 @@ internal static partial class Win32GdiPlusVectorRenderer
     private static readonly Lock s_initLock = new();
     private static bool s_initialized;
     private static nuint s_gdiPlusToken;
-
-    private static readonly PointF[] s_brandTopFacet =
-    [
-        new(24f, 10f),
-        new(36.5f, 17.2f),
-        new(36.5f, 23f),
-        new(24f, 30.2f),
-        new(11.5f, 23f),
-        new(11.5f, 17.2f),
-    ];
-
-    private static readonly PointF[] s_brandLeftFacet =
-    [
-        new(11.5f, 27.2f),
-        new(22.2f, 33.4f),
-        new(22.2f, 38.2f),
-        new(11.5f, 32f),
-    ];
-
-    private static readonly PointF[] s_brandRightFacet =
-    [
-        new(36.5f, 27.2f),
-        new(25.8f, 33.4f),
-        new(25.8f, 38.2f),
-        new(36.5f, 32f),
-    ];
 
     public static uint MakeArgb(byte a, byte r, byte g, byte b) =>
         ((uint)a << 24) | ((uint)r << 16) | ((uint)g << 8) | b;
@@ -297,65 +270,6 @@ internal static partial class Win32GdiPlusVectorRenderer
         }
     }
 
-    public static void DrawBrandLogo(nint graphics, float x, float y, float size, uint accentArgb)
-    {
-        if (graphics == nint.Zero || size <= 0f)
-        {
-            return;
-        }
-
-        if (GdipSaveGraphics(graphics, out uint state) != 0)
-        {
-            return;
-        }
-
-        nint topBrush = nint.Zero;
-        nint leftBrush = nint.Zero;
-        nint rightBrush = nint.Zero;
-        try
-        {
-            float scale = size / 48f;
-            _ = GdipTranslateWorldTransform(graphics, x, y, MatrixOrderPrepend);
-            _ = GdipScaleWorldTransform(graphics, scale, scale, MatrixOrderPrepend);
-
-            FillRoundedRect(graphics, 0f, 0f, 48f, 48f, 12f, accentArgb);
-
-            if (GdipCreateSolidFill(MakeArgb(255, 255, 255, 255), out topBrush) == 0 && topBrush != nint.Zero)
-            {
-                _ = GdipFillPolygon(graphics, topBrush, in s_brandTopFacet[0], s_brandTopFacet.Length, FillModeAlternate);
-            }
-
-            if (GdipCreateSolidFill(MakeArgb(184, 255, 255, 255), out leftBrush) == 0 && leftBrush != nint.Zero)
-            {
-                _ = GdipFillPolygon(graphics, leftBrush, in s_brandLeftFacet[0], s_brandLeftFacet.Length, FillModeAlternate);
-            }
-
-            if (GdipCreateSolidFill(MakeArgb(122, 255, 255, 255), out rightBrush) == 0 && rightBrush != nint.Zero)
-            {
-                _ = GdipFillPolygon(graphics, rightBrush, in s_brandRightFacet[0], s_brandRightFacet.Length, FillModeAlternate);
-            }
-        }
-        finally
-        {
-            if (rightBrush != nint.Zero)
-            {
-                _ = GdipDeleteBrush(rightBrush);
-            }
-
-            if (leftBrush != nint.Zero)
-            {
-                _ = GdipDeleteBrush(leftBrush);
-            }
-
-            if (topBrush != nint.Zero)
-            {
-                _ = GdipDeleteBrush(topBrush);
-            }
-
-            _ = GdipRestoreGraphics(graphics, state);
-        }
-    }
-
     public static void DrawIcon(
         nint graphics,
         TrayVectorIcon icon,
@@ -575,15 +489,6 @@ internal static partial class Win32GdiPlusVectorRenderer
 
             TrayVectorIcon.Plus => new(
                 ["M12 5V19", "M5 12H19"],
-                [],
-                []),
-
-            TrayVectorIcon.Box => new(
-                [
-                    "M21 8A2 2 0 0 0 20 6.27L13 2.27A2 2 0 0 0 11 2.27L4 6.27A2 2 0 0 0 3 8V16A2 2 0 0 0 4 17.73L11 21.73A2 2 0 0 0 13 21.73L20 17.73A2 2 0 0 0 21 16Z",
-                    "M3.3 7L12 12L20.7 7",
-                    "M12 22V12",
-                ],
                 [],
                 []),
 
@@ -1020,19 +925,6 @@ internal static partial class Win32GdiPlusVectorRenderer
     private readonly record struct IconSpec(string[] Paths, CircleSpec[] Circles, RoundedRectSpec[] Rects);
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct PointF
-    {
-        public float X;
-        public float Y;
-
-        public PointF(float x, float y)
-        {
-            X = x;
-            Y = y;
-        }
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
     private struct GdiplusStartupInput
     {
         public uint GdiplusVersion;
@@ -1176,13 +1068,4 @@ internal static partial class Win32GdiPlusVectorRenderer
         float height,
         float startAngle,
         float sweepAngle);
-
-    [LibraryImport("gdiplus.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int GdipFillPolygon(
-        nint graphics,
-        nint brush,
-        in PointF points,
-        int count,
-        int fillMode);
 }

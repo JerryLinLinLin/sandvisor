@@ -809,14 +809,8 @@
   "Settings.AboutRepoTooltip": "GitHub repository (JerryLinLinLin/sandvisor)",
   "Home.PrefBehaviorMonitoring": "Monitoring",
   "Home.PrefGpu": "GPU",
-  "Tray.RunningCountFormat": "{0} running",
-  "Tray.QuickLaunchReady": "Quick launch ready",
-  "Tray.QuickLaunchPreparing": "Preparing quick launch…",
   "Tray.IdleTitle": "No running sandboxes",
-  "Tray.IdleReadySubtitle": "Background quick launch is ready",
-  "Tray.IdleConnectedSubtitle": "Background service is connected",
   "Tray.OfflineHint": "Start the Sandvisor service to run sandboxes",
-  "Tray.QuickLaunchButton": "New temporary sandbox",
   "Tray.QuickLaunchTooltip": "Launch a new temporary sandbox",
   "Tray.OpenNewWindowTooltip": "Open new window",
   "Tray.RestartSandboxTooltip": "Restart sandbox",
@@ -826,6 +820,5 @@
   "Tray.NetworkTooltipFormat": "Network: {0}",
   "Tray.StatusRestarting": "Restarting…",
   "Tray.StatusOpeningWindow": "Opening window…",
-  "Tray.StatusLaunchingNew": "Launching…",
   "Tray.RunningStatusTooltip": "Running"
 }
