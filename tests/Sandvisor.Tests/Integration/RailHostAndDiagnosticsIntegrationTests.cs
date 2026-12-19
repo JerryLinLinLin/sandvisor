@@ -9,10 +9,13 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using MSTSCLib;
+using Sandvisor.App.Localization;
 using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
+using Sandvisor.App.Tray;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
+using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
@@ -792,6 +795,318 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.True(File.Exists(dev2NoDashFile));
     }
 
+    [Fact]
+    public async Task Win32TrayStatusFlyoutRendersSchemeAStatesAndManagesNativeLifecycle()
+    {
+        Assert.True(Win32GdiPlusVectorRenderer.VerifyAllIconsCompile());
+
+        string previousLanguage = SandvisorLocalizer.ConfiguredLanguage;
+        try
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+
+            var activeSnapshot = new TrayFlyoutSnapshot(
+                IsServiceConnected: true,
+                QuickLaunchStatus: TrayQuickLaunchStatus.Ready,
+                CanQuickLaunchNew: true,
+                IsLaunchingNewSandbox: false,
+                ReadyUpdateVersion: null,
+                RunningSandboxes:
+                [
+                    new TrayFlyoutSandboxItem(
+                        SandboxId: "sb-office",
+                        Name: "日常办公环境",
+                        LifecycleMode: LifecycleMode.Persistent,
+                        State: SandboxInstanceState.Running,
+                        NetworkMode: NetworkIsolationMode.InternetOnly,
+                        ActiveWindowCount: 3,
+                        CanSaveState: true,
+                        HasGpuPv: false,
+                        HasPlan9Device: false,
+                        HasPendingHardwareRestart: false,
+                        AgentHealth: GuestAgentHealth.Healthy),
+                    new TrayFlyoutSandboxItem(
+                        SandboxId: "sb-sample",
+                        Name: "恶意样本分析",
+                        LifecycleMode: LifecycleMode.Ephemeral,
+                        State: SandboxInstanceState.Running,
+                        NetworkMode: NetworkIsolationMode.AirGapped,
+                        ActiveWindowCount: 2,
+                        CanSaveState: false,
+                        HasGpuPv: false,
+                        HasPlan9Device: false,
+                        HasPendingHardwareRestart: false,
+                        AgentHealth: GuestAgentHealth.Healthy),
+                    new TrayFlyoutSandboxItem(
+                        SandboxId: "sb-finance",
+                        Name: "财务客户端",
+                        LifecycleMode: LifecycleMode.Persistent,
+                        State: SandboxInstanceState.Running,
+                        NetworkMode: NetworkIsolationMode.VpnTunnel,
+                        ActiveWindowCount: 1,
+                        CanSaveState: false,
+                        HasGpuPv: true,
+                        HasPlan9Device: false,
+                        HasPendingHardwareRestart: false,
+                        AgentHealth: GuestAgentHealth.Unresponsive),
+                ]);
+
+            var updateBusySnapshot = new TrayFlyoutSnapshot(
+                IsServiceConnected: true,
+                QuickLaunchStatus: TrayQuickLaunchStatus.Ready,
+                CanQuickLaunchNew: true,
+                IsLaunchingNewSandbox: false,
+                ReadyUpdateVersion: "1.4.0",
+                RunningSandboxes:
+                [
+                    activeSnapshot.RunningSandboxes[0] with { LocalBusyKind = TraySandboxBusyKind.SavingState },
+                    activeSnapshot.RunningSandboxes[1],
+                ]);
+
+            var idleSnapshot = new TrayFlyoutSnapshot(
+                IsServiceConnected: true,
+                QuickLaunchStatus: TrayQuickLaunchStatus.Ready,
+                CanQuickLaunchNew: true,
+                IsLaunchingNewSandbox: false,
+                ReadyUpdateVersion: null,
+                RunningSandboxes: []);
+
+            var offlineSnapshot = new TrayFlyoutSnapshot(
+                IsServiceConnected: false,
+                QuickLaunchStatus: TrayQuickLaunchStatus.Offline,
+                CanQuickLaunchNew: false,
+                IsLaunchingNewSandbox: false,
+                ReadyUpdateVersion: null,
+                RunningSandboxes: []);
+
+            // 1. Default active state (no hover): calm metadata zones, zero inline action zones.
+            byte[] lightDefault = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                activeSnapshot,
+                isDarkMode: false,
+                dpi: 96,
+                simulatedHoverRowIndex: -1,
+                simulatedHoverActionOffset: -1,
+                out int defaultW,
+                out int defaultH,
+                out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> defaultZones);
+            Assert.Equal(320, defaultW);
+            Assert.True(defaultH > 180);
+            Assert.Equal(defaultW * defaultH * 4, lightDefault.Length);
+            Assert.DoesNotContain(defaultZones, static z => z.Kind == "SandboxAction");
+            Assert.Contains(defaultZones, static z => z.Kind == "MetaBadge" && z.SandboxId == "sb-office");
+
+            // Verify Light vs Dark theme canvas polarity (center background pixel).
+            byte[] darkDefault = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                activeSnapshot,
+                isDarkMode: true,
+                dpi: 96,
+                simulatedHoverRowIndex: -1,
+                simulatedHoverActionOffset: -1,
+                out int darkW,
+                out int darkH,
+                out _);
+            Assert.Equal(defaultW, darkW);
+            Assert.Equal(defaultH, darkH);
+            int sampleOffset = ((defaultW * 6) + 160) * 4;
+            Assert.True(lightDefault[sampleOffset + 2] > 240, "Light theme background should be white.");
+            Assert.True(darkDefault[sampleOffset + 2] < 60, "Dark theme background should be graphite.");
+
+            // 2. Hovered persistent row: exposes 4 enabled actions [OpenNewWindow, Hibernate, Restart, Stop].
+            byte[] lightHoverPersistent = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                activeSnapshot,
+                isDarkMode: false,
+                dpi: 96,
+                simulatedHoverRowIndex: 0,
+                simulatedHoverActionOffset: 1,
+                out int hpW,
+                out int hpH,
+                out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> persistentHoverZones);
+            List<Win32TrayStatusFlyout.HitZoneSnapshot> persistentActions = persistentHoverZones
+                .Where(static z => z.Kind == "SandboxAction" && z.SandboxId == "sb-office")
+                .ToList();
+            Assert.Equal(4, persistentActions.Count);
+            Assert.Equal(
+                [TraySandboxActionKind.OpenNewWindow, TraySandboxActionKind.Hibernate, TraySandboxActionKind.Restart, TraySandboxActionKind.Stop],
+                persistentActions.Select(static z => z.ActionKind).ToArray());
+            Assert.All(persistentActions, static a =>
+            {
+                Assert.True(a.Enabled);
+                Assert.False(string.IsNullOrWhiteSpace(a.Tooltip));
+            });
+
+            // 3. Hovered ephemeral row: exposes strictly 2 actions [OpenNewWindow, Stop] (no Pause/Restart).
+            byte[] lightHoverEphemeral = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                activeSnapshot,
+                isDarkMode: false,
+                dpi: 96,
+                simulatedHoverRowIndex: 1,
+                simulatedHoverActionOffset: 1,
+                out int heW,
+                out int heH,
+                out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> ephemeralHoverZones);
+            List<Win32TrayStatusFlyout.HitZoneSnapshot> ephemeralActions = ephemeralHoverZones
+                .Where(static z => z.Kind == "SandboxAction" && z.SandboxId == "sb-sample")
+                .ToList();
+            Assert.Equal(2, ephemeralActions.Count);
+            Assert.Equal(
+                [TraySandboxActionKind.OpenNewWindow, TraySandboxActionKind.Stop],
+                ephemeralActions.Select(static z => z.ActionKind).ToArray());
+
+            // 4. Hovered unresponsive persistent row: OpenNewWindow & Hibernate disabled with reason tooltip; Restart & Force Stop enabled.
+            byte[] darkHoverUnresponsive = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                activeSnapshot,
+                isDarkMode: true,
+                dpi: 96,
+                simulatedHoverRowIndex: 2,
+                simulatedHoverActionOffset: 3,
+                out int huW,
+                out int huH,
+                out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> unresponsiveZones);
+            Dictionary<TraySandboxActionKind, Win32TrayStatusFlyout.HitZoneSnapshot> unrespByAction = unresponsiveZones
+                .Where(static z => z.Kind == "SandboxAction" && z.SandboxId == "sb-finance")
+                .ToDictionary(static z => z.ActionKind);
+            Assert.False(unrespByAction[TraySandboxActionKind.OpenNewWindow].Enabled);
+            Assert.False(unrespByAction[TraySandboxActionKind.Hibernate].Enabled);
+            Assert.True(unrespByAction[TraySandboxActionKind.Restart].Enabled);
+            Assert.True(unrespByAction[TraySandboxActionKind.Stop].Enabled);
+            Assert.False(string.IsNullOrWhiteSpace(unrespByAction[TraySandboxActionKind.Hibernate].Tooltip));
+
+            // 5. Update + Busy, Idle, Offline, and 150% DPI scaling checks.
+            byte[] lightUpdateBusy = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                updateBusySnapshot,
+                isDarkMode: false,
+                dpi: 96,
+                simulatedHoverRowIndex: -1,
+                simulatedHoverActionOffset: -1,
+                out int ubW,
+                out int ubH,
+                out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> updateZones);
+            Assert.Contains(updateZones, static z => z.Kind == "UpdateBanner");
+
+            byte[] darkUpdateBusy = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                updateBusySnapshot,
+                isDarkMode: true,
+                dpi: 96,
+                simulatedHoverRowIndex: -1,
+                simulatedHoverActionOffset: -1,
+                out int dubW,
+                out int dubH,
+                out _);
+
+            byte[] lightIdle = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                idleSnapshot,
+                isDarkMode: false,
+                dpi: 96,
+                simulatedHoverRowIndex: -1,
+                simulatedHoverActionOffset: -1,
+                out int idleW,
+                out int idleH,
+                out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> idleZones);
+            Assert.Contains(idleZones, static z => z.Kind == "IdleQuickLaunch" && z.Enabled);
+
+            byte[] darkIdle = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                idleSnapshot,
+                isDarkMode: true,
+                dpi: 96,
+                simulatedHoverRowIndex: -1,
+                simulatedHoverActionOffset: -1,
+                out int dIdleW,
+                out int dIdleH,
+                out _);
+
+            byte[] darkOffline = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                offlineSnapshot,
+                isDarkMode: true,
+                dpi: 96,
+                simulatedHoverRowIndex: -1,
+                simulatedHoverActionOffset: -1,
+                out int offW,
+                out int offH,
+                out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> offlineZones);
+            Assert.Contains(offlineZones, static z => z.Kind == "FooterQuickLaunch" && !z.Enabled);
+
+            byte[] dpi150Hover = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                activeSnapshot,
+                isDarkMode: false,
+                dpi: 144,
+                simulatedHoverRowIndex: 0,
+                simulatedHoverActionOffset: 0,
+                out int hiW,
+                out int hiH,
+                out _);
+            Assert.Equal(480, hiW);
+            Assert.True(hiH > defaultH);
+
+            // Optional visual review PNG export when SANDVISOR_CAPTURE_SCREENSHOTS is configured.
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                Directory.CreateDirectory(captureDir);
+                WriteBgraPng(Path.Combine(captureDir, "tray-flyout-active-light.png"), lightDefault, defaultW, defaultH);
+                WriteBgraPng(Path.Combine(captureDir, "tray-flyout-active-dark.png"), darkDefault, darkW, darkH);
+                WriteBgraPng(Path.Combine(captureDir, "tray-flyout-hover-persistent-light.png"), lightHoverPersistent, hpW, hpH);
+                WriteBgraPng(Path.Combine(captureDir, "tray-flyout-hover-ephemeral-light.png"), lightHoverEphemeral, heW, heH);
+                WriteBgraPng(Path.Combine(captureDir, "tray-flyout-hover-unresponsive-dark.png"), darkHoverUnresponsive, huW, huH);
+                WriteBgraPng(Path.Combine(captureDir, "tray-flyout-update-busy-light.png"), lightUpdateBusy, ubW, ubH);
+                WriteBgraPng(Path.Combine(captureDir, "tray-flyout-update-busy-dark.png"), darkUpdateBusy, dubW, dubH);
+                WriteBgraPng(Path.Combine(captureDir, "tray-flyout-idle-light.png"), lightIdle, idleW, idleH);
+                WriteBgraPng(Path.Combine(captureDir, "tray-flyout-idle-dark.png"), darkIdle, dIdleW, dIdleH);
+                WriteBgraPng(Path.Combine(captureDir, "tray-flyout-offline-dark.png"), darkOffline, offW, offH);
+                WriteBgraPng(Path.Combine(captureDir, "tray-flyout-dpi150-hover-light.png"), dpi150Hover, hiW, hiH);
+            }
+
+            // 6. Verify real Win32 hover -> promote-to-pinned -> hide -> dispose lifecycle on STA thread.
+            Exception? staException = null;
+            bool openedHover = false;
+            bool promotedPinned = false;
+            bool hiddenCleanly = false;
+            int visibilityEvents = 0;
+
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    using var flyout = new Win32TrayStatusFlyout();
+                    flyout.VisibilityChanged += _ => visibilityEvents++;
+                    flyout.SetThemePreference("dark");
+                    flyout.UpdateSnapshot(activeSnapshot);
+
+                    flyout.ShowHover(1700, 1040, 1724, 1064);
+                    openedHover = flyout.IsHoverOpen && !flyout.IsPinned;
+
+                    flyout.PromoteToPinned();
+                    promotedPinned = flyout.IsPinned && !flyout.IsHoverOpen;
+
+                    flyout.UpdateSnapshot(updateBusySnapshot);
+                    flyout.HideFlyout();
+                    hiddenCleanly = !flyout.IsVisible;
+                }
+                catch (Exception ex)
+                {
+                    staException = ex;
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "Sandvisor.Win32TrayStatusFlyout.TestSta",
+            };
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+
+            bool joined = await Task.Run(() => staThread.Join(TimeSpan.FromSeconds(10)), TestContext.Current.CancellationToken);
+            Assert.True(joined, "STA thread hosting Win32TrayStatusFlyout did not complete within timeout.");
+            Assert.Null(staException);
+            Assert.True(openedHover);
+            Assert.True(promotedPinned);
+            Assert.True(hiddenCleanly);
+            Assert.Equal(2, visibilityEvents);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(previousLanguage);
+        }
+    }
+
     public ValueTask DisposeAsync()
     {
         try
@@ -933,6 +1248,100 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         using Stream stream = entry.Open();
         using var reader = new StreamReader(stream, Encoding.UTF8);
         return reader.ReadToEnd();
+    }
+
+    private static void WriteBgraPng(string outputPath, byte[] bgra, int width, int height)
+    {
+        using var ms = new MemoryStream();
+        ms.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+
+        byte[] ihdr = new byte[13];
+        WriteBigEndianInt32(ihdr, 0, width);
+        WriteBigEndianInt32(ihdr, 4, height);
+        ihdr[8] = 8; // Bit depth
+        ihdr[9] = 6; // RGBA
+        WritePngChunk(ms, "IHDR", ihdr);
+
+        byte[] raw = new byte[height * ((width * 4) + 1)];
+        for (int y = 0; y < height; y++)
+        {
+            int dstRow = y * ((width * 4) + 1);
+            raw[dstRow] = 0; // Filter None
+            int srcRow = y * width * 4;
+            for (int x = 0; x < width; x++)
+            {
+                int s = srcRow + (x * 4);
+                int d = dstRow + 1 + (x * 4);
+                raw[d] = bgra[s + 2];     // R
+                raw[d + 1] = bgra[s + 1]; // G
+                raw[d + 2] = bgra[s];     // B
+                raw[d + 3] = bgra[s + 3]; // A
+            }
+        }
+
+        byte[] compressed;
+        using (var compStream = new MemoryStream())
+        {
+            using (var zlib = new ZLibStream(compStream, CompressionLevel.Optimal, leaveOpen: true))
+            {
+                zlib.Write(raw, 0, raw.Length);
+            }
+
+            compressed = compStream.ToArray();
+        }
+
+        WritePngChunk(ms, "IDAT", compressed);
+        WritePngChunk(ms, "IEND", []);
+        File.WriteAllBytes(outputPath, ms.ToArray());
+    }
+
+    private static void WritePngChunk(Stream output, string type, byte[] data)
+    {
+        byte[] lenBuf = new byte[4];
+        WriteBigEndianInt32(lenBuf, 0, data.Length);
+        output.Write(lenBuf, 0, 4);
+
+        byte[] typeBytes = Encoding.ASCII.GetBytes(type);
+        output.Write(typeBytes, 0, 4);
+        if (data.Length > 0)
+        {
+            output.Write(data, 0, data.Length);
+        }
+
+        uint crc = ComputeCrc32(typeBytes, data);
+        byte[] crcBuf = new byte[4];
+        WriteBigEndianInt32(crcBuf, 0, unchecked((int)crc));
+        output.Write(crcBuf, 0, 4);
+    }
+
+    private static void WriteBigEndianInt32(byte[] buffer, int offset, int value)
+    {
+        buffer[offset] = (byte)(value >> 24);
+        buffer[offset + 1] = (byte)(value >> 16);
+        buffer[offset + 2] = (byte)(value >> 8);
+        buffer[offset + 3] = (byte)value;
+    }
+
+    private static uint ComputeCrc32(byte[] typeBytes, byte[] data)
+    {
+        uint crc = 0xFFFFFFFFu;
+        crc = UpdateCrc32(crc, typeBytes);
+        crc = UpdateCrc32(crc, data);
+        return crc ^ 0xFFFFFFFFu;
+    }
+
+    private static uint UpdateCrc32(uint crc, byte[] bytes)
+    {
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            crc ^= bytes[i];
+            for (int bit = 0; bit < 8; bit++)
+            {
+                crc = (crc & 1u) != 0 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
+            }
+        }
+
+        return crc;
     }
 
     [LibraryImport("user32.dll")]
