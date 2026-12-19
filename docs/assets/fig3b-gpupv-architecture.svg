@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 512" width="1080" height="512">
+  <defs>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif; }
+      .h1 { font-size: 17px; font-weight: 600; fill: #1D1D1F; }
+      .zone { font-size: 11px; font-weight: 600; fill: #6E6E73; letter-spacing: 0.4px; }
+      .node { font-size: 13px; font-weight: 600; fill: #1D1D1F; }
+      .node-inv { font-size: 13px; font-weight: 600; fill: #FFFFFF; }
+      .meta { font-size: 10.5px; fill: #6E6E73; }
+      .meta-inv { font-size: 10.5px; fill: #A1A1A6; }
+      .edge { font-size: 10.5px; font-weight: 500; fill: #6E6E73; text-anchor: middle; }
+      .num { font-size: 10.5px; font-weight: 700; fill: #FFFFFF; text-anchor: middle; dominant-baseline: central; }
+      .ic { fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="a-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#86868B"/>
+    </marker>
+    <marker id="a-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0071E3"/>
+    </marker>
+    <!-- Official Lucide Icons (ISC License) -->
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></symbol>
+    <symbol id="i-drive" viewBox="0 0 24 24"><path d="M10 16h.01"/><path d="M2.212 11.577a2 2 0 0 0-.212.896V18a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5.527a2 2 0 0 0-.212-.896L18.55 5.11A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M21.946 12.013H2.054"/><path d="M6 16h.01"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><path d="M12 20v2"/><path d="M12 2v2"/><path d="M17 20v2"/><path d="M17 2v2"/><path d="M2 12h2"/><path d="M2 17h2"/><path d="M2 7h2"/><path d="M20 12h2"/><path d="M20 17h2"/><path d="M20 7h2"/><path d="M7 20v2"/><path d="M7 2v2"/><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+  </defs>
+
+  <rect width="1080" height="512" fill="#FFFFFF"/>
+  <text x="40" y="38" class="f h1">Figure 4  Zero-Offline-Mount Hybrid GPU-PV Architecture and Per-VM LUN 1 Cache</text>
+
+  <!-- Left Zone: Host GPU Storage & HCS Orchestration -->
+  <rect x="40" y="60" width="430" height="418" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="60" y="84" class="f zone">HOST DRIVER CACHE AND HCS ORCHESTRATION</text>
+
+  <!-- Node 1: Host GPU Discovery -->
+  <rect x="62" y="102" width="386" height="72" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="86" cy="138" r="10" fill="#1D1D1F"/><text x="86" y="138" class="f num">1</text>
+  <use href="#i-search" x="110" y="129" width="18" height="18" class="ic" stroke="#6E6E73"/>
+  <text x="138" y="133" class="f node">Host GPU &amp; DriverStore Closure</text>
+  <text x="138" y="151" class="f meta">Canonical GPUPARAV Path, INFs &amp; CopyToVm</text>
+
+  <line x1="255" y1="174" x2="255" y2="214" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <text x="342" y="198" class="f edge">SHA-256 &amp; Attach Gate</text>
+
+  <!-- Node 2: Immutable Cache Parent VHDX -->
+  <rect x="62" y="218" width="386" height="78" rx="8" fill="#1D1D1F"/>
+  <circle cx="86" cy="257" r="10" fill="#0071E3"/><text x="86" y="257" class="f num">2</text>
+  <use href="#i-drive" x="110" y="248" width="18" height="18" class="ic" stroke="#A1A1A6"/>
+  <text x="138" y="252" class="f node-inv">Immutable Driver Cache VHDX</text>
+  <text x="138" y="270" class="f meta-inv">NO_DRIVE_LETTER | READ_ONLY &amp; AppContainer ACLs</text>
+  <use href="#i-lock" x="418" y="249" width="15" height="15" class="ic" stroke="#86868B"/>
+
+  <line x1="255" y1="296" x2="255" y2="334" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
+  <text x="330" y="319" class="f edge">Per-VM CoW Diff</text>
+
+  <!-- Node 3: Per-VM LUN 1 Diff VHDX -->
+  <rect x="62" y="338" width="386" height="76" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.5"/>
+  <circle cx="86" cy="376" r="10" fill="#0071E3"/><text x="86" y="376" class="f num">3</text>
+  <use href="#i-layers" x="110" y="367" width="18" height="18" class="ic" stroke="#0071E3"/>
+  <text x="138" y="371" class="f node">Per-VM Ephemeral LUN 1 Diff VHDX</text>
+  <text x="138" y="389" class="f meta">Eliminates Multi-VM Exclusive Lock Contention</text>
+
+  <rect x="62" y="426" width="386" height="36" rx="6" fill="#FFFFFF" stroke="#E5E5EA"/>
+  <text x="255" y="448" class="f edge">Warm Standby pre-attaches LUN 1 with zero VRAM held while paused</text>
+
+  <!-- Right Zone: Isolated Guest VM -->
+  <rect x="610" y="60" width="430" height="418" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="630" y="84" class="f zone">ISOLATED VIRTUAL MACHINE (WINDOWS 11 PRO)</text>
+
+  <!-- Node 4 (Bottom Right): Native NTFS Mount & CopyToVm Sync -->
+  <rect x="632" y="338" width="386" height="76" rx="8" fill="#1D1D1F"/>
+  <circle cx="656" cy="376" r="10" fill="#0071E3"/><text x="656" y="376" class="f num">4</text>
+  <use href="#i-folder" x="680" y="367" width="18" height="18" class="ic" stroke="#0071E3"/>
+  <text x="708" y="371" class="f node-inv">Native NTFS Mount &amp; CopyToVm</text>
+  <text x="708" y="389" class="f meta-inv">HostDriverStore Volume Mount (Zero WinFsp)</text>
+
+  <line x1="825" y1="338" x2="825" y2="300" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
+  <text x="905" y="323" class="f edge">Drivers Ready</text>
+
+  <!-- Node 5 (Middle Right): Deferred HCS List-Mode Hot-Plug -->
+  <rect x="632" y="218" width="386" height="78" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.5"/>
+  <circle cx="656" cy="257" r="10" fill="#0071E3"/><text x="656" y="257" class="f num">5</text>
+  <use href="#i-cpu" x="680" y="248" width="18" height="18" class="ic" stroke="#0071E3"/>
+  <text x="708" y="252" class="f node">Deferred HCS List-Mode Hot-Plug</text>
+  <text x="708" y="270" class="f meta">AssignmentMode List &amp; Single Code 43 Recycle</text>
+
+  <line x1="825" y1="218" x2="825" y2="178" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
+  <text x="905" y="201" class="f edge">VRD PnP Started</text>
+
+  <!-- Node 6 (Top Right): Hardware Rendering & WARP Fallback -->
+  <rect x="632" y="102" width="386" height="72" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="656" cy="138" r="10" fill="#1D1D1F"/><text x="656" y="138" class="f num">6</text>
+  <use href="#i-monitor" x="680" y="129" width="18" height="18" class="ic" stroke="#6E6E73"/>
+  <text x="708" y="133" class="f node">Hardware Direct3D &amp; AVC 444</text>
+  <text x="708" y="151" class="f meta">Opt-In Default OFF &amp; Clean WARP Fallback</text>
+
+  <rect x="632" y="426" width="386" height="36" rx="6" fill="#FFFFFF" stroke="#E5E5EA"/>
+  <text x="825" y="448" class="f edge">Hibernation (.vmrs) strictly blocked while GPU-PV is enabled</text>
+
+  <!-- Center Isolation Wall & Cross-Boundary Channels -->
+  <line x1="540" y1="60" x2="540" y2="478" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
+  <rect x="492" y="152" width="96" height="44" rx="8" fill="#FFFFFF" stroke="#1D1D1F"/>
+  <text x="540" y="171" class="f edge" fill="#1D1D1F">VMBus</text>
+  <text x="540" y="186" class="f edge">GPU-PV</text>
+
+  <!-- HCS Hot-Plug Arrow (Host -> Node 5) -->
+  <line x1="470" y1="257" x2="626" y2="257" stroke="#86868B" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#a-gray)"/>
+  <rect x="486" y="230" width="108" height="20" rx="10" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <text x="540" y="244" class="f edge">HCS List Hot-Plug</text>
+
+  <!-- SCSI LUN 1 Read-Only Attach Arrow (Node 3 -> Node 4) -->
+  <line x1="454" y1="376" x2="626" y2="376" stroke="#0071E3" stroke-width="2" marker-end="url(#a-blue)"/>
+  <rect x="480" y="344" width="120" height="22" rx="11" fill="#0071E3"/>
+  <text x="540" y="355" class="f num">SCSI LUN 1 (RO)</text>
+</svg>

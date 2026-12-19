@@ -35,7 +35,7 @@
   </defs>
 
   <rect width="1080" height="540" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">Figure 5  OS-Level Behavior Monitoring and Offline Verification Pipeline</text>
+  <text x="40" y="38" class="f h1">Figure 7  OS-Level Behavior Monitoring, DoS Bounds, and Offline Verification</text>
 
   <!-- Left Zone: Isolated Guest VM -->
   <rect x="40" y="58" width="452" height="446" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
@@ -93,7 +93,7 @@
   <circle cx="606" cy="133" r="10" fill="#1D1D1F"/><text x="606" y="133" class="f num">6</text>
   <use href="#i-filter" x="628" y="124" width="17" height="17" class="ic" stroke="#6E6E73"/>
   <text x="655" y="129" class="f node">Multi-Condition Filters &amp; Detail Drawer</text>
-  <text x="655" y="147" class="f meta">Column Filters, Global AND/OR Rules, Exports</text>
+  <text x="655" y="147" class="f meta">Column Filters, Global AND/OR Rules, Bounded Exports</text>
 
   <!-- Arrow 5 -> 6 -->
   <line x1="802" y1="204" x2="802" y2="174" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
@@ -115,11 +115,11 @@
   <circle cx="604" cy="362" r="10" fill="#0071E3"/><text x="604" y="362" class="f num">3</text>
   <use href="#i-server" x="622" y="353" width="16" height="16" class="ic" stroke="#0071E3"/>
   <text x="646" y="366" class="f node-inv">SQLite WAL Store</text>
-  <text x="646" y="383" class="f meta-inv">Per-Sandbox Database</text>
+  <text x="646" y="383" class="f meta-inv">2 MB Cache &amp; Idle Evict</text>
 
   <rect x="596" y="398" width="184" height="72" rx="6" fill="#2C2C2E" stroke="#48484A"/>
-  <text x="608" y="420" class="f node-inv-sm">Quota &amp; Safe Queries</text>
-  <text x="608" y="438" class="f meta-inv-sm">Rolling Storage Cleanup</text>
+  <text x="608" y="420" class="f node-inv-sm">Quota &amp; DoS Guards</text>
+  <text x="608" y="438" class="f meta-inv-sm">PNG IHDR Check &amp; 512 Cap</text>
   <text x="608" y="454" class="f meta-inv-sm">Allowlisted Bound Filters</text>
 
   <!-- Arrow 4 -> 3 -->
@@ -130,12 +130,12 @@
   <circle cx="840" cy="362" r="10" fill="#1D1D1F"/><text x="840" y="362" class="f num">4</text>
   <use href="#i-drive" x="858" y="353" width="16" height="16" class="ic" stroke="#6E6E73"/>
   <text x="882" y="366" class="f node">Offline Disk Diff</text>
-  <text x="882" y="383" class="f meta">Read-Only VHDX Scan</text>
+  <text x="882" y="383" class="f meta">Bounded Read-Only Scan</text>
 
   <rect x="832" y="398" width="176" height="72" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
   <text x="844" y="420" class="f node-sm">Sequential Verification</text>
-  <text x="844" y="438" class="f meta-sm">Blocks Symlink Traversal</text>
-  <text x="844" y="454" class="f meta-sm">SHA-256 &amp; ZIP Export</text>
+  <text x="844" y="438" class="f meta-sm">Blocks Symlinks &amp; Sparse</text>
+  <text x="844" y="454" class="f meta-sm">512 MiB Hash &amp; 45 s Cap</text>
 
   <!-- Center Isolation Wall & Cross-boundary HvSocket Pipe -->
   <line x1="528" y1="58" x2="528" y2="504" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
@@ -144,6 +144,6 @@
   <text x="528" y="181" class="f edge">HvSocket</text>
 
   <line x1="474" y1="410" x2="578" y2="410" stroke="#0071E3" stroke-width="2" marker-end="url(#a-blue)"/>
-  <rect x="472" y="376" width="112" height="22" rx="11" fill="#0071E3"/>
-  <text x="528" y="387" class="f num">HvSocket Batches</text>
+  <rect x="477" y="376" width="102" height="22" rx="11" fill="#0071E3"/>
+  <text x="528" y="387" class="f num">SVA1 Batches</text>
 </svg>
