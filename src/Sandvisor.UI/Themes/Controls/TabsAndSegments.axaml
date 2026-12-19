@@ -1,12 +1,12 @@
 <Styles xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
-  <!-- Segmented Controls (Pure Text — Unified Compact Scale, Non-Bold Active) -->
+  <!-- Segmented Controls (Soft Recessed Well + Elevated Neutral Thumb, 29px Unified Scale) -->
   <Style Selector="Border.SegTrack">
-    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
-    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="Background" Value="{DynamicResource SegTrackBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource SegTrackBorderBrush}" />
     <Setter Property="BorderThickness" Value="1" />
-    <Setter Property="CornerRadius" Value="6.5" />
+    <Setter Property="CornerRadius" Value="7" />
     <Setter Property="Padding" Value="2" />
   </Style>
 
@@ -14,40 +14,58 @@
     <Setter Property="Height" Value="23" />
     <Setter Property="Padding" Value="9,0" />
     <Setter Property="CornerRadius" Value="5" />
-    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Background" Value="{DynamicResource SegBtnBgBrush}" />
     <Setter Property="BorderThickness" Value="0" />
     <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
     <Setter Property="FontSize" Value="12" />
     <Setter Property="FontWeight" Value="Normal" />
     <Setter Property="HorizontalAlignment" Value="Stretch" />
   </Style>
+  <Style Selector="Button.SegBtn TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="FontWeight" Value="Normal" />
+    <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+  </Style>
   <Style Selector="Button.SegBtn:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SegHoverBgBrush}" />
     <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
   </Style>
   <Style Selector="Button.SegBtn:pointerover TextBlock">
     <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
   </Style>
   <Style Selector="Button.SegBtn:pressed">
-    <Setter Property="Background" Value="{DynamicResource PressedBgBrush}" />
+    <Setter Property="Background" Value="{DynamicResource SegPressedBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.SegBtn:pressed TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
   </Style>
   <Style Selector="Button.SegBtn.Active">
     <Setter Property="Background" Value="{DynamicResource SegActiveBgBrush}" />
-    <Setter Property="BorderBrush" Value="{DynamicResource SegActiveBorderBrush}" />
-    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="BorderThickness" Value="0" />
     <Setter Property="Foreground" Value="{DynamicResource SegActiveFgBrush}" />
-    <Setter Property="FontWeight" Value="Normal" />
+    <Setter Property="FontWeight" Value="Medium" />
   </Style>
-  <Style Selector="Button.SegBtn.Active:pressed">
-    <Setter Property="Background" Value="{DynamicResource SegActiveBgBrush}" />
-  </Style>
-  <Style Selector="Button.SegBtn TextBlock">
-    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
-    <Setter Property="FontWeight" Value="Normal" />
-    <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+  <Style Selector="Button.SegBtn.Active /template/ Border#PART_Border">
+    <Setter Property="BoxShadow" Value="{DynamicResource SegActiveShadow}" />
   </Style>
   <Style Selector="Button.SegBtn.Active TextBlock">
     <Setter Property="Foreground" Value="{DynamicResource SegActiveFgBrush}" />
-    <Setter Property="FontWeight" Value="Normal" />
+    <Setter Property="FontWeight" Value="Medium" />
+  </Style>
+  <Style Selector="Button.SegBtn.Active:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SegActiveBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource SegActiveFgBrush}" />
+  </Style>
+  <Style Selector="Button.SegBtn.Active:pointerover TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource SegActiveFgBrush}" />
+  </Style>
+  <Style Selector="Button.SegBtn.Active:pressed">
+    <Setter Property="Background" Value="{DynamicResource SegActiveBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource SegActiveFgBrush}" />
+  </Style>
+  <Style Selector="Button.SegBtn.Active:pressed TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource SegActiveFgBrush}" />
   </Style>
 
   <!-- Underline Tabs -->

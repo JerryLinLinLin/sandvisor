@@ -12967,15 +12967,65 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Contains(WindowTransparencyLevel.Mica, window.TransparencyLevelHint);
             Assert.True(backend.CurrentState.Settings.EnableSidebarMica);
 
-            // 7. Unified non-bold SegBtn + 29px SelectField/Field + 32x18 FlatToggle across Home and Settings.
+            // 7. Unified Soft Recessed SegTrack/SegBtn + 29px SelectField/Field + 32x18 FlatToggle across Home and Settings.
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
             viewModel.NavigateHomeCommand.Execute(null);
             PumpUi(window);
             HomeView homeView = FindSingleDescendant<HomeView>(window);
-            Button activeSegBtn = homeView
+            Border segTrack = homeView
+                .GetVisualDescendants()
+                .OfType<Border>()
+                .First(static b => b.IsEffectivelyVisible && b.Classes.Contains("SegTrack"));
+            Assert.Equal(new CornerRadius(7), segTrack.CornerRadius);
+            Assert.Equal(new Thickness(1), segTrack.BorderThickness);
+            Assert.Equal(new Thickness(2), segTrack.Padding);
+            SolidColorBrush lightTrackBg = Assert.IsType<SolidColorBrush>(segTrack.Background);
+            SolidColorBrush lightTrackBorder = Assert.IsType<SolidColorBrush>(segTrack.BorderBrush);
+            Assert.Equal(Color.Parse("#EBEEF3"), lightTrackBg.Color);
+            Assert.Equal(lightTrackBg.Color, lightTrackBorder.Color);
+
+            List<Button> lifecycleSegButtons = homeView
+                .GetVisualDescendants()
+                .OfType<Border>()
+                .Where(static b => b.IsEffectivelyVisible && b.Classes.Contains("SegTrack"))
+                .Skip(1)
+                .First()
                 .GetVisualDescendants()
                 .OfType<Button>()
-                .First(static b => b.Classes.Contains("SegBtn") && b.Classes.Contains("Active"));
+                .Where(static b => b.Classes.Contains("SegBtn"))
+                .ToList();
+            Assert.Equal(2, lifecycleSegButtons.Count);
+            Button activeSegBtn = Assert.Single(lifecycleSegButtons, static b => b.Classes.Contains("Active"));
+            Button inactiveSegBtn = Assert.Single(lifecycleSegButtons, static b => !b.Classes.Contains("Active"));
+            Assert.Equal(FontWeight.Medium, activeSegBtn.FontWeight);
+            Assert.Equal(FontWeight.Normal, inactiveSegBtn.FontWeight);
+            Assert.Equal(new Thickness(0), activeSegBtn.BorderThickness);
+            Assert.Equal(Color.Parse("#FFFFFF"), Assert.IsType<SolidColorBrush>(activeSegBtn.Background).Color);
+            Assert.Equal(Color.Parse("#111827"), Assert.IsType<SolidColorBrush>(activeSegBtn.Foreground).Color);
+            Border activeSegBorder = activeSegBtn.GetVisualDescendants().OfType<Border>().First(static b => b.Name == "PART_Border");
+            Border inactiveSegBorder = inactiveSegBtn.GetVisualDescendants().OfType<Border>().First(static b => b.Name == "PART_Border");
+            Assert.NotEqual(default, activeSegBorder.BoxShadow);
+            Assert.Equal(default, inactiveSegBorder.BoxShadow);
+
+            // Toggling active segment cleanly moves elevated thumb styling and shadow without stale state.
+            viewModel.SetLifecyclePersistentCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(default, activeSegBorder.BoxShadow);
+            Assert.NotEqual(default, inactiveSegBorder.BoxShadow);
             Assert.Equal(FontWeight.Normal, activeSegBtn.FontWeight);
+            Assert.Equal(FontWeight.Medium, inactiveSegBtn.FontWeight);
+            viewModel.SetLifecycleEphemeralCommand.Execute(null);
+            PumpUi(window);
+
+            // Dark theme updates Soft Recessed well and lifted graphite thumb tokens reactively.
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            Assert.Equal(Color.Parse("#121316"), Assert.IsType<SolidColorBrush>(segTrack.Background).Color);
+            Assert.Equal(Color.Parse("#26282F"), Assert.IsType<SolidColorBrush>(segTrack.BorderBrush).Color);
+            Assert.Equal(Color.Parse("#2C2F37"), Assert.IsType<SolidColorBrush>(activeSegBtn.Background).Color);
+            Assert.Equal(Color.Parse("#F3F4F6"), Assert.IsType<SolidColorBrush>(activeSegBtn.Foreground).Color);
+            Assert.NotEqual(default, activeSegBorder.BoxShadow);
+
             ComboBox homeClipboardCombo = Assert.IsType<ComboBox>(homeView.FindControl<ComboBox>("HomeClipboardComboBox"));
             Assert.Equal(29.0, homeClipboardCombo.Height);
             ToggleButton homeGpuToggle = Assert.IsType<ToggleButton>(homeView.FindControl<ToggleButton>("HomeGpuToggle"));
