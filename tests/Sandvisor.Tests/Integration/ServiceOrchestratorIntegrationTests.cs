@@ -4782,9 +4782,9 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Directory.CreateDirectory(windowsRootA);
         Directory.CreateDirectory(windowsRootB);
 
-        byte[] agentStubBytes = "stub-template-guest-agent-pe"u8.ToArray();
+        byte[] agentStubBytes = PeTestHelper.BuildMinimalUnsignedPeBytes("stub-template-guest-agent-pe");
         byte[] wintunStubBytes = "stub-template-wintun-dll"u8.ToArray();
-        byte[] hevStubBytes = "stub-template-hev-tunnel-exe"u8.ToArray();
+        byte[] hevStubBytes = PeTestHelper.BuildMinimalUnsignedPeBytes("stub-template-hev-tunnel-exe");
         byte[] winFspMsiStubBytes = "stub-template-winfsp-msi"u8.ToArray();
 
         string hostAgentPath = Path.Combine(hostStagingDir, "Sandvisor.GuestAgent.exe");

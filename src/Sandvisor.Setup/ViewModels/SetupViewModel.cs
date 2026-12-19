@@ -58,7 +58,7 @@ public sealed partial class SetupViewModel : ObservableObject
 
         RefreshPrerequisites(force: true);
 
-        InstallContextMenu = true;
+        InstallContextMenu = !options.NoContextMenu;
         CreateShortcuts = true;
         PurgeUserData = options.PurgeData;
 
@@ -285,7 +285,9 @@ public sealed partial class SetupViewModel : ObservableObject
             InstallService: true,
             InstallContextMenu: InstallContextMenu,
             CreateShortcuts: CreateShortcuts,
-            PayloadDirectory: _options.PayloadDirectory);
+            PayloadDirectory: _options.PayloadDirectory,
+            CreateDesktopShortcut: CreateShortcuts && !_options.NoDesktopShortcut,
+            EnableAutoStart: !_options.NoAutoStart);
 
         var progress = new Progress<SetupProgress>(report =>
         {
@@ -353,7 +355,8 @@ public sealed partial class SetupViewModel : ObservableObject
                     purgeData: PurgeUserData,
                     autoConfirm: true,
                     language: Loc.CurrentLanguageCode,
-                    theme: IsDarkTheme ? "dark" : "light");
+                    theme: IsDarkTheme ? "dark" : "light",
+                    keepData: _options.KeepData);
 
                 RequestCloseWindow?.Invoke();
                 return;
@@ -461,7 +464,9 @@ public sealed partial class SetupViewModel : ObservableObject
 
         var request = new UninstallRequest(
             InstallDirectory: InstallDirectory,
-            PurgeData: PurgeUserData);
+            PurgeData: PurgeUserData,
+            KeepData: _options.KeepData,
+            AutoCleanEmptyDataRoot: false);
 
         var progress = new Progress<SetupProgress>(report =>
         {

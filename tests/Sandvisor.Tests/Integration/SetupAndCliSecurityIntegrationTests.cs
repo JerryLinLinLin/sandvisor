@@ -10,6 +10,8 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
@@ -23,17 +25,39 @@ namespace Sandvisor.Tests.Integration;
 
 public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
 {
+    private sealed class TrackingDisposable : IDisposable
+    {
+        public bool Disposed { get; private set; }
+
+        public void Dispose()
+        {
+            Disposed = true;
+        }
+    }
+
+    private static readonly byte[] s_startupApprovedDisabledBytes =
+        [0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    private static readonly byte[] s_startupApprovedEnabledBytes =
+        [0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+
     private static readonly Lazy<Assembly> s_setupAssembly = new(LoadUpToDateSetupAssembly);
+    private static readonly string[] s_silentFlags = ["/S", "/SILENT", "/VERYSILENT", "--silent"];
+    private static readonly string[] s_mutuallyExclusivePurgeKeepArgs = ["--uninstall", "--purge-data", "--keep-data"];
+    private static readonly string[] s_storeUpgradeSilentArgs = ["--silent", "--no-launch", "--no-autostart"];
+    private static readonly string[] s_explicitDisableSilentArgs = ["--silent", "--no-context-menu", "--no-desktop-shortcut"];
+    private static readonly string[] s_freshSilentArgs = ["--silent"];
 
     internal static Assembly LoadSetupAssembly() => s_setupAssembly.Value;
 
     private readonly string _tempRoot;
+    private readonly string _testRegistryBasePath;
     private readonly List<string> _junctionPaths = [];
     private readonly List<string> _hardenedDirectories = [];
 
     public SetupAndCliSecurityIntegrationTests()
     {
         _tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorSecurityTests_{Guid.NewGuid():N}");
+        _testRegistryBasePath = $@"Software\SandvisorSetupTest_{Guid.NewGuid():N}";
         Directory.CreateDirectory(_tempRoot);
     }
 
@@ -724,6 +748,803 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         }
     }
 
+    [Fact]
+    public void SynchronousSelfUninstallHandoffDeletesTargetBeforeExitRollsBackOnFailureAndAvoidsPendingRebootKeys()
+    {
+        Assembly setupAssembly = s_setupAssembly.Value;
+        Type installerEngineType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstallerEngine", throwOnError: true)!;
+        Type diagnosticLogType = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupDiagnosticLog", throwOnError: true)!;
+        Type programType = setupAssembly.GetType("Sandvisor.Setup.Program", throwOnError: true)!;
+
+        MethodInfo handoffMethod = installerEngineType.GetMethod(
+            "ExecuteSynchronousSelfUninstallHandoff",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        MethodInfo scheduleCleanupCoreMethod = installerEngineType.GetMethod(
+            "ScheduleSelfTempCleanupCore",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        MethodInfo resetCwdMethod = installerEngineType.GetMethod(
+            "ResetWorkingDirectoryIfInside",
+            BindingFlags.Public | BindingFlags.Static)!;
+        MethodInfo deleteLockDirMethod = programType.GetMethod(
+            "TryDeleteEmptySingleInstanceLockDirectory",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        MethodInfo suppressWritesMethod = diagnosticLogType.GetMethod(
+            "SuppressWrites",
+            BindingFlags.Public | BindingFlags.Static)!;
+        MethodInfo resetSuppressionMethod = diagnosticLogType.GetMethod(
+            "ResetSuppressionForTesting",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        MethodInfo writeForTestMethod = diagnosticLogType.GetMethod(
+            "WriteForTesting",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        PropertyInfo isSuppressedProp = diagnosticLogType.GetProperty(
+            "IsWritesSuppressed",
+            BindingFlags.Public | BindingFlags.Static)!;
+
+        Assert.NotNull(handoffMethod);
+        Assert.NotNull(scheduleCleanupCoreMethod);
+        Assert.NotNull(resetCwdMethod);
+        Assert.NotNull(deleteLockDirMethod);
+
+        string originalCwd = Environment.CurrentDirectory;
+        try
+        {
+            // 1. Happy path (exit 0): origin.exe moved out, worker deletes installDir synchronously before handoff returns,
+            //    passes --parent-waits (no --wait-pid), and latches SetupDiagnosticLog suppression.
+            string baseTemp = Path.Combine(_tempRoot, "handoff-temp");
+            Directory.CreateDirectory(baseTemp);
+
+            string installDir = Path.Combine(_tempRoot, "sim-install-ok");
+            Directory.CreateDirectory(installDir);
+            string setupExePath = Path.Combine(installDir, "Sandvisor-Setup.exe");
+            File.WriteAllText(setupExePath, "setup-binary-v1");
+            File.WriteAllText(Path.Combine(installDir, "Sandvisor.App.exe"), "app-binary-v1");
+
+            string[]? observedWorkerArgs = null;
+            string[]? scheduledCleanupDirs = null;
+            Func<string, string, string[], int> okWorker = (workerExe, workingDir, workerArgs) =>
+            {
+                observedWorkerArgs = workerArgs;
+                Assert.True(File.Exists(workerExe));
+                Assert.Equal("worker.exe", Path.GetFileName(workerExe), StringComparer.OrdinalIgnoreCase);
+                Assert.True(File.Exists(Path.Combine(workingDir, "origin.exe")));
+                Assert.False(File.Exists(setupExePath));
+                Directory.Delete(installDir, recursive: true);
+                return 0;
+            };
+            Action<string[]> captureCleanup = dirs => scheduledCleanupDirs = dirs;
+
+            InvokeUnwrapping(resetSuppressionMethod, []);
+            int okExit = (int)InvokeUnwrapping(
+                handoffMethod,
+                [installDir, setupExePath, baseTemp, false, true, false, "en-US", "dark", okWorker, captureCleanup])!;
+
+            Assert.Equal(0, okExit);
+            Assert.False(Directory.Exists(installDir));
+            Assert.NotNull(observedWorkerArgs);
+            Assert.Contains("--uninstall-worker", observedWorkerArgs, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains("--silent", observedWorkerArgs, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains("--parent-waits", observedWorkerArgs, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains("--keep-data", observedWorkerArgs, StringComparer.OrdinalIgnoreCase);
+            Assert.DoesNotContain("--wait-pid", observedWorkerArgs, StringComparer.OrdinalIgnoreCase);
+            Assert.NotNull(scheduledCleanupDirs);
+            Assert.Single(scheduledCleanupDirs);
+            Assert.StartsWith("Sandvisor-Uninstall-", Path.GetFileName(scheduledCleanupDirs[0]), StringComparison.OrdinalIgnoreCase);
+            Assert.True((bool)isSuppressedProp.GetValue(null)!);
+
+            // 2. Exit code 3010 passes through verbatim AND does NOT restore origin.exe into installDir
+            //    even when installDir still exists with a locked file scheduled for reboot deletion.
+            InvokeUnwrapping(resetSuppressionMethod, []);
+            string installDir3010 = Path.Combine(_tempRoot, "sim-install-3010");
+            Directory.CreateDirectory(installDir3010);
+            string setupExe3010 = Path.Combine(installDir3010, "Sandvisor-Setup.exe");
+            string lockedFile3010 = Path.Combine(installDir3010, "locked.dll");
+            File.WriteAllText(setupExe3010, "setup-binary-3010");
+            File.WriteAllText(lockedFile3010, "simulated-locked-file");
+
+            Func<string, string, string[], int> rebootWorker = (_, _, _) => 3010;
+
+            int exit3010 = (int)InvokeUnwrapping(
+                handoffMethod,
+                [installDir3010, setupExe3010, baseTemp, false, false, false, null, null, rebootWorker, captureCleanup])!;
+            Assert.Equal(3010, exit3010);
+            Assert.True(Directory.Exists(installDir3010));
+            Assert.True(File.Exists(lockedFile3010));
+            Assert.False(File.Exists(setupExe3010));
+            Assert.True((bool)isSuppressedProp.GetValue(null)!);
+
+            // 3. Failure rollback: non-zero worker exit while installDir still exists moves origin.exe back!
+            InvokeUnwrapping(resetSuppressionMethod, []);
+            string installDirFail = Path.Combine(_tempRoot, "sim-install-fail");
+            Directory.CreateDirectory(installDirFail);
+            string setupExeFail = Path.Combine(installDirFail, "Sandvisor-Setup.exe");
+            File.WriteAllText(setupExeFail, "setup-binary-must-survive");
+
+            Func<string, string, string[], int> failingWorker = (_, _, _) => 1;
+            int failExit = (int)InvokeUnwrapping(
+                handoffMethod,
+                [installDirFail, setupExeFail, baseTemp, false, false, false, null, null, failingWorker, captureCleanup])!;
+            Assert.Equal(1, failExit);
+            Assert.True(File.Exists(setupExeFail));
+            Assert.Equal("setup-binary-must-survive", File.ReadAllText(setupExeFail));
+
+            // 4. ScheduleSelfTempCleanupCore validates prefix, rejects reparse points and '!' paths for cmd.exe,
+            //    skips reboot fallback when cmd succeeds, and ONLY falls back to reboot deletion when detached cleaner fails.
+            string validCleanupDir = Path.Combine(_tempRoot, $"Sandvisor-Uninstall-{Guid.NewGuid():N}");
+            string bangCleanupDir = Path.Combine(_tempRoot, $"Sandvisor-Uninstall-bang!{Guid.NewGuid():N}");
+            string invalidPrefixDir = Path.Combine(_tempRoot, "OtherTempDir");
+            string junctionTarget = Path.Combine(_tempRoot, "cleanup-junction-target");
+            string junctionCleanupDir = Path.Combine(_tempRoot, $"Sandvisor-Uninstall-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(validCleanupDir);
+            Directory.CreateDirectory(bangCleanupDir);
+            Directory.CreateDirectory(invalidPrefixDir);
+            Directory.CreateDirectory(junctionTarget);
+            CreateNtfsJunction(junctionCleanupDir, junctionTarget);
+            _junctionPaths.Add(junctionCleanupDir);
+
+            string[]? passedToDetached = null;
+            var rebootScheduled = new List<string>();
+            InvokeUnwrapping(
+                scheduleCleanupCoreMethod,
+                [
+                    new[] { validCleanupDir, bangCleanupDir, invalidPrefixDir, junctionCleanupDir },
+                    new Func<string[], bool>(dirs =>
+                    {
+                        passedToDetached = dirs;
+                        return true;
+                    }),
+                    new Action<string>(dir => rebootScheduled.Add(dir)),
+                ]);
+            Assert.NotNull(passedToDetached);
+            Assert.Single(passedToDetached);
+            Assert.Equal(Path.GetFullPath(validCleanupDir), passedToDetached[0], StringComparer.OrdinalIgnoreCase);
+            Assert.Single(rebootScheduled);
+            Assert.Equal(Path.GetFullPath(bangCleanupDir), rebootScheduled[0], StringComparer.OrdinalIgnoreCase);
+
+            rebootScheduled.Clear();
+            InvokeUnwrapping(
+                scheduleCleanupCoreMethod,
+                [
+                    new[] { validCleanupDir },
+                    new Func<string[], bool>(_ => false),
+                    new Action<string>(dir => rebootScheduled.Add(dir)),
+                ]);
+            Assert.Single(rebootScheduled);
+            Assert.Equal(Path.GetFullPath(validCleanupDir), rebootScheduled[0], StringComparer.OrdinalIgnoreCase);
+
+            // 5. SetupDiagnosticLog.SuppressWrites() stops recreating logs\setup.log after clean data-root deletion.
+            InvokeUnwrapping(resetSuppressionMethod, []);
+            string testLogRoot = Path.Combine(_tempRoot, "diag-log-root");
+            InvokeUnwrapping(writeForTestMethod, [testLogRoot, "before-suppress"]);
+            Assert.True(File.Exists(Path.Combine(testLogRoot, "logs", "setup.log")));
+
+            InvokeUnwrapping(suppressWritesMethod, []);
+            Directory.Delete(testLogRoot, recursive: true);
+            InvokeUnwrapping(writeForTestMethod, [testLogRoot, "after-suppress-must-not-write"]);
+            Assert.False(Directory.Exists(testLogRoot));
+
+            // 6. CWD reset releases direct handle inside install directory so Directory.Delete succeeds immediately.
+            string cwdInstallDir = Path.Combine(_tempRoot, "cwd-lock-install");
+            Directory.CreateDirectory(cwdInstallDir);
+            Environment.CurrentDirectory = cwdInstallDir;
+            bool didReset = (bool)InvokeUnwrapping(resetCwdMethod, [cwdInstallDir, _tempRoot])!;
+            Assert.True(didReset);
+            Directory.Delete(cwdInstallDir, recursive: true);
+            Assert.False(Directory.Exists(cwdInstallDir));
+
+            // 7. Lock directory cleanup removes empty real dir, refuses non-empty dir and NTFS junction.
+            string emptyLockDir = Path.Combine(_tempRoot, "lock-empty");
+            Directory.CreateDirectory(emptyLockDir);
+            Assert.True((bool)InvokeUnwrapping(deleteLockDirMethod, [emptyLockDir])!);
+            Assert.False(Directory.Exists(emptyLockDir));
+
+            string nonEmptyLockDir = Path.Combine(_tempRoot, "lock-non-empty");
+            Directory.CreateDirectory(nonEmptyLockDir);
+            File.WriteAllText(Path.Combine(nonEmptyLockDir, "instance.lock"), "busy");
+            Assert.False((bool)InvokeUnwrapping(deleteLockDirMethod, [nonEmptyLockDir])!);
+            Assert.True(Directory.Exists(nonEmptyLockDir));
+
+            string junctionLockDir = Path.Combine(_tempRoot, "lock-junction");
+            CreateNtfsJunction(junctionLockDir, junctionTarget);
+            _junctionPaths.Add(junctionLockDir);
+            Assert.False((bool)InvokeUnwrapping(deleteLockDirMethod, [junctionLockDir])!);
+            Assert.True(Directory.Exists(junctionLockDir));
+
+            // 8. Lock probe rejects concurrent installer with exit code 4 BEFORE handoff relocates Sandvisor-Setup.exe,
+            //    and disposes the probe lock BEFORE invoking the child handoff so the child never deadlocks.
+            MethodInfo lockProbeHandoffMethod = programType.GetMethod(
+                "RunSynchronousSilentUninstallHandoffWithLockProbe",
+                BindingFlags.NonPublic | BindingFlags.Static)!;
+            Assert.NotNull(lockProbeHandoffMethod);
+
+            bool handoffCalledWhenLocked = false;
+            int busyExit = (int)InvokeUnwrapping(
+                lockProbeHandoffMethod,
+                [
+                    new Func<IDisposable?>(() => null),
+                    new Func<int>(() =>
+                    {
+                        handoffCalledWhenLocked = true;
+                        return 0;
+                    }),
+                ])!;
+            Assert.Equal(4, busyExit);
+            Assert.False(handoffCalledWhenLocked);
+
+            var probeLock = new TrackingDisposable();
+            bool probeWasDisposedBeforeHandoff = false;
+            int probeOkExit = (int)InvokeUnwrapping(
+                lockProbeHandoffMethod,
+                [
+                    new Func<IDisposable?>(() => probeLock),
+                    new Func<int>(() =>
+                    {
+                        probeWasDisposedBeforeHandoff = probeLock.Disposed;
+                        return 3010;
+                    }),
+                ])!;
+            Assert.Equal(3010, probeOkExit);
+            Assert.True(probeWasDisposedBeforeHandoff);
+        }
+        finally
+        {
+            Environment.CurrentDirectory = originalCwd;
+            InvokeUnwrapping(resetSuppressionMethod, []);
+        }
+    }
+
+    [Fact]
+    public void StrictAllowlistHasUserCreatedSandboxDataAndReparseSafeLocalAppDataCleanupProtectAssetsAndBlockEoP()
+    {
+        Assembly setupAssembly = s_setupAssembly.Value;
+        Type installerEngineType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstallerEngine", throwOnError: true)!;
+        MethodInfo hasUserDataMethod = installerEngineType.GetMethod(
+            "HasUserCreatedSandboxData",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        MethodInfo cleanupLocalAppDataMethod = installerEngineType.GetMethod(
+            "CleanupUserLocalAppDataSandvisorDirectory",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        Assert.NotNull(hasUserDataMethod);
+        Assert.NotNull(cleanupLocalAppDataMethod);
+
+        bool HasUserData(string root, string expectedDefault, bool requireAdminOwner = false) =>
+            (bool)InvokeUnwrapping(hasUserDataMethod, [root, expectedDefault, requireAdminOwner])!;
+
+        string CreateCleanDataRoot(string name)
+        {
+            string root = Path.Combine(_tempRoot, name);
+            string[] allowedDirs = ["base-images", "templates", "sandboxes", "snapshots", "ephemeral", "cache", "logs"];
+            for (int i = 0; i < allowedDirs.Length; i++)
+            {
+                Directory.CreateDirectory(Path.Combine(root, allowedDirs[i]));
+            }
+
+            File.WriteAllText(Path.Combine(root, "logs", "setup.log"), "setup ok");
+            File.WriteAllText(Path.Combine(root, "logs", "service.log"), "service ok");
+            File.WriteAllText(Path.Combine(root, "logs", "service-20260401.log"), "archived ok");
+            File.WriteAllText(Path.Combine(root, SandvisorConstants.InstallOwnerSidFileName), "S-1-5-21-1-2-3-1001");
+            File.WriteAllText(Path.Combine(root, SandvisorConstants.ServiceVersionFileName), "1.4.0");
+            File.WriteAllText(Path.Combine(root, HostPrerequisiteEvaluator.RebootPendingMarkerFileName), "{}");
+
+            var cleanState = new SandvisorStateDocument(
+                SchemaVersion: SandvisorConfigStore.CurrentSchemaVersion,
+                Settings: new SandvisorGlobalSettings(DataRootPath: root, OnboardingCompleted: false),
+                BaseImages: [],
+                Templates: [],
+                Sandboxes: []);
+            File.WriteAllText(
+                Path.Combine(root, SandvisorConfigStore.StateFileName),
+                JsonSerializer.Serialize(cleanState, SandvisorStateJsonContext.Default.SandvisorStateDocument));
+            return root;
+        }
+
+        // 1. Clean fresh data root returns false (safe to auto-clean on silent uninstall).
+        string cleanRoot = CreateCleanDataRoot("clean-data-root");
+        Assert.False(HasUserData(cleanRoot, cleanRoot, requireAdminOwner: false));
+
+        // 2. Non-elevated ownership fail-safe returns true when requireAdminOwner is enabled.
+        if (!PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+        {
+            Assert.True(HasUserData(cleanRoot, cleanRoot, requireAdminOwner: true));
+        }
+
+        // 3. Every non-allowlisted asset/file/directory MUST return true (preserve!).
+        string[] protectedRelativeFiles =
+        [
+            @"dumps\crash-1234.dmp",
+            @"artifacts\extracted.exe",
+            @"diagnostics\Sandvisor-Diagnostics.zip",
+            "state.json.bak-v3",
+            @"cache\winfsp-2.2.26323.msi",
+            @"sandboxes\sb1\active.vhdx",
+            @"sandboxes\sb1.db",
+            @"logs\unexpected.txt",
+            @"logs\sub\setup.log",
+        ];
+
+        for (int i = 0; i < protectedRelativeFiles.Length; i++)
+        {
+            string caseRoot = CreateCleanDataRoot($"protected-case-{i}");
+            string extraFile = Path.Combine(caseRoot, protectedRelativeFiles[i]);
+            Directory.CreateDirectory(Path.GetDirectoryName(extraFile)!);
+            File.WriteAllText(extraFile, "user-asset");
+            Assert.True(
+                HasUserData(caseRoot, caseRoot, requireAdminOwner: false),
+                $"Expected HasUserCreatedSandboxData to preserve '{protectedRelativeFiles[i]}'.");
+        }
+
+        // 4. Corrupt state.json, OnboardingCompleted=true, custom DataRootPath, or reparse point -> true.
+        string corruptStateRoot = CreateCleanDataRoot("corrupt-state-root");
+        File.WriteAllText(Path.Combine(corruptStateRoot, "state.json"), "{not-valid-json");
+        Assert.True(HasUserData(corruptStateRoot, corruptStateRoot, requireAdminOwner: false));
+
+        string onboardedRoot = CreateCleanDataRoot("onboarded-root");
+        var onboardedState = new SandvisorStateDocument(
+            SchemaVersion: SandvisorConfigStore.CurrentSchemaVersion,
+            Settings: new SandvisorGlobalSettings(DataRootPath: onboardedRoot, OnboardingCompleted: true),
+            BaseImages: [],
+            Templates: [],
+            Sandboxes: []);
+        File.WriteAllText(
+            Path.Combine(onboardedRoot, "state.json"),
+            JsonSerializer.Serialize(onboardedState, SandvisorStateJsonContext.Default.SandvisorStateDocument));
+        Assert.True(HasUserData(onboardedRoot, onboardedRoot, requireAdminOwner: false));
+
+        string customDataPathRoot = CreateCleanDataRoot("custom-datapath-root");
+        Assert.True(HasUserData(customDataPathRoot, @"C:\ProgramData\Sandvisor", requireAdminOwner: false));
+
+        string junctionDataRoot = Path.Combine(_tempRoot, "junction-clean-data-root");
+        CreateNtfsJunction(junctionDataRoot, cleanRoot);
+        _junctionPaths.Add(junctionDataRoot);
+        Assert.True(HasUserData(junctionDataRoot, cleanRoot, requireAdminOwner: false));
+
+        // 5. Reparse-point-safe %LOCALAPPDATA%\Sandvisor cleanup removes logs/, Updates/, toast-icon.png, and empty root.
+        string localClean = Path.Combine(_tempRoot, "local-appdata-clean", "Sandvisor");
+        Directory.CreateDirectory(Path.Combine(localClean, "logs"));
+        Directory.CreateDirectory(Path.Combine(localClean, "Updates"));
+        File.WriteAllText(Path.Combine(localClean, "logs", "app.log"), "log");
+        File.WriteAllText(Path.Combine(localClean, "Updates", "updater-state.json"), "{}");
+        File.WriteAllText(Path.Combine(localClean, "toast-icon.png"), "png");
+
+        InvokeUnwrapping(cleanupLocalAppDataMethod, [localClean]);
+        Assert.False(Directory.Exists(localClean));
+
+        // 6. Reparse-point-safe %LOCALAPPDATA%\Sandvisor cleanup refuses NTFS junctions (prevents EoP arbitrary delete).
+        string externalTarget = Path.Combine(_tempRoot, "local-appdata-victim");
+        Directory.CreateDirectory(externalTarget);
+        string victimSentinel = Path.Combine(externalTarget, "important.txt");
+        File.WriteAllText(victimSentinel, "must-never-be-deleted");
+
+        string localWithJunction = Path.Combine(_tempRoot, "local-appdata-junction", "Sandvisor");
+        Directory.CreateDirectory(localWithJunction);
+        string logsJunction = Path.Combine(localWithJunction, "logs");
+        CreateNtfsJunction(logsJunction, externalTarget);
+        _junctionPaths.Add(logsJunction);
+        File.WriteAllText(Path.Combine(localWithJunction, "toast-icon.png"), "png");
+
+        InvokeUnwrapping(cleanupLocalAppDataMethod, [localWithJunction]);
+        Assert.False(File.Exists(Path.Combine(localWithJunction, "toast-icon.png")));
+        Assert.True(File.Exists(victimSentinel));
+        Assert.Equal("must-never-be-deleted", File.ReadAllText(victimSentinel));
+        Assert.True(Directory.Exists(localWithJunction));
+
+        // 7. Interactive user & elevated current-user %LOCALAPPDATA%\Sandvisor cleanup MUST run exclusively
+        //    under a non-elevated impersonation token (never as SYSTEM or un-impersonated elevated Admin).
+        MethodInfo cleanupRemnantsCoreMethod = installerEngineType.GetMethod(
+            "CleanupUserLocalAppDataRemnantsCore",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        MethodInfo tryAcquireSelfImpTokenMethod = installerEngineType.GetMethod(
+            "TryAcquireCurrentProcessNonElevatedImpersonationToken",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.NotNull(cleanupRemnantsCoreMethod);
+        Assert.NotNull(tryAcquireSelfImpTokenMethod);
+
+        const string SystemSid = "S-1-5-18";
+        const string UserASid = "S-1-5-21-100-200-300-1001";
+        string fakeUserProfile = Path.Combine(_tempRoot, "fake-interactive-profile");
+        string fakeUserSandvisorDir = Path.Combine(fakeUserProfile, "AppData", "Local", "Sandvisor");
+        Directory.CreateDirectory(fakeUserSandvisorDir);
+
+        // Case A: SYSTEM + impersonation token available -> cleanup runs strictly INSIDE impersonation callback.
+        bool insideImpersonation = false;
+        var systemCleanedUnderImpersonation = new List<(string Path, bool Impersonated)>();
+        InvokeUnwrapping(
+            cleanupRemnantsCoreMethod,
+            [
+                SystemSid,
+                null,
+                true,
+                UserASid,
+                fakeUserProfile,
+                new Func<string, Action, bool>((sid, action) =>
+                {
+                    Assert.Equal(UserASid, sid);
+                    insideImpersonation = true;
+                    try
+                    {
+                        action();
+                        return true;
+                    }
+                    finally
+                    {
+                        insideImpersonation = false;
+                    }
+                }),
+                new Func<Action, bool>(_ => false),
+                new Action<string>(dir => systemCleanedUnderImpersonation.Add((dir, insideImpersonation))),
+            ]);
+        Assert.Single(systemCleanedUnderImpersonation);
+        Assert.Equal(fakeUserSandvisorDir, systemCleanedUnderImpersonation[0].Path, StringComparer.OrdinalIgnoreCase);
+        Assert.True(systemCleanedUnderImpersonation[0].Impersonated);
+
+        // Case B: SYSTEM + no non-elevated interactive token -> graceful skip, zero privileged touches.
+        var skippedTargets = new List<string>();
+        InvokeUnwrapping(
+            cleanupRemnantsCoreMethod,
+            [
+                SystemSid,
+                null,
+                true,
+                UserASid,
+                fakeUserProfile,
+                new Func<string, Action, bool>((_, _) => false),
+                new Func<Action, bool>(_ => false),
+                new Action<string>(dir => skippedTargets.Add(dir)),
+            ]);
+        Assert.Empty(skippedTargets);
+
+        // Case C: Same user (currentSid == interactiveSid) + impersonation succeeds -> cleaned ONCE under impersonation.
+        var sameUserTargets = new List<string>();
+        bool selfImpersonationCalled = false;
+        InvokeUnwrapping(
+            cleanupRemnantsCoreMethod,
+            [
+                UserASid,
+                Path.Combine(fakeUserProfile, "AppData", "Local"),
+                true,
+                UserASid,
+                fakeUserProfile,
+                new Func<string, Action, bool>((_, action) =>
+                {
+                    action();
+                    return true;
+                }),
+                new Func<Action, bool>(_ =>
+                {
+                    selfImpersonationCalled = true;
+                    return true;
+                }),
+                new Action<string>(dir => sameUserTargets.Add(dir)),
+            ]);
+        Assert.Single(sameUserTargets);
+        Assert.False(selfImpersonationCalled);
+
+        // Case D: Elevated current user when BOTH interactive & self non-elevated impersonation fail ->
+        //         MUST skip cleanly (never fall back to elevated deletion of user-writable %LOCALAPPDATA%).
+        var elevatedFallbackTargets = new List<string>();
+        InvokeUnwrapping(
+            cleanupRemnantsCoreMethod,
+            [
+                UserASid,
+                Path.Combine(fakeUserProfile, "AppData", "Local"),
+                true,
+                UserASid,
+                fakeUserProfile,
+                new Func<string, Action, bool>((_, _) => false),
+                new Func<Action, bool>(_ => false),
+                new Action<string>(dir => elevatedFallbackTargets.Add(dir)),
+            ]);
+        Assert.Empty(elevatedFallbackTargets);
+
+        // Case E: Non-elevated current user when interactive impersonation unavailable -> cleans own folder directly.
+        var nonElevatedSelfTargets = new List<string>();
+        InvokeUnwrapping(
+            cleanupRemnantsCoreMethod,
+            [
+                UserASid,
+                Path.Combine(fakeUserProfile, "AppData", "Local"),
+                false,
+                null,
+                null,
+                new Func<string, Action, bool>((_, _) => false),
+                new Func<Action, bool>(_ => false),
+                new Action<string>(dir => nonElevatedSelfTargets.Add(dir)),
+            ]);
+        Assert.Single(nonElevatedSelfTargets);
+        Assert.Equal(fakeUserSandvisorDir, nonElevatedSelfTargets[0], StringComparer.OrdinalIgnoreCase);
+
+        // Case F: Live Windows token verification — TryAcquireCurrentProcessNonElevatedImpersonationToken
+        //         (including CreateRestrictedToken(LUA_TOKEN) fallback when elevated) yields a usable
+        //         non-elevated impersonation handle accepted by WindowsIdentity.RunImpersonated.
+        object?[] tokenArgs = [null, null];
+        bool acquiredSelfImpToken = (bool)InvokeUnwrapping(tryAcquireSelfImpTokenMethod, tokenArgs)!;
+        if (!string.Equals(PipeSecurityHelper.GetCurrentUserSid(), SystemSid, StringComparison.OrdinalIgnoreCase))
+        {
+            Assert.True(acquiredSelfImpToken);
+            using var impToken = Assert.IsType<SafeAccessTokenHandle>(tokenArgs[0]);
+            Assert.False(impToken.IsInvalid);
+            string? resolvedSid = Assert.IsType<string>(tokenArgs[1]);
+            Assert.Equal(PipeSecurityHelper.GetCurrentUserSid(), resolvedSid, StringComparer.OrdinalIgnoreCase);
+
+            bool ranImpersonated = false;
+            WindowsIdentity.RunImpersonated(impToken, () =>
+            {
+                ranImpersonated = true;
+            });
+            Assert.True(ranImpersonated);
+        }
+    }
+
+    [Fact]
+    public void SetupOptionsParsingStorePreferencePreservationAutoStartHelperHvSocketUnregisterAndWin10ContextMenuShortCircuit()
+    {
+        Assembly setupAssembly = s_setupAssembly.Value;
+        Type optionsType = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
+        Type installedInfoType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstalledVersionInfo", throwOnError: true)!;
+        Type programType = setupAssembly.GetType("Sandvisor.Setup.Program", throwOnError: true)!;
+
+        MethodInfo parseMethod = optionsType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!;
+        MethodInfo resolvePrefsMethod = programType.GetMethod(
+            "ResolveSilentInstallPreferences",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        // 1. SetupOptions supports /S, /SILENT, /VERYSILENT, --no-autostart, --no-desktop-shortcut, --no-context-menu, --keep-data, --parent-waits.
+        foreach (string silentFlag in s_silentFlags)
+        {
+            object parsed = InvokeUnwrapping(parseMethod, [new[] { silentFlag, "--no-autostart", "--no-desktop-shortcut", "--no-context-menu", "--keep-data", "--parent-waits" }])!;
+            Assert.True((bool)optionsType.GetProperty("Silent")!.GetValue(parsed)!);
+            Assert.True((bool)optionsType.GetProperty("NoAutoStart")!.GetValue(parsed)!);
+            Assert.True((bool)optionsType.GetProperty("NoDesktopShortcut")!.GetValue(parsed)!);
+            Assert.True((bool)optionsType.GetProperty("NoContextMenu")!.GetValue(parsed)!);
+            Assert.True((bool)optionsType.GetProperty("KeepData")!.GetValue(parsed)!);
+            Assert.True((bool)optionsType.GetProperty("ParentWaits")!.GetValue(parsed)!);
+        }
+
+        Assert.Throws<ArgumentException>(() => InvokeUnwrapping(parseMethod, [s_mutuallyExclusivePurgeKeepArgs]));
+
+        // 2. Store upgrade preference preservation applies whenever existing.IsInstalled is true (even without --update).
+        object existingInstalled = Activator.CreateInstance(installedInfoType, [true, "1.3.0", @"C:\Program Files\Sandvisor", true])!;
+        object freshInstall = Activator.CreateInstance(installedInfoType, [false, null, null, false])!;
+
+        object storeUpgradeOpts = InvokeUnwrapping(parseMethod, [s_storeUpgradeSilentArgs])!;
+        (bool ctxPreserved, bool desktopPreserved, bool autoStartFlag) =
+            ((bool, bool, bool))InvokeUnwrapping(
+                resolvePrefsMethod,
+                [storeUpgradeOpts, existingInstalled, new Func<bool>(() => false), new Func<bool>(() => false)])!;
+        Assert.False(ctxPreserved);
+        Assert.False(desktopPreserved);
+        Assert.False(autoStartFlag);
+
+        object explicitDisableOpts = InvokeUnwrapping(parseMethod, [s_explicitDisableSilentArgs])!;
+        (bool ctxExplicit, bool desktopExplicit, bool autoStartDefault) =
+            ((bool, bool, bool))InvokeUnwrapping(
+                resolvePrefsMethod,
+                [explicitDisableOpts, existingInstalled, new Func<bool>(() => true), new Func<bool>(() => true)])!;
+        Assert.False(ctxExplicit);
+        Assert.False(desktopExplicit);
+        Assert.True(autoStartDefault);
+
+        object freshOpts = InvokeUnwrapping(parseMethod, [s_freshSilentArgs])!;
+        (bool ctxFresh, bool desktopFresh, bool autoStartFresh) =
+            ((bool, bool, bool))InvokeUnwrapping(
+                resolvePrefsMethod,
+                [freshOpts, freshInstall, new Func<bool>(() => false), new Func<bool>(() => false)])!;
+        Assert.True(ctxFresh);
+        Assert.True(desktopFresh);
+        Assert.True(autoStartFresh);
+
+        // 3. AutoStartRegistryHelper reads/writes/migrates strictly within isolated HKCU test keys,
+        //    preserves legacy HKLM when userRootHive is null or HKCU write fails, and honors StartupApproved\Run.
+        string fakeUserRunPath = $@"{_testRegistryBasePath}\UserRun";
+        string fakeUserStartupApprovedPath = $@"{_testRegistryBasePath}\StartupApprovedRun";
+        string fakeMachineRunPath = $@"{_testRegistryBasePath}\LegacyMachineRun";
+        string fakeMachineStartupApprovedPath = $@"{_testRegistryBasePath}\LegacyMachineStartupApprovedRun";
+        const string InstallDirV1 = @"C:\Program Files\Sandvisor";
+        const string InstallDirV2 = @"D:\Apps\Sandvisor";
+
+        Assert.False(AutoStartRegistryHelper.IsEnabled(Registry.CurrentUser, fakeUserRunPath, fakeUserStartupApprovedPath));
+        AutoStartRegistryHelper.SetEnabled(true, InstallDirV1, Registry.CurrentUser, fakeUserRunPath, fakeUserStartupApprovedPath);
+        Assert.True(AutoStartRegistryHelper.IsEnabled(Registry.CurrentUser, fakeUserRunPath, fakeUserStartupApprovedPath));
+        Assert.Equal(AutoStartRegistryHelper.BuildRunCommand(InstallDirV1), AutoStartRegistryHelper.TryGetCommand(Registry.CurrentUser, fakeUserRunPath));
+
+        // Task Manager / Startup Apps disabled byte (odd first byte = 0x03) reports IsEnabled == false;
+        // enabled byte (even = 0x02) reports true; re-enabling clears StartupApproved; Remove clears both.
+        using (RegistryKey approvedKey = Registry.CurrentUser.CreateSubKey(fakeUserStartupApprovedPath, writable: true)!)
+        {
+            approvedKey.SetValue(AutoStartRegistryHelper.ValueName, s_startupApprovedDisabledBytes, RegistryValueKind.Binary);
+        }
+
+        Assert.False(AutoStartRegistryHelper.IsEnabled(Registry.CurrentUser, fakeUserRunPath, fakeUserStartupApprovedPath));
+
+        // Upgrade when HKCU Run entry is disabled in Task Manager refreshes installDir without overriding the disabled flag.
+        AutoStartRegistryHelper.MigrateOrConfigureForUser(
+            InstallDirV2,
+            isExistingInstall: true,
+            enableAutoStartOnFreshInstall: false,
+            userRootHive: Registry.CurrentUser,
+            userRunKeyPath: fakeUserRunPath,
+            machineRootHive: Registry.CurrentUser,
+            machineRunKeyPath: fakeMachineRunPath,
+            userStartupApprovedRunKeyPath: fakeUserStartupApprovedPath);
+        Assert.Equal(AutoStartRegistryHelper.BuildRunCommand(InstallDirV2), AutoStartRegistryHelper.TryGetCommand(Registry.CurrentUser, fakeUserRunPath));
+        Assert.False(AutoStartRegistryHelper.IsEnabled(Registry.CurrentUser, fakeUserRunPath, fakeUserStartupApprovedPath));
+
+        using (RegistryKey approvedKey = Registry.CurrentUser.CreateSubKey(fakeUserStartupApprovedPath, writable: true)!)
+        {
+            approvedKey.SetValue(AutoStartRegistryHelper.ValueName, s_startupApprovedEnabledBytes, RegistryValueKind.Binary);
+        }
+
+        Assert.True(AutoStartRegistryHelper.IsEnabled(Registry.CurrentUser, fakeUserRunPath, fakeUserStartupApprovedPath));
+
+        using (RegistryKey approvedKey = Registry.CurrentUser.CreateSubKey(fakeUserStartupApprovedPath, writable: true)!)
+        {
+            approvedKey.SetValue(AutoStartRegistryHelper.ValueName, s_startupApprovedDisabledBytes, RegistryValueKind.Binary);
+        }
+
+        AutoStartRegistryHelper.SetEnabled(true, InstallDirV1, Registry.CurrentUser, fakeUserRunPath, fakeUserStartupApprovedPath);
+        Assert.True(AutoStartRegistryHelper.IsEnabled(Registry.CurrentUser, fakeUserRunPath, fakeUserStartupApprovedPath));
+        using (RegistryKey? clearedApprovedKey = Registry.CurrentUser.OpenSubKey(fakeUserStartupApprovedPath, writable: false))
+        {
+            Assert.Null(clearedApprovedKey?.GetValue(AutoStartRegistryHelper.ValueName));
+        }
+
+        using (RegistryKey approvedKey = Registry.CurrentUser.CreateSubKey(fakeUserStartupApprovedPath, writable: true)!)
+        {
+            approvedKey.SetValue(AutoStartRegistryHelper.ValueName, s_startupApprovedDisabledBytes, RegistryValueKind.Binary);
+        }
+
+        AutoStartRegistryHelper.Remove(Registry.CurrentUser, fakeUserRunPath, fakeUserStartupApprovedPath);
+        Assert.False(AutoStartRegistryHelper.IsEnabled(Registry.CurrentUser, fakeUserRunPath, fakeUserStartupApprovedPath));
+        using (RegistryKey? removedApprovedKey = Registry.CurrentUser.OpenSubKey(fakeUserStartupApprovedPath, writable: false))
+        {
+            Assert.Null(removedApprovedKey?.GetValue(AutoStartRegistryHelper.ValueName));
+        }
+
+        // Session 0 upgrade (userRootHive == null): preserve legacy HKLM entry and update its path to InstallDirV2.
+        AutoStartRegistryHelper.SetEnabled(true, InstallDirV1, Registry.CurrentUser, fakeMachineRunPath);
+        AutoStartRegistryHelper.MigrateOrConfigureForUser(
+            InstallDirV2,
+            isExistingInstall: true,
+            enableAutoStartOnFreshInstall: false,
+            userRootHive: null,
+            userRunKeyPath: fakeUserRunPath,
+            machineRootHive: Registry.CurrentUser,
+            machineRunKeyPath: fakeMachineRunPath,
+            userStartupApprovedRunKeyPath: fakeUserStartupApprovedPath);
+        Assert.Equal(AutoStartRegistryHelper.BuildRunCommand(InstallDirV2), AutoStartRegistryHelper.TryGetCommand(Registry.CurrentUser, fakeMachineRunPath));
+
+        // If writing HKCU throws (e.g. read-only user hive), legacy HKLM entry MUST remain intact!
+        using (RegistryKey? readOnlyUserBase = Registry.CurrentUser.OpenSubKey(_testRegistryBasePath, writable: false))
+        {
+            Assert.NotNull(readOnlyUserBase);
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                AutoStartRegistryHelper.MigrateOrConfigureForUser(
+                    InstallDirV1,
+                    isExistingInstall: true,
+                    enableAutoStartOnFreshInstall: false,
+                    userRootHive: readOnlyUserBase,
+                    userRunKeyPath: "UserRunReadOnlyFail",
+                    machineRootHive: Registry.CurrentUser,
+                    machineRunKeyPath: fakeMachineRunPath));
+        }
+
+        Assert.Equal(AutoStartRegistryHelper.BuildRunCommand(InstallDirV2), AutoStartRegistryHelper.TryGetCommand(Registry.CurrentUser, fakeMachineRunPath));
+
+        // Upgrade migration when legacy HKLM entry was disabled in HKLM StartupApproved\Run:
+        // removes legacy HKLM Run + StartupApproved WITHOUT re-enabling auto-start in HKCU.
+        AutoStartRegistryHelper.Remove(Registry.CurrentUser, fakeUserRunPath, fakeUserStartupApprovedPath);
+        AutoStartRegistryHelper.SetEnabled(true, InstallDirV1, Registry.CurrentUser, fakeMachineRunPath, fakeMachineStartupApprovedPath);
+        using (RegistryKey machineApprovedKey = Registry.CurrentUser.CreateSubKey(fakeMachineStartupApprovedPath, writable: true)!)
+        {
+            machineApprovedKey.SetValue(AutoStartRegistryHelper.ValueName, s_startupApprovedDisabledBytes, RegistryValueKind.Binary);
+        }
+
+        Assert.False(AutoStartRegistryHelper.IsEnabled(Registry.CurrentUser, fakeMachineRunPath, fakeMachineStartupApprovedPath));
+        AutoStartRegistryHelper.MigrateOrConfigureForUser(
+            InstallDirV2,
+            isExistingInstall: true,
+            enableAutoStartOnFreshInstall: true,
+            userRootHive: Registry.CurrentUser,
+            userRunKeyPath: fakeUserRunPath,
+            machineRootHive: Registry.CurrentUser,
+            machineRunKeyPath: fakeMachineRunPath,
+            userStartupApprovedRunKeyPath: fakeUserStartupApprovedPath,
+            machineStartupApprovedRunKeyPath: fakeMachineStartupApprovedPath);
+        Assert.False(AutoStartRegistryHelper.IsEnabled(Registry.CurrentUser, fakeUserRunPath, fakeUserStartupApprovedPath));
+        Assert.Null(AutoStartRegistryHelper.TryGetCommand(Registry.CurrentUser, fakeUserRunPath));
+        Assert.Null(AutoStartRegistryHelper.TryGetCommand(Registry.CurrentUser, fakeMachineRunPath));
+        using (RegistryKey? clearedMachineApproved = Registry.CurrentUser.OpenSubKey(fakeMachineStartupApprovedPath, writable: false))
+        {
+            Assert.Null(clearedMachineApproved?.GetValue(AutoStartRegistryHelper.ValueName));
+        }
+
+        // Successful legacy HKLM migration writes HKCU first and then removes legacy HKLM entry.
+        AutoStartRegistryHelper.SetEnabled(true, InstallDirV1, Registry.CurrentUser, fakeMachineRunPath, fakeMachineStartupApprovedPath);
+        AutoStartRegistryHelper.MigrateOrConfigureForUser(
+            InstallDirV2,
+            isExistingInstall: true,
+            enableAutoStartOnFreshInstall: false,
+            userRootHive: Registry.CurrentUser,
+            userRunKeyPath: fakeUserRunPath,
+            machineRootHive: Registry.CurrentUser,
+            machineRunKeyPath: fakeMachineRunPath,
+            userStartupApprovedRunKeyPath: fakeUserStartupApprovedPath,
+            machineStartupApprovedRunKeyPath: fakeMachineStartupApprovedPath);
+        Assert.False(AutoStartRegistryHelper.IsEnabled(Registry.CurrentUser, fakeMachineRunPath, fakeMachineStartupApprovedPath));
+        Assert.Equal(AutoStartRegistryHelper.BuildRunCommand(InstallDirV2), AutoStartRegistryHelper.TryGetCommand(Registry.CurrentUser, fakeUserRunPath));
+
+        // Fresh install with --no-autostart does not create user Run value.
+        AutoStartRegistryHelper.Remove(Registry.CurrentUser, fakeUserRunPath, fakeUserStartupApprovedPath);
+        AutoStartRegistryHelper.MigrateOrConfigureForUser(
+            InstallDirV1,
+            isExistingInstall: false,
+            enableAutoStartOnFreshInstall: false,
+            userRootHive: Registry.CurrentUser,
+            userRunKeyPath: fakeUserRunPath,
+            machineRootHive: Registry.CurrentUser,
+            machineRunKeyPath: fakeMachineRunPath,
+            userStartupApprovedRunKeyPath: fakeUserStartupApprovedPath);
+        Assert.False(AutoStartRegistryHelper.IsEnabled(Registry.CurrentUser, fakeUserRunPath, fakeUserStartupApprovedPath));
+
+        // 4. HvSocket.UnregisterGuestCommunicationService removes only targeted GUIDs and preserves Plan9ServiceId.
+        string fakeHvSocketBase = $@"{_testRegistryBasePath}\GuestCommunicationServices";
+        Guid[] allGuids =
+        [
+            SandvisorConstants.ControlChannelServiceId,
+            SandvisorConstants.RdpTunnelServiceId,
+            SandvisorConstants.VpnTunnelServiceId,
+            SandvisorConstants.Plan9ServiceId,
+        ];
+        for (int i = 0; i < allGuids.Length; i++)
+        {
+            using RegistryKey created = Registry.CurrentUser.CreateSubKey(
+                $@"{fakeHvSocketBase}\{allGuids[i].ToString("D").ToUpperInvariant()}",
+                writable: true)!;
+            created.SetValue("ElementName", $"svc-{i}", RegistryValueKind.String);
+        }
+
+        HvSocket.UnregisterGuestCommunicationService(Registry.CurrentUser, fakeHvSocketBase, SandvisorConstants.ControlChannelServiceId);
+        HvSocket.UnregisterGuestCommunicationService(Registry.CurrentUser, fakeHvSocketBase, SandvisorConstants.RdpTunnelServiceId);
+        HvSocket.UnregisterGuestCommunicationService(Registry.CurrentUser, fakeHvSocketBase, SandvisorConstants.VpnTunnelServiceId);
+
+        Assert.Null(Registry.CurrentUser.OpenSubKey($@"{fakeHvSocketBase}\{SandvisorConstants.ControlChannelServiceId.ToString("D").ToUpperInvariant()}"));
+        Assert.Null(Registry.CurrentUser.OpenSubKey($@"{fakeHvSocketBase}\{SandvisorConstants.RdpTunnelServiceId.ToString("D").ToUpperInvariant()}"));
+        Assert.Null(Registry.CurrentUser.OpenSubKey($@"{fakeHvSocketBase}\{SandvisorConstants.VpnTunnelServiceId.ToString("D").ToUpperInvariant()}"));
+        using RegistryKey? plan9Key = Registry.CurrentUser.OpenSubKey($@"{fakeHvSocketBase}\{SandvisorConstants.Plan9ServiceId.ToString("D").ToUpperInvariant()}");
+        Assert.NotNull(plan9Key);
+
+        // 5. Win10 ModernContextMenuRegistrar short-circuit skips PowerShell, refuses Install, and cleans legacy keys on Uninstall.
+        string fakeWin10Packages = $@"{_testRegistryBasePath}\Win10Packages";
+        string fakeWin10Classes = $@"{_testRegistryBasePath}\Win10Classes";
+        using (RegistryKey legacyKey = Registry.CurrentUser.CreateSubKey($@"{fakeWin10Classes}\*\shell\Sandvisor", writable: true)!)
+        {
+            legacyKey.SetValue(string.Empty, "legacy");
+        }
+
+        Assert.False(ModernContextMenuRegistrar.CanRegisterInDirectoryCore(_tempRoot, isSupportedOs: false));
+        var win10Registrar = new ModernContextMenuRegistrar(
+            Registry.CurrentUser,
+            fakeWin10Packages,
+            fakeWin10Classes,
+            isSupportedOs: false);
+        Assert.False(win10Registrar.IsInstalled());
+        (bool win10InstallOk, string? win10InstallErr) = win10Registrar.Install(_tempRoot);
+        Assert.False(win10InstallOk);
+        Assert.Equal(ModernContextMenuRegistrar.UnsupportedOsError, win10InstallErr);
+        Assert.Null(Registry.CurrentUser.OpenSubKey($@"{fakeWin10Classes}\*\shell\Sandvisor"));
+
+        using (RegistryKey legacyKey2 = Registry.CurrentUser.CreateSubKey($@"{fakeWin10Classes}\Directory\shell\Sandvisor", writable: true)!)
+        {
+            legacyKey2.SetValue(string.Empty, "legacy2");
+        }
+
+        (bool win10UninstallOk, string? win10UninstallErr) = win10Registrar.Uninstall(allUsers: true);
+        Assert.True(win10UninstallOk);
+        Assert.Null(win10UninstallErr);
+        Assert.Null(Registry.CurrentUser.OpenSubKey($@"{fakeWin10Classes}\Directory\shell\Sandvisor"));
+    }
+
     public void Dispose()
     {
         for (int i = _junctionPaths.Count - 1; i >= 0; i--)
@@ -776,6 +1597,15 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             {
                 // Best-effort temp root cleanup.
             }
+        }
+
+        try
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(_testRegistryBasePath, throwOnMissingSubKey: false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best-effort isolated test registry cleanup.
         }
     }
 
@@ -893,6 +1723,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "InstallerEngine.cs"),
             Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "ServiceControlManager.cs"),
             Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "SetupDiagnosticLog.cs"),
+            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "SetupOptions.cs"),
         ];
 
         DateTime sourceWriteTimeUtc = DateTime.MinValue;
@@ -1079,7 +1910,8 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         Assert.False(armReport.CanInstallSilent);
         Assert.Equal(3, (int)InvokeUnwrapping(resolveExitCodeMethod, [armReport])!);
 
-        // 7. Low install disk space (< 500 MB) -> InstallBlocker, silent exit code 6.
+        // 7. Low or unavailable install disk space (< 500 MB or query failure) -> InstallBlocker, silent exit code 6;
+        //    architecture blocker takes precedence (exit code 3) when both fail.
         FakeHostPrerequisiteProbe lowDiskProbe = FakeHostPrerequisiteProbe.CreateLowInstallDisk();
         HostPrerequisiteReport lowDiskReport = HostPrerequisiteEvaluator.Evaluate(
             dataRootPath: _tempRoot,
@@ -1088,6 +1920,26 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             probe: lowDiskProbe);
         Assert.False(lowDiskReport.CanInstallSilent);
         Assert.Equal(6, (int)InvokeUnwrapping(resolveExitCodeMethod, [lowDiskReport])!);
+
+        FakeHostPrerequisiteProbe unavailableDiskProbe = FakeHostPrerequisiteProbe.CreateReady();
+        unavailableDiskProbe.DiskQuerySucceeds = false;
+        HostPrerequisiteReport unavailableDiskReport = HostPrerequisiteEvaluator.Evaluate(
+            dataRootPath: _tempRoot,
+            installDirectory: _tempRoot,
+            includeInstallDriveCheck: true,
+            probe: unavailableDiskProbe);
+        Assert.False(unavailableDiskReport.CanInstallSilent);
+        Assert.Equal(6, (int)InvokeUnwrapping(resolveExitCodeMethod, [unavailableDiskReport])!);
+
+        FakeHostPrerequisiteProbe archAndLowDiskProbe = FakeHostPrerequisiteProbe.CreateArm64();
+        archAndLowDiskProbe.AvailableDiskBytes = 128UL * 1024 * 1024;
+        HostPrerequisiteReport archAndLowDiskReport = HostPrerequisiteEvaluator.Evaluate(
+            dataRootPath: _tempRoot,
+            installDirectory: _tempRoot,
+            includeInstallDriveCheck: true,
+            probe: archAndLowDiskProbe);
+        Assert.False(archAndLowDiskReport.CanInstallSilent);
+        Assert.Equal(3, (int)InvokeUnwrapping(resolveExitCodeMethod, [archAndLowDiskReport])!);
 
         // 8. Missing WindowsComponents preserves all 5 required component checks (including diskpart/bcdedit/dism).
         FakeHostPrerequisiteProbe missingToolsProbe = FakeHostPrerequisiteProbe.CreateReady();

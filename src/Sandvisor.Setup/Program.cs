@@ -66,7 +66,7 @@ public static class Program
                 InstallerEngine.WaitForParentProcessExit(options.WaitForPid);
             }
 
-            // Self-removing uninstall handoff runs BEFORE acquiring the single-instance mutex so the spawned
+            // Self-removing uninstall handoff runs BEFORE acquiring the single-instance lock so the spawned
             // uninstall worker never deadlocks against its parent process.
             if (options.Uninstall && !options.IsUninstallWorker)
             {
@@ -75,18 +75,38 @@ public static class Program
                     ?? existing.InstallLocation
                     ?? InstallerEngine.DefaultInstallDirectory;
 
+                InstallerEngine.ResetWorkingDirectoryIfInside(targetDir);
+
                 if (InstallerEngine.IsRunningFromDirectory(targetDir))
                 {
                     try
                     {
+                        if (options.Silent)
+                        {
+                            return RunSynchronousSilentUninstallHandoffWithLockProbe(
+                                tryAcquireLockProbe: () => TryAcquireAdminInstanceLock(waitTimeout: TimeSpan.Zero),
+                                runHandoff: () =>
+                                {
+                                    SetupDiagnosticLog.Info($"Running synchronous silent uninstall handoff from '{targetDir}'.");
+                                    return InstallerEngine.RunSynchronousTempUninstallWorker(
+                                        installDir: targetDir,
+                                        purgeData: options.PurgeData,
+                                        keepData: options.KeepData,
+                                        autoConfirm: options.AutoConfirmUninstall,
+                                        language: options.InitialLanguage,
+                                        theme: options.InitialTheme);
+                                });
+                        }
+
                         SetupDiagnosticLog.Info($"Handing off uninstall from '{targetDir}' to temporary uninstall worker.");
                         InstallerEngine.SpawnTempUninstallWorker(
                             installDir: targetDir,
-                            silent: options.Silent,
+                            silent: false,
                             purgeData: options.PurgeData,
                             autoConfirm: options.AutoConfirmUninstall,
                             language: options.InitialLanguage,
-                            theme: options.InitialTheme);
+                            theme: options.InitialTheme,
+                            keepData: options.KeepData);
                         return 0;
                     }
                     catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -102,7 +122,7 @@ public static class Program
             // Use an exclusive lock file inside an Admin+SYSTEM-only directory under %WINDIR%\Temp
             // so standard users cannot squat or DoS the lock (unlike a Global\ named mutex) and
             // --uninstall --purge-data on C:\ProgramData\Sandvisor never collides with the lock.
-            using FileStream? instanceLock = TryAcquireAdminInstanceLock(
+            FileStream? instanceLock = TryAcquireAdminInstanceLock(
                 waitTimeout: options.IsUninstallWorker ? TimeSpan.FromSeconds(5) : TimeSpan.Zero);
             if (instanceLock is null)
             {
@@ -112,16 +132,19 @@ public static class Program
                 return 4;
             }
 
+            int exitCode = 1;
             try
             {
                 if (options.Silent)
                 {
-                    return RunSilent(options);
+                    exitCode = RunSilent(options);
+                    return exitCode;
                 }
 
                 RuntimeBootstrap.EnsureAvaloniaNativeLibrariesLoaded();
                 App.CurrentOptions = options;
-                return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+                exitCode = BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+                return exitCode;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
@@ -130,7 +153,14 @@ public static class Program
             }
             finally
             {
-                if (options.IsUninstallWorker)
+                instanceLock.Dispose();
+
+                if (options.Uninstall && exitCode is 0 or InstallerEngine.ExitCodeRebootRequired)
+                {
+                    TryDeleteEmptySingleInstanceLockDirectory();
+                }
+
+                if (options.IsUninstallWorker && !options.ParentWaits)
                 {
                     InstallerEngine.ScheduleSelfTempCleanup();
                 }
@@ -171,11 +201,20 @@ public static class Program
         {
             if (options.Uninstall)
             {
+                InstallerEngine.ResetWorkingDirectoryIfInside(targetDir);
                 var uninstallRequest = new UninstallRequest(
                     InstallDirectory: targetDir,
-                    PurgeData: options.PurgeData);
+                    PurgeData: options.PurgeData,
+                    KeepData: options.KeepData,
+                    AutoCleanEmptyDataRoot: !options.PurgeData && !options.KeepData);
 
-                engine.UninstallAsync(uninstallRequest, progress).GetAwaiter().GetResult();
+                UninstallResult result = engine.UninstallAsync(uninstallRequest, progress).GetAwaiter().GetResult();
+                if (result.UsedRebootFallback)
+                {
+                    Console.WriteLine("Sandvisor uninstalled. A restart is required to finish removing locked files.");
+                    return InstallerEngine.ExitCodeRebootRequired;
+                }
+
                 Console.WriteLine("Sandvisor uninstalled successfully.");
                 return 0;
             }
@@ -235,12 +274,9 @@ public static class Program
                 }
             }
 
-            bool installContextMenu = options.Update
-                ? InstallerEngine.ReadPersistedContextMenuPreference()
-                : true;
-            bool createDesktopShortcut = options.Update
-                ? ShortcutHelper.DoesDesktopShortcutExist()
-                : true;
+            (bool installContextMenu, bool createDesktopShortcut, bool enableAutoStart) = ResolveSilentInstallPreferences(
+                options,
+                existing);
 
             var installRequest = new InstallRequest(
                 InstallDirectory: targetDir,
@@ -248,7 +284,8 @@ public static class Program
                 InstallContextMenu: installContextMenu,
                 CreateShortcuts: true,
                 PayloadDirectory: options.PayloadDirectory,
-                CreateDesktopShortcut: createDesktopShortcut);
+                CreateDesktopShortcut: createDesktopShortcut,
+                EnableAutoStart: enableAutoStart);
 
             engine.InstallAsync(installRequest, progress).GetAwaiter().GetResult();
 
@@ -334,6 +371,82 @@ public static class Program
             {
                 return null;
             }
+        }
+    }
+
+    internal static int RunSynchronousSilentUninstallHandoffWithLockProbe(
+        Func<IDisposable?> tryAcquireLockProbe,
+        Func<int> runHandoff)
+    {
+        ArgumentNullException.ThrowIfNull(tryAcquireLockProbe);
+        ArgumentNullException.ThrowIfNull(runHandoff);
+
+        // Probe the single-instance lock BEFORE relocating Sandvisor-Setup.exe so a concurrent
+        // installer/updater/uninstaller instance is rejected with exit code 4 without disturbing
+        // the live installation directory. Immediately release the probe handle so the spawned
+        // child worker can acquire the lock without deadlocking against its waiting parent.
+        using (IDisposable? probeLock = tryAcquireLockProbe())
+        {
+            if (probeLock is null)
+            {
+                SetupDiagnosticLog.Warning("Another Sandvisor Setup instance is already running.");
+                TryAttachParentConsole();
+                Console.Error.WriteLine("Another Sandvisor installer or update is already in progress.");
+                return 4;
+            }
+        }
+
+        return runHandoff();
+    }
+
+    internal static (bool InstallContextMenu, bool CreateDesktopShortcut, bool EnableAutoStart)
+        ResolveSilentInstallPreferences(
+            SetupOptions options,
+            InstalledVersionInfo existing,
+            Func<bool>? persistedContextMenuReader = null,
+            Func<bool>? desktopShortcutExistsReader = null)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(existing);
+
+        bool installContextMenu = options.NoContextMenu
+            ? false
+            : existing.IsInstalled
+                ? (persistedContextMenuReader ?? InstallerEngine.ReadPersistedContextMenuPreference)()
+                : true;
+
+        bool createDesktopShortcut = options.NoDesktopShortcut
+            ? false
+            : existing.IsInstalled
+                ? (desktopShortcutExistsReader ?? ShortcutHelper.DoesDesktopShortcutExist)()
+                : true;
+
+        bool enableAutoStart = !options.NoAutoStart;
+        return (installContextMenu, createDesktopShortcut, enableAutoStart);
+    }
+
+    internal static bool TryDeleteEmptySingleInstanceLockDirectory(string? lockRootOverride = null)
+    {
+        string lockRoot = !string.IsNullOrWhiteSpace(lockRootOverride)
+            ? lockRootOverride
+            : Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                "Temp",
+                SingleInstanceLockDirName);
+
+        try
+        {
+            if (!Directory.Exists(lockRoot) || DirectoryAclHelper.IsDirectoryReparsePoint(lockRoot))
+            {
+                return false;
+            }
+
+            Directory.Delete(lockRoot, recursive: false);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 
