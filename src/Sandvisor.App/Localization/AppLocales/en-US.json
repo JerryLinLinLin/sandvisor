@@ -359,6 +359,7 @@
   "Onboarding.Step1Eyebrow": "",
   "Onboarding.Step1Title": "Select a Windows 11 ISO",
   "Onboarding.Step1Subtitle": "Pick an official Windows 11 ISO. Sandvisor builds one clean local base image automatically without modifying your host system.",
+  "Onboarding.DownloadFromMicrosoft": "Download from Microsoft",
   "Onboarding.DropIsoTitle": "Drop a Windows 11 .iso file here, or click to browse",
   "Onboarding.DropIsoSubtitle": "Supports Windows 11 Pro / Enterprise / Education (x64 / ARM64)",
   "Onboarding.BrowseIsoButton": "Browse ISO file",

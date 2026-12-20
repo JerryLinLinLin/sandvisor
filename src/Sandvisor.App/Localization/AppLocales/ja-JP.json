@@ -359,6 +359,7 @@
   "Onboarding.Step1Eyebrow": "",
   "Onboarding.Step1Title": "Windows 11 ISO を選択",
   "Onboarding.Step1Subtitle": "公式の Windows 11 ISO を選択してください。お使いの PC を変更することなく、ローカルにクリーンなベースイメージを自動構築します。",
+  "Onboarding.DownloadFromMicrosoft": "Microsoft からダウンロード",
   "Onboarding.DropIsoTitle": "Windows 11 の .iso ファイルをここにドロップ、またはクリックして参照",
   "Onboarding.DropIsoSubtitle": "Windows 11 Pro / Enterprise / Education（x64 / ARM64）に対応",
   "Onboarding.BrowseIsoButton": "ISO ファイルを参照",

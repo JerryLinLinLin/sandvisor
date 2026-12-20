@@ -564,7 +564,24 @@
                      LineHeight="22"
                      Foreground="{DynamicResource InkSecondaryBrush}"
                      TextWrapping="Wrap"
-                     Margin="0,0,0,24" />
+                     Margin="0,0,0,10" />
+          <Button x:Name="DownloadFromMicrosoftLinkButton"
+                  Classes="OnboardingExternalLink"
+                  Margin="0,0,0,20"
+                  Command="{Binding OpenMicrosoftIsoDownloadCommand}"
+                  ToolTip.Tip="{x:Static vm:OnboardingViewModel.MicrosoftWindows11DownloadUrl}">
+            <StackPanel Orientation="Horizontal"
+                        Spacing="5"
+                        VerticalAlignment="Center">
+              <TextBlock Classes="OnboardingExternalLinkLabel"
+                         Text="{Binding OnboardingDownloadFromMicrosoft, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <controls:SvgIcon Kind="ExternalLink"
+                                IconSize="13"
+                                StrokeThickness="1.8"
+                                VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
 
           <Border x:Name="IsoDropBox"
                   Classes="IsoDropBox"

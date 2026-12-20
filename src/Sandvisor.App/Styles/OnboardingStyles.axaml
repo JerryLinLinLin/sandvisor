@@ -63,6 +63,33 @@
     <Setter Property="Stroke" Value="{DynamicResource AccentTextBrush}" />
   </Style>
 
+  <Style Selector="Button.OnboardingExternalLink">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Padding" Value="0,2" />
+    <Setter Property="MinHeight" Value="0" />
+    <Setter Property="HorizontalAlignment" Value="Left" />
+    <Setter Property="HorizontalContentAlignment" Value="Left" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontWeight" Value="Medium" />
+  </Style>
+  <Style Selector="Button.OnboardingExternalLink:pointerover">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Button.OnboardingExternalLink:pressed">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Opacity" Value="0.78" />
+  </Style>
+  <Style Selector="Button.OnboardingExternalLink TextBlock.OnboardingExternalLinkLabel">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Button.OnboardingExternalLink:pointerover TextBlock.OnboardingExternalLinkLabel">
+    <Setter Property="TextDecorations" Value="Underline" />
+  </Style>
+
   <Style Selector="Border.EditionRowHost">
     <Setter Property="Background" Value="Transparent" />
     <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />

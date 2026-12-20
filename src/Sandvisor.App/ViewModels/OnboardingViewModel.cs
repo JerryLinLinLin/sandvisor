@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Sandvisor.App.Localization;
@@ -76,6 +78,8 @@ public sealed partial class OnboardingBuildStepItem : ObservableObject
 
 public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 {
+    public const string MicrosoftWindows11DownloadUrl = "https://www.microsoft.com/software-download/windows11";
+
     private readonly ISandvisorBackendClient _backend;
     private readonly Func<Task> _refreshStateAsync;
     private readonly Func<bool, NavigationSection, Task> _onExitOnboardingAsync;
@@ -155,6 +159,8 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     public TimeSpan BuildPollInterval { get; set; } = TimeSpan.FromMilliseconds(800);
 
     public TimeSpan EnvRemediationPollInterval { get; set; } = TimeSpan.FromMilliseconds(500);
+
+    internal Action<string>? OpenExternalUrlOverride { get; set; }
 
     public ObservableCollection<IsoEditionItemViewModel> IsoEditions { get; } = [];
 
@@ -1078,6 +1084,28 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     private void ToggleTheme()
     {
         _toggleTheme();
+    }
+
+    [RelayCommand]
+    private void OpenMicrosoftIsoDownload()
+    {
+        if (OpenExternalUrlOverride is { } opener)
+        {
+            opener(MicrosoftWindows11DownloadUrl);
+            return;
+        }
+
+        try
+        {
+            using Process? _ = Process.Start(new ProcessStartInfo(MicrosoftWindows11DownloadUrl)
+            {
+                UseShellExecute = true,
+            });
+        }
+        catch (Win32Exception ex)
+        {
+            AppDiagnostics.Warning("Onboarding", $"Failed to open Microsoft Windows 11 download URL: {ex.Message}");
+        }
     }
 
     [RelayCommand]

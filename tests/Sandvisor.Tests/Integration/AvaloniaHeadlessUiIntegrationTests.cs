@@ -3197,6 +3197,88 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             OnboardingView onboardingView = FindSingleDescendant<OnboardingView>(window);
             Assert.True(onboardingView.IsVisible);
 
+            // Step 1a exposes the official Microsoft Windows 11 download link directly beneath the subtitle.
+            Button? downloadLinkButton = onboardingView.FindControl<Button>("DownloadFromMicrosoftLinkButton");
+            Assert.NotNull(downloadLinkButton);
+            Assert.True(downloadLinkButton.IsVisible);
+            Assert.True(downloadLinkButton.IsEnabled);
+            Assert.Equal(OnboardingViewModel.MicrosoftWindows11DownloadUrl, ToolTip.GetTip(downloadLinkButton));
+
+            TextBlock downloadLinkText = Assert.Single(downloadLinkButton.GetVisualDescendants().OfType<TextBlock>());
+            SvgIcon downloadLinkIcon = Assert.Single(downloadLinkButton.GetVisualDescendants().OfType<SvgIcon>());
+            Assert.Equal(Loc.Instance.OnboardingDownloadFromMicrosoft, downloadLinkText.Text);
+            Assert.Equal(IconKind.ExternalLink, downloadLinkIcon.Kind);
+
+            string? openedDownloadUrl = null;
+            viewModel.Onboarding.OpenExternalUrlOverride = url => openedDownloadUrl = url;
+            Assert.NotNull(downloadLinkButton.Command);
+            downloadLinkButton.Command.Execute(downloadLinkButton.CommandParameter);
+            Assert.Equal(OnboardingViewModel.MicrosoftWindows11DownloadUrl, openedDownloadUrl);
+
+            // Hover + ToolTip regression: underline & accent styling stay scoped to the link label
+            // and never bleed into the button's hosted ToolTip popup TextBlock.
+            Point? linkOrigin = downloadLinkButton.TranslatePoint(new Point(10, 10), window);
+            Assert.NotNull(linkOrigin);
+            try
+            {
+                window.MouseMove(linkOrigin.Value);
+                ToolTip.SetIsOpen(downloadLinkButton, true);
+                PumpUi(window);
+
+                Assert.True(downloadLinkButton.IsPointerOver);
+                Assert.Equal(TextDecorations.Underline, downloadLinkText.TextDecorations);
+
+                AvaloniaProperty? toolTipProperty = AvaloniaPropertyRegistry.Instance.FindRegistered(typeof(ToolTip), "ToolTip");
+                Assert.NotNull(toolTipProperty);
+                ToolTip? openToolTip = downloadLinkButton.GetValue(toolTipProperty) as ToolTip;
+                Assert.NotNull(openToolTip);
+                openToolTip.UpdateLayout();
+
+                TextBlock tipTextBlock = Assert.Single(openToolTip.GetVisualDescendants().OfType<TextBlock>());
+                Assert.Equal(OnboardingViewModel.MicrosoftWindows11DownloadUrl, tipTextBlock.Text);
+                Assert.Null(tipTextBlock.TextDecorations);
+                Assert.Equal(
+                    Assert.IsType<SolidColorBrush>(window.FindResource("TooltipFgBrush")).Color,
+                    Assert.IsType<SolidColorBrush>(tipTextBlock.Foreground).Color);
+            }
+            finally
+            {
+                ToolTip.SetIsOpen(downloadLinkButton, false);
+                window.MouseMove(new Point(1, 1));
+                PumpUi(window);
+            }
+
+            string? onboardingScreenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            if (!string.IsNullOrWhiteSpace(onboardingScreenshotDir))
+            {
+                double originalWidth = window.Width;
+                double originalHeight = window.Height;
+
+                CaptureIfRequested(window, onboardingScreenshotDir, "oobe-step1-select-iso-en-light.png");
+
+                viewModel.Onboarding.ToggleThemeCommand.Execute(null);
+                PumpUi(window);
+                CaptureIfRequested(window, onboardingScreenshotDir, "oobe-step1-select-iso-en-dark.png");
+
+                window.Width = 820;
+                window.Height = 560;
+                PumpUi(window);
+                CaptureIfRequested(window, onboardingScreenshotDir, "oobe-step1-select-iso-compact-dark.png", minWidth: 800, minHeight: 540);
+
+                window.Width = originalWidth;
+                window.Height = originalHeight;
+                viewModel.Onboarding.ToggleThemeCommand.Execute(null);
+                PumpUi(window);
+            }
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+            Assert.Equal(Loc.Instance.OnboardingDownloadFromMicrosoft, downloadLinkText.Text);
+            CaptureIfRequested(window, onboardingScreenshotDir, "oobe-step1-select-iso-zh-light.png");
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+            Assert.Equal(Loc.Instance.OnboardingDownloadFromMicrosoft, downloadLinkText.Text);
+
             // Step 1a -> Step 1b: Inspect ISO shows ONLY RAIL-supported editions (Pro & Enterprise, excluding Home) and auto-selects first.
             await viewModel.Onboarding.InspectIsoAsync(@"D:\ISOs\Win11_25H2_x64.iso");
             PumpUi(window);
@@ -3244,7 +3326,6 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Single(viewModel.Library.BaseImages);
             Assert.Empty(viewModel.Library.Templates);
             Assert.Equal(Loc.Instance.OnboardingCreateDefaultTemplateButton, viewModel.Onboarding.TemplateStepContinueLabel);
-            string? onboardingScreenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
             CaptureIfRequested(window, onboardingScreenshotDir, "oobe-step3-choice-default-light.png");
 
             // Capture Custom Template selected state in Dark mode before starting build.
