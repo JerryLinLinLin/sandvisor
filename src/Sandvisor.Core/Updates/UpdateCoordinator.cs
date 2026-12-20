@@ -180,28 +180,61 @@ public sealed class UpdateCoordinator : IDisposable
         _persistedState = LoadPersistedStateOrDefault();
 
         // Detect first boot after an upgrade and clean up leftover local download temp files.
+        // Never mutate persisted updater state from unsigned dev or portable runs outside the
+        // registered install directory, so they cannot clobber a production installation's state.
         string? justUpdatedFrom = null;
-        if (!string.IsNullOrWhiteSpace(_persistedState.LastRunningVersion)
-            && SemVer2.TryParseLenient(_persistedState.LastRunningVersion, out SemVer2 prevVer)
-            && _currentSemVer > prevVer)
+        if (_isSupportedInstall)
         {
-            justUpdatedFrom = prevVer.NormalizedString;
-        }
-
-        if (!string.Equals(_persistedState.LastRunningVersion, _currentVersion, StringComparison.OrdinalIgnoreCase))
-        {
-            _persistedState = _persistedState with { LastRunningVersion = _currentVersion };
-            if (!string.IsNullOrWhiteSpace(_persistedState.StagedVersion)
-                && SemVer2.TryParseLenient(_persistedState.StagedVersion, out SemVer2 stagedVer)
-                && stagedVer <= _currentSemVer)
+            SemVer2 prevVer = default;
+            bool hasPrevVer = !string.IsNullOrWhiteSpace(_persistedState.LastRunningVersion)
+                && SemVer2.TryParseLenient(_persistedState.LastRunningVersion, out prevVer);
+            if (hasPrevVer && _currentSemVer > prevVer)
             {
-                _persistedState = ClearStagedFields(_persistedState);
+                justUpdatedFrom = prevVer.NormalizedString;
             }
 
-            PersistStateBestEffort(_persistedState);
-        }
+            bool stateChanged = false;
+            if (!_persistedState.Channel.HasValue)
+            {
+                // Persist Pre-release sticky channel once a user runs or upgrades from a pre-release build
+                // so graduating to a newer Stable release never silently reverts them to Stable.
+                bool upgradedFromPrereleaseVersion = hasPrevVer
+                    && prevVer.IsPrerelease
+                    && _currentSemVer >= prevVer;
+                bool upgradedFromPrereleaseStage = _persistedState.StagedChannel == UpdateChannel.Prerelease
+                    && !string.IsNullOrWhiteSpace(_persistedState.StagedVersion)
+                    && SemVer2.TryParseLenient(_persistedState.StagedVersion, out SemVer2 stagedChannelVer)
+                    && stagedChannelVer <= _currentSemVer;
 
-        CleanupStaleLocalDownloadTempFilesBestEffort();
+                if (_currentSemVer.IsPrerelease
+                    || upgradedFromPrereleaseVersion
+                    || upgradedFromPrereleaseStage)
+                {
+                    _persistedState = _persistedState with { Channel = UpdateChannel.Prerelease };
+                    stateChanged = true;
+                }
+            }
+
+            if (!string.Equals(_persistedState.LastRunningVersion, _currentVersion, StringComparison.OrdinalIgnoreCase))
+            {
+                _persistedState = _persistedState with { LastRunningVersion = _currentVersion };
+                if (!string.IsNullOrWhiteSpace(_persistedState.StagedVersion)
+                    && SemVer2.TryParseLenient(_persistedState.StagedVersion, out SemVer2 stagedVer)
+                    && stagedVer <= _currentSemVer)
+                {
+                    _persistedState = ClearStagedFields(_persistedState);
+                }
+
+                stateChanged = true;
+            }
+
+            if (stateChanged)
+            {
+                PersistStateBestEffort(_persistedState);
+            }
+
+            CleanupStaleLocalDownloadTempFilesBestEffort();
+        }
 
         _currentSnapshot = BuildInitialSnapshot(justUpdatedFrom);
 
@@ -316,7 +349,7 @@ public sealed class UpdateCoordinator : IDisposable
         bool? autoDownloadEnabled = null,
         CancellationToken cancellationToken = default)
     {
-        if (IsDisposed)
+        if (IsDisposed || !_isSupportedInstall)
         {
             return CurrentSnapshot;
         }
@@ -363,7 +396,7 @@ public sealed class UpdateCoordinator : IDisposable
 
             _persistedState = _persistedState with
             {
-                Channel = newChannel,
+                Channel = channel ?? _persistedState.Channel,
                 AutoCheckEnabled = newAutoCheck,
                 AutoDownloadEnabled = newAutoDownload,
             };
@@ -389,13 +422,12 @@ public sealed class UpdateCoordinator : IDisposable
 
         RaiseStateChanged(snapshot);
 
-        if (channelChanged && _isSupportedInstall)
+        if (channelChanged)
         {
             return await CheckForUpdatesAsync(isManual: true, cancellationToken).ConfigureAwait(false);
         }
 
         if (autoDownloadEnabled == true
-            && _isSupportedInstall
             && CurrentSnapshot.Phase == UpdatePhase.Available
             && _latestManifest is not null)
         {
@@ -899,7 +931,7 @@ public sealed class UpdateCoordinator : IDisposable
 
     public async Task<UpdateStateSnapshot> SkipCurrentUpdateAsync(CancellationToken cancellationToken = default)
     {
-        if (IsDisposed || !await TryEnterOperationGateAsync(cancellationToken).ConfigureAwait(false))
+        if (IsDisposed || !_isSupportedInstall || !await TryEnterOperationGateAsync(cancellationToken).ConfigureAwait(false))
         {
             return CurrentSnapshot;
         }
