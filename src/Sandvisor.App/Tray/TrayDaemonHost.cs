@@ -78,6 +78,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private IReadOnlyList<RunningSandboxInfo> _lastKnownRunningSandboxes = [];
     private WarmStandbyStatus? _lastKnownStandbyStatus;
     private bool _lastKnownServiceConnected = true;
+    private bool _lastKnownHostEnvironmentReady = true;
     private int _activeBackgroundLaunches;
     private int _lastKnownRunningCount;
     private int _gracePeriodSeconds = 30;
@@ -388,7 +389,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 connected: true,
                 state: response.State,
                 running: response.RunningSandboxes,
-                standby: response.StandbyStatus);
+                standby: response.StandbyStatus,
+                hostEnvironmentReady: response.IsHostEnvironmentReady);
 
             int runningCount = response.RunningSandboxes?.Count ?? 0;
             Volatile.Write(ref _lastKnownRunningCount, runningCount);
@@ -681,7 +683,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
             connected: true,
             state: response.State,
             running: response.RunningSandboxes,
-            standby: response.StandbyStatus);
+            standby: response.StandbyStatus,
+            hostEnvironmentReady: response.IsHostEnvironmentReady);
 
         int runningCount = response.RunningSandboxes?.Count ?? 0;
         Volatile.Write(ref _lastKnownRunningCount, runningCount);
@@ -693,13 +696,15 @@ internal sealed partial class TrayDaemonHost : IDisposable
         bool connected,
         SandvisorStateDocument? state,
         IReadOnlyList<RunningSandboxInfo>? running,
-        WarmStandbyStatus? standby)
+        WarmStandbyStatus? standby,
+        bool hostEnvironmentReady = true)
     {
         lock (_flyoutStateLock)
         {
             _lastKnownServiceConnected = connected;
             if (connected)
             {
+                _lastKnownHostEnvironmentReady = hostEnvironmentReady;
                 if (state is not null)
                 {
                     _lastKnownState = state;
@@ -736,6 +741,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private TrayFlyoutSnapshot BuildFlyoutSnapshot()
     {
         bool connected;
+        bool hostEnvironmentReady;
         SandvisorStateDocument? state;
         IReadOnlyList<RunningSandboxInfo> running;
         WarmStandbyStatus? standby;
@@ -743,6 +749,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
         lock (_flyoutStateLock)
         {
             connected = _lastKnownServiceConnected;
+            hostEnvironmentReady = _lastKnownHostEnvironmentReady;
             state = _lastKnownState;
             running = _lastKnownRunningSandboxes;
             standby = _lastKnownStandbyStatus;
@@ -786,6 +793,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     : TrayQuickLaunchStatus.StandingBy;
 
         bool canQuickLaunchNew = connected
+            && hostEnvironmentReady
             && state is not null
             && GuestEnvironmentCompatibility.HasAnyCompatibleSealedTemplate(state);
 
@@ -800,7 +808,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
             CanQuickLaunchNew: canQuickLaunchNew,
             IsLaunchingNewSandbox: Volatile.Read(ref _trayQuickLaunchInFlight) != 0,
             ReadyUpdateVersion: readyUpdateVersion,
-            RunningSandboxes: items);
+            RunningSandboxes: items,
+            IsHostEnvironmentReady: hostEnvironmentReady);
     }
 
     private void OnFlyoutSandboxActionRequested(string sandboxId, TraySandboxActionKind action)
@@ -1113,9 +1122,11 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 connected: true,
                 state: state,
                 running: statusResp.RunningSandboxes,
-                standby: statusResp.StandbyStatus);
+                standby: statusResp.StandbyStatus,
+                hostEnvironmentReady: statusResp.IsHostEnvironmentReady);
 
-            if ((state.BaseImages.Count == 0 && !state.Settings.OnboardingCompleted)
+            if (!statusResp.IsHostEnvironmentReady
+                || (state.BaseImages.Count == 0 && !state.Settings.OnboardingCompleted)
                 || !GuestEnvironmentCompatibility.HasAnyCompatibleSealedTemplate(state))
             {
                 _ = _trayIcon.PostToTrayThread(_statusFlyout.HideFlyout);
@@ -1307,7 +1318,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     || status.HasOtherUsersRunningSandboxes
                     || status.HasActiveTemplateMaintenance;
                 bool hasActiveBuild = (status.BuildProgress is { IsCompleted: false })
-                    || (status.TemplateBuildProgress is { IsCompleted: false });
+                    || (status.TemplateBuildProgress is { IsCompleted: false })
+                    || status.IsHostRemediationInProgress;
                 bool hasTierBImpact = HasTierBImpactOnInstalledResources(state, snap);
                 needsInteractiveConfirmation = hasRunning || hasActiveBuild || hasTierBImpact;
             }
@@ -2375,8 +2387,17 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 DiagnosticLogPaths.IsDebugLogLevel(state.Settings.LogLevel),
                 state.Settings.ProcessExitGracePeriodSeconds);
 
-            // If onboarding is incomplete or no compatible sealed template exists, open UI for guidance.
-            if ((state.BaseImages.Count == 0 && !state.Settings.OnboardingCompleted)
+            UpdateCachedServiceSnapshot(
+                connected: true,
+                state: state,
+                running: statusResp.RunningSandboxes,
+                standby: statusResp.StandbyStatus,
+                hostEnvironmentReady: statusResp.IsHostEnvironmentReady);
+
+            // If host virtualization is not ready, onboarding is incomplete, or no compatible sealed template exists,
+            // open UI for guidance instead of starting a doomed background launch toast.
+            if (!statusResp.IsHostEnvironmentReady
+                || (state.BaseImages.Count == 0 && !state.Settings.OnboardingCompleted)
                 || !GuestEnvironmentCompatibility.HasAnyCompatibleSealedTemplate(state))
             {
                 OpenOrActivateUi([], openSandboxId: null);
@@ -2580,7 +2601,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     connected: true,
                     state: response.State,
                     running: response.RunningSandboxes,
-                    standby: response.StandbyStatus);
+                    standby: response.StandbyStatus,
+                    hostEnvironmentReady: response.IsHostEnvironmentReady);
 
                 IReadOnlyList<RunningSandboxInfo> running = response.RunningSandboxes ?? [];
                 Volatile.Write(ref _lastKnownRunningCount, running.Count);

@@ -126,7 +126,12 @@ public sealed class HcnNetworkManager : IDisposable
 
             return summaries;
         }
-        catch (Exception ex) when (ex is HcnOperationException or UnauthorizedAccessException or Win32Exception)
+        catch (Exception ex) when (ex is HcnOperationException
+            or UnauthorizedAccessException
+            or Win32Exception
+            or DllNotFoundException
+            or EntryPointNotFoundException
+            or BadImageFormatException)
         {
             return [$"HCN enumeration unavailable: {ex.Message}"];
         }
@@ -942,8 +947,23 @@ public sealed class HcnNetworkManager : IDisposable
             Owner: _ownerName);
 
         string settingsJson = JsonSerializer.Serialize(networkDocument, HcnJsonContext.Default.HcnNetworkDocument);
-        using SafeHcnNetworkHandle handle = ComputeNetwork.CreateNetwork(networkId, settingsJson);
-        return networkId;
+        try
+        {
+            using SafeHcnNetworkHandle handle = ComputeNetwork.CreateNetwork(networkId, settingsJson);
+            return networkId;
+        }
+        catch (HcnOperationException ex)
+        {
+            _diagnosticSink?.LogWarning(
+                "HcnNetworkManager",
+                $"Failed to create Transparent HCN network on adapter '{externalAdapterName}' (HRESULT=0x{ex.HResult:X8}).",
+                ex);
+            throw new InvalidOperationException(
+                Sandvisor.Core.Localization.SandvisorLocalizer.Format(
+                    "ServiceErr.TransparentNetworkUnavailable",
+                    externalAdapterName),
+                ex);
+        }
     }
 
     private HcnEndpointAllocation CreateEndpointCore(

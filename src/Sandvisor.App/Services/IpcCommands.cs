@@ -42,4 +42,8 @@ public static class IpcCommands
     public const string GrantAdminSession = IpcCommandNames.GrantAdminSession;
     public const string RevokeAdminSession = IpcCommandNames.RevokeAdminSession;
     public const string StageVerifiedUpdatePackage = IpcCommandNames.StageVerifiedUpdatePackage;
+    public const string GetHostPrerequisites = IpcCommandNames.GetHostPrerequisites;
+    public const string RemediateHostPrerequisites = IpcCommandNames.RemediateHostPrerequisites;
+    public const string GetHostRemediationProgress = IpcCommandNames.GetHostRemediationProgress;
+    public const string RequestSystemRestart = IpcCommandNames.RequestSystemRestart;
 }

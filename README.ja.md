@@ -104,17 +104,17 @@
 
 | 項目 | 要件 |
 | :--- | :--- |
-| OS | Windows 11 x64（22H2 以降、Home / Pro / Enterprise / Education 対応）。「仮想マシン プラットフォーム」または Hyper-V が有効であること |
+| OS | Windows 11 x64（ビルド 22000 以降、Home / Pro / Enterprise / Education 対応）。インストール後にアプリ内で Windows 仮想マシン プラットフォームを自動有効化できます |
 | プロセッサ | BIOS/UEFI でハードウェア仮想化（Intel VT-x または AMD-V）が有効な 64 ビット CPU |
 | メモリ | 最小 8 GB RAM（16 GB 以上を推奨） |
 | ストレージ | 20 GB 以上の空き容量がある SSD |
-| Windows 11 ISO | 初回セットアップ用の公式 Windows 11 Pro / Enterprise / Education x64 ISO（Home の ISO にはデスクトップウィンドウのストリーミングに必要なコンポーネントが含まれていません） |
+| Windows 11 ISO | 初回セットアップ用の公式 Windows 11 マルチエディション x64 ISO（Pro / Enterprise / Education を含む）。現在の PC が Windows 11 Home の場合も公式マルチエディション ISO を使用してください（Home のみの ISO にはデスクトップウィンドウのストリーミングに必要なコンポーネントが含まれていません） |
 
 ## クイックスタート
 
 1. [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest) から最新のインストーラーをダウンロードします。
 2. インストーラー（`Sandvisor-Setup-<version>-win-x64.exe`）を実行します。
-3. 内蔵の初期設定ガイドに従って Windows 11 ISO をインポートすると、すぐにサンドボックスを利用できます。
+3. Sandvisor を起動し、内蔵ガイドに従って Windows 仮想マシン プラットフォームの有効化（必要な場合）と Windows 11 ISO のインポートを行うと、すぐにサンドボックスを利用できます。
 
 ## ドキュメント
 

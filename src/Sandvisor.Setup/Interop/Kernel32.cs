@@ -16,28 +16,11 @@ internal static partial class Kernel32
     public const int ERROR_INVALID_PARAMETER = 87;
     public const int ERROR_INSUFFICIENT_BUFFER = 122;
 
-    public const uint PF_SECOND_LEVEL_ADDRESS_TRANSLATION = 20;
-    public const uint PF_VIRT_FIRMWARE_ENABLED = 21;
-
     [StructLayout(LayoutKind.Sequential)]
     public struct FILETIME
     {
         public uint dwLowDateTime;
         public uint dwHighDateTime;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct MEMORYSTATUSEX
-    {
-        public uint dwLength;
-        public uint dwMemoryLoad;
-        public ulong ullTotalPhys;
-        public ulong ullAvailPhys;
-        public ulong ullTotalPageFile;
-        public ulong ullAvailPageFile;
-        public ulong ullTotalVirtual;
-        public ulong ullAvailVirtual;
-        public ulong ullAvailExtendedVirtual;
     }
 
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
@@ -90,22 +73,6 @@ internal static partial class Kernel32
         out FILETIME lpExitTime,
         out FILETIME lpKernelTime,
         out FILETIME lpUserTime);
-
-    [LibraryImport("kernel32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    public static partial int IsProcessorFeaturePresent(uint processorFeature);
-
-    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    public static partial int GetDiskFreeSpaceExW(
-        string? lpDirectoryName,
-        out ulong lpFreeBytesAvailableToCaller,
-        out ulong lpTotalNumberOfBytes,
-        out ulong lpTotalNumberOfFreeBytes);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    public static partial int GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
 
     [LibraryImport("kernel32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

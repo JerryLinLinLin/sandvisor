@@ -1,5 +1,5 @@
 using CommunityToolkit.Mvvm.ComponentModel;
-using Sandvisor.Setup.Engine;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Setup.Localization;
 
 namespace Sandvisor.Setup.ViewModels;
@@ -7,10 +7,10 @@ namespace Sandvisor.Setup.ViewModels;
 public sealed partial class PrerequisiteItemViewModel : ObservableObject
 {
     private readonly SetupLoc _loc;
-    private PrerequisiteItem _item;
+    private HostPrerequisiteItem _item;
     private int _copyGeneration;
 
-    internal PrerequisiteItemViewModel(PrerequisiteItem item, SetupLoc loc)
+    internal PrerequisiteItemViewModel(HostPrerequisiteItem item, SetupLoc loc)
     {
         _item = item;
         _loc = loc;
@@ -30,13 +30,15 @@ public sealed partial class PrerequisiteItemViewModel : ObservableObject
 
     public bool IsPassed => _item.Status == PrerequisiteStatus.Passed;
 
-    public bool IsWarning => _item.Status == PrerequisiteStatus.Warning;
+    public bool IsFailed => _item.Status == PrerequisiteStatus.Failed
+        && (_item.Severity == PrerequisiteSeverity.InstallBlocker || _item.Id == PrerequisiteCheckId.WindowsVersion);
 
-    public bool IsFailed => _item.Status == PrerequisiteStatus.Failed;
+    public bool IsWarning => _item.Status == PrerequisiteStatus.Warning
+        || (_item.Status == PrerequisiteStatus.Failed && !IsFailed);
 
     public string CopyTooltip => IsCopied ? _loc.CopiedCommandTooltip : _loc.CopyCommandTooltip;
 
-    internal void Update(PrerequisiteItem item)
+    internal void Update(HostPrerequisiteItem item)
     {
         _item = item;
         OnPropertyChanged(nameof(Title));

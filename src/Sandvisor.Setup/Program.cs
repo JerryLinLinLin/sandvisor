@@ -1,5 +1,6 @@
 using System.Globalization;
 using Avalonia;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Setup.Engine;
 using Sandvisor.Setup.Interop;
@@ -194,17 +195,18 @@ public static class Program
                     .GetAwaiter().GetResult();
             }
 
-            PrerequisiteReport prerequisites = PrerequisiteChecker.Evaluate(targetDir);
-            if (!prerequisites.CanInstall)
+            HostPrerequisiteReport prerequisites = PrerequisiteChecker.Evaluate(targetDir);
+            if (!prerequisites.CanInstallSilent)
             {
+                int blockerExitCode = PrerequisiteChecker.ResolveSilentBlockerExitCode(prerequisites);
                 SetupDiagnosticLog.Error(string.Create(
                     CultureInfo.InvariantCulture,
-                    $"Silent install blocked by {prerequisites.FailedRequiredCount} failed required prerequisite(s) for '{targetDir}'."));
+                    $"Silent install blocked by {prerequisites.FailedInstallBlockerCount} install blocker(s) for '{targetDir}' (exitCode={blockerExitCode})."));
                 Console.Error.WriteLine("Sandvisor Setup cannot install because one or more system requirements are not met:");
-                for (int i = 0; i < prerequisites.RequiredChecks.Count; i++)
+                for (int i = 0; i < prerequisites.Items.Count; i++)
                 {
-                    PrerequisiteItem item = prerequisites.RequiredChecks[i];
-                    if (item.Status != PrerequisiteStatus.Passed)
+                    HostPrerequisiteItem item = prerequisites.Items[i];
+                    if (item.Severity == PrerequisiteSeverity.InstallBlocker && item.Status != PrerequisiteStatus.Passed)
                     {
                         Console.Error.WriteLine($"  - {item.Title}: {item.Detail}");
                         if (!string.IsNullOrWhiteSpace(item.RemediationCommand))
@@ -214,7 +216,23 @@ public static class Program
                     }
                 }
 
-                return 3;
+                return blockerExitCode;
+            }
+
+            if (prerequisites.HasRuntimeRequiredIssues)
+            {
+                SetupDiagnosticLog.Warning(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Silent install proceeding with {prerequisites.FailedRuntimeRequiredCount} runtime prerequisite(s) pending first-launch configuration."));
+                Console.WriteLine("Note: Runtime virtualization prerequisites are not active yet and will be guided on first launch:");
+                for (int i = 0; i < prerequisites.Items.Count; i++)
+                {
+                    HostPrerequisiteItem item = prerequisites.Items[i];
+                    if (item.Severity == PrerequisiteSeverity.RuntimeRequired && item.Status != PrerequisiteStatus.Passed)
+                    {
+                        Console.WriteLine($"  - {item.Title}: {item.Detail}");
+                    }
+                }
             }
 
             bool installContextMenu = options.Update

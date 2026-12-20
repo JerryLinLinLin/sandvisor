@@ -68,6 +68,8 @@ public sealed class ModernContextMenuRegistrar
 
     public string PackagesKeyPath => _packagesKeyPath;
 
+    public static bool IsSupportedOnCurrentOs => OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000);
+
     public static bool CanRegisterInDirectory(string installDirectory)
     {
         return TryNormalizeInstallDirectory(installDirectory, out string normalizedDir)

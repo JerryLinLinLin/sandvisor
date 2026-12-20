@@ -532,7 +532,15 @@ internal sealed class InstallerEngine
             RegisterUninstallEntry(installDir);
             RegisterAppPaths(installDir);
             RegisterToastIdentity(installDir);
-            RegisterAutoStartRunEntry(installDir, isExistingInstall: existingInstall.IsInstalled);
+            if (ModernContextMenuRegistrar.IsSupportedOnCurrentOs)
+            {
+                RegisterAutoStartRunEntry(installDir, isExistingInstall: existingInstall.IsInstalled);
+            }
+            else
+            {
+                SetupDiagnosticLog.Info("Skipping sign-in auto-start registration because current OS is older than Windows 11.");
+            }
+
             UpdateMachinePath(installDir, previousInstallDir);
 
             if (request.CreateShortcuts)
@@ -546,8 +554,15 @@ internal sealed class InstallerEngine
 
             if (request.InstallContextMenu)
             {
-                Report(progress, 97, SetupStep.RegisteringContextMenu);
-                await RunContextMenuCommandAsync(installDir, install: true, cancellationToken).ConfigureAwait(false);
+                if (ModernContextMenuRegistrar.IsSupportedOnCurrentOs)
+                {
+                    Report(progress, 97, SetupStep.RegisteringContextMenu);
+                    await RunContextMenuCommandAsync(installDir, install: true, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    SetupDiagnosticLog.Info("Skipping Windows 11 sparse-MSIX context menu registration on unsupported OS without altering saved preference.");
+                }
             }
 
             // Clean staging & rollback folders only after all installation steps have succeeded

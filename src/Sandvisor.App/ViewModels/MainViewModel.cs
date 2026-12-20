@@ -9,6 +9,7 @@ using CommunityToolkit.Mvvm.Input;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
@@ -31,6 +32,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private SandvisorStateDocument? _lastState;
     private IReadOnlyList<RunningSandboxInfo> _lastRunning = [];
+    private HostPrerequisiteReport? _lastHostPrerequisites;
+    private HostRemediationProgress? _lastHostRemediationProgress;
     private readonly HashSet<string> _notifiedUnresponsiveSandboxIds = new(StringComparer.OrdinalIgnoreCase);
     private NetworkProfileConfig? _customHomeNetworkConfig;
     private Action<NetworkProfileConfig>? _customNetworkApplyCallback;
@@ -166,7 +169,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             () => Settings.ToggleLightDarkTheme(),
             () => IsDarkTheme,
             ShowToast,
-            ShowErrorDialog);
+            ShowErrorDialog,
+            DismissEnvironmentStepForSession,
+            ShowDialog,
+            CloseDialog);
 
         _backend.ConnectionStateChanged += OnBackendConnectionStateChanged;
         _railController.WindowCountChanged += OnRailWindowCountChanged;
@@ -499,6 +505,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     // ---------- Unified Live Sidebar Status Block (Positioned Above Settings) ----------
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHostEnvironmentDegraded))]
+    [NotifyPropertyChangedFor(nameof(IsHomeComposerLocked))]
+    [NotifyPropertyChangedFor(nameof(ShowHomeOutdatedComposerOverlay))]
+    [NotifyPropertyChangedFor(nameof(IsHomeComposerEnabled))]
+    [NotifyPropertyChangedFor(nameof(HomeComposerOpacity))]
+    [NotifyPropertyChangedFor(nameof(ShowHomeOverlayOutdatedIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowHomeOverlayNoBaseImageIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowHomeOverlayBuildingIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowHomeOverlayNoTemplateIcon))]
+    [NotifyPropertyChangedFor(nameof(HomeOutdatedOverlayTitle))]
+    [NotifyPropertyChangedFor(nameof(HomeOutdatedOverlaySubtitle))]
+    [NotifyPropertyChangedFor(nameof(HomeOutdatedOverlayActionText))]
     [NotifyPropertyChangedFor(nameof(HasWarmStandbyFailure))]
     [NotifyPropertyChangedFor(nameof(IsSidebarStatusBusy))]
     [NotifyPropertyChangedFor(nameof(HasSidebarJumpTarget))]
@@ -530,6 +548,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public partial WarmStandbyStatus WarmStandbyStatus { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHostEnvironmentDegraded))]
+    [NotifyPropertyChangedFor(nameof(IsHomeComposerLocked))]
+    [NotifyPropertyChangedFor(nameof(ShowHomeOutdatedComposerOverlay))]
+    [NotifyPropertyChangedFor(nameof(IsHomeComposerEnabled))]
+    [NotifyPropertyChangedFor(nameof(HomeComposerOpacity))]
+    [NotifyPropertyChangedFor(nameof(ShowHomeOverlayOutdatedIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowHomeOverlayNoBaseImageIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowHomeOverlayBuildingIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowHomeOverlayNoTemplateIcon))]
+    [NotifyPropertyChangedFor(nameof(HomeOutdatedOverlayTitle))]
+    [NotifyPropertyChangedFor(nameof(HomeOutdatedOverlaySubtitle))]
+    [NotifyPropertyChangedFor(nameof(HomeOutdatedOverlayActionText))]
     [NotifyPropertyChangedFor(nameof(HasWarmStandbyFailure))]
     [NotifyPropertyChangedFor(nameof(IsSidebarStatusBusy))]
     [NotifyPropertyChangedFor(nameof(HasSidebarJumpTarget))]
@@ -562,6 +592,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     public partial bool IsStatusPopoverOpen { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsHostEnvironmentReady { get; set; } = true;
+
+    [ObservableProperty]
+    public partial bool IsHostRebootPending { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsHostRemediationInProgress { get; set; }
+
+    public bool IsHostEnvironmentDegraded => IsServiceConnected && !IsHostEnvironmentReady;
 
     private bool HasBaseImageInstalled => _lastState is { BaseImages.Count: > 0 };
 
@@ -600,11 +641,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public bool IsHomeComposerLockedOutdated => HasAllBaseImagesOutdated || HasAllTemplatesOutdated;
 
-    public bool IsHomeComposerLocked => _lastState is not null
-        && (HasAllBaseImagesOutdated
-            || !HasBaseImageInstalled
-            || HasAllTemplatesOutdated
-            || !HasAnyCompatibleSealedTemplate);
+    public bool IsHomeComposerLocked => IsHostEnvironmentDegraded
+        || (_lastState is not null
+            && (HasAllBaseImagesOutdated
+                || !HasBaseImageInstalled
+                || HasAllTemplatesOutdated
+                || !HasAnyCompatibleSealedTemplate));
 
     public bool ShowHomeOutdatedComposerOverlay => IsHomeIdle && IsHomeComposerLocked;
 
@@ -613,62 +655,94 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public double HomeComposerOpacity => ShowHomeOutdatedComposerOverlay ? 0.38 : 1.0;
 
     public bool ShowHomeOverlayOutdatedIcon =>
-        HasAllBaseImagesOutdated || (HasAllTemplatesOutdated && !Library.IsTemplateBuilding);
+        (IsHostEnvironmentDegraded && !IsHostRemediationInProgress)
+        || (!IsHostEnvironmentDegraded
+            && (HasAllBaseImagesOutdated || (HasAllTemplatesOutdated && !Library.IsTemplateBuilding)));
 
     public bool ShowHomeOverlayNoBaseImageIcon =>
-        _lastState is not null && !HasBaseImageInstalled && !HasAllBaseImagesOutdated && !Library.IsBuilding;
+        !IsHostEnvironmentDegraded
+        && _lastState is not null
+        && !HasBaseImageInstalled
+        && !HasAllBaseImagesOutdated
+        && !Library.IsBuilding;
 
     public bool ShowHomeOverlayBuildingIcon =>
-        _lastState is not null
-        && !HasAllBaseImagesOutdated
-        && ((!HasBaseImageInstalled && Library.IsBuilding)
-            || (HasBaseImageInstalled && !HasAnyCompatibleSealedTemplate && Library.IsTemplateBuilding));
+        (IsHostEnvironmentDegraded && IsHostRemediationInProgress)
+        || (!IsHostEnvironmentDegraded
+            && _lastState is not null
+            && !HasAllBaseImagesOutdated
+            && ((!HasBaseImageInstalled && Library.IsBuilding)
+                || (HasBaseImageInstalled && !HasAnyCompatibleSealedTemplate && Library.IsTemplateBuilding)));
 
     public bool ShowHomeOverlayNoTemplateIcon =>
-        _lastState is not null
+        !IsHostEnvironmentDegraded
+        && _lastState is not null
         && HasBaseImageInstalled
         && !HasAllBaseImagesOutdated
         && !HasAllTemplatesOutdated
         && !HasAnyCompatibleSealedTemplate
         && !Library.IsTemplateBuilding;
 
-    public string HomeOutdatedOverlayTitle => HasAllBaseImagesOutdated
-        ? Loc.Instance.HomeOutdatedOverlayTitle
-        : (_lastState is not null && !HasBaseImageInstalled && Library.IsBuilding)
-            ? Loc.Instance.HomeBuildingBaseImageOverlayTitle
-            : (_lastState is not null && !HasBaseImageInstalled)
-                ? Loc.Instance.HomeNoBaseImageOverlayTitle
-                : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
-                    ? Loc.Instance.HomeBuildingTemplateOverlayTitle
-                    : HasAllTemplatesOutdated
-                        ? Loc.Instance.HomeOutdatedTemplatesOverlayTitle
-                        : Loc.Instance.HomeNoTemplateOverlayTitle;
+    public string HomeOutdatedOverlayTitle => IsHostEnvironmentDegraded
+        ? (IsHostRemediationInProgress
+            ? Loc.Instance.HomeEnvConfiguringTitle
+            : IsHostRebootPending
+                ? Loc.Instance.HomeEnvRebootTitle
+                : (_lastHostPrerequisites?.RequiresManualBiosAction == true
+                    ? Loc.Instance.HomeEnvBiosTitle
+                    : Loc.Instance.HomeEnvNotReadyTitle))
+        : HasAllBaseImagesOutdated
+            ? Loc.Instance.HomeOutdatedOverlayTitle
+            : (_lastState is not null && !HasBaseImageInstalled && Library.IsBuilding)
+                ? Loc.Instance.HomeBuildingBaseImageOverlayTitle
+                : (_lastState is not null && !HasBaseImageInstalled)
+                    ? Loc.Instance.HomeNoBaseImageOverlayTitle
+                    : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
+                        ? Loc.Instance.HomeBuildingTemplateOverlayTitle
+                        : HasAllTemplatesOutdated
+                            ? Loc.Instance.HomeOutdatedTemplatesOverlayTitle
+                            : Loc.Instance.HomeNoTemplateOverlayTitle;
 
-    public string HomeOutdatedOverlaySubtitle => HasAllBaseImagesOutdated
-        ? Loc.Instance.HomeOutdatedOverlayDesc
-        : (_lastState is not null && !HasBaseImageInstalled && Library.IsBuilding)
-            ? Loc.Instance.HomeBuildingBaseImageOverlayDesc
-            : (_lastState is not null && !HasBaseImageInstalled)
-                ? Loc.Instance.HomeNoBaseImageOverlayDesc
-                : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
-                    ? Loc.Instance.HomeBuildingTemplateOverlayDesc
-                    : HasAllTemplatesOutdated
-                        ? Loc.Instance.HomeOutdatedTemplatesOverlayDesc
-                        : Loc.Instance.HomeNoTemplateOverlayDesc;
+    public string HomeOutdatedOverlaySubtitle => IsHostEnvironmentDegraded
+        ? (IsHostRemediationInProgress
+            ? Loc.Instance.HomeEnvConfiguringDesc
+            : IsHostRebootPending
+                ? Loc.Instance.HomeEnvRebootDesc
+                : (_lastHostPrerequisites?.RequiresManualBiosAction == true
+                    ? Loc.Instance.HomeEnvBiosDesc
+                    : Loc.Instance.HomeEnvNotReadyDesc))
+        : HasAllBaseImagesOutdated
+            ? Loc.Instance.HomeOutdatedOverlayDesc
+            : (_lastState is not null && !HasBaseImageInstalled && Library.IsBuilding)
+                ? Loc.Instance.HomeBuildingBaseImageOverlayDesc
+                : (_lastState is not null && !HasBaseImageInstalled)
+                    ? Loc.Instance.HomeNoBaseImageOverlayDesc
+                    : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
+                        ? Loc.Instance.HomeBuildingTemplateOverlayDesc
+                        : HasAllTemplatesOutdated
+                            ? Loc.Instance.HomeOutdatedTemplatesOverlayDesc
+                            : Loc.Instance.HomeNoTemplateOverlayDesc;
 
-    public string HomeOutdatedOverlayActionText => HasAllBaseImagesOutdated
-        ? Loc.Instance.HomeOutdatedOverlayAction
-        : (_lastState is not null && !HasBaseImageInstalled && Library.IsBuilding)
-            ? Loc.Instance.HomeBuildingBaseImageOverlayAction
-            : (_lastState is not null && !HasBaseImageInstalled)
-                ? Loc.Instance.HomeNoBaseImageOverlayAction
-                : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
-                    ? Loc.Instance.HomeBuildingTemplateOverlayAction
-                    : HasAllTemplatesOutdated
-                        ? Loc.Instance.HomeOutdatedTemplatesOverlayAction
-                        : Loc.Instance.HomeNoTemplateOverlayAction;
+    public string HomeOutdatedOverlayActionText => IsHostEnvironmentDegraded
+        ? (IsHostRemediationInProgress
+            ? Loc.Instance.HomeEnvConfiguringAction
+            : IsHostRebootPending
+                ? Loc.Instance.HomeEnvRebootAction
+                : Loc.Instance.HomeEnvNotReadyAction)
+        : HasAllBaseImagesOutdated
+            ? Loc.Instance.HomeOutdatedOverlayAction
+            : (_lastState is not null && !HasBaseImageInstalled && Library.IsBuilding)
+                ? Loc.Instance.HomeBuildingBaseImageOverlayAction
+                : (_lastState is not null && !HasBaseImageInstalled)
+                    ? Loc.Instance.HomeNoBaseImageOverlayAction
+                    : (Library.IsTemplateBuilding && !HasAnyCompatibleSealedTemplate)
+                        ? Loc.Instance.HomeBuildingTemplateOverlayAction
+                        : HasAllTemplatesOutdated
+                            ? Loc.Instance.HomeOutdatedTemplatesOverlayAction
+                            : Loc.Instance.HomeNoTemplateOverlayAction;
 
-    public bool HasSidebarJumpTarget => TryResolveActiveOperation(out _, out _, out _)
+    public bool HasSidebarJumpTarget => IsHostEnvironmentDegraded
+        || TryResolveActiveOperation(out _, out _, out _)
         || (IsServiceConnected
             && _lastState is not null
             && (!HasBaseImageInstalled
@@ -697,6 +771,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         out string subtitle,
         out NavigationSection target)
     {
+        if (IsHostEnvironmentDegraded && IsHostRemediationInProgress)
+        {
+            title = Loc.Instance.StandbyEnvConfiguring;
+            subtitle = Loc.Instance.EnvSetupTitle;
+            target = NavigationSection.Home;
+            return true;
+        }
+
         if (IsHomeLaunching)
         {
             title = Loc.Instance.SidebarBusyLaunching;
@@ -734,12 +816,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         get
         {
+            if (IsHostEnvironmentDegraded && IsHostRemediationInProgress)
+            {
+                return true;
+            }
+
             if (TryResolveActiveOperation(out _, out _, out _))
             {
                 return true;
             }
 
             return IsServiceConnected
+                && IsHostEnvironmentReady
                 && HasAnyCompatibleBaseImage
                 && HasAnyCompatibleSealedTemplate
                 && !HasAllTemplatesOutdated
@@ -751,7 +839,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public bool IsStandbyDotWarn => !IsSidebarStatusBusy
         && IsServiceConnected
-        && ((_lastState is not null
+        && (IsHostEnvironmentDegraded
+            || (_lastState is not null
                 && (!HasBaseImageInstalled
                     || HasAllBaseImagesOutdated
                     || HasAllTemplatesOutdated
@@ -782,6 +871,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         get
         {
             if (!IsServiceConnected
+                || IsHostEnvironmentDegraded
                 || (_lastState is not null
                     && (!HasBaseImageInstalled
                         || HasAllBaseImagesOutdated
@@ -839,15 +929,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         ? title
         : string.Empty;
 
-    public bool HasStatusPopoverActiveProgress => !IsHomeLaunching && (Library.IsBuilding || Library.IsTemplateBuilding);
+    public bool HasStatusPopoverActiveProgress =>
+        (IsHostEnvironmentDegraded && IsHostRemediationInProgress && _lastHostRemediationProgress is { IsRunning: true })
+        || (!IsHomeLaunching && (Library.IsBuilding || Library.IsTemplateBuilding));
 
-    public double StatusPopoverActiveProgressPercent => IsHomeLaunching
-        ? 0
-        : Library.IsBuilding
-            ? Library.BuildProgressPercent
-            : Library.IsTemplateBuilding
-                ? Library.TemplateBuildProgressPercent
-                : 0;
+    public double StatusPopoverActiveProgressPercent =>
+        IsHostEnvironmentDegraded && IsHostRemediationInProgress && _lastHostRemediationProgress is { IsRunning: true }
+            ? Math.Clamp(_lastHostRemediationProgress.PercentComplete, 0, 100)
+            : IsHomeLaunching
+                ? 0
+                : Library.IsBuilding
+                    ? Library.BuildProgressPercent
+                    : Library.IsTemplateBuilding
+                        ? Library.TemplateBuildProgressPercent
+                        : 0;
 
     public string StatusPopoverActiveProgressText => $"{(int)StatusPopoverActiveProgressPercent}%";
 
@@ -864,6 +959,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             if (!IsServiceConnected)
             {
                 return Loc.Instance.StandbyOffline;
+            }
+
+            if (IsHostEnvironmentDegraded)
+            {
+                if (IsHostRemediationInProgress)
+                {
+                    return Loc.Instance.StandbyEnvConfiguring;
+                }
+
+                return IsHostRebootPending
+                    ? Loc.Instance.StandbyEnvRebootPending
+                    : Loc.Instance.StandbyEnvNotReady;
             }
 
             if (TryResolveActiveOperation(out string activeTitle, out _, out _))
@@ -926,6 +1033,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             if (!IsServiceConnected)
             {
                 return Loc.Instance.StandbyOfflineTooltip;
+            }
+
+            if (IsHostEnvironmentDegraded)
+            {
+                if (IsHostRemediationInProgress)
+                {
+                    return Loc.Instance.StandbyEnvConfiguringTooltip;
+                }
+
+                return IsHostRebootPending
+                    ? Loc.Instance.StandbyEnvRebootPendingTooltip
+                    : Loc.Instance.StandbyEnvNotReadyTooltip;
             }
 
             if (TryResolveActiveOperation(out string activeTitle, out string activeSub, out _))
@@ -991,9 +1110,36 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void NavigateFromHomeOutdatedOverlay()
     {
+        if (IsHostEnvironmentDegraded)
+        {
+            OpenEnvironmentSetup();
+            return;
+        }
+
         CurrentSection = HasAllBaseImagesOutdated || (_lastState is not null && !HasBaseImageInstalled)
             ? NavigationSection.BaseImages
             : NavigationSection.Templates;
+    }
+
+    [RelayCommand]
+    private void OpenEnvironmentSetup()
+    {
+        IsStatusPopoverOpen = false;
+        _onboardingDismissedThisSession = false;
+        bool isEnvOnly = (_lastState?.Settings.OnboardingCompleted == true) || HasAnyCompatibleSealedTemplate;
+        Onboarding.EnterEnvironmentSetup(
+            isEnvironmentOnlyMode: isEnvOnly,
+            report: _lastHostPrerequisites,
+            remediationProgress: _lastHostRemediationProgress,
+            isRemediationInProgress: IsHostRemediationInProgress);
+        IsOnboardingActive = true;
+    }
+
+    private void DismissEnvironmentStepForSession()
+    {
+        _onboardingDismissedThisSession = true;
+        IsOnboardingActive = false;
+        CurrentSection = NavigationSection.Home;
     }
 
     [RelayCommand]
@@ -1019,6 +1165,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void JumpToActiveSidebarOperation()
     {
         IsStatusPopoverOpen = false;
+
+        if (IsHostEnvironmentDegraded)
+        {
+            OpenEnvironmentSetup();
+            return;
+        }
 
         if (TryResolveActiveOperation(out _, out _, out NavigationSection target))
         {
@@ -1069,6 +1221,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             if (_lastRunning.Count > 0
                 || IsHomeLaunching
+                || IsHostRemediationInProgress
+                || Onboarding.IsRemediatingEnvironment
                 || Library.IsBuilding
                 || Library.IsTemplateBuilding
                 || Onboarding.IsBuilding
@@ -1236,6 +1390,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         HasOtherUsersResources = response.HasOtherUsersResources;
         _hasOtherUsersRunningSandboxes = response.HasOtherUsersRunningSandboxes;
         _hasActiveTemplateMaintenance = response.HasActiveTemplateMaintenance;
+        IsHostEnvironmentReady = response.IsHostEnvironmentReady;
+        IsHostRebootPending = response.IsHostRebootPending;
+        IsHostRemediationInProgress = response.IsHostRemediationInProgress;
+        _lastHostPrerequisites = response.HostPrerequisites;
+        _lastHostRemediationProgress = response.HostRemediationProgress;
+        Sandboxes.IsHostEnvironmentReady = IsHostEnvironmentReady;
         Sandboxes.ShowAdminViewButton = ShowAdminViewButton;
 
         if (response.StandbyStatus is not null)
@@ -1293,15 +1453,44 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             if (!IsOnboardingActive
                 && IsServiceConnected
-                && !state.Settings.OnboardingCompleted
-                && !_onboardingDismissedThisSession
-                && (needsOnboardingBaseImage || needsOnboardingTemplate))
+                && !_onboardingDismissedThisSession)
             {
-                IsOnboardingActive = true;
+                if (IsHostRemediationInProgress && _lastHostRemediationProgress is not { IsCompleted: true })
+                {
+                    bool isEnvOnly = state.Settings.OnboardingCompleted || HasAnyCompatibleSealedTemplate;
+                    Onboarding.EnterEnvironmentSetup(
+                        isEnvironmentOnlyMode: isEnvOnly,
+                        report: _lastHostPrerequisites,
+                        remediationProgress: _lastHostRemediationProgress,
+                        isRemediationInProgress: true);
+                    IsOnboardingActive = true;
+                }
+                else if (!state.Settings.OnboardingCompleted
+                    && !IsHostEnvironmentReady
+                    && (needsOnboardingBaseImage || needsOnboardingTemplate))
+                {
+                    Onboarding.EnterEnvironmentSetup(
+                        isEnvironmentOnlyMode: false,
+                        report: _lastHostPrerequisites,
+                        remediationProgress: _lastHostRemediationProgress,
+                        isRemediationInProgress: false);
+                    IsOnboardingActive = true;
+                }
+                else if (!state.Settings.OnboardingCompleted
+                    && IsHostEnvironmentReady
+                    && (needsOnboardingBaseImage || needsOnboardingTemplate))
+                {
+                    Onboarding.EnterStandardOnboarding();
+                    IsOnboardingActive = true;
+                }
             }
 
             if (IsOnboardingActive)
             {
+                Onboarding.SyncHostEnvironment(
+                    _lastHostPrerequisites,
+                    _lastHostRemediationProgress,
+                    IsHostRemediationInProgress);
                 Onboarding.SyncFromState(state, WarmStandbyStatus, response.BuildProgress, response.TemplateBuildProgress);
             }
             else
@@ -2113,7 +2302,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task LaunchSandboxRowAsync(HomeSandboxRowViewModel? row)
     {
-        if (row is null || row.IsBusy || row.IsOutdated)
+        if (row is null || row.IsBusy || row.IsOutdated || row.IsHostEnvironmentBlocked || IsHostEnvironmentDegraded)
         {
             return;
         }
@@ -2280,6 +2469,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (normalizedPaths.Count == 0)
         {
+            return;
+        }
+
+        if (IsHostEnvironmentDegraded)
+        {
+            OpenEnvironmentSetup();
             return;
         }
 
@@ -4100,6 +4295,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     entry.IsOutdated,
                     entry.AgentHealth);
                 HomeSandboxes[existingIdx].BusyAction = busyAction;
+                HomeSandboxes[existingIdx].IsHostEnvironmentBlocked = !IsHostEnvironmentReady;
                 if (existingIdx != i)
                 {
                     HomeSandboxes.Move(existingIdx, i);
@@ -4120,6 +4316,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     entry.AgentHealth)
                 {
                     BusyAction = busyAction,
+                    IsHostEnvironmentBlocked = !IsHostEnvironmentReady,
                 };
                 HomeSandboxes.Insert(i, created);
             }
@@ -4162,6 +4359,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             IsServiceConnected = connected;
             Settings.UpdateServiceConnection(connected);
             Activity.ResetServiceWatermark();
+            NotifySidebarStatusChanged();
         });
     }
 
@@ -4434,6 +4632,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void NotifySidebarStatusChanged()
     {
         BackgroundWorkStateChanged?.Invoke();
+        OnPropertyChanged(nameof(IsHostEnvironmentDegraded));
         OnPropertyChanged(nameof(HasAnyCompatibleBaseImage));
         OnPropertyChanged(nameof(HasOutdatedBaseImages));
         OnPropertyChanged(nameof(HasAllBaseImagesOutdated));

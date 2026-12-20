@@ -104,17 +104,17 @@
 
 | Component | Requirement |
 | :--- | :--- |
-| Operating System | Windows 11 x64 (22H2 or later; Home, Pro, Enterprise, or Education) with Virtual Machine Platform or Hyper-V enabled |
+| Operating System | Windows 11 x64 (Build 22000 or later; Home, Pro, Enterprise, or Education). Sandvisor can enable Windows Virtual Machine Platform automatically after installation |
 | Processor | 64-bit CPU with hardware virtualization (Intel VT-x or AMD-V) enabled in BIOS/UEFI |
 | Memory | 8 GB RAM minimum (16 GB or more recommended) |
 | Storage | SSD with at least 20 GB of free space |
-| Windows 11 ISO | Official Windows 11 Pro, Enterprise, or Education x64 ISO for one-time initial setup (Home ISOs omit the desktop window streaming components) |
+| Windows 11 ISO | Official Windows 11 multi-edition ISO containing Pro, Enterprise, or Education (x64) for one-time initial setup, including on Windows 11 Home PCs (Home editions inside the ISO omit desktop window streaming components) |
 
 ## Quick Start
 
 1. Download the latest installer from [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest).
 2. Run the installer (`Sandvisor-Setup-<version>-win-x64.exe`).
-3. Follow the built-in onboarding guide to import a Windows 11 ISO and start using sandboxes.
+3. Launch Sandvisor and follow the built-in onboarding guide to enable Windows Virtual Machine Platform (if needed), import a Windows 11 ISO, and start using sandboxes.
 
 ## Documentation
 

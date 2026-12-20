@@ -5,6 +5,7 @@ using Avalonia.Styling;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Setup.Engine;
@@ -111,9 +112,9 @@ internal sealed partial class UpdateProgressViewModel : ObservableObject
                     .ConfigureAwait(true);
             }
 
-            PrerequisiteReport prerequisites = await Task.Run(() => PrerequisiteChecker.Evaluate(_targetInstallDir))
+            HostPrerequisiteReport prerequisites = await Task.Run(() => PrerequisiteChecker.Evaluate(_targetInstallDir))
                 .ConfigureAwait(true);
-            if (!prerequisites.CanInstall)
+            if (!prerequisites.CanInstallSilent)
             {
                 string detail = BuildFailedPrerequisitesSummary(prerequisites);
                 FailWithMessage(
@@ -247,13 +248,13 @@ internal sealed partial class UpdateProgressViewModel : ObservableObject
         }
     }
 
-    private string BuildFailedPrerequisitesSummary(PrerequisiteReport report)
+    private string BuildFailedPrerequisitesSummary(HostPrerequisiteReport report)
     {
         var lines = new List<string>();
-        for (int i = 0; i < report.RequiredChecks.Count; i++)
+        for (int i = 0; i < report.Items.Count; i++)
         {
-            PrerequisiteItem item = report.RequiredChecks[i];
-            if (item.Status != PrerequisiteStatus.Passed)
+            HostPrerequisiteItem item = report.Items[i];
+            if (item.Severity == PrerequisiteSeverity.InstallBlocker && item.Status != PrerequisiteStatus.Passed)
             {
                 lines.Add(Loc.FormatPrerequisiteDetail(item));
             }

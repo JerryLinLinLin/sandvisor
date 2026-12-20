@@ -289,17 +289,33 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public partial bool HasCompatibleSealedTemplates { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanCreateNewSandbox))]
+    [NotifyPropertyChangedFor(nameof(NewSandboxButtonTooltip))]
+    [NotifyPropertyChangedFor(nameof(NewSandboxButtonDisabledTooltip))]
+    [NotifyPropertyChangedFor(nameof(CanLaunchSelected))]
+    [NotifyPropertyChangedFor(nameof(CanCompactSelected))]
+    [NotifyPropertyChangedFor(nameof(CanHibernateSelected))]
+    [NotifyPropertyChangedFor(nameof(CanSnapshotSelected))]
+    [NotifyPropertyChangedFor(nameof(CanRestartSelectedNow))]
+    [NotifyPropertyChangedFor(nameof(LaunchTooltip))]
+    public partial bool IsHostEnvironmentReady { get; set; } = true;
+
+    [ObservableProperty]
     public partial bool ShowAdminViewButton { get; set; }
 
-    public bool CanCreateNewSandbox => HasCompatibleSealedTemplates;
+    public bool CanCreateNewSandbox => IsHostEnvironmentReady && HasCompatibleSealedTemplates;
 
-    public string NewSandboxButtonTooltip => HasCompatibleSealedTemplates
-        ? Loc.Instance.TopbarNewSandbox
-        : Loc.Instance.SandboxesNewSandboxNoCompatibleTemplateTooltip;
+    public string NewSandboxButtonTooltip => !IsHostEnvironmentReady
+        ? Loc.Instance.HomeEnvBlockedTooltip
+        : HasCompatibleSealedTemplates
+            ? Loc.Instance.TopbarNewSandbox
+            : Loc.Instance.SandboxesNewSandboxNoCompatibleTemplateTooltip;
 
-    public string? NewSandboxButtonDisabledTooltip => HasCompatibleSealedTemplates
-        ? null
-        : Loc.Instance.SandboxesNewSandboxNoCompatibleTemplateTooltip;
+    public string? NewSandboxButtonDisabledTooltip => !IsHostEnvironmentReady
+        ? Loc.Instance.HomeEnvBlockedTooltip
+        : HasCompatibleSealedTemplates
+            ? null
+            : Loc.Instance.SandboxesNewSandboxNoCompatibleTemplateTooltip;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasSelectedSandbox))]
@@ -366,7 +382,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     public partial string PendingRestartMessage { get; set; }
 
-    public bool CanRestartSelectedNow => !IsSelectedSandboxOutdated
+    public bool CanRestartSelectedNow => IsHostEnvironmentReady
+        && !IsSelectedSandboxOutdated
         && IsSelectedSandboxRunning
         && IsSelectedSandboxPersistent
         && EditLifecycleMode == LifecycleMode.Persistent
@@ -510,52 +527,58 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public string SelectedBusyStatusText => SelectedSandboxItem?.BusyStatusText ?? string.Empty;
 
-    public bool CanLaunchSelected => SelectedSandboxItem is
-    {
-        IsBusy: false,
-        IsOutdated: false,
-        IsAgentUnresponsive: false,
-    };
+    public bool CanLaunchSelected => IsHostEnvironmentReady
+        && SelectedSandboxItem is
+        {
+            IsBusy: false,
+            IsOutdated: false,
+            IsAgentUnresponsive: false,
+        };
 
     public bool CanStopSelected => SelectedSandboxItem is { IsRunning: true, IsBusy: false, IsOutdated: false };
 
-    public bool CanCompactSelected => SelectedSandboxItem is
-    {
-        IsRunning: false,
-        IsPersistentProfile: true,
-        LifecycleMode: LifecycleMode.Persistent,
-        IsBusy: false,
-        IsOutdated: false,
-    } && !string.IsNullOrWhiteSpace(SelectedSandboxItem.Profile.ActiveVhdxPath);
+    public bool CanCompactSelected => IsHostEnvironmentReady
+        && SelectedSandboxItem is
+        {
+            IsRunning: false,
+            IsPersistentProfile: true,
+            LifecycleMode: LifecycleMode.Persistent,
+            IsBusy: false,
+            IsOutdated: false,
+        } && !string.IsNullOrWhiteSpace(SelectedSandboxItem.Profile.ActiveVhdxPath);
 
-    public bool CanHibernateSelected => SelectedSandboxItem is
-    {
-        IsRunning: true,
-        IsPersistentProfile: true,
-        LifecycleMode: LifecycleMode.Persistent,
-        IsBusy: false,
-        CanSaveState: true,
-        IsOutdated: false,
-        IsAgentUnresponsive: false,
-    };
+    public bool CanHibernateSelected => IsHostEnvironmentReady
+        && SelectedSandboxItem is
+        {
+            IsRunning: true,
+            IsPersistentProfile: true,
+            LifecycleMode: LifecycleMode.Persistent,
+            IsBusy: false,
+            CanSaveState: true,
+            IsOutdated: false,
+            IsAgentUnresponsive: false,
+        };
 
-    public bool CanSnapshotSelected => SelectedSandboxItem is
-    {
-        IsRunning: false,
-        IsPersistentProfile: true,
-        LifecycleMode: LifecycleMode.Persistent,
-        IsBusy: false,
-        IsOutdated: false,
-    };
+    public bool CanSnapshotSelected => IsHostEnvironmentReady
+        && SelectedSandboxItem is
+        {
+            IsRunning: false,
+            IsPersistentProfile: true,
+            LifecycleMode: LifecycleMode.Persistent,
+            IsBusy: false,
+            IsOutdated: false,
+        };
 
     public bool CanDeleteSelected => SelectedSandboxItem is { IsBusy: false } item
         && (item.IsPersistentProfile || item.IsOutdated);
 
-    public string LaunchTooltip => IsSelectedSandboxOutdated
-        ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
-        : IsSelectedSandboxAgentUnresponsive
-            ? Loc.Instance.AgentUnavailableControlTooltip
-            : Loc.Instance.SandboxesLaunchFocusTooltip;
+    public string LaunchTooltip => !IsHostEnvironmentReady
+        ? Loc.Instance.HomeEnvBlockedTooltip
+        : IsSelectedSandboxOutdated
+            ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
+            : IsSelectedSandboxAgentUnresponsive
+                ? Loc.Instance.AgentUnavailableControlTooltip
+                : Loc.Instance.SandboxesLaunchFocusTooltip;
 
     public string StopTooltip => IsSelectedSandboxOutdated
         ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip

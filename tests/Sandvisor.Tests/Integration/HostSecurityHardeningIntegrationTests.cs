@@ -16,6 +16,7 @@ using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
 using Sandvisor.Service.Ipc;
 using Sandvisor.Service.Orchestration;
+using Sandvisor.Tests.Helpers;
 using Xunit;
 
 namespace Sandvisor.Tests.Integration;
@@ -1569,7 +1570,8 @@ public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
             },
             logger: NullLogger<SandboxOrchestrator>.Instance,
             ownsDependencies: true,
-            adminSessionLeaseManager: leaseManager);
+            adminSessionLeaseManager: leaseManager,
+            hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady());
 
         await orchestrator.InitializeAsync(cancellationToken).ConfigureAwait(false);
         return new TestOrchestratorHarness(configStore, vhdxManager, hcsComputeManager, hcnNetworkManager, warmStandbyPool, orchestrator);

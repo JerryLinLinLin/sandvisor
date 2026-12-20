@@ -67,13 +67,15 @@
       </Grid>
     </Border>
 
-    <!-- SOLID CIRCULAR NUMBERED PROGRESS INDICATOR (1 — 2 — 3) -->
-    <StackPanel Grid.Row="1"
+    <!-- SOLID CIRCULAR NUMBERED PROGRESS INDICATOR (1 — 2 — 3 OR 1 — 2 — 3 — 4; HIDDEN IN ENVIRONMENT-ONLY MODE) -->
+    <StackPanel x:Name="OnboardingStepper"
+                Grid.Row="1"
                 Orientation="Horizontal"
                 HorizontalAlignment="Center"
                 VerticalAlignment="Center"
                 Spacing="0"
-                Margin="0,12,0,4">
+                Margin="0,12,0,4"
+                IsVisible="{Binding ShowStepper}">
       <Border Classes="StepCircle"
               Classes.Active="{Binding IsSeg1Active}"
               Classes.Done="{Binding IsSeg1Done}">
@@ -93,6 +95,17 @@
               Classes.Done="{Binding IsSeg3Done}">
         <TextBlock Text="3" />
       </Border>
+      <Border x:Name="Step4Connector"
+              Classes="StepConnector"
+              Classes.Done="{Binding IsSeg3Done}"
+              IsVisible="{Binding ShowEnvironmentStep}" />
+      <Border x:Name="Step4Circle"
+              Classes="StepCircle"
+              Classes.Active="{Binding IsSeg4Active}"
+              Classes.Done="{Binding IsSeg4Done}"
+              IsVisible="{Binding ShowEnvironmentStep}">
+        <TextBlock Text="4" />
+      </Border>
     </StackPanel>
 
     <!-- CENTERED RESPONSIVE ONBOARDING STAGE -->
@@ -103,6 +116,442 @@
             VerticalAlignment="Center"
             MaxWidth="660"
             Margin="32,16,32,24">
+
+        <!-- STEP 0: HOST VIRTUALIZATION ENVIRONMENT SETUP (SHOWN ONLY WHEN HOST IS NOT READY) -->
+        <Panel x:Name="EnvSetupStage" IsVisible="{Binding IsStepEnvironmentSetup}">
+
+          <!-- STEP 0A: AUTO-FIX FLAT STATUS LIST -->
+          <StackPanel x:Name="EnvStepAutoFixPanel"
+                      IsVisible="{Binding IsEnvStateAutoFix}"
+                      Spacing="0">
+            <TextBlock Text="{Binding EnvSetupTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="24"
+                       FontWeight="SemiBold"
+                       Margin="0,0,0,8" />
+            <TextBlock Text="{Binding EnvSetupSubtitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="13.5"
+                       LineHeight="22"
+                       Foreground="{DynamicResource InkSecondaryBrush}"
+                       TextWrapping="Wrap"
+                       Margin="0,0,0,24" />
+
+            <!-- 3-Row Flat Hairline Status List (Zero Pills, Zero Nested Cards) -->
+            <Border Classes="FlatListHeader" Margin="0,0,0,20">
+              <StackPanel Spacing="0">
+                <!-- Row 1: Windows 11 (64-bit) -->
+                <Border BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="4,13">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding EnvSetupRowOs, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="13.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1"
+                                Orientation="Horizontal"
+                                Spacing="7"
+                                VerticalAlignment="Center">
+                      <Ellipse Classes="StatusDot"
+                               Classes.On="{Binding IsEnvOsPassed}"
+                               Classes.Danger="{Binding IsEnvOsFailed}"
+                               VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding EnvOsValueText}"
+                                 FontSize="13.5"
+                                 FontWeight="Medium"
+                                 FontFeatures="tnum"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Grid>
+                </Border>
+
+                <!-- Row 2: Hardware Virtualization -->
+                <Border BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="4,13">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding EnvSetupRowVirtualization, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="13.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1"
+                                Orientation="Horizontal"
+                                Spacing="7"
+                                VerticalAlignment="Center">
+                      <Ellipse Classes="StatusDot"
+                               Classes.On="{Binding IsEnvVirtPassed}"
+                               Classes.Danger="{Binding IsEnvVirtFailed}"
+                               VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding EnvVirtValueText}"
+                                 FontSize="13.5"
+                                 FontWeight="Medium"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Grid>
+                </Border>
+
+                <!-- Row 3: Windows Virtual Machine Platform -->
+                <Border BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="4,13">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding EnvSetupRowVmp, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="13.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1"
+                                Orientation="Horizontal"
+                                Spacing="7"
+                                VerticalAlignment="Center">
+                      <Ellipse Classes="StatusDot"
+                               Classes.On="{Binding IsEnvVmpPassed}"
+                               Classes.Warn="{Binding IsEnvVmpWarn}"
+                               VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding EnvVmpValueText}"
+                                 FontSize="13.5"
+                                 FontWeight="Medium"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Grid>
+                </Border>
+              </StackPanel>
+            </Border>
+
+            <!-- Actionable Inline Error Well (Visible Only After a Failed Attempt) -->
+            <Border IsVisible="{Binding HasEnvRemediationError}"
+                    Background="{DynamicResource SubtleBgBrush}"
+                    BorderBrush="{DynamicResource LineStrongBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="14,11"
+                    Margin="0,0,0,18">
+              <Grid ColumnDefinitions="Auto,10,*">
+                <Ellipse Grid.Column="0"
+                         Classes="StatusDot Danger"
+                         VerticalAlignment="Top"
+                         Margin="0,6,0,0" />
+                <TextBlock Grid.Column="2"
+                           Text="{Binding EnvRemediationErrorMessage}"
+                           FontSize="12.5"
+                           LineHeight="19"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextWrapping="Wrap" />
+              </Grid>
+            </Border>
+
+            <!-- Right-Aligned Icon Refresh + Primary Shield Action -->
+            <StackPanel Orientation="Horizontal"
+                        HorizontalAlignment="Right"
+                        Spacing="10">
+              <Button x:Name="EnvAutoFixRecheckButton"
+                      Classes="IconBtn Bordered"
+                      Width="36"
+                      Height="36"
+                      IsEnabled="{Binding IsNotCheckingEnvironment}"
+                      Command="{Binding RecheckEnvironmentCommand}"
+                      ToolTip.Tip="{Binding CommonRefresh, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Refresh" IconSize="15" />
+              </Button>
+
+              <Button x:Name="EnvEnablePrimaryButton"
+                      Classes="BtnPrimary"
+                      Height="36"
+                      Padding="18,0"
+                      IsEnabled="{Binding CanStartEnvRemediation}"
+                      Command="{Binding EnableEnvironmentCommand}">
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                  <controls:SvgIcon Kind="Shield"
+                                    IconSize="15"
+                                    VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding EnvPrimaryActionLabel}"
+                             VerticalAlignment="Center" />
+                </StackPanel>
+              </Button>
+            </StackPanel>
+          </StackPanel>
+
+          <!-- STEP 0B: ENABLING PROGRESSIVE CHECKLIST (ONLY COMPLETED + ACTIVE) -->
+          <StackPanel x:Name="EnvStepEnablingPanel"
+                      IsVisible="{Binding IsEnvStateEnabling}"
+                      Spacing="0">
+            <TextBlock Text="{Binding EnvSetupEnablingTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="24"
+                       FontWeight="SemiBold"
+                       Margin="0,0,0,8" />
+            <TextBlock Text="{Binding EnvSetupEnablingSubtitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="13.5"
+                       LineHeight="22"
+                       Foreground="{DynamicResource InkSecondaryBrush}"
+                       TextWrapping="Wrap"
+                       Margin="0,0,0,24" />
+
+            <Border Background="{DynamicResource SubtleBgBrush}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1"
+                    CornerRadius="12"
+                    Padding="24,22">
+              <StackPanel Spacing="0">
+                <ProgressBar Classes="FlatProgress"
+                             Height="4"
+                             MinHeight="4"
+                             CornerRadius="2"
+                             Minimum="0"
+                             Maximum="100"
+                             Value="{Binding EnvRemediationPercent}"
+                             Margin="0,0,0,20" />
+
+                <ItemsControl x:Name="EnvRemediationStepsList"
+                              ItemsSource="{Binding EnvRemediationSteps}"
+                              MinHeight="116">
+                  <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                      <StackPanel Spacing="13" />
+                    </ItemsPanelTemplate>
+                  </ItemsControl.ItemsPanel>
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:OnboardingBuildStepItem">
+                      <StackPanel Orientation="Horizontal"
+                                  Spacing="11"
+                                  VerticalAlignment="Center">
+                        <Panel Width="18" Height="18" VerticalAlignment="Center">
+                          <controls:SvgIcon Kind="Check"
+                                            IconSize="16"
+                                            StrokeThickness="2.4"
+                                            Foreground="{DynamicResource DotOnBrush}"
+                                            HorizontalAlignment="Center"
+                                            VerticalAlignment="Center"
+                                            IsVisible="{Binding IsCompleted}" />
+                          <Panel Width="15"
+                                 Height="15"
+                                 HorizontalAlignment="Center"
+                                 VerticalAlignment="Center"
+                                 IsVisible="{Binding IsActive}">
+                            <Ellipse Width="15"
+                                     Height="15"
+                                     Stroke="{DynamicResource LineStrongBrush}"
+                                     StrokeThickness="2" />
+                            <Arc Classes="OnboardingSpinner"
+                                 Width="15"
+                                 Height="15"
+                                 StartAngle="0"
+                                 SweepAngle="100"
+                                 Stroke="{DynamicResource AccentTextBrush}"
+                                 StrokeThickness="2"
+                                 StrokeLineCap="Round" />
+                          </Panel>
+                        </Panel>
+
+                        <TextBlock Text="{Binding DisplayText}"
+                                   FontSize="13.5"
+                                   FontWeight="Normal"
+                                   Foreground="{DynamicResource InkSecondaryBrush}"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"
+                                   IsVisible="{Binding IsCompleted}" />
+                        <TextBlock Text="{Binding DisplayText}"
+                                   FontSize="13.5"
+                                   FontWeight="Medium"
+                                   Foreground="{DynamicResource InkBrush}"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"
+                                   IsVisible="{Binding IsActive}" />
+                      </StackPanel>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+
+          <!-- STEP 0C: CENTERED REBOOT REQUIRED HERO -->
+          <StackPanel x:Name="EnvStepRebootPanel"
+                      IsVisible="{Binding IsEnvStateRebootRequired}"
+                      MaxWidth="460"
+                      HorizontalAlignment="Center"
+                      Spacing="0">
+            <Border Width="52"
+                    Height="52"
+                    CornerRadius="26"
+                    Background="{DynamicResource ActiveBgBrush}"
+                    HorizontalAlignment="Center"
+                    Margin="0,0,0,18">
+              <controls:SvgIcon Kind="Refresh"
+                                IconSize="24"
+                                StrokeThickness="2"
+                                Foreground="{DynamicResource AccentTextBrush}"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center" />
+            </Border>
+
+            <TextBlock Text="{Binding EnvSetupRebootTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="24"
+                       FontWeight="SemiBold"
+                       HorizontalAlignment="Center"
+                       TextAlignment="Center"
+                       Margin="0,0,0,8" />
+
+            <TextBlock Text="{Binding EnvSetupRebootSubtitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="13.5"
+                       LineHeight="22"
+                       Foreground="{DynamicResource InkSecondaryBrush}"
+                       HorizontalAlignment="Center"
+                       TextAlignment="Center"
+                       TextWrapping="Wrap"
+                       Margin="0,0,0,28" />
+
+            <!-- Concise Inline Error Notice (Visible Only When a Secondary Step Failed After a Committed Reboot Change) -->
+            <Border x:Name="EnvRebootErrorWell"
+                    IsVisible="{Binding HasEnvRemediationError}"
+                    Background="{DynamicResource SubtleBgBrush}"
+                    BorderBrush="{DynamicResource LineStrongBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="14,11"
+                    Margin="0,-8,0,24">
+              <Grid ColumnDefinitions="Auto,10,*">
+                <Ellipse Grid.Column="0"
+                         Classes="StatusDot Danger"
+                         VerticalAlignment="Top"
+                         Margin="0,6,0,0" />
+                <TextBlock Grid.Column="2"
+                           Text="{Binding EnvRemediationErrorMessage}"
+                           FontSize="12.5"
+                           LineHeight="19"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextWrapping="Wrap" />
+              </Grid>
+            </Border>
+
+            <StackPanel Orientation="Horizontal"
+                        HorizontalAlignment="Center"
+                        Spacing="10">
+              <Button x:Name="EnvRestartLaterButton"
+                      Classes="BtnSecondary"
+                      Height="38"
+                      Padding="20,0"
+                      Command="{Binding DeferRestartCommand}"
+                      Content="{Binding EnvSetupRestartLater, Source={x:Static loc:Loc.Instance}}" />
+              <Button x:Name="EnvRestartNowButton"
+                      Classes="BtnPrimary"
+                      Height="38"
+                      Padding="22,0"
+                      Command="{Binding RequestRestartCommand}"
+                      Content="{Binding EnvSetupRestartNow, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+          </StackPanel>
+
+          <!-- STEP 0D: MANUAL BIOS / HARDWARE GUIDE (SINGLE FLAT CARD, 3 NUMBERED STEPS) -->
+          <StackPanel x:Name="EnvStepManualGuidePanel"
+                      IsVisible="{Binding IsEnvStateManualGuide}"
+                      Spacing="0">
+            <TextBlock Text="{Binding EnvManualGuideTitle}"
+                       FontSize="24"
+                       FontWeight="SemiBold"
+                       Margin="0,0,0,8" />
+            <TextBlock Text="{Binding EnvManualGuideSubtitle}"
+                       FontSize="13.5"
+                       LineHeight="22"
+                       Foreground="{DynamicResource InkSecondaryBrush}"
+                       TextWrapping="Wrap"
+                       Margin="0,0,0,24" />
+
+            <Border Background="{DynamicResource SubtleBgBrush}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1"
+                    CornerRadius="12"
+                    Padding="22,20">
+              <StackPanel Spacing="16">
+                <Grid ColumnDefinitions="Auto,14,*">
+                  <Border Grid.Column="0"
+                          Width="24"
+                          Height="24"
+                          CornerRadius="12"
+                          Background="{DynamicResource ActiveBgBrush}"
+                          VerticalAlignment="Center">
+                    <TextBlock Text="1"
+                               FontSize="12"
+                               FontWeight="Bold"
+                               Foreground="{DynamicResource AccentTextBrush}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center" />
+                  </Border>
+                  <TextBlock Grid.Column="2"
+                             Text="{Binding EnvManualStep1Text}"
+                             FontSize="13.5"
+                             LineHeight="21"
+                             TextWrapping="Wrap"
+                             VerticalAlignment="Center" />
+                </Grid>
+
+                <Grid ColumnDefinitions="Auto,14,*">
+                  <Border Grid.Column="0"
+                          Width="24"
+                          Height="24"
+                          CornerRadius="12"
+                          Background="{DynamicResource ActiveBgBrush}"
+                          VerticalAlignment="Center">
+                    <TextBlock Text="2"
+                               FontSize="12"
+                               FontWeight="Bold"
+                               Foreground="{DynamicResource AccentTextBrush}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center" />
+                  </Border>
+                  <TextBlock Grid.Column="2"
+                             Text="{Binding EnvManualStep2Text}"
+                             FontSize="13.5"
+                             LineHeight="21"
+                             TextWrapping="Wrap"
+                             VerticalAlignment="Center" />
+                </Grid>
+
+                <Grid ColumnDefinitions="Auto,14,*">
+                  <Border Grid.Column="0"
+                          Width="24"
+                          Height="24"
+                          CornerRadius="12"
+                          Background="{DynamicResource ActiveBgBrush}"
+                          VerticalAlignment="Center">
+                    <TextBlock Text="3"
+                               FontSize="12"
+                               FontWeight="Bold"
+                               Foreground="{DynamicResource AccentTextBrush}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center" />
+                  </Border>
+                  <TextBlock Grid.Column="2"
+                             Text="{Binding EnvManualStep3Text}"
+                             FontSize="13.5"
+                             LineHeight="21"
+                             TextWrapping="Wrap"
+                             VerticalAlignment="Center" />
+                </Grid>
+              </StackPanel>
+            </Border>
+
+            <StackPanel Orientation="Horizontal"
+                        HorizontalAlignment="Right"
+                        Margin="0,20,0,0">
+              <Button x:Name="EnvManualRecheckButton"
+                      Classes="BtnPrimary"
+                      Height="36"
+                      Padding="18,0"
+                      IsEnabled="{Binding IsNotCheckingEnvironment}"
+                      Command="{Binding RecheckEnvironmentCommand}">
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                  <controls:SvgIcon Kind="Refresh"
+                                    IconSize="15"
+                                    VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding EnvSetupRecheckAction, Source={x:Static loc:Loc.Instance}}"
+                             VerticalAlignment="Center" />
+                </StackPanel>
+              </Button>
+            </StackPanel>
+          </StackPanel>
+
+        </Panel>
 
         <!-- STEP 1a: SELECT WINDOWS 11 ISO -->
         <StackPanel IsVisible="{Binding IsStepSelectIso}" Spacing="0">

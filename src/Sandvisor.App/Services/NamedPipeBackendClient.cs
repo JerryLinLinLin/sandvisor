@@ -426,6 +426,8 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
         }
 
         return string.Equals(command, IpcCommands.GetStatus, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.GetHostPrerequisites, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.GetHostRemediationProgress, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.GetActivityLog, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.GetBuildProgress, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.GetTemplateBuildProgress, StringComparison.OrdinalIgnoreCase)
