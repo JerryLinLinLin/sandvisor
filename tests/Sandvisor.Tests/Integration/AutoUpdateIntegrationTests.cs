@@ -257,6 +257,205 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
     }
 
     [Fact]
+    public async Task UpdateCoordinatorPreservesPrereleaseChannelAcrossStableUpgradeAndRespectsExplicitChoices()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"sandvisor-upd-chan-test-{Guid.NewGuid():N}");
+
+        await using var server = new LoopbackUpdateHttpServer();
+        server.SetChannelManifest("stable", new UpdateManifest(
+            SchemaVersion: 1,
+            Channel: "stable",
+            Version: "1.3.0",
+            PublishedAtUtc: DateTimeOffset.UtcNow,
+            MinWindowsBuild: 22000,
+            MinimumSupportedBaseImageFormatVersion: 2,
+            MinimumSupportedTemplateEnvironmentVersion: 2,
+            Asset: new UpdateAssetInfo("Sandvisor-Setup-1.3.0-win-x64.exe", 64, new string('a', 64))), "\"etag-stable-130\"");
+        server.SetChannelManifest("prerelease", new UpdateManifest(
+            SchemaVersion: 1,
+            Channel: "prerelease",
+            Version: "1.4.0-rc.1",
+            PublishedAtUtc: DateTimeOffset.UtcNow,
+            MinWindowsBuild: 22000,
+            MinimumSupportedBaseImageFormatVersion: 2,
+            MinimumSupportedTemplateEnvironmentVersion: 2,
+            Asset: new UpdateAssetInfo("Sandvisor-Setup-1.4.0-rc.1-win-x64.exe", 64, new string('b', 64))), "\"etag-pre-140rc1\"");
+
+        var feedClient = new UpdateFeedClient(
+            feedBaseUrl: $"{server.BaseUrl}/updates/",
+            downloadBaseUrl: $"{server.BaseUrl}/releases/download/",
+            allowInsecureLoopbackForTesting: true);
+
+        static UpdaterLocalState ReadPersistedState(string cacheDir)
+        {
+            string statePath = Path.Combine(cacheDir, "updater-state.json");
+            Assert.True(File.Exists(statePath));
+            UpdaterLocalState? parsed = JsonSerializer.Deserialize(
+                File.ReadAllBytes(statePath),
+                SandvisorUpdateJsonContext.Default.UpdaterLocalState);
+            Assert.NotNull(parsed);
+            return parsed;
+        }
+
+        UpdateCoordinator CreateCoordinator(string version, string cacheDir, bool isSupported = true) => new(
+            currentVersion: version,
+            stagePackageAsync: (_, _) => Task.FromResult(new UpdateStageOutcome(false, ErrorMessage: "Not used.")),
+            isServiceConnected: () => true,
+            localCacheDirectory: cacheDir,
+            isSupportedInstallOverride: isSupported,
+            feedClient: feedClient,
+            isMeteredNetwork: () => true,
+            currentWindowsBuild: () => 26100,
+            freeDiskBytesProvider: _ => 4L * 1024 * 1024 * 1024,
+            enableAutoScheduling: false,
+            expectedStagingRoot: Path.Combine(tempRoot, "staging"));
+
+        try
+        {
+            // 1. Fresh pre-release install persists Prerelease automatically; upgrading to Stable 1.3.0 stays on
+            //    Prerelease and later discovers 1.4.0-rc.1 from prerelease.json.
+            string freshPreCache = Path.Combine(tempRoot, "fresh-pre");
+            using (UpdateCoordinator rc1 = CreateCoordinator("1.3.0-rc.1", freshPreCache))
+            {
+                Assert.Equal(UpdateChannel.Prerelease, rc1.CurrentSnapshot.Channel);
+                Assert.Equal(UpdateChannel.Prerelease, ReadPersistedState(freshPreCache).Channel);
+            }
+
+            using (UpdateCoordinator stable130 = CreateCoordinator("1.3.0", freshPreCache))
+            {
+                Assert.Equal(UpdateChannel.Prerelease, stable130.CurrentSnapshot.Channel);
+                Assert.Equal("1.3.0-rc.1", stable130.CurrentSnapshot.JustUpdatedFromVersion);
+                Assert.Equal(UpdateChannel.Prerelease, ReadPersistedState(freshPreCache).Channel);
+
+                UpdateStateSnapshot snap = await stable130.CheckForUpdatesAsync(isManual: true, ct);
+                Assert.Equal(UpdatePhase.Available, snap.Phase);
+                Assert.Equal("1.4.0-rc.1", snap.TargetVersion);
+                Assert.True(snap.TargetIsPrerelease);
+            }
+
+            // 2. Legacy unpatched pre-release state on disk (Channel == null, LastRunningVersion == "1.3.0-rc.1")
+            //    upgrading directly to patched Stable 1.3.0 preserves and persists Prerelease.
+            string legacyPreCache = Path.Combine(tempRoot, "legacy-pre");
+            Directory.CreateDirectory(legacyPreCache);
+            byte[] legacyJson = JsonSerializer.SerializeToUtf8Bytes(
+                new UpdaterLocalState(Channel: null, LastRunningVersion: "1.3.0-rc.1"),
+                SandvisorUpdateJsonContext.Default.UpdaterLocalState);
+            File.WriteAllBytes(Path.Combine(legacyPreCache, "updater-state.json"), legacyJson);
+
+            using (UpdateCoordinator migrated130 = CreateCoordinator("1.3.0", legacyPreCache))
+            {
+                Assert.Equal(UpdateChannel.Prerelease, migrated130.CurrentSnapshot.Channel);
+                Assert.Equal("1.3.0-rc.1", migrated130.CurrentSnapshot.JustUpdatedFromVersion);
+                Assert.Equal(UpdateChannel.Prerelease, ReadPersistedState(legacyPreCache).Channel);
+            }
+
+            using (UpdateCoordinator nextBoot130 = CreateCoordinator("1.3.0", legacyPreCache))
+            {
+                Assert.Equal(UpdateChannel.Prerelease, nextBoot130.CurrentSnapshot.Channel);
+            }
+
+            // 2b. Legacy staged-only state (Channel == null, StagedChannel == Prerelease, StagedVersion == "1.3.0")
+            //     must preserve Prerelease BEFORE ClearStagedFields wipes StagedVersion/StagedChannel.
+            string legacyStagedCache = Path.Combine(tempRoot, "legacy-staged-pre");
+            Directory.CreateDirectory(legacyStagedCache);
+            byte[] legacyStagedJson = JsonSerializer.SerializeToUtf8Bytes(
+                new UpdaterLocalState(
+                    Channel: null,
+                    LastRunningVersion: null,
+                    StagedVersion: "1.3.0",
+                    StagedChannel: UpdateChannel.Prerelease),
+                SandvisorUpdateJsonContext.Default.UpdaterLocalState);
+            File.WriteAllBytes(Path.Combine(legacyStagedCache, "updater-state.json"), legacyStagedJson);
+
+            using (UpdateCoordinator stagedMigrated130 = CreateCoordinator("1.3.0", legacyStagedCache))
+            {
+                Assert.Equal(UpdateChannel.Prerelease, stagedMigrated130.CurrentSnapshot.Channel);
+                UpdaterLocalState persisted = ReadPersistedState(legacyStagedCache);
+                Assert.Equal(UpdateChannel.Prerelease, persisted.Channel);
+                Assert.Null(persisted.StagedVersion);
+                Assert.Null(persisted.StagedChannel);
+            }
+
+            // 2c. Legacy unpatched pre-release state reverting to an older Stable build (1.2.3 < 1.3.0-rc.1)
+            //     does not lock Prerelease.
+            string legacyDowngradeCache = Path.Combine(tempRoot, "legacy-downgrade");
+            Directory.CreateDirectory(legacyDowngradeCache);
+            File.WriteAllBytes(Path.Combine(legacyDowngradeCache, "updater-state.json"), legacyJson);
+
+            using (UpdateCoordinator reverted123 = CreateCoordinator("1.2.3", legacyDowngradeCache))
+            {
+                Assert.Equal(UpdateChannel.Stable, reverted123.CurrentSnapshot.Channel);
+                Assert.Null(ReadPersistedState(legacyDowngradeCache).Channel);
+            }
+
+            // 3. Explicit user opt-out (Prerelease -> Stable) is respected across the upgrade to Stable 1.3.0.
+            string optOutCache = Path.Combine(tempRoot, "explicit-opt-out");
+            using (UpdateCoordinator rc1 = CreateCoordinator("1.3.0-rc.1", optOutCache))
+            {
+                UpdateStateSnapshot switched = await rc1.UpdatePreferencesAsync(channel: UpdateChannel.Stable, cancellationToken: ct);
+                Assert.Equal(UpdateChannel.Stable, switched.Channel);
+                Assert.Equal(UpdateChannel.Stable, ReadPersistedState(optOutCache).Channel);
+            }
+
+            using (UpdateCoordinator stable130 = CreateCoordinator("1.3.0", optOutCache))
+            {
+                Assert.Equal(UpdateChannel.Stable, stable130.CurrentSnapshot.Channel);
+                UpdateStateSnapshot snap = await stable130.CheckForUpdatesAsync(isManual: true, ct);
+                Assert.Equal(UpdatePhase.UpToDate, snap.Phase);
+            }
+
+            // 4. Fresh Stable install leaves Channel unset even when toggling AutoDownload, so manually installing
+            //    a pre-release build later enters and persists Prerelease (and unsupported dev runs never clobber it).
+            string stableToPreCache = Path.Combine(tempRoot, "stable-to-pre");
+            using (UpdateCoordinator stable123 = CreateCoordinator("1.2.3", stableToPreCache))
+            {
+                Assert.Equal(UpdateChannel.Stable, stable123.CurrentSnapshot.Channel);
+                Assert.Null(ReadPersistedState(stableToPreCache).Channel);
+
+                UpdateStateSnapshot toggled = await stable123.UpdatePreferencesAsync(autoDownloadEnabled: false, cancellationToken: ct);
+                Assert.Equal(UpdateChannel.Stable, toggled.Channel);
+                Assert.False(toggled.AutoDownloadEnabled);
+                Assert.Null(ReadPersistedState(stableToPreCache).Channel);
+            }
+
+            // An unsupported dev/portable pre-release run must not mutate the installed stable state file
+            // (neither on startup nor via UpdatePreferencesAsync).
+            using (UpdateCoordinator devPre = CreateCoordinator("1.4.0-rc.1", stableToPreCache, isSupported: false))
+            {
+                Assert.Equal(UpdatePhase.DisabledUnsupported, devPre.CurrentSnapshot.Phase);
+                UpdateStateSnapshot ignoredPref = await devPre.UpdatePreferencesAsync(
+                    channel: UpdateChannel.Prerelease,
+                    autoCheckEnabled: false,
+                    cancellationToken: ct);
+                Assert.Equal(UpdatePhase.DisabledUnsupported, ignoredPref.Phase);
+                UpdaterLocalState unchanged = ReadPersistedState(stableToPreCache);
+                Assert.Null(unchanged.Channel);
+                Assert.True(unchanged.AutoCheckEnabled);
+                Assert.Equal("1.2.3", unchanged.LastRunningVersion);
+            }
+
+            using (UpdateCoordinator manualRc1 = CreateCoordinator("1.3.0-rc.1", stableToPreCache))
+            {
+                Assert.Equal(UpdateChannel.Prerelease, manualRc1.CurrentSnapshot.Channel);
+                Assert.Equal(UpdateChannel.Prerelease, ReadPersistedState(stableToPreCache).Channel);
+            }
+
+            using (UpdateCoordinator graduated130 = CreateCoordinator("1.3.0", stableToPreCache))
+            {
+                Assert.Equal(UpdateChannel.Prerelease, graduated130.CurrentSnapshot.Channel);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public void AuthenticodeVerifierVerifyUpdatePackageOnRealSignedPeKeepsHandleOpenAndChecksIdentity()
     {
         string dotnetExe = Path.Combine(
