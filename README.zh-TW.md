@@ -47,7 +47,7 @@
         <img src="docs/images/feature-network-isolation-light.png" alt="Sandvisor 單一沙盒網路隔離模式與即時設定面板">
       </picture>
       <p><strong>彈性的網路、VPN 與資料隔離</strong></p>
-      <p>為每個沙盒獨立設定斷網、僅連外網、VPN 隧道、橋接或自訂 NAT。支援指定本機 VPN 虛擬網卡轉發全部流量，執行中即時切換，斷線自動封鎖；共用資料夾與剪貼簿原則皆獨立即時生效。</p>
+      <p>為每個沙盒獨立設定斷網、僅連外網、VPN 隧道、橋接或自訂 NAT。支援指定本機 VPN 虛擬網卡轉發全部流量，執行中即時切換，斷線自動封鎖；檔案與資料夾支援隔離複製、唯讀對應或二次確認讀寫對應與即時卸載，剪貼簿與監視原則皆獨立即時生效。</p>
     </td>
     <td width="50%" valign="top">
       <picture>

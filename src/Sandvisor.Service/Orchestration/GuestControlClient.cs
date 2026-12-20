@@ -68,9 +68,22 @@ internal sealed partial class GuestControlClient
     private readonly Func<string, string?> _authenticodeSha256Resolver;
     private readonly ConcurrentDictionary<Guid, byte[]> _vmSessionKeys = new();
 
+    public GuestControlClient(ILogger? logger = null)
+        : this(
+            logger: logger,
+            hostBinaryDirectory: null,
+            serviceImagePath: null,
+            serviceSignerThumbprint: null,
+            useExplicitSignerThumbprint: false,
+            signerThumbprintResolver: null,
+            authenticodeSha256Resolver: null,
+            customStreamConnector: null)
+    {
+    }
+
     public GuestControlClient(
-        ILogger? logger = null,
-        Func<Guid, CancellationToken, Task<Stream>>? customStreamConnector = null)
+        ILogger? logger,
+        Func<Guid, CancellationToken, Task<Stream>> customStreamConnector)
         : this(
             logger: logger,
             hostBinaryDirectory: null,

@@ -47,7 +47,7 @@
         <img src="docs/images/feature-network-isolation-light.png" alt="Sandvisor per-sandbox network isolation modes and live settings controls">
       </picture>
       <p><strong>Flexible Network, VPN &amp; Data Isolation</strong></p>
-      <p>Choose Offline, Internet Only, VPN Tunnel, Bridge, or Custom NAT per sandbox. Route all traffic through any host VPN adapter with real-time switching and automatic kill-switch blocking on disconnect. Shared folders, clipboard access, and monitoring stay isolated per sandbox.</p>
+      <p>Choose Offline, Internet Only, VPN Tunnel, Bridge, or Custom NAT per sandbox. Route all traffic through any host VPN adapter with real-time switching and automatic kill-switch blocking on disconnect. Files and folders support isolated copy, read-only mapping, or confirmation-gated read-write access with live unmounting, while clipboard and monitoring stay isolated per sandbox.</p>
     </td>
     <td width="50%" valign="top">
       <picture>
