@@ -7387,6 +7387,234 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.False(Directory.Exists(cancelDestRoot));
     }
 
+    [Fact]
+    public async Task CopyBatchProgressStreamsMultiChunkSingleFileAndHidesOutsideActiveTransfer()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        byte[] sessionKey = RandomNumberGenerator.GetBytes(HvSocketChannelAuth.SessionKeyBytes);
+        var keyStore = new GuestSessionKeyStore(enableVolatileRegistryPersistence: false);
+        Assert.True(keyStore.TryInitializeKey(sessionKey));
+
+        await using GuestControlServer guestServer = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            sessionKeyStore: keyStore);
+        guestServer.Start();
+        int serverPort = Assert.NotNull(guestServer.LocalListenPort);
+
+        Guid fakeVmId = Guid.NewGuid();
+        var controlClient = new GuestControlClient(
+            NullLogger.Instance,
+            customStreamConnector: async (_, token) =>
+            {
+                var tcp = new TcpClient { NoDelay = true };
+                await tcp.ConnectAsync(IPAddress.Loopback, serverPort, token).ConfigureAwait(false);
+                return tcp.GetStream();
+            });
+        controlClient.RegisterVmSessionKey(fakeVmId, sessionKey);
+
+        var hcsComputeManager = new HcsComputeManager();
+        using var hcnNetworkManager = new HcnNetworkManager();
+        await using var warmStandbyPool = new WarmStandbyPool(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager);
+        var runtimeCoordinator = new SandboxRuntimeCoordinator(
+            _configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            _vhdxManager,
+            warmStandbyPool,
+            controlClient,
+            NullLogger.Instance);
+
+        string sourceRoot = Path.Combine(_tempRoot, "single-file-copy-progress");
+        Directory.CreateDirectory(sourceRoot);
+
+        // 2.5 MB file spans 3 x 1 MB FileTransferChunkBytes chunks so real-time chunk callbacks fire mid-transfer.
+        const int LargeFileLength = (2 * 1024 * 1024) + (512 * 1024);
+        string largeFile = Path.Combine(sourceRoot, "installer.bin");
+        byte[] largePayload = new byte[LargeFileLength];
+        RandomNumberGenerator.Fill(largePayload);
+        await File.WriteAllBytesAsync(largeFile, largePayload, ct);
+
+        const int SecondFileLength = 1280 * 1024;
+        string secondFile = Path.Combine(sourceRoot, "archive.bin");
+        byte[] secondPayload = new byte[SecondFileLength];
+        RandomNumberGenerator.Fill(secondPayload);
+        await File.WriteAllBytesAsync(secondFile, secondPayload, ct);
+
+        var caller = new CallerIdentityInfo(
+            ProcessId: Environment.ProcessId,
+            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            IsElevatedAdmin: false);
+
+        // 1. Direct SendFileAsync streams real-time chunk-by-chunk progress (0 -> 1 MB -> 2 MB -> 2.5 MB).
+        string directDest = Path.Combine(_tempRoot, "guest-dest", "direct-installer.bin");
+        List<(long Copied, long Total)> singleFileProgress = [];
+        await controlClient.SendFileAsync(
+            fakeVmId,
+            largeFile,
+            directDest,
+            caller: caller,
+            dataRootPath: _dataRoot,
+            onProgress: (copied, total) => singleFileProgress.Add((copied, total)),
+            cancellationToken: ct);
+
+        Assert.Equal(largePayload, await File.ReadAllBytesAsync(directDest, ct));
+        Assert.Contains(singleFileProgress, p => p.Copied > 0 && p.Copied < LargeFileLength && p.Total == LargeFileLength);
+        Assert.Equal((LargeFileLength, LargeFileLength), singleFileProgress[^1]);
+        for (int i = 1; i < singleFileProgress.Count; i++)
+        {
+            Assert.True(singleFileProgress[i].Copied >= singleFileProgress[i - 1].Copied);
+        }
+
+        // 2. Registered TrackedCopyOperation is NOT exposed in GetActiveCopyOperationsForCaller before transfer begins
+        //    (no premature 0/0 bar during VM boot), updates accurately mid-batch, and immediately disappears after
+        //    DeliverCopyBatchAsync exits (even before CompleteAndUnregisterTrackedCopyOperation runs).
+        using var opCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        (string trackingKey, SandboxRuntimeCoordinator.TrackedCopyOperation trackedOp) =
+            runtimeCoordinator.RegisterTrackedCopyOperation(
+                requestedOperationId: "op-live-batch-1",
+                sandboxId: "sbx-copy-test",
+                ownerSid: caller.Sid,
+                targetName: "2 items",
+                cts: opCts);
+
+        try
+        {
+            // Before transfer starts (simulating VM Preparing): hidden from GetStatus, no bogus 0/0 snapshot.
+            Assert.Null(runtimeCoordinator.GetActiveCopyOperationsForCaller(caller, isAdmin: false));
+            Assert.Null(runtimeCoordinator.CurrentLaunchPhase);
+
+            string batchDest1 = Path.Combine(_tempRoot, "guest-dest", "batch-1.bin");
+            string batchDest2 = Path.Combine(_tempRoot, "guest-dest", "batch-2.bin");
+            List<CopiedInBaselineFile> baselines = [];
+            CopyProgressInfo? midBatchSnapshot = null;
+
+            await runtimeCoordinator.DeliverCopyBatchAsync(
+                runtimeVmId: fakeVmId,
+                sandboxDisplayName: "Copy Box",
+                looseCopies:
+                [
+                    new SandboxRuntimeCoordinator.PlannedSingleCopyFile(largeFile, batchDest1),
+                    new SandboxRuntimeCoordinator.PlannedSingleCopyFile(secondFile, batchDest2),
+                ],
+                directoryCopies: [],
+                caller: caller,
+                callerUserProfilePath: null,
+                copiedBaselineFiles: baselines,
+                trackedCopyOp: trackedOp,
+                onDestinationDelivered: deliveredPath =>
+                {
+                    if (string.Equals(deliveredPath, batchDest1, StringComparison.OrdinalIgnoreCase))
+                    {
+                        IReadOnlyList<CopyProgressInfo>? active =
+                            runtimeCoordinator.GetActiveCopyOperationsForCaller(caller, isAdmin: false);
+                        midBatchSnapshot = active is { Count: 1 } ? active[0] : null;
+                    }
+                },
+                cancellationToken: ct);
+
+            // Mid-batch after file 1 of 2: TotalBytes must reflect BOTH files (not jump to 100%).
+            Assert.NotNull(midBatchSnapshot);
+            Assert.Equal("op-live-batch-1", midBatchSnapshot.OperationId);
+            Assert.Equal(1, midBatchSnapshot.FilesCompleted);
+            Assert.Equal(2, midBatchSnapshot.TotalFiles);
+            Assert.Equal(LargeFileLength, midBatchSnapshot.BytesCopied);
+            Assert.Equal(LargeFileLength + SecondFileLength, midBatchSnapshot.TotalBytes);
+
+            // Immediately after DeliverCopyBatchAsync returns (before unregister, simulating post-copy VPN/session work):
+            // copy progress MUST no longer be reported as active.
+            Assert.Null(runtimeCoordinator.GetActiveCopyOperationsForCaller(caller, isAdmin: false));
+            Assert.Null(runtimeCoordinator.CurrentLaunchPhase);
+            Assert.Equal(2, baselines.Count);
+
+            // Multi-directory batch accumulates files & bytes monotonically across directories instead of resetting.
+            string dirA = Path.Combine(sourceRoot, "dir-a");
+            string dirB = Path.Combine(sourceRoot, "dir-b");
+            Directory.CreateDirectory(dirA);
+            Directory.CreateDirectory(dirB);
+            byte[] dirBytesA = new byte[8192];
+            byte[] dirBytesB = new byte[12288];
+            RandomNumberGenerator.Fill(dirBytesA);
+            RandomNumberGenerator.Fill(dirBytesB);
+            await File.WriteAllBytesAsync(Path.Combine(dirA, "a.bin"), dirBytesA, ct);
+            await File.WriteAllBytesAsync(Path.Combine(dirB, "b.bin"), dirBytesB, ct);
+
+            string destDirA = Path.Combine(_tempRoot, "guest-dest", "dir-a");
+            string destDirB = Path.Combine(_tempRoot, "guest-dest", "dir-b");
+            CopyProgressInfo? afterFirstDir = null;
+            CopyProgressInfo? afterSecondDir = null;
+            await runtimeCoordinator.DeliverCopyBatchAsync(
+                runtimeVmId: fakeVmId,
+                sandboxDisplayName: "Copy Box",
+                looseCopies: [],
+                directoryCopies:
+                [
+                    new SandboxRuntimeCoordinator.PlannedDirectoryCopy(dirA, destDirA),
+                    new SandboxRuntimeCoordinator.PlannedDirectoryCopy(dirB, destDirB),
+                ],
+                caller: caller,
+                callerUserProfilePath: null,
+                copiedBaselineFiles: baselines,
+                trackedCopyOp: trackedOp,
+                onDestinationDelivered: deliveredPath =>
+                {
+                    IReadOnlyList<CopyProgressInfo>? active =
+                        runtimeCoordinator.GetActiveCopyOperationsForCaller(caller, isAdmin: false);
+                    if (string.Equals(deliveredPath, destDirA, StringComparison.OrdinalIgnoreCase))
+                    {
+                        afterFirstDir = active is { Count: 1 } ? active[0] : null;
+                    }
+                    else if (string.Equals(deliveredPath, destDirB, StringComparison.OrdinalIgnoreCase))
+                    {
+                        afterSecondDir = active is { Count: 1 } ? active[0] : null;
+                    }
+                },
+                cancellationToken: ct);
+
+            Assert.NotNull(afterFirstDir);
+            Assert.NotNull(afterSecondDir);
+            Assert.Equal(1, afterFirstDir.FilesCompleted);
+            Assert.Equal(dirBytesA.Length, afterFirstDir.BytesCopied);
+            Assert.Equal(2, afterSecondDir.FilesCompleted);
+            Assert.Equal(2, afterSecondDir.TotalFiles);
+            Assert.Equal(dirBytesA.Length + dirBytesB.Length, afterSecondDir.BytesCopied);
+            Assert.Equal(dirBytesA.Length + dirBytesB.Length, afterSecondDir.TotalBytes);
+            Assert.Null(runtimeCoordinator.GetActiveCopyOperationsForCaller(caller, isAdmin: false));
+        }
+        finally
+        {
+            runtimeCoordinator.CompleteAndUnregisterTrackedCopyOperation(trackingKey, trackedOp);
+        }
+
+        // 3. Cancellation still works during Preparing (before BeginTransfer), while GetActiveCopyOperationsForCaller stays null.
+        using var cancelOpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        (string cancelKey, SandboxRuntimeCoordinator.TrackedCopyOperation cancelOp) =
+            runtimeCoordinator.RegisterTrackedCopyOperation(
+                requestedOperationId: "op-cancel-preparing",
+                sandboxId: "sbx-copy-test",
+                ownerSid: caller.Sid,
+                targetName: "installer.bin",
+                cts: cancelOpCts);
+        try
+        {
+            Assert.Null(runtimeCoordinator.GetActiveCopyOperationsForCaller(caller, isAdmin: false));
+            IpcResponse cancelResponse = await runtimeCoordinator.HandleCancelLaunchOperationAsync(
+                "req-cancel-1",
+                "op-cancel-preparing",
+                caller);
+            Assert.True(cancelResponse.Success);
+            Assert.True(cancelOpCts.IsCancellationRequested);
+        }
+        finally
+        {
+            runtimeCoordinator.CompleteAndUnregisterTrackedCopyOperation(cancelKey, cancelOp);
+        }
+    }
+
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "StageTemplateGuestEnvironmentToRootAsync")]
     private static extern Task<StagedTemplateGuestEnvironment> InvokeStageTemplateGuestEnvironmentToRootAsync(
         BaseImageBuilder? target,

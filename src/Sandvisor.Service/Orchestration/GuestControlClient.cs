@@ -1397,6 +1397,7 @@ internal sealed partial class GuestControlClient
         CallerIdentityInfo? caller = null,
         string? dataRootPath = null,
         Action<CopiedInBaselineFile>? onFileCopied = null,
+        Action<long, long>? onProgress = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hostFilePath);
@@ -1448,18 +1449,26 @@ internal sealed partial class GuestControlClient
             lastWriteTimeUtc = File.GetLastWriteTimeUtc(hostFilePath);
         }
 
+        long bytesCopied = 0;
         await using (fileStream)
         {
+            onProgress?.Invoke(0, fileLength);
             await SendFileFromStreamAsync(
                 runtimeVmId,
                 fileStream,
                 guestDestinationPath,
                 grantUserAccess,
                 lastWriteTimeUtcTicks: lastWriteTimeUtc > DateTime.UnixEpoch ? lastWriteTimeUtc.Ticks : null,
+                onBytesWritten: chunkBytes =>
+                {
+                    bytesCopied += chunkBytes;
+                    onProgress?.Invoke(bytesCopied, Math.Max(fileLength, bytesCopied));
+                },
                 cancellationToken: cancellationToken).ConfigureAwait(false);
         }
 
-        onFileCopied?.Invoke(new CopiedInBaselineFile(guestDestinationPath, fileLength, lastWriteTimeUtc));
+        onProgress?.Invoke(bytesCopied, bytesCopied);
+        onFileCopied?.Invoke(new CopiedInBaselineFile(guestDestinationPath, bytesCopied, lastWriteTimeUtc));
     }
 
     public async Task SendFileFromStreamAsync(
@@ -1470,6 +1479,7 @@ internal sealed partial class GuestControlClient
         long? lastWriteTimeUtcTicks = null,
         bool skipFlush = false,
         bool skipAclUpdate = false,
+        Action<int>? onBytesWritten = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(sourceStream);
@@ -1493,7 +1503,7 @@ internal sealed partial class GuestControlClient
                 lastWriteTimeUtcTicks,
                 skipFlush,
                 skipAclUpdate,
-                onBytesWritten: null,
+                onBytesWritten: onBytesWritten,
                 cancellationToken).ConfigureAwait(false);
 
             if (_logger.IsEnabled(LogLevel.Debug))
