@@ -1760,6 +1760,14 @@ public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
         Assert.Throws<UnauthorizedAccessException>(
             () => PathsFileHelper.ReadAndConsumePathsFile(outsideFile, allowedPathsTemp));
 
+        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        Assert.True(PathsFileHelper.IsTrustedPathsFileOwnerSid(currentUserSid, currentUserSid));
+        Assert.True(PathsFileHelper.IsTrustedPathsFileOwnerSid("S-1-5-32-544", currentUserSid));
+        Assert.False(PathsFileHelper.IsTrustedPathsFileOwnerSid("S-1-5-21-1-2-3-1001", currentUserSid));
+        Assert.False(PathsFileHelper.IsTrustedPathsFileOwnerSid("S-1-1-0", currentUserSid));
+        Assert.False(PathsFileHelper.IsTrustedPathsFileOwnerSid("S-1-5-32-545", currentUserSid));
+        Assert.False(PathsFileHelper.IsTrustedPathsFileOwnerSid(string.Empty, currentUserSid));
+
         // 5. No-reparse caller handle pinning rejects NTFS junctions while opening valid local targets cleanly.
         string junctionDir = Path.Combine(_tempRoot, "junction-escape");
         CreateNtfsJunction(junctionDir, safeWorkDir);

@@ -11,6 +11,8 @@ public static class PathsFileHelper
     public const int MaxPathsFileBytes = 2 * 1024 * 1024;
     public const int MaxPathsCount = 4096;
 
+    private const string BuiltinAdministratorsSid = "S-1-5-32-544";
+
     public static string GetAllowedTempDirectory()
     {
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -140,10 +142,10 @@ public static class PathsFileHelper
 
             string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
             string ownerSid = PipeSecurityHelper.GetHandleOwnerSid(handle);
-            if (!string.Equals(ownerSid, currentUserSid, StringComparison.OrdinalIgnoreCase))
+            if (!IsTrustedPathsFileOwnerSid(ownerSid, currentUserSid))
             {
                 throw new UnauthorizedAccessException(
-                    $"Paths file owner SID '{ownerSid}' does not match current user SID '{currentUserSid}'.");
+                    $"Paths file owner SID '{ownerSid}' is not trusted for current user SID '{currentUserSid}'.");
             }
 
             long fileLength = ((long)fileInfo.nFileSizeHigh << 32) | fileInfo.nFileSizeLow;
@@ -178,6 +180,21 @@ public static class PathsFileHelper
 
             return results;
         }
+    }
+
+    internal static bool IsTrustedPathsFileOwnerSid(string? ownerSid, string currentUserSid)
+    {
+        if (string.IsNullOrWhiteSpace(ownerSid) || string.IsNullOrWhiteSpace(currentUserSid))
+        {
+            return false;
+        }
+
+        // Elevated Administrator tokens (including the Built-in Administrator account on CI runners
+        // and UAC-elevated Explorer/CLI callers) stamp BUILTIN\Administrators (S-1-5-32-544) as the
+        // default TokenOwner on newly created files while TokenUser remains the user's SID.
+        // Standard users cannot assign S-1-5-32-544 ownership without SeRestorePrivilege.
+        return string.Equals(ownerSid, currentUserSid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(ownerSid, BuiltinAdministratorsSid, StringComparison.OrdinalIgnoreCase);
     }
 
     private static unsafe void TryMarkDeleteOnClose(SafeFileHandle handle)
