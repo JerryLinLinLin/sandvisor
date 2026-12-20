@@ -6,7 +6,7 @@ Security fixes are released for the latest stable version of Sandvisor. Users on
 
 | Version | Supported |
 | :--- | :--- |
-| Latest stable release (`1.2.x`) | Yes |
+| Latest stable release (`1.3.x`) | Yes |
 | Pre-releases (`-rc`, `-beta`, `-alpha`) | Best-effort (fixed in the next pre-release or stable release) |
 | Older releases | No |
 
@@ -27,10 +27,10 @@ To help triage and fix the issue quickly, please include:
 
 ### In Scope
 
-- Guest-to-host isolation escapes, including shared folder path traversal or symlink escapes, guest-to-host communication parsing flaws, clipboard or display redirection bugs, and host-side handling of untrusted guest telemetry or extracted artifacts.
-- Host local privilege escalation from a non-elevated user account via the Sandvisor system service, installer, or data directory permissions (`C:\ProgramData\Sandvisor`).
+- Guest-to-host isolation escapes, including shared folder path traversal or symlink escapes, HvSocket authentication or guest-to-host protocol parsing flaws, guest-triggered host resource exhaustion, clipboard or display redirection bugs, and host-side handling of untrusted guest telemetry or extracted artifacts.
+- Host local privilege escalation from a non-elevated user account via the Sandvisor system service, installer, or data and update staging directory permissions (`C:\ProgramData\Sandvisor`, `C:\ProgramData\SandvisorUpdates`).
 - Network isolation or VPN kill-switch bypasses that let sandbox traffic reach the host, local network, or unintended interfaces when restricted.
-- Integrity or verification flaws in release packaging, payload verification, or bundled vendor downloads.
+- Integrity, downgrade, or signature verification flaws in release packaging, automatic update feeds and staging, payload verification, or bundled vendor downloads.
 
 ### Out of Scope
 

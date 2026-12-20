@@ -28,13 +28,13 @@
   </defs>
 
   <rect width="1080" height="470" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">图 4  四种网络隔离拓扑模式（HCN 与内核 WFP）</text>
+  <text x="40" y="38" class="f h1">图 5  四种网络隔离拓扑模式（HCN 与持久内核 WFP）</text>
 
   <!-- Quadrant 1: Air-Gapped -->
   <rect x="40" y="60" width="488" height="178" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
   <circle cx="64" cy="86" r="10" fill="#1D1D1F"/><text x="64" y="86" class="f num">1</text>
   <use href="#i-wifioff" x="84" y="77" width="17" height="17" class="ic" stroke="#6E6E73"/>
-  <text x="108" y="91" class="f card-t">完全断网模式</text>
+  <text x="108" y="91" class="f card-t">断网模式（完全隔离）</text>
 
   <rect x="62" y="114" width="114" height="62" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
   <text x="119" y="142" class="f node">沙盒虚拟机</text>
@@ -44,20 +44,20 @@
   <text x="207" y="137" class="f tag">✕</text>
 
   <rect x="244" y="114" width="118" height="62" rx="7" fill="#FFFFFF" stroke="#E5E5EA"/>
-  <text x="303" y="142" class="f node" fill="#86868B">宿主机与内网</text>
+  <text x="303" y="142" class="f node" fill="#86868B">本机与内网</text>
   <text x="303" y="159" class="f meta">不可达</text>
 
   <rect x="382" y="114" width="122" height="62" rx="7" fill="#FFFFFF" stroke="#E5E5EA"/>
   <text x="443" y="142" class="f node" fill="#86868B">外部公网</text>
   <text x="443" y="159" class="f meta">不可达</text>
 
-  <text x="284" y="212" class="f meta">仅保留 HvSocket 跨机通道，显示、文件与监控完全离线运行</text>
+  <text x="284" y="212" class="f meta">仅保留 SVA1 认证的 HvSocket 跨机通道，显示、文件与监控完全离线运行</text>
 
   <!-- Quadrant 2: Internet-Only NAT -->
   <rect x="552" y="60" width="488" height="178" rx="10" fill="#F5F5F7" stroke="#0071E3" stroke-width="1.5"/>
   <circle cx="576" cy="86" r="10" fill="#0071E3"/><text x="576" y="86" class="f num">2</text>
   <use href="#i-shield" x="596" y="77" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="620" y="91" class="f card-t">仅公网安全模式（默认推荐）</text>
+  <text x="620" y="91" class="f card-t">仅外网模式（默认推荐）</text>
 
   <rect x="574" y="114" width="106" height="66" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
   <text x="627" y="143" class="f node">沙盒虚拟机</text>
@@ -66,26 +66,26 @@
   <line x1="680" y1="147" x2="716" y2="147" stroke="#0071E3" stroke-width="1.5" marker-end="url(#a-blue)"/>
 
   <rect x="720" y="114" width="126" height="66" rx="7" fill="#1D1D1F"/>
-  <text x="783" y="143" class="f node-inv">VFP 与 WFP</text>
-  <text x="783" y="160" class="f meta-inv">NAT 前内核过滤</text>
+  <text x="783" y="143" class="f node-inv">VFP 与静态 WFP</text>
+  <text x="783" y="160" class="f meta-inv">NAT 前与 IPv6 过滤</text>
 
   <line x1="846" y1="132" x2="896" y2="132" stroke="#86868B" stroke-width="1.3" stroke-dasharray="4 3"/>
   <text x="871" y="124" class="f tag">✕</text>
   <rect x="900" y="114" width="118" height="30" rx="6" fill="#FFFFFF" stroke="#E5E5EA"/>
-  <text x="959" y="133" class="f meta">宿主机与内网</text>
+  <text x="959" y="133" class="f meta">本机、内网与 CGNAT</text>
 
   <line x1="846" y1="164" x2="896" y2="164" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
   <rect x="900" y="150" width="118" height="30" rx="6" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.2"/>
   <use href="#i-globe" x="914" y="158" width="14" height="14" class="ic" stroke="#0071E3"/>
   <text x="968" y="169" class="f tag-ok">外部公网</text>
 
-  <text x="796" y="212" class="f meta">允许访问公网与域名解析，阻断宿主机、私有局域网与沙盒互访</text>
+  <text x="796" y="212" class="f meta">服务崩溃时持续阻断；拦截本机 IP、私有网段、CGNAT、IPv6 ULA 与 NAT64</text>
 
   <!-- Quadrant 3: Custom NAT -->
   <rect x="40" y="262" width="488" height="178" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
   <circle cx="64" cy="288" r="10" fill="#1D1D1F"/><text x="64" y="288" class="f num">3</text>
   <use href="#i-router" x="84" y="279" width="17" height="17" class="ic" stroke="#6E6E73"/>
-  <text x="108" y="293" class="f card-t">受控 NAT 与自定义白名单</text>
+  <text x="108" y="293" class="f card-t">自定义 NAT 与白名单</text>
 
   <rect x="62" y="316" width="110" height="62" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
   <text x="117" y="344" class="f node">沙盒虚拟机</text>
@@ -94,8 +94,8 @@
   <line x1="172" y1="347" x2="218" y2="347" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
 
   <rect x="222" y="316" width="124" height="62" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
-  <text x="284" y="344" class="f node">HCN NAT 与 WFP</text>
-  <text x="284" y="361" class="f meta">白名单策略</text>
+  <text x="284" y="344" class="f node">HCN 与静态 WFP</text>
+  <text x="284" y="361" class="f meta">白名单与 IP 联动</text>
 
   <line x1="346" y1="347" x2="386" y2="347" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
 
@@ -103,13 +103,13 @@
   <text x="448" y="344" class="f node">已授权目标</text>
   <text x="448" y="361" class="f meta">公网与指定服务</text>
 
-  <text x="284" y="414" class="f meta">可按需放行指定宿主机代理端口或内网开发测试服务</text>
+  <text x="284" y="414" class="f meta">按需放行本机代理端口或内网测试服务，本机 IP 变更时自动刷新规则</text>
 
   <!-- Quadrant 4: Transparent Bridge -->
   <rect x="552" y="262" width="488" height="178" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
   <circle cx="576" cy="288" r="10" fill="#1D1D1F"/><text x="576" y="288" class="f num">4</text>
   <use href="#i-eth" x="596" y="279" width="17" height="17" class="ic" stroke="#6E6E73"/>
-  <text x="620" y="293" class="f card-t">透明桥接模式（二层桥接）</text>
+  <text x="620" y="293" class="f card-t">局域网桥接模式（二层桥接）</text>
 
   <rect x="574" y="316" width="110" height="62" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
   <text x="629" y="344" class="f node">沙盒虚拟机</text>
@@ -127,5 +127,5 @@
   <text x="960" y="344" class="f node">物理局域网</text>
   <text x="960" y="361" class="f meta">独立局域网地址</text>
 
-  <text x="796" y="414" class="f meta">与宿主机共处同一局域网广播域，仅建议用于可信联调测试</text>
+  <text x="796" y="414" class="f meta">与本机共处同一局域网广播域，仅建议用于可信联调测试</text>
 </svg>
