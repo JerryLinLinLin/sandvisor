@@ -32,6 +32,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private readonly Action<string, string> _showToast;
     private readonly Action<string> _showErrorDialog;
     private readonly IModernContextMenuService _contextMenuService;
+    private readonly IShellLanguagePreferenceService _shellLanguageService;
     private IAutoStartService _autoStartService;
     private readonly string _installDirectory;
     private readonly SemaphoreSlim _saveLock = new(1, 1);
@@ -68,7 +69,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         Action<string, string> showToast,
         Action<string> showErrorDialog,
         IModernContextMenuService? contextMenuService = null,
-        IAutoStartService? autoStartService = null)
+        IAutoStartService? autoStartService = null,
+        IShellLanguagePreferenceService? shellLanguageService = null)
     {
         _backend = backend;
         _refreshStateAsync = refreshStateAsync;
@@ -76,6 +78,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _showErrorDialog = showErrorDialog;
         _contextMenuService = contextMenuService ?? new ModernContextMenuService();
         _autoStartService = autoStartService ?? new AutoStartService();
+        _shellLanguageService = shellLanguageService ?? ShellLanguagePreferenceService.NoOp;
         _installDirectory = AppContext.BaseDirectory;
 
         var languageOptions = new List<LanguageOptionItem>(SandvisorLocalizer.SupportedLanguages.Count + 1)
@@ -494,6 +497,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public string? ContextMenuDisabledTooltip => !IsContextMenuAvailable
         ? Loc.Instance.SettingsContextMenuUnavailableSub
         : null;
+
+    internal bool HasSyncedSettings => _hasSyncedSettings;
 
     internal bool HasPendingSave => HasPendingAutoSave || HasPendingContextMenuOperation;
 
@@ -996,6 +1001,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
 
         SandvisorLocalizer.SetLanguage(value.Code);
+        if (_hasSyncedSettings)
+        {
+            _shellLanguageService.SyncLanguage(value.Code);
+        }
+
         TriggerAutoSave(debounce: false);
     }
 
@@ -1825,6 +1835,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
         _loadedSettings = snapshot;
         _hasSyncedSettings = true;
+        _shellLanguageService.SyncLanguage(snapshot.UiLanguage);
         SettingsPersisted?.Invoke(snapshot);
 
         // Refresh only when no newer user edit is already queued, keeping warm standby status fresh.
@@ -1905,22 +1916,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         AppThemeMode parsedTheme = ParseThemeMode(settings.UiTheme);
         SelectedThemeMode = parsedTheme;
         App.ApplyThemeMode(parsedTheme);
-        OnPropertyChanged(nameof(IsDarkThemeEffective));
-        OnPropertyChanged(nameof(DefaultCustomNetworkButtonLabel));
-        OnPropertyChanged(nameof(DefaultCustomNetworkButtonTooltip));
-        OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
-        OnPropertyChanged(nameof(TemplateCustomNetworkButtonTooltip));
-        ThemeModeChanged?.Invoke();
 
         SelectedToastPositionOption = FindToastPositionOption(settings.ToastPosition);
-        ToastPositionChanged?.Invoke();
-
         EnableAnimations = settings.EnableAnimations;
-        AnimationsChanged?.Invoke();
-
         EnableSidebarMica = settings.EnableSidebarMica;
-        SidebarMicaChanged?.Invoke();
-
         EnableBehaviorMonitoring = settings.EnableBehaviorMonitoring;
         SelectedMaxTelemetryStorage = FindNearestTelemetryStorageOption(settings.MaxTelemetryStorageMb);
 
@@ -1928,10 +1927,27 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         SelectedLogLevel = normalizedLogLevel;
         bool debugEnabled = DiagnosticLogPaths.IsDebugLogLevel(normalizedLogLevel);
         AppDiagnostics.SetDebugEnabled(debugEnabled);
-        DebugLoggingChanged?.Invoke(debugEnabled);
 
+        // Apply language before raising preference events so tray-host sync listeners
+        // observe consistent language, theme, and debug state (never stale "auto").
         SandvisorLocalizer.SetLanguage(settings.UiLanguage);
+        if (_hasSyncedSettings)
+        {
+            _shellLanguageService.SyncLanguage(settings.UiLanguage);
+        }
+
         SelectedLanguageOption = FindLanguageOption(SandvisorLocalizer.ConfiguredLanguage);
+
+        OnPropertyChanged(nameof(IsDarkThemeEffective));
+        OnPropertyChanged(nameof(DefaultCustomNetworkButtonLabel));
+        OnPropertyChanged(nameof(DefaultCustomNetworkButtonTooltip));
+        OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
+        OnPropertyChanged(nameof(TemplateCustomNetworkButtonTooltip));
+        ThemeModeChanged?.Invoke();
+        ToastPositionChanged?.Invoke();
+        AnimationsChanged?.Invoke();
+        SidebarMicaChanged?.Invoke();
+        DebugLoggingChanged?.Invoke(debugEnabled);
     }
 
     private void MarkAdminFieldEdited(string fieldName)

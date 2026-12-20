@@ -2,6 +2,7 @@ using System.Collections.Frozen;
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -9,7 +10,9 @@ namespace Sandvisor.ShellExt;
 
 /// <summary>
 /// Self-contained Native AOT-safe multi-locale string loader for the Explorer context menu
-/// shell extension, resolving embedded JSON catalogs against <see cref="CultureInfo.CurrentUICulture"/>.
+/// shell extension, honoring the per-user <c>HKCU\Software\Sandvisor\UiLanguage</c> setting
+/// in real time and falling back to <see cref="CultureInfo.CurrentUICulture"/> when set to
+/// <c>auto</c> or absent.
 /// </summary>
 internal static partial class ShellExtLocalizer
 {
@@ -22,6 +25,10 @@ internal static partial class ShellExtLocalizer
     [JsonSerializable(typeof(Dictionary<string, string>))]
     private sealed partial class ShellLocaleJsonContext : JsonSerializerContext;
 
+    internal const string RegistrySubKeyPath = @"Software\Sandvisor";
+    internal const string RegistryValueName = "UiLanguage";
+
+    private const string AutoLanguageCode = "auto";
     private const string EnglishLanguageCode = "en-US";
     private const string SimplifiedChineseLanguageCode = "zh-CN";
     private const string TraditionalChineseLanguageCode = "zh-TW";
@@ -29,6 +36,7 @@ internal static partial class ShellExtLocalizer
     private const string LocalesMarker = ".Locales.";
     private const string JsonExtension = ".json";
     private const int MaxFallbackChainDepth = 4;
+    private const int MaxRegistryLanguageChars = 64;
 
     private static readonly LocaleRule[] s_knownRules =
     [
@@ -65,12 +73,17 @@ internal static partial class ShellExtLocalizer
 
     public static string Get(string key)
     {
+        return Get(key, RegistrySubKeyPath, systemCultureName: null);
+    }
+
+    internal static string Get(string key, string registrySubKeyPath, string? systemCultureName = null)
+    {
         if (string.IsNullOrEmpty(key))
         {
             return key ?? string.Empty;
         }
 
-        string activeCode = ResolveLanguageCode(CultureInfo.CurrentUICulture.Name);
+        string activeCode = ResolveEffectiveLanguage(registrySubKeyPath, systemCultureName);
         string currentCode = activeCode;
 
         for (int depth = 0; depth < MaxFallbackChainDepth; depth++)
@@ -100,6 +113,60 @@ internal static partial class ShellExtLocalizer
         }
 
         return key;
+    }
+
+    internal static string ResolveEffectiveLanguage(
+        string registrySubKeyPath = RegistrySubKeyPath,
+        string? systemCultureName = null)
+    {
+        string? configured = TryReadConfiguredLanguage(registrySubKeyPath);
+        if (!string.IsNullOrWhiteSpace(configured)
+            && !string.Equals(configured.Trim(), AutoLanguageCode, StringComparison.OrdinalIgnoreCase))
+        {
+            return ResolveLanguageCode(configured);
+        }
+
+        return ResolveLanguageCode(systemCultureName ?? CultureInfo.CurrentUICulture.Name);
+    }
+
+    internal static unsafe string? TryReadConfiguredLanguage(string registrySubKeyPath = RegistrySubKeyPath)
+    {
+        if (string.IsNullOrWhiteSpace(registrySubKeyPath))
+        {
+            return null;
+        }
+
+        char* buffer = stackalloc char[MaxRegistryLanguageChars];
+        uint cbData = MaxRegistryLanguageChars * sizeof(char);
+
+        int status = Advapi32.RegGetValueW(
+            Advapi32.HKeyCurrentUser,
+            registrySubKeyPath,
+            RegistryValueName,
+            Advapi32.RrfRtRegSz | Advapi32.RrfNoExpand | Advapi32.RrfSubkeyWow6464Key,
+            0,
+            buffer,
+            ref cbData);
+
+        if (status != Advapi32.ErrorSuccess)
+        {
+            return null;
+        }
+
+        int charCount = Math.Min((int)(cbData / sizeof(char)), MaxRegistryLanguageChars);
+        if (charCount <= 0)
+        {
+            return null;
+        }
+
+        ReadOnlySpan<char> span = new(buffer, charCount);
+        int nullIndex = span.IndexOf('\0');
+        if (nullIndex >= 0)
+        {
+            span = span[..nullIndex];
+        }
+
+        return span.IsEmpty ? null : new string(span);
     }
 
     private static string ResolveLanguageCode(string? cultureName)
@@ -306,4 +373,25 @@ internal static partial class ShellExtLocalizer
 
         return map.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
     }
+}
+
+internal static unsafe partial class Advapi32
+{
+    internal const uint RrfRtRegSz = 0x00000002u;
+    internal const uint RrfSubkeyWow6464Key = 0x00010000u;
+    internal const uint RrfNoExpand = 0x10000000u;
+    internal const int ErrorSuccess = 0;
+
+    internal static readonly nint HKeyCurrentUser = (nint)unchecked((int)0x80000001);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "RegGetValueW", StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial int RegGetValueW(
+        nint hkey,
+        string? lpSubKey,
+        string? lpValue,
+        uint dwFlags,
+        nint pdwType,
+        char* pvData,
+        ref uint pcbData);
 }

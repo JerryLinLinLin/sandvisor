@@ -959,6 +959,7 @@ internal sealed class InstallerEngine
                     installDir,
                     isExistingInstall: existingInstall.IsInstalled,
                     enableAutoStart: request.EnableAutoStart);
+                SyncShellLanguagePreferenceFromState();
             }
             else
             {
@@ -1078,6 +1079,7 @@ internal sealed class InstallerEngine
             Report(progress, 68, SetupStep.RemovingRegistry);
             RemoveFromMachinePath(installDir);
             UnregisterAutoStartRunEntry();
+            UnregisterShellLanguagePreference();
             WindowsToastIdentity.UnregisterMachineAndLoadedUsers();
             UnregisterAppPaths();
             UnregisterUninstallEntry();
@@ -2924,21 +2926,80 @@ internal sealed class InstallerEngine
         }
     }
 
+    private static void SyncShellLanguagePreferenceFromState()
+    {
+        RegistryKey? ownedUserHive = null;
+        try
+        {
+            RegistryKey? targetUserHive = TryResolveTargetUserRegistryHive(out ownedUserHive);
+            if (targetUserHive is null)
+            {
+                return;
+            }
+
+            string? existingServiceBinaryPathName = ServiceControlManager.TryQueryExistingServiceConfig(
+                out _,
+                out string? binaryPathName)
+                ? binaryPathName
+                : null;
+            string? customServiceRoot = ExtractDataRootFromServiceBinaryPath(existingServiceBinaryPathName);
+            string stateDataRoot = TryNormalizeCandidateDataRoot(customServiceRoot, out string normalizedCustomRoot)
+                ? normalizedCustomRoot
+                : DefaultDataRoot;
+
+            _ = SyncShellLanguagePreferenceFromState(targetUserHive, stateDataRoot);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+        {
+            SetupDiagnosticLog.Warning("Failed to synchronize per-user Explorer context menu language preference.", ex);
+        }
+        finally
+        {
+            ownedUserHive?.Dispose();
+        }
+    }
+
+    internal static bool SyncShellLanguagePreferenceFromState(
+        RegistryKey? userRootHive,
+        string stateDataRoot,
+        string registryKeyPath = ShellLanguageRegistryHelper.RegistryPath)
+    {
+        if (userRootHive is null || string.IsNullOrWhiteSpace(stateDataRoot))
+        {
+            return false;
+        }
+
+        string? uiLanguage = TryReadUiLanguageFromStateFile(stateDataRoot);
+        if (string.IsNullOrWhiteSpace(uiLanguage))
+        {
+            return false;
+        }
+
+        ShellLanguageRegistryHelper.WriteConfiguredLanguage(uiLanguage, userRootHive, registryKeyPath);
+        return true;
+    }
+
     private static void UnregisterAutoStartRunEntry()
     {
         _ = AutoStartRegistryHelper.TryRemoveLegacyMachineEntry();
+        AutoStartRegistryHelper.RemoveFromCurrentAndLoadedUsers(includeCurrentUser: IsCurrentProcessStandardUser());
+    }
 
-        bool includeCurrentUser = false;
+    private static void UnregisterShellLanguagePreference()
+    {
+        ShellLanguageRegistryHelper.RemoveFromCurrentAndLoadedUsers(includeCurrentUser: IsCurrentProcessStandardUser());
+    }
+
+    private static bool IsCurrentProcessStandardUser()
+    {
         try
         {
-            includeCurrentUser = IsStandardUserSid(PipeSecurityHelper.GetCurrentUserSid());
+            return IsStandardUserSid(PipeSecurityHelper.GetCurrentUserSid());
         }
         catch (Exception ex) when (ex is Win32Exception or UnauthorizedAccessException or InvalidOperationException)
         {
-            // Best-effort SID check.
+            return false;
         }
-
-        AutoStartRegistryHelper.RemoveFromCurrentAndLoadedUsers(includeCurrentUser: includeCurrentUser);
     }
 
     private static RegistryKey? TryResolveTargetUserRegistryHive(out RegistryKey? ownedHive)
@@ -3747,7 +3808,13 @@ internal sealed class InstallerEngine
         return tokens;
     }
 
-    private static string? TryReadDataRootPathFromStateFile(string dataRoot)
+    private static string? TryReadDataRootPathFromStateFile(string dataRoot) =>
+        TryReadSettingsStringFromStateFile(dataRoot, "dataRootPath");
+
+    internal static string? TryReadUiLanguageFromStateFile(string dataRoot) =>
+        TryReadSettingsStringFromStateFile(dataRoot, "uiLanguage");
+
+    private static string? TryReadSettingsStringFromStateFile(string dataRoot, string propertyName)
     {
         if (string.IsNullOrWhiteSpace(dataRoot)
             || !Directory.Exists(dataRoot)
@@ -3767,7 +3834,7 @@ internal sealed class InstallerEngine
             if ((File.GetAttributes(stateFilePath) & FileAttributes.ReparsePoint) != 0)
             {
                 SetupDiagnosticLog.Warning(
-                    $"Skipping state file '{stateFilePath}' during data root discovery because it is a reparse point.");
+                    $"Skipping state file '{stateFilePath}' while reading setting '{propertyName}' because it is a reparse point.");
                 return null;
             }
 
@@ -3788,18 +3855,18 @@ internal sealed class InstallerEngine
                 return null;
             }
 
-            if (!TryGetPropertyIgnoreCase(settingsElement, "dataRootPath", out JsonElement dataRootElement)
-                || dataRootElement.ValueKind != JsonValueKind.String)
+            if (!TryGetPropertyIgnoreCase(settingsElement, propertyName, out JsonElement valueElement)
+                || valueElement.ValueKind != JsonValueKind.String)
             {
                 return null;
             }
 
-            return dataRootElement.GetString();
+            return valueElement.GetString();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             SetupDiagnosticLog.Warning(
-                $"Unable to inspect '{stateFilePath}' while resolving effective data roots.",
+                $"Unable to inspect '{stateFilePath}' while reading setting '{propertyName}'.",
                 ex);
             return null;
         }

@@ -912,6 +912,148 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         Assert.Equal("indeterminate", ToastXmlBuilder.FormatProgressValue(0.5, isIndeterminate: true));
     }
 
+    [Fact]
+    public void ShellExtLocalizerReadsLiveRegistryLanguagePreferenceAndFallsBackToSystemCulture()
+    {
+        string isolatedRegPath = $@"{_testRegistryBasePath}\ShellLanguageSync";
+        string shellExtAssemblyPath = ResolveManagedShellExtAssemblyPath();
+        byte[] assemblyBytes = File.ReadAllBytes(shellExtAssemblyPath);
+        var loadContext = new AssemblyLoadContext("SandvisorShellExtLanguageSyncTest", isCollectible: true);
+        try
+        {
+            using var assemblyStream = new MemoryStream(assemblyBytes, writable: false);
+            Assembly shellExtAssembly = loadContext.LoadFromStream(assemblyStream);
+
+            Type localizerType = shellExtAssembly.GetType("Sandvisor.ShellExt.ShellExtLocalizer", throwOnError: true)!;
+            MethodInfo tryReadMethod = localizerType.GetMethod(
+                "TryReadConfiguredLanguage",
+                BindingFlags.NonPublic | BindingFlags.Static,
+                binder: null,
+                types: [typeof(string)],
+                modifiers: null)!;
+            MethodInfo resolveEffectiveMethod = localizerType.GetMethod(
+                "ResolveEffectiveLanguage",
+                BindingFlags.NonPublic | BindingFlags.Static,
+                binder: null,
+                types: [typeof(string), typeof(string)],
+                modifiers: null)!;
+            MethodInfo getMethod = localizerType.GetMethod(
+                "Get",
+                BindingFlags.NonPublic | BindingFlags.Static,
+                binder: null,
+                types: [typeof(string), typeof(string), typeof(string)],
+                modifiers: null)!;
+
+            string? TryReadShellExt() => tryReadMethod.Invoke(null, [isolatedRegPath]) as string;
+            string ResolveShellExt(string systemCulture) =>
+                Assert.IsType<string>(resolveEffectiveMethod.Invoke(null, [isolatedRegPath, systemCulture]));
+            string GetShellExt(string key, string systemCulture) =>
+                Assert.IsType<string>(getMethod.Invoke(null, [key, isolatedRegPath, systemCulture]));
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            string expectedEn = SandvisorLocalizer.Get("ContextMenu.RunEphemeral");
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            string expectedZhCn = SandvisorLocalizer.Get("ContextMenu.RunEphemeral");
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.TraditionalChineseLanguageCode);
+            string expectedZhTw = SandvisorLocalizer.Get("ContextMenu.RunEphemeral");
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.JapaneseLanguageCode);
+            string expectedJa = SandvisorLocalizer.Get("ContextMenu.RunEphemeral");
+
+            // 1. Missing registry key falls back to the active system UI culture.
+            Assert.Null(ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, isolatedRegPath));
+            Assert.Null(TryReadShellExt());
+            Assert.Equal("zh-CN", ResolveShellExt("zh-CN"));
+            Assert.Equal(expectedZhCn, GetShellExt("ContextMenu.RunEphemeral", "zh-CN"));
+            Assert.Equal("en-US", ResolveShellExt("en-US"));
+            Assert.Equal(expectedEn, GetShellExt("ContextMenu.RunEphemeral", "en-US"));
+
+            // 2. Writing an explicit non-system language takes effect immediately via Advapi32.RegGetValueW.
+            ShellLanguageRegistryHelper.WriteConfiguredLanguage("ja-JP", Registry.CurrentUser, isolatedRegPath);
+            Assert.Equal("ja-JP", ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, isolatedRegPath));
+            Assert.Equal("ja-JP", TryReadShellExt());
+            Assert.Equal("ja-JP", ResolveShellExt("zh-CN"));
+            Assert.Equal(expectedJa, GetShellExt("ContextMenu.RunEphemeral", "zh-CN"));
+
+            // 3. Live switch updates subsequent reads immediately without reloading the extension.
+            ShellLanguageRegistryHelper.WriteConfiguredLanguage("zh_Hant_HK", Registry.CurrentUser, isolatedRegPath);
+            Assert.Equal("zh-TW", ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, isolatedRegPath));
+            Assert.Equal("zh-TW", ResolveShellExt("en-US"));
+            Assert.Equal(expectedZhTw, GetShellExt("ContextMenu.RunEphemeral", "en-US"));
+
+            // 4. Switching back to "auto" restores system-culture resolution.
+            ShellLanguageRegistryHelper.WriteConfiguredLanguage(SandvisorLocalizer.AutoLanguageCode, Registry.CurrentUser, isolatedRegPath);
+            Assert.Equal("auto", TryReadShellExt());
+            Assert.Equal("zh-CN", ResolveShellExt("zh-CN"));
+            Assert.Equal(expectedZhCn, GetShellExt("ContextMenu.RunEphemeral", "zh-CN"));
+            Assert.Equal("en-US", ResolveShellExt("en-US"));
+            Assert.Equal(expectedEn, GetShellExt("ContextMenu.RunEphemeral", "en-US"));
+
+            // 5. Whitespace, empty REG_SZ (0-byte), and REG_EXPAND_SZ are handled safely without crashing or expanding.
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(isolatedRegPath, writable: true)!)
+            {
+                key.SetValue(ShellLanguageRegistryHelper.ValueName, "  auto  ", RegistryValueKind.String);
+            }
+
+            Assert.Equal("ja-JP", ResolveShellExt("ja-JP"));
+
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(isolatedRegPath, writable: true)!)
+            {
+                key.SetValue(ShellLanguageRegistryHelper.ValueName, "  zh-CN  ", RegistryValueKind.String);
+            }
+
+            Assert.Equal("zh-CN", ResolveShellExt("en-US"));
+
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(isolatedRegPath, writable: true)!)
+            {
+                key.SetValue(ShellLanguageRegistryHelper.ValueName, string.Empty, RegistryValueKind.String);
+            }
+
+            Assert.Null(TryReadShellExt());
+            Assert.Equal("zh-TW", ResolveShellExt("zh-TW"));
+
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(isolatedRegPath, writable: true)!)
+            {
+                key.SetValue(ShellLanguageRegistryHelper.ValueName, "ja-JP", RegistryValueKind.ExpandString);
+            }
+
+            Assert.Null(ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, isolatedRegPath));
+            Assert.Null(TryReadShellExt());
+            Assert.Equal("en-US", ResolveShellExt("en-US"));
+
+            // Core writer must detect RegistryValueKind mismatch and overwrite REG_EXPAND_SZ with REG_SZ.
+            ShellLanguageRegistryHelper.WriteConfiguredLanguage("ja-JP", Registry.CurrentUser, isolatedRegPath);
+            Assert.Equal("ja-JP", TryReadShellExt());
+            Assert.Equal("ja-JP", ResolveShellExt("en-US"));
+
+            // 6. Remove deletes UiLanguage and empty key, while preserving key if sibling values exist.
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(isolatedRegPath, writable: true)!)
+            {
+                key.SetValue("SiblingSetting", "keep", RegistryValueKind.String);
+            }
+
+            ShellLanguageRegistryHelper.Remove(Registry.CurrentUser, isolatedRegPath);
+            using (RegistryKey? preserved = Registry.CurrentUser.OpenSubKey(isolatedRegPath, writable: false))
+            {
+                Assert.NotNull(preserved);
+                Assert.Null(preserved.GetValue(ShellLanguageRegistryHelper.ValueName));
+                Assert.Equal("keep", preserved.GetValue("SiblingSetting") as string);
+            }
+
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(isolatedRegPath, writable: true)!)
+            {
+                key.DeleteValue("SiblingSetting", throwOnMissingValue: false);
+                key.SetValue(ShellLanguageRegistryHelper.ValueName, "en-US", RegistryValueKind.String);
+            }
+
+            ShellLanguageRegistryHelper.Remove(Registry.CurrentUser, isolatedRegPath);
+            Assert.Null(Registry.CurrentUser.OpenSubKey(isolatedRegPath, writable: false));
+        }
+        finally
+        {
+            loadContext.Unload();
+        }
+    }
+
     public void Dispose()
     {
         SandvisorLocalizer.SetLanguage(_originalLanguage);

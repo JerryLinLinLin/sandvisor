@@ -418,6 +418,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
         if (!string.IsNullOrWhiteSpace(uiLanguage))
         {
             SandvisorLocalizer.SetLanguage(uiLanguage);
+            ShellLanguageRegistryHelper.WriteConfiguredLanguage(uiLanguage);
             visualsChanged = true;
         }
 

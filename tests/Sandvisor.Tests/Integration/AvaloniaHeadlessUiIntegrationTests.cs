@@ -18,6 +18,7 @@ using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using Microsoft.Win32;
 using Sandvisor.App;
 using Sandvisor.App.Controls;
 using Sandvisor.App.Localization;
@@ -45,6 +46,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
     [JsonSourceGenerationOptions]
     [JsonSerializable(typeof(Dictionary<string, string>))]
     private sealed partial class UiTestLocaleJsonContext : JsonSerializerContext;
+    private sealed class CallbackShellLanguagePreferenceService(Action<string?> onSync) : IShellLanguagePreferenceService
+    {
+        public void SyncLanguage(string? configuredLanguageCode) => onSync(configuredLanguageCode);
+    }
+
     private sealed class RecordingBackendClient : ISandvisorBackendClient
     {
         private SandvisorStateDocument _state;
@@ -15928,6 +15934,166 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
             window.AllowExit = true;
             window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SettingsViewModelShellLanguageSyncCoversLoadImmediateSwitchPersistRollbackAndOfflineProtection()
+    {
+        string testRegRoot = $@"Software\SandvisorTest_{Guid.NewGuid():N}";
+        string testRegPath = $@"{testRegRoot}\ShellLanguageUiSync";
+        var recordedLanguages = new List<string?>();
+        var recordingService = new CallbackShellLanguagePreferenceService(code =>
+        {
+            recordedLanguages.Add(code);
+            ShellLanguageRegistryHelper.WriteConfiguredLanguage(code, Registry.CurrentUser, testRegPath);
+        });
+
+        string originalLanguage = SandvisorLocalizer.ConfiguredLanguage;
+        try
+        {
+            // Seed a pre-existing persisted HKCU preference to verify offline reverts never clobber it.
+            ShellLanguageRegistryHelper.WriteConfiguredLanguage("zh-CN", Registry.CurrentUser, testRegPath);
+
+            // 1. Offline start (_hasSyncedSettings == false): failed UpdateSettings + revert must not write "auto".
+            var offlineBackend = new RecordingBackendClient(CreateSeedState("zh-TW"))
+            {
+                IsServiceConnected = false,
+                CustomHandler = (request, _) =>
+                {
+                    if (string.Equals(request.Command, IpcCommands.UpdateSettings, StringComparison.Ordinal))
+                    {
+                        return Task.FromResult<IpcResponse?>(new IpcResponse(
+                            request.RequestId,
+                            Success: false,
+                            ErrorMessage: "Service offline"));
+                    }
+
+                    return Task.FromResult<IpcResponse?>(null);
+                },
+            };
+
+            using var offlineRail = new RecordingRailSessionController();
+            using var offlineVm = new MainViewModel(offlineBackend, offlineRail, shellLanguageService: recordingService);
+            offlineVm.Settings.SelectedLanguageOption = Assert.Single(
+                offlineVm.Settings.LanguageOptions,
+                static o => string.Equals(o.Code, SandvisorLocalizer.JapaneseLanguageCode, StringComparison.Ordinal));
+            await offlineVm.Settings.WaitForPendingSaveAsync();
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.Empty(recordedLanguages);
+            Assert.Equal("zh-CN", ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, testRegPath));
+
+            // Tray bridge payloads built from an unsynced UI must not push default "auto" preferences.
+            Assert.Null(global::Sandvisor.App.App.TryBuildSyncPreferencesRequest(offlineVm));
+            var dummyWindowState = new TrayUiWindowState(Width: 1160, Height: 700, PositionX: 100, PositionY: 100, IsMaximized: false, ActiveSection: "Settings");
+            TrayBridgeRequest offlineSaveWindowReq = global::Sandvisor.App.App.BuildSaveWindowStateRequest(offlineVm, dummyWindowState);
+            Assert.Equal(TrayBridgeCommands.SaveUiWindowState, offlineSaveWindowReq.Command);
+            Assert.True(offlineSaveWindowReq.IsClosingToTray);
+            Assert.Equal(dummyWindowState, offlineSaveWindowReq.WindowState);
+            Assert.Null(offlineSaveWindowReq.UiLanguage);
+            Assert.Null(offlineSaveWindowReq.UiTheme);
+            Assert.Null(offlineSaveWindowReq.DebugLoggingEnabled);
+            Assert.Null(offlineSaveWindowReq.GracePeriodSeconds);
+
+            // 2. Connected start: UpdateFromState syncs persisted UiLanguage ("zh-TW") immediately
+            //    and updates SandvisorLocalizer BEFORE raising ThemeModeChanged / DebugLoggingChanged.
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.AutoLanguageCode);
+            var languagesObservedOnPreferenceEvents = new List<string>();
+            TaskCompletionSource<bool>? gateUpdateSettings = null;
+            bool failNextUpdateSettings = false;
+            var backend = new RecordingBackendClient(CreateSeedState("zh-TW"))
+            {
+                CustomHandler = async (request, ct) =>
+                {
+                    if (string.Equals(request.Command, IpcCommands.UpdateSettings, StringComparison.Ordinal))
+                    {
+                        if (gateUpdateSettings is not null)
+                        {
+                            _ = await gateUpdateSettings.Task.WaitAsync(ct);
+                        }
+
+                        if (failNextUpdateSettings)
+                        {
+                            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Simulated save failure");
+                        }
+                    }
+
+                    return null;
+                },
+            };
+
+            using var rail = new RecordingRailSessionController();
+            using var viewModel = new MainViewModel(backend, rail, shellLanguageService: recordingService);
+            viewModel.Settings.ThemeModeChanged += () => languagesObservedOnPreferenceEvents.Add(SandvisorLocalizer.ConfiguredLanguage);
+            viewModel.Settings.DebugLoggingChanged += _ => languagesObservedOnPreferenceEvents.Add(SandvisorLocalizer.ConfiguredLanguage);
+            await viewModel.RefreshStateAsync();
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.Equal("zh-TW", Assert.Single(recordedLanguages));
+            Assert.Equal("zh-TW", ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, testRegPath));
+            Assert.NotEmpty(languagesObservedOnPreferenceEvents);
+            Assert.All(languagesObservedOnPreferenceEvents, static lang => Assert.Equal("zh-TW", lang));
+
+            TrayBridgeRequest? syncedPrefReq = global::Sandvisor.App.App.TryBuildSyncPreferencesRequest(viewModel);
+            Assert.NotNull(syncedPrefReq);
+            Assert.Equal("zh-TW", syncedPrefReq.UiLanguage);
+            TrayBridgeRequest syncedSaveWindowReq = global::Sandvisor.App.App.BuildSaveWindowStateRequest(viewModel, dummyWindowState);
+            Assert.Equal("zh-TW", syncedSaveWindowReq.UiLanguage);
+
+            // 3. Language switch syncs immediately BEFORE UpdateSettings IPC finishes, and re-syncs after commit.
+            recordedLanguages.Clear();
+            gateUpdateSettings = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            viewModel.Settings.SelectedLanguageOption = Assert.Single(
+                viewModel.Settings.LanguageOptions,
+                static o => string.Equals(o.Code, SandvisorLocalizer.JapaneseLanguageCode, StringComparison.Ordinal));
+
+            Assert.Equal(["ja-JP"], recordedLanguages);
+            Assert.Equal("ja-JP", ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, testRegPath));
+
+            // Simulate a concurrent stale TrayDaemonHost GetStatus clobbering HKCU while IPC is in flight.
+            ShellLanguageRegistryHelper.WriteConfiguredLanguage("zh-TW", Registry.CurrentUser, testRegPath);
+            gateUpdateSettings.TrySetResult(true);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            Dispatcher.UIThread.RunJobs();
+
+            // Post-commit sync heals the clobbered HKCU value back to "ja-JP".
+            Assert.Equal("ja-JP", ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, testRegPath));
+            Assert.Equal(2, recordedLanguages.Count);
+            Assert.All(recordedLanguages, static code => Assert.Equal("ja-JP", code));
+
+            // 4. Failed UpdateSettings IPC after connected sync rolls HKCU back to last persisted language ("ja-JP")
+            //    and preference events fired during revert already see "ja-JP" (never the failed "en-US").
+            gateUpdateSettings = null;
+            failNextUpdateSettings = true;
+            recordedLanguages.Clear();
+            languagesObservedOnPreferenceEvents.Clear();
+            viewModel.Settings.SelectedLanguageOption = Assert.Single(
+                viewModel.Settings.LanguageOptions,
+                static o => string.Equals(o.Code, SandvisorLocalizer.EnglishLanguageCode, StringComparison.Ordinal));
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.Equal(["en-US", "ja-JP"], recordedLanguages);
+            Assert.Equal("ja-JP", ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, testRegPath));
+            Assert.NotEmpty(languagesObservedOnPreferenceEvents);
+            Assert.All(languagesObservedOnPreferenceEvents, static lang => Assert.Equal("ja-JP", lang));
+
+            // 5. Switching to "auto" writes literal "auto" (not resolved EffectiveLanguage).
+            failNextUpdateSettings = false;
+            recordedLanguages.Clear();
+            viewModel.Settings.SelectedLanguageOption = Assert.Single(
+                viewModel.Settings.LanguageOptions,
+                static o => string.Equals(o.Code, SandvisorLocalizer.AutoLanguageCode, StringComparison.Ordinal));
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.Equal(SandvisorLocalizer.AutoLanguageCode, ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, testRegPath));
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(originalLanguage);
+            Registry.CurrentUser.DeleteSubKeyTree(testRegRoot, throwOnMissingSubKey: false);
         }
     }
 

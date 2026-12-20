@@ -1543,6 +1543,50 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         Assert.True(win10UninstallOk);
         Assert.Null(win10UninstallErr);
         Assert.Null(Registry.CurrentUser.OpenSubKey($@"{fakeWin10Classes}\Directory\shell\Sandvisor"));
+
+        // 6. InstallerEngine.SyncShellLanguagePreferenceFromState backfills HKCU from state.json and rejects junctions.
+        Type installerEngineType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstallerEngine", throwOnError: true)!;
+        MethodInfo syncShellLanguageMethod = installerEngineType.GetMethod(
+            "SyncShellLanguagePreferenceFromState",
+            BindingFlags.NonPublic | BindingFlags.Static,
+            binder: null,
+            types: [typeof(RegistryKey), typeof(string), typeof(string)],
+            modifiers: null)!;
+        Assert.NotNull(syncShellLanguageMethod);
+
+        string fakeShellLangKeyPath = $@"{_testRegistryBasePath}\ShellLanguageBackfill";
+        string emptyStateDir = Path.Combine(_tempRoot, "shell-lang-missing");
+        Directory.CreateDirectory(emptyStateDir);
+        Assert.False((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, emptyStateDir, fakeShellLangKeyPath])!);
+        Assert.Null(ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, fakeShellLangKeyPath));
+
+        string validStateDir = Path.Combine(_tempRoot, "shell-lang-valid");
+        Directory.CreateDirectory(validStateDir);
+        var localizedState = new SandvisorStateDocument(
+            SchemaVersion: SandvisorConfigStore.CurrentSchemaVersion,
+            Settings: new SandvisorGlobalSettings(DataRootPath: validStateDir, UiLanguage: "ja-JP"),
+            BaseImages: [],
+            Templates: [],
+            Sandboxes: []);
+        File.WriteAllText(
+            Path.Combine(validStateDir, SandvisorConfigStore.StateFileName),
+            JsonSerializer.Serialize(localizedState, SandvisorStateJsonContext.Default.SandvisorStateDocument));
+
+        Assert.True((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, validStateDir, fakeShellLangKeyPath])!);
+        Assert.Equal("ja-JP", ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, fakeShellLangKeyPath));
+
+        string corruptLangStateDir = Path.Combine(_tempRoot, "shell-lang-corrupt");
+        Directory.CreateDirectory(corruptLangStateDir);
+        File.WriteAllText(Path.Combine(corruptLangStateDir, SandvisorConfigStore.StateFileName), "{corrupt-json");
+        Assert.False((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, corruptLangStateDir, fakeShellLangKeyPath])!);
+        Assert.Equal("ja-JP", ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, fakeShellLangKeyPath));
+
+        string junctionStateDir = Path.Combine(_tempRoot, "shell-lang-junction");
+        CreateNtfsJunction(junctionStateDir, validStateDir);
+        _junctionPaths.Add(junctionStateDir);
+        ShellLanguageRegistryHelper.Remove(Registry.CurrentUser, fakeShellLangKeyPath);
+        Assert.False((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, junctionStateDir, fakeShellLangKeyPath])!);
+        Assert.Null(ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, fakeShellLangKeyPath));
     }
 
     public void Dispose()

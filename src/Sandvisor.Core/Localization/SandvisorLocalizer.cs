@@ -120,7 +120,7 @@ public static partial class SandvisorLocalizer
 
     public static void SetLanguage(string? languageCode)
     {
-        string normalized = NormalizeConfiguredCode(languageCode);
+        string normalized = NormalizeConfiguredLanguage(languageCode);
         string effective = ResolveEffectiveLanguage(normalized);
 
         bool changed;
@@ -351,15 +351,15 @@ public static partial class SandvisorLocalizer
         return defaultCode;
     }
 
-    private static string NormalizeConfiguredCode(string? code)
+    public static string NormalizeConfiguredLanguage(string? languageCode)
     {
-        if (string.IsNullOrWhiteSpace(code)
-            || string.Equals(code.Trim(), AutoLanguageCode, StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(languageCode)
+            || string.Equals(languageCode.Trim(), AutoLanguageCode, StringComparison.OrdinalIgnoreCase))
         {
             return AutoLanguageCode;
         }
 
-        return ResolveLanguageCode(code, s_supportedLanguages);
+        return ResolveLanguageCode(languageCode, s_supportedLanguages);
     }
 
     private static LanguageDescriptor? FindDescriptor(
