@@ -224,13 +224,19 @@ internal static partial class HostEnvironmentService
                         .ConfigureAwait(false);
                     LogOrphanVmTerminated(logger, orphan.Id);
                 }
-                catch (HcsOperationException ex)
+                catch (Exception ex) when (ex is HcsOperationException
+                    or DllNotFoundException
+                    or EntryPointNotFoundException
+                    or BadImageFormatException)
                 {
                     LogOrphanCleanupWarning(logger, orphan.Id, ex);
                 }
             }
         }
-        catch (HcsOperationException ex)
+        catch (Exception ex) when (ex is HcsOperationException
+            or DllNotFoundException
+            or EntryPointNotFoundException
+            or BadImageFormatException)
         {
             LogOrphanCleanupWarning(logger, "EnumerateSandvisorVms", ex);
         }
@@ -241,7 +247,10 @@ internal static partial class HostEnvironmentService
                 .CleanupAllSandvisorNetworksAsync(cancellationToken)
                 .ConfigureAwait(false);
         }
-        catch (HcnOperationException ex)
+        catch (Exception ex) when (ex is HcnOperationException
+            or DllNotFoundException
+            or EntryPointNotFoundException
+            or BadImageFormatException)
         {
             LogOrphanCleanupWarning(logger, "CleanupAllSandvisorNetworks", ex);
         }
@@ -364,11 +373,11 @@ internal static partial class HostEnvironmentService
                 }
             }
         }
-        catch (IOException ex)
-        {
-            LogOrphanCleanupWarning(logger, cacheDirectory, ex);
-        }
-        catch (UnauthorizedAccessException ex)
+        catch (Exception ex) when (ex is IOException
+            or UnauthorizedAccessException
+            or DllNotFoundException
+            or EntryPointNotFoundException
+            or BadImageFormatException)
         {
             LogOrphanCleanupWarning(logger, cacheDirectory, ex);
         }
@@ -387,14 +396,11 @@ internal static partial class HostEnvironmentService
                 ComputeCore.GrantVmGroupAccess(chain[i]);
             }
         }
-        catch (HcsOperationException ex)
-        {
-            if (logger is not null)
-            {
-                LogDiskAclGrantWarning(logger, leafVhdxPath, ex);
-            }
-        }
-        catch (IOException ex)
+        catch (Exception ex) when (ex is HcsOperationException
+            or IOException
+            or DllNotFoundException
+            or EntryPointNotFoundException
+            or BadImageFormatException)
         {
             if (logger is not null)
             {
@@ -409,7 +415,10 @@ internal static partial class HostEnvironmentService
         {
             ComputeCore.GrantVmGroupAccess(vhdxPath);
         }
-        catch (HcsOperationException ex)
+        catch (Exception ex) when (ex is HcsOperationException
+            or DllNotFoundException
+            or EntryPointNotFoundException
+            or BadImageFormatException)
         {
             if (logger is not null)
             {

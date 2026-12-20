@@ -10,10 +10,12 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
+using Sandvisor.Tests.Helpers;
 using Xunit;
 using CliProgram = Sandvisor.Cli.Program;
 
@@ -975,6 +977,126 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
 
         throw new InvalidOperationException(
             $"Could not locate Sandvisor.slnx walking upward from '{AppContext.BaseDirectory}'.");
+    }
+
+    [Fact]
+    public void HostPrerequisiteEvaluatorClassifiesProfilesRebootMarkerAndSilentExitCodes()
+    {
+        Assembly setupAssembly = s_setupAssembly.Value;
+        Type checkerType = setupAssembly.GetType("Sandvisor.Setup.Engine.PrerequisiteChecker", throwOnError: true)!;
+        MethodInfo resolveExitCodeMethod = checkerType.GetMethod(
+            "ResolveSilentBlockerExitCode",
+            BindingFlags.Public | BindingFlags.Static)!;
+        Assert.NotNull(resolveExitCodeMethod);
+
+        // 1. Ready Windows 11 Pro host.
+        FakeHostPrerequisiteProbe readyProbe = FakeHostPrerequisiteProbe.CreateReady();
+        HostPrerequisiteReport readyReport = HostPrerequisiteEvaluator.Evaluate(
+            dataRootPath: _tempRoot,
+            installDirectory: _tempRoot,
+            includeInstallDriveCheck: true,
+            probe: readyProbe);
+        Assert.True(readyReport.CanInstallSilent);
+        Assert.True(readyReport.CanInstallGui);
+        Assert.True(readyReport.IsOsSupported);
+        Assert.True(readyReport.IsRuntimeReady);
+        Assert.False(readyReport.HasRuntimeRequiredIssues);
+        Assert.False(readyReport.IsRebootPending);
+        Assert.Equal("Pro", readyReport.OsEditionKey);
+        Assert.Equal("Windows 11 Pro", readyReport.OsDisplayName);
+
+        // 2. Clean Windows 11 Home (CoreCountrySpecific) without VMP or HCN -> non-blocking install, auto-remediable.
+        FakeHostPrerequisiteProbe homeProbe = FakeHostPrerequisiteProbe.CreateWin11HomeNoVmp();
+        HostPrerequisiteReport homeReport = HostPrerequisiteEvaluator.Evaluate(
+            dataRootPath: _tempRoot,
+            installDirectory: _tempRoot,
+            includeInstallDriveCheck: true,
+            probe: homeProbe);
+        Assert.True(homeReport.CanInstallSilent);
+        Assert.True(homeReport.CanInstallGui);
+        Assert.True(homeReport.IsOsSupported);
+        Assert.False(homeReport.IsRuntimeReady);
+        Assert.True(homeReport.HasRuntimeRequiredIssues);
+        Assert.True(homeReport.CanAutoRemediate);
+        Assert.False(homeReport.IsRebootPending);
+        Assert.Equal("Home", homeReport.OsEditionKey);
+        Assert.Equal("Windows 11 Home China", homeReport.OsDisplayName);
+        FakeHostPrerequisiteProbe coreHomeProbe = FakeHostPrerequisiteProbe.CreateReady();
+        coreHomeProbe.EditionId = "Core";
+        coreHomeProbe.ProductName = "Windows 10 Home";
+        HostPrerequisiteItem coreHomeCheck = HostPrerequisiteEvaluator.CheckWindowsVersion(coreHomeProbe);
+        Assert.Equal("Home", coreHomeCheck.OsEditionKey);
+        Assert.Equal("Windows 11 Home", coreHomeCheck.OsDisplayName);
+        Assert.True(homeReport.AggregatedRemediationActions.HasFlag(HostRemediationActions.EnableVirtualMachinePlatform));
+        Assert.True(homeReport.AggregatedRemediationActions.HasFlag(HostRemediationActions.EnableHypervisorAutoLaunch));
+
+        // 3. Boot-session-scoped reboot marker is active on same boot and auto-expires after OS restart.
+        string markerRoot = Path.Combine(_tempRoot, "reboot-marker-test");
+        HostPrerequisiteEvaluator.WriteRebootPendingMarker(markerRoot, "EnableVirtualMachinePlatform", homeProbe);
+        Assert.True(HostPrerequisiteEvaluator.HasActiveRebootPendingMarker(markerRoot, homeProbe));
+
+        HostPrerequisiteReport pendingReport = HostPrerequisiteEvaluator.Evaluate(
+            dataRootPath: markerRoot,
+            probe: homeProbe);
+        Assert.True(pendingReport.IsRebootPending);
+        Assert.False(pendingReport.CanAutoRemediate);
+        Assert.Contains(
+            pendingReport.Items,
+            i => i.Id == PrerequisiteCheckId.VirtualMachinePlatform && i.Reason == PrerequisiteReason.VirtualMachinePlatformRebootPending);
+
+        // Simulate actual reboot: TickCount64 resets lower and boot epoch shifts forward.
+        homeProbe.UtcNow = homeProbe.UtcNow.AddMinutes(5);
+        homeProbe.TickCount64 = 15_000;
+        Assert.False(HostPrerequisiteEvaluator.HasActiveRebootPendingMarker(markerRoot, homeProbe, deleteIfExpired: true));
+        Assert.False(File.Exists(HostPrerequisiteEvaluator.GetRebootPendingMarkerPath(markerRoot)));
+
+        // 4. BIOS virtualization disabled -> non-blocking install, NOT auto-remediable, ManualBios required.
+        FakeHostPrerequisiteProbe biosProbe = FakeHostPrerequisiteProbe.CreateBiosDisabled();
+        HostPrerequisiteReport biosReport = HostPrerequisiteEvaluator.Evaluate(dataRootPath: _tempRoot, probe: biosProbe);
+        Assert.True(biosReport.CanInstallGui);
+        Assert.False(biosReport.IsRuntimeReady);
+        Assert.False(biosReport.CanAutoRemediate);
+        Assert.True(biosReport.RequiresManualBiosAction);
+
+        // 5. Windows 10 Build 19045 -> silent install allowed (Store Policy 10.4.1), GUI install blocked.
+        FakeHostPrerequisiteProbe win10Probe = FakeHostPrerequisiteProbe.CreateWin10(19045);
+        HostPrerequisiteReport win10Report = HostPrerequisiteEvaluator.Evaluate(
+            dataRootPath: _tempRoot,
+            installDirectory: _tempRoot,
+            includeInstallDriveCheck: true,
+            probe: win10Probe);
+        Assert.True(win10Report.CanInstallSilent);
+        Assert.False(win10Report.CanInstallGui);
+        Assert.False(win10Report.IsOsSupported);
+
+        // 6. Non-x64 architecture -> InstallBlocker, silent exit code 3.
+        FakeHostPrerequisiteProbe armProbe = FakeHostPrerequisiteProbe.CreateArm64();
+        HostPrerequisiteReport armReport = HostPrerequisiteEvaluator.Evaluate(
+            dataRootPath: _tempRoot,
+            installDirectory: _tempRoot,
+            includeInstallDriveCheck: true,
+            probe: armProbe);
+        Assert.False(armReport.CanInstallSilent);
+        Assert.Equal(3, (int)InvokeUnwrapping(resolveExitCodeMethod, [armReport])!);
+
+        // 7. Low install disk space (< 500 MB) -> InstallBlocker, silent exit code 6.
+        FakeHostPrerequisiteProbe lowDiskProbe = FakeHostPrerequisiteProbe.CreateLowInstallDisk();
+        HostPrerequisiteReport lowDiskReport = HostPrerequisiteEvaluator.Evaluate(
+            dataRootPath: _tempRoot,
+            installDirectory: _tempRoot,
+            includeInstallDriveCheck: true,
+            probe: lowDiskProbe);
+        Assert.False(lowDiskReport.CanInstallSilent);
+        Assert.Equal(6, (int)InvokeUnwrapping(resolveExitCodeMethod, [lowDiskReport])!);
+
+        // 8. Missing WindowsComponents preserves all 5 required component checks (including diskpart/bcdedit/dism).
+        FakeHostPrerequisiteProbe missingToolsProbe = FakeHostPrerequisiteProbe.CreateReady();
+        missingToolsProbe.PresentSystemFiles.Remove("bcdedit.exe");
+        HostPrerequisiteReport missingToolsReport = HostPrerequisiteEvaluator.Evaluate(dataRootPath: _tempRoot, probe: missingToolsProbe);
+        HostPrerequisiteItem componentsItem = Assert.Single(missingToolsReport.Items, i => i.Id == PrerequisiteCheckId.WindowsComponents);
+        Assert.Equal(PrerequisiteStatus.Failed, componentsItem.Status);
+        Assert.Equal(PrerequisiteReason.WindowsComponentsMissing, componentsItem.Reason);
+        Assert.Contains("bcdedit.exe", componentsItem.MissingComponents, StringComparison.OrdinalIgnoreCase);
     }
 
     [LibraryImport("ole32.dll")]

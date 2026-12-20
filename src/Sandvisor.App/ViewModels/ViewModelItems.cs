@@ -309,9 +309,16 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
 
     public bool IsDotBlue => IsBusy;
 
-    public bool CanOpenFile => IsNotBusy && !IsOutdated && !IsAgentUnresponsive;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanOpenFile))]
+    [NotifyPropertyChangedFor(nameof(CanLaunch))]
+    [NotifyPropertyChangedFor(nameof(OpenFileTooltip))]
+    [NotifyPropertyChangedFor(nameof(PlayTooltip))]
+    public partial bool IsHostEnvironmentBlocked { get; set; }
 
-    public bool CanLaunch => IsNotBusy && !IsOutdated;
+    public bool CanOpenFile => IsNotBusy && !IsOutdated && !IsAgentUnresponsive && !IsHostEnvironmentBlocked;
+
+    public bool CanLaunch => IsNotBusy && !IsOutdated && !IsHostEnvironmentBlocked;
 
     public bool ShowStopButton => IsRunning && !IsBusy && !IsOutdated;
 
@@ -323,15 +330,19 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
 
     public string AgentUnresponsiveRowTooltip => Loc.Instance.AgentUnresponsiveRowTooltip;
 
-    public string OpenFileTooltip => IsOutdated
-        ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
-        : IsAgentUnresponsive
-            ? Loc.Instance.AgentUnavailableControlTooltip
-            : Loc.Instance.HomeOpenFileInSandboxTooltip;
+    public string OpenFileTooltip => IsHostEnvironmentBlocked
+        ? Loc.Instance.HomeEnvBlockedTooltip
+        : IsOutdated
+            ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
+            : IsAgentUnresponsive
+                ? Loc.Instance.AgentUnavailableControlTooltip
+                : Loc.Instance.HomeOpenFileInSandboxTooltip;
 
-    public string PlayTooltip => IsOutdated
-        ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
-        : Loc.Instance.SandboxesLaunch;
+    public string PlayTooltip => IsHostEnvironmentBlocked
+        ? Loc.Instance.HomeEnvBlockedTooltip
+        : IsOutdated
+            ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
+            : Loc.Instance.SandboxesLaunch;
 
     public string StopTooltip => IsAgentUnresponsive
         ? Loc.Instance.AgentForceStopTooltip

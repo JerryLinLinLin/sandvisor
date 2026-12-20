@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using Sandvisor.Core.Diagnostics;
 
 namespace Sandvisor.Core.Models;
 
@@ -90,6 +91,10 @@ public static class IpcCommandNames
     public const string GrantAdminSession = "GrantAdminSession";
     public const string RevokeAdminSession = "RevokeAdminSession";
     public const string StageVerifiedUpdatePackage = "StageVerifiedUpdatePackage";
+    public const string GetHostPrerequisites = "GetHostPrerequisites";
+    public const string RemediateHostPrerequisites = "RemediateHostPrerequisites";
+    public const string GetHostRemediationProgress = "GetHostRemediationProgress";
+    public const string RequestSystemRestart = "RequestSystemRestart";
 }
 
 public static class IpcErrorCodes
@@ -97,6 +102,7 @@ public static class IpcErrorCodes
     public const string ElevationRequired = "ElevationRequired";
     public const string UnauthorizedClient = "UnauthorizedClient";
     public const string AccessDenied = "AccessDenied";
+    public const string HostEnvironmentNotReady = "HostEnvironmentNotReady";
 }
 
 public static class GuestControlCommands
@@ -149,7 +155,8 @@ public sealed record IpcRequest(
     DumpProcessMemoryRequest? DumpProcessMemory = null,
     TelemetryPageQueryRequest? TelemetryPageQuery = null,
     int? TargetProcessId = null,
-    StageUpdatePackageRequest? StageUpdatePackage = null);
+    StageUpdatePackageRequest? StageUpdatePackage = null,
+    HostRemediationActions? RemediationActions = null);
 
 public sealed record LaunchSandboxRequest(
     string? TargetPath,
@@ -215,7 +222,13 @@ public sealed record IpcResponse(
     bool HasOtherUsersRunningSandboxes = false,
     bool HasActiveTemplateMaintenance = false,
     string? StagedUpdateInstallerPath = null,
-    string? DiagnosticRedactionKey = null);
+    string? DiagnosticRedactionKey = null,
+    bool IsHostEnvironmentReady = true,
+    bool IsHostOsSupported = true,
+    bool IsHostRebootPending = false,
+    bool IsHostRemediationInProgress = false,
+    HostPrerequisiteReport? HostPrerequisites = null,
+    HostRemediationProgress? HostRemediationProgress = null);
 
 public sealed record BuildProgressInfo(
     string OperationId,
@@ -327,4 +340,9 @@ public sealed record GuestControlResponse(
 [JsonSerializable(typeof(HostVpnAdapterInfo))]
 [JsonSerializable(typeof(IReadOnlyList<HostVpnAdapterInfo>))]
 [JsonSerializable(typeof(StageUpdatePackageRequest))]
+[JsonSerializable(typeof(HostPrerequisiteItem))]
+[JsonSerializable(typeof(IReadOnlyList<HostPrerequisiteItem>))]
+[JsonSerializable(typeof(HostPrerequisiteReport))]
+[JsonSerializable(typeof(HostRemediationProgress))]
+[JsonSerializable(typeof(HostRebootPendingMarker))]
 public sealed partial class SandvisorIpcJsonContext : JsonSerializerContext;

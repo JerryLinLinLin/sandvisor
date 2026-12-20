@@ -3,6 +3,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Services;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 
@@ -10,12 +11,23 @@ namespace Sandvisor.App.ViewModels;
 
 public enum OnboardingStep
 {
+    EnvironmentSetup = -1,
     SelectIso = 0,
     PickEdition = 1,
     Building = 2,
     TemplateGuide = 3,
     BuildingTemplate = 4,
     Ready = 5,
+}
+
+public enum EnvSetupSubState
+{
+    AutoFix = 0,
+    Enabling = 1,
+    RebootRequired = 2,
+    ManualBios = 3,
+    ManualNested = 4,
+    ManualRepair = 5,
 }
 
 public sealed partial class OnboardingBuildStepItem : ObservableObject
@@ -71,10 +83,19 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     private readonly Func<bool> _isDarkTheme;
     private readonly Action<string, string> _showToast;
     private readonly Action<string> _showErrorDialog;
+    private readonly Action? _dismissEnvironmentStepForSession;
+    private readonly Action<ModalDialogViewModel>? _showDialog;
+    private readonly Action? _closeDialog;
 
     private CancellationTokenSource? _buildPollCts;
     private CancellationTokenSource? _templateBuildPollCts;
+    private CancellationTokenSource? _envRemediationPollCts;
     private int _pollingGeneration;
+    private HostPrerequisiteReport? _hostPrerequisites;
+    private string? _activeEnvRemediationOpId;
+    private string? _handledEnvRemediationOpId;
+    private bool _isStartingEnvRemediation;
+    private bool _isFinishingEnvRemediation;
     private BuildProgressInfo? _lastTemplateBuildProgress;
     private string? _activeBuildOperationId;
     private string? _handledBuildOperationId;
@@ -103,7 +124,10 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         Action toggleTheme,
         Func<bool> isDarkTheme,
         Action<string, string> showToast,
-        Action<string> showErrorDialog)
+        Action<string> showErrorDialog,
+        Action? dismissEnvironmentStepForSession = null,
+        Action<ModalDialogViewModel>? showDialog = null,
+        Action? closeDialog = null)
     {
         _backend = backend;
         _refreshStateAsync = refreshStateAsync;
@@ -112,8 +136,13 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         _isDarkTheme = isDarkTheme;
         _showToast = showToast;
         _showErrorDialog = showErrorDialog;
+        _dismissEnvironmentStepForSession = dismissEnvironmentStepForSession;
+        _showDialog = showDialog;
+        _closeDialog = closeDialog;
 
         CurrentStep = OnboardingStep.SelectIso;
+        EnvSubState = EnvSetupSubState.AutoFix;
+        EnvRemediationErrorMessage = string.Empty;
         IsoPath = string.Empty;
         ImageName = string.Empty;
         IsCleanTemplateChoice = true;
@@ -125,7 +154,11 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 
     public TimeSpan BuildPollInterval { get; set; } = TimeSpan.FromMilliseconds(800);
 
+    public TimeSpan EnvRemediationPollInterval { get; set; } = TimeSpan.FromMilliseconds(500);
+
     public ObservableCollection<IsoEditionItemViewModel> IsoEditions { get; } = [];
+
+    public ObservableCollection<OnboardingBuildStepItem> EnvRemediationSteps { get; } = [];
 
     public ObservableCollection<OnboardingBuildStepItem> BuildSteps { get; } = [];
 
@@ -137,9 +170,27 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 
     public bool IsLightTheme => !IsDarkTheme;
 
-    // ---------- Wizard Step State & 3-Segment Progress Indicator ----------
+    // ---------- Wizard Step State & Dynamic 3/4-Segment Progress Indicator ----------
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsSeg1Active))]
+    [NotifyPropertyChangedFor(nameof(IsSeg1Done))]
+    [NotifyPropertyChangedFor(nameof(IsSeg2Active))]
+    [NotifyPropertyChangedFor(nameof(IsSeg2Done))]
+    [NotifyPropertyChangedFor(nameof(IsSeg3Active))]
+    [NotifyPropertyChangedFor(nameof(IsSeg3Done))]
+    [NotifyPropertyChangedFor(nameof(IsSeg4Active))]
+    [NotifyPropertyChangedFor(nameof(IsSeg4Done))]
+    public partial bool ShowEnvironmentStep { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowStepper))]
+    public partial bool IsEnvironmentOnlyMode { get; set; }
+
+    public bool ShowStepper => !IsEnvironmentOnlyMode;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsStepEnvironmentSetup))]
     [NotifyPropertyChangedFor(nameof(IsStepSelectIso))]
     [NotifyPropertyChangedFor(nameof(IsStepPickEdition))]
     [NotifyPropertyChangedFor(nameof(IsStepBuilding))]
@@ -153,7 +204,54 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsSeg2Done))]
     [NotifyPropertyChangedFor(nameof(IsSeg3Active))]
     [NotifyPropertyChangedFor(nameof(IsSeg3Done))]
+    [NotifyPropertyChangedFor(nameof(IsSeg4Active))]
+    [NotifyPropertyChangedFor(nameof(IsSeg4Done))]
     public partial OnboardingStep CurrentStep { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsEnvStateAutoFix))]
+    [NotifyPropertyChangedFor(nameof(IsEnvStateEnabling))]
+    [NotifyPropertyChangedFor(nameof(IsEnvStateRebootRequired))]
+    [NotifyPropertyChangedFor(nameof(IsEnvStateManualGuide))]
+    [NotifyPropertyChangedFor(nameof(ShowSkipButton))]
+    [NotifyPropertyChangedFor(nameof(EnvManualGuideTitle))]
+    [NotifyPropertyChangedFor(nameof(EnvManualGuideSubtitle))]
+    [NotifyPropertyChangedFor(nameof(EnvManualStep1Text))]
+    [NotifyPropertyChangedFor(nameof(EnvManualStep2Text))]
+    [NotifyPropertyChangedFor(nameof(EnvManualStep3Text))]
+    public partial EnvSetupSubState EnvSubState { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanStartEnvRemediation))]
+    public partial bool IsRemediatingEnvironment { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsNotCheckingEnvironment))]
+    [NotifyPropertyChangedFor(nameof(CanStartEnvRemediation))]
+    public partial bool IsCheckingEnvironment { get; set; }
+
+    public bool IsNotCheckingEnvironment => !IsCheckingEnvironment;
+
+    [ObservableProperty]
+    public partial int EnvRemediationPercent { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasEnvRemediationError))]
+    public partial string EnvRemediationErrorMessage { get; set; }
+
+    public bool HasEnvRemediationError => !string.IsNullOrWhiteSpace(EnvRemediationErrorMessage);
+
+    public bool IsStepEnvironmentSetup => CurrentStep == OnboardingStep.EnvironmentSetup;
+
+    public bool IsEnvStateAutoFix => EnvSubState == EnvSetupSubState.AutoFix;
+
+    public bool IsEnvStateEnabling => EnvSubState == EnvSetupSubState.Enabling;
+
+    public bool IsEnvStateRebootRequired => EnvSubState == EnvSetupSubState.RebootRequired;
+
+    public bool IsEnvStateManualGuide => EnvSubState is EnvSetupSubState.ManualBios
+        or EnvSetupSubState.ManualNested
+        or EnvSetupSubState.ManualRepair;
 
     public bool IsStepSelectIso => CurrentStep == OnboardingStep.SelectIso;
 
@@ -167,19 +265,194 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 
     public bool IsStepReady => CurrentStep == OnboardingStep.Ready;
 
-    public bool ShowSkipButton => CurrentStep != OnboardingStep.Ready;
+    public bool ShowSkipButton => CurrentStep switch
+    {
+        OnboardingStep.Ready => false,
+        OnboardingStep.EnvironmentSetup => EnvSubState is EnvSetupSubState.AutoFix
+            or EnvSetupSubState.ManualBios
+            or EnvSetupSubState.ManualNested
+            or EnvSetupSubState.ManualRepair,
+        _ => true,
+    };
 
-    public bool IsSeg1Active => CurrentStep is OnboardingStep.SelectIso or OnboardingStep.PickEdition;
+    public bool IsSeg1Active => ShowEnvironmentStep
+        ? CurrentStep == OnboardingStep.EnvironmentSetup
+        : CurrentStep is OnboardingStep.SelectIso or OnboardingStep.PickEdition;
 
-    public bool IsSeg1Done => CurrentStep is OnboardingStep.Building or OnboardingStep.TemplateGuide or OnboardingStep.BuildingTemplate or OnboardingStep.Ready;
+    public bool IsSeg1Done => ShowEnvironmentStep
+        ? CurrentStep != OnboardingStep.EnvironmentSetup
+        : CurrentStep is OnboardingStep.Building or OnboardingStep.TemplateGuide or OnboardingStep.BuildingTemplate or OnboardingStep.Ready;
 
-    public bool IsSeg2Active => CurrentStep == OnboardingStep.Building;
+    public bool IsSeg2Active => ShowEnvironmentStep
+        ? CurrentStep is OnboardingStep.SelectIso or OnboardingStep.PickEdition
+        : CurrentStep == OnboardingStep.Building;
 
-    public bool IsSeg2Done => CurrentStep is OnboardingStep.TemplateGuide or OnboardingStep.BuildingTemplate or OnboardingStep.Ready;
+    public bool IsSeg2Done => ShowEnvironmentStep
+        ? CurrentStep is OnboardingStep.Building or OnboardingStep.TemplateGuide or OnboardingStep.BuildingTemplate or OnboardingStep.Ready
+        : CurrentStep is OnboardingStep.TemplateGuide or OnboardingStep.BuildingTemplate or OnboardingStep.Ready;
 
-    public bool IsSeg3Active => CurrentStep is OnboardingStep.TemplateGuide or OnboardingStep.BuildingTemplate;
+    public bool IsSeg3Active => ShowEnvironmentStep
+        ? CurrentStep == OnboardingStep.Building
+        : CurrentStep is OnboardingStep.TemplateGuide or OnboardingStep.BuildingTemplate;
 
-    public bool IsSeg3Done => CurrentStep == OnboardingStep.Ready;
+    public bool IsSeg3Done => ShowEnvironmentStep
+        ? CurrentStep is OnboardingStep.TemplateGuide or OnboardingStep.BuildingTemplate or OnboardingStep.Ready
+        : CurrentStep == OnboardingStep.Ready;
+
+    public bool IsSeg4Active => ShowEnvironmentStep
+        && CurrentStep is OnboardingStep.TemplateGuide or OnboardingStep.BuildingTemplate;
+
+    public bool IsSeg4Done => ShowEnvironmentStep && CurrentStep == OnboardingStep.Ready;
+
+    // ---------- Step 0: Host Environment Rows & Labels ----------
+
+    public bool CanStartEnvRemediation => !IsRemediatingEnvironment
+        && !IsCheckingEnvironment
+        && (_hostPrerequisites is null || _hostPrerequisites.CanAutoRemediate);
+
+    public bool IsEnvOsPassed => FindPrereqItem(PrerequisiteCheckId.WindowsVersion) is not { Status: not PrerequisiteStatus.Passed };
+
+    public bool IsEnvOsFailed => !IsEnvOsPassed;
+
+    public string EnvOsValueText => FormatHostOsSummary(_hostPrerequisites);
+
+    public bool IsEnvVirtPassed
+    {
+        get
+        {
+            HostPrerequisiteItem? virt = FindPrereqItem(PrerequisiteCheckId.HardwareVirtualization);
+            if (virt is null || virt.Status == PrerequisiteStatus.Passed)
+            {
+                return true;
+            }
+
+            // HypervisorNotRunning / VirtualizationDriverNotRunning mean CPU VT-x/AMD-V IS enabled in BIOS;
+            // only VMP or hypervisorlaunchtype needs enabling.
+            return virt.Reason is PrerequisiteReason.HypervisorNotRunning
+                or PrerequisiteReason.VirtualizationDriverNotRunning;
+        }
+    }
+
+    public bool IsEnvVirtFailed => !IsEnvVirtPassed;
+
+    public string EnvVirtValueText
+    {
+        get
+        {
+            if (IsEnvVirtPassed)
+            {
+                return Loc.Instance.EnvSetupStatusEnabled;
+            }
+
+            HostPrerequisiteItem? virt = FindPrereqItem(PrerequisiteCheckId.HardwareVirtualization);
+            return virt?.Reason is PrerequisiteReason.SlatNotSupported or PrerequisiteReason.VirtualizationUnsupportedArchitecture
+                ? Loc.Instance.EnvSetupStatusUnsupported
+                : Loc.Instance.EnvSetupStatusNotEnabled;
+        }
+    }
+
+    public bool IsEnvVmpPassed
+    {
+        get
+        {
+            if (_hostPrerequisites is null)
+            {
+                return false;
+            }
+
+            if (_hostPrerequisites.IsRebootPending)
+            {
+                return false;
+            }
+
+            HostPrerequisiteItem? vmp = FindPrereqItem(PrerequisiteCheckId.VirtualMachinePlatform);
+            HostPrerequisiteItem? net = FindPrereqItem(PrerequisiteCheckId.VirtualNetworking);
+            HostPrerequisiteItem? virt = FindPrereqItem(PrerequisiteCheckId.HardwareVirtualization);
+            return vmp is { Status: PrerequisiteStatus.Passed }
+                && net is { Status: PrerequisiteStatus.Passed }
+                && virt is { Status: PrerequisiteStatus.Passed };
+        }
+    }
+
+    public bool IsEnvVmpWarn => !IsEnvVmpPassed;
+
+    public string EnvVmpValueText
+    {
+        get
+        {
+            if (IsEnvVmpPassed)
+            {
+                return Loc.Instance.EnvSetupStatusReady;
+            }
+
+            if (_hostPrerequisites?.IsRebootPending == true)
+            {
+                return Loc.Instance.EnvSetupStatusPendingRestart;
+            }
+
+            HostPrerequisiteItem? vmp = FindPrereqItem(PrerequisiteCheckId.VirtualMachinePlatform);
+            HostPrerequisiteItem? net = FindPrereqItem(PrerequisiteCheckId.VirtualNetworking);
+            bool serviceOnlyDisabled = (vmp?.Reason == PrerequisiteReason.VmComputeDisabled
+                    || net?.Reason == PrerequisiteReason.HnsDisabled)
+                && vmp?.Reason != PrerequisiteReason.VirtualMachinePlatformMissing
+                && net?.Reason != PrerequisiteReason.VirtualNetworkingMissing;
+
+            return serviceOnlyDisabled
+                ? Loc.Instance.EnvSetupStatusDisabled
+                : Loc.Instance.EnvSetupStatusNotEnabled;
+        }
+    }
+
+    public string EnvPrimaryActionLabel
+    {
+        get
+        {
+            HostRemediationActions actions = _hostPrerequisites?.AggregatedRemediationActions ?? HostRemediationActions.None;
+            if (actions != HostRemediationActions.None
+                && !actions.HasFlag(HostRemediationActions.EnableVirtualMachinePlatform)
+                && !actions.HasFlag(HostRemediationActions.EnableHypervisorAutoLaunch))
+            {
+                return Loc.Instance.EnvSetupEnableServicesAction;
+            }
+
+            return Loc.Instance.EnvSetupEnableVmpAction;
+        }
+    }
+
+    public string EnvManualGuideTitle => EnvSubState switch
+    {
+        EnvSetupSubState.ManualNested => Loc.Instance.EnvSetupNestedTitle,
+        EnvSetupSubState.ManualRepair => Loc.Instance.EnvSetupRepairTitle,
+        _ => Loc.Instance.EnvSetupBiosTitle,
+    };
+
+    public string EnvManualGuideSubtitle => EnvSubState switch
+    {
+        EnvSetupSubState.ManualNested => Loc.Instance.EnvSetupNestedSubtitle,
+        EnvSetupSubState.ManualRepair => Loc.Instance.EnvSetupRepairSubtitle,
+        _ => Loc.Instance.EnvSetupBiosSubtitle,
+    };
+
+    public string EnvManualStep1Text => EnvSubState switch
+    {
+        EnvSetupSubState.ManualNested => Loc.Instance.EnvSetupNestedStep1,
+        EnvSetupSubState.ManualRepair => Loc.Instance.EnvSetupRepairStep1,
+        _ => Loc.Instance.EnvSetupBiosStep1,
+    };
+
+    public string EnvManualStep2Text => EnvSubState switch
+    {
+        EnvSetupSubState.ManualNested => Loc.Instance.EnvSetupNestedStep2,
+        EnvSetupSubState.ManualRepair => Loc.Instance.EnvSetupRepairStep2,
+        _ => Loc.Instance.EnvSetupBiosStep2,
+    };
+
+    public string EnvManualStep3Text => EnvSubState switch
+    {
+        EnvSetupSubState.ManualNested => Loc.Instance.EnvSetupNestedStep3,
+        EnvSetupSubState.ManualRepair => Loc.Instance.EnvSetupRepairStep3,
+        _ => Loc.Instance.EnvSetupBiosStep3,
+    };
 
     // ---------- Step 1a & 1b: ISO Inspection & Edition Picking ----------
 
@@ -326,6 +599,197 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         }
     }
 
+    public void EnterStandardOnboarding()
+    {
+        IsEnvironmentOnlyMode = false;
+        ShowEnvironmentStep = false;
+        if (CurrentStep == OnboardingStep.EnvironmentSetup)
+        {
+            CurrentStep = OnboardingStep.SelectIso;
+        }
+    }
+
+    public void EnterEnvironmentSetup(
+        bool isEnvironmentOnlyMode,
+        HostPrerequisiteReport? report,
+        HostRemediationProgress? remediationProgress,
+        bool isRemediationInProgress)
+    {
+        IsEnvironmentOnlyMode = isEnvironmentOnlyMode;
+        ShowEnvironmentStep = !isEnvironmentOnlyMode;
+        CurrentStep = OnboardingStep.EnvironmentSetup;
+        if (IsRemediatingEnvironment
+            || remediationProgress is { IsRunning: true }
+            || (isRemediationInProgress && remediationProgress is null))
+        {
+            EnvSubState = EnvSetupSubState.Enabling;
+        }
+
+        SyncHostEnvironment(report, remediationProgress, isRemediationInProgress);
+    }
+
+    public void SyncHostEnvironment(
+        HostPrerequisiteReport? report,
+        HostRemediationProgress? remediationProgress,
+        bool isRemediationInProgress)
+    {
+        if (report is not null)
+        {
+            _hostPrerequisites = report;
+            NotifyHostEnvironmentRowsChanged();
+        }
+
+        // Never let periodic 4s GetStatus snapshots clobber an active UAC prompt, active 500ms poller,
+        // or an in-flight completion transition (toast + Environment-Only dismiss).
+        if (_isStartingEnvRemediation || _isFinishingEnvRemediation || _envRemediationPollCts is not null)
+        {
+            return;
+        }
+
+        bool isActivelyEnabling = remediationProgress is { IsRunning: true }
+            || (isRemediationInProgress && remediationProgress is null);
+        if (isActivelyEnabling)
+        {
+            if (CurrentStep == OnboardingStep.EnvironmentSetup)
+            {
+                EnvSubState = EnvSetupSubState.Enabling;
+            }
+
+            IsRemediatingEnvironment = true;
+            if (remediationProgress is not null)
+            {
+                _activeEnvRemediationOpId = remediationProgress.OperationId;
+                if (string.Equals(_handledEnvRemediationOpId, remediationProgress.OperationId, StringComparison.Ordinal))
+                {
+                    _handledEnvRemediationOpId = null;
+                }
+
+                ApplyEnvRemediationProgress(remediationProgress);
+            }
+
+            if (_envRemediationPollCts is null && CurrentStep == OnboardingStep.EnvironmentSetup)
+            {
+                _ = PollHostRemediationProgressAsync(_activeEnvRemediationOpId);
+            }
+
+            return;
+        }
+
+        // Detached DISM drain after timeout: service keeps IsHostRemediationInProgress == true to block
+        // retries/restarts until the timed-out child exits, while latest progress is already completed-failed.
+        // Stay on the failure/reboot view displaying ErrorMessage without oscillating back into Enabling.
+        if (isRemediationInProgress
+            && remediationProgress is { IsCompleted: true, Succeeded: false } failedDuringDrain)
+        {
+            _activeEnvRemediationOpId = null;
+            IsRemediatingEnvironment = false;
+            if (CurrentStep == OnboardingStep.EnvironmentSetup)
+            {
+                if (!string.IsNullOrWhiteSpace(failedDuringDrain.ErrorMessage))
+                {
+                    EnvRemediationErrorMessage = failedDuringDrain.ErrorMessage;
+                }
+
+                EnvSubState = failedDuringDrain.RequiresReboot
+                    ? EnvSetupSubState.RebootRequired
+                    : (_hostPrerequisites is not null
+                        ? ResolveEnvSubStateForReport(_hostPrerequisites)
+                        : EnvSetupSubState.AutoFix);
+            }
+
+            return;
+        }
+
+        if (remediationProgress is { IsCompleted: true } completed
+            && IsRemediatingEnvironment
+            && _envRemediationPollCts is null
+            && (string.IsNullOrWhiteSpace(_activeEnvRemediationOpId)
+                || string.Equals(_activeEnvRemediationOpId, completed.OperationId, StringComparison.Ordinal))
+            && (string.IsNullOrWhiteSpace(completed.OperationId)
+                || !string.Equals(_handledEnvRemediationOpId, completed.OperationId, StringComparison.Ordinal)))
+        {
+            _ = HandleHostRemediationFinishedAsync(completed);
+            return;
+        }
+
+        if (CurrentStep != OnboardingStep.EnvironmentSetup || report is null)
+        {
+            return;
+        }
+
+        _activeEnvRemediationOpId = null;
+        IsRemediatingEnvironment = false;
+        if (report.IsRuntimeReady)
+        {
+            if (IsEnvironmentOnlyMode)
+            {
+                _dismissEnvironmentStepForSession?.Invoke();
+            }
+            else
+            {
+                CurrentStep = !string.IsNullOrWhiteSpace(_builtBaseImageId)
+                    ? OnboardingStep.TemplateGuide
+                    : OnboardingStep.SelectIso;
+            }
+
+            return;
+        }
+
+        EnvSubState = ResolveEnvSubStateForReport(report);
+    }
+
+    public void ApplyEnvRemediationProgress(HostRemediationProgress progress)
+    {
+        EnvRemediationPercent = Math.Clamp(progress.PercentComplete, 0, 100);
+
+        List<(string? Key, IReadOnlyList<string>? Args, string Fallback, bool IsCompleted)> desired = [];
+        HashSet<string> completedKeys = new(StringComparer.OrdinalIgnoreCase);
+
+        if (progress.CompletedSteps is { Count: > 0 } completedSteps)
+        {
+            for (int i = 0; i < completedSteps.Count; i++)
+            {
+                BuildStepProgress step = completedSteps[i];
+                if (!string.IsNullOrWhiteSpace(step.StepKey))
+                {
+                    completedKeys.Add(step.StepKey);
+                }
+
+                desired.Add((step.StepKey, step.Args, step.Label, true));
+            }
+        }
+
+        // Progressive checklist invariant: render ONLY completed steps + the ONE active step.
+        if (!progress.IsCompleted
+            && (!string.IsNullOrWhiteSpace(progress.StageKey) || !string.IsNullOrWhiteSpace(progress.Stage)))
+        {
+            bool alreadyCompleted = !string.IsNullOrWhiteSpace(progress.StageKey)
+                && completedKeys.Contains(progress.StageKey);
+            if (!alreadyCompleted)
+            {
+                desired.Add((progress.StageKey, progress.StageArgs, progress.Stage, false));
+            }
+        }
+
+        for (int i = 0; i < desired.Count; i++)
+        {
+            (string? key, IReadOnlyList<string>? args, string fallback, bool isCompleted) = desired[i];
+            if (i < EnvRemediationSteps.Count)
+            {
+                EnvRemediationSteps[i].Update(key, args, fallback, isCompleted);
+            }
+            else
+            {
+                EnvRemediationSteps.Add(new OnboardingBuildStepItem(key, args, fallback, isCompleted));
+            }
+        }
+
+        while (EnvRemediationSteps.Count > desired.Count)
+        {
+            EnvRemediationSteps.RemoveAt(EnvRemediationSteps.Count - 1);
+        }
+    }
+
     public void SyncFromState(
         SandvisorStateDocument state,
         WarmStandbyStatus standbyStatus,
@@ -469,6 +933,11 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
             IsoEditions[i].RefreshLocalizedText();
         }
 
+        for (int i = 0; i < EnvRemediationSteps.Count; i++)
+        {
+            EnvRemediationSteps[i].RefreshLocalizedText();
+        }
+
         for (int i = 0; i < BuildSteps.Count; i++)
         {
             BuildSteps[i].RefreshLocalizedText();
@@ -487,6 +956,12 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
                 _lastTemplateBuildProgress.Stage);
         }
 
+        NotifyHostEnvironmentRowsChanged();
+        OnPropertyChanged(nameof(EnvManualGuideTitle));
+        OnPropertyChanged(nameof(EnvManualGuideSubtitle));
+        OnPropertyChanged(nameof(EnvManualStep1Text));
+        OnPropertyChanged(nameof(EnvManualStep2Text));
+        OnPropertyChanged(nameof(EnvManualStep3Text));
         OnPropertyChanged(nameof(TemplateBuildProgressTitle));
         OnPropertyChanged(nameof(TemplateBuildCancelButtonText));
         OnPropertyChanged(nameof(TemplateStepContinueLabel));
@@ -569,6 +1044,11 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     public void CancelBackgroundPolling()
     {
         _pollingGeneration++;
+
+        _envRemediationPollCts?.Cancel();
+        _envRemediationPollCts?.Dispose();
+        _envRemediationPollCts = null;
+        IsRemediatingEnvironment = false;
 
         _buildPollCts?.Cancel();
         _buildPollCts?.Dispose();
@@ -894,6 +1374,186 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
+    private async Task EnableEnvironmentAsync()
+    {
+        if (!CanStartEnvRemediation || _isStartingEnvRemediation)
+        {
+            return;
+        }
+
+        EnvRemediationErrorMessage = string.Empty;
+        EnvRemediationSteps.Clear();
+        EnvRemediationPercent = 5;
+        IsRemediatingEnvironment = true;
+
+        int generation = _pollingGeneration;
+        HostRemediationActions? actions = _hostPrerequisites is { AggregatedRemediationActions: not HostRemediationActions.None }
+            ? _hostPrerequisites.AggregatedRemediationActions
+            : null;
+
+        IpcResponse response;
+        bool ipcCompleted = false;
+        _isStartingEnvRemediation = true;
+        try
+        {
+            response = await _backend.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.RemediateHostPrerequisites,
+                    RemediationActions: actions));
+            ipcCompleted = true;
+        }
+        finally
+        {
+            _isStartingEnvRemediation = false;
+            if (!ipcCompleted)
+            {
+                IsRemediatingEnvironment = false;
+            }
+        }
+
+        if (_disposed || generation != _pollingGeneration)
+        {
+            return;
+        }
+
+        if (!response.Success)
+        {
+            IsRemediatingEnvironment = false;
+            if (IsElevationRequired(response))
+            {
+                AppDiagnostics.Info("Onboarding", "RemediateHostPrerequisites elevation prompt was cancelled.");
+                _showToast(Loc.Instance.EnvSetupTitle, Loc.Instance.CommonElevationCancelled);
+                return;
+            }
+
+            if (response.HostRemediationProgress is { IsRunning: true } runningProgress)
+            {
+                IsRemediatingEnvironment = true;
+                EnvSubState = EnvSetupSubState.Enabling;
+                _activeEnvRemediationOpId = runningProgress.OperationId;
+                ApplyEnvRemediationProgress(runningProgress);
+                await PollHostRemediationProgressAsync(runningProgress.OperationId);
+                return;
+            }
+
+            EnvRemediationErrorMessage = response.ErrorMessage ?? Loc.Instance.CommonError;
+            return;
+        }
+
+        IsRemediatingEnvironment = true;
+        EnvSubState = EnvSetupSubState.Enabling;
+        if (response.HostRemediationProgress is HostRemediationProgress initialProgress)
+        {
+            _activeEnvRemediationOpId = initialProgress.OperationId;
+            if (string.Equals(_handledEnvRemediationOpId, initialProgress.OperationId, StringComparison.Ordinal))
+            {
+                _handledEnvRemediationOpId = null;
+            }
+
+            ApplyEnvRemediationProgress(initialProgress);
+            if (initialProgress.IsCompleted)
+            {
+                await HandleHostRemediationFinishedAsync(initialProgress);
+                return;
+            }
+
+            await PollHostRemediationProgressAsync(initialProgress.OperationId);
+            return;
+        }
+
+        await PollHostRemediationProgressAsync(operationId: null);
+    }
+
+    [RelayCommand]
+    private async Task RecheckEnvironmentAsync()
+    {
+        if (IsCheckingEnvironment || IsRemediatingEnvironment)
+        {
+            return;
+        }
+
+        EnvRemediationErrorMessage = string.Empty;
+        IsCheckingEnvironment = true;
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetHostPrerequisites));
+
+            if (!response.Success)
+            {
+                _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            if (response.HostPrerequisites is HostPrerequisiteReport refreshed)
+            {
+                _hostPrerequisites = refreshed;
+                NotifyHostEnvironmentRowsChanged();
+
+                if (refreshed.IsRuntimeReady)
+                {
+                    await CompleteEnvironmentSetupReadyAsync();
+                    return;
+                }
+
+                EnvSubState = ResolveEnvSubStateForReport(refreshed);
+            }
+        }
+        finally
+        {
+            IsCheckingEnvironment = false;
+        }
+    }
+
+    [RelayCommand]
+    private void DeferRestart()
+    {
+        // Deferring restart dismisses Step 0 for this session only — NEVER marks OnboardingCompleted = true.
+        _dismissEnvironmentStepForSession?.Invoke();
+    }
+
+    [RelayCommand]
+    private void RequestRestart()
+    {
+        if (_showDialog is not null && _closeDialog is not null)
+        {
+            _showDialog(new ModalDialogViewModel(
+                kind: ModalDialogKind.Confirm,
+                title: Loc.Instance.EnvSetupRestartConfirmTitle,
+                message: Loc.Instance.EnvSetupRestartConfirmMessage,
+                primaryLabel: Loc.Instance.EnvSetupRestartNow,
+                close: _closeDialog,
+                isPrimaryDanger: false,
+                cancelLabel: Loc.Instance.CommonCancel,
+                onPrimaryAsync: ExecuteSystemRestartAsync));
+            return;
+        }
+
+        _ = ExecuteSystemRestartAsync();
+    }
+
+    private async Task ExecuteSystemRestartAsync()
+    {
+        IpcResponse response = await _backend.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.RequestSystemRestart));
+
+        if (!response.Success)
+        {
+            if (IsElevationRequired(response))
+            {
+                _showToast(Loc.Instance.EnvSetupRebootTitle, Loc.Instance.CommonElevationCancelled);
+                return;
+            }
+
+            _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+            return;
+        }
+
+        _showToast(Loc.Instance.EnvSetupRestartInitiatedToastTitle, Loc.Instance.EnvSetupRestartInitiatedToastBody);
+    }
+
+    [RelayCommand]
     private async Task FinishOnboardingAsync()
     {
         await _onExitOnboardingAsync(false, NavigationSection.Home);
@@ -902,6 +1562,13 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task SkipOnboardingAsync()
     {
+        if (CurrentStep == OnboardingStep.EnvironmentSetup)
+        {
+            // Skipping Step 0 dismisses for this session only so onboarding automatically resumes after reboot.
+            _dismissEnvironmentStepForSession?.Invoke();
+            return;
+        }
+
         NavigationSection targetSection = ResolveSkipTargetSection();
         await _onExitOnboardingAsync(true, targetSection);
     }
@@ -1316,6 +1983,297 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasTemplateBuildSteps));
         OnPropertyChanged(nameof(ShowTemplateBuildProgress));
         OnPropertyChanged(nameof(TemplateBuildProgressTitle));
+    }
+
+    private async Task PollHostRemediationProgressAsync(string? operationId)
+    {
+        const int MaxConsecutivePollFailures = 6;
+
+        var cts = new CancellationTokenSource();
+        _envRemediationPollCts?.Cancel();
+        _envRemediationPollCts?.Dispose();
+        _envRemediationPollCts = cts;
+        CancellationToken ct = cts.Token;
+
+        int consecutiveFailures = 0;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(EnvRemediationPollInterval, ct);
+                IpcResponse pollResponse = await _backend.SendAsync(
+                    new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetHostRemediationProgress),
+                    ct);
+
+                if (!pollResponse.Success)
+                {
+                    consecutiveFailures++;
+                    AppDiagnostics.Warning(
+                        "Onboarding",
+                        $"GetHostRemediationProgress failed ({consecutiveFailures}/{MaxConsecutivePollFailures}): {pollResponse.ErrorMessage}");
+                    if (consecutiveFailures >= MaxConsecutivePollFailures)
+                    {
+                        IsRemediatingEnvironment = false;
+                        EnvRemediationErrorMessage = pollResponse.ErrorMessage ?? Loc.Instance.CommonError;
+                        EnvSubState = _hostPrerequisites is not null
+                            ? ResolveEnvSubStateForReport(_hostPrerequisites)
+                            : EnvSetupSubState.AutoFix;
+                        return;
+                    }
+
+                    continue;
+                }
+
+                consecutiveFailures = 0;
+                if (pollResponse.HostPrerequisites is HostPrerequisiteReport latestReport)
+                {
+                    _hostPrerequisites = latestReport;
+                    NotifyHostEnvironmentRowsChanged();
+                }
+
+                if (pollResponse.HostRemediationProgress is HostRemediationProgress progress)
+                {
+                    if (!string.IsNullOrWhiteSpace(operationId)
+                        && !string.IsNullOrWhiteSpace(progress.OperationId)
+                        && !string.Equals(operationId, progress.OperationId, StringComparison.Ordinal))
+                    {
+                        if (progress.IsRunning)
+                        {
+                            operationId = progress.OperationId;
+                            _activeEnvRemediationOpId = progress.OperationId;
+                            if (string.Equals(_handledEnvRemediationOpId, progress.OperationId, StringComparison.Ordinal))
+                            {
+                                _handledEnvRemediationOpId = null;
+                            }
+
+                            ApplyEnvRemediationProgress(progress);
+                            continue;
+                        }
+
+                        if (!pollResponse.IsHostRemediationInProgress)
+                        {
+                            await FinishPollingWithoutMatchingOperationAsync(pollResponse);
+                            return;
+                        }
+
+                        continue;
+                    }
+
+                    ApplyEnvRemediationProgress(progress);
+                    if (progress.IsCompleted)
+                    {
+                        await HandleHostRemediationFinishedAsync(progress);
+                        return;
+                    }
+                }
+                else if (!pollResponse.IsHostRemediationInProgress)
+                {
+                    await FinishPollingWithoutMatchingOperationAsync(pollResponse);
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (ReferenceEquals(_envRemediationPollCts, cts))
+            {
+                _envRemediationPollCts = null;
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    private async Task FinishPollingWithoutMatchingOperationAsync(IpcResponse pollResponse)
+    {
+        _activeEnvRemediationOpId = null;
+        IsRemediatingEnvironment = false;
+        if (pollResponse.IsHostEnvironmentReady)
+        {
+            await CompleteEnvironmentSetupReadyAsync();
+        }
+        else if (_hostPrerequisites is not null)
+        {
+            EnvSubState = ResolveEnvSubStateForReport(_hostPrerequisites);
+        }
+        else
+        {
+            EnvSubState = EnvSetupSubState.AutoFix;
+        }
+    }
+
+    private async Task HandleHostRemediationFinishedAsync(HostRemediationProgress progress)
+    {
+        if (!string.IsNullOrWhiteSpace(progress.OperationId))
+        {
+            if (string.Equals(_handledEnvRemediationOpId, progress.OperationId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _handledEnvRemediationOpId = progress.OperationId;
+        }
+
+        _isFinishingEnvRemediation = true;
+        try
+        {
+            _activeEnvRemediationOpId = null;
+            IsRemediatingEnvironment = false;
+
+            if (progress.UpdatedReport is HostPrerequisiteReport updatedReport)
+            {
+                _hostPrerequisites = updatedReport;
+                NotifyHostEnvironmentRowsChanged();
+            }
+
+            if (!progress.Succeeded)
+            {
+                EnvRemediationErrorMessage = progress.ErrorMessage ?? Loc.Instance.CommonError;
+                EnvSubState = progress.RequiresReboot
+                    ? EnvSetupSubState.RebootRequired
+                    : (_hostPrerequisites is not null
+                        ? ResolveEnvSubStateForReport(_hostPrerequisites)
+                        : EnvSetupSubState.AutoFix);
+                if (EnvSubState == EnvSetupSubState.RebootRequired)
+                {
+                    await _refreshStateAsync();
+                }
+
+                return;
+            }
+
+            EnvRemediationErrorMessage = string.Empty;
+            EnvRemediationPercent = 100;
+            if (progress.RequiresReboot || _hostPrerequisites?.IsRebootPending == true)
+            {
+                EnvSubState = EnvSetupSubState.RebootRequired;
+                await _refreshStateAsync();
+                return;
+            }
+
+            if (progress.RecoveredWithoutReboot || _hostPrerequisites?.IsRuntimeReady == true)
+            {
+                await CompleteEnvironmentSetupReadyAsync();
+                return;
+            }
+
+            EnvSubState = _hostPrerequisites is not null
+                ? ResolveEnvSubStateForReport(_hostPrerequisites)
+                : EnvSetupSubState.AutoFix;
+        }
+        finally
+        {
+            _isFinishingEnvRemediation = false;
+        }
+    }
+
+    private async Task CompleteEnvironmentSetupReadyAsync()
+    {
+        await _refreshStateAsync();
+        if (IsEnvironmentOnlyMode)
+        {
+            _showToast(Loc.Instance.EnvSetupHotRecoveredToastTitle, Loc.Instance.EnvSetupHotRecoveredToastBody);
+            _dismissEnvironmentStepForSession?.Invoke();
+            return;
+        }
+
+        CurrentStep = !string.IsNullOrWhiteSpace(_builtBaseImageId)
+            ? OnboardingStep.TemplateGuide
+            : OnboardingStep.SelectIso;
+    }
+
+    private HostPrerequisiteItem? FindPrereqItem(PrerequisiteCheckId id)
+    {
+        if (_hostPrerequisites is null)
+        {
+            return null;
+        }
+
+        for (int i = 0; i < _hostPrerequisites.Items.Count; i++)
+        {
+            if (_hostPrerequisites.Items[i].Id == id)
+            {
+                return _hostPrerequisites.Items[i];
+            }
+        }
+
+        return null;
+    }
+
+    private void NotifyHostEnvironmentRowsChanged()
+    {
+        OnPropertyChanged(nameof(CanStartEnvRemediation));
+        OnPropertyChanged(nameof(IsEnvOsPassed));
+        OnPropertyChanged(nameof(IsEnvOsFailed));
+        OnPropertyChanged(nameof(EnvOsValueText));
+        OnPropertyChanged(nameof(IsEnvVirtPassed));
+        OnPropertyChanged(nameof(IsEnvVirtFailed));
+        OnPropertyChanged(nameof(EnvVirtValueText));
+        OnPropertyChanged(nameof(IsEnvVmpPassed));
+        OnPropertyChanged(nameof(IsEnvVmpWarn));
+        OnPropertyChanged(nameof(EnvVmpValueText));
+        OnPropertyChanged(nameof(EnvPrimaryActionLabel));
+    }
+
+    internal static EnvSetupSubState ResolveEnvSubStateForReport(HostPrerequisiteReport report)
+    {
+        if (report.IsRebootPending)
+        {
+            return EnvSetupSubState.RebootRequired;
+        }
+
+        if (report.CanAutoRemediate)
+        {
+            return EnvSetupSubState.AutoFix;
+        }
+
+        for (int i = 0; i < report.Items.Count; i++)
+        {
+            HostPrerequisiteItem item = report.Items[i];
+            if (item.Status == PrerequisiteStatus.Passed || item.Severity != PrerequisiteSeverity.RuntimeRequired)
+            {
+                continue;
+            }
+
+            if (item.Reason == PrerequisiteReason.BiosVirtualizationDisabled)
+            {
+                return EnvSetupSubState.ManualBios;
+            }
+
+            if (item.Reason == PrerequisiteReason.NestedVirtualizationUnavailable)
+            {
+                return EnvSetupSubState.ManualNested;
+            }
+        }
+
+        return EnvSetupSubState.ManualRepair;
+    }
+
+    internal static string FormatHostOsSummary(HostPrerequisiteReport? report)
+    {
+        if (report is null)
+        {
+            return Loc.GetApp("EnvSetup.EditionWindows11");
+        }
+
+        string editionLabel = report.OsEditionKey switch
+        {
+            "Home" => Loc.GetApp("EnvSetup.EditionHome"),
+            "Pro" => Loc.GetApp("EnvSetup.EditionPro"),
+            "ProWorkstation" => Loc.GetApp("EnvSetup.EditionProWorkstations"),
+            "ProEducation" => Loc.GetApp("EnvSetup.EditionProEducation"),
+            "Enterprise" => Loc.GetApp("EnvSetup.EditionEnterprise"),
+            "IoTEnterprise" => Loc.GetApp("EnvSetup.EditionIoTEnterprise"),
+            "Education" => Loc.GetApp("EnvSetup.EditionEducation"),
+            _ => Loc.GetApp("EnvSetup.EditionWindows11"),
+        };
+
+        return report.OsBuildNumber > 0
+            ? $"{editionLabel} {report.OsBuildNumber}"
+            : editionLabel;
     }
 
     private static bool IsElevationRequired(IpcResponse response)

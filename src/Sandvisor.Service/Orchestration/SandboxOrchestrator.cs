@@ -57,18 +57,23 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly SandboxStorageCoordinator _storageCoordinator;
     private readonly SandboxTelemetryCoordinator _telemetryCoordinator;
     private readonly UpdateStagingCoordinator _updateStagingCoordinator;
+    private readonly IHostPrerequisiteProbe? _prerequisiteProbe;
+    private readonly HostPrerequisiteRemediationService _remediationService;
     private readonly ILogger<SandboxOrchestrator> _logger;
     private readonly Action<bool>? _onDebugLogLevelChanged;
     private readonly Action? _onBeforeDiagnosticsExport;
     private readonly bool _ownsDependencies;
     private readonly CancellationTokenSource _orchestratorCts = new();
     private readonly Lock _gpuCacheLock = new();
+    private readonly Lock _hostReadinessLock = new();
     private readonly ConcurrentDictionary<string, CachedFileSize> _vhdxSizeCache =
         new(StringComparer.OrdinalIgnoreCase);
 
+    private HostPrerequisiteReport? _hostPrerequisites;
     private IReadOnlyList<HostGpuDeviceInfo>? _cachedHostGpus;
     private long _gpuCacheExpiresAtMs;
     private long _vhdxSizeCacheEpoch;
+    private int _hostVirtualizationInitialized;
     private int _disposed;
 
     public SandboxOrchestrator(
@@ -94,7 +99,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             onDebugLogLevelChanged,
             onBeforeDiagnosticsExport,
             templateProvisioningHook: null,
-            adminSessionLeaseManager: null)
+            adminSessionLeaseManager: null,
+            hostPrerequisiteProbe: null,
+            hostRemediationExecutor: null)
     {
     }
 
@@ -110,7 +117,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         bool ownsDependencies = false,
         Action<bool>? onDebugLogLevelChanged = null,
         AdminSessionLeaseManager? adminSessionLeaseManager = null,
-        Action? onBeforeDiagnosticsExport = null)
+        Action? onBeforeDiagnosticsExport = null,
+        IHostPrerequisiteProbe? hostPrerequisiteProbe = null,
+        IHostRemediationExecutor? hostRemediationExecutor = null)
         : this(
             configStore,
             hcsComputeManager,
@@ -123,7 +132,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             onDebugLogLevelChanged,
             onBeforeDiagnosticsExport,
             templateProvisioningHook,
-            adminSessionLeaseManager)
+            adminSessionLeaseManager,
+            hostPrerequisiteProbe,
+            hostRemediationExecutor)
     {
     }
 
@@ -139,7 +150,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         Action<bool>? onDebugLogLevelChanged,
         Action? onBeforeDiagnosticsExport,
         TemplateProvisioningHook? templateProvisioningHook,
-        AdminSessionLeaseManager? adminSessionLeaseManager)
+        AdminSessionLeaseManager? adminSessionLeaseManager,
+        IHostPrerequisiteProbe? hostPrerequisiteProbe,
+        IHostRemediationExecutor? hostRemediationExecutor)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(hcsComputeManager);
@@ -153,6 +166,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _hcnNetworkManager = hcnNetworkManager;
         _vhdxManager = vhdxManager;
         _warmStandbyPool = warmStandbyPool;
+        _prerequisiteProbe = hostPrerequisiteProbe;
         _logger = logger ?? NullLogger<SandboxOrchestrator>.Instance;
         _onDebugLogLevelChanged = onDebugLogLevelChanged;
         _onBeforeDiagnosticsExport = onBeforeDiagnosticsExport;
@@ -161,6 +175,14 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
 
         _guestControlClient = new GuestControlClient(_logger);
         _warmStandbyPool.AttachActivityLog(_activityLog);
+        _warmStandbyPool.AttachHostReadinessGuard(() => IsHostEnvironmentReady);
+        _remediationService = new HostPrerequisiteRemediationService(
+            _configStore.DataRootPath,
+            _activityLog,
+            _logger,
+            _prerequisiteProbe,
+            hostRemediationExecutor,
+            OnHostPrerequisiteReportUpdatedAsync);
         _templateProvisioningService = new TemplateProvisioningService(
             _configStore,
             _vhdxManager,
@@ -225,6 +247,14 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
 
     internal AdminSessionLeaseManager AdminLeases => _adminLeases;
 
+    public bool IsHostEnvironmentReady => GetCurrentHostPrerequisitesSnapshot()?.IsRuntimeReady ?? true;
+
+    public bool IsHostOsSupported => GetCurrentHostPrerequisitesSnapshot()?.IsOsSupported ?? true;
+
+    public bool IsHostRebootPending => GetCurrentHostPrerequisitesSnapshot()?.IsRebootPending ?? false;
+
+    public bool IsHostRemediationInProgress => _remediationService.IsRemediationInProgress;
+
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -245,10 +275,30 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _runtimeCoordinator.SetDefaultBehaviorMonitoringEnabled(state.Settings.EnableBehaviorMonitoring);
         _telemetryCoordinator.SetMaxTelemetryStorageMb(state.Settings.MaxTelemetryStorageMb);
 
+        // Expire any stale boot-session reboot marker left over from a previous OS boot before evaluating prerequisites.
+        _ = HostPrerequisiteEvaluator.HasActiveRebootPendingMarker(
+            _configStore.DataRootPath,
+            _prerequisiteProbe,
+            deleteIfExpired: true);
+
+        HostPrerequisiteReport prerequisiteReport = HostPrerequisiteEvaluator.Evaluate(
+            _configStore.DataRootPath,
+            probe: _prerequisiteProbe);
+        lock (_hostReadinessLock)
+        {
+            _hostPrerequisites = prerequisiteReport;
+        }
+
+        if (prerequisiteReport.IsRuntimeReady)
+        {
+            HostPrerequisiteEvaluator.ClearRebootPendingMarkerBestEffort(_configStore.DataRootPath);
+        }
+
         bool isElevated = HostEnvironmentService.IsRunningElevated();
-        if (isElevated)
+        if (isElevated && prerequisiteReport.IsRuntimeReady)
         {
             HostEnvironmentService.EnsureHostVirtualizationPrerequisites(_logger);
+            Volatile.Write(ref _hostVirtualizationInitialized, 1);
 
             // Crash-recovery orphan reconciliation BEFORE launching warm standby VMs.
             await HostEnvironmentService.CleanupOrphanedResourcesAsync(
@@ -264,6 +314,14 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 await _warmStandbyPool.StartAsync(cancellationToken).ConfigureAwait(false);
             }
         }
+        else if (!prerequisiteReport.IsRuntimeReady)
+        {
+            LogDegradedModeStartup(
+                _logger,
+                prerequisiteReport.FailedRuntimeRequiredCount,
+                prerequisiteReport.IsRebootPending,
+                prerequisiteReport.IsOsSupported);
+        }
         else
         {
             LogNonElevatedStartup(_logger);
@@ -274,16 +332,31 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         string sandboxCount = state.Sandboxes.Count.ToString(CultureInfo.InvariantCulture);
         string readyTrace = string.Create(
             CultureInfo.InvariantCulture,
-            $"dataRoot={_configStore.DataRootPath}\nelevated={isElevated}\nlogLevel={state.Settings.LogLevel}\nwarmStandby={state.Settings.EnableWarmStandby}\nbaseImages={state.BaseImages.Count}\ntemplates={state.Templates.Count}\nsandboxes={state.Sandboxes.Count}");
-        _activityLog.Record(
-            ActivityCategory.System,
-            ActivitySeverity.Success,
-            SandvisorLocalizer.Get("Activity.ServiceReady"),
-            SandvisorLocalizer.Format("Activity.ServiceReadyDetail", templateCount, sandboxCount),
-            titleKey: "Activity.ServiceReady",
-            detailKey: "Activity.ServiceReadyDetail",
-            detailArgs: [templateCount, sandboxCount],
-            diagnosticTrace: readyTrace);
+            $"dataRoot={_configStore.DataRootPath}\nelevated={isElevated}\nhostReady={prerequisiteReport.IsRuntimeReady}\nhostRebootPending={prerequisiteReport.IsRebootPending}\nhostOsSupported={prerequisiteReport.IsOsSupported}\nlogLevel={state.Settings.LogLevel}\nwarmStandby={state.Settings.EnableWarmStandby}\nbaseImages={state.BaseImages.Count}\ntemplates={state.Templates.Count}\nsandboxes={state.Sandboxes.Count}");
+        if (prerequisiteReport.IsRuntimeReady)
+        {
+            _activityLog.Record(
+                ActivityCategory.System,
+                ActivitySeverity.Success,
+                SandvisorLocalizer.Get("Activity.ServiceReady"),
+                SandvisorLocalizer.Format("Activity.ServiceReadyDetail", templateCount, sandboxCount),
+                titleKey: "Activity.ServiceReady",
+                detailKey: "Activity.ServiceReadyDetail",
+                detailArgs: [templateCount, sandboxCount],
+                diagnosticTrace: readyTrace);
+        }
+        else
+        {
+            _activityLog.Record(
+                ActivityCategory.System,
+                ActivitySeverity.Warning,
+                SandvisorLocalizer.Get("Activity.ServiceDegradedMode"),
+                SandvisorLocalizer.Get("Activity.ServiceDegradedModeDetail"),
+                titleKey: "Activity.ServiceDegradedMode",
+                detailKey: "Activity.ServiceDegradedModeDetail",
+                diagnosticTrace: readyTrace);
+        }
+
         _updateStagingCoordinator.RecordVersionTransitionAndScheduleCleanup(_activityLog, _orchestratorCts.Token);
     }
 
@@ -324,10 +397,25 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             bool isPassivePollCommand = IsPassiveReadOnlyCommand(request.Command);
             bool isAdmin = _adminLeases.IsEffectiveAdmin(caller, touchLease: !isPassivePollCommand);
 
+            if (!IsHostEnvironmentReady && IsVirtualizationRequiredCommand(normalizedCommand))
+            {
+                return HostEnvironmentNotReadyResponse(requestId);
+            }
+
             IpcResponse response = normalizedCommand switch
             {
                 "GETSTATUS" or "GETSTATE" =>
                     await HandleGetStatusAsync(requestId, caller, isAdmin, cancellationToken).ConfigureAwait(false),
+                "GETHOSTPREREQUISITES" =>
+                    await HandleGetHostPrerequisitesAsync(requestId, cancellationToken).ConfigureAwait(false),
+                "GETHOSTREMEDIATIONPROGRESS" =>
+                    HandleGetHostRemediationProgress(requestId),
+                "REMEDIATEHOSTPREREQUISITES" => isAdmin
+                    ? HandleRemediateHostPrerequisites(requestId, request.RemediationActions)
+                    : ElevationRequiredResponse(requestId),
+                "REQUESTSYSTEMRESTART" => isAdmin
+                    ? HandleRequestSystemRestart(requestId)
+                    : ElevationRequiredResponse(requestId),
                 "UPDATESETTINGS" =>
                     await HandleUpdateSettingsAsync(requestId, request.Settings, isAdmin, cancellationToken).ConfigureAwait(false),
                 "INSPECTISO" => isAdmin
@@ -469,6 +557,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         }
 
         await _orchestratorCts.CancelAsync().ConfigureAwait(false);
+        await _remediationService.DisposeAsync().ConfigureAwait(false);
         await _provisioningService.DisposeAsync().ConfigureAwait(false);
         await _templateProvisioningService.DisposeAsync().ConfigureAwait(false);
         await _runtimeCoordinator.StopAllSessionsBestEffortAsync().ConfigureAwait(false);
@@ -631,6 +720,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         IReadOnlyList<HostGpuDeviceInfo> hostGpus = GetCachedHostGpus();
         BuildProgressInfo? buildProgress = _provisioningService.GetLatestProgress();
         BuildProgressInfo? templateBuildProgress = _templateProvisioningService.GetLatestProgress();
+        HostPrerequisiteReport? hostPrerequisites = GetCurrentHostPrerequisitesSnapshot();
+        HostRemediationProgress? remediationProgress = _remediationService.GetLatestProgress();
 
         return new IpcResponse(
             RequestId: requestId,
@@ -645,7 +736,154 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             HasAdminAccess: isAdmin,
             HasOtherUsersResources: hasOtherUsersResources,
             HasOtherUsersRunningSandboxes: hasOtherUsersRunning,
-            HasActiveTemplateMaintenance: hasActiveTemplateMaintenance);
+            HasActiveTemplateMaintenance: hasActiveTemplateMaintenance,
+            IsHostEnvironmentReady: hostPrerequisites?.IsRuntimeReady ?? true,
+            IsHostOsSupported: hostPrerequisites?.IsOsSupported ?? true,
+            IsHostRebootPending: hostPrerequisites?.IsRebootPending ?? false,
+            IsHostRemediationInProgress: _remediationService.IsRemediationInProgress,
+            HostPrerequisites: hostPrerequisites,
+            HostRemediationProgress: remediationProgress);
+    }
+
+    private async Task<IpcResponse> HandleGetHostPrerequisitesAsync(
+        string requestId,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        HostPrerequisiteReport refreshed = HostPrerequisiteEvaluator.Evaluate(
+            _configStore.DataRootPath,
+            probe: _prerequisiteProbe);
+        await OnHostPrerequisiteReportUpdatedAsync(refreshed, triggerHotRecovery: false)
+            .ConfigureAwait(false);
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            IsHostEnvironmentReady: refreshed.IsRuntimeReady,
+            IsHostOsSupported: refreshed.IsOsSupported,
+            IsHostRebootPending: refreshed.IsRebootPending,
+            IsHostRemediationInProgress: _remediationService.IsRemediationInProgress,
+            HostPrerequisites: refreshed,
+            HostRemediationProgress: _remediationService.GetLatestProgress());
+    }
+
+    private IpcResponse HandleGetHostRemediationProgress(string requestId)
+    {
+        HostPrerequisiteReport? report = GetCurrentHostPrerequisitesSnapshot();
+        HostRemediationProgress? progress = _remediationService.GetLatestProgress();
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            IsHostEnvironmentReady: report?.IsRuntimeReady ?? true,
+            IsHostOsSupported: report?.IsOsSupported ?? true,
+            IsHostRebootPending: report?.IsRebootPending ?? false,
+            IsHostRemediationInProgress: _remediationService.IsRemediationInProgress,
+            HostPrerequisites: report,
+            HostRemediationProgress: progress);
+    }
+
+    private IpcResponse HandleRemediateHostPrerequisites(
+        string requestId,
+        HostRemediationActions? requestedActions)
+    {
+        HostRemediationStartResult result = _remediationService.StartRemediation(requestedActions);
+        HostPrerequisiteReport? report = GetCurrentHostPrerequisitesSnapshot();
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: result.Started,
+            ErrorMessage: result.ErrorMessage,
+            IsHostEnvironmentReady: report?.IsRuntimeReady ?? true,
+            IsHostOsSupported: report?.IsOsSupported ?? true,
+            IsHostRebootPending: report?.IsRebootPending ?? false,
+            IsHostRemediationInProgress: _remediationService.IsRemediationInProgress,
+            HostPrerequisites: report,
+            HostRemediationProgress: result.Progress);
+    }
+
+    private IpcResponse HandleRequestSystemRestart(string requestId)
+    {
+        HostPrerequisiteReport refreshed = HostPrerequisiteEvaluator.Evaluate(
+            _configStore.DataRootPath,
+            probe: _prerequisiteProbe);
+        lock (_hostReadinessLock)
+        {
+            _hostPrerequisites = refreshed;
+        }
+
+        HostRestartResult result = _remediationService.RequestSystemRestart(refreshed.IsRebootPending);
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: result.Succeeded,
+            ErrorMessage: result.ErrorMessage,
+            IsHostEnvironmentReady: refreshed.IsRuntimeReady,
+            IsHostOsSupported: refreshed.IsOsSupported,
+            IsHostRebootPending: refreshed.IsRebootPending,
+            IsHostRemediationInProgress: _remediationService.IsRemediationInProgress,
+            HostPrerequisites: refreshed);
+    }
+
+    private async Task OnHostPrerequisiteReportUpdatedAsync(
+        HostPrerequisiteReport updatedReport,
+        bool triggerHotRecovery)
+    {
+        bool wasReady;
+        lock (_hostReadinessLock)
+        {
+            wasReady = _hostPrerequisites?.IsRuntimeReady ?? false;
+            _hostPrerequisites = updatedReport;
+        }
+
+        if (!updatedReport.IsRuntimeReady)
+        {
+            return;
+        }
+
+        HostPrerequisiteEvaluator.ClearRebootPendingMarkerBestEffort(_configStore.DataRootPath);
+
+        if (!triggerHotRecovery && wasReady)
+        {
+            return;
+        }
+
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        if (HostEnvironmentService.IsRunningElevated()
+            && Interlocked.Exchange(ref _hostVirtualizationInitialized, 1) == 0)
+        {
+            HostEnvironmentService.EnsureHostVirtualizationPrerequisites(_logger);
+        }
+
+        if (HostEnvironmentService.IsRunningElevated())
+        {
+            try
+            {
+                SandvisorStateDocument state = await _configStore
+                    .GetStateAsync(_orchestratorCts.Token)
+                    .ConfigureAwait(false);
+                if (state.Settings.EnableWarmStandby)
+                {
+                    await _warmStandbyPool.ReconcileAsync(_orchestratorCts.Token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                LogHotRecoveryReconcileWarning(_logger, ex);
+            }
+        }
+    }
+
+    private HostPrerequisiteReport? GetCurrentHostPrerequisitesSnapshot()
+    {
+        lock (_hostReadinessLock)
+        {
+            return _hostPrerequisites;
+        }
     }
 
     private IReadOnlyList<HostGpuDeviceInfo> GetCachedHostGpus()
@@ -659,7 +897,16 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             }
         }
 
-        IReadOnlyList<HostGpuDeviceInfo> discovered = GpuDiscovery.EnumeratePartitionableGpus();
+        IReadOnlyList<HostGpuDeviceInfo> discovered;
+        try
+        {
+            discovered = GpuDiscovery.EnumeratePartitionableGpus();
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        {
+            discovered = [];
+        }
+
         long expiresAtMs = Environment.TickCount64 + (long)s_gpuCacheTtl.TotalMilliseconds;
         lock (_gpuCacheLock)
         {
@@ -996,6 +1243,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             CultureInfo.InvariantCulture,
             $"WarmStandby: Enabled={standbyStatus.Enabled}, Ready={standbyStatus.Ready}, TemplateId={standbyStatus.TemplateId ?? "none"}, TemplateName={standbyStatus.TemplateName ?? "none"}, ComputeSystemId={standbyStatus.ComputeSystemId ?? "none"}, EstimatedMemoryMb={standbyStatus.EstimatedMemoryMb}"));
 
+        AppendHostPrerequisitesSummary(sb);
         AppendGpuAndCacheSummary(sb);
         AppendStagedUpdatesSummary(sb);
 
@@ -1086,7 +1334,16 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             }
         }
 
-        IReadOnlyList<HostGpuDeviceInfo> discovered = GpuDiscovery.EnumeratePartitionableGpus();
+        IReadOnlyList<HostGpuDeviceInfo> discovered;
+        try
+        {
+            discovered = GpuDiscovery.EnumeratePartitionableGpus();
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        {
+            discovered = [];
+        }
+
         lock (_gpuCacheLock)
         {
             _cachedHostGpus = discovered;
@@ -1123,11 +1380,45 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         }
     }
 
+    private void AppendHostPrerequisitesSummary(StringBuilder sb)
+    {
+        sb.AppendLine();
+        sb.AppendLine("Host Prerequisites");
+        sb.AppendLine("------------------");
+        HostPrerequisiteReport? report = GetCurrentHostPrerequisitesSnapshot();
+        if (report is null)
+        {
+            sb.AppendLine("(not evaluated)");
+            return;
+        }
+
+        sb.AppendLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"IsRuntimeReady: {report.IsRuntimeReady}, IsOsSupported: {report.IsOsSupported}, IsRebootPending: {report.IsRebootPending}, CanAutoRemediate: {report.CanAutoRemediate}, OS: {report.OsDisplayName ?? "unknown"} (Build {report.OsBuildNumber})"));
+        for (int i = 0; i < report.Items.Count; i++)
+        {
+            HostPrerequisiteItem item = report.Items[i];
+            sb.AppendLine(string.Create(
+                CultureInfo.InvariantCulture,
+                $"- {item.Id}: {item.Status} ({item.Severity}, {item.Reason}, remediation={item.RemediationKind})"));
+        }
+    }
+
     private async Task AppendVirtualizationStateSummaryAsync(StringBuilder sb, CancellationToken cancellationToken)
     {
         sb.AppendLine();
         sb.AppendLine("Active HCS Sandvisor VMs");
         sb.AppendLine("------------------------");
+        if (!IsHostEnvironmentReady)
+        {
+            sb.AppendLine("(skipped - host virtualization environment is not ready)");
+            sb.AppendLine();
+            sb.AppendLine("Host HCN Networks");
+            sb.AppendLine("-----------------");
+            sb.AppendLine("(skipped - host virtualization environment is not ready)");
+            return;
+        }
+
         try
         {
             IReadOnlyList<HcsComputeSystemSummary> vms = await _hcsComputeManager
@@ -1379,6 +1670,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         {
             "GETSTATUS"
             or "GETSTATE"
+            or "GETHOSTPREREQUISITES"
+            or "GETHOSTREMEDIATIONPROGRESS"
             or "GETACTIVITYLOG"
             or "GETBUILDPROGRESS"
             or "GETTEMPLATEBUILDPROGRESS"
@@ -1389,6 +1682,46 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             or "ENUMERATEHOSTVPNADAPTERS" => true,
             _ => false,
         };
+    }
+
+    private static bool IsVirtualizationRequiredCommand(string normalizedCommand)
+    {
+        return normalizedCommand switch
+        {
+            "INSPECTISO"
+            or "BUILDBASEIMAGE"
+            or "CREATETEMPLATE"
+            or "CLONETEMPLATE"
+            or "STARTTEMPLATEMAINTENANCE"
+            or "SEALTEMPLATE"
+            or "UPSERTSANDBOX"
+            or "LAUNCHSANDBOX"
+            or "RESTARTSANDBOX"
+            or "SAVESANDBOXSTATE"
+            or "CREATESNAPSHOT"
+            or "ROLLBACKSNAPSHOT"
+            or "COMPACTSANDBOXDISK"
+            or "UPDATENETWORKACL"
+            or "RUNOFFLINEDISKSCAN"
+            or "EXTRACTARTIFACTS"
+            or "DUMPPROCESSMEMORY" => true,
+            _ => false,
+        };
+    }
+
+    private IpcResponse HostEnvironmentNotReadyResponse(string requestId)
+    {
+        HostPrerequisiteReport? report = GetCurrentHostPrerequisitesSnapshot();
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: false,
+            ErrorMessage: SandvisorLocalizer.Get("ServiceErr.HostEnvironmentNotReady"),
+            ErrorCode: IpcErrorCodes.HostEnvironmentNotReady,
+            IsHostEnvironmentReady: false,
+            IsHostOsSupported: report?.IsOsSupported ?? true,
+            IsHostRebootPending: report?.IsRebootPending ?? false,
+            IsHostRemediationInProgress: _remediationService.IsRemediationInProgress,
+            HostPrerequisites: report);
     }
 
     private async Task TryBackfillInstallOwnerSidAsync(CancellationToken cancellationToken)
@@ -1850,4 +2183,20 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         ILogger logger,
         string sidFilePath,
         Exception exception);
+
+    [LoggerMessage(
+        EventId = 2047,
+        Level = LogLevel.Warning,
+        Message = "Sandvisor orchestrator started in degraded mode (runtimeIssues={RuntimeIssueCount}, rebootPending={RebootPending}, osSupported={OsSupported}); skipping HCS/HCN initialization and warm standby.")]
+    private static partial void LogDegradedModeStartup(
+        ILogger logger,
+        int runtimeIssueCount,
+        bool rebootPending,
+        bool osSupported);
+
+    [LoggerMessage(
+        EventId = 2048,
+        Level = LogLevel.Warning,
+        Message = "Warm standby reconciliation after host environment hot recovery failed.")]
+    private static partial void LogHotRecoveryReconcileWarning(ILogger logger, Exception exception);
 }

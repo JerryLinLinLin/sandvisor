@@ -106,9 +106,12 @@ public sealed partial class HomeView : UserControl
     {
         e.Handled = true;
         if (sender is Button { Tag: HomeSandboxRowViewModel row }
+            && DataContext is MainViewModel vm
+            && vm.IsHostEnvironmentReady
             && !row.IsBusy
             && !row.IsOutdated
-            && !row.IsAgentUnresponsive)
+            && !row.IsAgentUnresponsive
+            && !row.IsHostEnvironmentBlocked)
         {
             await BrowseFileCoreAsync(installersOnly: false, targetSandboxId: row.SandboxId);
         }
@@ -284,9 +287,11 @@ public sealed partial class HomeView : UserControl
     {
         if (sender is Border { DataContext: HomeSandboxRowViewModel rowVm }
             && DataContext is MainViewModel vm
+            && vm.IsHostEnvironmentReady
             && !rowVm.IsBusy
             && !rowVm.IsOutdated
             && !rowVm.IsAgentUnresponsive
+            && !rowVm.IsHostEnvironmentBlocked
             && !vm.IsHomeLaunching
             && HasSupportedDropPayload(e.DataTransfer))
         {
@@ -325,9 +330,11 @@ public sealed partial class HomeView : UserControl
         rowVm.IsDragOver = false;
 
         if (DataContext is not MainViewModel vm
+            || !vm.IsHostEnvironmentReady
             || rowVm.IsBusy
             || rowVm.IsOutdated
             || rowVm.IsAgentUnresponsive
+            || rowVm.IsHostEnvironmentBlocked
             || vm.IsHomeLaunching)
         {
             return;

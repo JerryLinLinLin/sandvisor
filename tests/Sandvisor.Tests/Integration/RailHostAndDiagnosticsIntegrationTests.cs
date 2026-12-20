@@ -1041,6 +1041,31 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
                 out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> noTemplateZones);
             Assert.Contains(noTemplateZones, static z => z.Kind == "FooterQuickLaunch" && !z.Enabled && !string.IsNullOrWhiteSpace(z.Tooltip));
 
+            _ = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                idleSnapshot with
+                {
+                    QuickLaunchStatus = TrayQuickLaunchStatus.StandingBy,
+                    CanQuickLaunchNew = false,
+                    IsHostEnvironmentReady = false,
+                },
+                isDarkMode: false,
+                dpi: 96,
+                simulatedHoverRowIndex: -1,
+                simulatedHoverActionOffset: -1,
+                out _,
+                out _,
+                out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> degradedHostZones);
+            string expectedEnvBlockedTip = global::Sandvisor.App.Localization.AppStrings.Get("Home.EnvBlockedTooltip");
+            Assert.Contains(
+                degradedHostZones,
+                z => z.Kind == "FooterQuickLaunch"
+                    && !z.Enabled
+                    && string.Equals(z.Tooltip, expectedEnvBlockedTip, StringComparison.Ordinal));
+            Assert.Contains(
+                degradedHostZones,
+                z => z.Kind == "MetaBadge"
+                    && string.Equals(z.Tooltip, expectedEnvBlockedTip, StringComparison.Ordinal));
+
             byte[] darkOffline = Win32TrayStatusFlyout.RenderSnapshotToBgra(
                 offlineSnapshot,
                 isDarkMode: true,

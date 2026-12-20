@@ -682,12 +682,14 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
 
             string statusTip = !_snapshot.IsServiceConnected
                 ? AppStrings.Get("Tray.OfflineHint")
-                : _snapshot.QuickLaunchStatus switch
-                {
-                    TrayQuickLaunchStatus.Ready => AppStrings.Get("Standby.ReadyTooltip"),
-                    TrayQuickLaunchStatus.Preparing => AppStrings.Get("Standby.WarmingTooltip"),
-                    _ => AppStrings.Get("Standby.IdleTooltip"),
-                };
+                : !_snapshot.IsHostEnvironmentReady
+                    ? AppStrings.Get("Home.EnvBlockedTooltip")
+                    : _snapshot.QuickLaunchStatus switch
+                    {
+                        TrayQuickLaunchStatus.Ready => AppStrings.Get("Standby.ReadyTooltip"),
+                        TrayQuickLaunchStatus.Preparing => AppStrings.Get("Standby.WarmingTooltip"),
+                        _ => AppStrings.Get("Standby.IdleTooltip"),
+                    };
 
             hitZones.Add(new HitZone(
                 HitZoneKind.MetaBadge,
@@ -990,15 +992,18 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
         };
 
         bool quickLaunchEnabled = _snapshot.IsServiceConnected
+            && _snapshot.IsHostEnvironmentReady
             && _snapshot.CanQuickLaunchNew
             && !_snapshot.IsLaunchingNewSandbox;
         string quickLaunchTip = !_snapshot.IsServiceConnected
             ? AppStrings.Get("Tray.OfflineHint")
             : _snapshot.IsLaunchingNewSandbox
                 ? AppStrings.Get("Sandboxes.StatusStarting")
-                : !_snapshot.CanQuickLaunchNew
-                    ? AppStrings.Get("Sandboxes.NewSandboxNoCompatibleTemplateTooltip")
-                    : AppStrings.Get("Tray.QuickLaunchTooltip");
+                : !_snapshot.IsHostEnvironmentReady
+                    ? AppStrings.Get("Home.EnvBlockedTooltip")
+                    : !_snapshot.CanQuickLaunchNew
+                        ? AppStrings.Get("Sandboxes.NewSandboxNoCompatibleTemplateTooltip")
+                        : AppStrings.Get("Tray.QuickLaunchTooltip");
 
         hitZones.Add(new HitZone(
             HitZoneKind.FooterOpenApp,

@@ -104,17 +104,17 @@
 
 | 項目 | 需求規格 |
 | :--- | :--- |
-| 作業系統 | Windows 11 x64（22H2 或以上；家用版、專業版、企業版、教育版皆適用），並啟用「虛擬機器平台」或 Hyper-V |
+| 作業系統 | Windows 11 x64（組建 22000 或以上；家用版、專業版、企業版、教育版皆適用）。安裝後可在應用程式內一鍵啟用 Windows 虛擬機器平台，無需提前手動設定 |
 | 處理器 | 支援硬體虛擬化（Intel VT-x 或 AMD-V）並已於 BIOS/UEFI 啟用的 64 位元處理器 |
 | 記憶體 | 最低 8 GB（建議 16 GB 以上） |
 | 儲存空間 | 固態硬碟，至少保留 20 GB 可用空間 |
-| Windows 11 ISO | 官方 Windows 11 專業版、企業版或教育版 x64 ISO，僅初次設定需要（家用版映像檔缺少桌面視窗串流所需元件） |
+| Windows 11 ISO | 微軟官方 Windows 11 多版本 x64 ISO（內含專業版、企業版或教育版），僅初次設定需要。即使目前電腦為 Windows 11 家用版，也請使用含專業版的官方多版本 ISO（家用版映像檔缺少桌面視窗串流所需元件） |
 
 ## 快速開始
 
 1. 前往 [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest) 下載最新版安裝程式。
 2. 執行安裝程式（`Sandvisor-Setup-<version>-win-x64.exe`）。
-3. 依照內建的初次設定精靈匯入 Windows 11 ISO，即可開始使用沙盒。
+3. 啟動 Sandvisor，依照內建引導一鍵啟用 Windows 虛擬機器平台（若尚未開啟）並匯入 Windows 11 ISO，即可開始使用沙盒。
 
 ## 相關文件
 

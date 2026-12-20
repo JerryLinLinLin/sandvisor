@@ -1,16 +1,21 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using Avalonia;
 using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
 using Sandvisor.App.Tray;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 
 namespace Sandvisor.App;
 
-public static class Program
+public static partial class Program
 {
+    private const string UnsupportedOsMutexName = @"Local\Sandvisor.App.UnsupportedOs";
+    private const int SwRestore = 9;
+
     [STAThread]
     public static int Main(string[] args)
     {
@@ -19,6 +24,17 @@ public static class Program
         if (RailWorkerHost.IsWorkerCommandLine(args))
         {
             return RailWorkerHost.Run(args);
+        }
+
+        HostPrerequisiteItem osCheck = HostPrerequisiteEvaluator.CheckWindowsVersion();
+        if (osCheck.Status != PrerequisiteStatus.Passed)
+        {
+            if (App.ShouldStartSilentlyInTray(args))
+            {
+                return 0;
+            }
+
+            return RunUnsupportedOsWindow(osCheck, args);
         }
 
         if (TrayDaemonHost.IsUiProcessCommandLine(args))
@@ -66,6 +82,57 @@ public static class Program
             AppDiagnostics.Shutdown();
         }
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int RunUnsupportedOsWindow(HostPrerequisiteItem osCheck, string[] args)
+    {
+        using var singleInstanceMutex = new Mutex(
+            initiallyOwned: true,
+            name: UnsupportedOsMutexName,
+            createdNew: out bool createdNew);
+
+        if (!createdNew)
+        {
+            TryFocusExistingUnsupportedOsWindow();
+            return 0;
+        }
+
+        try
+        {
+            _ = ProcessAppUserModelId.TrySet(ProcessAppUserModelId.DesktopAppId);
+            App.UnsupportedOsCheckOverride = osCheck;
+            return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+        }
+        finally
+        {
+            App.UnsupportedOsCheckOverride = null;
+            singleInstanceMutex.ReleaseMutex();
+        }
+    }
+
+    private static void TryFocusExistingUnsupportedOsWindow()
+    {
+        nint hwnd = FindWindowW(null, "Sandvisor");
+        if (hwnd != nint.Zero)
+        {
+            _ = ShowWindow(hwnd, SwRestore);
+            _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint FindWindowW(string? lpClassName, string? lpWindowName);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ShowWindow(nint hWnd, int nCmdShow);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetForegroundWindow(nint hWnd);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static int RunUiProcess(string[] args)

@@ -175,6 +175,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Lock _retryLock = new();
     private readonly CancellationTokenSource _poolCts = new();
+    private Func<bool> _isHostEnvironmentReady;
     private ActivityLogStore? _activityLog;
 
     private StandbyEntry? _standby;
@@ -203,7 +204,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         HcsComputeManager hcsComputeManager,
         HcnNetworkManager hcnNetworkManager,
         VhdxManager vhdxManager,
-        ILogger<WarmStandbyPool>? logger = null)
+        ILogger<WarmStandbyPool>? logger = null,
+        Func<bool>? isHostEnvironmentReady = null)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(hcsComputeManager);
@@ -220,6 +222,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             new LoggerDiagnosticSinkAdapter(logger ?? NullLogger<WarmStandbyPool>.Instance));
         _logger = logger ?? NullLogger<WarmStandbyPool>.Instance;
         _guestControlClient = new GuestControlClient(_logger);
+        _isHostEnvironmentReady = isHostEnvironmentReady ?? (static () => true);
     }
 
     internal TimeSpan[] RetryBackoffDelays { get; set; } = s_defaultRetryBackoffDelays;
@@ -229,9 +232,21 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         _activityLog = activityLog;
     }
 
+    public void AttachHostReadinessGuard(Func<bool> isHostEnvironmentReady)
+    {
+        ArgumentNullException.ThrowIfNull(isHostEnvironmentReady);
+        Volatile.Write(ref _isHostEnvironmentReady, isHostEnvironmentReady);
+    }
+
+    private bool IsHostEnvironmentReady()
+    {
+        return Volatile.Read(ref _isHostEnvironmentReady)();
+    }
+
     public bool NeedsRecovery()
     {
         return Volatile.Read(ref _disposed) == 0
+            && IsHostEnvironmentReady()
             && _lastKnownEnabled
             && Volatile.Read(ref _standby) is null
             && Volatile.Read(ref _isPreparing) == 0;
@@ -239,11 +254,21 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
     public Task StartAsync(CancellationToken cancellationToken = default)
     {
+        if (!IsHostEnvironmentReady())
+        {
+            return Task.CompletedTask;
+        }
+
         return ReconcileAsync(cancellationToken);
     }
 
     public Task ReconcileAsync(CancellationToken cancellationToken = default)
     {
+        if (!IsHostEnvironmentReady() && Volatile.Read(ref _standby) is null && Volatile.Read(ref _isPreparing) == 0)
+        {
+            return Task.CompletedTask;
+        }
+
         return ReconcileCoreAsync(fromAutomaticRetry: false, cancellationToken);
     }
 
@@ -260,6 +285,16 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             }
 
             CancelPendingRetry();
+            if (!IsHostEnvironmentReady())
+            {
+                await CancelReplenishUnlockedAsync().ConfigureAwait(false);
+                await TeardownCurrentStandbyUnlockedAsync().ConfigureAwait(false);
+                Volatile.Write(ref _lastError, null);
+                Volatile.Write(ref _lastFailedTemplateId, null);
+                Interlocked.Exchange(ref _consecutiveFailures, 0);
+                return;
+            }
+
             if (!fromAutomaticRetry)
             {
                 Interlocked.Exchange(ref _consecutiveFailures, 0);
@@ -451,6 +486,11 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(templateId);
+
+        if (!IsHostEnvironmentReady())
+        {
+            return null;
+        }
 
         string? expectedGpuDriverCacheHash = ComputeDesiredGpuDriverHash(gpuMode);
         StandbyEntry? claimedEntry = null;
