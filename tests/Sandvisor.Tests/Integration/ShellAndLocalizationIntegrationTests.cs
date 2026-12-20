@@ -741,33 +741,83 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
     }
 
     [Fact]
-    public void ContextMenuLabelsAreConciseAcrossAllFourLocales()
+    public void UnifiedAutoCleanKeepDataTerminologyIsConsistentAcrossAllFourLocales()
     {
-        string[] locales =
+        (string Code, string ExpectedFileHandling, string ExpectedAutoClean, string ExpectedKeepData)[] locales =
         [
-            SandvisorLocalizer.EnglishLanguageCode,
-            SandvisorLocalizer.SimplifiedChineseLanguageCode,
-            SandvisorLocalizer.TraditionalChineseLanguageCode,
-            SandvisorLocalizer.JapaneseLanguageCode,
+            (SandvisorLocalizer.EnglishLanguageCode, "File handling", "Auto-clean", "Keep data"),
+            (SandvisorLocalizer.SimplifiedChineseLanguageCode, "传入方式", "自动清理", "保留数据"),
+            (SandvisorLocalizer.TraditionalChineseLanguageCode, "傳入方式", "自動清除", "保留資料"),
+            (SandvisorLocalizer.JapaneseLanguageCode, "取り込み方式", "自動消去", "データ保持"),
         ];
 
-        foreach (string locale in locales)
-        {
-            SandvisorLocalizer.SetLanguage(locale);
-            string ephemeral = SandvisorLocalizer.Get("ContextMenu.RunEphemeral");
-            string persistent = SandvisorLocalizer.Get("ContextMenu.RunPersistent");
+        string[] multiContextMenuFormatKeys =
+        [
+            "ContextMenu.RunEphemeralMultiFilesFormat",
+            "ContextMenu.RunPersistentMultiFilesFormat",
+            "ContextMenu.OpenReadOnlyEphemeralMultiFilesFormat",
+            "ContextMenu.OpenFolderEphemeralMultiFormat",
+            "ContextMenu.OpenFolderPersistentMultiFormat",
+            "ContextMenu.CopyFolderEphemeralMultiFormat",
+            "ContextMenu.OpenMixedEphemeralFormat",
+            "ContextMenu.OpenMixedPersistentFormat",
+            "ContextMenu.CopyAllEphemeralFormat",
+            "ContextMenu.MapAllReadOnlyEphemeralFormat",
+        ];
 
-            Assert.False(string.IsNullOrWhiteSpace(ephemeral));
-            Assert.False(string.IsNullOrWhiteSpace(persistent));
-            Assert.DoesNotContain('(', ephemeral);
-            Assert.DoesNotContain('（', ephemeral);
-            Assert.DoesNotContain('(', persistent);
-            Assert.DoesNotContain('（', persistent);
+        string[] legacyTerms =
+        [
+            "Disposable",
+            "Persistent",
+            "一次性",
+            "持久",
+            "文件方式",
+            "檔案方式",
+            "ファイル方式",
+            "使い捨て",
+            "永続",
+        ];
+
+        foreach ((string code, string expectedFileHandling, string expectedAutoClean, string expectedKeepData) in locales)
+        {
+            SandvisorLocalizer.SetLanguage(code);
+
+            // Core + App lifecycle terms stay 100% aligned across Home, Enum, Launch Options, and Explorer Context Menu.
+            Assert.Equal(expectedAutoClean, SandvisorLocalizer.Get("Home.PrefAutoClean"));
+            Assert.Equal(expectedKeepData, SandvisorLocalizer.Get("Home.PrefKeepData"));
+            Assert.Equal(expectedAutoClean, SandvisorLocalizer.Get("Enum.Lifecycle.Ephemeral"));
+            Assert.Equal(expectedKeepData, SandvisorLocalizer.Get("Enum.Lifecycle.Persistent"));
+            Assert.Equal(expectedAutoClean, Loc.GetApp("LaunchOptions.TargetNewDisposable"));
+            Assert.Equal(expectedKeepData, Loc.GetApp("LaunchOptions.TargetNewPersistent"));
+
+            // File handling label stays identical between Home and Launch Options.
+            Assert.Equal(expectedFileHandling, Loc.GetApp("Home.FileAccess"));
+            Assert.Equal(expectedFileHandling, Loc.GetApp("LaunchOptions.DeliverySection"));
+
+            string runEphemeral = SandvisorLocalizer.Get("ContextMenu.RunEphemeral");
+            string runPersistent = SandvisorLocalizer.Get("ContextMenu.RunPersistent");
+            Assert.Contains(expectedAutoClean, runEphemeral, StringComparison.Ordinal);
+            Assert.Contains(expectedKeepData, runPersistent, StringComparison.Ordinal);
+
+            // Multi-item Context Menu formats must never produce awkward double parentheses like ") (".
+            foreach (string formatKey in multiContextMenuFormatKeys)
+            {
+                string formatted = SandvisorLocalizer.Format(formatKey, 3);
+                Assert.Contains("3", formatted, StringComparison.Ordinal);
+                Assert.DoesNotContain(") (", formatted, StringComparison.Ordinal);
+                Assert.DoesNotContain("）（", formatted, StringComparison.Ordinal);
+                Assert.DoesNotContain(")(", formatted, StringComparison.Ordinal);
+
+                foreach (string legacy in legacyTerms)
+                {
+                    Assert.DoesNotContain(legacy, formatted, StringComparison.OrdinalIgnoreCase);
+                }
+            }
         }
 
         SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
-        Assert.Equal("Run in Disposable Sandbox", SandvisorLocalizer.Get("ContextMenu.RunEphemeral"));
-        Assert.Equal("Run in Persistent Sandbox", SandvisorLocalizer.Get("ContextMenu.RunPersistent"));
+        Assert.Equal("Run in Sandbox (Auto-clean)", SandvisorLocalizer.Get("ContextMenu.RunEphemeral"));
+        Assert.Equal("Run in Sandbox (Keep data)", SandvisorLocalizer.Get("ContextMenu.RunPersistent"));
     }
 
     [Fact]

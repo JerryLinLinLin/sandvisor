@@ -47,7 +47,7 @@
   <Border x:Name="LaunchOptionsModalCard"
           Classes="ModalCard"
           HorizontalAlignment="Stretch"
-          MaxWidth="484"
+          MaxWidth="508"
           MaxHeight="580"
           VerticalAlignment="Center"
           CornerRadius="12"
@@ -73,14 +73,21 @@
                   BorderThickness="1"
                   VerticalAlignment="Center">
             <Panel HorizontalAlignment="Center" VerticalAlignment="Center">
+              <Image x:Name="LaunchOptionsHeaderShellIcon"
+                     Source="{Binding HeaderShellIcon}"
+                     Width="22"
+                     Height="22"
+                     Stretch="Uniform"
+                     RenderOptions.BitmapInterpolationMode="HighQuality"
+                     IsVisible="{Binding HasHeaderShellIcon}" />
               <controls:SvgIcon Kind="{Binding HeaderIcon}"
                                 IconSize="16"
                                 Foreground="{DynamicResource AccentTextBrush}"
-                                IsVisible="{Binding !HasBlockedItems}" />
+                                IsVisible="{Binding ShowHeaderFallbackNormalIcon}" />
               <controls:SvgIcon Kind="{Binding HeaderIcon}"
                                 IconSize="16"
                                 Foreground="{DynamicResource DangerBrush}"
-                                IsVisible="{Binding HasBlockedItems}" />
+                                IsVisible="{Binding ShowHeaderFallbackBlockedIcon}" />
             </Panel>
           </Border>
 
@@ -140,7 +147,7 @@
                            FontSize="11.5"
                            Foreground="{DynamicResource InkMutedBrush}"
                            VerticalAlignment="Center" />
-                <Panel Width="122" VerticalAlignment="Center">
+                <Panel Width="158" VerticalAlignment="Center">
                   <ComboBox x:Name="LaunchOptionsApplyAllCombo"
                             Classes="SelectField Compact"
                             HorizontalAlignment="Stretch"
@@ -244,12 +251,24 @@
                               BorderBrush="{DynamicResource LineBrush}"
                               BorderThickness="0,0,0,1">
                         <Grid ColumnDefinitions="Auto,*,Auto,Auto">
-                          <controls:SvgIcon Grid.Column="0"
-                                            Kind="{Binding ItemIcon}"
-                                            IconSize="14"
-                                            Foreground="{DynamicResource InkMutedBrush}"
-                                            VerticalAlignment="Center"
-                                            Margin="0,0,8,0" />
+                          <Panel Grid.Column="0"
+                                 Width="16"
+                                 Height="16"
+                                 VerticalAlignment="Center"
+                                 Margin="0,0,8,0">
+                            <Image Source="{Binding ShellIcon}"
+                                   Width="16"
+                                   Height="16"
+                                   Stretch="Uniform"
+                                   RenderOptions.BitmapInterpolationMode="HighQuality"
+                                   IsVisible="{Binding HasShellIcon}" />
+                            <controls:SvgIcon Kind="{Binding ItemIcon}"
+                                              IconSize="14"
+                                              Foreground="{DynamicResource InkMutedBrush}"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              IsVisible="{Binding !HasShellIcon}" />
+                          </Panel>
                           <TextBlock Grid.Column="1"
                                      Text="{Binding DisplayName}"
                                      ToolTip.Tip="{Binding HostPath}"
@@ -271,7 +290,7 @@
                           </Border>
                           <ComboBox Grid.Column="3"
                                     Classes="SelectField Compact"
-                                    Width="122"
+                                    Width="158"
                                     ItemsSource="{Binding AvailableOptions}"
                                     SelectedItem="{Binding SelectedOption}">
                             <ComboBox.ItemTemplate>

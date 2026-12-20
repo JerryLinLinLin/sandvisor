@@ -110,7 +110,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
 
         // Section 2: Sandbox Defaults
         string secSandbox = $"{loc.SettingsSectionSandboxDefaults} sandbox defaults 新沙盒 默认配置";
-        ShowDefaultLifecycle = Matches(terms, secSandbox, loc.SettingsDefaultLifecycleLabel, $"{loc.HomePrefAutoClean} {loc.HomePrefKeepData} {loc.TipHomeLifecycle} lifecycle ephemeral persistent auto clean keep data 关闭后 自动清理 保留数据");
+        ShowDefaultLifecycle = Matches(terms, secSandbox, loc.SettingsDefaultLifecycleLabel, $"{loc.HomePrefAutoClean} {loc.HomePrefKeepData} {loc.TipHomeLifecycle} lifecycle ephemeral disposable persistent auto clean keep data 关闭后 自动清理 保留数据 一次性 持久 自動清除 保留資料 自動消去 データ保持");
         ShowDefaultNetwork = Matches(terms, secSandbox, loc.SettingsDefaultNetworkLabel, $"{loc.HomePrefOffline} {loc.HomePrefInternetOnly} {loc.TipHomeNetwork} network offline internet nat vpn bridge 网络 断网 仅外网 自定义");
         ShowDefaultTemplate = Matches(terms, secSandbox, loc.SettingsDefaultTemplateLabel, "template software 软件模板 模板");
         ShowDefaultDropLocation = Matches(terms, secSandbox, loc.SettingsDefaultDropLocationLabel, $"{loc.SettingsDefaultDropLocationSub} {loc.SettingsDropLocationDownloads} {loc.SettingsDropLocationDesktop} drop location folder downloads desktop 文件放入 下载 桌面");

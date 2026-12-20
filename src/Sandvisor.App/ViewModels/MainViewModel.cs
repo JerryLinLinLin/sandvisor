@@ -2089,6 +2089,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Inspector.Dispose();
         Settings.Dispose();
         Library.Dispose();
+        LaunchOptions.Dispose();
 
         if (_ownsRailController)
         {
