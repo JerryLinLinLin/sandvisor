@@ -15417,12 +15417,12 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
             Assert.Equal(31, viewModel.Settings.Search.MatchCount);
 
-            // 3. Privacy Policy button opens exact Policy 10.5.1 static URL.
+            // 3. Privacy Policy button opens exact Policy 10.5.1 repository PRIVACY.md URL.
             string? openedUrl = null;
             viewModel.Settings.OpenExternalUrlOverride = url => openedUrl = url;
             Assert.NotNull(privacyButton.Command);
             privacyButton.Command.Execute(privacyButton.CommandParameter);
-            Assert.Equal(SettingsViewModel.PrivacyPolicyUrl, openedUrl);
+            Assert.Equal("https://github.com/JerryLinLinLin/sandvisor/blob/main/PRIVACY.md", openedUrl);
 
             // 4. Compact 820x560 layout & visual screenshot check in en-US and ja-JP (Light + Dark).
             window.Width = 820;

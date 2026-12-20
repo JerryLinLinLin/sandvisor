@@ -36,4 +36,4 @@ Sandvisor 讓你在硬體隔離的 Windows 11 沙盒中安全執行未知程式�
 ## 相關連結
 - **專案網站**：https://github.com/JerryLinLinLin/sandvisor
 - **技術支援**：https://github.com/JerryLinLinLin/sandvisor/issues
-- **隱私權政策**：https://jerrylinlinlin.github.io/sandvisor/privacy.html
+- **隱私權政策**：https://github.com/JerryLinLinLin/sandvisor/blob/main/PRIVACY.md

@@ -36,4 +36,4 @@ Windows 標準の Hyper-V 仮想化とシームレスウィンドウ統合によ
 ## リンク
 - **ウェブサイト**：https://github.com/JerryLinLinLin/sandvisor
 - **サポート**：https://github.com/JerryLinLinLin/sandvisor/issues
-- **プライバシーポリシー**：https://jerrylinlinlin.github.io/sandvisor/privacy.html
+- **プライバシーポリシー**：https://github.com/JerryLinLinLin/sandvisor/blob/main/PRIVACY.md

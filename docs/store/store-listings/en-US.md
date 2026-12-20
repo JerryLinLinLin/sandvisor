@@ -36,4 +36,4 @@ Key capabilities:
 ## URLs
 - **Website**: https://github.com/JerryLinLinLin/sandvisor
 - **Support**: https://github.com/JerryLinLinLin/sandvisor/issues
-- **Privacy Policy**: https://jerrylinlinlin.github.io/sandvisor/privacy.html
+- **Privacy Policy**: https://github.com/JerryLinLinLin/sandvisor/blob/main/PRIVACY.md
