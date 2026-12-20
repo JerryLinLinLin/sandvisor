@@ -13308,7 +13308,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(searchHeader.IsEffectivelyVisible);
             Assert.False(emptyState.IsEffectivelyVisible);
             Assert.False(viewModel.Settings.HasSearchQuery);
-            Assert.Equal(30, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(31, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -13404,7 +13404,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(viewModel.Settings.Search.ShowSectionAbout);
             Assert.True(viewModel.Settings.Search.IsAboutFirstVisible);
 
-            // Non-matching query displays empty state and ClearSearch restores all 30 rows.
+            // Non-matching query displays empty state and ClearSearch restores all 31 rows.
             viewModel.Settings.SearchQuery = "nonexistent-setting-xyz";
             PumpUi(window);
             Assert.True(viewModel.Settings.Search.HasNoMatches);
@@ -13414,7 +13414,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
             Assert.False(viewModel.Settings.HasSearchQuery);
             Assert.False(emptyState.IsEffectivelyVisible);
-            Assert.Equal(30, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(31, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
 
             // Ctrl+F focuses the search input cleanly.
@@ -14801,6 +14801,162 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
             Assert.False(vm.Onboarding.IsRemediatingEnvironment);
             Assert.Equal(EnvSetupSubState.AutoFix, vm.Onboarding.EnvSubState);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    private sealed class RecordingAutoStartService : IAutoStartService
+    {
+        public bool Enabled { get; set; }
+
+        public int SetCallCount { get; private set; }
+
+        public string? LastInstallDirectory { get; private set; }
+
+        public bool IsEnabled() => Enabled;
+
+        public void SetEnabled(bool enabled, string installDirectory)
+        {
+            Enabled = enabled;
+            LastInstallDirectory = installDirectory;
+            SetCallCount++;
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SettingsAutoStartToggleAndAboutPrivacyPolicyRenderCleanlyAtCompactWidthsAcrossLocales()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        var backend = new RecordingBackendClient(CreateSeedState("en-US"), CreateSeedRunning());
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var autoStart = new RecordingAutoStartService { Enabled = false };
+        viewModel.Settings.SetAutoStartServiceForTesting(autoStart);
+
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false)
+        {
+            Width = 1160,
+            Height = 700,
+        };
+
+        try
+        {
+            window.Show();
+            await window.InitializeAsync();
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+            ScrollViewer settingsScroll = Assert.IsType<ScrollViewer>(settingsView.FindControl<ScrollViewer>("SettingsScrollViewer"));
+            ToggleButton autoStartToggle = Assert.IsType<ToggleButton>(settingsView.FindControl<ToggleButton>("AutoStartToggle"));
+            Button privacyButton = Assert.IsType<Button>(settingsView.FindControl<Button>("PrivacyPolicyButton"));
+
+            // 1. Per-user sign-in toggle updates IAutoStartService directly without UpdateSettings IPC.
+            Assert.True(autoStartToggle.IsEffectivelyVisible);
+            Assert.False(viewModel.Settings.EnableAutoStart);
+            int ipcCountBefore = backend.SentRequests.Count;
+
+            viewModel.Settings.EnableAutoStart = true;
+            PumpUi(window);
+            Assert.True(autoStart.Enabled);
+            Assert.Equal(1, autoStart.SetCallCount);
+            Assert.False(string.IsNullOrWhiteSpace(autoStart.LastInstallDirectory));
+            Assert.Equal(ipcCountBefore, backend.SentRequests.Count);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                viewModel.Notifications.Clear();
+                settingsScroll.Offset = new Vector(0, 0);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "pr2-settings-general-en-light.png");
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "pr2-settings-general-en-dark.png");
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            viewModel.Settings.EnableAutoStart = false;
+            PumpUi(window);
+            Assert.False(autoStart.Enabled);
+            Assert.Equal(2, autoStart.SetCallCount);
+
+            // 2. Settings search indexes both Auto-Start and Privacy Policy across languages.
+            viewModel.Settings.SearchQuery = "autostart";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowSectionGeneral);
+            Assert.True(viewModel.Settings.Search.ShowAutoStart);
+
+            viewModel.Settings.SearchQuery = "privacy";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowSectionAbout);
+
+            viewModel.Settings.SearchQuery = "プライバシー";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowSectionAbout);
+
+            viewModel.Settings.ClearSearchCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(31, viewModel.Settings.Search.MatchCount);
+
+            // 3. Privacy Policy button opens exact Policy 10.5.1 static URL.
+            string? openedUrl = null;
+            viewModel.Settings.OpenExternalUrlOverride = url => openedUrl = url;
+            Assert.NotNull(privacyButton.Command);
+            privacyButton.Command.Execute(privacyButton.CommandParameter);
+            Assert.Equal(SettingsViewModel.PrivacyPolicyUrl, openedUrl);
+
+            // 4. Compact 820x560 layout & visual screenshot check in en-US and ja-JP (Light + Dark).
+            window.Width = 820;
+            window.Height = 560;
+            PumpUi(window);
+            settingsScroll.Offset = new Vector(0, 10000);
+            PumpUi(window);
+            Assert.True(privacyButton.IsEffectivelyVisible);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                viewModel.Notifications.Clear();
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "pr2-settings-about-compact-en-light.png", minWidth: 800, minHeight: 540);
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "pr2-settings-about-compact-en-dark.png", minWidth: 800, minHeight: 540);
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.JapaneseLanguageCode);
+                PumpUi(window);
+                settingsScroll.Offset = new Vector(0, 10000);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "pr2-settings-about-compact-ja-light.png", minWidth: 800, minHeight: 540);
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "pr2-settings-about-compact-ja-dark.png", minWidth: 800, minHeight: 540);
+
+                window.Width = 1160;
+                window.Height = 700;
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+                settingsScroll.Offset = new Vector(0, 10000);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "pr2-settings-about-default-ja-light.png");
+            }
         }
         finally
         {

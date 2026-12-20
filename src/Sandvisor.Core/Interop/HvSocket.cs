@@ -187,6 +187,27 @@ public static class HvSocket
         return existingKey is not null;
     }
 
+    public static void UnregisterGuestCommunicationService(Guid serviceId)
+    {
+        UnregisterGuestCommunicationService(Registry.LocalMachine, GuestCommunicationServicesKeyPath, serviceId);
+    }
+
+    internal static void UnregisterGuestCommunicationService(
+        RegistryKey rootHive,
+        string baseKeyPath,
+        Guid serviceId)
+    {
+        ArgumentNullException.ThrowIfNull(rootHive);
+        ArgumentException.ThrowIfNullOrWhiteSpace(baseKeyPath);
+        if (serviceId == Guid.Empty)
+        {
+            throw new ArgumentException("Service ID must be a non-empty GUID.", nameof(serviceId));
+        }
+
+        string subKeyPath = $@"{baseKeyPath.Trim('\\')}\{serviceId.ToString("D").ToUpperInvariant()}";
+        rootHive.DeleteSubKeyTree(subKeyPath, throwOnMissingSubKey: false);
+    }
+
     internal static SafeSocketHandle CreateRawHvSocket()
     {
         EnsureWinsockInitialized();

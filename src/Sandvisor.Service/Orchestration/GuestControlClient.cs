@@ -51,16 +51,64 @@ internal sealed partial class GuestControlClient
     private static readonly TimeSpan s_vpnConfigureTimeout = TimeSpan.FromSeconds(30);
     private static readonly ConcurrentDictionary<string, CachedHostFileHash> s_hostFileHashCache =
         new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, CachedHostFileHash> s_strippedPeHashCache =
+        new(StringComparer.OrdinalIgnoreCase);
 
     private readonly ILogger _logger;
+    private readonly string _hostBinaryDirectory;
+    private readonly string? _serviceImagePath;
+    private readonly string? _serviceSignerThumbprint;
+    private readonly Func<string, string?> _signerThumbprintResolver;
+    private readonly Func<string, string?> _authenticodeSha256Resolver;
     private readonly ConcurrentDictionary<Guid, byte[]> _vmSessionKeys = new();
 
     public GuestControlClient(ILogger? logger = null)
+        : this(
+            logger: logger,
+            hostBinaryDirectory: null,
+            serviceImagePath: null,
+            serviceSignerThumbprint: null,
+            useExplicitSignerThumbprint: false,
+            signerThumbprintResolver: null,
+            authenticodeSha256Resolver: null)
+    {
+    }
+
+    internal GuestControlClient(
+        ILogger? logger,
+        string? hostBinaryDirectory = null,
+        string? serviceImagePath = null,
+        string? serviceSignerThumbprint = null,
+        bool useExplicitSignerThumbprint = false,
+        Func<string, string?>? signerThumbprintResolver = null,
+        Func<string, string?>? authenticodeSha256Resolver = null)
     {
         _logger = logger ?? NullLogger.Instance;
+        _hostBinaryDirectory = string.IsNullOrWhiteSpace(hostBinaryDirectory)
+            ? AppContext.BaseDirectory
+            : hostBinaryDirectory;
+        _serviceImagePath = string.IsNullOrWhiteSpace(serviceImagePath)
+            ? Environment.ProcessPath
+            : serviceImagePath;
+        _signerThumbprintResolver = signerThumbprintResolver ?? AuthenticodeVerifier.TryGetSignerThumbprint;
+        _authenticodeSha256Resolver = authenticodeSha256Resolver ?? AuthenticodeVerifier.TryComputeAuthenticodeSha256Hex;
+
+        if (useExplicitSignerThumbprint)
+        {
+            _serviceSignerThumbprint = serviceSignerThumbprint;
+        }
+        else
+        {
+            _serviceSignerThumbprint = !string.IsNullOrWhiteSpace(_serviceImagePath)
+                && AdminSessionLeaseManager.IsSandvisorServiceBinary(_serviceImagePath)
+                ? _signerThumbprintResolver(_serviceImagePath)
+                : null;
+        }
     }
 
     public static string ExpectedGuestAgentVersion { get; } = ResolveExpectedGuestAgentVersion();
+
+    internal string? ServiceSignerThumbprint => _serviceSignerThumbprint;
 
     public void RegisterVmSessionKey(Guid runtimeVmId, byte[]? sessionKey)
     {
@@ -858,14 +906,107 @@ internal sealed partial class GuestControlClient
             expectedSha256: SandvisorConstants.WintunExpectedSha256,
             cancellationToken: cancellationToken);
 
-        Task tunnelTask = EnsureVpnRuntimeComponentAsync(
+        Task tunnelTask = EnsureStrippedVpnTunnelComponentAsync(
             runtimeVmId,
-            hostFileName: SandvisorConstants.HevSocks5TunnelFileName,
             guestDestinationPath: guestTunnelExecutablePath,
-            expectedSha256: SandvisorConstants.HevSocks5TunnelExpectedSha256,
             cancellationToken: cancellationToken);
 
         await Task.WhenAll(wintunTask, tunnelTask).ConfigureAwait(false);
+    }
+
+    internal async Task<(byte[] StrippedBytes, string StrippedSha256)> PrepareVerifiedVpnTunnelPayloadAsync(
+        CancellationToken cancellationToken = default)
+    {
+        string hostFileName = SandvisorConstants.HevSocks5TunnelFileName;
+        string hostPath = Path.Combine(_hostBinaryDirectory, hostFileName);
+        if (!File.Exists(hostPath))
+        {
+            throw new FileNotFoundException(
+                SandvisorLocalizer.Format("ServiceErr.VpnRuntimeMissingOnHost", hostFileName),
+                hostPath);
+        }
+
+        string fullPath = Path.GetFullPath(hostPath);
+        byte[] rawBytes;
+        if (!string.IsNullOrEmpty(_serviceSignerThumbprint))
+        {
+            string? binaryThumbprint = _signerThumbprintResolver(fullPath);
+            if (string.IsNullOrEmpty(binaryThumbprint)
+                || !string.Equals(binaryThumbprint, _serviceSignerThumbprint, StringComparison.OrdinalIgnoreCase))
+            {
+                LogHostBinarySignatureMismatch(_logger, hostFileName, fullPath);
+                throw new InvalidDataException(
+                    SandvisorLocalizer.Format("ServiceErr.VpnRuntimeCorruptedOnHost", hostFileName));
+            }
+
+            string? authenticodeSha256 = _authenticodeSha256Resolver(fullPath);
+            if (string.IsNullOrEmpty(authenticodeSha256)
+                || !string.Equals(
+                    authenticodeSha256,
+                    SandvisorConstants.HevSocks5TunnelExpectedPeAuthenticodeSha256,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                LogHostBinarySignatureMismatch(_logger, hostFileName, fullPath);
+                throw new InvalidDataException(
+                    SandvisorLocalizer.Format("ServiceErr.VpnRuntimeCorruptedOnHost", hostFileName));
+            }
+
+            rawBytes = await ReadFileBytesSharedAsync(fullPath, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            rawBytes = await ReadFileBytesSharedAsync(fullPath, cancellationToken).ConfigureAwait(false);
+            string rawSha256 = Convert.ToHexStringLower(SHA256.HashData(rawBytes));
+            if (!string.Equals(rawSha256, SandvisorConstants.HevSocks5TunnelExpectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException(
+                    SandvisorLocalizer.Format("ServiceErr.VpnRuntimeCorruptedOnHost", hostFileName));
+            }
+        }
+
+        byte[] strippedBytes = PeAuthenticodeStripper.StripToBytes(rawBytes);
+        string strippedSha256 = Convert.ToHexStringLower(SHA256.HashData(strippedBytes));
+        return (strippedBytes, strippedSha256);
+    }
+
+    private async Task EnsureStrippedVpnTunnelComponentAsync(
+        Guid runtimeVmId,
+        string guestDestinationPath,
+        CancellationToken cancellationToken)
+    {
+        (byte[] strippedBytes, string strippedSha256) = await PrepareVerifiedVpnTunnelPayloadAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        (bool guestExists, string? guestSha256) = await CheckFileSha256Async(
+            runtimeVmId,
+            guestDestinationPath,
+            cancellationToken).ConfigureAwait(false);
+
+        if (guestExists && string.Equals(guestSha256, strippedSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        LogDeployingVpnRuntimeComponent(_logger, runtimeVmId, SandvisorConstants.HevSocks5TunnelFileName, guestDestinationPath);
+        await using var payloadStream = new MemoryStream(strippedBytes, writable: false);
+        await SendFileFromStreamAsync(
+            runtimeVmId,
+            payloadStream,
+            guestDestinationPath,
+            grantUserAccess: false,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        (bool verifiedExists, string? verifiedSha256) = await CheckFileSha256Async(
+            runtimeVmId,
+            guestDestinationPath,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!verifiedExists
+            || !string.Equals(verifiedSha256, strippedSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new IOException(
+                $"GuestAgent deployed '{guestDestinationPath}', but SHA-256 verification inside VM failed (expected '{strippedSha256}', actual '{verifiedSha256 ?? "missing"}').");
+        }
     }
 
     private async Task EnsureVpnRuntimeComponentAsync(
@@ -875,7 +1016,7 @@ internal sealed partial class GuestControlClient
         string expectedSha256,
         CancellationToken cancellationToken)
     {
-        string hostPath = Path.Combine(AppContext.BaseDirectory, hostFileName);
+        string hostPath = Path.Combine(_hostBinaryDirectory, hostFileName);
         if (!File.Exists(hostPath))
         {
             throw new FileNotFoundException(
@@ -994,7 +1135,7 @@ internal sealed partial class GuestControlClient
             return false;
         }
 
-        string hostAgentPath = Path.Combine(AppContext.BaseDirectory, "Sandvisor.GuestAgent.exe");
+        string hostAgentPath = Path.Combine(_hostBinaryDirectory, "Sandvisor.GuestAgent.exe");
         string? hostSha256 = await TryGetCachedHostAgentSha256Async(hostAgentPath, cancellationToken)
             .ConfigureAwait(false);
         return IsGuestAgentUpToDate(
@@ -1054,7 +1195,7 @@ internal sealed partial class GuestControlClient
 
         string? currentVersion = identity.AgentVersion;
         string? currentSha256 = identity.AgentSha256;
-        string hostAgentPath = Path.Combine(AppContext.BaseDirectory, "Sandvisor.GuestAgent.exe");
+        string hostAgentPath = Path.Combine(_hostBinaryDirectory, "Sandvisor.GuestAgent.exe");
         string? hostSha256 = await TryGetCachedHostAgentSha256Async(hostAgentPath, cancellationToken)
             .ConfigureAwait(false);
 
@@ -1077,12 +1218,15 @@ internal sealed partial class GuestControlClient
 
         try
         {
-            string expectedSha256 = hostSha256;
+            (byte[] strippedAgentBytes, string expectedSha256) = await PrepareVerifiedGuestAgentPayloadAsync(
+                hostAgentPath,
+                cancellationToken).ConfigureAwait(false);
             LogGuestUpgradeStarting(effectiveLogger, vmGuid, oldVersion, ExpectedGuestAgentVersion, stagedPath);
 
-            await SendFileAsync(
+            await using var agentStream = new MemoryStream(strippedAgentBytes, writable: false);
+            await SendFileFromStreamAsync(
                 vmGuid,
-                hostAgentPath,
+                agentStream,
                 stagedPath,
                 grantUserAccess: false,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -1174,6 +1318,7 @@ internal sealed partial class GuestControlClient
             or SocketException
             or TimeoutException
             or InvalidOperationException
+            or InvalidDataException
             or UnauthorizedAccessException)
         {
             LogGuestUpgradeFailed(effectiveLogger, vmGuid, oldVersion, ex);
@@ -1623,9 +1768,9 @@ internal sealed partial class GuestControlClient
         return string.IsNullOrEmpty(stripped) ? FallbackGuestAgentVersion : stripped;
     }
 
-    private static async Task<string?> TryGetCachedHostAgentSha256Async(
+    internal async Task<string?> TryGetCachedHostAgentSha256Async(
         string hostAgentPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(hostAgentPath) || !File.Exists(hostAgentPath))
         {
@@ -1634,16 +1779,127 @@ internal sealed partial class GuestControlClient
 
         try
         {
-            return await GetCachedHostFileSha256HexAsync(hostAgentPath, cancellationToken).ConfigureAwait(false);
+            string fullPath = Path.GetFullPath(hostAgentPath);
+            if (!VerifyHostBinaryPublisherIfServiceSigned(fullPath, Path.GetFileName(fullPath)))
+            {
+                return null;
+            }
+
+            return await GetCachedStrippedPeSha256HexAsync(fullPath, cancellationToken).ConfigureAwait(false);
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             return null;
         }
-        catch (UnauthorizedAccessException)
+    }
+
+    internal async Task<(byte[] StrippedBytes, string StrippedSha256)> PrepareVerifiedGuestAgentPayloadAsync(
+        string? hostAgentPath = null,
+        CancellationToken cancellationToken = default)
+    {
+        string effectivePath = string.IsNullOrWhiteSpace(hostAgentPath)
+            ? Path.Combine(_hostBinaryDirectory, "Sandvisor.GuestAgent.exe")
+            : hostAgentPath;
+
+        if (!File.Exists(effectivePath))
         {
-            return null;
+            throw new FileNotFoundException($"Host GuestAgent binary '{effectivePath}' was not found.", effectivePath);
         }
+
+        string fullPath = Path.GetFullPath(effectivePath);
+        if (!VerifyHostBinaryPublisherIfServiceSigned(fullPath, Path.GetFileName(fullPath)))
+        {
+            throw new InvalidDataException(
+                $"Host GuestAgent binary '{fullPath}' failed Authenticode publisher verification.");
+        }
+
+        var fileInfo = new FileInfo(fullPath);
+        long fileLength = fileInfo.Length;
+        long lastWriteTimeUtcTicks = fileInfo.LastWriteTimeUtc.Ticks;
+
+        byte[] rawBytes = await ReadFileBytesSharedAsync(fullPath, cancellationToken).ConfigureAwait(false);
+        byte[] strippedBytes = PeAuthenticodeStripper.StripToBytes(rawBytes);
+        string strippedSha256 = Convert.ToHexStringLower(SHA256.HashData(strippedBytes));
+
+        fileInfo.Refresh();
+        if (fileInfo.Exists
+            && fileInfo.Length == fileLength
+            && fileInfo.LastWriteTimeUtc.Ticks == lastWriteTimeUtcTicks)
+        {
+            s_strippedPeHashCache[fullPath] = new CachedHostFileHash(fileLength, lastWriteTimeUtcTicks, strippedSha256);
+        }
+
+        return (strippedBytes, strippedSha256);
+    }
+
+    private bool VerifyHostBinaryPublisherIfServiceSigned(string fullPath, string displayName)
+    {
+        if (string.IsNullOrEmpty(_serviceSignerThumbprint))
+        {
+            return true;
+        }
+
+        string? binaryThumbprint = _signerThumbprintResolver(fullPath);
+        if (string.IsNullOrEmpty(binaryThumbprint)
+            || !string.Equals(binaryThumbprint, _serviceSignerThumbprint, StringComparison.OrdinalIgnoreCase))
+        {
+            LogHostBinarySignatureMismatch(_logger, displayName, fullPath);
+            return false;
+        }
+
+        return true;
+    }
+
+    private static async Task<string> GetCachedStrippedPeSha256HexAsync(
+        string fullPath,
+        CancellationToken cancellationToken)
+    {
+        var fileInfo = new FileInfo(fullPath);
+        long fileLength = fileInfo.Length;
+        long lastWriteTimeUtcTicks = fileInfo.LastWriteTimeUtc.Ticks;
+
+        if (s_strippedPeHashCache.TryGetValue(fullPath, out CachedHostFileHash cached)
+            && cached.FileLength == fileLength
+            && cached.LastWriteTimeUtcTicks == lastWriteTimeUtcTicks
+            && !string.IsNullOrEmpty(cached.Sha256Hex))
+        {
+            return cached.Sha256Hex;
+        }
+
+        byte[] rawBytes = await ReadFileBytesSharedAsync(fullPath, cancellationToken).ConfigureAwait(false);
+        byte[] strippedBytes = PeAuthenticodeStripper.StripToBytes(rawBytes);
+        string computedHash = Convert.ToHexStringLower(SHA256.HashData(strippedBytes));
+
+        fileInfo.Refresh();
+        if (fileInfo.Exists
+            && fileInfo.Length == fileLength
+            && fileInfo.LastWriteTimeUtc.Ticks == lastWriteTimeUtcTicks)
+        {
+            s_strippedPeHashCache[fullPath] = new CachedHostFileHash(fileLength, lastWriteTimeUtcTicks, computedHash);
+        }
+
+        return computedHash;
+    }
+
+    private static async Task<byte[]> ReadFileBytesSharedAsync(string filePath, CancellationToken cancellationToken)
+    {
+        await using var stream = new FileStream(
+            filePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: FileTransferChunkBytes,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+        long length = stream.Length;
+        if (length > int.MaxValue)
+        {
+            throw new InvalidDataException($"Binary '{filePath}' exceeds supported in-memory size.");
+        }
+
+        byte[] buffer = new byte[(int)length];
+        await stream.ReadExactlyAsync(buffer, cancellationToken).ConfigureAwait(false);
+        return buffer;
     }
 
     private static async Task<string> GetCachedHostFileSha256HexAsync(
@@ -1904,4 +2160,13 @@ internal sealed partial class GuestControlClient
         Guid vmGuid,
         string fileName,
         string guestPath);
+
+    [LoggerMessage(
+        EventId = 2124,
+        Level = LogLevel.Warning,
+        Message = "Rejected host guest-runtime binary '{FileName}' at '{FilePath}' due to Authenticode signature or image digest mismatch.")]
+    private static partial void LogHostBinarySignatureMismatch(
+        ILogger logger,
+        string fileName,
+        string filePath);
 }

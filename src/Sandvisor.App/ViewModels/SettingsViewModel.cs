@@ -13,6 +13,7 @@ using Sandvisor.App.Services;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Shell;
 
 namespace Sandvisor.App.ViewModels;
 
@@ -20,6 +21,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 {
     public const string GitHubUsername = "JerryLinLinLin";
     public const string ProjectRepositoryUrl = "https://github.com/JerryLinLinLin/sandvisor";
+    public const string PrivacyPolicyUrl = "https://jerrylinlinlin.github.io/sandvisor/privacy.html";
     public const string AppAuthorDisplay = $"by {GitHubUsername}";
 
     private const int SliderDebounceDelayMs = 350;
@@ -30,6 +32,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private readonly Action<string, string> _showToast;
     private readonly Action<string> _showErrorDialog;
     private readonly IModernContextMenuService _contextMenuService;
+    private IAutoStartService _autoStartService;
     private readonly string _installDirectory;
     private readonly SemaphoreSlim _saveLock = new(1, 1);
     private readonly SemaphoreSlim _contextMenuLock = new(1, 1);
@@ -53,6 +56,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private bool _hasSyncedSettings;
     private bool _suppressAutoSave;
     private bool _suppressContextMenuSideEffects;
+    private bool _suppressAutoStartSideEffects;
     private bool _saveLoopRunning;
     private bool _resaveRequested;
     private volatile bool _disposed;
@@ -62,13 +66,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         Func<Task> refreshStateAsync,
         Action<string, string> showToast,
         Action<string> showErrorDialog,
-        IModernContextMenuService? contextMenuService = null)
+        IModernContextMenuService? contextMenuService = null,
+        IAutoStartService? autoStartService = null)
     {
         _backend = backend;
         _refreshStateAsync = refreshStateAsync;
         _showToast = showToast;
         _showErrorDialog = showErrorDialog;
         _contextMenuService = contextMenuService ?? new ModernContextMenuService();
+        _autoStartService = autoStartService ?? new AutoStartService();
         _installDirectory = AppContext.BaseDirectory;
 
         var languageOptions = new List<LanguageOptionItem>(SandvisorLocalizer.SupportedLanguages.Count + 1)
@@ -157,6 +163,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             SelectedLanguageOption = FindLanguageOption(SandvisorLocalizer.ConfiguredLanguage);
 
             RefreshContextMenuStateCore();
+            RefreshAutoStartStateCore();
         }
         finally
         {
@@ -256,6 +263,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     public partial bool EnableSidebarMica { get; set; }
+
+    [ObservableProperty]
+    public partial bool EnableAutoStart { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsLogLevelStandard))]
@@ -526,6 +536,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             {
                 RefreshContextMenuStateCore();
             }
+
+            RefreshAutoStartStateCore();
 
             SyncTemplateOptions(state);
 
@@ -867,9 +879,16 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         return task;
     }
 
+    internal void SetAutoStartServiceForTesting(IAutoStartService service)
+    {
+        ArgumentNullException.ThrowIfNull(service);
+        _autoStartService = service;
+        RefreshAutoStartStateCore();
+    }
+
     private async Task RunStartupContextMenuSelfCheckCoreAsync(bool modernContextMenuEnabled)
     {
-        if (_disposed)
+        if (_disposed || !ModernContextMenuRegistrar.IsSupportedOnCurrentOs)
         {
             return;
         }
@@ -1002,6 +1021,30 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
         SidebarMicaChanged?.Invoke();
         TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnEnableAutoStartChanged(bool value)
+    {
+        if (_suppressAutoSave || _suppressAutoStartSideEffects || _disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            _autoStartService.SetEnabled(value, _installDirectory);
+            _showToast(
+                Loc.Instance.SettingsTitle,
+                value
+                    ? Loc.Instance.SettingsAutoStartEnabledStatus
+                    : Loc.Instance.SettingsAutoStartDisabledStatus);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException or ArgumentException)
+        {
+            AppDiagnostics.Warning("Settings", $"Failed to update sign-in auto-start setting: {ex.Message}");
+            SetEnableAutoStartWithoutSideEffects(!value);
+            _showErrorDialog(ex.Message);
+        }
     }
 
     partial void OnSelectedLogLevelChanged(string value)
@@ -1495,22 +1538,33 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void OpenProjectRepository()
     {
+        OpenExternalUrl(ProjectRepositoryUrl, "project repository");
+    }
+
+    [RelayCommand]
+    private void OpenPrivacyPolicy()
+    {
+        OpenExternalUrl(PrivacyPolicyUrl, "privacy policy");
+    }
+
+    private void OpenExternalUrl(string url, string description)
+    {
         if (OpenExternalUrlOverride is { } opener)
         {
-            opener(ProjectRepositoryUrl);
+            opener(url);
             return;
         }
 
         try
         {
-            Process.Start(new ProcessStartInfo(ProjectRepositoryUrl)
+            Process.Start(new ProcessStartInfo(url)
             {
                 UseShellExecute = true,
             });
         }
         catch (Win32Exception ex)
         {
-            AppDiagnostics.Warning("Settings", $"Failed to open project repository URL: {ex.Message}");
+            AppDiagnostics.Warning("Settings", $"Failed to open {description} URL: {ex.Message}");
         }
     }
 
@@ -2152,6 +2206,40 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
 
         return TemplateOptions.Count > 0 ? TemplateOptions[0] : null;
+    }
+
+    private void RefreshAutoStartStateCore()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        bool enabled;
+        try
+        {
+            enabled = _autoStartService.IsEnabled();
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+        {
+            AppDiagnostics.Warning("Settings", "Failed to query sign-in auto-start state.", ex);
+            enabled = false;
+        }
+
+        SetEnableAutoStartWithoutSideEffects(enabled);
+    }
+
+    private void SetEnableAutoStartWithoutSideEffects(bool value)
+    {
+        _suppressAutoStartSideEffects = true;
+        try
+        {
+            EnableAutoStart = value;
+        }
+        finally
+        {
+            _suppressAutoStartSideEffects = false;
+        }
     }
 
     private void RefreshContextMenuStateCore()

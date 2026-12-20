@@ -844,6 +844,12 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SettingsSearchEmptyTitle => GetApp("Settings.SearchEmptyTitle");
     public string SettingsSearchClearButton => GetApp("Settings.SearchClearButton");
     public string SettingsAboutRepoTooltip => GetApp("Settings.AboutRepoTooltip");
+    public string SettingsAutoStartLabel => GetApp("Settings.AutoStartLabel");
+    public string SettingsAutoStartSub => GetApp("Settings.AutoStartSub");
+    public string SettingsAutoStartEnabledStatus => GetApp("Settings.AutoStartEnabledStatus");
+    public string SettingsAutoStartDisabledStatus => GetApp("Settings.AutoStartDisabledStatus");
+    public string SettingsPrivacyPolicyButton => GetApp("Settings.PrivacyPolicyButton");
+    public string SettingsPrivacyPolicyTooltip => GetApp("Settings.PrivacyPolicyTooltip");
     public string HomePrefBehaviorMonitoring => GetApp("Home.PrefBehaviorMonitoring");
     public string HomePrefGpu => GetApp("Home.PrefGpu");
 

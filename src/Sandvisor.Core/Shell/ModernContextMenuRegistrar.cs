@@ -14,6 +14,7 @@ public sealed class ModernContextMenuRegistrar
     public const string LegacyClassesBasePath = @"Software\Classes";
     public const string DefaultPackagesRegistryPath =
         @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    public const string UnsupportedOsError = "UnsupportedOs";
 
     private const string PackageNamePrefix = PackageName + "_";
     private const string MsixPathEnvironmentVariable = "SANDVISOR_MSIX_PATH";
@@ -51,6 +52,8 @@ public sealed class ModernContextMenuRegistrar
 
     private readonly RegistryKey _rootHive;
     private readonly string _packagesKeyPath;
+    private readonly string _legacyClassesBasePath;
+    private readonly bool _isSupportedOs;
 
     public ModernContextMenuRegistrar()
         : this(Registry.CurrentUser, DefaultPackagesRegistryPath)
@@ -58,12 +61,24 @@ public sealed class ModernContextMenuRegistrar
     }
 
     public ModernContextMenuRegistrar(RegistryKey rootHive, string packagesKeyPath)
+        : this(rootHive, packagesKeyPath, LegacyClassesBasePath, IsSupportedOnCurrentOs)
+    {
+    }
+
+    internal ModernContextMenuRegistrar(
+        RegistryKey rootHive,
+        string packagesKeyPath,
+        string legacyClassesBasePath,
+        bool isSupportedOs)
     {
         ArgumentNullException.ThrowIfNull(rootHive);
         ArgumentException.ThrowIfNullOrWhiteSpace(packagesKeyPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(legacyClassesBasePath);
 
         _rootHive = rootHive;
         _packagesKeyPath = packagesKeyPath.Trim('\\');
+        _legacyClassesBasePath = legacyClassesBasePath.Trim('\\');
+        _isSupportedOs = isSupportedOs;
     }
 
     public string PackagesKeyPath => _packagesKeyPath;
@@ -72,6 +87,16 @@ public sealed class ModernContextMenuRegistrar
 
     public static bool CanRegisterInDirectory(string installDirectory)
     {
+        return CanRegisterInDirectoryCore(installDirectory, IsSupportedOnCurrentOs);
+    }
+
+    internal static bool CanRegisterInDirectoryCore(string installDirectory, bool isSupportedOs)
+    {
+        if (!isSupportedOs)
+        {
+            return false;
+        }
+
         return TryNormalizeInstallDirectory(installDirectory, out string normalizedDir)
             && CanRegisterInNormalizedDirectory(normalizedDir);
     }
@@ -94,6 +119,11 @@ public sealed class ModernContextMenuRegistrar
 
     public bool IsInstalled()
     {
+        if (!_isSupportedOs)
+        {
+            return false;
+        }
+
         using RegistryKey? packagesKey = _rootHive.OpenSubKey(_packagesKeyPath, writable: false);
         if (packagesKey is null)
         {
@@ -114,7 +144,12 @@ public sealed class ModernContextMenuRegistrar
 
     public (bool Success, string? ErrorMessage) Install(string installDirectory)
     {
-        RemoveLegacyClassicContextMenuKeys();
+        RemoveLegacyClassicContextMenuKeys(_rootHive, _legacyClassesBasePath);
+
+        if (!_isSupportedOs)
+        {
+            return (false, UnsupportedOsError);
+        }
 
         if (!TryNormalizeInstallDirectory(installDirectory, out string normalizedDir)
             || !CanRegisterInNormalizedDirectory(normalizedDir))
@@ -128,7 +163,12 @@ public sealed class ModernContextMenuRegistrar
 
     public (bool Success, string? ErrorMessage) Uninstall(bool allUsers = false)
     {
-        RemoveLegacyClassicContextMenuKeys();
+        RemoveLegacyClassicContextMenuKeys(_rootHive, _legacyClassesBasePath);
+
+        if (!_isSupportedOs)
+        {
+            return (true, null);
+        }
 
         string script = allUsers ? UninstallAllUsersScript : UninstallCurrentUserScript;
         return RunPowerShellScript(script, msixPath: null, externalLocation: null);

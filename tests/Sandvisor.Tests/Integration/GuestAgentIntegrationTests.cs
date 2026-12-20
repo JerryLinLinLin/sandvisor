@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
@@ -3158,9 +3159,9 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         Directory.CreateDirectory(hostStagingDir);
         Directory.CreateDirectory(windowsRoot);
 
-        byte[] agentStubBytes = "stub-guest-agent-pe"u8.ToArray();
+        byte[] agentStubBytes = PeTestHelper.BuildMinimalUnsignedPeBytes("stub-guest-agent-pe");
         byte[] wintunStubBytes = "stub-wintun-dll"u8.ToArray();
-        byte[] hevStubBytes = "stub-hev-tunnel-exe"u8.ToArray();
+        byte[] hevStubBytes = PeTestHelper.BuildMinimalUnsignedPeBytes("stub-hev-tunnel-exe");
         byte[] winFspMsiStubBytes = "stub-winfsp-msi"u8.ToArray();
 
         string hostAgentPath = Path.Combine(hostStagingDir, "Sandvisor.GuestAgent.exe");
@@ -3263,6 +3264,94 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         {
             Assert.DoesNotContain(forbidden, setupCompleteText, StringComparison.OrdinalIgnoreCase);
         }
+    }
+
+    [Fact]
+    public async Task GuestControlClientCachesStrippedGuestAgentHashEnforcesSignedPublisherAndPreventsUpgradeLoop()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string realSignedPePath = PeTestHelper.ResolveEmbeddedSignedWindowsPePath();
+        string hostBinDir = Path.Combine(_tempRoot, "guest-agent-strip-host");
+        Directory.CreateDirectory(hostBinDir);
+
+        string signedHostAgentPath = Path.Combine(hostBinDir, "Sandvisor.GuestAgent.exe");
+        File.Copy(realSignedPePath, signedHostAgentPath, overwrite: true);
+
+        byte[] rawSignedBytes = await File.ReadAllBytesAsync(signedHostAgentPath, ct);
+        string rawSignedSha256 = Convert.ToHexStringLower(SHA256.HashData(rawSignedBytes));
+        byte[] expectedStrippedBytes = PeAuthenticodeStripper.StripToBytes(rawSignedBytes);
+        string expectedStrippedSha256 = Convert.ToHexStringLower(SHA256.HashData(expectedStrippedBytes));
+        Assert.NotEqual(rawSignedSha256, expectedStrippedSha256, StringComparer.OrdinalIgnoreCase);
+
+        // 1. Default constructor under dotnet test guards against non-Sandvisor.Service.exe hosts.
+        var defaultClient = new GuestControlClient();
+        Assert.Null(defaultClient.ServiceSignerThumbprint);
+
+        // 2. Signed service client with matching publisher verifies, strips in memory, caches stripped hash,
+        //    and recognizes guest reporting the stripped hash as up-to-date (preventing infinite hot-upgrade loop).
+        const string ExpectedPublisherThumbprint = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        var signedClient = new GuestControlClient(
+            logger: null,
+            hostBinaryDirectory: hostBinDir,
+            serviceImagePath: @"C:\Program Files\Sandvisor\Sandvisor.Service.exe",
+            serviceSignerThumbprint: ExpectedPublisherThumbprint,
+            useExplicitSignerThumbprint: true,
+            signerThumbprintResolver: _ => ExpectedPublisherThumbprint);
+
+        string? cachedStrippedSha = await signedClient.TryGetCachedHostAgentSha256Async(signedHostAgentPath, ct);
+        Assert.Equal(expectedStrippedSha256, cachedStrippedSha, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(rawSignedSha256, cachedStrippedSha, StringComparer.OrdinalIgnoreCase);
+
+        (byte[] preparedBytes, string preparedSha256) = await signedClient.PrepareVerifiedGuestAgentPayloadAsync(
+            signedHostAgentPath,
+            ct);
+        Assert.Equal(expectedStrippedSha256, preparedSha256, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(expectedStrippedBytes, preparedBytes);
+        (uint certOffset, uint certSize) = PeTestHelper.ReadSecurityDirectory(preparedBytes);
+        Assert.Equal(0u, certOffset);
+        Assert.Equal(0u, certSize);
+
+        var matchingGuestIdentity = new GuestAgentIdentity(
+            Ready: true,
+            AgentVersion: GuestControlClient.ExpectedGuestAgentVersion,
+            AgentSha256: preparedSha256,
+            AgentInstanceId: "inst-1");
+        Assert.True(await signedClient.IsIdentityUpToDateAsync(matchingGuestIdentity, ct));
+
+        // 3. Signed service client rejects a GuestAgent binary signed by a different publisher.
+        var mismatchedPublisherClient = new GuestControlClient(
+            logger: null,
+            hostBinaryDirectory: hostBinDir,
+            serviceImagePath: @"C:\Program Files\Sandvisor\Sandvisor.Service.exe",
+            serviceSignerThumbprint: ExpectedPublisherThumbprint,
+            useExplicitSignerThumbprint: true,
+            signerThumbprintResolver: _ => "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+        Assert.Null(await mismatchedPublisherClient.TryGetCachedHostAgentSha256Async(signedHostAgentPath, ct));
+        await Assert.ThrowsAsync<InvalidDataException>(
+            () => mismatchedPublisherClient.PrepareVerifiedGuestAgentPayloadAsync(signedHostAgentPath, ct));
+
+        // 4. Unsigned dev service client strips cleanly and handles unsigned PE pass-through identically.
+        string unsignedHostDir = Path.Combine(_tempRoot, "guest-agent-unsigned-host");
+        Directory.CreateDirectory(unsignedHostDir);
+        string unsignedAgentPath = Path.Combine(unsignedHostDir, "Sandvisor.GuestAgent.exe");
+        await File.WriteAllBytesAsync(unsignedAgentPath, expectedStrippedBytes, ct);
+
+        var unsignedClient = new GuestControlClient(
+            logger: null,
+            hostBinaryDirectory: unsignedHostDir,
+            serviceImagePath: @"C:\Dev\Sandvisor.Service.exe",
+            serviceSignerThumbprint: null,
+            useExplicitSignerThumbprint: true);
+
+        string? unsignedSha = await unsignedClient.TryGetCachedHostAgentSha256Async(unsignedAgentPath, ct);
+        Assert.Equal(expectedStrippedSha256, unsignedSha, StringComparer.OrdinalIgnoreCase);
+
+        (byte[] unsignedPrepared, string unsignedPreparedSha) = await unsignedClient.PrepareVerifiedGuestAgentPayloadAsync(
+            unsignedAgentPath,
+            ct);
+        Assert.Equal(expectedStrippedSha256, unsignedPreparedSha, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(expectedStrippedBytes, unsignedPrepared);
     }
 
     [Fact]

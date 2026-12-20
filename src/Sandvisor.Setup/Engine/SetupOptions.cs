@@ -17,7 +17,12 @@ internal sealed record SetupOptions(
     string? InitialTheme,
     bool Update = false,
     bool RelaunchUi = false,
-    bool RelaunchTray = false)
+    bool RelaunchTray = false,
+    bool NoAutoStart = false,
+    bool NoDesktopShortcut = false,
+    bool NoContextMenu = false,
+    bool KeepData = false,
+    bool ParentWaits = false)
 {
     public static SetupOptions Parse(string[] args)
     {
@@ -30,6 +35,11 @@ internal sealed record SetupOptions(
         bool update = false;
         bool relaunchUi = false;
         bool relaunchTray = false;
+        bool noAutoStart = false;
+        bool noDesktopShortcut = false;
+        bool noContextMenu = false;
+        bool keepData = false;
+        bool parentWaits = false;
         string? installDirOverride = null;
         string? payloadDirectory = null;
         string? uninstallTargetDir = null;
@@ -40,9 +50,42 @@ internal sealed record SetupOptions(
         for (int i = 0; i < args.Length; i++)
         {
             string arg = args[i];
-            if (string.Equals(arg, "--silent", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(arg, "--silent", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "/S", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "/SILENT", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "/VERYSILENT", StringComparison.OrdinalIgnoreCase))
             {
                 silent = true;
+                continue;
+            }
+
+            if (string.Equals(arg, "--no-autostart", StringComparison.OrdinalIgnoreCase))
+            {
+                noAutoStart = true;
+                continue;
+            }
+
+            if (string.Equals(arg, "--no-desktop-shortcut", StringComparison.OrdinalIgnoreCase))
+            {
+                noDesktopShortcut = true;
+                continue;
+            }
+
+            if (string.Equals(arg, "--no-context-menu", StringComparison.OrdinalIgnoreCase))
+            {
+                noContextMenu = true;
+                continue;
+            }
+
+            if (string.Equals(arg, "--keep-data", StringComparison.OrdinalIgnoreCase))
+            {
+                keepData = true;
+                continue;
+            }
+
+            if (string.Equals(arg, "--parent-waits", StringComparison.OrdinalIgnoreCase))
+            {
+                parentWaits = true;
                 continue;
             }
 
@@ -135,6 +178,11 @@ internal sealed record SetupOptions(
             throw new ArgumentException($"Unknown command-line argument '{arg}'.");
         }
 
+        if (purgeData && keepData)
+        {
+            throw new ArgumentException("Options '--purge-data' and '--keep-data' cannot be combined.");
+        }
+
         return new SetupOptions(
             Silent: silent,
             Uninstall: uninstall,
@@ -150,7 +198,12 @@ internal sealed record SetupOptions(
             InitialTheme: initialTheme,
             Update: update,
             RelaunchUi: relaunchUi,
-            RelaunchTray: relaunchTray);
+            RelaunchTray: relaunchTray,
+            NoAutoStart: noAutoStart,
+            NoDesktopShortcut: noDesktopShortcut,
+            NoContextMenu: noContextMenu,
+            KeepData: keepData,
+            ParentWaits: parentWaits);
     }
 
     private static bool TryReadValueOption(string[] args, ref int index, string optionName, out string? value)

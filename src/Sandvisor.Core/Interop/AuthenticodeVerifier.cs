@@ -459,6 +459,111 @@ public static class AuthenticodeVerifier
         return (true, "Verified");
     }
 
+    /// <summary>
+    /// Computes the Windows PE Authenticode SHA-256 image digest via
+    /// <c>wintrust.dll!CryptCATAdminCalcHashFromFileHandle2</c>. This digest excludes the PE checksum
+    /// and Authenticode certificate table, matching identically across unsigned and signed versions of the same PE.
+    /// </summary>
+    public static unsafe string? TryComputeAuthenticodeSha256Hex(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return null;
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(filePath);
+            if (!File.Exists(fullPath))
+            {
+                return null;
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException
+            or NotSupportedException
+            or PathTooLongException
+            or IOException
+            or UnauthorizedAccessException)
+        {
+            return null;
+        }
+
+        try
+        {
+            using SafeFileHandle fileHandle = File.OpenHandle(
+                fullPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read);
+
+            if (!AuthenticodeNative.CryptCATAdminAcquireContext2(
+                    out nint catAdminHandle,
+                    nint.Zero,
+                    "SHA256",
+                    nint.Zero,
+                    0)
+                || catAdminHandle == nint.Zero)
+            {
+                return null;
+            }
+
+            try
+            {
+                bool refAdded = false;
+                fileHandle.DangerousAddRef(ref refAdded);
+                try
+                {
+                    nint rawHandle = fileHandle.DangerousGetHandle();
+                    uint hashSize = 0;
+                    _ = AuthenticodeNative.CryptCATAdminCalcHashFromFileHandle2(
+                        catAdminHandle,
+                        rawHandle,
+                        ref hashSize,
+                        null,
+                        0);
+
+                    if (hashSize != 32)
+                    {
+                        return null;
+                    }
+
+                    Span<byte> hashBuffer = stackalloc byte[32];
+                    fixed (byte* hashPtr = hashBuffer)
+                    {
+                        if (!AuthenticodeNative.CryptCATAdminCalcHashFromFileHandle2(
+                                catAdminHandle,
+                                rawHandle,
+                                ref hashSize,
+                                hashPtr,
+                                0)
+                            || hashSize != 32)
+                        {
+                            return null;
+                        }
+                    }
+
+                    return Convert.ToHexStringLower(hashBuffer);
+                }
+                finally
+                {
+                    if (refAdded)
+                    {
+                        fileHandle.DangerousRelease();
+                    }
+                }
+            }
+            finally
+            {
+                _ = AuthenticodeNative.CryptCATAdminReleaseContext(catAdminHandle, 0);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DllNotFoundException or EntryPointNotFoundException)
+        {
+            return null;
+        }
+    }
+
     private static bool ContainsFileNameIgnoreCase(IReadOnlySet<string> allowedClientFileNames, string fileName)
     {
         if (allowedClientFileNames.Contains(fileName))
@@ -1083,6 +1188,33 @@ internal static partial class AuthenticodeNative
     internal static unsafe partial CRYPT_PROVIDER_CERT* WTHelperGetProvCertFromChain(
         CRYPT_PROVIDER_SGNR* pSgnr,
         uint idxCert);
+
+    [LibraryImport(WintrustDll, EntryPoint = "CryptCATAdminAcquireContext2", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CryptCATAdminAcquireContext2(
+        out nint phCatAdmin,
+        nint pgSubsystem,
+        string? pwszHashAlgorithm,
+        nint pStrongHashPolicy,
+        uint dwFlags);
+
+    [LibraryImport(WintrustDll, EntryPoint = "CryptCATAdminCalcHashFromFileHandle2", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static unsafe partial bool CryptCATAdminCalcHashFromFileHandle2(
+        nint hCatAdmin,
+        nint hFile,
+        ref uint pcbHash,
+        byte* pbHash,
+        uint dwFlags);
+
+    [LibraryImport(WintrustDll, EntryPoint = "CryptCATAdminReleaseContext", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CryptCATAdminReleaseContext(
+        nint hCatAdmin,
+        uint dwFlags);
 
     [LibraryImport(Crypt32Dll, EntryPoint = "CryptQueryObject", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
