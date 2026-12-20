@@ -70,7 +70,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         INativeNotificationService? nativeNotifications = null,
         IModernContextMenuService? contextMenuService = null,
         IUpdateClientService? updateService = null,
-        bool ownsUpdateService = false)
+        bool ownsUpdateService = false,
+        IShellLanguagePreferenceService? shellLanguageService = null)
     {
         _ownsBackend = backend is null;
         _ownsRailController = railController is null;
@@ -158,7 +159,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             () => RefreshStateAsync(),
             ShowToast,
             ShowErrorDialog,
-            _contextMenuService);
+            _contextMenuService,
+            shellLanguageService: shellLanguageService);
 
         Activity = new ActivityViewModel(
             _backend,

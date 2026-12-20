@@ -12,6 +12,7 @@ using Sandvisor.App.ViewModels;
 using Sandvisor.App.Views;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
 
 namespace Sandvisor.App;
 
@@ -230,7 +231,8 @@ public sealed partial class App : Application, IDisposable
                 rail,
                 notificationService,
                 updateService: updateService,
-                ownsUpdateService: ownsUpdateService);
+                ownsUpdateService: ownsUpdateService,
+                shellLanguageService: new ShellLanguagePreferenceService());
             CurrentMainViewModel = mainViewModel;
             mainViewModel.RequestRestoreWindow += OnRequestRestoreWindow;
 
@@ -251,6 +253,7 @@ public sealed partial class App : Application, IDisposable
                 bridgeClient.ShutdownRequested += OnTrayBridgeShutdownRequested;
                 mainViewModel.Settings.ThemeModeChanged += OnSettingsChangedSyncTrayHost;
                 mainViewModel.Settings.DebugLoggingChanged += OnDebugChangedSyncTrayHost;
+                mainViewModel.Settings.SettingsPersisted += OnSettingsPersistedSyncTrayHost;
                 SandvisorLocalizer.LanguageChanged += OnLanguageChangedSyncTrayHost;
 
                 // Start the bridge read loop strictly AFTER all event handlers are subscribed
@@ -281,6 +284,7 @@ public sealed partial class App : Application, IDisposable
                     bridgeClient.ShutdownRequested -= OnTrayBridgeShutdownRequested;
                     mainViewModel.Settings.ThemeModeChanged -= OnSettingsChangedSyncTrayHost;
                     mainViewModel.Settings.DebugLoggingChanged -= OnDebugChangedSyncTrayHost;
+                    mainViewModel.Settings.SettingsPersisted -= OnSettingsPersistedSyncTrayHost;
                     SandvisorLocalizer.LanguageChanged -= OnLanguageChangedSyncTrayHost;
                 }
 
@@ -407,6 +411,38 @@ public sealed partial class App : Application, IDisposable
         return hasBackgroundRun;
     }
 
+    internal static TrayBridgeRequest BuildSaveWindowStateRequest(
+        MainViewModel viewModel,
+        TrayUiWindowState windowState)
+    {
+        bool synced = viewModel.Settings.HasSyncedSettings;
+        return new TrayBridgeRequest(
+            RequestId: Guid.NewGuid().ToString("N"),
+            Command: TrayBridgeCommands.SaveUiWindowState,
+            WindowState: windowState,
+            IsClosingToTray: true,
+            UiTheme: synced ? FormatThemeMode(viewModel.Settings.SelectedThemeMode) : null,
+            UiLanguage: synced ? SandvisorLocalizer.ConfiguredLanguage : null,
+            DebugLoggingEnabled: synced ? viewModel.Settings.IsLogLevelDebug : null,
+            GracePeriodSeconds: synced ? (int)Math.Round(viewModel.Settings.ProcessExitGracePeriodSeconds) : null);
+    }
+
+    internal static TrayBridgeRequest? TryBuildSyncPreferencesRequest(MainViewModel viewModel)
+    {
+        if (!viewModel.Settings.HasSyncedSettings)
+        {
+            return null;
+        }
+
+        return new TrayBridgeRequest(
+            RequestId: Guid.NewGuid().ToString("N"),
+            Command: TrayBridgeCommands.SyncPreferences,
+            UiTheme: FormatThemeMode(viewModel.Settings.SelectedThemeMode),
+            UiLanguage: SandvisorLocalizer.ConfiguredLanguage,
+            DebugLoggingEnabled: viewModel.Settings.IsLogLevelDebug,
+            GracePeriodSeconds: (int)Math.Round(viewModel.Settings.ProcessExitGracePeriodSeconds));
+    }
+
     private static void OnLocalizerLanguageChanged()
     {
         ApplyLocaleFontFamily();
@@ -467,15 +503,7 @@ public sealed partial class App : Application, IDisposable
         try
         {
             _ = await bridgeClient.SendRequestAsync(
-                new TrayBridgeRequest(
-                    RequestId: Guid.NewGuid().ToString("N"),
-                    Command: TrayBridgeCommands.SaveUiWindowState,
-                    WindowState: windowState,
-                    IsClosingToTray: true,
-                    UiTheme: FormatThemeMode(viewModel.Settings.SelectedThemeMode),
-                    UiLanguage: SandvisorLocalizer.ConfiguredLanguage,
-                    DebugLoggingEnabled: viewModel.Settings.IsLogLevelDebug,
-                    GracePeriodSeconds: (int)Math.Round(viewModel.Settings.ProcessExitGracePeriodSeconds)),
+                BuildSaveWindowStateRequest(viewModel, windowState),
                 timeoutCts.Token);
         }
         catch (OperationCanceledException)
@@ -486,6 +514,8 @@ public sealed partial class App : Application, IDisposable
     private void OnSettingsChangedSyncTrayHost() => PushPreferencesToTrayHost();
 
     private void OnDebugChangedSyncTrayHost(bool _) => PushPreferencesToTrayHost();
+
+    private void OnSettingsPersistedSyncTrayHost(SandvisorGlobalSettings _) => PushPreferencesToTrayHost();
 
     private void OnLanguageChangedSyncTrayHost() => PushPreferencesToTrayHost();
 
@@ -498,13 +528,13 @@ public sealed partial class App : Application, IDisposable
             return;
         }
 
-        _ = bridge.SendRequestAsync(new TrayBridgeRequest(
-            RequestId: Guid.NewGuid().ToString("N"),
-            Command: TrayBridgeCommands.SyncPreferences,
-            UiTheme: FormatThemeMode(vm.Settings.SelectedThemeMode),
-            UiLanguage: SandvisorLocalizer.ConfiguredLanguage,
-            DebugLoggingEnabled: vm.Settings.IsLogLevelDebug,
-            GracePeriodSeconds: (int)Math.Round(vm.Settings.ProcessExitGracePeriodSeconds)));
+        TrayBridgeRequest? request = TryBuildSyncPreferencesRequest(vm);
+        if (request is null)
+        {
+            return;
+        }
+
+        _ = bridge.SendRequestAsync(request);
     }
 
     private static string FormatThemeMode(AppThemeMode mode) => mode switch
