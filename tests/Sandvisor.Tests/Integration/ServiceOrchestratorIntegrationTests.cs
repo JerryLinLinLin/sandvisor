@@ -801,7 +801,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             ct);
         Assert.False(restartAfterEphemeralToggle.Success);
         Assert.Equal(
-            "Only persistent sandboxes support this action.",
+            "Only sandboxes set to Keep data support this action.",
             restartAfterEphemeralToggle.ErrorMessage);
 
         IpcResponse statusAfterRejectedRestart = await _client.SendAsync(

@@ -40,7 +40,7 @@
   "Uninstall.Title": "Uninstall Sandvisor",
   "Uninstall.Description": "Sandvisor, its Windows service, shortcuts, and File Explorer context menu will be removed.",
   "Uninstall.OptionPurgeData": "Remove sandbox data and base images (C:\\ProgramData\\Sandvisor)",
-  "Uninstall.OptionPurgeDataHint": "Leave unchecked to preserve your Windows base images and persistent sandboxes.",
+  "Uninstall.OptionPurgeDataHint": "Leave unchecked to preserve your Windows base images and saved sandboxes.",
   "Progress.InstallingTitle": "Installing Sandvisor...",
   "Progress.UpgradingTitle": "Upgrading Sandvisor...",
   "Progress.RepairingTitle": "Repairing Sandvisor...",

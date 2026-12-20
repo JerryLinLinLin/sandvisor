@@ -14080,9 +14080,20 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         Directory.CreateDirectory(tempRoot);
         string sampleFolder = Path.Combine(tempRoot, "ProjectWorkspace");
         string sampleFile = Path.Combine(tempRoot, "Invoice.pdf");
+        string sampleExe = Path.Combine(tempRoot, "SampleTool.exe");
         string savedStateStub = Path.Combine(tempRoot, "saved-state.vmrs");
         Directory.CreateDirectory(sampleFolder);
         File.WriteAllText(sampleFile, "pdf-stub");
+        string sourceExe = Path.Combine(AppContext.BaseDirectory, "Sandvisor.App.exe");
+        if (File.Exists(sourceExe))
+        {
+            File.Copy(sourceExe, sampleExe, overwrite: true);
+        }
+        else
+        {
+            File.Copy(Path.Combine(Environment.SystemDirectory, "cmd.exe"), sampleExe, overwrite: true);
+        }
+
         File.WriteAllBytes(savedStateStub, [0x56, 0x4D, 0x52, 0x53]);
 
         string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
@@ -14208,6 +14219,13 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 SandvisorLocalizer.SetLanguage(SandvisorLocalizer.JapaneseLanguageCode);
                 PumpUi(window);
                 CaptureIfRequested(window, captureDir, "file-mapping-home-ja-light.png");
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "file-mapping-home-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "file-mapping-home-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
                 SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
                 PumpUi(window);
 
@@ -14236,6 +14254,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 Assert.True(viewModel.LaunchOptions.HasEffectiveReadWrite);
                 Assert.True(viewModel.LaunchOptions.ShowRwWarningBanner);
                 Assert.True(viewModel.LaunchOptions.IsConfirmWarning);
+                Assert.True(viewModel.LaunchOptions.HasHeaderShellIcon);
+                Assert.NotNull(viewModel.LaunchOptions.HeaderShellIcon);
+                Assert.True(viewModel.LaunchOptions.HeaderShellIcon.PixelSize.Width >= 16);
+                Assert.True(viewModel.LaunchOptions.HeaderShellIcon.PixelSize.Height >= 16);
 
                 CaptureIfRequested(window, captureDir, "file-mapping-launch-options-rw-light.png");
                 global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
@@ -14254,7 +14276,45 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 Assert.False(viewModel.IsLaunchOptionsOpen);
 
                 // 3. Route 1 single-file LaunchOptionsDialog: only Copy and Read-Only focus tiles visible (NO RW!),
-                //    with single-file explanation surfaced via File access InfoTip.
+                //    with single-file explanation surfaced via File handling InfoTip and real Windows Explorer icon.
+                viewModel.OpenLaunchOptionsDialog([sampleExe], deliveryOverride: FileDeliveryMode.Auto);
+                PumpUi(window);
+                Assert.True(viewModel.IsLaunchOptionsOpen);
+                Assert.True(viewModel.LaunchOptions.IsFilesOnly);
+                Assert.Equal("SampleTool.exe", viewModel.LaunchOptions.HeaderTitle);
+                Assert.True(viewModel.LaunchOptions.HasHeaderShellIcon);
+                Assert.NotNull(viewModel.LaunchOptions.HeaderShellIcon);
+                Assert.True(viewModel.LaunchOptions.HeaderShellIcon.PixelSize.Width >= 16);
+                CaptureIfRequested(window, captureDir, "file-mapping-launch-options-exe-light.png");
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "file-mapping-launch-options-exe-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                PumpUi(window);
+                viewModel.LaunchOptions.CancelCommand.Execute(null);
+                PumpUi(window);
+
+                // Verify HostShellIconCache rejects UNC and non-existent paths, recognizes drive roots,
+                // normalizes forward-slash local paths, and never poisons shared cache keys on failure.
+                using (var iconCacheCheck = new HostShellIconCache())
+                {
+                    Assert.Null(iconCacheCheck.TryGetOrExtract(@"\\untrusted-host\share\payload.exe", isDirectory: false));
+                    Assert.Null(iconCacheCheck.TryGetOrExtract(Path.Combine(tempRoot, "does-not-exist.exe"), isDirectory: false));
+                    Assert.True(HostShellIconCache.IsDriveRootPath(@"C:\"));
+                    Assert.True(HostShellIconCache.IsDriveRootPath("D:/"));
+                    Assert.False(HostShellIconCache.IsDriveRootPath(sampleFolder));
+
+                    Bitmap? forwardSlashFileIcon = iconCacheCheck.TryGetOrExtract(sampleFile.Replace('\\', '/'), isDirectory: false);
+                    Assert.NotNull(forwardSlashFileIcon);
+                    Bitmap? driveRootIcon = iconCacheCheck.TryGetOrExtract(Path.GetPathRoot(sampleFolder)!, isDirectory: true);
+                    Bitmap? standardFolderIcon = iconCacheCheck.TryGetOrExtract(sampleFolder, isDirectory: true);
+                    Assert.NotNull(driveRootIcon);
+                    Assert.NotNull(standardFolderIcon);
+                    Assert.NotSame(driveRootIcon, standardFolderIcon);
+                }
+
                 viewModel.OpenLaunchOptionsDialog([sampleFile], deliveryOverride: FileDeliveryMode.Auto);
                 PumpUi(window);
                 Assert.True(viewModel.IsLaunchOptionsOpen);
@@ -14263,24 +14323,29 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 Assert.False(viewModel.LaunchOptions.ShowReadWriteDeliveryOption);
                 Assert.Equal(2, viewModel.LaunchOptions.DeliveryModeOptions.Count);
                 Assert.Equal("Invoice.pdf", viewModel.LaunchOptions.HeaderTitle);
+                Assert.True(viewModel.LaunchOptions.HasHeaderShellIcon);
                 Assert.Equal(LaunchNetworkOptionKind.InternetOnly, viewModel.LaunchOptions.SelectedNetworkOption?.Kind);
                 Assert.Contains(Loc.Instance.LaunchOptionsSingleFileRwNotice, viewModel.LaunchOptions.DeliverySectionInfoTip, StringComparison.Ordinal);
                 CaptureIfRequested(window, captureDir, "file-mapping-launch-options-file-light.png");
                 viewModel.LaunchOptions.CancelCommand.Execute(null);
                 PumpUi(window);
 
-                // 4. Mixed selection + SavedState conflict + Switch to isolated copy + Sensitive path block.
-                viewModel.OpenLaunchOptionsDialog([sampleFile, sampleFolder], deliveryOverride: FileDeliveryMode.Auto);
+                // 4. Mixed selection + per-item Explorer shell icons + SavedState conflict + Switch to isolated copy + Sensitive path block.
+                viewModel.OpenLaunchOptionsDialog([sampleExe, sampleFile, sampleFolder], deliveryOverride: FileDeliveryMode.Auto);
                 PumpUi(window);
                 Assert.True(viewModel.LaunchOptions.IsMixedSelection);
                 Assert.False(viewModel.LaunchOptions.ShowDeliveryTiles);
                 Assert.True(viewModel.LaunchOptions.ShowPerItemList);
+                Assert.False(viewModel.LaunchOptions.HasHeaderShellIcon);
+                Assert.All(viewModel.LaunchOptions.Items, i => Assert.True(i.HasShellIcon));
                 Assert.Equal(4, viewModel.LaunchOptions.DeliveryModeOptions.Count);
                 viewModel.LaunchOptions.SetDeliveryMapRwCommand.Execute(null);
                 PumpUi(window);
                 Assert.Equal(FileDeliveryMode.MapReadWrite, viewModel.LaunchOptions.SelectedDeliveryOption?.Mode);
                 Assert.Contains(Loc.Instance.LaunchOptionsMixedFilesClampedNotice, viewModel.LaunchOptions.DeliverySectionInfoTip, StringComparison.Ordinal);
-                LaunchTargetItemViewModel mixedFileItem = Assert.Single(viewModel.LaunchOptions.Items, i => i.IsFile);
+                LaunchTargetItemViewModel mixedFileItem = Assert.Single(
+                    viewModel.LaunchOptions.Items,
+                    i => string.Equals(i.DisplayName, "Invoice.pdf", StringComparison.OrdinalIgnoreCase));
                 Assert.Equal(FileDeliveryMode.MapReadOnly, mixedFileItem.EffectiveMode);
 
                 // Custom per-item override (file -> Copy while folder stays RW) must NOT falsely highlight Auto
@@ -14293,6 +14358,12 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 Assert.True(viewModel.LaunchOptions.ShowCustomDeliveryPlaceholder);
                 Assert.False(viewModel.LaunchOptions.IsDeliveryAuto);
                 Assert.All(viewModel.LaunchOptions.DeliveryModeOptions, o => Assert.False(o.IsSelected));
+                Assert.Contains(Loc.Instance.LaunchOptionsMixedFilesClampedNotice, viewModel.LaunchOptions.DeliverySectionInfoTip, StringComparison.Ordinal);
+                LaunchTargetItemViewModel mixedExeItem = Assert.Single(
+                    viewModel.LaunchOptions.Items,
+                    i => string.Equals(i.DisplayName, "SampleTool.exe", StringComparison.OrdinalIgnoreCase));
+                mixedExeItem.SelectedOption = Assert.Single(mixedExeItem.AvailableOptions, o => o.Mode == FileDeliveryMode.Copy);
+                PumpUi(window);
                 Assert.DoesNotContain(Loc.Instance.LaunchOptionsMixedFilesClampedNotice, viewModel.LaunchOptions.DeliverySectionInfoTip, StringComparison.Ordinal);
                 viewModel.LaunchOptions.SetDeliveryMapRwCommand.Execute(null);
                 PumpUi(window);

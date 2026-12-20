@@ -40,7 +40,7 @@
   "Uninstall.Title": "Sandvisor のアンインストール",
   "Uninstall.Description": "Sandvisor、Windows サービス、ショートカット、およびエクスプローラーの右クリックメニューを削除します。",
   "Uninstall.OptionPurgeData": "サンドボックスデータとベースイメージを削除（C:\\ProgramData\\Sandvisor）",
-  "Uninstall.OptionPurgeDataHint": "Windows ベースイメージと永続サンドボックスを保持する場合はチェックを外したままにしてください。",
+  "Uninstall.OptionPurgeDataHint": "Windows ベースイメージとデータ保持サンドボックスを残す場合はチェックを外したままにしてください。",
   "Progress.InstallingTitle": "Sandvisor をインストールしています...",
   "Progress.UpgradingTitle": "Sandvisor をアップグレードしています...",
   "Progress.RepairingTitle": "Sandvisor を修復しています...",

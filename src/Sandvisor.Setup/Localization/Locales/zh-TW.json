@@ -40,7 +40,7 @@
   "Uninstall.Title": "解除安裝 Sandvisor",
   "Uninstall.Description": "將移除 Sandvisor 應用程式、Windows 服務、捷徑及檔案總管右鍵選單。",
   "Uninstall.OptionPurgeData": "刪除沙盒資料與基礎映像 (C:\\ProgramData\\Sandvisor)",
-  "Uninstall.OptionPurgeDataHint": "保持未勾選即可保留你的 Windows 基礎映像與持久沙盒。",
+  "Uninstall.OptionPurgeDataHint": "保持未勾選即可保留你的 Windows 基礎映像與保留資料的沙盒。",
   "Progress.InstallingTitle": "正在安裝 Sandvisor...",
   "Progress.UpgradingTitle": "正在升級 Sandvisor...",
   "Progress.RepairingTitle": "正在修復 Sandvisor...",

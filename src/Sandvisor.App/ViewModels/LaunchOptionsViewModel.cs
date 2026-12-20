@@ -1,7 +1,9 @@
 using System.Collections.ObjectModel;
+using Avalonia.Media.Imaging;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Sandvisor.App.Localization;
+using Sandvisor.App.Services;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
@@ -144,13 +146,15 @@ public sealed partial class LaunchTargetItemViewModel : ObservableObject
         bool isHostInstalledWarning,
         string? hostInstalledWarningMessage,
         FileDeliveryMode initialMode,
-        Action onDeliveryChanged)
+        Action onDeliveryChanged,
+        Bitmap? shellIcon = null)
     {
         HostPath = hostPath;
         IsDirectory = isDirectory;
         IsHostInstalledWarning = isHostInstalledWarning;
         HostInstalledWarningMessage = hostInstalledWarningMessage;
         _onDeliveryChanged = onDeliveryChanged;
+        ShellIcon = shellIcon;
 
         string trimmed = Path.TrimEndingDirectorySeparator(hostPath);
         string leaf = Path.GetFileName(trimmed);
@@ -192,6 +196,10 @@ public sealed partial class LaunchTargetItemViewModel : ObservableObject
     public string? HostInstalledWarningMessage { get; }
 
     public IconKind ItemIcon => IsDirectory ? IconKind.Folder : IconKind.File;
+
+    public Bitmap? ShellIcon { get; }
+
+    public bool HasShellIcon => ShellIcon is not null;
 
     public IReadOnlyList<DeliveryChoiceOption> AvailableOptions { get; }
 
@@ -276,11 +284,14 @@ public sealed partial class LaunchTargetItemViewModel : ObservableObject
     }
 }
 
-public sealed partial class LaunchOptionsViewModel : ObservableObject
+public sealed partial class LaunchOptionsViewModel : ObservableObject, IDisposable
 {
+    private const int MaxShellIconsPerLoad = 64;
+
     private readonly Func<LaunchOptionsResult, Task> _onConfirmAsync;
     private readonly Action _onClose;
     private readonly Func<NetworkProfileConfig?, Action<NetworkProfileConfig>, Task> _openCustomNetworkAsync;
+    private readonly HostShellIconCache _shellIconCache = new();
 
     private string? _dataRootPath;
     private string? _callerUserProfilePath;
@@ -513,6 +524,14 @@ public sealed partial class LaunchOptionsViewModel : ObservableObject
 
     public IconKind HeaderIcon => ShowSingleTargetHeader ? SingleTargetIcon : IconKind.Layers;
 
+    public Bitmap? HeaderShellIcon => ShowSingleTargetHeader ? Items[0].ShellIcon : null;
+
+    public bool HasHeaderShellIcon => HeaderShellIcon is not null;
+
+    public bool ShowHeaderFallbackNormalIcon => !HasHeaderShellIcon && !HasBlockedItems;
+
+    public bool ShowHeaderFallbackBlockedIcon => !HasHeaderShellIcon && HasBlockedItems;
+
     public string HeaderTitle => ShowSingleTargetHeader ? SingleTargetDisplayName : SelectionSummaryText;
 
     public string HeaderSubtitle => ShowSingleTargetHeader ? SingleTargetParentPath : Loc.Instance.LaunchOptionsTitle;
@@ -540,6 +559,8 @@ public sealed partial class LaunchOptionsViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(ShowRwWarningBanner))]
     [NotifyPropertyChangedFor(nameof(HasAnyPinnedNotice))]
     [NotifyPropertyChangedFor(nameof(CanConfirm))]
+    [NotifyPropertyChangedFor(nameof(ShowHeaderFallbackNormalIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowHeaderFallbackBlockedIcon))]
     public partial bool HasBlockedItems { get; set; }
 
     [ObservableProperty]
@@ -719,13 +740,18 @@ public sealed partial class LaunchOptionsViewModel : ObservableObject
                 firstHostInstallMessage = analysis.WarningMessage;
             }
 
+            Bitmap? shellIcon = i < MaxShellIconsPerLoad
+                ? _shellIconCache.TryGetOrExtract(analysis.NormalizedPath, isDir)
+                : null;
+
             Items.Add(new LaunchTargetItemViewModel(
                 hostPath: analysis.NormalizedPath,
                 isDirectory: isDir,
                 isHostInstalledWarning: analysis.RequiresHostInstallWarning,
                 hostInstalledWarningMessage: analysis.WarningMessage,
                 initialMode: initialDeliveryMode,
-                onDeliveryChanged: OnPerItemDeliveryChanged));
+                onDeliveryChanged: OnPerItemDeliveryChanged,
+                shellIcon: shellIcon));
         }
 
         FileCount = files;
@@ -1281,11 +1307,20 @@ public sealed partial class LaunchOptionsViewModel : ObservableObject
         OnPropertyChanged(nameof(SingleTargetDisplayName));
         OnPropertyChanged(nameof(SingleTargetIcon));
         OnPropertyChanged(nameof(HeaderIcon));
+        OnPropertyChanged(nameof(HeaderShellIcon));
+        OnPropertyChanged(nameof(HasHeaderShellIcon));
+        OnPropertyChanged(nameof(ShowHeaderFallbackNormalIcon));
+        OnPropertyChanged(nameof(ShowHeaderFallbackBlockedIcon));
         OnPropertyChanged(nameof(HeaderTitle));
         OnPropertyChanged(nameof(HeaderSubtitle));
         OnPropertyChanged(nameof(HeaderTooltip));
         OnPropertyChanged(nameof(SelectionSummaryText));
         OnPropertyChanged(nameof(CustomNetworkButtonLabel));
+    }
+
+    public void Dispose()
+    {
+        _shellIconCache.Dispose();
     }
 
     private TemplateOptionItem? FindTemplate(string? templateId)
