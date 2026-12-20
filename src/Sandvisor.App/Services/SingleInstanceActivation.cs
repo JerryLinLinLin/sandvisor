@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.IO.Pipes;
 using System.Security.Principal;
 using System.Text.Json;
+using Sandvisor.App.Tray;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
@@ -106,6 +107,11 @@ public sealed class SingleInstanceActivationServer : IDisposable
                 TokenImpersonationLevel.Identification);
 
             pipe.Connect(ForwardConnectTimeoutMs);
+            if (!TrayDaemonHost.IsPureTrayFlagOnly(args))
+            {
+                _ = ForegroundWindowHelper.TryAllowSetForegroundWindowForPipeServer(pipe.SafePipeHandle);
+            }
+
             var payload = new AppActivationMessage(args);
             IpcFraming.SendAsync(
                 pipe,

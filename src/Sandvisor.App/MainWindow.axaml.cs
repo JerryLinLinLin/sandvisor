@@ -15,6 +15,7 @@ using Sandvisor.App.Services;
 using Sandvisor.App.Tray;
 using Sandvisor.App.ViewModels;
 using Sandvisor.App.Views;
+using Sandvisor.Core.Interop;
 
 namespace Sandvisor.App;
 
@@ -263,11 +264,22 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        Activate();
+        BringToForeground();
         if (_initialized && !_cleanedUp)
         {
             _ = RefreshStateSafeAsync();
         }
+    }
+
+    public void BringToForeground()
+    {
+        nint hwnd = TryGetPlatformHandle()?.Handle ?? nint.Zero;
+        if (hwnd != nint.Zero)
+        {
+            _ = ForegroundWindowHelper.TryBringWindowToForeground(hwnd);
+        }
+
+        Activate();
     }
 
     internal bool TryAbortExitToTrayHost()
@@ -457,6 +469,11 @@ public sealed partial class MainWindow : Window
         bool isVisibleNow = IsWindowVisibleToUser();
         bool becameVisible = !_wasWindowVisibleToUser && isVisibleNow;
         _wasWindowVisibleToUser = isVisibleNow;
+
+        if (isVisibleNow && WindowState is WindowState.Normal or WindowState.Maximized)
+        {
+            _lastWindowStateBeforeHide = WindowState;
+        }
 
         UpdatePollingSchedule();
 

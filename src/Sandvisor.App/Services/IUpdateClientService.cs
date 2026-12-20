@@ -1,4 +1,5 @@
 using Sandvisor.App.Tray;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Updates;
 
@@ -132,6 +133,10 @@ internal sealed class TrayBridgeUpdateClientService : IUpdateClientService
         string? theme,
         CancellationToken cancellationToken = default)
     {
+        // Transfer the foreground UI window's activation right to TrayDaemonHost before it triggers
+        // UAC elevation and launches Sandvisor-Setup.exe --update.
+        _ = _bridgeClient.TryAllowSetForegroundWindowForServer();
+
         TrayBridgeResponse resp = await _bridgeClient.SendRequestAsync(
             new TrayBridgeRequest(
                 RequestId: Guid.NewGuid().ToString("N"),
@@ -145,14 +150,20 @@ internal sealed class TrayBridgeUpdateClientService : IUpdateClientService
             UpdateSnapshotAndNotify(resp.UpdateState);
         }
 
-        if (resp.UpdateApplyStatus.HasValue)
+        UpdateApplyLaunchResult result = resp.UpdateApplyStatus.HasValue
+            ? new UpdateApplyLaunchResult((UpdateApplyLaunchStatus)resp.UpdateApplyStatus.Value, resp.ErrorMessage)
+            : resp.Success
+                ? new UpdateApplyLaunchResult(UpdateApplyLaunchStatus.Launched)
+                : new UpdateApplyLaunchResult(UpdateApplyLaunchStatus.Failed, resp.ErrorMessage);
+
+        if (result.Status == UpdateApplyLaunchStatus.Launched)
         {
-            return new UpdateApplyLaunchResult((UpdateApplyLaunchStatus)resp.UpdateApplyStatus.Value, resp.ErrorMessage);
+            // UAC dismissal just returned foreground focus to this --ui window before shutdown begins;
+            // grant foreground activation so UpdateProgressWindow opens in front after MainWindow closes.
+            _ = ForegroundWindowHelper.TryAllowAnySetForegroundWindow();
         }
 
-        return resp.Success
-            ? new UpdateApplyLaunchResult(UpdateApplyLaunchStatus.Launched)
-            : new UpdateApplyLaunchResult(UpdateApplyLaunchStatus.Failed, resp.ErrorMessage);
+        return result;
     }
 
     public void ClearJustUpdatedFlag()

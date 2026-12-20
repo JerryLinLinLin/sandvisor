@@ -4,6 +4,7 @@ using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
@@ -368,6 +369,48 @@ public sealed class OsPrimitivesIntegrationTests
 
         await writeTask.ConfigureAwait(false);
         return received.ToArray();
+    }
+
+    [Fact]
+    public async Task ForegroundWindowHelperResolvesNamedPipeServerPidAndValidatesBoundaries()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        string pipeName = $"SandvisorForegroundPipe_{Guid.NewGuid():N}";
+
+        await using NamedPipeServerStream server = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+            pipeName,
+            new SecurityIdentifier(currentUserSid),
+            maxNumberOfServerInstances: 1);
+        Task waitTask = server.WaitForConnectionAsync(ct);
+
+        await using var client = new NamedPipeClientStream(
+            ".",
+            pipeName,
+            PipeDirection.InOut,
+            PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Identification);
+        await client.ConnectAsync(5000, ct);
+        await waitTask;
+
+        Assert.True(ForegroundWindowHelper.TryGetNamedPipeServerProcessId(client.SafePipeHandle, out int serverPid));
+        Assert.Equal(Environment.ProcessId, serverPid);
+
+        // Handoff against a live pipe handle must never throw (win32k may return true or false depending on session foreground state).
+        _ = ForegroundWindowHelper.TryAllowSetForegroundWindowForPipeServer(client.SafePipeHandle);
+
+        SafePipeHandle closedPipeHandle = client.SafePipeHandle;
+        await client.DisposeAsync();
+        Assert.False(ForegroundWindowHelper.TryGetNamedPipeServerProcessId(closedPipeHandle, out int closedPid));
+        Assert.Equal(0, closedPid);
+        Assert.False(ForegroundWindowHelper.TryAllowSetForegroundWindowForPipeServer(closedPipeHandle));
+
+        Assert.False(ForegroundWindowHelper.TryGetNamedPipeServerProcessId(null, out int nullPid));
+        Assert.Equal(0, nullPid);
+        Assert.False(ForegroundWindowHelper.TryAllowSetForegroundWindow(0, out int zeroPidError));
+        Assert.Equal(87, zeroPidError);
+        Assert.False(ForegroundWindowHelper.TryAllowSetForegroundWindow(-1));
+        Assert.False(ForegroundWindowHelper.TryBringWindowToForeground(nint.Zero));
     }
 
     private static async Task<bool> VerifyConnectionRejectedAsync(int tunnelPort, CancellationToken cancellationToken)

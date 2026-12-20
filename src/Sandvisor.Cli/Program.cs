@@ -846,6 +846,7 @@ internal static class Program
         }
 
         logger.Debug(CliLogCategory, $"Starting desktop app '{appPath}' with {startArgs.Length} argument(s).");
+        _ = ForegroundWindowHelper.TryAllowAnySetForegroundWindow();
         Process.Start(startInfo);
         return 0;
     }
@@ -1011,6 +1012,7 @@ internal static class Program
         try
         {
             await pipe.ConnectAsync(AppActivationConnectTimeoutMs, cts.Token).ConfigureAwait(false);
+            _ = ForegroundWindowHelper.TryAllowSetForegroundWindowForPipeServer(pipe.SafePipeHandle);
             await IpcFraming.SendAsync(
                 pipe,
                 new AppActivationMessage(arguments),

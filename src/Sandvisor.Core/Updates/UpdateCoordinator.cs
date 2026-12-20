@@ -1575,10 +1575,12 @@ public sealed class UpdateCoordinator : IDisposable
             WorkingDirectory = Path.GetDirectoryName(stagedInstallerPath) ?? Environment.SystemDirectory,
             UseShellExecute = true,
             Verb = "runas",
+            WindowStyle = ProcessWindowStyle.Normal,
         };
 
         try
         {
+            _ = ForegroundWindowHelper.TryAllowAnySetForegroundWindow();
             using Process? proc = Process.Start(startInfo);
             if (proc is null)
             {
@@ -1587,6 +1589,9 @@ public sealed class UpdateCoordinator : IDisposable
                     "Failed to launch the Sandvisor update installer.");
             }
 
+            // Re-arm foreground permission right after UAC elevation returns so Sandvisor-Setup.exe
+            // can focus UpdateProgressWindow once Avalonia native bootstrap finishes.
+            _ = ForegroundWindowHelper.TryAllowAnySetForegroundWindow();
             return new UpdateApplyLaunchResult(UpdateApplyLaunchStatus.Launched);
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorCancelled)

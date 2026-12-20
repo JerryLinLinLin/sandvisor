@@ -1055,7 +1055,7 @@ public static unsafe class LauncherHelper
         string? appPath = ResolveAppPath();
         if (!string.IsNullOrEmpty(appPath) && File.Exists(appPath))
         {
-            return LaunchExecutableBatch(appPath, appFlag, selectedPaths);
+            return LaunchExecutableBatch(appPath, appFlag, selectedPaths, hideConsoleWindow: false);
         }
 
         return LaunchCli(cliFallbackPrefix, selectedPaths);
@@ -1075,13 +1075,14 @@ public static unsafe class LauncherHelper
             return HResult.FileNotFound;
         }
 
-        return LaunchExecutableBatch(cliPath, commandPrefix, selectedPaths);
+        return LaunchExecutableBatch(cliPath, commandPrefix, selectedPaths, hideConsoleWindow: true);
     }
 
     private static int LaunchExecutableBatch(
         string executablePath,
         string flagPrefix,
-        IReadOnlyList<string> selectedPaths)
+        IReadOnlyList<string> selectedPaths,
+        bool hideConsoleWindow)
     {
         string? commandLine = BuildInvocationCommandLine(
             executablePath,
@@ -1098,7 +1099,7 @@ public static unsafe class LauncherHelper
         }
 
         string? workingDirectory = Path.GetDirectoryName(executablePath);
-        int hr = LaunchProcessSilent(executablePath, commandLine, workingDirectory);
+        int hr = LaunchProcess(executablePath, commandLine, workingDirectory, hideConsoleWindow);
         if (hr < 0)
         {
             TryDeleteFileBestEffort(tempPathsFile);
@@ -1334,7 +1335,11 @@ public static unsafe class LauncherHelper
         return builder.ToString();
     }
 
-    private static int LaunchProcessSilent(string applicationPath, string commandLine, string? workingDirectory)
+    private static int LaunchProcess(
+        string applicationPath,
+        string commandLine,
+        string? workingDirectory,
+        bool hideConsoleWindow)
     {
         // CreateProcessW may modify lpCommandLine in place; copy to a mutable null-terminated buffer.
         char[] mutableCommandLine = new char[commandLine.Length + 1];
@@ -1343,8 +1348,20 @@ public static unsafe class LauncherHelper
 
         Kernel32.STARTUPINFOW startupInfo = default;
         startupInfo.Size = (uint)sizeof(Kernel32.STARTUPINFOW);
+        if (!hideConsoleWindow)
+        {
+            startupInfo.Flags = Kernel32.STARTF_USESHOWWINDOW;
+            startupInfo.ShowWindow = Kernel32.SW_SHOWNORMAL;
+        }
 
+        uint creationFlags = hideConsoleWindow ? Kernel32.CREATE_NO_WINDOW : 0u;
         Kernel32.PROCESS_INFORMATION processInfo = default;
+
+        // Transfer Explorer's COM-granted foreground activation right across the surrogate/process
+        // boundary before starting the child. Calling AllowSetForegroundWindow(childPid) immediately
+        // after CreateProcessW fails with ERROR_INVALID_PARAMETER (87) before the new process initializes
+        // Win32 GUI state; Sandvisor.App narrows ASFW_ANY to the tray/UI PID via Named Pipe handoff.
+        _ = User32.AllowSetForegroundWindow(User32.ASFW_ANY);
 
         fixed (char* commandLinePtr = mutableCommandLine)
         {
@@ -1354,7 +1371,7 @@ public static unsafe class LauncherHelper
                 0,
                 0,
                 0,
-                Kernel32.CREATE_NO_WINDOW,
+                creationFlags,
                 0,
                 workingDirectory,
                 &startupInfo,
@@ -1483,6 +1500,8 @@ internal static unsafe partial class Kernel32
     internal const uint GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT = 0x00000002;
     internal const uint GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS = 0x00000004;
     internal const uint CREATE_NO_WINDOW = 0x08000000;
+    internal const uint STARTF_USESHOWWINDOW = 0x00000001;
+    internal const ushort SW_SHOWNORMAL = 1;
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -1530,4 +1549,14 @@ internal static unsafe partial class ShellNative
     [LibraryImport("ole32.dll", EntryPoint = "CoTaskMemFree")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial void CoTaskMemFree(nint pv);
+}
+
+internal static partial class User32
+{
+    internal const uint ASFW_ANY = 0xFFFFFFFFu;
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool AllowSetForegroundWindow(uint dwProcessId);
 }

@@ -619,6 +619,23 @@ internal sealed class TrayHostBridgeClient : IDisposable
 
     public bool IsConnected => !_disposed && Volatile.Read(ref _readLoopExited) == 0 && _pipe.IsConnected;
 
+    public bool TryAllowSetForegroundWindowForServer()
+    {
+        if (!IsConnected)
+        {
+            return false;
+        }
+
+        try
+        {
+            return ForegroundWindowHelper.TryAllowSetForegroundWindowForPipeServer(_pipe.SafePipeHandle);
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
     public bool TryConnect(bool startReceiving = true)
     {
         try

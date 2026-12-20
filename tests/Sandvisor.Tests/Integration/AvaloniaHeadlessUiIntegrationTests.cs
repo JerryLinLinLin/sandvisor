@@ -6561,6 +6561,59 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
     }
 
     [AvaloniaFact]
+    public async Task ChooseActivationForwardsOverPipeAndRestoresMinimizedMaximizedWindow()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sid = PipeSecurityHelper.GetCurrentUserSid();
+        string pipeName = $"SandvisorChooseFocusTest_{Guid.NewGuid():N}";
+
+        // Pure --tray invocations skip foreground transfer; interactive --choose / empty invocations do not.
+        Assert.True(TrayDaemonHost.IsPureTrayFlagOnly(["--tray"]));
+        Assert.False(TrayDaemonHost.IsPureTrayFlagOnly([]));
+        Assert.False(TrayDaemonHost.IsPureTrayFlagOnly(["--choose", @"C:\temp\sample.exe"]));
+
+        using var server = new SingleInstanceActivationServer(pipeName, new SecurityIdentifier(sid));
+        var receivedTcs = new TaskCompletionSource<IReadOnlyList<string>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.AttachHandler(args => receivedTcs.TrySetResult(args));
+
+        Assert.True(SingleInstanceActivationServer.TryForwardToExistingInstance(pipeName, ["--choose", @"C:\temp\sample.exe"]));
+        IReadOnlyList<string> forwarded = await receivedTcs.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+        Assert.Equal(["--choose", @"C:\temp\sample.exe"], forwarded);
+
+        // Minimizing a maximized MainWindow and restoring it preserves Maximized state and invokes BringToForeground cleanly.
+        var backend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.EnglishLanguageCode));
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, startupArgs: null, ownsViewModel: false, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await window.InitializeAsync();
+            PumpUi(window);
+
+            window.WindowState = WindowState.Maximized;
+            PumpUi(window);
+            window.WindowState = WindowState.Minimized;
+            PumpUi(window);
+
+            window.RestoreFromTray();
+            PumpUi(window);
+            Assert.True(window.IsVisible);
+            Assert.Equal(WindowState.Maximized, window.WindowState);
+
+            window.BringToForeground();
+            PumpUi(window);
+            Assert.True(window.IsVisible);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
     public async Task Round2InspectorNavigationSettingsAndCopyStepEndToEnd()
     {
         SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);

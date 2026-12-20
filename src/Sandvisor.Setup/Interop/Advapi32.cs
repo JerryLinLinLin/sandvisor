@@ -77,6 +77,7 @@ internal static partial class Advapi32
     public const uint CREATE_NO_WINDOW = 0x08000000;
     public const uint STARTF_USESHOWWINDOW = 0x00000001;
     public const ushort SW_HIDE = 0;
+    public const ushort SW_SHOWNORMAL = 1;
 
     public const int SecurityImpersonation = 2;
     public const int TokenPrimary = 1;

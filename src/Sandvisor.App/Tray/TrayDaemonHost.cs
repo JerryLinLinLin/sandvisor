@@ -10,6 +10,7 @@ using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
 using Sandvisor.App.ViewModels;
 using Sandvisor.Core.Diagnostics;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
@@ -75,6 +76,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
     private Process? _uiProcess;
     private bool _uiProcessClosing;
+    private bool _pendingUiForegroundActivation;
     private TrayUiWindowState? _savedWindowState;
     private PendingBackgroundBatch? _pendingBackgroundBatch;
     private SandvisorStateDocument? _lastKnownState;
@@ -1573,6 +1575,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
         }
 
         bool shouldPushNow = false;
+        int? existingUiPid = null;
         Process? processToSpawnCheck = null;
 
         lock (_uiProcessLock)
@@ -1601,11 +1604,16 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 if (_bridgeServer.IsUiConnected)
                 {
                     shouldPushNow = true;
+                    existingUiPid = TryGetProcessIdSafe(_uiProcess);
                 }
                 else
                 {
                     // UI process is still booting; queue activation to deliver as soon as bridge connects.
                     _pendingUiActivations.Enqueue((args, openSandboxId));
+                    if (!App.IsBackgroundContextMenuActivation(args))
+                    {
+                        _pendingUiForegroundActivation = true;
+                    }
                 }
             }
             else
@@ -1615,11 +1623,21 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 _uiProcess = null;
                 _uiProcessClosing = false;
                 processToSpawnCheck = SpawnUiProcessLocked(args, openSandboxId);
+                if (processToSpawnCheck is not null)
+                {
+                    _pendingUiForegroundActivation = true;
+                }
             }
         }
 
         if (shouldPushNow)
         {
+            if (existingUiPid is { } targetPid)
+            {
+                bool granted = ForegroundWindowHelper.TryAllowSetForegroundWindow(targetPid);
+                AppDiagnostics.Debug("TrayHost", $"Foreground handoff to existing --ui (pid={targetPid}): granted={granted}.");
+            }
+
             _ = _bridgeServer.TryPushEventAsync(
                 new TrayBridgeEvent(
                     Kind: TrayBridgeEvents.ActivateWindow,
@@ -1709,19 +1727,24 @@ internal sealed partial class TrayDaemonHost : IDisposable
     {
         lock (_uiProcessLock)
         {
-            if (_uiProcess is null)
-            {
-                return null;
-            }
+            return TryGetProcessIdSafe(_uiProcess);
+        }
+    }
 
-            try
-            {
-                return _uiProcess.HasExited ? null : _uiProcess.Id;
-            }
-            catch (InvalidOperationException)
-            {
-                return null;
-            }
+    private static int? TryGetProcessIdSafe(Process? process)
+    {
+        if (process is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return process.HasExited ? null : process.Id;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
         }
     }
 
@@ -1736,6 +1759,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 {
                     _uiProcess = null;
                     _uiProcessClosing = false;
+                    _pendingUiForegroundActivation = false;
                     if (_pendingUiActivations.Count > 0)
                     {
                         orphanedActivations = new List<(IReadOnlyList<string>, string?)>(_pendingUiActivations.Count);
@@ -1776,8 +1800,17 @@ internal sealed partial class TrayDaemonHost : IDisposable
         }
 
         List<(IReadOnlyList<string> Args, string? OpenSandboxId)>? pending = null;
+        bool shouldActivateForeground = false;
+        int? connectedUiPid;
         lock (_uiProcessLock)
         {
+            connectedUiPid = TryGetProcessIdSafe(_uiProcess);
+            if (_pendingUiForegroundActivation)
+            {
+                shouldActivateForeground = true;
+                _pendingUiForegroundActivation = false;
+            }
+
             if (_pendingUiActivations.Count > 0)
             {
                 pending = new List<(IReadOnlyList<string>, string?)>(_pendingUiActivations.Count);
@@ -1786,6 +1819,14 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     pending.Add(_pendingUiActivations.Dequeue());
                 }
             }
+        }
+
+        // By the time --ui connects to TrayHostBridgeServer, Avalonia's Win32 platform has initialized
+        // win32k GUI state for the child process so AllowSetForegroundWindow(uiPid) succeeds reliably.
+        if ((shouldActivateForeground || pending is not null) && connectedUiPid is { } uiPid)
+        {
+            bool granted = ForegroundWindowHelper.TryAllowSetForegroundWindow(uiPid);
+            AppDiagnostics.Debug("TrayHost", $"Foreground handoff to newly connected --ui (pid={uiPid}): granted={granted}.");
         }
 
         if (pending is not null)
@@ -1802,6 +1843,12 @@ internal sealed partial class TrayDaemonHost : IDisposable
                         _shutdownCts.Token).ConfigureAwait(false);
                 }
             });
+        }
+        else if (shouldActivateForeground)
+        {
+            _ = _bridgeServer.TryPushEventAsync(
+                new TrayBridgeEvent(Kind: TrayBridgeEvents.ActivateWindow),
+                _shutdownCts.Token);
         }
 
         // Always sync the latest update snapshot (including buffered JustUpdatedFromVersion) once UI connects.
@@ -2799,7 +2846,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
         }
     }
 
-    private static bool IsPureTrayFlagOnly(IReadOnlyList<string> args)
+    internal static bool IsPureTrayFlagOnly(IReadOnlyList<string> args)
     {
         if (args.Count == 0)
         {

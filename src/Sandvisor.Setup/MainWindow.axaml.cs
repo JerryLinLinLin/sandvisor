@@ -3,6 +3,7 @@ using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
+using Sandvisor.Core.Interop;
 using Sandvisor.Setup.ViewModels;
 
 namespace Sandvisor.Setup;
@@ -128,6 +129,18 @@ public sealed partial class MainWindow : Window
 
     private async void OnWindowOpened(object? sender, EventArgs e)
     {
+        BringToForeground();
         await _viewModel.OnWindowOpenedAsync().ConfigureAwait(true);
+    }
+
+    private void BringToForeground()
+    {
+        nint hwnd = TryGetPlatformHandle()?.Handle ?? nint.Zero;
+        if (hwnd != nint.Zero)
+        {
+            _ = ForegroundWindowHelper.TryBringWindowToForeground(hwnd);
+        }
+
+        Activate();
     }
 }
