@@ -26,10 +26,10 @@
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-context-menu-dark.png">
-        <img src="docs/images/feature-context-menu-light.png" alt="Windows 11 文件资源管理器多选右键 Sandvisor 菜单、逐项启动选项弹窗与静默启动进度通知">
+        <img src="docs/images/feature-context-menu-light.png" alt="Windows 11 文件资源管理器多选右键 Sandvisor 菜单、逐项启动选项弹窗与后台启动进度通知">
       </picture>
-      <p><strong>右键多选与多方式静默运行</strong></p>
-      <p>在 Windows 11 文件资源管理器中单选或多选文件与文件夹，即可通过右键菜单直接送入沙盒运行。可按需选择自动清理或保留数据，或在启动选项中逐项指定隔离复制、只读共享或二次确认读写共享。一键启动会在后台静默执行，通过 Windows 11 原生进度通知实时展示进度并支持随时取消。</p>
+      <p><strong>右键多选与多种运行方式</strong></p>
+      <p>在 Windows 11 文件资源管理器中单选或多选文件与文件夹，即可通过右键菜单直接送入沙盒运行。可按需选择自动清理或保留数据，或在启动选项中逐项指定隔离复制、只读共享或二次确认读写共享。一键启动会在后台直接运行，通过 Windows 11 原生进度通知实时展示进度并支持随时取消。</p>
     </td>
     <td width="50%" valign="top">
       <picture>

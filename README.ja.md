@@ -26,10 +26,10 @@
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-context-menu-dark.png">
-        <img src="docs/images/feature-context-menu-light.png" alt="Windows 11 エクスプローラーの複数選択 Sandvisor 右クリックメニュー、項目別の起動オプション画面、サイレント起動の進捗通知">
+        <img src="docs/images/feature-context-menu-light.png" alt="Windows 11 エクスプローラーの複数選択 Sandvisor 右クリックメニュー、項目別の起動オプション画面、バックグラウンド起動の進捗通知">
       </picture>
-      <p><strong>右クリック複数選択と多様な方式でのサイレント起動</strong></p>
-      <p>Windows 11 エクスプローラーで単一または複数のファイルやフォルダーを右クリックし、Sandvisor で直接実行できます。自動消去とデータ保持を選べるほか、起動オプション画面で項目ごとに分離コピー、読み取り専用共有、確認付きの読み書き共有を指定可能です。ワンクリック起動はバックグラウンドで静かに進行し、キャンセル可能な Windows 11 進捗通知で状況を確認できます。</p>
+      <p><strong>右クリック複数選択と選べる起動方式</strong></p>
+      <p>Windows 11 エクスプローラーで単一または複数のファイルやフォルダーを右クリックし、Sandvisor で直接実行できます。自動消去とデータ保持を選べるほか、起動オプション画面で項目ごとに分離コピー、読み取り専用共有、確認付きの読み書き共有を指定可能です。ワンクリック起動はバックグラウンドでそのまま進行し、キャンセル可能な Windows 11 進捗通知で状況を確認できます。</p>
     </td>
     <td width="50%" valign="top">
       <picture>
