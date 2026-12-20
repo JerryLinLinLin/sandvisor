@@ -166,7 +166,8 @@ public sealed record GuestTelemetryBatch(
     IReadOnlyList<TelemetryRegistryEvent> Registry,
     IReadOnlyList<TelemetryNetworkEvent> Network,
     IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
-    string? AgentInstanceId = null);
+    string? AgentInstanceId = null,
+    long? ProcessRevision = null);
 
 public sealed record ExtractArtifactsRequest(
     string SandboxId,

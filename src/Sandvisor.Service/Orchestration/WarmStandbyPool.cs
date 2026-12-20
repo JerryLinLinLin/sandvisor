@@ -42,7 +42,11 @@ public sealed class ActiveVmHandle
         string? gpuDriverCacheHash = null,
         string? gpuDriverDiffVhdxPath = null,
         IReadOnlyList<HostGpuDeviceInfo>? targetHostGpus = null,
-        byte[]? guestSessionKey = null)
+        byte[]? guestSessionKey = null,
+        string? guestAgentInstanceId = null,
+        bool guestAgentUpToDate = false,
+        bool clipboardPolicyCleared = false,
+        string? guestUserProfilePath = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(computeSystemId);
         ArgumentNullException.ThrowIfNull(systemHandle);
@@ -78,6 +82,10 @@ public sealed class ActiveVmHandle
         GpuDriverDiffVhdxPath = gpuDriverDiffVhdxPath;
         TargetHostGpus = targetHostGpus is { Count: > 0 } ? [.. targetHostGpus] : [];
         GuestSessionKey = guestSessionKey;
+        GuestAgentInstanceId = string.IsNullOrWhiteSpace(guestAgentInstanceId) ? null : guestAgentInstanceId.Trim();
+        GuestAgentUpToDate = guestAgentUpToDate;
+        ClipboardPolicyCleared = clipboardPolicyCleared;
+        GuestUserProfilePath = string.IsNullOrWhiteSpace(guestUserProfilePath) ? null : guestUserProfilePath.Trim();
     }
 
     public string ComputeSystemId { get; }
@@ -129,11 +137,51 @@ public sealed class ActiveVmHandle
     public IReadOnlyList<HostGpuDeviceInfo> TargetHostGpus { get; }
 
     public byte[]? GuestSessionKey { get; }
+
+    public string? GuestAgentInstanceId { get; }
+
+    public bool GuestAgentUpToDate { get; }
+
+    public bool ClipboardPolicyCleared { get; }
+
+    public string? GuestUserProfilePath { get; }
 }
 
 public sealed partial class WarmStandbyPool : IAsyncDisposable
 {
-    private sealed class StandbyEntry
+    internal sealed record ReplenishBootContext(
+        SoftwareTemplateRecord Template,
+        BaseImageRecord BaseImage,
+        NetworkIsolationMode NetworkMode,
+        GpuMode GpuMode,
+        int ProcessorCount,
+        int MemoryLimitMb,
+        long Generation);
+
+    internal readonly struct StandbyReservation
+    {
+        internal StandbyReservation(
+            StandbyEntry? readyEntry,
+            InFlightReplenish? adoptedReplenish,
+            AdoptionRequest? adoptionRequest)
+        {
+            ReadyEntry = readyEntry;
+            AdoptedReplenish = adoptedReplenish;
+            AdoptionRequest = adoptionRequest;
+        }
+
+        internal StandbyEntry? ReadyEntry { get; }
+
+        internal InFlightReplenish? AdoptedReplenish { get; }
+
+        internal AdoptionRequest? AdoptionRequest { get; }
+
+        internal bool HasReservation => ReadyEntry is not null || AdoptionRequest is not null;
+    }
+
+    internal readonly record struct AdoptedVmHandoff(ActiveVmHandle Handle, bool IsPaused);
+
+    internal sealed class StandbyEntry
     {
         public StandbyEntry(ActiveVmHandle handle, CancellationTokenSource monitorCts)
         {
@@ -148,6 +196,115 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         public Task? MonitorTask { get; set; }
     }
 
+    internal sealed class AdoptionRequest
+    {
+        public AdoptionRequest(
+            string templateId,
+            NetworkIsolationMode networkMode,
+            GpuMode gpuMode,
+            int? processorCount,
+            int? memoryLimitMb,
+            string? expectedGpuDriverCacheHash)
+        {
+            TemplateId = templateId;
+            NetworkMode = networkMode;
+            GpuMode = gpuMode;
+            ProcessorCount = processorCount;
+            MemoryLimitMb = memoryLimitMb;
+            ExpectedGpuDriverCacheHash = expectedGpuDriverCacheHash;
+            Completion = new TaskCompletionSource<AdoptedVmHandoff?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        public string TemplateId { get; }
+
+        public NetworkIsolationMode NetworkMode { get; }
+
+        public GpuMode GpuMode { get; }
+
+        public int? ProcessorCount { get; }
+
+        public int? MemoryLimitMb { get; }
+
+        public string? ExpectedGpuDriverCacheHash { get; }
+
+        public TaskCompletionSource<AdoptedVmHandoff?> Completion { get; }
+    }
+
+    internal sealed class InFlightReplenish
+    {
+        private static readonly object s_closedAdopter = new();
+
+        private object? _adopter;
+
+        public InFlightReplenish(
+            long generation,
+            string templateId,
+            string templateVhdxPath,
+            NetworkIsolationMode networkMode,
+            GpuMode gpuMode,
+            string? gpuDriverCacheHash,
+            int processorCount,
+            int memoryLimitMb,
+            CancellationTokenSource cts)
+        {
+            Generation = generation;
+            TemplateId = templateId;
+            TemplateVhdxPath = templateVhdxPath;
+            NetworkMode = networkMode;
+            GpuMode = gpuMode;
+            GpuDriverCacheHash = gpuDriverCacheHash;
+            ProcessorCount = processorCount;
+            MemoryLimitMb = memoryLimitMb;
+            Cts = cts;
+        }
+
+        public long Generation { get; }
+
+        public string TemplateId { get; }
+
+        public string TemplateVhdxPath { get; }
+
+        public NetworkIsolationMode NetworkMode { get; }
+
+        public GpuMode GpuMode { get; }
+
+        public string? GpuDriverCacheHash { get; }
+
+        public int ProcessorCount { get; }
+
+        public int MemoryLimitMb { get; }
+
+        public CancellationTokenSource Cts { get; }
+
+        public Task? Task { get; set; }
+
+        public bool HasAdopter => Volatile.Read(ref _adopter) is AdoptionRequest;
+
+        public bool TryAttachAdopter(AdoptionRequest request) =>
+            Interlocked.CompareExchange(ref _adopter, request, null) is null;
+
+        public bool TryDetachAdopter(AdoptionRequest request) =>
+            ReferenceEquals(Interlocked.CompareExchange(ref _adopter, null, request), request);
+
+        public AdoptionRequest? PeekAdopter() => Volatile.Read(ref _adopter) as AdoptionRequest;
+
+        public AdoptionRequest? CloseAndTakeAdopter() =>
+            Interlocked.Exchange(ref _adopter, s_closedAdopter) as AdoptionRequest;
+    }
+
+    private sealed class ForegroundColdBootLease(WarmStandbyPool pool) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+            {
+                pool.EndForegroundColdBoot();
+            }
+        }
+    }
+
     private const int StandbyMemoryLimitMb = 4096;
     private const int StandbyMaxProcessors = 4;
     private const int MaxStatusErrorLength = 240;
@@ -158,6 +315,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private static readonly TimeSpan s_guestReadyTimeout = TimeSpan.FromSeconds(90);
     private static readonly TimeSpan s_liveMemoryQueryTtl = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan s_shutdownTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_defaultPostClaimCooldown = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_defaultGpuDriverHashCacheTtl = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan[] s_defaultRetryBackoffDelays =
     [
         TimeSpan.FromSeconds(5),
@@ -174,29 +333,28 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private readonly ILogger<WarmStandbyPool> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Lock _retryLock = new();
+    private readonly Lock _gpuHashCacheLock = new();
     private readonly CancellationTokenSource _poolCts = new();
     private Func<bool> _isHostEnvironmentReady;
     private ActivityLogStore? _activityLog;
 
     private StandbyEntry? _standby;
-    private CancellationTokenSource? _replenishCts;
+    private InFlightReplenish? _inFlightReplenish;
     private CancellationTokenSource? _retryCts;
-    private Task? _replenishTask;
-    private string? _replenishingTemplateId;
-    private string? _replenishingTemplateVhdxPath;
-    private NetworkIsolationMode? _replenishingNetworkMode;
-    private GpuMode? _replenishingGpuMode;
-    private string? _replenishingGpuDriverCacheHash;
-    private int? _replenishingProcessorCount;
-    private int? _replenishingMemoryLimitMb;
+    private CancellationTokenSource? _deferredReconcileCts;
     private volatile bool _lastKnownEnabled;
     private long _replenishGeneration;
     private int _isPreparing;
+    private int _activeForegroundColdBoots;
+    private long _postClaimCooldownUntilTimestamp;
     private int _consecutiveFailures;
     private string? _lastError;
     private string? _lastFailedTemplateId;
     private int _estimatedMemoryMb;
     private long _lastMemoryQueryTimestamp;
+    private GpuMode _cachedGpuHashMode;
+    private string? _cachedGpuDriverHash;
+    private long _cachedGpuHashTimestamp;
     private int _disposed;
 
     public WarmStandbyPool(
@@ -227,6 +385,26 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
     internal TimeSpan[] RetryBackoffDelays { get; set; } = s_defaultRetryBackoffDelays;
 
+    internal TimeSpan PostClaimCooldown { get; set; } = s_defaultPostClaimCooldown;
+
+    internal TimeSpan GpuDriverHashCacheTtl { get; set; } = s_defaultGpuDriverHashCacheTtl;
+
+    internal Func<ReplenishBootContext, CancellationToken, Task<ActiveVmHandle>>? CustomReplenishBootAsync { get; set; }
+
+    internal Func<ActiveVmHandle, CancellationToken, Task>? CustomPauseVmAsync { get; set; }
+
+    internal Func<ActiveVmHandle, CancellationToken, Task>? CustomResumeVmAsync { get; set; }
+
+    internal Func<ActiveVmHandle, Task>? CustomTeardownVmAsync { get; set; }
+
+    internal Func<GpuMode, string?>? CustomGpuDriverHashResolver { get; set; }
+
+    public IDisposable BeginForegroundColdBoot()
+    {
+        Interlocked.Increment(ref _activeForegroundColdBoots);
+        return new ForegroundColdBootLease(this);
+    }
+
     public void AttachActivityLog(ActivityLogStore activityLog)
     {
         _activityLog = activityLog;
@@ -249,7 +427,9 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             && IsHostEnvironmentReady()
             && _lastKnownEnabled
             && Volatile.Read(ref _standby) is null
-            && Volatile.Read(ref _isPreparing) == 0;
+            && Volatile.Read(ref _isPreparing) == 0
+            && Volatile.Read(ref _activeForegroundColdBoots) == 0
+            && !IsPostClaimCooldownActive(out _);
     }
 
     public Task StartAsync(CancellationToken cancellationToken = default)
@@ -276,6 +456,20 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
+        // Pre-warm the GPU DriverStore closure hash cache BEFORE acquiring _gate so
+        // concurrent TryClaimStandbyAsync / InvalidateTemplateAsync callers never stall on disk walks.
+        GpuMode? preComputedGpuMode = null;
+        string? preComputedGpuHash = null;
+        if (IsHostEnvironmentReady())
+        {
+            SandvisorStateDocument preState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            if (preState.Settings.EnableWarmStandby && preState.Settings.DefaultGpuMode != GpuMode.Disabled)
+            {
+                preComputedGpuMode = preState.Settings.DefaultGpuMode;
+                preComputedGpuHash = GetCachedDesiredGpuDriverHash(preState.Settings.DefaultGpuMode);
+            }
+        }
+
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -287,6 +481,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             CancelPendingRetry();
             if (!IsHostEnvironmentReady())
             {
+                ClearPostClaimCooldown();
+                CancelPendingDeferredReconcile();
                 await CancelReplenishUnlockedAsync().ConfigureAwait(false);
                 await TeardownCurrentStandbyUnlockedAsync().ConfigureAwait(false);
                 Volatile.Write(ref _lastError, null);
@@ -305,12 +501,18 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             (SoftwareTemplateRecord? template, BaseImageRecord? baseImage) = ResolveDefaultStandbyTarget(state);
             NetworkIsolationMode desiredNetwork = state.Settings.DefaultNetworkMode;
             GpuMode desiredGpuMode = state.Settings.DefaultGpuMode;
-            string? desiredGpuDriverCacheHash = ComputeDesiredGpuDriverHash(desiredGpuMode);
+            string? desiredGpuDriverCacheHash = !state.Settings.EnableWarmStandby || desiredGpuMode == GpuMode.Disabled
+                ? null
+                : preComputedGpuMode == desiredGpuMode
+                    ? preComputedGpuHash
+                    : GetCachedDesiredGpuDriverHash(desiredGpuMode);
             int desiredProcessorCount = Math.Clamp(state.Settings.DefaultProcessorCount, 1, Environment.ProcessorCount);
             int desiredMemoryLimitMb = Math.Clamp(state.Settings.DefaultMemoryLimitMb, 1024, 65536);
 
             if (!state.Settings.EnableWarmStandby || template is null || baseImage is null)
             {
+                ClearPostClaimCooldown();
+                CancelPendingDeferredReconcile();
                 await CancelReplenishUnlockedAsync().ConfigureAwait(false);
                 await TeardownCurrentStandbyUnlockedAsync().ConfigureAwait(false);
                 Volatile.Write(ref _lastError, null);
@@ -321,24 +523,24 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             }
 
             // Cancel any in-flight replenish whose template, disk path, network, GPU, driver hash, CPU, or memory config became stale mid-boot.
-            if (_replenishTask is not null && !_replenishTask.IsCompleted)
+            if (_inFlightReplenish is { Task: { IsCompleted: false } } inFlight)
             {
                 bool replenishMatchesTarget = string.Equals(
-                        _replenishingTemplateId,
+                        inFlight.TemplateId,
                         template.Id,
                         StringComparison.OrdinalIgnoreCase)
                     && string.Equals(
-                        _replenishingTemplateVhdxPath,
+                        inFlight.TemplateVhdxPath,
                         template.VhdxPath,
                         StringComparison.OrdinalIgnoreCase)
-                    && _replenishingNetworkMode == desiredNetwork
-                    && _replenishingGpuMode == desiredGpuMode
+                    && inFlight.NetworkMode == desiredNetwork
+                    && inFlight.GpuMode == desiredGpuMode
                     && string.Equals(
-                        _replenishingGpuDriverCacheHash,
+                        inFlight.GpuDriverCacheHash,
                         desiredGpuDriverCacheHash,
                         StringComparison.OrdinalIgnoreCase)
-                    && _replenishingProcessorCount == desiredProcessorCount
-                    && _replenishingMemoryLimitMb == desiredMemoryLimitMb;
+                    && inFlight.ProcessorCount == desiredProcessorCount
+                    && inFlight.MemoryLimitMb == desiredMemoryLimitMb;
 
                 if (!replenishMatchesTarget)
                 {
@@ -384,11 +586,11 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
             // If the prior replenish already finished teardown and cleared _isPreparing, await its
             // final state-machine transition so this reconcile never skips scheduling due to a micro-race.
-            if (_replenishTask is not null && !_replenishTask.IsCompleted && Volatile.Read(ref _isPreparing) == 0)
+            if (_inFlightReplenish is { Task: { IsCompleted: false } finishingTask } && Volatile.Read(ref _isPreparing) == 0)
             {
                 try
                 {
-                    await _replenishTask.ConfigureAwait(false);
+                    await finishingTask.ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -396,8 +598,19 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 }
             }
 
-            if (_replenishTask is null || _replenishTask.IsCompleted)
+            if (_inFlightReplenish is not { Task: { IsCompleted: false } })
             {
+                if (Volatile.Read(ref _activeForegroundColdBoots) > 0)
+                {
+                    return;
+                }
+
+                if (IsPostClaimCooldownActive(out TimeSpan remainingCooldown))
+                {
+                    ScheduleDeferredReconcile(remainingCooldown);
+                    return;
+                }
+
                 ScheduleReplenishUnlocked(
                     template,
                     baseImage,
@@ -427,9 +640,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 return;
             }
 
-            bool matchesReplenishing = _replenishTask is not null
-                && !_replenishTask.IsCompleted
-                && string.Equals(_replenishingTemplateId, templateId, StringComparison.OrdinalIgnoreCase);
+            bool matchesReplenishing = _inFlightReplenish is { Task: { IsCompleted: false } } inFlight
+                && string.Equals(inFlight.TemplateId, templateId, StringComparison.OrdinalIgnoreCase);
             bool matchesStandby = _standby is not null
                 && string.Equals(_standby.Handle.TemplateId, templateId, StringComparison.OrdinalIgnoreCase);
             bool matchesLastFailed = string.Equals(
@@ -484,37 +696,63 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         int? memoryLimitMb = null,
         CancellationToken cancellationToken = default)
     {
+        StandbyReservation reservation = await TryReserveStandbyAsync(
+            templateId,
+            networkMode,
+            gpuMode,
+            processorCount,
+            memoryLimitMb,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!reservation.HasReservation)
+        {
+            return null;
+        }
+
+        return await CompleteReservationAsync(reservation, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<StandbyReservation> TryReserveStandbyAsync(
+        string templateId,
+        NetworkIsolationMode networkMode,
+        GpuMode gpuMode = GpuMode.Disabled,
+        int? processorCount = null,
+        int? memoryLimitMb = null,
+        CancellationToken cancellationToken = default)
+    {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(templateId);
 
         if (!IsHostEnvironmentReady())
         {
-            return null;
+            return default;
         }
 
-        string? expectedGpuDriverCacheHash = ComputeDesiredGpuDriverHash(gpuMode);
-        StandbyEntry? claimedEntry = null;
-        bool triggerReplenish = false;
+        // Only resolve GPU DriverStore hash when GPU is requested AND a standby or in-flight replenish exists.
+        string? expectedGpuDriverCacheHash = gpuMode != GpuMode.Disabled
+            && (Volatile.Read(ref _standby) is not null || Volatile.Read(ref _isPreparing) != 0)
+            ? GetCachedDesiredGpuDriverHash(gpuMode)
+            : null;
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (Volatile.Read(ref _disposed) != 0)
             {
-                return null;
+                return default;
             }
 
-            if (_standby is null)
-            {
-                triggerReplenish = _lastKnownEnabled && (_replenishTask is null || _replenishTask.IsCompleted);
-                if (triggerReplenish)
-                {
-                    CancelPendingRetry();
-                }
-            }
-            else
+            if (_standby is not null)
             {
                 ActiveVmHandle candidate = _standby.Handle;
+                if (gpuMode != GpuMode.Disabled
+                    && expectedGpuDriverCacheHash is null
+                    && candidate.GpuMode == gpuMode
+                    && string.Equals(candidate.TemplateId, templateId, StringComparison.OrdinalIgnoreCase))
+                {
+                    expectedGpuDriverCacheHash = GetCachedDesiredGpuDriverHash(gpuMode);
+                }
+
                 bool isCompatible = IsStandbyConfigurationMatch(
                         candidate,
                         templateId,
@@ -528,94 +766,265 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
                 if (isCompatible)
                 {
-                    claimedEntry = _standby;
+                    StandbyEntry claimedEntry = _standby;
                     _standby = null;
                     Volatile.Write(ref _estimatedMemoryMb, 0);
                     Volatile.Write(ref _lastMemoryQueryTimestamp, 0);
                     CancelPendingRetry();
-                    triggerReplenish = true;
+                    ArmPostClaimCooldown();
+                    return new StandbyReservation(claimedEntry, adoptedReplenish: null, adoptionRequest: null);
                 }
-                else
+
+                LogStandbyClaimMismatch(
+                    _logger,
+                    candidate.ComputeSystemId,
+                    candidate.TemplateId,
+                    templateId,
+                    candidate.NetworkMode,
+                    networkMode,
+                    candidate.GpuMode,
+                    gpuMode);
+                return default;
+            }
+
+            // Standby is still pre-booting: adopt the in-flight VM when configuration matches and no other
+            // foreground launch has already claimed it, eliminating duplicate competing Windows cold boots.
+            if (_inFlightReplenish is { Task: { IsCompleted: false } } inFlight
+                && Volatile.Read(ref _isPreparing) != 0)
+            {
+                if (gpuMode != GpuMode.Disabled
+                    && expectedGpuDriverCacheHash is null
+                    && inFlight.GpuMode == gpuMode
+                    && string.Equals(inFlight.TemplateId, templateId, StringComparison.OrdinalIgnoreCase))
                 {
-                    LogStandbyClaimMismatch(
-                        _logger,
-                        candidate.ComputeSystemId,
-                        candidate.TemplateId,
+                    expectedGpuDriverCacheHash = GetCachedDesiredGpuDriverHash(gpuMode);
+                }
+
+                if (IsInFlightConfigurationMatch(
+                    inFlight,
+                    templateId,
+                    networkMode,
+                    gpuMode,
+                    processorCount,
+                    memoryLimitMb,
+                    expectedGpuDriverCacheHash))
+                {
+                    var adoptionRequest = new AdoptionRequest(
                         templateId,
-                        candidate.NetworkMode,
                         networkMode,
-                        candidate.GpuMode,
-                        gpuMode);
+                        gpuMode,
+                        processorCount,
+                        memoryLimitMb,
+                        expectedGpuDriverCacheHash);
+                    if (inFlight.TryAttachAdopter(adoptionRequest))
+                    {
+                        CancelPendingRetry();
+                        return new StandbyReservation(readyEntry: null, inFlight, adoptionRequest);
+                    }
                 }
             }
+
+            // Do NOT spawn a competing background replenish on a claim miss — the caller is about to
+            // cold-boot in the foreground and will replenish once its cold-boot lease completes.
+            return default;
         }
         finally
         {
             _gate.Release();
         }
+    }
 
-        if (claimedEntry is null)
+    internal async Task<ActiveVmHandle?> CompleteReservationAsync(
+        StandbyReservation reservation,
+        CancellationToken cancellationToken = default)
+    {
+        if (reservation.ReadyEntry is { } claimedEntry)
         {
-            if (triggerReplenish)
+            try
             {
-                ScheduleBackgroundReconcile();
-            }
+                await DetachMonitorAsync(claimedEntry).ConfigureAwait(false);
 
-            return null;
+                bool resumed = await TryResumeOrTeardownClaimedHandleAsync(
+                    claimedEntry.Handle,
+                    cancellationToken).ConfigureAwait(false);
+                if (!resumed)
+                {
+                    return null;
+                }
+
+                RecordStandbyClaimedTelemetry(claimedEntry.Handle, adoptedInFlight: false);
+                return claimedEntry.Handle;
+            }
+            finally
+            {
+                ScheduleDeferredReconcileForPostClaim();
+            }
         }
 
-        await DetachMonitorAsync(claimedEntry).ConfigureAwait(false);
+        if (reservation.AdoptionRequest is { } request && reservation.AdoptedReplenish is { } inFlight)
+        {
+            AdoptedVmHandoff? handoff;
+            try
+            {
+                handoff = await request.Completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Detach without canceling the in-flight replenish so the almost-ready VM still parks in _standby.
+                if (!inFlight.TryDetachAdopter(request))
+                {
+                    // Replenish already closed/claimed the adopter slot right as the caller canceled: never leak the VM.
+                    AdoptedVmHandoff? orphaned = await request.Completion.Task.ConfigureAwait(false);
+                    if (orphaned is { Handle: { } orphanedHandle })
+                    {
+                        await TeardownClaimedHandleAsync(orphanedHandle).ConfigureAwait(false);
+                        ScheduleDeferredReconcileForPostClaim();
+                    }
+                }
 
+                throw;
+            }
+
+            if (!handoff.HasValue)
+            {
+                return null;
+            }
+
+            try
+            {
+                ActiveVmHandle adoptedHandle = handoff.Value.Handle;
+                if (handoff.Value.IsPaused)
+                {
+                    bool resumed = await TryResumeOrTeardownClaimedHandleAsync(
+                        adoptedHandle,
+                        cancellationToken).ConfigureAwait(false);
+                    if (!resumed)
+                    {
+                        return null;
+                    }
+                }
+
+                RecordStandbyClaimedTelemetry(adoptedHandle, adoptedInFlight: true);
+                return adoptedHandle;
+            }
+            finally
+            {
+                ScheduleDeferredReconcileForPostClaim();
+            }
+        }
+
+        return null;
+    }
+
+    internal async Task TeardownClaimedHandleAsync(ActiveVmHandle handle)
+    {
+        ArgumentNullException.ThrowIfNull(handle);
+
+        if (CustomTeardownVmAsync is { } customTeardown)
+        {
+            await customTeardown(handle).ConfigureAwait(false);
+            return;
+        }
+
+        await TeardownVmResourcesAsync(
+            handle.SystemHandle,
+            handle.ComputeSystemId,
+            handle.NetworkEndpoint,
+            handle.EphemeralVhdxPath,
+            handle.VmgsPath,
+            handle.GpuDriverDiffVhdxPath).ConfigureAwait(false);
+    }
+
+    private async Task<bool> TryResumeOrTeardownClaimedHandleAsync(
+        ActiveVmHandle handle,
+        CancellationToken cancellationToken)
+    {
         try
         {
-            await _hcsComputeManager
-                .ResumeVmAsync(claimedEntry.Handle.SystemHandle, cancellationToken)
-                .ConfigureAwait(false);
+            if (CustomResumeVmAsync is { } customResume)
+            {
+                await customResume(handle, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await _hcsComputeManager
+                    .ResumeVmAsync(handle.SystemHandle, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            return true;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            LogStandbyResumeFailed(_logger, claimedEntry.Handle.ComputeSystemId, ex);
-            await TeardownVmResourcesAsync(
-                claimedEntry.Handle.SystemHandle,
-                claimedEntry.Handle.ComputeSystemId,
-                claimedEntry.Handle.NetworkEndpoint,
-                claimedEntry.Handle.EphemeralVhdxPath,
-                claimedEntry.Handle.VmgsPath,
-                claimedEntry.Handle.GpuDriverDiffVhdxPath).ConfigureAwait(false);
-
-            if (triggerReplenish)
-            {
-                ScheduleBackgroundReconcile();
-            }
+            LogStandbyResumeFailed(_logger, handle.ComputeSystemId, ex);
+            await TeardownClaimedHandleAsync(handle).ConfigureAwait(false);
 
             if (ex is OperationCanceledException && cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
 
-            return null;
+            return false;
         }
+    }
 
-        LogStandbyClaimed(_logger, claimedEntry.Handle.ComputeSystemId, claimedEntry.Handle.TemplateId);
+    private void RecordStandbyClaimedTelemetry(ActiveVmHandle handle, bool adoptedInFlight)
+    {
+        LogStandbyClaimed(_logger, handle.ComputeSystemId, handle.TemplateId);
         _activityLog?.Record(
             ActivityCategory.Standby,
             ActivitySeverity.Info,
-            SandvisorLocalizer.Format("Activity.StandbyClaimed", claimedEntry.Handle.TemplateName),
+            SandvisorLocalizer.Format("Activity.StandbyClaimed", handle.TemplateName),
             SandvisorLocalizer.Get("Activity.StandbyClaimedDetail"),
-            claimedEntry.Handle.TemplateId,
+            handle.TemplateId,
             titleKey: "Activity.StandbyClaimed",
-            titleArgs: [claimedEntry.Handle.TemplateName],
+            titleArgs: [handle.TemplateName],
             detailKey: "Activity.StandbyClaimedDetail",
             diagnosticTrace: string.Create(
                 CultureInfo.InvariantCulture,
-                $"vmId={claimedEntry.Handle.ComputeSystemId}\nruntimeVmId={claimedEntry.Handle.RuntimeVmId:D}\ntemplateId={claimedEntry.Handle.TemplateId}\nnetwork={claimedEntry.Handle.NetworkMode}\nvpnPrewarmed={claimedEntry.Handle.VpnTunnelPrewarmed}\ngpu={claimedEntry.Handle.GpuMode}\nhasGpuPv={claimedEntry.Handle.HasGpuPv}\ncpu={claimedEntry.Handle.ProcessorCount}\nmemoryLimitMb={claimedEntry.Handle.MemoryLimitMb}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(claimedEntry.Handle.EphemeralVhdxPath)}"));
+                $"vmId={handle.ComputeSystemId}\nruntimeVmId={handle.RuntimeVmId:D}\ntemplateId={handle.TemplateId}\nnetwork={handle.NetworkMode}\nvpnPrewarmed={handle.VpnTunnelPrewarmed}\ngpu={handle.GpuMode}\nhasGpuPv={handle.HasGpuPv}\ncpu={handle.ProcessorCount}\nmemoryLimitMb={handle.MemoryLimitMb}\nadoptedInFlight={adoptedInFlight}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(handle.EphemeralVhdxPath)}"));
+    }
 
-        if (triggerReplenish)
+    private static bool IsInFlightConfigurationMatch(
+        InFlightReplenish inFlight,
+        string templateId,
+        NetworkIsolationMode networkMode,
+        GpuMode gpuMode,
+        int? processorCount,
+        int? memoryLimitMb,
+        string? expectedGpuDriverCacheHash)
+    {
+        bool networkCompatible = inFlight.NetworkMode == networkMode
+            || (inFlight.NetworkMode == NetworkIsolationMode.AirGapped
+                && networkMode == NetworkIsolationMode.VpnTunnel);
+
+        if (!string.Equals(inFlight.TemplateId, templateId, StringComparison.OrdinalIgnoreCase)
+            || !networkCompatible
+            || inFlight.GpuMode != gpuMode)
         {
-            ScheduleBackgroundReconcile();
+            return false;
         }
 
-        return claimedEntry.Handle;
+        if (gpuMode != GpuMode.Disabled
+            && !string.Equals(
+                inFlight.GpuDriverCacheHash,
+                expectedGpuDriverCacheHash,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (processorCount.HasValue && inFlight.ProcessorCount != processorCount.Value)
+        {
+            return false;
+        }
+
+        if (memoryLimitMb.HasValue && inFlight.MemoryLimitMb != memoryLimitMb.Value)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     internal static bool IsStandbyConfigurationMatch(
@@ -666,6 +1075,44 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
 
         return true;
+    }
+
+    private string? GetCachedDesiredGpuDriverHash(GpuMode gpuMode)
+    {
+        if (gpuMode == GpuMode.Disabled)
+        {
+            return null;
+        }
+
+        TimeSpan ttl = GpuDriverHashCacheTtl;
+        if (ttl > TimeSpan.Zero)
+        {
+            lock (_gpuHashCacheLock)
+            {
+                if (_cachedGpuHashTimestamp != 0
+                    && _cachedGpuHashMode == gpuMode
+                    && Stopwatch.GetElapsedTime(_cachedGpuHashTimestamp) < ttl)
+                {
+                    return _cachedGpuDriverHash;
+                }
+            }
+        }
+
+        string? computed = CustomGpuDriverHashResolver is { } customResolver
+            ? customResolver(gpuMode)
+            : ComputeDesiredGpuDriverHash(gpuMode);
+
+        if (ttl > TimeSpan.Zero)
+        {
+            lock (_gpuHashCacheLock)
+            {
+                _cachedGpuHashMode = gpuMode;
+                _cachedGpuDriverHash = computed;
+                _cachedGpuHashTimestamp = Stopwatch.GetTimestamp();
+            }
+        }
+
+        return computed;
     }
 
     private static string? ComputeDesiredGpuDriverHash(GpuMode gpuMode)
@@ -791,12 +1238,14 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
 
         CancelPendingRetry();
+        CancelPendingDeferredReconcile();
         await _poolCts.CancelAsync().ConfigureAwait(false);
 
         await _gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
             CancelPendingRetry();
+            CancelPendingDeferredReconcile();
             await CancelReplenishUnlockedAsync().ConfigureAwait(false);
             await TeardownCurrentStandbyUnlockedAsync().ConfigureAwait(false);
         }
@@ -807,6 +1256,178 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
         _poolCts.Dispose();
         _gate.Dispose();
+    }
+
+    private void EndForegroundColdBoot()
+    {
+        int remaining = Interlocked.Decrement(ref _activeForegroundColdBoots);
+        if (remaining < 0)
+        {
+            Interlocked.Exchange(ref _activeForegroundColdBoots, 0);
+            remaining = 0;
+        }
+
+        if (remaining == 0
+            && Volatile.Read(ref _disposed) == 0
+            && !_poolCts.IsCancellationRequested
+            && _lastKnownEnabled
+            && Volatile.Read(ref _standby) is null
+            && Volatile.Read(ref _isPreparing) == 0)
+        {
+            TimeSpan delay = IsPostClaimCooldownActive(out TimeSpan cooldownRemaining)
+                ? cooldownRemaining
+                : TimeSpan.Zero;
+            ScheduleDeferredReconcile(delay);
+        }
+    }
+
+    private void ArmPostClaimCooldown()
+    {
+        TimeSpan cooldown = PostClaimCooldown;
+        if (cooldown <= TimeSpan.Zero)
+        {
+            Volatile.Write(ref _postClaimCooldownUntilTimestamp, 0);
+            return;
+        }
+
+        long deltaTicks = (long)Math.Ceiling(cooldown.TotalSeconds * Stopwatch.Frequency);
+        long untilTs = Stopwatch.GetTimestamp() + Math.Max(1L, deltaTicks);
+        Volatile.Write(ref _postClaimCooldownUntilTimestamp, untilTs);
+    }
+
+    private void ClearPostClaimCooldown()
+    {
+        Volatile.Write(ref _postClaimCooldownUntilTimestamp, 0);
+    }
+
+    private bool IsPostClaimCooldownActive(out TimeSpan remaining)
+    {
+        long untilTs = Volatile.Read(ref _postClaimCooldownUntilTimestamp);
+        if (untilTs == 0)
+        {
+            remaining = TimeSpan.Zero;
+            return false;
+        }
+
+        long nowTs = Stopwatch.GetTimestamp();
+        if (nowTs >= untilTs)
+        {
+            remaining = TimeSpan.Zero;
+            return false;
+        }
+
+        remaining = Stopwatch.GetElapsedTime(nowTs, untilTs);
+        return remaining > TimeSpan.Zero;
+    }
+
+    private void ScheduleDeferredReconcileForPostClaim()
+    {
+        if (Volatile.Read(ref _disposed) != 0
+            || _poolCts.IsCancellationRequested
+            || !_lastKnownEnabled)
+        {
+            return;
+        }
+
+        TimeSpan delay = IsPostClaimCooldownActive(out TimeSpan remaining)
+            ? remaining
+            : TimeSpan.Zero;
+        ScheduleDeferredReconcile(delay);
+    }
+
+    private void ScheduleDeferredReconcile(TimeSpan delay)
+    {
+        if (Volatile.Read(ref _disposed) != 0
+            || _poolCts.IsCancellationRequested
+            || !_lastKnownEnabled)
+        {
+            return;
+        }
+
+        if (delay <= TimeSpan.Zero)
+        {
+            ScheduleBackgroundReconcile();
+            return;
+        }
+
+        CancellationTokenSource? previousCts = null;
+        CancellationToken deferredToken;
+
+        lock (_retryLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || _poolCts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            previousCts = _deferredReconcileCts;
+            var nextCts = CancellationTokenSource.CreateLinkedTokenSource(_poolCts.Token);
+            _deferredReconcileCts = nextCts;
+            deferredToken = nextCts.Token;
+        }
+
+        DisposeCancellationSourceBestEffort(previousCts);
+
+        _ = Task.Run(
+            async () =>
+            {
+                try
+                {
+                    await Task.Delay(delay, deferredToken).ConfigureAwait(false);
+                    if (Volatile.Read(ref _disposed) != 0 || deferredToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    await ReconcileAsync(_poolCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected when superseded by a newer reconcile, disable, or pool disposal.
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Pool disposed concurrently.
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    LogReplenishFailed(_logger, ex);
+                }
+            },
+            CancellationToken.None);
+    }
+
+    private void CancelPendingDeferredReconcile()
+    {
+        CancellationTokenSource? deferredCts;
+        lock (_retryLock)
+        {
+            deferredCts = _deferredReconcileCts;
+            _deferredReconcileCts = null;
+        }
+
+        DisposeCancellationSourceBestEffort(deferredCts);
+    }
+
+    private static void DisposeCancellationSourceBestEffort(CancellationTokenSource? cts)
+    {
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed concurrently.
+        }
+        finally
+        {
+            cts.Dispose();
+        }
     }
 
     private void ScheduleBackgroundReconcile()
@@ -848,27 +1469,36 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         int processorCount,
         int memoryLimitMb)
     {
-        _replenishCts?.Dispose();
-        _replenishCts = CancellationTokenSource.CreateLinkedTokenSource(_poolCts.Token);
-        _replenishingTemplateId = template.Id;
-        _replenishingTemplateVhdxPath = template.VhdxPath;
-        _replenishingNetworkMode = networkMode;
-        _replenishingGpuMode = gpuMode;
-        _replenishingGpuDriverCacheHash = gpuDriverCacheHash;
-        _replenishingProcessorCount = processorCount;
-        _replenishingMemoryLimitMb = memoryLimitMb;
+        var replenishCts = CancellationTokenSource.CreateLinkedTokenSource(_poolCts.Token);
         long generation = Interlocked.Increment(ref _replenishGeneration);
+        var inFlight = new InFlightReplenish(
+            generation,
+            template.Id,
+            template.VhdxPath,
+            networkMode,
+            gpuMode,
+            gpuDriverCacheHash,
+            processorCount,
+            memoryLimitMb,
+            replenishCts);
+        _inFlightReplenish = inFlight;
         Volatile.Write(ref _isPreparing, 1);
         Volatile.Write(ref _lastError, null);
         Volatile.Write(ref _lastFailedTemplateId, null);
-        CancellationToken replenishToken = _replenishCts.Token;
+        CancellationToken replenishToken = replenishCts.Token;
 
-        _replenishTask = Task.Run(
-            () => ReplenishCoreAsync(template, baseImage, networkMode, gpuMode, processorCount, memoryLimitMb, generation, replenishToken),
+        inFlight.Task = Task.Run(
+            () => ReplenishCoreAsync(inFlight, template, baseImage, networkMode, gpuMode, processorCount, memoryLimitMb, generation, replenishToken),
             CancellationToken.None);
     }
 
+    private bool ShouldYieldToForegroundColdBoot(InFlightReplenish inFlight)
+    {
+        return Volatile.Read(ref _activeForegroundColdBoots) > 0 && !inFlight.HasAdopter;
+    }
+
     private async Task ReplenishCoreAsync(
+        InFlightReplenish inFlight,
         SoftwareTemplateRecord template,
         BaseImageRecord baseImage,
         NetworkIsolationMode networkMode,
@@ -891,7 +1521,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         SafeHcsSystemHandle? systemHandle = null;
         Guid runtimeVmId = Guid.Empty;
         string? gpuDriverDiffVhdxPath = null;
+        ActiveVmHandle? preparedHandle = null;
         bool committedToPool = false;
+        bool yieldedToForeground = false;
+        bool ownsCtsDisposal = false;
         Exception? replenishFailure = null;
         long standbyOpId = 0;
         string networkKey = ActivityLogStore.GetNetworkKey(networkMode);
@@ -900,6 +1533,12 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (ShouldYieldToForegroundColdBoot(inFlight))
+            {
+                yieldedToForeground = true;
+                return;
+            }
+
             LogStandbyBootStarting(_logger, computeSystemId, template.Id, networkMode, gpuMode);
             standbyOpId = _activityLog?.StartOperation(
                 ActivityCategory.Standby,
@@ -914,301 +1553,405 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     CultureInfo.InvariantCulture,
                     $"vmId={computeSystemId}\ntemplateId={template.Id}\nmode=WarmStandby\nnetwork={networkMode}\ngpu={gpuMode}\ncpu={processorCount}\nmemoryMb={memoryLimitMb}")) ?? 0;
 
-            _configStore.EnsureDirectoryStructure();
-            string seedDirectory = Path.Combine(_configStore.CacheDirectory, SeedDirectoryName);
-            Directory.CreateDirectory(seedDirectory);
-
-            _vhdxManager.CreateDifferencingVhdx(ephemeralVhdxPath, template.VhdxPath);
-            TryGrantParentChainAccess(template.VhdxPath);
-
-            var networkConfig = new NetworkProfileConfig(networkMode);
-            if (networkMode is not (NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel))
-            {
-                endpoint = await _hcnNetworkManager
-                    .CreateEndpointAsync($"standby-{vmGuid.ToString("N")[..8]}", networkConfig, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            // Attach a lightweight read-only seed share on Plan 9 port 50001 so HCS initializes
-            // the Plan 9 device at boot and accepts runtime AddPlan9ShareRuntimeAsync upon claim.
-            var seedShare = new HcsPlan9Share(
-                Name: SeedShareName,
-                AccessName: SeedShareAccessName,
-                Path: seedDirectory,
-                Port: SandvisorConstants.Plan9Port,
-                Flags: (int)(HcsPlan9ShareFlags.ReadOnly | HcsPlan9ShareFlags.AllowSubPaths));
-
-            IReadOnlyList<HostGpuDeviceInfo>? hostGpus = gpuMode != GpuMode.Disabled
-                ? GpuDiscovery.EnumeratePartitionableGpus()
-                : null;
-            var requestedGpu = new GpuSettings(gpuMode);
-            (GpuSettings effectiveGpu, IReadOnlyList<HostGpuDeviceInfo>? effectiveHostGpus, bool gpuRequested) =
-                SandboxRuntimeCoordinator.ResolveEffectiveGpuSettings(requestedGpu, hostGpus);
-
-            GpuDriverCacheArtifact? gpuDriverCache = null;
-            if (gpuRequested && effectiveHostGpus is { Count: > 0 })
-            {
-                try
-                {
-                    gpuDriverCache = await _gpuDriverCacheManager
-                        .EnsureDriverCacheVhdxAsync(effectiveHostGpus, cancellationToken)
-                        .ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
-                {
-                    LogStandbyDriverStorePrepFailed(_logger, computeSystemId, "cache-build", ex.Message);
-                    throw;
-                }
-            }
-
-            bool hasGpuDriversReady = gpuDriverCache is not null;
-            if (gpuDriverCache is not null)
-            {
-                gpuDriverDiffVhdxPath = _gpuDriverCacheManager.CreateSessionAttachmentVhdx(
-                    gpuDriverCache.VhdxPath,
-                    _configStore.EphemeralDirectory,
-                    vmGuid);
-                TryGrantParentChainAccess(gpuDriverCache.VhdxPath);
-            }
-
-            if (gpuMode != GpuMode.Disabled && !hasGpuDriversReady)
-            {
-                if (gpuRequested)
-                {
-                    throw new InvalidOperationException(
-                        $"Warm standby VM '{computeSystemId}' could not build GPU driver cache for host GPU.");
-                }
-
-                effectiveGpu = new GpuSettings(GpuMode.Disabled);
-                effectiveHostGpus = null;
-                LogStandbyGpuDegraded(_logger, computeSystemId, gpuMode);
-            }
-
-            SandboxProfile standbyProfile = BuildStandbyProfile(
-                template.Id,
-                ephemeralVhdxPath,
-                networkConfig,
-                processorCount,
-                memoryLimitMb,
-                effectiveGpu.Mode) with
-            {
-                Gpu = effectiveGpu,
-            };
-
-            // Option C: Attach a per-VM read-only differencing VHDX (backed by cache\gpu-drivers-<hash>.vhdx)
-            // on SCSI LUN 1 at boot and run PrepareGpuDrivers before PauseVmAsync, while deferring
-            // UpdateGpuRuntimeAsync until claim so the paused standby VM holds 0 VRAM and 0 host vGPU partitions.
-            systemHandle = await _hcsComputeManager.CreateAndStartVmAsync(
-                computeSystemId: computeSystemId,
-                profile: standbyProfile,
-                vhdxPath: ephemeralVhdxPath,
-                vmgsPath: vmgsPath,
-                guestOwnerSid: null,
-                endpointId: endpoint?.EndpointId,
-                plan9Shares: [seedShare],
-                gpuDriverCacheVhdxPath: gpuDriverDiffVhdxPath,
-                restoreSaveStatePath: null,
-                templateSystemId: null,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
-
-            HcsSystemProperties properties = await _hcsComputeManager
-                .QueryPropertiesAsync(systemHandle, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
-
-            runtimeVmId = properties.RuntimeId != Guid.Empty ? properties.RuntimeId : vmGuid;
-            byte[]? standbySessionKey = null;
-
-            using var exitMonitorCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            Task<string?> vmExitTask = _hcsComputeManager.WaitForExitAsync(
-                systemHandle,
-                computeSystemId: null,
-                cancellationToken: exitMonitorCts.Token);
-
-            bool guestReady;
-            try
-            {
-                guestReady = await _guestControlClient
-                    .WaitForGuestAgentReadyAsync(runtimeVmId, s_guestReadyTimeout, vmExitTask, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            finally
-            {
-                await exitMonitorCts.CancelAsync().ConfigureAwait(false);
-                try
-                {
-                    _ = await vmExitTask.ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    // Expected when canceling the exit monitor after GuestAgent readiness completes.
-                }
-                catch (HcsOperationException)
-                {
-                    // Standby VM may have already exited.
-                }
-            }
-
-            if (!guestReady)
-            {
-                throw new InvalidOperationException(
-                    $"Warm standby VM '{computeSystemId}' failed to reach SandvisorGuestAgent readiness before exit or timeout.");
-            }
-
-            // Silently bring older template GuestAgents up to the expected version in the background before pausing standby.
-            GuestAgentUpgradeResult upgradeResult = await _guestControlClient
-                .TryEnsureGuestAgentUpToDateAsync(
-                    runtimeVmId,
-                    template,
-                    baseImage,
-                    _activityLog,
-                    template.Id,
-                    _logger,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            bool guestAgentUpToDate = upgradeResult.UpToDate;
-            if (!guestAgentUpToDate)
-            {
-                GuestAgentIdentity fallbackIdentity = await _guestControlClient
-                    .PingIdentityAsync(runtimeVmId, cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (!fallbackIdentity.Ready)
-                {
-                    throw new InvalidOperationException(
-                        $"Warm standby VM '{computeSystemId}' lost SandvisorGuestAgent responsiveness after upgrade attempt.");
-                }
-
-                guestAgentUpToDate = await _guestControlClient
-                    .IsIdentityUpToDateAsync(fallbackIdentity, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            // Bootstrap a per-boot 256-bit K_vm while the standby VM is still pre-userland so
-            // subsequent Control/VPN/RDP HvSocket channels authenticate mutually with zero launch latency.
-            standbySessionKey = await _guestControlClient
-                .TryBootstrapSessionKeyAsync(runtimeVmId, cancellationToken)
-                .ConfigureAwait(false);
-
-            // Prepare native kernel NTFS HostDriverStore + CopyToVm files before pausing standby.
-            // Actual GPU-PV attachment (UpdateGpuRuntimeAsync) runs after ResumeVmAsync upon claim.
-            if (hasGpuDriversReady && gpuDriverCache is not null)
-            {
-                if (!guestAgentUpToDate)
-                {
-                    LogStandbyDriverStorePrepFailed(
-                        _logger,
-                        computeSystemId,
-                        gpuDriverCache.Hash,
-                        "GuestAgent did not upgrade to a version supporting PrepareGpuDrivers.");
-                    throw new InvalidOperationException(
-                        $"Warm standby VM '{computeSystemId}' cannot prepare GPU drivers because GuestAgent is outdated.");
-                }
-
-                GuestControlResponse prepResp = await _guestControlClient
-                    .PrepareGpuDriversAsync(runtimeVmId, gpuDriverCache.Hash, cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (!prepResp.Success)
-                {
-                    string reason = prepResp.ErrorMessage ?? "Unknown GuestAgent error.";
-                    LogStandbyDriverStorePrepFailed(_logger, computeSystemId, gpuDriverCache.Hash, reason);
-                    throw new InvalidOperationException(
-                        $"Warm standby VM '{computeSystemId}' failed PrepareGpuDrivers: {reason}");
-                }
-            }
-
-            // Configure GuestAgent telemetry and debug logging state before pausing standby (best-effort, non-fatal).
-            SandvisorGlobalSettings currentSettings = await _configStore
-                .GetSettingsAsync(cancellationToken)
-                .ConfigureAwait(false);
-            _ = await _guestControlClient.ConfigureTelemetryAsync(
-                runtimeVmId,
-                telemetryEnabled: currentSettings.EnableBehaviorMonitoring,
-                trackInteractiveShellChildren: false,
-                watchLaunchPaths: null,
-                debugLoggingEnabled: DiagnosticLogPaths.IsDebugLogLevel(currentSettings.LogLevel),
-                cancellationToken: cancellationToken).ConfigureAwait(false);
-
-            // Pre-warm guest Wintun adapter, routes, and DNS for VpnTunnel standby VMs before pausing.
-            // No HostVpnTunnelBridge is started during standby, keeping the guest 100% kill-switched
-            // while eliminating Wintun driver/netsh startup latency on claim.
+            bool hasGpuDriversReady = false;
             bool vpnTunnelPrewarmed = false;
-            if (networkMode == NetworkIsolationMode.VpnTunnel)
+            int initialMemoryMb = 0;
+            HcsSystemProperties? properties = null;
+
+            if (CustomReplenishBootAsync is { } customBoot)
             {
-                try
+                if (ShouldYieldToForegroundColdBoot(inFlight))
                 {
-                    await _guestControlClient
-                        .EnsureVpnRuntimeDeployedAsync(runtimeVmId, template, baseImage, cancellationToken)
-                        .ConfigureAwait(false);
+                    yieldedToForeground = true;
+                    return;
+                }
 
-                    vpnTunnelPrewarmed = await _guestControlClient
-                        .ConfigureVpnTunnelAsync(
-                            runtimeVmId,
-                            enabled: true,
-                            SandvisorConstants.GuestVpnMtu,
-                            template,
-                            baseImage,
-                            cancellationToken)
-                        .ConfigureAwait(false);
+                preparedHandle = await customBoot(
+                    new ReplenishBootContext(
+                        template,
+                        baseImage,
+                        networkMode,
+                        gpuMode,
+                        processorCount,
+                        memoryLimitMb,
+                        generation),
+                    cancellationToken).ConfigureAwait(false);
+                computeSystemId = preparedHandle.ComputeSystemId;
+                runtimeVmId = preparedHandle.RuntimeVmId;
+                systemHandle = preparedHandle.SystemHandle;
+                endpoint = preparedHandle.NetworkEndpoint;
+                ephemeralVhdxPath = preparedHandle.EphemeralVhdxPath;
+                vmgsPath = preparedHandle.VmgsPath;
+                gpuDriverDiffVhdxPath = preparedHandle.GpuDriverDiffVhdxPath;
+                hasGpuDriversReady = preparedHandle.HasGpuPv;
+                vpnTunnelPrewarmed = preparedHandle.VpnTunnelPrewarmed;
+            }
+            else
+            {
+                _configStore.EnsureDirectoryStructure();
+                string seedDirectory = Path.Combine(_configStore.CacheDirectory, SeedDirectoryName);
+                Directory.CreateDirectory(seedDirectory);
 
-                    if (vpnTunnelPrewarmed)
+                _vhdxManager.CreateDifferencingVhdx(ephemeralVhdxPath, template.VhdxPath);
+                HostEnvironmentService.TryGrantParentVhdxAndAncestorsAccess(_vhdxManager, template.VhdxPath, _logger);
+
+                var networkConfig = new NetworkProfileConfig(networkMode);
+                if (networkMode is not (NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel))
+                {
+                    endpoint = await _hcnNetworkManager
+                        .CreateEndpointAsync($"standby-{vmGuid.ToString("N")[..8]}", networkConfig, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                // Attach a lightweight read-only seed share on Plan 9 port 50001 so HCS initializes
+                // the Plan 9 device at boot and accepts runtime AddPlan9ShareRuntimeAsync upon claim.
+                var seedShare = new HcsPlan9Share(
+                    Name: SeedShareName,
+                    AccessName: SeedShareAccessName,
+                    Path: seedDirectory,
+                    Port: SandvisorConstants.Plan9Port,
+                    Flags: (int)(HcsPlan9ShareFlags.ReadOnly | HcsPlan9ShareFlags.AllowSubPaths));
+
+                IReadOnlyList<HostGpuDeviceInfo>? hostGpus = gpuMode != GpuMode.Disabled
+                    ? GpuDiscovery.EnumeratePartitionableGpus()
+                    : null;
+                var requestedGpu = new GpuSettings(gpuMode);
+                (GpuSettings effectiveGpu, IReadOnlyList<HostGpuDeviceInfo>? effectiveHostGpus, bool gpuRequested) =
+                    SandboxRuntimeCoordinator.ResolveEffectiveGpuSettings(requestedGpu, hostGpus);
+
+                GpuDriverCacheArtifact? gpuDriverCache = null;
+                if (gpuRequested && effectiveHostGpus is { Count: > 0 })
+                {
+                    try
                     {
-                        LogStandbyVpnPrewarmed(_logger, computeSystemId, template.Id);
+                        gpuDriverCache = await _gpuDriverCacheManager
+                            .EnsureDriverCacheVhdxAsync(effectiveHostGpus, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        LogStandbyDriverStorePrepFailed(_logger, computeSystemId, "cache-build", ex.Message);
+                        throw;
                     }
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+
+                hasGpuDriversReady = gpuDriverCache is not null;
+                if (gpuDriverCache is not null)
                 {
-                    throw;
+                    gpuDriverDiffVhdxPath = _gpuDriverCacheManager.CreateSessionAttachmentVhdx(
+                        gpuDriverCache.VhdxPath,
+                        _configStore.EphemeralDirectory,
+                        vmGuid);
+                    HostEnvironmentService.TryGrantParentVhdxAndAncestorsAccess(_vhdxManager, gpuDriverCache.VhdxPath, _logger);
                 }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
+
+                if (gpuMode != GpuMode.Disabled && !hasGpuDriversReady)
                 {
-                    LogStandbyVpnPrewarmFailed(_logger, computeSystemId, template.Id, ex);
-                    vpnTunnelPrewarmed = false;
+                    if (gpuRequested)
+                    {
+                        throw new InvalidOperationException(
+                            $"Warm standby VM '{computeSystemId}' could not build GPU driver cache for host GPU.");
+                    }
+
+                    effectiveGpu = new GpuSettings(GpuMode.Disabled);
+                    effectiveHostGpus = null;
+                    LogStandbyGpuDegraded(_logger, computeSystemId, gpuMode);
+                }
+
+                if (ShouldYieldToForegroundColdBoot(inFlight))
+                {
+                    yieldedToForeground = true;
+                    return;
+                }
+
+                SandboxProfile standbyProfile = BuildStandbyProfile(
+                    template.Id,
+                    ephemeralVhdxPath,
+                    networkConfig,
+                    processorCount,
+                    memoryLimitMb,
+                    effectiveGpu.Mode) with
+                {
+                    Gpu = effectiveGpu,
+                };
+
+                // Option C: Attach a per-VM read-only differencing VHDX (backed by cache\gpu-drivers-<hash>.vhdx)
+                // on SCSI LUN 1 at boot and run PrepareGpuDrivers before PauseVmAsync, while deferring
+                // UpdateGpuRuntimeAsync until claim so the paused standby VM holds 0 VRAM and 0 host vGPU partitions.
+                systemHandle = await _hcsComputeManager.CreateAndStartVmAsync(
+                    computeSystemId: computeSystemId,
+                    profile: standbyProfile,
+                    vhdxPath: ephemeralVhdxPath,
+                    vmgsPath: vmgsPath,
+                    guestOwnerSid: null,
+                    endpointId: endpoint?.EndpointId,
+                    plan9Shares: [seedShare],
+                    gpuDriverCacheVhdxPath: gpuDriverDiffVhdxPath,
+                    restoreSaveStatePath: null,
+                    templateSystemId: null,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                properties = await _hcsComputeManager
+                    .QueryPropertiesAsync(systemHandle, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+
+                runtimeVmId = properties.RuntimeId != Guid.Empty ? properties.RuntimeId : vmGuid;
+                byte[]? standbySessionKey = null;
+
+                using var exitMonitorCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                Task<string?> vmExitTask = _hcsComputeManager.WaitForExitAsync(
+                    systemHandle,
+                    computeSystemId: null,
+                    cancellationToken: exitMonitorCts.Token);
+
+                bool guestReady;
+                try
+                {
+                    guestReady = await _guestControlClient
+                        .WaitForGuestAgentReadyAsync(runtimeVmId, s_guestReadyTimeout, vmExitTask, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    await exitMonitorCts.CancelAsync().ConfigureAwait(false);
+                    try
+                    {
+                        _ = await vmExitTask.ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Expected when canceling the exit monitor after GuestAgent readiness completes.
+                    }
+                    catch (HcsOperationException)
+                    {
+                        // Standby VM may have already exited.
+                    }
+                }
+
+                if (!guestReady)
+                {
+                    throw new InvalidOperationException(
+                        $"Warm standby VM '{computeSystemId}' failed to reach SandvisorGuestAgent readiness before exit or timeout.");
+                }
+
+                // Silently bring older template GuestAgents up to the expected version in the background before pausing standby.
+                GuestAgentUpgradeResult upgradeResult = await _guestControlClient
+                    .TryEnsureGuestAgentUpToDateAsync(
+                        runtimeVmId,
+                        template,
+                        baseImage,
+                        _activityLog,
+                        template.Id,
+                        _logger,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                string? guestAgentInstanceId = upgradeResult.AgentInstanceId;
+                string? guestUserProfilePath = upgradeResult.GuestUserProfilePath;
+                bool guestAgentUpToDate = upgradeResult.UpToDate;
+                if (!guestAgentUpToDate)
+                {
+                    GuestAgentIdentity fallbackIdentity = await _guestControlClient
+                        .PingIdentityAsync(runtimeVmId, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (!fallbackIdentity.Ready)
+                    {
+                        throw new InvalidOperationException(
+                            $"Warm standby VM '{computeSystemId}' lost SandvisorGuestAgent responsiveness after upgrade attempt.");
+                    }
+
+                    guestAgentInstanceId = fallbackIdentity.AgentInstanceId ?? guestAgentInstanceId;
+                    guestUserProfilePath = !string.IsNullOrWhiteSpace(fallbackIdentity.GuestUserProfilePath)
+                        ? fallbackIdentity.GuestUserProfilePath
+                        : guestUserProfilePath;
+                    guestAgentUpToDate = await _guestControlClient
+                        .IsIdentityUpToDateAsync(fallbackIdentity, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                // Bootstrap a per-boot 256-bit K_vm while the standby VM is still pre-userland so
+                // subsequent Control/VPN/RDP HvSocket channels authenticate mutually with zero launch latency.
+                standbySessionKey = await _guestControlClient
+                    .TryBootstrapSessionKeyAsync(runtimeVmId, cancellationToken)
+                    .ConfigureAwait(false);
+
+                // Prepare native kernel NTFS HostDriverStore + CopyToVm files before pausing standby.
+                // Actual GPU-PV attachment (UpdateGpuRuntimeAsync) runs after ResumeVmAsync upon claim.
+                if (hasGpuDriversReady && gpuDriverCache is not null)
+                {
+                    if (!guestAgentUpToDate)
+                    {
+                        LogStandbyDriverStorePrepFailed(
+                            _logger,
+                            computeSystemId,
+                            gpuDriverCache.Hash,
+                            "GuestAgent did not upgrade to a version supporting PrepareGpuDrivers.");
+                        throw new InvalidOperationException(
+                            $"Warm standby VM '{computeSystemId}' cannot prepare GPU drivers because GuestAgent is outdated.");
+                    }
+
+                    GuestControlResponse prepResp = await _guestControlClient
+                        .PrepareGpuDriversAsync(runtimeVmId, gpuDriverCache.Hash, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (!prepResp.Success)
+                    {
+                        string reason = prepResp.ErrorMessage ?? "Unknown GuestAgent error.";
+                        LogStandbyDriverStorePrepFailed(_logger, computeSystemId, gpuDriverCache.Hash, reason);
+                        throw new InvalidOperationException(
+                            $"Warm standby VM '{computeSystemId}' failed PrepareGpuDrivers: {reason}");
+                    }
+                }
+
+                // Configure GuestAgent telemetry and debug logging state before pausing standby (best-effort, non-fatal).
+                SandvisorGlobalSettings currentSettings = await _configStore
+                    .GetSettingsAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                _ = await _guestControlClient.ConfigureTelemetryAsync(
+                    runtimeVmId,
+                    telemetryEnabled: currentSettings.EnableBehaviorMonitoring,
+                    trackInteractiveShellChildren: false,
+                    watchLaunchPaths: null,
+                    debugLoggingEnabled: DiagnosticLogPaths.IsDebugLogLevel(currentSettings.LogLevel),
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                // Clear any template-baked SCClipLevel restriction while pre-booting in the background
+                // so claimed non-HostToGuestOnly ephemeral launches can skip this HvSocket RPC safely.
+                bool clipboardPolicyCleared = await _guestControlClient
+                    .ConfigureClipboardPolicyAsync(
+                        runtimeVmId,
+                        restrictGuestToHostClipboard: false,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                // Pre-warm guest Wintun adapter, routes, and DNS for VpnTunnel standby VMs before pausing.
+                // No HostVpnTunnelBridge is started during standby, keeping the guest 100% kill-switched
+                // while eliminating Wintun driver/netsh startup latency on claim.
+                if (networkMode == NetworkIsolationMode.VpnTunnel)
+                {
+                    try
+                    {
+                        await _guestControlClient
+                            .EnsureVpnRuntimeDeployedAsync(runtimeVmId, template, baseImage, cancellationToken)
+                            .ConfigureAwait(false);
+
+                        vpnTunnelPrewarmed = await _guestControlClient
+                            .ConfigureVpnTunnelAsync(
+                                runtimeVmId,
+                                enabled: true,
+                                SandvisorConstants.GuestVpnMtu,
+                                template,
+                                baseImage,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+
+                        if (vpnTunnelPrewarmed)
+                        {
+                            LogStandbyVpnPrewarmed(_logger, computeSystemId, template.Id);
+                        }
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        LogStandbyVpnPrewarmFailed(_logger, computeSystemId, template.Id, ex);
+                        vpnTunnelPrewarmed = false;
+                    }
+                }
+
+                preparedHandle = new ActiveVmHandle(
+                    computeSystemId: computeSystemId,
+                    runtimeVmId: runtimeVmId,
+                    systemHandle: systemHandle,
+                    templateId: template.Id,
+                    templateName: template.Name,
+                    baseImageId: baseImage.Id,
+                    guestUsername: BaseImageBuilder.ResolveGuestUsername(template, baseImage),
+                    protectedPasswordBase64: BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage),
+                    ephemeralVhdxPath: ephemeralVhdxPath,
+                    vmgsPath: vmgsPath,
+                    networkEndpoint: endpoint,
+                    networkMode: networkMode,
+                    seedPlan9Share: seedShare,
+                    bootedAtUtc: DateTimeOffset.UtcNow,
+                    guestAgentReady: true,
+                    templateVhdxPath: template.VhdxPath,
+                    gpuMode: gpuMode,
+                    hasGpuPv: hasGpuDriversReady,
+                    processorCount: standbyProfile.Resources.ProcessorCount,
+                    memoryLimitMb: standbyProfile.Resources.MemoryLimitMb,
+                    vpnTunnelPrewarmed: vpnTunnelPrewarmed,
+                    gpuDriverCacheHash: hasGpuDriversReady ? gpuDriverCache?.Hash : null,
+                    gpuDriverDiffVhdxPath: hasGpuDriversReady ? gpuDriverDiffVhdxPath : null,
+                    targetHostGpus: hasGpuDriversReady ? effectiveHostGpus : null,
+                    guestSessionKey: standbySessionKey,
+                    guestAgentInstanceId: guestAgentInstanceId,
+                    guestAgentUpToDate: guestAgentUpToDate,
+                    clipboardPolicyCleared: clipboardPolicyCleared,
+                    guestUserProfilePath: guestUserProfilePath);
+            }
+
+            // If a matching foreground launch adopted this in-flight boot, hand off directly
+            // BEFORE pausing so we avoid an unnecessary PauseVmAsync -> ResumeVmAsync round-trip.
+            if (inFlight.HasAdopter)
+            {
+                (bool handedOffDirect, bool claimedCtsOwnership) = await TryHandoffToAdopterAsync(
+                    inFlight,
+                    preparedHandle,
+                    isPaused: false,
+                    generation,
+                    vmGuid,
+                    cancellationToken).ConfigureAwait(false);
+                if (claimedCtsOwnership)
+                {
+                    ownsCtsDisposal = true;
+                }
+
+                if (handedOffDirect)
+                {
+                    committedToPool = true;
+                    CompleteStandbyOperationSuccess(
+                        standbyOpId,
+                        template,
+                        computeSystemId,
+                        runtimeVmId,
+                        networkMode,
+                        networkKey,
+                        localizedNetwork,
+                        vpnTunnelPrewarmed,
+                        gpuMode,
+                        hasGpuDriversReady,
+                        initialMemoryMb,
+                        ephemeralVhdxPath);
+                    return;
                 }
             }
 
             // Pause immediately once GuestAgent is ready so the idle standby VM consumes 0% CPU,
             // 0 network, and 0 background disk growth while waiting to be claimed.
-            await _hcsComputeManager
-                .PauseVmAsync(systemHandle, suspensionLevel: "Suspend", reason: null, cancellationToken)
-                .ConfigureAwait(false);
+            if (CustomPauseVmAsync is { } customPause)
+            {
+                await customPause(preparedHandle, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await _hcsComputeManager
+                    .PauseVmAsync(systemHandle!, suspensionLevel: "Suspend", reason: null, cancellationToken)
+                    .ConfigureAwait(false);
 
-            int? postPauseMemoryMb = await TryQueryLiveMemoryMbAsync(systemHandle, cancellationToken)
-                .ConfigureAwait(false);
-            int initialMemoryMb = postPauseMemoryMb ?? ExtractMemoryMb(properties.Memory);
+                int? postPauseMemoryMb = await TryQueryLiveMemoryMbAsync(systemHandle!, cancellationToken)
+                    .ConfigureAwait(false);
+                initialMemoryMb = postPauseMemoryMb ?? ExtractMemoryMb(properties?.Memory);
+            }
 
-            var activeHandle = new ActiveVmHandle(
-                computeSystemId: computeSystemId,
-                runtimeVmId: runtimeVmId,
-                systemHandle: systemHandle,
-                templateId: template.Id,
-                templateName: template.Name,
-                baseImageId: baseImage.Id,
-                guestUsername: BaseImageBuilder.ResolveGuestUsername(template, baseImage),
-                protectedPasswordBase64: BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage),
-                ephemeralVhdxPath: ephemeralVhdxPath,
-                vmgsPath: vmgsPath,
-                networkEndpoint: endpoint,
-                networkMode: networkMode,
-                seedPlan9Share: seedShare,
-                bootedAtUtc: DateTimeOffset.UtcNow,
-                guestAgentReady: true,
-                templateVhdxPath: template.VhdxPath,
-                gpuMode: gpuMode,
-                hasGpuPv: hasGpuDriversReady,
-                processorCount: standbyProfile.Resources.ProcessorCount,
-                memoryLimitMb: standbyProfile.Resources.MemoryLimitMb,
-                vpnTunnelPrewarmed: vpnTunnelPrewarmed,
-                gpuDriverCacheHash: hasGpuDriversReady ? gpuDriverCache?.Hash : null,
-                gpuDriverDiffVhdxPath: hasGpuDriversReady ? gpuDriverDiffVhdxPath : null,
-                targetHostGpus: hasGpuDriversReady ? effectiveHostGpus : null,
-                guestSessionKey: standbySessionKey);
-
+            bool handedOffAfterPause = false;
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
@@ -1221,48 +1964,75 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     return;
                 }
 
-                // Release the pre-warm client key atomically under _gate BEFORE exposing _standby,
-                // so a concurrent TryClaimStandbyAsync + RegisterVmSessionKey can never race with finally cleanup.
-                if (runtimeVmId != Guid.Empty)
+                // Release the pre-warm client key atomically under _gate BEFORE exposing _standby
+                // or handing off to an adopter, so RegisterVmSessionKey can never race with finally cleanup.
+                UnregisterPrewarmSessionKeys(runtimeVmId, vmGuid);
+
+                // Re-check adopter in case a matching foreground launch attached during PauseVmAsync.
+                (bool handedOff, bool claimedCtsOwnershipAfterPause) = TryHandoffToAdopterUnlocked(
+                    inFlight,
+                    preparedHandle,
+                    isPaused: true);
+                if (claimedCtsOwnershipAfterPause)
                 {
-                    _guestControlClient.UnregisterVmSessionKey(runtimeVmId);
+                    ownsCtsDisposal = true;
                 }
 
-                if (vmGuid != Guid.Empty && vmGuid != runtimeVmId)
+                if (handedOff)
                 {
-                    _guestControlClient.UnregisterVmSessionKey(vmGuid);
+                    committedToPool = true;
+                    handedOffAfterPause = true;
                 }
+                else
+                {
+                    // Close the in-flight adopter slot before parking in _standby so no late adopter can attach.
+                    inFlight.CloseAndTakeAdopter()?.Completion.TrySetResult(null);
 
-                var monitorCts = CancellationTokenSource.CreateLinkedTokenSource(_poolCts.Token);
-                var entry = new StandbyEntry(activeHandle, monitorCts);
-                _standby = entry;
-                Volatile.Write(ref _isPreparing, 0);
-                Volatile.Write(ref _lastError, null);
-                Volatile.Write(ref _lastFailedTemplateId, null);
-                Interlocked.Exchange(ref _consecutiveFailures, 0);
-                Volatile.Write(ref _estimatedMemoryMb, initialMemoryMb);
-                Volatile.Write(ref _lastMemoryQueryTimestamp, Stopwatch.GetTimestamp());
-                entry.MonitorTask = Task.Run(() => MonitorStandbyEntryAsync(entry), CancellationToken.None);
-                committedToPool = true;
+                    var monitorCts = CancellationTokenSource.CreateLinkedTokenSource(_poolCts.Token);
+                    var entry = new StandbyEntry(preparedHandle, monitorCts);
+                    _standby = entry;
+                    if (ReferenceEquals(Interlocked.CompareExchange(ref _inFlightReplenish, null, inFlight), inFlight))
+                    {
+                        ownsCtsDisposal = true;
+                    }
+
+                    Volatile.Write(ref _isPreparing, 0);
+                    Volatile.Write(ref _lastError, null);
+                    Volatile.Write(ref _lastFailedTemplateId, null);
+                    Interlocked.Exchange(ref _consecutiveFailures, 0);
+                    Volatile.Write(ref _estimatedMemoryMb, initialMemoryMb);
+                    Volatile.Write(ref _lastMemoryQueryTimestamp, Stopwatch.GetTimestamp());
+                    if (CustomReplenishBootAsync is null)
+                    {
+                        entry.MonitorTask = Task.Run(() => MonitorStandbyEntryAsync(entry), CancellationToken.None);
+                    }
+
+                    committedToPool = true;
+                }
             }
             finally
             {
                 _gate.Release();
             }
 
-            LogStandbyReady(_logger, computeSystemId, template.Id, initialMemoryMb, guestAgentReady: true);
-            _activityLog?.CompleteOperation(
+            if (!handedOffAfterPause)
+            {
+                LogStandbyReady(_logger, computeSystemId, template.Id, initialMemoryMb, guestAgentReady: true);
+            }
+
+            CompleteStandbyOperationSuccess(
                 standbyOpId,
-                ActivitySeverity.Success,
-                SandvisorLocalizer.Format("Activity.StandbyReady", template.Name),
-                SandvisorLocalizer.Format("Activity.StandbyReadyDetail", localizedNetwork),
-                titleKey: "Activity.StandbyReady",
-                titleArgs: [template.Name],
-                detailKey: "Activity.StandbyReadyDetail",
-                detailArgs: [networkKey],
-                diagnosticTrace: string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"vmId={computeSystemId}\nruntimeVmId={runtimeVmId:D}\ntemplateId={template.Id}\nmode=WarmStandby\nnetwork={networkMode}\nvpnPrewarmed={vpnTunnelPrewarmed}\ngpu={gpuMode}\nhasGpuPv={hasGpuDriversReady}\nmemoryMb={initialMemoryMb}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(ephemeralVhdxPath)}"));
+                template,
+                computeSystemId,
+                runtimeVmId,
+                networkMode,
+                networkKey,
+                localizedNetwork,
+                vpnTunnelPrewarmed,
+                gpuMode,
+                hasGpuDriversReady,
+                initialMemoryMb,
+                ephemeralVhdxPath);
         }
         catch (OperationCanceledException)
         {
@@ -1293,45 +2063,237 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
         finally
         {
+            // Atomically seal the adopter slot before teardown so no late caller can attach and hang.
+            inFlight.CloseAndTakeAdopter()?.Completion.TrySetResult(null);
+
+            if (yieldedToForeground && standbyOpId != 0)
+            {
+                _activityLog?.CompleteOperation(
+                    standbyOpId,
+                    ActivitySeverity.Info,
+                    SandvisorLocalizer.Format("Activity.StandbyCanceled", template.Name),
+                    titleKey: "Activity.StandbyCanceled",
+                    titleArgs: [template.Name],
+                    diagnosticTrace: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"vmId={computeSystemId}\ntemplateId={template.Id}\nmode=WarmStandby\nnetwork={networkMode}\nstatus=DeferredToForegroundColdBoot"));
+            }
+
             // Complete VM/endpoint/VHDX teardown BEFORE clearing _isPreparing or arming bounded retry,
             // so retries and sandbox-exit recovery never collide with an in-progress teardown task.
             if (!committedToPool)
             {
-                if (runtimeVmId != Guid.Empty)
-                {
-                    _guestControlClient.UnregisterVmSessionKey(runtimeVmId);
-                }
+                UnregisterPrewarmSessionKeys(runtimeVmId, vmGuid);
 
-                if (vmGuid != Guid.Empty && vmGuid != runtimeVmId)
+                if (preparedHandle is not null && CustomTeardownVmAsync is { } customTeardown)
                 {
-                    _guestControlClient.UnregisterVmSessionKey(vmGuid);
+                    await customTeardown(preparedHandle).ConfigureAwait(false);
                 }
-
-                await TeardownVmResourcesAsync(
-                    systemHandle,
-                    computeSystemId,
-                    endpoint,
-                    ephemeralVhdxPath,
-                    vmgsPath,
-                    gpuDriverDiffVhdxPath).ConfigureAwait(false);
+                else
+                {
+                    await TeardownVmResourcesAsync(
+                        systemHandle,
+                        computeSystemId,
+                        endpoint,
+                        ephemeralVhdxPath,
+                        vmgsPath,
+                        gpuDriverDiffVhdxPath).ConfigureAwait(false);
+                }
             }
 
-            if (Volatile.Read(ref _replenishGeneration) == generation)
+            // Committed paths already updated _isPreparing, _inFlightReplenish, and error state atomically
+            // under _gate; only uncommitted exits update generation state here, and clear _inFlightReplenish
+            // AFTER all state writes finish so ReconcileCoreAsync cannot spawn gen (N+1) mid-update.
+            if (!committedToPool && Volatile.Read(ref _replenishGeneration) == generation)
             {
                 if (replenishFailure is not null)
                 {
                     Volatile.Write(ref _lastFailedTemplateId, template.Id);
                     Volatile.Write(ref _lastError, FormatConciseStandbyError(replenishFailure));
-                    Volatile.Write(ref _isPreparing, 0);
                     int failureCount = Interlocked.Increment(ref _consecutiveFailures);
+                    Interlocked.Exchange(ref _isPreparing, 0);
+                    if (ReferenceEquals(Interlocked.CompareExchange(ref _inFlightReplenish, null, inFlight), inFlight))
+                    {
+                        ownsCtsDisposal = true;
+                    }
+
                     ScheduleBoundedRetryIfEligible(generation, failureCount);
                 }
                 else
                 {
-                    Volatile.Write(ref _isPreparing, 0);
+                    // Full memory fence (StoreLoad) required for Dekker handoff with EndForegroundColdBoot.
+                    Interlocked.Exchange(ref _isPreparing, 0);
+                    if (ReferenceEquals(Interlocked.CompareExchange(ref _inFlightReplenish, null, inFlight), inFlight))
+                    {
+                        ownsCtsDisposal = true;
+                    }
+
+                    // If this replenish yielded while a foreground cold boot was active, and that cold boot
+                    // already completed while we were tearing down (_isPreparing was still 1 so EndForegroundColdBoot
+                    // did not schedule reconcile), re-arm replenishment now so the pool never wedges empty.
+                    if (yieldedToForeground
+                        && Volatile.Read(ref _activeForegroundColdBoots) == 0
+                        && Volatile.Read(ref _standby) is null)
+                    {
+                        ScheduleDeferredReconcileForPostClaim();
+                    }
                 }
             }
+            else if (ReferenceEquals(Interlocked.CompareExchange(ref _inFlightReplenish, null, inFlight), inFlight))
+            {
+                ownsCtsDisposal = true;
+            }
+
+            if (ownsCtsDisposal)
+            {
+                inFlight.Cts.Dispose();
+            }
         }
+    }
+
+    private async Task<(bool HandedOff, bool ClaimedCtsOwnership)> TryHandoffToAdopterAsync(
+        InFlightReplenish inFlight,
+        ActiveVmHandle preparedHandle,
+        bool isPaused,
+        long generation,
+        Guid vmGuid,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0
+                || cancellationToken.IsCancellationRequested
+                || Volatile.Read(ref _replenishGeneration) != generation
+                || !_lastKnownEnabled
+                || _standby is not null)
+            {
+                return (false, false);
+            }
+
+            AdoptionRequest? peeked = inFlight.PeekAdopter();
+            if (peeked is null)
+            {
+                return (false, false);
+            }
+
+            bool compatible = IsStandbyConfigurationMatch(
+                preparedHandle,
+                peeked.TemplateId,
+                peeked.NetworkMode,
+                peeked.GpuMode,
+                peeked.ProcessorCount,
+                peeked.MemoryLimitMb,
+                peeked.ExpectedGpuDriverCacheHash);
+
+            if (!compatible)
+            {
+                // Wake the mismatched adopter immediately (e.g., GPU degraded mid-boot) so it falls back to cold boot,
+                // while allowing this replenish to continue pausing and parking into _standby if still eligible.
+                if (inFlight.TryDetachAdopter(peeked))
+                {
+                    peeked.Completion.TrySetResult(null);
+                }
+
+                return (false, false);
+            }
+
+            UnregisterPrewarmSessionKeys(preparedHandle.RuntimeVmId, vmGuid);
+            return TryHandoffToAdopterUnlocked(inFlight, preparedHandle, isPaused);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private (bool HandedOff, bool ClaimedCtsOwnership) TryHandoffToAdopterUnlocked(
+        InFlightReplenish inFlight,
+        ActiveVmHandle preparedHandle,
+        bool isPaused)
+    {
+        AdoptionRequest? peeked = inFlight.PeekAdopter();
+        if (peeked is null)
+        {
+            return (false, false);
+        }
+
+        bool compatible = IsStandbyConfigurationMatch(
+            preparedHandle,
+            peeked.TemplateId,
+            peeked.NetworkMode,
+            peeked.GpuMode,
+            peeked.ProcessorCount,
+            peeked.MemoryLimitMb,
+            peeked.ExpectedGpuDriverCacheHash);
+
+        if (!compatible)
+        {
+            if (inFlight.TryDetachAdopter(peeked))
+            {
+                peeked.Completion.TrySetResult(null);
+            }
+
+            return (false, false);
+        }
+
+        AdoptionRequest? adopter = inFlight.CloseAndTakeAdopter();
+        if (adopter is null)
+        {
+            return (false, false);
+        }
+
+        bool claimedCtsOwnership = ReferenceEquals(
+            Interlocked.CompareExchange(ref _inFlightReplenish, null, inFlight),
+            inFlight);
+        Volatile.Write(ref _isPreparing, 0);
+        Volatile.Write(ref _lastError, null);
+        Volatile.Write(ref _lastFailedTemplateId, null);
+        Interlocked.Exchange(ref _consecutiveFailures, 0);
+        ArmPostClaimCooldown();
+        adopter.Completion.TrySetResult(new AdoptedVmHandoff(preparedHandle, isPaused));
+        return (true, claimedCtsOwnership);
+    }
+
+    private void UnregisterPrewarmSessionKeys(Guid runtimeVmId, Guid vmGuid)
+    {
+        if (runtimeVmId != Guid.Empty)
+        {
+            _guestControlClient.UnregisterVmSessionKey(runtimeVmId);
+        }
+
+        if (vmGuid != Guid.Empty && vmGuid != runtimeVmId)
+        {
+            _guestControlClient.UnregisterVmSessionKey(vmGuid);
+        }
+    }
+
+    private void CompleteStandbyOperationSuccess(
+        long standbyOpId,
+        SoftwareTemplateRecord template,
+        string computeSystemId,
+        Guid runtimeVmId,
+        NetworkIsolationMode networkMode,
+        string networkKey,
+        string localizedNetwork,
+        bool vpnTunnelPrewarmed,
+        GpuMode gpuMode,
+        bool hasGpuDriversReady,
+        int initialMemoryMb,
+        string ephemeralVhdxPath)
+    {
+        _activityLog?.CompleteOperation(
+            standbyOpId,
+            ActivitySeverity.Success,
+            SandvisorLocalizer.Format("Activity.StandbyReady", template.Name),
+            SandvisorLocalizer.Format("Activity.StandbyReadyDetail", localizedNetwork),
+            titleKey: "Activity.StandbyReady",
+            titleArgs: [template.Name],
+            detailKey: "Activity.StandbyReadyDetail",
+            detailArgs: [networkKey],
+            diagnosticTrace: string.Create(
+                CultureInfo.InvariantCulture,
+                $"vmId={computeSystemId}\nruntimeVmId={runtimeVmId:D}\ntemplateId={template.Id}\nmode=WarmStandby\nnetwork={networkMode}\nvpnPrewarmed={vpnTunnelPrewarmed}\ngpu={gpuMode}\nhasGpuPv={hasGpuDriversReady}\nmemoryMb={initialMemoryMb}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(ephemeralVhdxPath)}"));
     }
 
     private async Task MonitorStandbyEntryAsync(StandbyEntry entry)
@@ -1436,24 +2398,18 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         Interlocked.Increment(ref _replenishGeneration);
         Volatile.Write(ref _isPreparing, 0);
 
-        CancellationTokenSource? cts = _replenishCts;
-        Task? task = _replenishTask;
-        _replenishCts = null;
-        _replenishTask = null;
-        _replenishingTemplateId = null;
-        _replenishingTemplateVhdxPath = null;
-        _replenishingNetworkMode = null;
-        _replenishingGpuMode = null;
-        _replenishingGpuDriverCacheHash = null;
-        _replenishingProcessorCount = null;
-        _replenishingMemoryLimitMb = null;
-
-        if (cts is not null)
+        InFlightReplenish? inFlight = Interlocked.Exchange(ref _inFlightReplenish, null);
+        if (inFlight is null)
         {
-            await cts.CancelAsync().ConfigureAwait(false);
+            return;
         }
 
-        if (task is not null)
+        // Atomically close the adopter slot and wake any waiting adopter immediately without waiting for teardown.
+        inFlight.CloseAndTakeAdopter()?.Completion.TrySetResult(null);
+
+        await inFlight.Cts.CancelAsync().ConfigureAwait(false);
+
+        if (inFlight.Task is { } task)
         {
             try
             {
@@ -1465,7 +2421,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             }
         }
 
-        cts?.Dispose();
+        inFlight.Cts.Dispose();
     }
 
     private void CancelPendingRetry()
@@ -1608,13 +2564,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         Volatile.Write(ref _lastMemoryQueryTimestamp, 0);
 
         await DetachMonitorAsync(entry).ConfigureAwait(false);
-        await TeardownVmResourcesAsync(
-            entry.Handle.SystemHandle,
-            entry.Handle.ComputeSystemId,
-            entry.Handle.NetworkEndpoint,
-            entry.Handle.EphemeralVhdxPath,
-            entry.Handle.VmgsPath,
-            entry.Handle.GpuDriverDiffVhdxPath).ConfigureAwait(false);
+        await TeardownClaimedHandleAsync(entry.Handle).ConfigureAwait(false);
     }
 
     private static async Task DetachMonitorAsync(StandbyEntry entry)
@@ -1720,26 +2670,6 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         catch (ObjectDisposedException)
         {
             return null;
-        }
-    }
-
-    private void TryGrantParentChainAccess(string parentVhdxPath)
-    {
-        try
-        {
-            IReadOnlyList<string> chain = _vhdxManager.ResolveParentChain(parentVhdxPath);
-            for (int i = 0; i < chain.Count; i++)
-            {
-                ComputeCore.GrantVmGroupAccess(chain[i]);
-            }
-        }
-        catch (HcsOperationException ex)
-        {
-            LogStandbyParentAclWarning(_logger, parentVhdxPath, ex);
-        }
-        catch (IOException ex)
-        {
-            LogStandbyParentAclWarning(_logger, parentVhdxPath, ex);
         }
     }
 
@@ -2087,15 +3017,6 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         ILogger logger,
         string computeSystemId,
         string step,
-        Exception exception);
-
-    [LoggerMessage(
-        EventId = 1013,
-        Level = LogLevel.Warning,
-        Message = "Failed to sync VM group ACL on warm standby parent chain '{ParentVhdxPath}'.")]
-    private static partial void LogStandbyParentAclWarning(
-        ILogger logger,
-        string parentVhdxPath,
         Exception exception);
 
     [LoggerMessage(

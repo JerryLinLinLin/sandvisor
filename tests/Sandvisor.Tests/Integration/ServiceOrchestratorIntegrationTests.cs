@@ -7841,6 +7841,424 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.Null(legacyIdentity.GuestUserProfilePath);
     }
 
+    [Fact]
+    public void HcsComputeDocumentUsesReadOnlyCachedForNormalBootAndOmitsCachingModeOnSavedStateRestore()
+    {
+        var hcs = new HcsComputeManager();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var profile = new SandboxProfile(
+            Id: "sbx-hcs-cache",
+            Name: "HCS Cache Box",
+            TemplateId: "tpl-01",
+            LifecycleMode: LifecycleMode.Ephemeral,
+            ActiveVhdxPath: Path.Combine(_tempRoot, "active.vhdx"),
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(),
+            Gpu: new GpuSettings(GpuMode.Default),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#0071E3",
+            PinnedOnHome: false,
+            CreatedAtUtc: now,
+            LastUsedAtUtc: now);
+
+        string gpuCachePath = Path.Combine(_tempRoot, "gpu-lun1.vhdx");
+        string normalJson = hcs.BuildComputeSystemDocument(
+            profile: profile,
+            vhdxPath: profile.ActiveVhdxPath,
+            gpuDriverCacheVhdxPath: gpuCachePath);
+
+        using (JsonDocument doc = JsonDocument.Parse(normalJson))
+        {
+            JsonElement attachments = doc.RootElement
+                .GetProperty("VirtualMachine")
+                .GetProperty("Devices")
+                .GetProperty("Scsi")
+                .GetProperty("0")
+                .GetProperty("Attachments");
+
+            Assert.Equal(
+                HcsComputeManager.ReadOnlyCachedMode,
+                attachments.GetProperty("0").GetProperty("CachingMode").GetString());
+            Assert.Equal(
+                HcsComputeManager.ReadOnlyCachedMode,
+                attachments.GetProperty("1").GetProperty("CachingMode").GetString());
+        }
+
+        string savedStatePath = Path.Combine(_tempRoot, "active.vmrs");
+        string restoreJson = hcs.BuildComputeSystemDocument(
+            profile: profile with { LifecycleMode = LifecycleMode.Persistent, SavedStateFilePath = savedStatePath },
+            vhdxPath: profile.ActiveVhdxPath,
+            gpuDriverCacheVhdxPath: null,
+            restoreSaveStatePath: savedStatePath);
+
+        using (JsonDocument doc = JsonDocument.Parse(restoreJson))
+        {
+            JsonElement lun0 = doc.RootElement
+                .GetProperty("VirtualMachine")
+                .GetProperty("Devices")
+                .GetProperty("Scsi")
+                .GetProperty("0")
+                .GetProperty("Attachments")
+                .GetProperty("0");
+
+            Assert.False(lun0.TryGetProperty("CachingMode", out _));
+        }
+    }
+
+    [Fact]
+    public async Task WarmStandbyPoolAdoptionForegroundDeferralCooldownAndGpuHashCachingWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        _configStore.EnsureDirectoryStructure();
+
+        string baseVhdx = Path.Combine(_configStore.BaseImagesDirectory, "base-standby-perf.vhdx");
+        string tplVhdx = Path.Combine(_configStore.TemplatesDirectory, "tpl-standby-perf.vhdx");
+        await File.WriteAllBytesAsync(baseVhdx, [1, 2, 3, 4], ct);
+        await File.WriteAllBytesAsync(tplVhdx, [5, 6, 7, 8], ct);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var baseRecord = new BaseImageRecord(
+            Id: "base-standby-perf",
+            Name: "Win11 Perf Base",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: baseVhdx,
+            VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+            FileSizeBytes: 4,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: now,
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
+        var templateRecord = new SoftwareTemplateRecord(
+            Id: "tpl-standby-perf",
+            Name: "Perf Template",
+            Description: "Warm standby concurrency verification",
+            BaseImageId: baseRecord.Id,
+            VhdxPath: tplVhdx,
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+
+        await _configStore.UpsertBaseImageAsync(baseRecord, ct);
+        await _configStore.UpsertTemplateAsync(templateRecord, ct);
+        SandvisorGlobalSettings settings = await _configStore.GetSettingsAsync(ct);
+        await _configStore.UpdateSettingsAsync(
+            settings with
+            {
+                EnableWarmStandby = true,
+                DefaultTemplateId = templateRecord.Id,
+                DefaultNetworkMode = NetworkIsolationMode.AirGapped,
+                DefaultGpuMode = GpuMode.Disabled,
+                DefaultProcessorCount = 4,
+                DefaultMemoryLimitMb = 4096,
+            },
+            ct);
+
+        int bootCount = 0;
+        int pauseCount = 0;
+        int resumeCount = 0;
+        int teardownCount = 0;
+        var bootStartedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowBootFinishTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var pool = new WarmStandbyPool(
+            _configStore,
+            new HcsComputeManager(),
+            new HcnNetworkManager(),
+            new VhdxManager())
+        {
+            PostClaimCooldown = TimeSpan.FromMilliseconds(180),
+            RetryBackoffDelays = [],
+            CustomPauseVmAsync = (_, _) =>
+            {
+                Interlocked.Increment(ref pauseCount);
+                return Task.CompletedTask;
+            },
+            CustomResumeVmAsync = (_, _) =>
+            {
+                Interlocked.Increment(ref resumeCount);
+                return Task.CompletedTask;
+            },
+            CustomTeardownVmAsync = _ =>
+            {
+                Interlocked.Increment(ref teardownCount);
+                return Task.CompletedTask;
+            },
+        };
+
+        ActiveVmHandle CreateHandle(WarmStandbyPool.ReplenishBootContext ctx, int seq)
+        {
+            string id = $"vm-{seq}-{Guid.NewGuid():N}";
+            string diffPath = Path.Combine(_configStore.EphemeralDirectory, $"standby-{seq}.vhdx");
+            return new ActiveVmHandle(
+                computeSystemId: id,
+                runtimeVmId: Guid.NewGuid(),
+                systemHandle: new SafeHcsSystemHandle(new nint(seq + 100), ownsHandle: false),
+                templateId: ctx.Template.Id,
+                templateName: ctx.Template.Name,
+                baseImageId: ctx.BaseImage.Id,
+                guestUsername: SandvisorConstants.DefaultGuestUsername,
+                protectedPasswordBase64: string.Empty,
+                ephemeralVhdxPath: diffPath,
+                vmgsPath: Path.ChangeExtension(diffPath, ".vmgs"),
+                networkEndpoint: null,
+                networkMode: ctx.NetworkMode,
+                seedPlan9Share: null,
+                bootedAtUtc: DateTimeOffset.UtcNow,
+                guestAgentReady: true,
+                templateVhdxPath: ctx.Template.VhdxPath,
+                gpuMode: ctx.GpuMode,
+                hasGpuPv: ctx.GpuMode != GpuMode.Disabled,
+                processorCount: ctx.ProcessorCount,
+                memoryLimitMb: ctx.MemoryLimitMb,
+                gpuDriverCacheHash: ctx.GpuMode != GpuMode.Disabled ? "hash-gpu-v1" : null,
+                guestAgentInstanceId: $"agent-{seq}",
+                guestAgentUpToDate: true);
+        }
+
+        pool.CustomReplenishBootAsync = async (ctx, token) =>
+        {
+            int seq = Interlocked.Increment(ref bootCount);
+            if (seq == 1)
+            {
+                bootStartedTcs.TrySetResult();
+                await allowBootFinishTcs.Task.WaitAsync(token);
+            }
+
+            return CreateHandle(ctx, seq);
+        };
+
+        // 1. Start replenish #1, pause it mid-boot, and verify matching adoption + single-adopter exclusivity
+        //    + zero Pause/Resume overhead on direct pre-pause handoff.
+        await pool.ReconcileAsync(ct);
+        await bootStartedTcs.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+
+        Task<ActiveVmHandle?> adopter1Task = pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            cancellationToken: ct);
+
+        // Wait briefly for adopter1 to attach, then launch a 2nd concurrent matching caller:
+        // it must immediately get null instead of waiting on boot #1.
+        await Task.Delay(40, ct);
+        ActiveVmHandle? concurrentSecond = await pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            cancellationToken: ct);
+        Assert.Null(concurrentSecond);
+        Assert.False(adopter1Task.IsCompleted);
+
+        allowBootFinishTcs.TrySetResult();
+        ActiveVmHandle? adopted1 = await adopter1Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+        Assert.NotNull(adopted1);
+        Assert.Equal("agent-1", adopted1.GuestAgentInstanceId);
+        Assert.True(adopted1.GuestAgentUpToDate);
+        Assert.Equal(1, Volatile.Read(ref bootCount));
+        Assert.Equal(0, Volatile.Read(ref pauseCount));
+        Assert.Equal(0, Volatile.Read(ref resumeCount));
+
+        // 2. Post-claim cooldown gates NeedsRecovery() and immediate ReconcileAsync(), then auto-replenishes.
+        Assert.False(pool.NeedsRecovery());
+        await pool.ReconcileAsync(ct);
+        Assert.Equal(1, Volatile.Read(ref bootCount));
+
+        await WaitForConditionAsync(
+            () => pool.GetStatus().Ready && Volatile.Read(ref bootCount) == 2,
+            TimeSpan.FromSeconds(5),
+            ct);
+        Assert.Equal(1, Volatile.Read(ref pauseCount));
+
+        // Claim the ready standby (#2) -> invokes Resume once, clears standby, arms cooldown again.
+        ActiveVmHandle? claimed2 = await pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            cancellationToken: ct);
+        Assert.NotNull(claimed2);
+        Assert.Equal(1, Volatile.Read(ref resumeCount));
+
+        // 3. Foreground cold-boot RAII lease defers replenishment even after cooldown expires;
+        //    claiming on miss does NOT spawn a competing replenish; releasing lease triggers replenish #3.
+        //    Configure boot #3 delegate BEFORE disposing the cold-boot lease so there is no race.
+        var boot3StartedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var boot3FinishTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (pool.BeginForegroundColdBoot())
+        {
+            await Task.Delay(260, ct);
+            Assert.False(pool.NeedsRecovery());
+            await pool.ReconcileAsync(ct);
+            ActiveVmHandle? missWhileColdBooting = await pool.TryClaimStandbyAsync(
+                templateRecord.Id,
+                NetworkIsolationMode.AirGapped,
+                GpuMode.Disabled,
+                processorCount: 4,
+                memoryLimitMb: 4096,
+                cancellationToken: ct);
+            Assert.Null(missWhileColdBooting);
+            Assert.Equal(2, Volatile.Read(ref bootCount));
+
+            pool.CustomReplenishBootAsync = async (ctx, token) =>
+            {
+                int seq = Interlocked.Increment(ref bootCount);
+                if (seq == 3)
+                {
+                    boot3StartedTcs.TrySetResult();
+                    await boot3FinishTcs.Task.WaitAsync(token);
+                }
+
+                return CreateHandle(ctx, seq);
+            };
+        }
+
+        await boot3StartedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        using var callerCancelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task<ActiveVmHandle?> canceledAdopterTask = pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            cancellationToken: callerCancelCts.Token);
+        await Task.Delay(40, ct);
+        await callerCancelCts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceledAdopterTask);
+
+        // Replenish #3 must still finish cleanly and park in _standby!
+        boot3FinishTcs.TrySetResult();
+        await WaitForConditionAsync(() => pool.GetStatus().Ready, TimeSpan.FromSeconds(3), ct);
+        Assert.Equal(3, Volatile.Read(ref bootCount));
+
+        // 4. InvalidateTemplateAsync wakes a waiting adopter cleanly with null (no hang),
+        //    and GPU driver hash caching avoids re-scanning on repeated reconciles/claims.
+        int gpuHashCalls = 0;
+        pool.GpuDriverHashCacheTtl = TimeSpan.FromSeconds(30);
+        pool.CustomGpuDriverHashResolver = _ =>
+        {
+            Interlocked.Increment(ref gpuHashCalls);
+            return "hash-gpu-v1";
+        };
+        var boot4StartedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var boot4BlockTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        pool.CustomReplenishBootAsync = async (ctx, token) =>
+        {
+            int seq = Interlocked.Increment(ref bootCount);
+            boot4StartedTcs.TrySetResult();
+            await boot4BlockTcs.Task.WaitAsync(token);
+            return CreateHandle(ctx, seq);
+        };
+
+        await _configStore.UpdateSettingsAsync(
+            (await _configStore.GetSettingsAsync(ct)) with { DefaultGpuMode = GpuMode.Default },
+            ct);
+        await pool.ReconcileAsync(ct);
+        await boot4StartedTcs.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+
+        Task<ActiveVmHandle?> invalidatedAdopterTask = pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Default,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            cancellationToken: ct);
+        await Task.Delay(40, ct);
+
+        await pool.InvalidateTemplateAsync(templateRecord.Id, ct);
+        ActiveVmHandle? afterInvalidate = await invalidatedAdopterTask.WaitAsync(TimeSpan.FromSeconds(3), ct);
+        Assert.Null(afterInvalidate);
+        Assert.Equal(1, Volatile.Read(ref gpuHashCalls));
+        Assert.True(Volatile.Read(ref teardownCount) >= 1);
+
+        // 5. Regression: attempting to adopt while a failing replenish is mid-teardown must immediately
+        //    return null (never attach to a closed slot and hang).
+        var teardownStartedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowTeardownFinishTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        pool.CustomTeardownVmAsync = async _ =>
+        {
+            Interlocked.Increment(ref teardownCount);
+            teardownStartedTcs.TrySetResult();
+            await allowTeardownFinishTcs.Task;
+        };
+        pool.CustomPauseVmAsync = (_, _) => throw new InvalidOperationException("Simulated pause failure.");
+        pool.CustomReplenishBootAsync = (ctx, _) =>
+        {
+            int seq = Interlocked.Increment(ref bootCount);
+            return Task.FromResult(CreateHandle(ctx, seq));
+        };
+
+        try
+        {
+            await _configStore.UpdateSettingsAsync(
+                (await _configStore.GetSettingsAsync(ct)) with { DefaultGpuMode = GpuMode.Disabled },
+                ct);
+            await pool.ReconcileAsync(ct);
+            await teardownStartedTcs.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+
+            // Must return null promptly even while teardown is still blocked!
+            ActiveVmHandle? duringTeardown = await pool.TryClaimStandbyAsync(
+                templateRecord.Id,
+                NetworkIsolationMode.AirGapped,
+                GpuMode.Disabled,
+                processorCount: 4,
+                memoryLimitMb: 4096,
+                cancellationToken: ct).WaitAsync(TimeSpan.FromSeconds(2), ct);
+            Assert.Null(duringTeardown);
+        }
+        finally
+        {
+            allowTeardownFinishTcs.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task TemplateStagingDisablesHighIoBackgroundTasksAndLastAccessWithoutBumpingCompatibilityVersion()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string fakeWindowsRoot = Path.Combine(_tempRoot, "fake-win-root");
+        Directory.CreateDirectory(Path.Combine(fakeWindowsRoot, "Windows", "System32"));
+        string fakeGuestAgent = Path.Combine(_tempRoot, "Sandvisor.GuestAgent.exe");
+        File.Copy(Path.Combine(Environment.SystemDirectory, "whoami.exe"), fakeGuestAgent, overwrite: true);
+
+        StagedTemplateGuestEnvironment staged = await InvokeStageTemplateGuestEnvironmentToRootAsync(
+            null,
+            fakeWindowsRoot,
+            fakeGuestAgent,
+            winFspMsiPath: null,
+            processorArchitecture: "amd64",
+            imageLanguage: "en-US",
+            cancellationToken: ct);
+
+        string provisionScriptPath = Assert.Single(
+            Directory.EnumerateFiles(Path.Combine(fakeWindowsRoot, "Windows", "Temp"), "*.cmd"));
+        string script = await File.ReadAllTextAsync(provisionScriptPath, ct);
+
+        Assert.Contains("sc.exe config DiagTrack start= disabled", script, StringComparison.Ordinal);
+        Assert.Contains("sc.exe config WerSvc start= disabled", script, StringComparison.Ordinal);
+        Assert.Contains(@"\Microsoft\Windows\Defrag\ScheduledDefrag", script, StringComparison.Ordinal);
+        Assert.Contains(@"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser", script, StringComparison.Ordinal);
+        Assert.Contains(@"\Microsoft\Windows\DiskCleanup\SilentCleanup", script, StringComparison.Ordinal);
+        Assert.Contains(@"\Microsoft\Windows\Servicing\StartComponentCleanup", script, StringComparison.Ordinal);
+        Assert.Contains("fsutil.exe behavior set disablelastaccess 1", script, StringComparison.Ordinal);
+
+        Assert.Equal(2, GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
+        Assert.Equal(2, GuestEnvironmentCompatibility.MinimumSupportedBaseImageFormatVersion);
+        Assert.Equal(2, GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+        Assert.Equal(2, GuestEnvironmentCompatibility.MinimumSupportedTemplateEnvironmentVersion);
+        Assert.False(string.IsNullOrWhiteSpace(staged.Layout.GuestAgentExecutablePath));
+    }
+
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "StageTemplateGuestEnvironmentToRootAsync")]
     private static extern Task<StagedTemplateGuestEnvironment> InvokeStageTemplateGuestEnvironmentToRootAsync(
         BaseImageBuilder? target,

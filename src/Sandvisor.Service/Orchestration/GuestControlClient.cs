@@ -701,6 +701,7 @@ internal sealed partial class GuestControlClient
     public async Task<GuestTelemetryBatch?> GetTelemetryAsync(
         Guid runtimeVmId,
         long afterSequence,
+        long? afterProcessRevision = null,
         CancellationToken cancellationToken = default)
     {
         try
@@ -710,7 +711,8 @@ internal sealed partial class GuestControlClient
                 new GuestControlRequest(
                     RequestId: Guid.NewGuid().ToString("N"),
                     Command: GuestControlCommands.GetTelemetry,
-                    AfterSequence: afterSequence),
+                    AfterSequence: afterSequence,
+                    AfterProcessRevision: afterProcessRevision),
                 s_telemetryTimeout,
                 cancellationToken).ConfigureAwait(false);
 

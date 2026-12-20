@@ -2943,10 +2943,11 @@ internal sealed partial class SandboxRuntimeCoordinator
         ActiveVmHandle? claimedStandby = null;
         SemaphoreSlim? newSandboxLock = null;
         bool defaultBehaviorMonitoring = Volatile.Read(ref _defaultBehaviorMonitoringEnabled);
+        bool allowStandbyAttempt = true;
 
         try
         {
-            for (int attempt = 0; attempt < 3; attempt++)
+            for (int attempt = 0; attempt < 4; attempt++)
             {
                 SandvisorStateDocument peekState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
                 SoftwareTemplateRecord? peekTemplate = ResolveTemplate(peekState, launchRequest.TemplateId);
@@ -2961,6 +2962,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         ErrorMessage: errorMessage);
                 }
 
+                WarmStandbyPool.StandbyReservation pendingReservation = default;
                 SemaphoreSlim templateLock = GetTemplateLock(peekTemplate.Id);
                 await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
                 try
@@ -3063,13 +3065,16 @@ internal sealed partial class SandboxRuntimeCoordinator
                         int desiredProcessorCount = Math.Clamp(state.Settings.DefaultProcessorCount, 1, Environment.ProcessorCount);
                         int desiredMemoryLimitMb = Math.Clamp(state.Settings.DefaultMemoryLimitMb, 1024, 65536);
 
-                        bool canUseStandby = launchRequest.CustomNetworkProfile is null
-                            || effectiveNetworkMode == NetworkIsolationMode.VpnTunnel;
+                        bool canUseStandby = allowStandbyAttempt
+                            && (launchRequest.CustomNetworkProfile is null
+                                || effectiveNetworkMode == NetworkIsolationMode.VpnTunnel);
 
-                        // Feature F-06: Attempt atomic Warm Standby claim first for 1-2s ephemeral launch.
-                        claimedStandby = canUseStandby
+                        // Feature F-06: Atomically reserve a ready Warm Standby VM or adopt an in-flight
+                        // replenish under templateLock, then complete Resume/Adoption AFTER releasing templateLock
+                        // so concurrent operations on the same template are never stalled across VM boot.
+                        pendingReservation = canUseStandby
                             ? await _warmStandbyPool
-                                .TryClaimStandbyAsync(
+                                .TryReserveStandbyAsync(
                                     template.Id,
                                     effectiveNetworkMode,
                                     effectiveGpuMode,
@@ -3077,14 +3082,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                                     desiredMemoryLimitMb,
                                     cancellationToken)
                                 .ConfigureAwait(false)
-                            : null;
+                            : default;
 
                         string ephemeralSandboxId = $"eph-{Guid.NewGuid().ToString("N")[..10]}";
-                        string ephemeralVhdxPath = claimedStandby is not null
-                            ? claimedStandby.EphemeralVhdxPath
-                            : Path.Combine(_configStore.EphemeralDirectory, $"{ephemeralSandboxId}.vhdx");
+                        string ephemeralVhdxPath = Path.Combine(_configStore.EphemeralDirectory, $"{ephemeralSandboxId}.vhdx");
 
-                        if (claimedStandby is null)
+                        if (!pendingReservation.HasReservation)
                         {
                             _vhdxManager.CreateDifferencingVhdx(ephemeralVhdxPath, template.VhdxPath);
                         }
@@ -3115,11 +3118,113 @@ internal sealed partial class SandboxRuntimeCoordinator
                             OwnerSid: caller.Sid);
                     }
 
-                    break;
+                    if (!pendingReservation.HasReservation)
+                    {
+                        break;
+                    }
                 }
                 finally
                 {
                     templateLock.Release();
+                }
+
+                if (pendingReservation.HasReservation)
+                {
+                    ActiveVmHandle? resolvedHandle = await _warmStandbyPool
+                        .CompleteReservationAsync(pendingReservation, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (resolvedHandle is null)
+                    {
+                        // Standby resume failed or in-flight adoption fell back (e.g., GPU degraded or invalidated):
+                        // re-acquire templateLock on the next iteration and cold-boot cleanly.
+                        allowStandbyAttempt = false;
+                        effectiveProfile = null;
+                        resolvedTemplate = null;
+                        baseImage = null;
+                        guestDropFolder = null;
+                        continue;
+                    }
+
+                    // Re-verify the template remained sealed and not in maintenance across the unlocked wait.
+                    IpcResponse? validationError = null;
+                    try
+                    {
+                        await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                        try
+                        {
+                            SandvisorStateDocument recheckState = await _configStore
+                                .GetStateAsync(cancellationToken)
+                                .ConfigureAwait(false);
+                            SoftwareTemplateRecord? recheckedTemplate = FindTemplate(recheckState, peekTemplate.Id);
+                            BaseImageRecord? recheckedBase = recheckedTemplate is not null
+                                ? FindBaseImage(recheckState, recheckedTemplate.BaseImageId)
+                                : null;
+
+                            if (recheckedTemplate is null)
+                            {
+                                validationError = new IpcResponse(
+                                    requestId,
+                                    Success: false,
+                                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", peekTemplate.Id));
+                            }
+                            else if (recheckedBase is null)
+                            {
+                                validationError = new IpcResponse(
+                                    requestId,
+                                    Success: false,
+                                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", recheckedTemplate.BaseImageId));
+                            }
+                            else if (GuestEnvironmentCompatibility.IsTemplateOutdated(recheckState, recheckedTemplate))
+                            {
+                                validationError = new IpcResponse(
+                                    requestId,
+                                    Success: false,
+                                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateOutdated", recheckedTemplate.Name));
+                            }
+                            else if (IsTemplateInMaintenance(recheckedTemplate.Id))
+                            {
+                                validationError = new IpcResponse(
+                                    requestId,
+                                    Success: false,
+                                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", recheckedTemplate.Name));
+                            }
+                            else if (!recheckedTemplate.IsSealedReadOnly)
+                            {
+                                validationError = new IpcResponse(
+                                    requestId,
+                                    Success: false,
+                                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFinalized", recheckedTemplate.Name));
+                            }
+                            else
+                            {
+                                resolvedTemplate = recheckedTemplate;
+                                baseImage = recheckedBase;
+                                claimedStandby = resolvedHandle;
+                                effectiveProfile = effectiveProfile! with
+                                {
+                                    ActiveVhdxPath = resolvedHandle.EphemeralVhdxPath,
+                                };
+                            }
+                        }
+                        finally
+                        {
+                            templateLock.Release();
+                        }
+                    }
+                    catch
+                    {
+                        await _warmStandbyPool.TeardownClaimedHandleAsync(resolvedHandle).ConfigureAwait(false);
+                        throw;
+                    }
+
+                    if (validationError is not null)
+                    {
+                        await _warmStandbyPool.TeardownClaimedHandleAsync(resolvedHandle).ConfigureAwait(false);
+                        return validationError;
+                    }
+
+                    break;
                 }
             }
 
@@ -3326,6 +3431,9 @@ internal sealed partial class SandboxRuntimeCoordinator
         VirtualReadOnlyPlan9Server? virtualPlan9Server = null;
         bool guestAgentReached = fromStandby && standbyVm!.GuestAgentReady;
         bool committed = false;
+        using IDisposable? foregroundColdBootLease = !fromStandby
+            ? _warmStandbyPool.BeginForegroundColdBoot()
+            : null;
 
         try
         {
@@ -3386,7 +3494,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             gpuDriverCache.VhdxPath,
                             _configStore.EphemeralDirectory,
                             vmGuid);
-                        HostEnvironmentService.TryGrantParentChainAccess(_vhdxManager, gpuDriverDiffVhdxPath, _logger);
+                        HostEnvironmentService.TryGrantParentVhdxAndAncestorsAccess(_vhdxManager, gpuDriverCache.VhdxPath, _logger);
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -3685,53 +3793,68 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
 
             // Auto-upgrade older GuestAgent binaries over HvSocket before mounting Plan 9 shares.
-            GuestAgentUpgradeResult upgradeResult = await _guestControlClient
-                .TryEnsureGuestAgentUpToDateAsync(
-                    vmGuid,
-                    template,
-                    baseImage,
-                    _activityLog,
-                    profile.Id,
-                    _logger,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            string? initialAgentInstanceId = upgradeResult.AgentInstanceId;
-            string? reportedGuestUserProfilePath = upgradeResult.GuestUserProfilePath;
-            bool guestAgentUpToDate = upgradeResult.UpToDate;
-            if (!guestAgentUpToDate)
+            // Claimed warm standby VMs already verified/upgraded GuestAgent during pre-boot.
+            string? initialAgentInstanceId;
+            string? reportedGuestUserProfilePath;
+            bool guestAgentUpToDate;
+            if (fromStandby
+                && standbyVm!.GuestAgentUpToDate
+                && !string.IsNullOrWhiteSpace(standbyVm.GuestAgentInstanceId))
             {
-                GuestAgentIdentity fallbackIdentity = await _guestControlClient
-                    .PingIdentityAsync(vmGuid, cancellationToken)
+                initialAgentInstanceId = standbyVm.GuestAgentInstanceId;
+                reportedGuestUserProfilePath = standbyVm.GuestUserProfilePath;
+                guestAgentUpToDate = true;
+            }
+            else
+            {
+                GuestAgentUpgradeResult upgradeResult = await _guestControlClient
+                    .TryEnsureGuestAgentUpToDateAsync(
+                        vmGuid,
+                        template,
+                        baseImage,
+                        _activityLog,
+                        profile.Id,
+                        _logger,
+                        cancellationToken)
                     .ConfigureAwait(false);
 
-                if (!fallbackIdentity.Ready)
-                {
-                    throw new InvalidOperationException(
-                        $"Sandbox '{profile.Name}' (VM '{computeSystemId}') lost SandvisorGuestAgent responsiveness after an incomplete guest helper upgrade attempt.");
-                }
-
-                initialAgentInstanceId = fallbackIdentity.AgentInstanceId ?? initialAgentInstanceId;
-                reportedGuestUserProfilePath = !string.IsNullOrWhiteSpace(fallbackIdentity.GuestUserProfilePath)
-                    ? fallbackIdentity.GuestUserProfilePath
-                    : reportedGuestUserProfilePath;
-                guestAgentUpToDate = await _guestControlClient
-                    .IsIdentityUpToDateAsync(fallbackIdentity, cancellationToken)
-                    .ConfigureAwait(false);
-
+                initialAgentInstanceId = upgradeResult.AgentInstanceId;
+                reportedGuestUserProfilePath = upgradeResult.GuestUserProfilePath;
+                guestAgentUpToDate = upgradeResult.UpToDate;
                 if (!guestAgentUpToDate)
                 {
-                    LogGuestAgentUpgradeIncomplete(_logger, profile.Id, vmGuid, GuestControlClient.ExpectedGuestAgentVersion);
-                    _activityLog?.Record(
-                        ActivityCategory.System,
-                        ActivitySeverity.Warning,
-                        $"Guest helper update skipped ({profile.Name})",
-                        $"Continuing with existing guest helper (target v{GuestControlClient.ExpectedGuestAgentVersion}).",
-                        profile.Id,
-                        diagnosticTrace: string.Create(
-                            CultureInfo.InvariantCulture,
-                            $"sandboxId={profile.Id}\nruntimeVmId={vmGuid:D}\ntemplateId={template.Id}\nbaseImageId={baseImage.Id}\nexpectedVersion={GuestControlClient.ExpectedGuestAgentVersion}"),
-                        ownerSid: !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid);
+                    GuestAgentIdentity fallbackIdentity = await _guestControlClient
+                        .PingIdentityAsync(vmGuid, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (!fallbackIdentity.Ready)
+                    {
+                        throw new InvalidOperationException(
+                            $"Sandbox '{profile.Name}' (VM '{computeSystemId}') lost SandvisorGuestAgent responsiveness after an incomplete guest helper upgrade attempt.");
+                    }
+
+                    initialAgentInstanceId = fallbackIdentity.AgentInstanceId ?? initialAgentInstanceId;
+                    reportedGuestUserProfilePath = !string.IsNullOrWhiteSpace(fallbackIdentity.GuestUserProfilePath)
+                        ? fallbackIdentity.GuestUserProfilePath
+                        : reportedGuestUserProfilePath;
+                    guestAgentUpToDate = await _guestControlClient
+                        .IsIdentityUpToDateAsync(fallbackIdentity, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (!guestAgentUpToDate)
+                    {
+                        LogGuestAgentUpgradeIncomplete(_logger, profile.Id, vmGuid, GuestControlClient.ExpectedGuestAgentVersion);
+                        _activityLog?.Record(
+                            ActivityCategory.System,
+                            ActivitySeverity.Warning,
+                            $"Guest helper update skipped ({profile.Name})",
+                            $"Continuing with existing guest helper (target v{GuestControlClient.ExpectedGuestAgentVersion}).",
+                            profile.Id,
+                            diagnosticTrace: string.Create(
+                                CultureInfo.InvariantCulture,
+                                $"sandboxId={profile.Id}\nruntimeVmId={vmGuid:D}\ntemplateId={template.Id}\nbaseImageId={baseImage.Id}\nexpectedVersion={GuestControlClient.ExpectedGuestAgentVersion}"),
+                            ownerSid: !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid);
+                    }
                 }
             }
 
@@ -4031,10 +4154,17 @@ internal sealed partial class SandboxRuntimeCoordinator
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             // Enforce guest-side native Windows 11 SCClipLevel policy for HostToGuestOnly clipboard isolation.
-            _ = await _guestControlClient.ConfigureClipboardPolicyAsync(
-                vmGuid,
-                restrictGuestToHostClipboard: effectiveProfile.Redirection.Clipboard == ClipboardMode.HostToGuestOnly,
-                cancellationToken).ConfigureAwait(false);
+            // Claimed warm standby VMs already cleared any template-baked SCClipLevel during pre-boot, so skip
+            // the RPC only when !HostToGuestOnly on a pre-cleared standby VM; always run on cold boots and
+            // Persistent sandboxes so templates edited under TemplateClipboardMode=HostToGuestOnly stay safe.
+            bool restrictGuestToHostClipboard = effectiveProfile.Redirection.Clipboard == ClipboardMode.HostToGuestOnly;
+            if (restrictGuestToHostClipboard || !(fromStandby && standbyVm!.ClipboardPolicyCleared))
+            {
+                _ = await _guestControlClient.ConfigureClipboardPolicyAsync(
+                    vmGuid,
+                    restrictGuestToHostClipboard: restrictGuestToHostClipboard,
+                    cancellationToken).ConfigureAwait(false);
+            }
 
             string? callerProfileForCopy = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
             List<CopiedInBaselineFile> copiedBaselineFiles = [];

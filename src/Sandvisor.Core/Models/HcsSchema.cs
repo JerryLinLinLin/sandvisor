@@ -63,7 +63,8 @@ public sealed record HcsScsi(
 public sealed record HcsAttachment(
     string Type,
     string Path,
-    bool ReadOnly = false);
+    bool ReadOnly = false,
+    string? CachingMode = null);
 
 public sealed record HcsNetworkAdapter(
     Guid EndpointId,

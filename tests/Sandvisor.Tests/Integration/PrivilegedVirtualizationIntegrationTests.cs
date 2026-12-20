@@ -529,6 +529,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             Guid vm1Guid = Guid.NewGuid();
             string vm1Id = $"sv-gpupv-on-{vm1Guid:N}"[..24];
             string vm1Lun1DiffPath = cacheManager.CreateSessionAttachmentVhdx(artifact.VhdxPath, vmDir, vm1Guid);
+            using IDisposable vm1ParentAccess = GrantParentChainVmAccess(vhdxManager, vm1Id, activeVhdxPath, vm1Lun1DiffPath);
             SandboxProfile gpuProfile = CreateSampleProfile(
                 gpuMode: GpuMode.Default,
                 networkMode: NetworkIsolationMode.AirGapped,
@@ -612,6 +613,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             string vm2VmgsPath = Path.Combine(vmDir, "guest-concurrent.vmgs");
             vhdxManager.CreateDifferencingVhdx(vm2ActiveVhdxPath, templateVhdxPath);
             string vm2Lun1DiffPath = cacheManager.CreateSessionAttachmentVhdx(artifact.VhdxPath, vmDir, vm2ConcurrentGuid);
+            using IDisposable vm2ConcurrentParentAccess = GrantParentChainVmAccess(vhdxManager, vm2ConcurrentId, vm2ActiveVhdxPath, vm2Lun1DiffPath);
 
             concurrentVmId = vm2ConcurrentId;
             concurrentVm = await hcsManager.CreateAndStartVmAsync(
@@ -673,6 +675,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             // Phase B: Re-boot the SAME active.vhdx with GPU OFF (no LUN 1), verify CleanupGpuDrivers removes
             // the dangling HostDriverStore mount point AND real .vmrs hibernation succeeds cleanly.
             string vm2Id = $"sv-gpupv-off-{Guid.NewGuid():N}"[..24];
+            using IDisposable vm2ParentAccess = GrantParentChainVmAccess(vhdxManager, vm2Id, activeVhdxPath);
             SandboxProfile gpuOffProfile = gpuProfile with
             {
                 Gpu = new GpuSettings(GpuMode.Disabled),
@@ -820,6 +823,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             Assert.True(HcsComputeManager.CanSaveVmState(profile));
 
             string vm1Id = $"sv-sec-b1-{Guid.NewGuid():N}"[..24];
+            using IDisposable vm1ParentAccess = GrantParentChainVmAccess(vhdxManager, vm1Id, activeVhdxPath);
             activeVmId = vm1Id;
             activeVm = await hcsManager.CreateAndStartVmAsync(
                 computeSystemId: vm1Id,
@@ -1024,6 +1028,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             Assert.Equal(sessionKey, restoredKey);
 
             string vm2Id = $"sv-sec-res-{Guid.NewGuid():N}"[..24];
+            using IDisposable vm2ParentAccess = GrantParentChainVmAccess(vhdxManager, vm2Id, activeVhdxPath);
             activeVmId = vm2Id;
             activeVm = await hcsManager.CreateAndStartVmAsync(
                 computeSystemId: vm2Id,
@@ -1285,6 +1290,73 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         catch (JsonException)
         {
             return (null, null, null);
+        }
+    }
+
+    private static ParentChainVmAccessScope GrantParentChainVmAccess(
+        VhdxManager vhdxManager,
+        string vmId,
+        params string[] leafVhdxPaths)
+    {
+        var grantedPaths = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            for (int p = 0; p < leafVhdxPaths.Length; p++)
+            {
+                string leafPath = leafVhdxPaths[p];
+                if (string.IsNullOrWhiteSpace(leafPath) || !File.Exists(leafPath))
+                {
+                    continue;
+                }
+
+                IReadOnlyList<string> chain = vhdxManager.ResolveParentChain(leafPath);
+                for (int i = chain.Count - 1; i >= 1; i--)
+                {
+                    string parentPath = Path.GetFullPath(chain[i]);
+                    if (seen.Add(parentPath))
+                    {
+                        ComputeCore.GrantVmAccess(vmId, parentPath);
+                        grantedPaths.Add(parentPath);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            RevokeGrantedParentPathsBestEffort(vmId, grantedPaths);
+            throw;
+        }
+
+        return new ParentChainVmAccessScope(vmId, grantedPaths);
+    }
+
+    private static void RevokeGrantedParentPathsBestEffort(string vmId, List<string> paths)
+    {
+        for (int i = paths.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                ComputeCore.RevokeVmAccess(vmId, paths[i]);
+            }
+            catch (HcsOperationException)
+            {
+                // Best-effort cleanup of per-VM test ACE.
+            }
+        }
+    }
+
+    private sealed class ParentChainVmAccessScope(string vmId, List<string> grantedPaths) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                RevokeGrantedParentPathsBestEffort(vmId, grantedPaths);
+            }
         }
     }
 

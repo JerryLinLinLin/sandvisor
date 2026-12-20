@@ -40,6 +40,21 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         public bool IsRetired;
     }
 
+    private sealed class SessionPollCursor
+    {
+        public Guid RuntimeVmId;
+
+        public string AgentInstanceId = string.Empty;
+
+        public string LastObservedSessionAgentId = string.Empty;
+
+        public long LastGuestSequence;
+
+        public long? LastProcessRevision;
+
+        public bool DbInitializedForBoot;
+    }
+
     private sealed record StagedArtifact(
         string OriginalGuestPath,
         string StagedHostPath,
@@ -75,6 +90,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     private readonly Dictionary<string, SandboxDbSlot> _dbSlots =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _pollGates =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, SessionPollCursor> _pollCursors =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _idleTimerLock = new();
     private readonly Timer _idleEvictionTimer;
@@ -195,6 +212,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 }
 
                 _pollGates.TryRemove(trimmedId, out _);
+                _pollCursors.TryRemove(trimmedId, out _);
                 return;
             }
         }
@@ -224,6 +242,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     if (!File.Exists(dbPath))
                     {
                         _pollGates.TryRemove(trimmedId, out _);
+                        _pollCursors.TryRemove(trimmedId, out _);
                         return;
                     }
 
@@ -251,6 +270,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     {
                         RetireEmptySlotLocked(trimmedId, slot);
                         _pollGates.TryRemove(trimmedId, out _);
+                        _pollCursors.TryRemove(trimmedId, out _);
                         return;
                     }
 
@@ -282,6 +302,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
                 RetireEmptySlotLocked(trimmedId, slot);
                 _pollGates.TryRemove(trimmedId, out _);
+                _pollCursors.TryRemove(trimmedId, out _);
                 return;
             }
         }
@@ -293,6 +314,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         {
             return;
         }
+
+        _pollCursors.TryRemove(sandboxId.Trim(), out _);
 
         TryExecuteWithDatabase(
             sandboxId,
@@ -363,45 +386,162 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 return;
             }
 
-            if (!TryExecuteWithDatabase(
-                session.SandboxId,
-                session.Name,
-                createIfMissing: true,
-                preOpenGuard: IsSessionStillActive,
-                db => db.PreparePollCursor(
+            SessionPollCursor cursor = _pollCursors.GetOrAdd(session.SandboxId, static _ => new SessionPollCursor());
+            string normalizedAgentId = string.IsNullOrWhiteSpace(session.LastKnownAgentInstanceId)
+                ? string.Empty
+                : session.LastKnownAgentInstanceId.Trim();
+
+            bool bootChanged = cursor.RuntimeVmId != session.RuntimeVmId;
+            bool sessionAgentUpdated = !string.IsNullOrEmpty(normalizedAgentId)
+                && !string.Equals(cursor.LastObservedSessionAgentId, normalizedAgentId, StringComparison.Ordinal);
+            bool agentChanged = sessionAgentUpdated
+                && !string.Equals(cursor.AgentInstanceId, normalizedAgentId, StringComparison.Ordinal);
+
+            if (sessionAgentUpdated && !bootChanged && !agentChanged)
+            {
+                cursor.LastObservedSessionAgentId = normalizedAgentId;
+            }
+
+            if (bootChanged || agentChanged || !cursor.DbInitializedForBoot)
+            {
+                string effectiveAgentIdForCursor = bootChanged || agentChanged
+                    ? normalizedAgentId
+                    : (!string.IsNullOrEmpty(cursor.AgentInstanceId) ? cursor.AgentInstanceId : normalizedAgentId);
+
+                // Lazily defer SQLite file creation until actual telemetry data arrives; only open
+                // an existing DB (e.g., persistent prior run or copied-in baseline) to restore cursor
+                // and mark prior-boot processes exited.
+                bool hasExistingDb = TryExecuteWithDatabase(
+                    session.SandboxId,
                     session.Name,
+                    createIfMissing: false,
+                    preOpenGuard: IsSessionStillActive,
+                    db => db.PreparePollCursor(
+                        session.Name,
+                        session.RuntimeVmId,
+                        effectiveAgentIdForCursor,
+                        session.OwnerSid),
+                    out long persistedSequence,
+                    ownerSid: session.OwnerSid);
+
+                if (!IsSessionStillActive())
+                {
+                    return;
+                }
+
+                if (bootChanged)
+                {
+                    cursor.RuntimeVmId = session.RuntimeVmId;
+                    cursor.AgentInstanceId = normalizedAgentId;
+                    cursor.LastObservedSessionAgentId = normalizedAgentId;
+                    cursor.LastGuestSequence = hasExistingDb ? persistedSequence : 0;
+                    cursor.LastProcessRevision = null;
+                }
+                else if (agentChanged)
+                {
+                    bool hadPreviousAgent = !string.IsNullOrEmpty(cursor.AgentInstanceId);
+                    cursor.AgentInstanceId = normalizedAgentId;
+                    cursor.LastObservedSessionAgentId = normalizedAgentId;
+                    if (hadPreviousAgent)
+                    {
+                        cursor.LastGuestSequence = 0;
+                        cursor.LastProcessRevision = null;
+                    }
+                    else if (hasExistingDb)
+                    {
+                        cursor.LastGuestSequence = persistedSequence;
+                    }
+                }
+                else if (hasExistingDb)
+                {
+                    cursor.LastGuestSequence = persistedSequence;
+                }
+
+                cursor.DbInitializedForBoot = true;
+            }
+
+            long? sentProcessRevision = cursor.LastProcessRevision;
+            GuestTelemetryBatch? batch = await _guestControlClient
+                .GetTelemetryAsync(
                     session.RuntimeVmId,
-                    session.LastKnownAgentInstanceId,
-                    session.OwnerSid),
-                out long afterGuestSequence,
-                ownerSid: session.OwnerSid))
+                    cursor.LastGuestSequence,
+                    afterProcessRevision: sentProcessRevision,
+                    cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+
+            if (batch is null || !IsSessionStillActive())
             {
                 return;
             }
 
-            GuestTelemetryBatch? batch = await _guestControlClient
-                .GetTelemetryAsync(session.RuntimeVmId, afterGuestSequence, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (batch is not null && IsSessionStillActive())
+            string batchAgentId = string.IsNullOrWhiteSpace(batch.AgentInstanceId)
+                ? string.Empty
+                : batch.AgentInstanceId.Trim();
+            bool batchAgentRestarted = !string.IsNullOrEmpty(batchAgentId)
+                && !string.IsNullOrEmpty(cursor.AgentInstanceId)
+                && !string.Equals(cursor.AgentInstanceId, batchAgentId, StringComparison.Ordinal);
+            if (batchAgentRestarted)
             {
-                TryExecuteWithDatabase(
-                    session.SandboxId,
-                    session.Name,
-                    createIfMissing: true,
-                    preOpenGuard: IsSessionStillActive,
-                    db =>
-                    {
-                        db.MergeGuestBatch(
-                            session.Name,
-                            batch,
-                            session.RuntimeVmId,
-                            Volatile.Read(ref _maxStorageBytes),
-                            session.OwnerSid);
-                        return true;
-                    },
-                    out _,
-                    ownerSid: session.OwnerSid);
+                cursor.AgentInstanceId = batchAgentId;
+                cursor.LastGuestSequence = 0;
+                cursor.LastProcessRevision = null;
+            }
+            else if (!string.IsNullOrEmpty(batchAgentId) && string.IsNullOrEmpty(cursor.AgentInstanceId))
+            {
+                cursor.AgentInstanceId = batchAgentId;
+            }
+
+            // If the GuestAgent restarted and our stale AfterProcessRevision happened to match the
+            // new agent's ProcessRevision, the new agent omitted its process list; keep LastProcessRevision
+            // null so the next poll retrieves the restarted agent's full process snapshot.
+            bool restartedProcessRevisionCollided = batchAgentRestarted
+                && sentProcessRevision.HasValue
+                && batch.ProcessRevision.HasValue
+                && batch.ProcessRevision.Value == sentProcessRevision.Value;
+
+            bool hasPayload = (batch.Processes is { Count: > 0 })
+                || (batch.Files is { Count: > 0 })
+                || (batch.Registry is { Count: > 0 })
+                || (batch.Network is { Count: > 0 })
+                || (batch.ProcessIconsBase64 is { Count: > 0 });
+            bool sequenceAdvanced = batch.LastSequence > cursor.LastGuestSequence;
+
+            if (!hasPayload && !sequenceAdvanced && !batchAgentRestarted)
+            {
+                if (batch.ProcessRevision.HasValue)
+                {
+                    cursor.LastProcessRevision = batch.ProcessRevision.Value;
+                }
+
+                return;
+            }
+
+            bool shouldCreateDb = hasPayload || sequenceAdvanced;
+            bool merged = TryExecuteWithDatabase(
+                session.SandboxId,
+                session.Name,
+                createIfMissing: shouldCreateDb,
+                preOpenGuard: IsSessionStillActive,
+                db =>
+                {
+                    db.MergeGuestBatch(
+                        session.Name,
+                        batch,
+                        session.RuntimeVmId,
+                        Volatile.Read(ref _maxStorageBytes),
+                        session.OwnerSid);
+                    return true;
+                },
+                out _,
+                ownerSid: session.OwnerSid);
+
+            if (merged || !shouldCreateDb)
+            {
+                cursor.LastGuestSequence = Math.Max(cursor.LastGuestSequence, batch.LastSequence);
+                if (!restartedProcessRevisionCollided && batch.ProcessRevision.HasValue)
+                {
+                    cursor.LastProcessRevision = batch.ProcessRevision.Value;
+                }
             }
         }
         finally
@@ -1664,6 +1804,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         SqliteException exception,
         string? ownerSid)
     {
+        _pollCursors.TryRemove(sandboxId.Trim(), out _);
         const string BuiltinAdministratorsSidValue = "S-1-5-32-544";
 
         string effectiveOwnerSid = !string.IsNullOrWhiteSpace(ownerSid)

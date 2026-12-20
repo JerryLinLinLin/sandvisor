@@ -217,6 +217,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
 
     private IReadOnlyList<TelemetryProcessRecord> _cachedSortedProcesses = [];
     private bool _processesDirty = true;
+    private long _processRevision;
     private long _lastPruneTimestamp;
     private long _sequence;
     private ulong _sessionHandle;
@@ -356,7 +357,10 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
     }
 
-    public GuestTelemetryBatch DrainOrGetSince(long afterSequence, string? agentInstanceId = null)
+    public GuestTelemetryBatch DrainOrGetSince(
+        long afterSequence,
+        string? agentInstanceId = null,
+        long? afterProcessRevision = null)
     {
         List<string>? pathsToExtract = null;
         lock (_stateLock)
@@ -445,7 +449,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                     _ = _networkEvents.Dequeue();
                 }
             }
-            else
+            else if (!afterProcessRevision.HasValue)
             {
                 _sentIconPaths.Clear();
             }
@@ -462,7 +466,17 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 Array.Sort(sorted, CompareProcessRecordOrder);
                 _cachedSortedProcesses = sorted;
                 _processesDirty = false;
+                if (_processRevision > 0 || sorted.Length > 0)
+                {
+                    _processRevision++;
+                }
             }
+
+            bool omitUnchangedProcesses = afterProcessRevision.HasValue
+                && afterProcessRevision.Value == _processRevision;
+            IReadOnlyList<TelemetryProcessRecord> processesToSend = omitUnchangedProcesses
+                ? []
+                : _cachedSortedProcesses;
 
             var files = new List<TelemetryFileEvent>(_fileEvents.Count);
             foreach (TelemetryFileEvent fileEvent in _fileEvents)
@@ -506,12 +520,13 @@ public sealed partial class KernelTelemetryCollector : IDisposable
 
             return new GuestTelemetryBatch(
                 LastSequence: _sequence,
-                Processes: _cachedSortedProcesses,
+                Processes: processesToSend,
                 Files: files,
                 Registry: registry,
                 Network: network,
                 ProcessIconsBase64: iconsToSend is { Count: > 0 } ? iconsToSend : null,
-                AgentInstanceId: string.IsNullOrWhiteSpace(agentInstanceId) ? null : agentInstanceId.Trim());
+                AgentInstanceId: string.IsNullOrWhiteSpace(agentInstanceId) ? null : agentInstanceId.Trim(),
+                ProcessRevision: _processRevision);
         }
     }
 

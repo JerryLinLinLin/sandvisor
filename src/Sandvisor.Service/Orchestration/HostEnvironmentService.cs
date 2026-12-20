@@ -393,11 +393,13 @@ internal static partial class HostEnvironmentService
     {
         try
         {
-            IReadOnlyList<string> chain = vhdxManager.ResolveParentChain(leafVhdxPath);
-            for (int i = 1; i < chain.Count; i++)
+            string? directParent = vhdxManager.GetParentPath(leafVhdxPath);
+            if (string.IsNullOrWhiteSpace(directParent))
             {
-                ComputeCore.GrantVmGroupAccess(chain[i]);
+                return;
             }
+
+            TryGrantParentVhdxAndAncestorsAccess(vhdxManager, directParent, logger);
         }
         catch (Exception ex) when (ex is HcsOperationException
             or IOException
@@ -408,6 +410,42 @@ internal static partial class HostEnvironmentService
             if (logger is not null)
             {
                 LogDiskAclGrantWarning(logger, leafVhdxPath, ex);
+            }
+        }
+    }
+
+    public static void TryGrantParentVhdxAndAncestorsAccess(
+        VhdxManager vhdxManager,
+        string parentVhdxPath,
+        ILogger? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(parentVhdxPath))
+        {
+            return;
+        }
+
+        try
+        {
+            // Always grant root-to-child without caching by LastWriteTimeUtc: DirectoryAclHelper
+            // subtree hardening (invoked by EnsureDirectoryStructure / SaveUnlockedAsync) strips
+            // explicit S-1-5-83-0 ACEs without modifying file timestamps.
+            string normalizedParent = Path.GetFullPath(parentVhdxPath);
+            IReadOnlyList<string> chain = vhdxManager.ResolveParentChain(normalizedParent);
+            for (int i = chain.Count - 1; i >= 0; i--)
+            {
+                ComputeCore.GrantVmGroupAccess(chain[i]);
+            }
+        }
+        catch (Exception ex) when (ex is HcsOperationException
+            or IOException
+            or UnauthorizedAccessException
+            or DllNotFoundException
+            or EntryPointNotFoundException
+            or BadImageFormatException)
+        {
+            if (logger is not null)
+            {
+                LogDiskAclGrantWarning(logger, parentVhdxPath, ex);
             }
         }
     }
