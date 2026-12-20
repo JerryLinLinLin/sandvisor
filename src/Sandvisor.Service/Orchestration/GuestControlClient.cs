@@ -20,11 +20,13 @@ internal readonly record struct GuestAgentIdentity(
     bool Ready,
     string? AgentVersion,
     string? AgentSha256,
-    string? AgentInstanceId);
+    string? AgentInstanceId,
+    string? GuestUserProfilePath = null);
 
 internal readonly record struct GuestAgentUpgradeResult(
     bool UpToDate,
-    string? AgentInstanceId);
+    string? AgentInstanceId,
+    string? GuestUserProfilePath = null);
 
 internal sealed partial class GuestControlClient
 {
@@ -445,7 +447,8 @@ internal sealed partial class GuestControlClient
                 response.Success,
                 response.GuestAgentVersion,
                 response.AgentSha256,
-                response.AgentInstanceId);
+                response.AgentInstanceId,
+                response.GuestUserProfilePath);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1228,13 +1231,19 @@ internal sealed partial class GuestControlClient
         if (IsGuestAgentUpToDate(currentVersion, currentSha256, ExpectedGuestAgentVersion, hostSha256))
         {
             LogGuestAgentUpToDate(effectiveLogger, vmGuid, currentVersion ?? ExpectedGuestAgentVersion);
-            return new GuestAgentUpgradeResult(UpToDate: true, AgentInstanceId: identity.AgentInstanceId);
+            return new GuestAgentUpgradeResult(
+                UpToDate: true,
+                AgentInstanceId: identity.AgentInstanceId,
+                GuestUserProfilePath: identity.GuestUserProfilePath);
         }
 
         if (string.IsNullOrWhiteSpace(hostSha256) || !File.Exists(hostAgentPath))
         {
             LogHostAgentBinaryMissing(effectiveLogger, vmGuid, hostAgentPath);
-            return new GuestAgentUpgradeResult(UpToDate: false, AgentInstanceId: identity.AgentInstanceId);
+            return new GuestAgentUpgradeResult(
+                UpToDate: false,
+                AgentInstanceId: identity.AgentInstanceId,
+                GuestUserProfilePath: identity.GuestUserProfilePath);
         }
 
         string oldVersion = string.IsNullOrWhiteSpace(currentVersion) ? "unknown" : currentVersion.Trim();
@@ -1274,7 +1283,10 @@ internal sealed partial class GuestControlClient
                 else
                 {
                     LogGuestUpgradeRejected(effectiveLogger, vmGuid, oldVersion, upgradeResponse.ErrorMessage ?? "Unknown error");
-                    return new GuestAgentUpgradeResult(UpToDate: false, AgentInstanceId: identity.AgentInstanceId);
+                    return new GuestAgentUpgradeResult(
+                        UpToDate: false,
+                        AgentInstanceId: identity.AgentInstanceId,
+                        GuestUserProfilePath: identity.GuestUserProfilePath);
                 }
             }
             catch (IOException)
@@ -1289,7 +1301,10 @@ internal sealed partial class GuestControlClient
 
             if (!upgradeTriggered)
             {
-                return new GuestAgentUpgradeResult(UpToDate: false, AgentInstanceId: identity.AgentInstanceId);
+                return new GuestAgentUpgradeResult(
+                    UpToDate: false,
+                    AgentInstanceId: identity.AgentInstanceId,
+                    GuestUserProfilePath: identity.GuestUserProfilePath);
             }
 
             using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1329,12 +1344,18 @@ internal sealed partial class GuestControlClient
                         detailKey: "Activity.GuestAgentUpgradedDetail",
                         detailArgs: [oldVersion, ExpectedGuestAgentVersion],
                         diagnosticTrace: $"vmId={vmGuid:D}\noldVersion={oldVersion}\nnewVersion={ExpectedGuestAgentVersion}\nsha256={expectedSha256}\nservice={guestSvcName}\npath={guestExePath}");
-                    return new GuestAgentUpgradeResult(UpToDate: true, AgentInstanceId: upgradedIdentity.AgentInstanceId);
+                    return new GuestAgentUpgradeResult(
+                        UpToDate: true,
+                        AgentInstanceId: upgradedIdentity.AgentInstanceId,
+                        GuestUserProfilePath: upgradedIdentity.GuestUserProfilePath);
                 }
             }
 
             LogGuestUpgradeTimeout(effectiveLogger, vmGuid, oldVersion, ExpectedGuestAgentVersion);
-            return new GuestAgentUpgradeResult(UpToDate: false, AgentInstanceId: identity.AgentInstanceId);
+            return new GuestAgentUpgradeResult(
+                UpToDate: false,
+                AgentInstanceId: identity.AgentInstanceId,
+                GuestUserProfilePath: identity.GuestUserProfilePath);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1348,7 +1369,10 @@ internal sealed partial class GuestControlClient
             or UnauthorizedAccessException)
         {
             LogGuestUpgradeFailed(effectiveLogger, vmGuid, oldVersion, ex);
-            return new GuestAgentUpgradeResult(UpToDate: false, AgentInstanceId: identity.AgentInstanceId);
+            return new GuestAgentUpgradeResult(
+                UpToDate: false,
+                AgentInstanceId: identity.AgentInstanceId,
+                GuestUserProfilePath: identity.GuestUserProfilePath);
         }
     }
 

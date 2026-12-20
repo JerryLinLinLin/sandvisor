@@ -7615,6 +7615,232 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         }
     }
 
+    [Fact]
+    public async Task GuestUserProfilePathValidationRebasingAndLoopbackPropagationWorkEndToEnd()
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+        CancellationToken ct = timeoutCts.Token;
+
+        // 1. Host security validation accepts legitimate standard and ProfSvc-disambiguated profile paths,
+        //    and rejects injection, traversal, UNC, ADS, built-in folders, wrong users, and overlong paths.
+        Assert.Equal(@"C:\Users\admin", SandboxRuntimeCoordinator.TryValidateGuestUserProfilePath(@"C:\Users\admin", "admin"));
+        Assert.Equal(@"C:\Users\admin", SandboxRuntimeCoordinator.TryValidateGuestUserProfilePath(@"C:\Users\admin\", "admin"));
+        Assert.Equal(
+            @"C:\Users\admin.DESKTOP-DMN4YNR",
+            SandboxRuntimeCoordinator.TryValidateGuestUserProfilePath(@"C:\Users\admin.DESKTOP-DMN4YNR", "admin"));
+        Assert.Equal(
+            @"C:\Users\admin.DESKTOP-DMN4YNR.000",
+            SandboxRuntimeCoordinator.TryValidateGuestUserProfilePath(@"C:\Users\admin.DESKTOP-DMN4YNR.000", "admin"));
+        Assert.Equal(
+            @"D:\Users\admin.WORKSTATION_01",
+            SandboxRuntimeCoordinator.TryValidateGuestUserProfilePath(@"D:\Users\admin.WORKSTATION_01", "admin"));
+
+        string[] rejectedProfilePaths =
+        [
+            string.Empty,
+            "   ",
+            @"\\server\Users\admin",
+            @"C:\Users\admin\Desktop",
+            @"C:\Windows\System32",
+            @"C:\Users\Public",
+            @"C:\Users\Default",
+            @"C:\Users\Default User",
+            @"C:\Users\All Users",
+            @"C:\Users\desktop.ini",
+            @"C:\Users\otheruser",
+            @"C:\Users\admin2",
+            @"C:\Users\admin.",
+            @"C:\Users\admin..DESKTOP",
+            @"C:\Users\admin.DESKTOP-1.",
+            @"C:\Users\admin.DESKTOP-1 bar",
+            "C:\\Users\\admin\" /c calc",
+            @"C:\Users\admin:ads",
+            "C:\\Users\\admin\r\n",
+            @"C:\Users\admin/Desktop",
+            @"C:\Users\admin." + new string('A', 260),
+        ];
+        for (int i = 0; i < rejectedProfilePaths.Length; i++)
+        {
+            Assert.Null(SandboxRuntimeCoordinator.TryValidateGuestUserProfilePath(rejectedProfilePaths[i], "admin"));
+        }
+
+        // 2. ResolveGuestDropFolder honors validated disambiguated profile paths and falls back cleanly when invalid.
+        Assert.Equal(
+            @"C:\Users\admin.DESKTOP-DMN4YNR\Desktop",
+            SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop", "admin", @"C:\Users\admin.DESKTOP-DMN4YNR"));
+        Assert.Equal(
+            @"C:\Users\admin.DESKTOP-DMN4YNR\Downloads",
+            SandboxRuntimeCoordinator.ResolveGuestDropFolder("downloads", "admin", @"C:\Users\admin.DESKTOP-DMN4YNR"));
+        Assert.Equal(
+            @"C:\Users\admin\Desktop",
+            SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop", "admin", @"C:\Users\otheruser"));
+
+        // 3. RebasePlannedDeliveryAndLaunch updates drop-folder targets and Explorer folder Arguments,
+        //    preserves HCS Share objects, enforces strict path boundaries, and never mutates custom .exe CLI args.
+        const string OldDrop = @"C:\Users\admin\Desktop";
+        const string NewDrop = @"C:\Users\admin.DESKTOP-DMN4YNR\Desktop";
+
+        var originalShare = new HcsPlan9Share("incoming", "Incoming", @"C:\Host\workbuddy2api-hub", SandvisorConstants.Plan9Port, 1);
+        List<SandboxRuntimeCoordinator.PlannedShareMount> plannedMounts =
+        [
+            new SandboxRuntimeCoordinator.PlannedShareMount(
+                RuleId: null,
+                Share: originalShare,
+                GuestMountPoint: $@"{OldDrop}\workbuddy2api-hub",
+                ReadOnly: true,
+                AddAtRuntime: true,
+                IsExtraShare: true),
+            new SandboxRuntimeCoordinator.PlannedShareMount(
+                RuleId: "sf-1",
+                Share: new HcsPlan9Share("sf-1", "Docs", @"C:\Host\Docs", SandvisorConstants.Plan9Port, 1),
+                GuestMountPoint: @"C:\Shared\Docs",
+                ReadOnly: true,
+                AddAtRuntime: true,
+                IsExtraShare: false),
+            new SandboxRuntimeCoordinator.PlannedShareMount(
+                RuleId: "sf-explicit-desktop",
+                Share: new HcsPlan9Share("sf-explicit-desktop", "ExplicitWork", @"C:\Host\ExplicitWork", SandvisorConstants.Plan9Port, 1),
+                GuestMountPoint: $@"{OldDrop}\ExplicitWork",
+                ReadOnly: true,
+                AddAtRuntime: true,
+                IsExtraShare: false),
+        ];
+        List<SandboxRuntimeCoordinator.PlannedSingleCopyFile> plannedCopies =
+        [
+            new SandboxRuntimeCoordinator.PlannedSingleCopyFile(@"C:\Host\a.txt", $@"{OldDrop}\a.txt"),
+            new SandboxRuntimeCoordinator.PlannedSingleCopyFile(@"C:\Host\sibling.txt", @"C:\Users\admin\Desktop2\sibling.txt"),
+            new SandboxRuntimeCoordinator.PlannedSingleCopyFile(@"C:\Host\explicit.txt", $@"{OldDrop}\PinnedCopy\explicit.txt", HasExplicitGuestPath: true),
+        ];
+        List<SandboxRuntimeCoordinator.PlannedDirectoryCopy> plannedDirCopies =
+        [
+            new SandboxRuntimeCoordinator.PlannedDirectoryCopy(@"C:\Host\Proj", $@"{OldDrop}\Proj"),
+            new SandboxRuntimeCoordinator.PlannedDirectoryCopy(@"C:\Host\PinnedDir", $@"{OldDrop}\PinnedDir", HasExplicitGuestPath: true),
+        ];
+        List<SandboxRuntimeCoordinator.PlannedVirtualFileMount> plannedVirtualMounts =
+        [
+            new SandboxRuntimeCoordinator.PlannedVirtualFileMount(
+                ShareId: "vmap-1",
+                ShareAccessName: SandboxRuntimeCoordinator.AggregatedMappedFilesShareAccessName,
+                VirtualFileName: "spec.pdf",
+                HostFilePath: @"C:\Host\spec.pdf",
+                GuestMountPoint: $@"{OldDrop}\Mapped Files",
+                IsProfileRule: false),
+            new SandboxRuntimeCoordinator.PlannedVirtualFileMount(
+                ShareId: "vmap-2",
+                ShareAccessName: "vfile-abc",
+                VirtualFileName: "single.pdf",
+                HostFilePath: @"C:\Host\single.pdf",
+                GuestMountPoint: @"C:\Shared\Mapped\abc",
+                IsProfileRule: false),
+            new SandboxRuntimeCoordinator.PlannedVirtualFileMount(
+                ShareId: "vprof-explicit",
+                ShareAccessName: "vprof-1234",
+                VirtualFileName: "pinned.pdf",
+                HostFilePath: @"C:\Host\pinned.pdf",
+                GuestMountPoint: $@"{OldDrop}\PinnedRule",
+                IsProfileRule: true),
+        ];
+
+        var explorerDescriptor = new GuestLaunchDescriptor(
+            ExecutablePath: @"C:\Windows\explorer.exe",
+            FilePath: null,
+            WorkingDirectory: $@"{OldDrop}\workbuddy2api-hub",
+            Arguments: $"\"{OldDrop}\\workbuddy2api-hub\"");
+
+        GuestLaunchDescriptor rebasedExplorer = SandboxRuntimeCoordinator.RebasePlannedDeliveryAndLaunch(
+            OldDrop,
+            NewDrop,
+            plannedMounts,
+            plannedCopies,
+            plannedDirCopies,
+            plannedVirtualMounts,
+            explorerDescriptor);
+
+        Assert.Equal($@"{NewDrop}\workbuddy2api-hub", plannedMounts[0].GuestMountPoint);
+        Assert.Same(originalShare, plannedMounts[0].Share);
+        Assert.Equal(@"C:\Shared\Docs", plannedMounts[1].GuestMountPoint);
+        Assert.Equal($@"{OldDrop}\ExplicitWork", plannedMounts[2].GuestMountPoint);
+        Assert.Equal($@"{NewDrop}\a.txt", plannedCopies[0].GuestDestinationPath);
+        Assert.Equal(@"C:\Users\admin\Desktop2\sibling.txt", plannedCopies[1].GuestDestinationPath);
+        Assert.Equal($@"{OldDrop}\PinnedCopy\explicit.txt", plannedCopies[2].GuestDestinationPath);
+        Assert.Equal($@"{NewDrop}\Proj", plannedDirCopies[0].GuestDestinationRoot);
+        Assert.Equal($@"{OldDrop}\PinnedDir", plannedDirCopies[1].GuestDestinationRoot);
+        Assert.Equal($@"{NewDrop}\Mapped Files", plannedVirtualMounts[0].GuestMountPoint);
+        Assert.Equal(@"C:\Shared\Mapped\abc", plannedVirtualMounts[1].GuestMountPoint);
+        Assert.Equal($@"{OldDrop}\PinnedRule", plannedVirtualMounts[2].GuestMountPoint);
+        Assert.Equal(@"C:\Windows\explorer.exe", rebasedExplorer.ExecutablePath);
+        Assert.Equal($@"{NewDrop}\workbuddy2api-hub", rebasedExplorer.WorkingDirectory);
+        Assert.Equal($"\"{NewDrop}\\workbuddy2api-hub\"", rebasedExplorer.Arguments);
+
+        var exeDescriptor = new GuestLaunchDescriptor(
+            ExecutablePath: $@"{OldDrop}\tool.exe",
+            FilePath: null,
+            WorkingDirectory: OldDrop,
+            Arguments: $"--config \"{OldDrop}\\custom.ini\"");
+        GuestLaunchDescriptor rebasedExe = SandboxRuntimeCoordinator.RebasePlannedDeliveryAndLaunch(
+            OldDrop,
+            NewDrop,
+            [],
+            [],
+            [],
+            [],
+            exeDescriptor);
+        Assert.Equal($@"{NewDrop}\tool.exe", rebasedExe.ExecutablePath);
+        Assert.Equal(NewDrop, rebasedExe.WorkingDirectory);
+        Assert.Equal(exeDescriptor.Arguments, rebasedExe.Arguments);
+
+        // 4. Real loopback GuestControlClient <-> GuestControlServer propagates GuestUserProfilePath
+        //    through PingIdentityAsync and TryEnsureGuestAgentUpToDateAsync (and handles null cleanly).
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        await using var server = new GuestControlServer(
+            listener,
+            ensureUserProfileForPathOverride: null,
+            resolveGuestUserProfilePathOverride: () => @"C:\Users\admin.DESKTOP-DMN4YNR");
+        server.Start();
+        int port = Assert.NotNull(server.LocalListenPort);
+
+        var client = new GuestControlClient(
+            logger: null,
+            customStreamConnector: async (_, token) =>
+            {
+                var tcp = new TcpClient();
+                await tcp.ConnectAsync(IPAddress.Loopback, port, token).ConfigureAwait(false);
+                return tcp.GetStream();
+            });
+
+        Guid vmGuid = Guid.NewGuid();
+        GuestAgentIdentity identity = await client.PingIdentityAsync(vmGuid, ct);
+        Assert.True(identity.Ready);
+        Assert.Equal(@"C:\Users\admin.DESKTOP-DMN4YNR", identity.GuestUserProfilePath);
+
+        GuestAgentUpgradeResult upgradeResult = await client.TryEnsureGuestAgentUpToDateAsync(
+            vmGuid,
+            template: null,
+            cancellationToken: ct);
+        Assert.Equal(@"C:\Users\admin.DESKTOP-DMN4YNR", upgradeResult.GuestUserProfilePath);
+
+        var legacyListener = new TcpListener(IPAddress.Loopback, 0);
+        await using var legacyServer = new GuestControlServer(
+            legacyListener,
+            ensureUserProfileForPathOverride: null,
+            resolveGuestUserProfilePathOverride: () => null);
+        legacyServer.Start();
+        int legacyPort = Assert.NotNull(legacyServer.LocalListenPort);
+
+        var legacyClient = new GuestControlClient(
+            logger: null,
+            customStreamConnector: async (_, token) =>
+            {
+                var tcp = new TcpClient();
+                await tcp.ConnectAsync(IPAddress.Loopback, legacyPort, token).ConfigureAwait(false);
+                return tcp.GetStream();
+            });
+        GuestAgentIdentity legacyIdentity = await legacyClient.PingIdentityAsync(Guid.NewGuid(), ct);
+        Assert.True(legacyIdentity.Ready);
+        Assert.Null(legacyIdentity.GuestUserProfilePath);
+    }
+
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "StageTemplateGuestEnvironmentToRootAsync")]
     private static extern Task<StagedTemplateGuestEnvironment> InvokeStageTemplateGuestEnvironmentToRootAsync(
         BaseImageBuilder? target,

@@ -184,7 +184,13 @@ internal static unsafe partial class GuestSystemNative
     internal const uint MoveFileCopyAllowed = 0x00000002u;
 
     internal const uint SidTypeUser = 1u;
+    internal const int ErrorNoneMapped = 1332;
     internal const int HResultAlreadyExists = unchecked((int)0x800700B7);
+    internal const int HResultServiceNotActive = unchecked((int)0x80070426);
+    internal const int HResultRpcUnknownInterface = unchecked((int)0x800706B5);
+    internal const int HResultRpcServerUnavailable = unchecked((int)0x800706BA);
+    internal const int HResultRpcServerTooBusy = unchecked((int)0x800706BB);
+    internal const int HResultEptNotRegistered = unchecked((int)0x800706D9);
     internal const uint SddlRevision1 = 1u;
     internal const uint RegOptionVolatile = 0x00000001u;
     internal const uint RegBinary = 3u;
