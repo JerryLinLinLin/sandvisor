@@ -166,7 +166,9 @@ jobs:
       min_base_image_ver: ${{ steps.sign-installer.outputs.min_base_image_ver }}
       min_template_ver: ${{ steps.sign-installer.outputs.min_template_ver }}
     env:
-      JSIGN_COMMIT: af7c796bca9039922c4ad1152730456eb906afd6
+      JSIGN_VERSION: '7.7'
+      JSIGN_URL: 'https://github.com/ebourg/jsign/releases/download/7.7/jsign-7.7.jar'
+      JSIGN_SHA256: '61045bff112a523422fc0a8aa90b45c3606666608ad07b180809adc25dea4db1'
     steps:
       - uses: actions/checkout@v7
 
@@ -196,69 +198,70 @@ jobs:
           key: vendor-win-x64-${{ hashFiles('scripts/Build-Installer.ps1') }}
 
       - name: Cache Pinned Jsign Jar
-        id: jsign-cache
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/jsign-cache
-          key: jsign-win-af7c796bca9039922c4ad1152730456eb906afd6
+          key: jsign-win-7.7-61045bff112a523422fc0a8aa90b45c3606666608ad07b180809adc25dea4db1
 
-      - name: Build Pinned ebourg/jsign Jar
-        if: steps.jsign-cache.outputs.cache-hit != 'true'
+      - name: Download Official ebourg/jsign Jar
         shell: pwsh
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
 
-          $sha = $env:JSIGN_COMMIT
-          $srcDir = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'jsign-src'
           $cacheDir = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'jsign-cache'
-          $targetJar = Join-Path -Path $cacheDir -ChildPath "jsign-$sha.jar"
-
-          if (Test-Path -LiteralPath $srcDir) {
-            Remove-Item -LiteralPath $srcDir -Recurse -Force
-          }
-          New-Item -ItemType Directory -Path $srcDir -Force | Out-Null
+          $targetJar = Join-Path -Path $cacheDir -ChildPath "jsign-$env:JSIGN_VERSION.jar"
+          $expectedSha = $env:JSIGN_SHA256.Trim().ToLowerInvariant()
           New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
 
+          if (Test-Path -LiteralPath $targetJar -PathType Leaf) {
+            $cachedSha = (Get-FileHash -LiteralPath $targetJar -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($cachedSha -eq $expectedSha) {
+              Write-Host "Using cached official jsign $env:JSIGN_VERSION jar (SHA-256 verified): $targetJar"
+              exit 0
+            }
+            Write-Warning "Cached jsign jar hash mismatch (got '$cachedSha'); re-downloading."
+            Remove-Item -LiteralPath $targetJar -Force
+          }
+
+          $tempJar = Join-Path -Path $cacheDir -ChildPath ("jsign-$env:JSIGN_VERSION." + [Guid]::NewGuid().ToString('N') + '.tmp')
+          $previousProgressPreference = $ProgressPreference
+          $ProgressPreference = 'SilentlyContinue'
           try {
-            git -C $srcDir init --quiet
-            git -C $srcDir remote add origin https://github.com/ebourg/jsign.git
-            git -C $srcDir fetch --depth 1 origin $sha
-            git -C $srcDir checkout --detach FETCH_HEAD
-
-            $resolvedSha = (git -C $srcDir rev-parse HEAD).Trim()
-            if ($resolvedSha -ne $sha) {
-              throw "Pinned ebourg/jsign commit verification failed: expected '$sha', got '$resolvedSha'."
-            }
-
-            Push-Location -LiteralPath $srcDir
-            try {
-              mvn -B -pl jsign -am package '-DskipTests' '-Dmaven.javadoc.skip=true'
-              if ($LASTEXITCODE -ne 0) {
-                throw "Maven build for ebourg/jsign failed with exit code $LASTEXITCODE."
-              }
-            } finally {
-              Pop-Location
-            }
-
-            $jarCandidates = @(
-              Get-ChildItem -LiteralPath (Join-Path -Path $srcDir -ChildPath 'jsign\target') -Filter 'jsign-*.jar' -File |
-                Where-Object {
-                  $_.Name -notlike '*-javadoc.jar' -and
-                  $_.Name -notlike '*-sources.jar' -and
-                  $_.Name -notlike '*_proguard_base.jar'
+            $maxAttempts = 3
+            $lastError = $null
+            for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+              try {
+                if (Test-Path -LiteralPath $tempJar) {
+                  Remove-Item -LiteralPath $tempJar -Force
                 }
-            )
-            if ($jarCandidates.Count -ne 1) {
-              throw "Expected exactly 1 shaded jsign jar, found $($jarCandidates.Count): $($jarCandidates.Name -join ', ')"
+                Write-Host "Downloading $env:JSIGN_URL (attempt $attempt/$maxAttempts)..."
+                Invoke-WebRequest -Uri $env:JSIGN_URL -OutFile $tempJar -UseBasicParsing
+                $lastError = $null
+                break
+              } catch {
+                $lastError = $_
+                if ($attempt -lt $maxAttempts) {
+                  Start-Sleep -Seconds (2 * $attempt)
+                }
+              }
             }
 
-            Copy-Item -LiteralPath $jarCandidates[0].FullName -Destination $targetJar -Force
-            Write-Host "Built and cached pinned jsign jar: $($jarCandidates[0].Name) -> $targetJar"
+            if ($null -ne $lastError) {
+              throw "Failed to download '$env:JSIGN_URL' after $maxAttempts attempts: $($lastError.Exception.Message)"
+            }
+
+            $actualSha = (Get-FileHash -LiteralPath $tempJar -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualSha -ne $expectedSha) {
+              throw "SHA-256 verification failed for '$env:JSIGN_URL'. Expected '$expectedSha', got '$actualSha'."
+            }
+
+            Move-Item -LiteralPath $tempJar -Destination $targetJar -Force
+            Write-Host "Downloaded and verified official jsign $env:JSIGN_VERSION jar: $targetJar"
           } finally {
-            if (Test-Path -LiteralPath $srcDir) {
-              Remove-Item -LiteralPath $srcDir -Recurse -Force
+            $ProgressPreference = $previousProgressPreference
+            if (Test-Path -LiteralPath $tempJar) {
+              Remove-Item -LiteralPath $tempJar -Force
             }
           }
 
@@ -268,9 +271,15 @@ jobs:
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
 
-          $jarPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath "jsign-cache\jsign-$env:JSIGN_COMMIT.jar"
+          $jarPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath "jsign-cache\jsign-$env:JSIGN_VERSION.jar"
           if (-not (Test-Path -LiteralPath $jarPath -PathType Leaf)) {
             throw "Expected pinned jsign jar missing: $jarPath"
+          }
+
+          $expectedSha = $env:JSIGN_SHA256.Trim().ToLowerInvariant()
+          $actualSha = (Get-FileHash -LiteralPath $jarPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "Pinned jsign jar SHA-256 verification failed: expected '$expectedSha', got '$actualSha'."
           }
 
           & java -jar $jarPath --version
@@ -325,7 +334,7 @@ jobs:
           Write-Host "::add-mask::$cleanSeed"
           Write-Host "::add-mask::$storePass"
 
-          $jarPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath "jsign-cache\jsign-$env:JSIGN_COMMIT.jar"
+          $jarPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath "jsign-cache\jsign-$env:JSIGN_VERSION.jar"
           $tokenCacheDir = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'jsign-token-cache'
           New-Item -ItemType Directory -Path $tokenCacheDir -Force | Out-Null
 
@@ -699,7 +708,7 @@ jobs:
           Write-Host "::add-mask::$cleanSeed"
           Write-Host "::add-mask::$storePass"
 
-          $jarPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath "jsign-cache\jsign-$env:JSIGN_COMMIT.jar"
+          $jarPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath "jsign-cache\jsign-$env:JSIGN_VERSION.jar"
           $tokenCacheDir = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'jsign-token-cache'
 
           $env:CERTUM_STOREPASS = $storePass
