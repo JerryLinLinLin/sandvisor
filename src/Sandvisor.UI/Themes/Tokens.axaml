@@ -42,6 +42,9 @@
           <SolidColorBrush x:Key="DotOffBrush" Color="#9CA6B5" />
           <SolidColorBrush x:Key="DotWarnBrush" Color="#D97706" />
           <SolidColorBrush x:Key="WarnSoftBrush" Color="#18D97706" />
+          <SolidColorBrush x:Key="WarnBtnBgBrush" Color="#B45309" />
+          <SolidColorBrush x:Key="WarnBtnHoverBrush" Color="#92400E" />
+          <SolidColorBrush x:Key="WarnBtnFgBrush" Color="#FFFFFF" />
           <SolidColorBrush x:Key="DangerBrush" Color="#DC2626" />
           <SolidColorBrush x:Key="DangerHoverBrush" Color="#B91C1C" />
           <SolidColorBrush x:Key="DangerSoftBrush" Color="#14DC2626" />
@@ -109,6 +112,9 @@
           <SolidColorBrush x:Key="DotOffBrush" Color="#9CA6B5" />
           <SolidColorBrush x:Key="DotWarnBrush" Color="#D97706" />
           <SolidColorBrush x:Key="WarnSoftBrush" Color="#18D97706" />
+          <SolidColorBrush x:Key="WarnBtnBgBrush" Color="#B45309" />
+          <SolidColorBrush x:Key="WarnBtnHoverBrush" Color="#92400E" />
+          <SolidColorBrush x:Key="WarnBtnFgBrush" Color="#FFFFFF" />
           <SolidColorBrush x:Key="DangerBrush" Color="#DC2626" />
           <SolidColorBrush x:Key="DangerHoverBrush" Color="#B91C1C" />
           <SolidColorBrush x:Key="DangerSoftBrush" Color="#14DC2626" />
@@ -177,6 +183,9 @@
           <SolidColorBrush x:Key="DotOffBrush" Color="#5F6673" />
           <SolidColorBrush x:Key="DotWarnBrush" Color="#F59E0B" />
           <SolidColorBrush x:Key="WarnSoftBrush" Color="#24F59E0B" />
+          <SolidColorBrush x:Key="WarnBtnBgBrush" Color="#F59E0B" />
+          <SolidColorBrush x:Key="WarnBtnHoverBrush" Color="#D97706" />
+          <SolidColorBrush x:Key="WarnBtnFgBrush" Color="#111827" />
           <SolidColorBrush x:Key="DangerBrush" Color="#EF4444" />
           <SolidColorBrush x:Key="DangerHoverBrush" Color="#DC2626" />
           <SolidColorBrush x:Key="DangerSoftBrush" Color="#22EF4444" />

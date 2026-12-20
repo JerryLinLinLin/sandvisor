@@ -139,6 +139,14 @@
                             </Border>
                             <Border Background="Transparent"
                                     Padding="1"
+                                    IsVisible="{Binding ShowReadWriteShareIcon}"
+                                    ToolTip.Tip="{Binding ReadWriteShareTooltip}">
+                              <controls:SvgIcon Kind="FolderPen"
+                                                IconSize="13"
+                                                Foreground="{DynamicResource DotWarnBrush}" />
+                            </Border>
+                            <Border Background="Transparent"
+                                    Padding="1"
                                     IsVisible="{Binding ShowTemporaryBadge}"
                                     ToolTip.Tip="{Binding TemporaryBadgeTooltip}">
                               <controls:SvgIcon Kind="Hourglass"
@@ -877,6 +885,101 @@
 
         <!-- TAB 3: FOLDERS & DEVICES -->
         <StackPanel IsVisible="{Binding IsTabFolders}" Spacing="0">
+          <!-- Temporary Session Mounts (Always Active on Running Sandboxes Independently of HasPlan9Device) -->
+          <Border x:Name="SessionMountsSection"
+                  IsVisible="{Binding ShowSessionMountsSection}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,0,0,1"
+                  Padding="0,12,0,12">
+            <StackPanel Spacing="8">
+              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <TextBlock Text="{Binding SandboxesSessionMountsSection, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           VerticalAlignment="Center" />
+                <controls:InfoTip Tip="{Binding TipSandboxesSessionMounts, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+              <TextBlock Text="{Binding SandboxesSessionMountsEmpty, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkMutedBrush}"
+                         IsVisible="{Binding HasNoActiveSessionMounts}" />
+              <ItemsControl ItemsSource="{Binding ActiveSessionMounts}"
+                            IsVisible="{Binding HasActiveSessionMounts}"
+                            IsEnabled="{Binding CanManageSessionMounts}"
+                            Opacity="{Binding SessionMountsOpacity}"
+                            ToolTip.Tip="{Binding SharedFoldersTooltip}"
+                            ToolTip.ShowOnDisabled="True">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:SessionMountItemViewModel">
+                    <Border Padding="10,7"
+                            Margin="0,0,0,6"
+                            CornerRadius="7"
+                            Background="{DynamicResource SubtleBgBrush}"
+                            BorderBrush="{DynamicResource LineBrush}"
+                            BorderThickness="1">
+                      <Grid ColumnDefinitions="Auto,*,Auto,Auto">
+                        <controls:SvgIcon Grid.Column="0"
+                                          Kind="{Binding ItemIcon}"
+                                          IconSize="14"
+                                          Foreground="{DynamicResource InkSecondaryBrush}"
+                                          VerticalAlignment="Center"
+                                          Margin="0,0,9,0" />
+                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center" Margin="0,0,10,0">
+                          <TextBlock Classes="PropKey"
+                                     Text="{Binding DisplayName}"
+                                     ToolTip.Tip="{Binding HostPath}"
+                                     TextTrimming="CharacterEllipsis" />
+                          <TextBlock Classes="PropSub"
+                                     Text="{Binding GuestMountPoint}"
+                                     TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                        <Border Grid.Column="2"
+                                Background="Transparent"
+                                Padding="3"
+                                Margin="0,0,6,0"
+                                VerticalAlignment="Center"
+                                IsVisible="{Binding IsReadOnly}"
+                                ToolTip.Tip="{Binding AccessTooltip}">
+                          <controls:SvgIcon Kind="Lock"
+                                            IconSize="13.5"
+                                            Foreground="{DynamicResource InkMutedBrush}" />
+                        </Border>
+                        <Border Grid.Column="2"
+                                Background="Transparent"
+                                Padding="3"
+                                Margin="0,0,6,0"
+                                VerticalAlignment="Center"
+                                IsVisible="{Binding IsReadWrite}"
+                                ToolTip.Tip="{Binding AccessTooltip}">
+                          <controls:SvgIcon Kind="FolderPen"
+                                            IconSize="13.5"
+                                            Foreground="{DynamicResource DotWarnBrush}" />
+                        </Border>
+                        <Panel Grid.Column="3" VerticalAlignment="Center">
+                          <Button Classes="IconBtn Danger"
+                                  IsVisible="{Binding !IsConfirmingRwUnmount}"
+                                  IsEnabled="{Binding CanUnmount}"
+                                  Command="{Binding $parent[UserControl].((vm:SandboxesViewModel)DataContext).UnmountSessionMountCommand}"
+                                  CommandParameter="{Binding}"
+                                  ToolTip.Tip="{Binding UnmountButtonLabel}">
+                            <controls:SvgIcon Kind="Close" IconSize="14" />
+                          </Button>
+                          <Button Classes="BtnWarning Compact"
+                                  IsVisible="{Binding IsConfirmingRwUnmount}"
+                                  IsEnabled="{Binding CanUnmount}"
+                                  Command="{Binding $parent[UserControl].((vm:SandboxesViewModel)DataContext).UnmountSessionMountCommand}"
+                                  CommandParameter="{Binding}"
+                                  Content="{Binding UnmountButtonLabel}" />
+                        </Panel>
+                      </Grid>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+
           <StackPanel Spacing="0"
                       Opacity="{Binding FoldersTabOpacity}"
                       IsHitTestVisible="{Binding CanEditTemporarySharesLive}">
@@ -892,15 +995,21 @@
             <ItemsControl.ItemTemplate>
               <DataTemplate x:DataType="vm:SharedFolderItemViewModel">
                 <Border Classes="PropRow">
-                  <Grid ColumnDefinitions="*,Auto">
-                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                  <Grid ColumnDefinitions="Auto,*,Auto">
+                    <controls:SvgIcon Grid.Column="0"
+                                      Kind="{Binding ItemIcon}"
+                                      IconSize="14"
+                                      Foreground="{DynamicResource InkMutedBrush}"
+                                      VerticalAlignment="Center"
+                                      Margin="0,0,9,0" />
+                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                       <TextBlock Classes="PropKey"
                                  Text="{Binding HostPath}"
                                  TextTrimming="CharacterEllipsis" />
                       <TextBlock Classes="PropSub"
                                  Text="{Binding SummaryText}" />
                     </StackPanel>
-                    <Button Grid.Column="1"
+                    <Button Grid.Column="2"
                             Classes="IconBtn Danger"
                             Command="{Binding $parent[UserControl].((vm:SandboxesViewModel)DataContext).RemoveSharedFolderCommand}"
                             CommandParameter="{Binding}"
@@ -913,10 +1022,10 @@
             </ItemsControl.ItemTemplate>
           </ItemsControl>
 
-          <!-- Add Shared Folder Bar -->
+          <!-- Add Shared Folder / Single File Bar -->
           <Border Classes="PropRow">
             <StackPanel Spacing="8">
-              <Grid ColumnDefinitions="*,8,Auto,8,*,8,Auto">
+              <Grid ColumnDefinitions="*,8,Auto,6,Auto,8,*,8,Auto">
                 <TextBox Grid.Column="0"
                          Classes="Field"
                          PlaceholderText="{Binding SandboxesHostPathPlaceholder, Source={x:Static loc:Loc.Instance}}"
@@ -927,11 +1036,18 @@
                         ToolTip.Tip="{Binding SandboxesBrowseFolderTooltip, Source={x:Static loc:Loc.Instance}}">
                   <controls:SvgIcon Kind="Folder" IconSize="15" />
                 </Button>
-                <TextBox Grid.Column="4"
+                <Button x:Name="BrowseShareFileButton"
+                        Grid.Column="4"
+                        Classes="IconBtn Bordered"
+                        Click="OnBrowseShareFileClick"
+                        ToolTip.Tip="{Binding SandboxesBrowseFileTooltip, Source={x:Static loc:Loc.Instance}}">
+                  <controls:SvgIcon Kind="File" IconSize="15" />
+                </Button>
+                <TextBox Grid.Column="6"
                          Classes="Field"
                          PlaceholderText="{Binding SandboxesGuestMountPlaceholder, Source={x:Static loc:Loc.Instance}}"
                          Text="{Binding NewShareGuestMountPath}" />
-                <Button Grid.Column="6"
+                <Button Grid.Column="8"
                         Classes="IconBtn Bordered"
                         Command="{Binding AddSharedFolderCommand}"
                         ToolTip.Tip="{Binding SandboxesAddShareTooltip, Source={x:Static loc:Loc.Instance}}">
@@ -940,6 +1056,9 @@
               </Grid>
               <StackPanel Orientation="Horizontal" Spacing="16">
                 <CheckBox Classes="FlatCheck"
+                          IsEnabled="{Binding CanToggleNewShareReadOnly}"
+                          ToolTip.Tip="{Binding SingleFileReadOnlyTooltip}"
+                          ToolTip.ShowOnDisabled="True"
                           IsChecked="{Binding NewShareReadOnly}"
                           Content="{Binding SandboxesReadOnly, Source={x:Static loc:Loc.Instance}}" />
                 <CheckBox Classes="FlatCheck"

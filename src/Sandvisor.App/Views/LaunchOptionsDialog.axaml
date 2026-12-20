@@ -1,0 +1,693 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.LaunchOptionsDialog"
+             x:DataType="vm:LaunchOptionsViewModel">
+
+  <UserControl.Styles>
+    <Style Selector="Button.FocusTile">
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Left" />
+      <Setter Property="VerticalContentAlignment" Value="Top" />
+      <Setter Property="Padding" Value="12,11,12,10" />
+      <Setter Property="Margin" Value="4,0" />
+      <Setter Property="CornerRadius" Value="9" />
+      <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    </Style>
+    <Style Selector="Button.FocusTile:pointerover">
+      <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    </Style>
+    <Style Selector="Button.FocusTile.Active">
+      <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+      <Setter Property="BorderThickness" Value="1.5" />
+      <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+    <Style Selector="Button.FocusTile.Warn.Active">
+      <Setter Property="Background" Value="{DynamicResource WarnSoftBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource DotWarnBrush}" />
+      <Setter Property="BorderThickness" Value="1.5" />
+      <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+    </Style>
+
+    <Style Selector="Button.DestSegBtn">
+      <Setter Property="Height" Value="26" />
+      <Setter Property="Padding" Value="6,0" />
+      <Setter Property="FontSize" Value="12" />
+    </Style>
+  </UserControl.Styles>
+
+  <Border x:Name="LaunchOptionsModalCard"
+          Classes="ModalCard"
+          HorizontalAlignment="Stretch"
+          MaxWidth="484"
+          MaxHeight="580"
+          VerticalAlignment="Center"
+          CornerRadius="12"
+          Background="{DynamicResource MainBgBrush}"
+          BorderBrush="{DynamicResource PopBorderBrush}"
+          BorderThickness="1"
+          BoxShadow="0 16 40 -8 #380F172A"
+          ClipToBounds="True">
+    <Grid RowDefinitions="Auto,*,Auto,Auto">
+      <!-- TINTED SUBJECT HERO HEADER -->
+      <Border Grid.Row="0"
+              Padding="20,14,16,14"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <Border Grid.Column="0"
+                  Width="34"
+                  Height="34"
+                  CornerRadius="8"
+                  Background="{DynamicResource MainBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  VerticalAlignment="Center">
+            <Panel HorizontalAlignment="Center" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="{Binding HeaderIcon}"
+                                IconSize="16"
+                                Foreground="{DynamicResource AccentTextBrush}"
+                                IsVisible="{Binding !HasBlockedItems}" />
+              <controls:SvgIcon Kind="{Binding HeaderIcon}"
+                                IconSize="16"
+                                Foreground="{DynamicResource DangerBrush}"
+                                IsVisible="{Binding HasBlockedItems}" />
+            </Panel>
+          </Border>
+
+          <StackPanel Grid.Column="1"
+                      Spacing="2"
+                      Margin="11,0,10,0"
+                      VerticalAlignment="Center">
+            <TextBlock Text="{Binding HeaderTitle}"
+                       ToolTip.Tip="{Binding HeaderTooltip}"
+                       FontSize="14.5"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis" />
+            <TextBlock Text="{Binding HeaderSubtitle}"
+                       ToolTip.Tip="{Binding HeaderTooltip}"
+                       FontSize="11.5"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       TextTrimming="CharacterEllipsis" />
+          </StackPanel>
+
+          <Button Grid.Column="2"
+                  Classes="IconBtn"
+                  VerticalAlignment="Center"
+                  Command="{Binding CancelCommand}"
+                  ToolTip.Tip="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Close" IconSize="15" />
+          </Button>
+        </Grid>
+      </Border>
+
+      <!-- SCROLLABLE BODY -->
+      <ScrollViewer Grid.Row="1"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollBarVisibility="Auto">
+        <StackPanel Spacing="16" Margin="20,16,20,16">
+          <!-- PRIMARY DECISION: FILE ACCESS -->
+          <StackPanel Spacing="8">
+            <Grid ColumnDefinitions="*,Auto">
+              <StackPanel Grid.Column="0"
+                          Orientation="Horizontal"
+                          Spacing="6"
+                          VerticalAlignment="Center">
+                <TextBlock Text="{Binding LaunchOptionsDeliverySection, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12"
+                           FontWeight="Medium"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           VerticalAlignment="Center" />
+                <controls:InfoTip Tip="{Binding DeliverySectionInfoTip}" />
+              </StackPanel>
+
+              <!-- Multi-Select / Mixed Quick Batch Dropdown -->
+              <StackPanel Grid.Column="1"
+                          Orientation="Horizontal"
+                          Spacing="7"
+                          VerticalAlignment="Center"
+                          IsVisible="{Binding ShowPerItemList}">
+                <TextBlock Text="{Binding LaunchOptionsApplyAllLabel, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="11.5"
+                           Foreground="{DynamicResource InkMutedBrush}"
+                           VerticalAlignment="Center" />
+                <Panel Width="122" VerticalAlignment="Center">
+                  <ComboBox x:Name="LaunchOptionsApplyAllCombo"
+                            Classes="SelectField Compact"
+                            HorizontalAlignment="Stretch"
+                            ItemsSource="{Binding DeliveryModeOptions}"
+                            SelectedItem="{Binding SelectedDeliveryOption}">
+                    <ComboBox.ItemTemplate>
+                      <DataTemplate x:DataType="vm:DeliveryChoiceOption">
+                        <StackPanel Orientation="Horizontal"
+                                    Spacing="6"
+                                    VerticalAlignment="Center"
+                                    Background="Transparent"
+                                    ToolTip.Tip="{Binding Tooltip}">
+                          <controls:SvgIcon Kind="{Binding Icon}"
+                                            IconSize="12.5"
+                                            Foreground="{DynamicResource InkSecondaryBrush}"
+                                            IsVisible="{Binding IsNormal}"
+                                            VerticalAlignment="Center" />
+                          <controls:SvgIcon Kind="{Binding Icon}"
+                                            IconSize="12.5"
+                                            Foreground="{DynamicResource DotWarnBrush}"
+                                            IsVisible="{Binding IsWarning}"
+                                            VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding Label}"
+                                     FontSize="12"
+                                     TextTrimming="CharacterEllipsis"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                      </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                  </ComboBox>
+                  <TextBlock Text="{Binding LaunchOptionsDeliveryCustomPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12"
+                             Foreground="{DynamicResource InkMutedBrush}"
+                             Margin="9,0,24,0"
+                             VerticalAlignment="Center"
+                             IsHitTestVisible="False"
+                             IsVisible="{Binding ShowCustomDeliveryPlaceholder}" />
+                </Panel>
+              </StackPanel>
+            </Grid>
+
+            <!-- Single Item: Horizontal Focus Tiles (2-Col for File, 3-Col for Folder) -->
+            <ItemsControl x:Name="DeliveryFocusTiles"
+                          IsVisible="{Binding ShowDeliveryTiles}"
+                          ItemsSource="{Binding DeliveryModeOptions}"
+                          Margin="-4,0">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <UniformGrid Rows="1" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:DeliveryChoiceOption">
+                  <Button Classes="FocusTile"
+                          Classes.Active="{Binding IsSelected}"
+                          Classes.Warn="{Binding IsWarning}"
+                          Command="{Binding $parent[UserControl].((vm:LaunchOptionsViewModel)DataContext).SelectDeliveryOptionCommand}"
+                          CommandParameter="{Binding}"
+                          ToolTip.Tip="{Binding Tooltip}">
+                    <StackPanel Spacing="7" HorizontalAlignment="Left">
+                      <Panel Height="17" HorizontalAlignment="Left">
+                        <controls:SvgIcon Kind="{Binding Icon}"
+                                          IconSize="16"
+                                          IsVisible="{Binding IsNormal}" />
+                        <controls:SvgIcon Kind="{Binding Icon}"
+                                          IconSize="16"
+                                          Foreground="{DynamicResource DotWarnBrush}"
+                                          IsVisible="{Binding IsWarning}" />
+                      </Panel>
+                      <StackPanel Spacing="2">
+                        <TextBlock Text="{Binding Label}"
+                                   FontSize="13"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource InkBrush}"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding ShortSummary}"
+                                   FontSize="11.5"
+                                   Foreground="{DynamicResource InkSecondaryBrush}"
+                                   TextTrimming="CharacterEllipsis" />
+                      </StackPanel>
+                    </StackPanel>
+                  </Button>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+
+            <!-- Multi-Select / Mixed: Direct Per-Item List -->
+            <Border IsVisible="{Binding ShowPerItemList}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1"
+                    CornerRadius="9"
+                    Background="{DynamicResource SubtleBgBrush}"
+                    ClipToBounds="True"
+                    MaxHeight="156">
+              <ScrollViewer HorizontalScrollBarVisibility="Disabled"
+                            VerticalScrollBarVisibility="Auto">
+                <ItemsControl ItemsSource="{Binding Items}" Margin="0,0,0,-1">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:LaunchTargetItemViewModel">
+                      <Border Padding="10,7"
+                              BorderBrush="{DynamicResource LineBrush}"
+                              BorderThickness="0,0,0,1">
+                        <Grid ColumnDefinitions="Auto,*,Auto,Auto">
+                          <controls:SvgIcon Grid.Column="0"
+                                            Kind="{Binding ItemIcon}"
+                                            IconSize="14"
+                                            Foreground="{DynamicResource InkMutedBrush}"
+                                            VerticalAlignment="Center"
+                                            Margin="0,0,8,0" />
+                          <TextBlock Grid.Column="1"
+                                     Text="{Binding DisplayName}"
+                                     ToolTip.Tip="{Binding HostPath}"
+                                     FontSize="12.5"
+                                     FontWeight="Medium"
+                                     TextTrimming="CharacterEllipsis"
+                                     VerticalAlignment="Center"
+                                     Margin="0,0,8,0" />
+                          <Border Grid.Column="2"
+                                  Background="Transparent"
+                                  Padding="3"
+                                  Margin="0,0,6,0"
+                                  VerticalAlignment="Center"
+                                  IsVisible="{Binding IsBlocked}"
+                                  ToolTip.Tip="{Binding PolicyBlockMessage}">
+                            <controls:SvgIcon Kind="Ban"
+                                              IconSize="13.5"
+                                              Foreground="{DynamicResource DangerBrush}" />
+                          </Border>
+                          <ComboBox Grid.Column="3"
+                                    Classes="SelectField Compact"
+                                    Width="122"
+                                    ItemsSource="{Binding AvailableOptions}"
+                                    SelectedItem="{Binding SelectedOption}">
+                            <ComboBox.ItemTemplate>
+                              <DataTemplate x:DataType="vm:DeliveryChoiceOption">
+                                <StackPanel Orientation="Horizontal"
+                                            Spacing="6"
+                                            VerticalAlignment="Center"
+                                            Background="Transparent"
+                                            ToolTip.Tip="{Binding Tooltip}">
+                                  <controls:SvgIcon Kind="{Binding Icon}"
+                                                    IconSize="12.5"
+                                                    Foreground="{DynamicResource InkSecondaryBrush}"
+                                                    IsVisible="{Binding IsNormal}"
+                                                    VerticalAlignment="Center" />
+                                  <controls:SvgIcon Kind="{Binding Icon}"
+                                                    IconSize="12.5"
+                                                    Foreground="{DynamicResource DotWarnBrush}"
+                                                    IsVisible="{Binding IsWarning}"
+                                                    VerticalAlignment="Center" />
+                                  <TextBlock Text="{Binding Label}"
+                                             FontSize="12"
+                                             TextTrimming="CharacterEllipsis"
+                                             VerticalAlignment="Center" />
+                                </StackPanel>
+                              </DataTemplate>
+                            </ComboBox.ItemTemplate>
+                          </ComboBox>
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </ScrollViewer>
+            </Border>
+          </StackPanel>
+
+          <!-- SECONDARY DECISION: COMPACT DESTINATION -->
+          <StackPanel Spacing="8">
+            <TextBlock Text="{Binding LaunchOptionsTargetSection, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource InkSecondaryBrush}" />
+
+            <Border Classes="SegTrack">
+              <Grid ColumnDefinitions="*,2,*,2,*">
+                <Button Grid.Column="0"
+                        Classes="SegBtn DestSegBtn"
+                        Classes.Active="{Binding IsTargetNewDisposable}"
+                        Command="{Binding SetTargetNewDisposableCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Hourglass" IconSize="12.5" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding LaunchOptionsTargetNewDisposable, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+                <Button Grid.Column="2"
+                        Classes="SegBtn DestSegBtn"
+                        Classes.Active="{Binding IsTargetNewPersistent}"
+                        Command="{Binding SetTargetNewPersistentCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Box" IconSize="12.5" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding LaunchOptionsTargetNewPersistent, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+                <Button Grid.Column="4"
+                        Classes="SegBtn DestSegBtn"
+                        Classes.Active="{Binding IsTargetExisting}"
+                        IsEnabled="{Binding HasExistingSandboxes}"
+                        Command="{Binding SetTargetExistingCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Layers" IconSize="12.5" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding LaunchOptionsTargetExisting, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+              </Grid>
+            </Border>
+
+            <!-- New Sandbox Dual Icon-Prefixed Environment Dropdowns (Zero Clashing Stacked Segmented Bars) -->
+            <Grid IsVisible="{Binding IsTargetNew}"
+                  ColumnDefinitions="1.18*,8,*">
+              <ComboBox Grid.Column="0"
+                        Classes="SelectField"
+                        HorizontalAlignment="Stretch"
+                        ToolTip.Tip="{Binding HomePrefEnvironment, Source={x:Static loc:Loc.Instance}}"
+                        ItemsSource="{Binding TemplateOptions}"
+                        SelectedItem="{Binding SelectedTemplateOption}">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:TemplateOptionItem">
+                    <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                      <controls:SvgIcon Kind="Layers"
+                                        IconSize="13.5"
+                                        Foreground="{DynamicResource InkMutedBrush}"
+                                        VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding DisplayName}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+
+              <Grid Grid.Column="2" ColumnDefinitions="*,Auto">
+                <ComboBox x:Name="LaunchOptionsNetworkCombo"
+                          Grid.Column="0"
+                          Classes="SelectField"
+                          HorizontalAlignment="Stretch"
+                          ToolTip.Tip="{Binding HomePrefNetwork, Source={x:Static loc:Loc.Instance}}"
+                          ItemsSource="{Binding NetworkOptions}"
+                          SelectedItem="{Binding SelectedNetworkOption}">
+                  <ComboBox.ItemTemplate>
+                    <DataTemplate x:DataType="vm:LaunchNetworkOptionItem">
+                      <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                        <controls:SvgIcon Kind="{Binding Icon}"
+                                          IconSize="13.5"
+                                          Foreground="{DynamicResource InkMutedBrush}"
+                                          VerticalAlignment="Center" />
+                        <TextBlock Text="{Binding Label}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                      </StackPanel>
+                    </DataTemplate>
+                  </ComboBox.ItemTemplate>
+                </ComboBox>
+
+                <Button Grid.Column="1"
+                        Classes="IconBtn Bordered"
+                        Width="29"
+                        Height="29"
+                        Margin="6,0,0,0"
+                        IsVisible="{Binding IsNetworkCustom}"
+                        Command="{Binding SetNetworkCustomCommand}"
+                        ToolTip.Tip="{Binding CustomNetworkButtonLabel}">
+                  <controls:SvgIcon Kind="Sliders" IconSize="13.5" />
+                </Button>
+              </Grid>
+            </Grid>
+
+            <!-- Existing Sandbox Selector (Pure Status Dot + Right-Aligned Outline Icons) -->
+            <ComboBox x:Name="LaunchOptionsExistingSandboxCombo"
+                      IsVisible="{Binding IsTargetExisting}"
+                      Classes="SelectField"
+                      HorizontalAlignment="Stretch"
+                      HorizontalContentAlignment="Stretch"
+                      ItemsSource="{Binding ExistingSandboxes}"
+                      SelectedItem="{Binding SelectedExistingSandbox}">
+              <ComboBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:SandboxListItemViewModel">
+                  <Grid ColumnDefinitions="Auto,*,Auto"
+                        VerticalAlignment="Center"
+                        Background="Transparent"
+                        ToolTip.Tip="{Binding ListItemTooltip}">
+                    <Ellipse Grid.Column="0"
+                             Classes="StatusDot"
+                             Classes.On="{Binding IsDotOn}"
+                             Classes.Warn="{Binding IsDotWarn}"
+                             Classes.Off="{Binding IsDotOff}"
+                             Margin="0,0,8,0"
+                             VerticalAlignment="Center"
+                             ToolTip.Tip="{Binding DotTooltip}" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding Name}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center"
+                               Margin="0,0,8,0" />
+                    <StackPanel Grid.Column="2"
+                                Orientation="Horizontal"
+                                Spacing="6"
+                                VerticalAlignment="Center">
+                      <Border Background="Transparent"
+                              Padding="1"
+                              IsVisible="{Binding ShowReadWriteShareIcon}"
+                              ToolTip.Tip="{Binding ReadWriteShareTooltip}">
+                        <controls:SvgIcon Kind="FolderPen"
+                                          IconSize="13"
+                                          Foreground="{DynamicResource DotWarnBrush}" />
+                      </Border>
+                      <Border Background="Transparent"
+                              Padding="1"
+                              IsVisible="{Binding ShowTemporaryBadge}"
+                              ToolTip.Tip="{Binding TemporaryBadgeTooltip}">
+                        <controls:SvgIcon Kind="Hourglass"
+                                          IconSize="13"
+                                          Foreground="{DynamicResource InkMutedBrush}" />
+                      </Border>
+                      <Border Background="Transparent"
+                              Padding="1"
+                              IsVisible="{Binding ShowSavedStateBadge}"
+                              ToolTip.Tip="{Binding SavedStateBadgeTooltip}">
+                        <controls:SvgIcon Kind="Moon"
+                                          IconSize="13"
+                                          Foreground="{DynamicResource InkMutedBrush}" />
+                      </Border>
+                      <Border Background="Transparent"
+                              Padding="1"
+                              ToolTip.Tip="{Binding NetworkTooltip}">
+                        <controls:SvgIcon Kind="{Binding NetworkIcon}"
+                                          IconSize="13"
+                                          Foreground="{DynamicResource InkMutedBrush}" />
+                      </Border>
+                    </StackPanel>
+                  </Grid>
+                </DataTemplate>
+              </ComboBox.ItemTemplate>
+            </ComboBox>
+          </StackPanel>
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- PINNED COMPACT NOTICES (Only When Real Risk / Conflict Exists) -->
+      <Border Grid.Row="2"
+              IsVisible="{Binding HasAnyPinnedNotice}"
+              Padding="20,0,20,14">
+        <StackPanel Spacing="7">
+          <Border x:Name="LaunchOptionsBlockedBanner"
+                  IsVisible="{Binding HasBlockedItems}"
+                  Background="{DynamicResource DangerSoftBrush}"
+                  BorderBrush="{DynamicResource ToastErrorBorderBrush}"
+                  BorderThickness="1"
+                  CornerRadius="7"
+                  Padding="10,7">
+            <Grid ColumnDefinitions="Auto,*,Auto">
+              <controls:SvgIcon Grid.Column="0"
+                                Kind="Ban"
+                                IconSize="14"
+                                Foreground="{DynamicResource DangerBrush}"
+                                VerticalAlignment="Center"
+                                Margin="0,0,8,0" />
+              <TextBlock Grid.Column="1"
+                         Text="{Binding BlockedSummaryMessage}"
+                         FontSize="12"
+                         LineHeight="16"
+                         Foreground="{DynamicResource DangerBrush}"
+                         TextWrapping="Wrap"
+                         VerticalAlignment="Center"
+                         Margin="0,0,8,0" />
+              <Button Grid.Column="2"
+                      Classes="BtnQuietLink"
+                      Height="22"
+                      Padding="6,0"
+                      VerticalAlignment="Center"
+                      IsVisible="{Binding CanResolveBlockedBySwitchingToCopy}"
+                      Command="{Binding SwitchAllToCopyCommand}"
+                      Content="{Binding LaunchOptionsSwitchToCopyAction, Source={x:Static loc:Loc.Instance}}" />
+            </Grid>
+          </Border>
+
+          <Border x:Name="LaunchOptionsHostInstallBanner"
+                  IsVisible="{Binding HasHostInstalledWarning}"
+                  Background="{DynamicResource WarnSoftBrush}"
+                  BorderBrush="{DynamicResource ToastWarningBorderBrush}"
+                  BorderThickness="1"
+                  CornerRadius="7"
+                  Padding="10,7">
+            <Grid ColumnDefinitions="Auto,*">
+              <controls:SvgIcon Grid.Column="0"
+                                Kind="AlertTriangle"
+                                IconSize="14"
+                                Foreground="{DynamicResource DotWarnBrush}"
+                                VerticalAlignment="Center"
+                                Margin="0,0,8,0" />
+              <TextBlock Grid.Column="1"
+                         Text="{Binding HostInstalledWarningMessage}"
+                         FontSize="12"
+                         LineHeight="16"
+                         TextWrapping="Wrap"
+                         VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+
+          <Border x:Name="LaunchOptionsRwWarningBanner"
+                  IsVisible="{Binding ShowRwWarningBanner}"
+                  Background="{DynamicResource WarnSoftBrush}"
+                  BorderBrush="{DynamicResource ToastWarningBorderBrush}"
+                  BorderThickness="1"
+                  CornerRadius="7"
+                  Padding="10,7">
+            <Grid ColumnDefinitions="Auto,*">
+              <controls:SvgIcon Grid.Column="0"
+                                Kind="FolderPen"
+                                IconSize="14"
+                                Foreground="{DynamicResource DotWarnBrush}"
+                                VerticalAlignment="Center"
+                                Margin="0,0,8,0" />
+              <TextBlock Grid.Column="1"
+                         Text="{Binding RwWarningBannerText}"
+                         FontSize="12"
+                         LineHeight="16"
+                         TextWrapping="Wrap"
+                         VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+
+          <Border x:Name="LaunchOptionsSavedStateBanner"
+                  IsVisible="{Binding ShowSavedStateMapNotice}"
+                  Background="{DynamicResource WarnSoftBrush}"
+                  BorderBrush="{DynamicResource ToastWarningBorderBrush}"
+                  BorderThickness="1"
+                  CornerRadius="7"
+                  Padding="10,7">
+            <Grid ColumnDefinitions="Auto,*,Auto">
+              <controls:SvgIcon Grid.Column="0"
+                                Kind="Moon"
+                                IconSize="14"
+                                Foreground="{DynamicResource DotWarnBrush}"
+                                VerticalAlignment="Center"
+                                Margin="0,0,8,0" />
+              <TextBlock Grid.Column="1"
+                         Text="{Binding LaunchOptionsSavedStateMapNotice, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         LineHeight="16"
+                         TextWrapping="Wrap"
+                         VerticalAlignment="Center"
+                         Margin="0,0,8,0" />
+              <Button Grid.Column="2"
+                      Classes="BtnQuietLink"
+                      Height="22"
+                      Padding="6,0"
+                      VerticalAlignment="Center"
+                      Command="{Binding SwitchAllToCopyCommand}"
+                      Content="{Binding LaunchOptionsSwitchToCopyAction, Source={x:Static loc:Loc.Instance}}" />
+            </Grid>
+          </Border>
+
+          <Border x:Name="LaunchOptionsPlan9RestartBanner"
+                  IsVisible="{Binding ShowPlan9RestartNotice}"
+                  Background="{DynamicResource WarnSoftBrush}"
+                  BorderBrush="{DynamicResource ToastWarningBorderBrush}"
+                  BorderThickness="1"
+                  CornerRadius="7"
+                  Padding="10,7">
+            <Grid ColumnDefinitions="Auto,*,Auto">
+              <controls:SvgIcon Grid.Column="0"
+                                Kind="AlertTriangle"
+                                IconSize="14"
+                                Foreground="{DynamicResource DotWarnBrush}"
+                                VerticalAlignment="Center"
+                                Margin="0,0,8,0" />
+              <TextBlock Grid.Column="1"
+                         Text="{Binding LaunchOptionsPlan9RestartNotice, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         LineHeight="16"
+                         TextWrapping="Wrap"
+                         VerticalAlignment="Center"
+                         Margin="0,0,8,0" />
+              <Button Grid.Column="2"
+                      Classes="BtnQuietLink"
+                      Height="22"
+                      Padding="6,0"
+                      VerticalAlignment="Center"
+                      Command="{Binding SwitchAllToCopyCommand}"
+                      Content="{Binding LaunchOptionsSwitchToCopyAction, Source={x:Static loc:Loc.Instance}}" />
+            </Grid>
+          </Border>
+
+          <Border x:Name="LaunchOptionsEphemeralPlan9BlockedBanner"
+                  IsVisible="{Binding ShowEphemeralPlan9BlockedNotice}"
+                  Background="{DynamicResource DangerSoftBrush}"
+                  BorderBrush="{DynamicResource ToastErrorBorderBrush}"
+                  BorderThickness="1"
+                  CornerRadius="7"
+                  Padding="10,7">
+            <Grid ColumnDefinitions="Auto,*,Auto">
+              <controls:SvgIcon Grid.Column="0"
+                                Kind="Ban"
+                                IconSize="14"
+                                Foreground="{DynamicResource DangerBrush}"
+                                VerticalAlignment="Center"
+                                Margin="0,0,8,0" />
+              <TextBlock Grid.Column="1"
+                         Text="{Binding EphemeralPlan9BlockedMessage}"
+                         FontSize="12"
+                         LineHeight="16"
+                         Foreground="{DynamicResource DangerBrush}"
+                         TextWrapping="Wrap"
+                         VerticalAlignment="Center"
+                         Margin="0,0,8,0" />
+              <Button Grid.Column="2"
+                      Classes="BtnQuietLink"
+                      Height="22"
+                      Padding="6,0"
+                      VerticalAlignment="Center"
+                      Command="{Binding SwitchAllToCopyCommand}"
+                      Content="{Binding LaunchOptionsSwitchToCopyAction, Source={x:Static loc:Loc.Instance}}" />
+            </Grid>
+          </Border>
+        </StackPanel>
+      </Border>
+
+      <!-- CLEAN HAIRLINE FOOTER (Same Main Plane — Zero Heavy Gray Slab) -->
+      <Border Grid.Row="3"
+              Padding="20,12"
+              Background="{DynamicResource MainBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,0">
+        <StackPanel Orientation="Horizontal"
+                    HorizontalAlignment="Right"
+                    Spacing="8">
+          <Button Classes="BtnQuiet"
+                  Command="{Binding CancelCommand}"
+                  Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+          <Button x:Name="LaunchOptionsPrimaryButton"
+                  Classes="BtnPrimary"
+                  IsVisible="{Binding IsConfirmPrimary}"
+                  IsEnabled="{Binding CanConfirm}"
+                  Command="{Binding ConfirmCommand}"
+                  Content="{Binding ConfirmButtonLabel}" />
+          <Button x:Name="LaunchOptionsWarningButton"
+                  Classes="BtnWarning"
+                  IsVisible="{Binding IsConfirmWarning}"
+                  IsEnabled="{Binding CanConfirm}"
+                  Command="{Binding ConfirmCommand}"
+                  Content="{Binding ConfirmButtonLabel}" />
+        </StackPanel>
+      </Border>
+    </Grid>
+  </Border>
+</UserControl>

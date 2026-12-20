@@ -49,6 +49,9 @@ internal static partial class HostEnvironmentService
                 SandvisorConstants.Plan9ServiceId,
                 "Sandvisor HCS Plan 9 File Share");
             HvSocket.RegisterGuestCommunicationService(
+                SandvisorConstants.VirtualPlan9ServiceId,
+                "Sandvisor Virtual Read-Only Plan 9 Share");
+            HvSocket.RegisterGuestCommunicationService(
                 SandvisorConstants.VpnTunnelServiceId,
                 "Sandvisor Guest VPN Tunnel");
         }

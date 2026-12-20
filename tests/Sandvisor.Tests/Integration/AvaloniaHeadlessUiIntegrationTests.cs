@@ -330,6 +330,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
                 IpcCommands.RevokeAdminSession => HandleRevokeAdminSession(request),
 
+                IpcCommands.CancelLaunchOperation => HandleCancelLaunchOperation(request),
+
+                IpcCommands.UnmountSessionShare => HandleUnmountSessionShare(request),
+
                 _ => new IpcResponse(request.RequestId, Success: true, State: _state),
             };
 
@@ -350,6 +354,35 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         [
             new HostGpuDeviceInfo("NVIDIA GeForce RTX 4080", @"\\?\PCI#VEN_10DE", null),
         ];
+
+        public IReadOnlyList<CopyProgressInfo>? ActiveCopyOperations { get; set; }
+
+        public string? ActiveLaunchPhase { get; set; }
+
+        private IpcResponse HandleCancelLaunchOperation(IpcRequest request)
+        {
+            return new IpcResponse(request.RequestId, Success: true);
+        }
+
+        private IpcResponse HandleUnmountSessionShare(IpcRequest request)
+        {
+            if (!string.IsNullOrWhiteSpace(request.SandboxId) && !string.IsNullOrWhiteSpace(request.ShareId))
+            {
+                int idx = _running.FindIndex(r => string.Equals(r.SandboxId, request.SandboxId, StringComparison.OrdinalIgnoreCase));
+                if (idx >= 0 && _running[idx].ActiveSessionMounts is { Count: > 0 } mounts)
+                {
+                    List<SessionMountInfo> remaining = mounts
+                        .Where(m => !string.Equals(m.ShareId, request.ShareId, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    _running[idx] = _running[idx] with
+                    {
+                        ActiveSessionMounts = remaining.Count > 0 ? remaining : null,
+                    };
+                }
+            }
+
+            return new IpcResponse(request.RequestId, Success: true, State: _state, RunningSandboxes: [.. _running]);
+        }
 
         private IpcResponse HandleRemediateHostPrerequisites(IpcRequest request)
         {
@@ -441,8 +474,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                     ComputeSystemId: standbyEligible ? "standby-test" : null,
                     EstimatedMemoryMb: standbyEligible ? 128 : 0),
                 HostGpus: HostGpus,
+                ActiveLaunchPhase: ActiveLaunchPhase,
                 HasAdminAccess: HasAdminAccess,
                 HasOtherUsersResources: HasOtherUsersResources,
+                ActiveCopyOperations: ActiveCopyOperations,
                 IsHostEnvironmentReady: IsHostEnvironmentReady,
                 IsHostOsSupported: IsHostOsSupported,
                 IsHostRebootPending: IsHostRebootPending,
@@ -2218,8 +2253,12 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             double progressValue,
             string? valueStringOverride = null,
             bool isIndeterminate = false,
-            string? sandboxIdToOpen = null)
+            string? sandboxIdToOpen = null,
+            string? cancelActionArguments = null,
+            string? cancelActionLabel = null)
         {
+            _ = cancelActionArguments;
+            _ = cancelActionLabel;
             ProgressUpdates.Add(new RecordedProgressNotification(
                 tag,
                 group,
@@ -13950,6 +13989,471 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
             global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
             window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task FileMappingHomeLaunchOptionsSandboxesAndCopyProgressEndToEnd()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorFileMappingUi_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        string sampleFolder = Path.Combine(tempRoot, "ProjectWorkspace");
+        string sampleFile = Path.Combine(tempRoot, "Invoice.pdf");
+        string savedStateStub = Path.Combine(tempRoot, "saved-state.vmrs");
+        Directory.CreateDirectory(sampleFolder);
+        File.WriteAllText(sampleFile, "pdf-stub");
+        File.WriteAllBytes(savedStateStub, [0x56, 0x4D, 0x52, 0x53]);
+
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        try
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            SandvisorStateDocument seedState = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+
+            // Give Dev Workspace a SavedState file so we can verify gray dot + Moon + SavedState conflict notice.
+            List<SandboxProfile> updatedSandboxes = [.. seedState.Sandboxes];
+            int devIdx = updatedSandboxes.FindIndex(s => s.Id == DevSandboxId);
+            Assert.True(devIdx >= 0);
+            updatedSandboxes[devIdx] = updatedSandboxes[devIdx] with { SavedStateFilePath = savedStateStub };
+            seedState = seedState with { Sandboxes = updatedSandboxes };
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            List<RunningSandboxInfo> seedRunning =
+            [
+                new RunningSandboxInfo(
+                    ReviewSandboxId,
+                    "vm-review",
+                    "7-Zip Review Lab",
+                    LifecycleMode.Persistent,
+                    SandboxInstanceState.Running,
+                    ActiveWindowCount: 2,
+                    ActiveProcessCount: 2,
+                    LocalRdpTunnelPort: 54001,
+                    BorderAccentHex: "#0066CC",
+                    GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                    ProtectedPasswordBase64: null,
+                    StartedAtUtc: now,
+                    HasPlan9Device: true,
+                    ActiveSessionMounts:
+                    [
+                        new SessionMountInfo(
+                            ShareId: "s-rw-folder",
+                            HostPath: sampleFolder,
+                            GuestMountPath: @"C:\Shared\ProjectWorkspace",
+                            ReadOnly: false,
+                            IsFile: false,
+                            MountedAtUtc: now),
+                    ]),
+                new RunningSandboxInfo(
+                    "temp-filemap-noplan9",
+                    "vm-temp-filemap",
+                    "Disposable File Reader",
+                    LifecycleMode.Ephemeral,
+                    SandboxInstanceState.Running,
+                    ActiveWindowCount: 1,
+                    ActiveProcessCount: 1,
+                    LocalRdpTunnelPort: 54009,
+                    BorderAccentHex: "#0F766E",
+                    GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                    ProtectedPasswordBase64: null,
+                    StartedAtUtc: now,
+                    HasPlan9Device: false,
+                    ActiveSessionMounts:
+                    [
+                        new SessionMountInfo(
+                            ShareId: "vmap-file-1",
+                            HostPath: sampleFile,
+                            GuestMountPath: @"C:\Shared\Mapped Files\Invoice.pdf",
+                            ReadOnly: true,
+                            IsFile: true,
+                            MountedAtUtc: now),
+                        new SessionMountInfo(
+                            ShareId: "s-rw-temp",
+                            HostPath: sampleFolder,
+                            GuestMountPath: @"C:\Shared\ProjectWorkspace",
+                            ReadOnly: false,
+                            IsFile: false,
+                            MountedAtUtc: now),
+                    ]),
+            ];
+
+            var backend = new RecordingBackendClient(seedState, seedRunning);
+            using var rail = new RecordingRailSessionController();
+            var notifications = new RecordingNativeNotificationService();
+            using var viewModel = new MainViewModel(
+                backend,
+                rail,
+                nativeNotifications: notifications)
+            {
+                HomeLaunchResetDelayMs = 0,
+            };
+
+            var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false)
+            {
+                Width = 1160,
+                Height = 760,
+            };
+
+            try
+            {
+                window.Show();
+                await window.InitializeAsync();
+                PumpUi(window);
+
+                // 1. Home view: Icon-led File access dropdown synced with SelectedHomeFileDeliveryMode
+                //    + amber FolderPen RW indicator ONLY on RW-mounted sandbox.
+                Assert.True(viewModel.IsHomeDeliveryAuto);
+                Assert.Equal(FileDeliveryMode.Auto, viewModel.SelectedHomeFileDeliveryOption?.Mode);
+                HomeSandboxRowViewModel reviewRow = Assert.Single(viewModel.HomeSandboxes, r => r.SandboxId == ReviewSandboxId);
+                Assert.True(reviewRow.ShowReadWriteShareIcon);
+                HomeSandboxRowViewModel devRow = Assert.Single(viewModel.HomeSandboxes, r => r.SandboxId == DevSandboxId);
+                Assert.False(devRow.ShowReadWriteShareIcon);
+
+                CaptureIfRequested(window, captureDir, "file-mapping-home-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "file-mapping-home-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+
+                // Compact 820x560 layout check (zero clipping) + Japanese locale check.
+                window.Width = 820;
+                window.Height = 560;
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "file-mapping-home-compact-light.png", minWidth: 780, minHeight: 520);
+                window.Width = 1160;
+                window.Height = 760;
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.JapaneseLanguageCode);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "file-mapping-home-ja-light.png");
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                PumpUi(window);
+
+                // 2. Ironclad Home one-shot Read-Write rule: switching Target while MapReadWrite is armed
+                //    MUST NOT disarm MapReadWrite or clobber persisted delivery mode; dropping a folder
+                //    MUST open LaunchOptionsDialog (NOT launch directly) AND immediately reset Home to Auto!
+                viewModel.SelectedHomeFileDeliveryOption = Assert.Single(
+                    viewModel.HomeFileDeliveryOptions,
+                    o => o.Mode == FileDeliveryMode.MapReadWrite);
+                Assert.True(viewModel.IsHomeDeliveryMapRw);
+                viewModel.SetTargetExistingCommand.Execute(null);
+                PumpUi(window);
+                Assert.True(viewModel.IsHomeDeliveryMapRw);
+                viewModel.SetTargetNewCommand.Execute(null);
+                PumpUi(window);
+                Assert.True(viewModel.IsHomeDeliveryMapRw);
+
+                int launchesBeforeRwDrop = backend.SentRequests.Count(r => r.Command == IpcCommands.LaunchSandbox);
+                await viewModel.HandleDroppedPathsAsync([sampleFolder]);
+                PumpUi(window);
+
+                Assert.True(viewModel.IsLaunchOptionsOpen);
+                Assert.True(viewModel.IsHomeDeliveryAuto);
+                Assert.Equal(FileDeliveryMode.Auto, viewModel.SelectedHomeFileDeliveryOption?.Mode);
+                Assert.Equal(launchesBeforeRwDrop, backend.SentRequests.Count(r => r.Command == IpcCommands.LaunchSandbox));
+                Assert.True(viewModel.LaunchOptions.HasEffectiveReadWrite);
+                Assert.True(viewModel.LaunchOptions.ShowRwWarningBanner);
+                Assert.True(viewModel.LaunchOptions.IsConfirmWarning);
+
+                CaptureIfRequested(window, captureDir, "file-mapping-launch-options-rw-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "file-mapping-launch-options-rw-dark.png");
+
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "file-mapping-launch-options-rw-zh-light.png");
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                PumpUi(window);
+
+                viewModel.LaunchOptions.CancelCommand.Execute(null);
+                PumpUi(window);
+                Assert.False(viewModel.IsLaunchOptionsOpen);
+
+                // 3. Route 1 single-file LaunchOptionsDialog: only Copy and Read-Only focus tiles visible (NO RW!),
+                //    with single-file explanation surfaced via File access InfoTip.
+                viewModel.OpenLaunchOptionsDialog([sampleFile], deliveryOverride: FileDeliveryMode.Auto);
+                PumpUi(window);
+                Assert.True(viewModel.IsLaunchOptionsOpen);
+                Assert.True(viewModel.LaunchOptions.IsFilesOnly);
+                Assert.True(viewModel.LaunchOptions.ShowDeliveryTiles);
+                Assert.False(viewModel.LaunchOptions.ShowReadWriteDeliveryOption);
+                Assert.Equal(2, viewModel.LaunchOptions.DeliveryModeOptions.Count);
+                Assert.Equal("Invoice.pdf", viewModel.LaunchOptions.HeaderTitle);
+                Assert.Equal(LaunchNetworkOptionKind.InternetOnly, viewModel.LaunchOptions.SelectedNetworkOption?.Kind);
+                Assert.Contains(Loc.Instance.LaunchOptionsSingleFileRwNotice, viewModel.LaunchOptions.DeliverySectionInfoTip, StringComparison.Ordinal);
+                CaptureIfRequested(window, captureDir, "file-mapping-launch-options-file-light.png");
+                viewModel.LaunchOptions.CancelCommand.Execute(null);
+                PumpUi(window);
+
+                // 4. Mixed selection + SavedState conflict + Switch to isolated copy + Sensitive path block.
+                viewModel.OpenLaunchOptionsDialog([sampleFile, sampleFolder], deliveryOverride: FileDeliveryMode.Auto);
+                PumpUi(window);
+                Assert.True(viewModel.LaunchOptions.IsMixedSelection);
+                Assert.False(viewModel.LaunchOptions.ShowDeliveryTiles);
+                Assert.True(viewModel.LaunchOptions.ShowPerItemList);
+                Assert.Equal(4, viewModel.LaunchOptions.DeliveryModeOptions.Count);
+                viewModel.LaunchOptions.SetDeliveryMapRwCommand.Execute(null);
+                PumpUi(window);
+                Assert.Equal(FileDeliveryMode.MapReadWrite, viewModel.LaunchOptions.SelectedDeliveryOption?.Mode);
+                Assert.Contains(Loc.Instance.LaunchOptionsMixedFilesClampedNotice, viewModel.LaunchOptions.DeliverySectionInfoTip, StringComparison.Ordinal);
+                LaunchTargetItemViewModel mixedFileItem = Assert.Single(viewModel.LaunchOptions.Items, i => i.IsFile);
+                Assert.Equal(FileDeliveryMode.MapReadOnly, mixedFileItem.EffectiveMode);
+
+                // Custom per-item override (file -> Copy while folder stays RW) must NOT falsely highlight Auto
+                // and must clear Apply All selection (showing Custom placeholder) and mixed-clamped detail.
+                DeliveryChoiceOption copyChoice = Assert.Single(mixedFileItem.AvailableOptions, o => o.Mode == FileDeliveryMode.Copy);
+                mixedFileItem.SelectedOption = copyChoice;
+                PumpUi(window);
+                Assert.Null(viewModel.LaunchOptions.SelectedDeliveryMode);
+                Assert.Null(viewModel.LaunchOptions.SelectedDeliveryOption);
+                Assert.True(viewModel.LaunchOptions.ShowCustomDeliveryPlaceholder);
+                Assert.False(viewModel.LaunchOptions.IsDeliveryAuto);
+                Assert.All(viewModel.LaunchOptions.DeliveryModeOptions, o => Assert.False(o.IsSelected));
+                Assert.DoesNotContain(Loc.Instance.LaunchOptionsMixedFilesClampedNotice, viewModel.LaunchOptions.DeliverySectionInfoTip, StringComparison.Ordinal);
+                viewModel.LaunchOptions.SetDeliveryMapRwCommand.Execute(null);
+                PumpUi(window);
+
+                // Select SavedState sandbox (Dev Workspace) -> shows SavedState conflict banner & Switch to isolated copy!
+                viewModel.LaunchOptions.SetTargetExistingCommand.Execute(null);
+                SandboxListItemViewModel savedStateOpt = Assert.Single(
+                    viewModel.LaunchOptions.ExistingSandboxes,
+                    s => s.Id == DevSandboxId);
+                Assert.True(savedStateOpt.HasSavedState);
+                viewModel.LaunchOptions.SelectedExistingSandbox = savedStateOpt;
+                PumpUi(window);
+                Assert.True(viewModel.LaunchOptions.RequiresDiscardSavedState);
+                Assert.True(viewModel.LaunchOptions.ShowSavedStateMapNotice);
+                CaptureIfRequested(window, captureDir, "file-mapping-launch-options-mixed-savedstate-light.png");
+
+                // Select running Ephemeral sandbox without Plan 9 -> MUST block folder mapping instead of offering Restart!
+                SandboxListItemViewModel ephemeralNoPlan9Opt = Assert.Single(
+                    viewModel.LaunchOptions.ExistingSandboxes,
+                    s => s.Id == "temp-filemap-noplan9");
+                viewModel.LaunchOptions.SelectedExistingSandbox = ephemeralNoPlan9Opt;
+                PumpUi(window);
+                Assert.False(viewModel.LaunchOptions.RequiresRestartForPlan9);
+                Assert.True(viewModel.LaunchOptions.IsEphemeralPlan9Blocked);
+                Assert.True(viewModel.LaunchOptions.ShowEphemeralPlan9BlockedNotice);
+                Assert.False(viewModel.LaunchOptions.CanConfirm);
+
+                viewModel.LaunchOptions.SwitchAllToCopyCommand.Execute(null);
+                PumpUi(window);
+                Assert.False(viewModel.LaunchOptions.IsEphemeralPlan9Blocked);
+                Assert.True(viewModel.LaunchOptions.CanConfirm);
+                Assert.False(viewModel.LaunchOptions.RequiresDiscardSavedState);
+                Assert.False(viewModel.LaunchOptions.HasEffectiveReadWrite);
+                Assert.All(viewModel.LaunchOptions.Items, i => Assert.Equal(FileDeliveryMode.Copy, i.EffectiveMode));
+                viewModel.LaunchOptions.CancelCommand.Execute(null);
+                PumpUi(window);
+
+                // Sensitive path hard block disables confirm button (and hides Switch to copy for C:\Windows
+                // because Windows system folders are blocked under Copy as well).
+                string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                viewModel.OpenLaunchOptionsDialog([windowsDir], deliveryOverride: FileDeliveryMode.MapReadOnly);
+                PumpUi(window);
+                Assert.True(viewModel.LaunchOptions.HasBlockedItems);
+                Assert.False(viewModel.LaunchOptions.CanResolveBlockedBySwitchingToCopy);
+                Assert.False(viewModel.LaunchOptions.CanConfirm);
+                CaptureIfRequested(window, captureDir, "file-mapping-launch-options-blocked-light.png");
+                viewModel.LaunchOptions.CancelCommand.Execute(null);
+                PumpUi(window);
+
+                // 5. Direct Sandbox Row drop always resolves delivery as Auto regardless of Home File access toggle.
+                viewModel.SetHomeDeliveryCopyCommand.Execute(null);
+                Assert.True(viewModel.IsHomeDeliveryCopy);
+                await viewModel.HandleDroppedPathsAsync([sampleFolder], targetSandboxId: ReviewSandboxId);
+                PumpUi(window);
+                IpcRequest rowDropLaunch = backend.SentRequests.Last(r => r.Command == IpcCommands.LaunchSandbox);
+                Assert.Equal(ReviewSandboxId, rowDropLaunch.Launch?.SandboxId);
+                Assert.Equal(FileDeliveryMode.Auto, rowDropLaunch.Launch?.DeliveryMode);
+                viewModel.SetHomeDeliveryAutoCommand.Execute(null);
+
+                // 6. Live copy progress bar + Cancel + Continue in background + Top-Bar Status Popover!
+                var copyGate = new TaskCompletionSource<IpcResponse?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                string? capturedCopyOpId = null;
+                backend.CustomHandler = (req, _) =>
+                {
+                    if (req.Command == IpcCommands.LaunchSandbox && req.Launch is not null)
+                    {
+                        capturedCopyOpId = req.Launch.OperationId;
+                        backend.ActiveLaunchPhase = "Copying";
+                        backend.ActiveCopyOperations =
+                        [
+                            new CopyProgressInfo(
+                                OperationId: capturedCopyOpId ?? "op-copy-1",
+                                SandboxId: ReviewSandboxId,
+                                TargetName: "ProjectWorkspace",
+                                FilesCompleted: 42,
+                                TotalFiles: 120,
+                                BytesCopied: 180L * 1024 * 1024,
+                                TotalBytes: 420L * 1024 * 1024),
+                        ];
+                        return copyGate.Task;
+                    }
+
+                    if (req.Command == IpcCommands.CancelLaunchOperation)
+                    {
+                        copyGate.TrySetResult(new IpcResponse(
+                            req.RequestId,
+                            Success: false,
+                            ErrorMessage: "Copy canceled.",
+                            ErrorCode: IpcErrorCodes.OperationCanceled));
+                        return Task.FromResult<IpcResponse?>(new IpcResponse(req.RequestId, Success: true));
+                    }
+
+                    return Task.FromResult<IpcResponse?>(null);
+                };
+
+                viewModel.SetHomeDeliveryCopyCommand.Execute(null);
+                Task copyLaunchTask = viewModel.HandleDroppedPathsAsync([sampleFolder]);
+
+                DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+                while (!viewModel.IsHomeCopyProgressActive && DateTimeOffset.UtcNow < deadline)
+                {
+                    PumpUi(window);
+                    await Task.Delay(30);
+                }
+
+                PumpUi(window);
+                Assert.True(viewModel.IsHomeLaunching);
+                Assert.True(viewModel.IsHomeCopyProgressActive);
+                Assert.True(viewModel.HomeCopyProgressPercent > 30 && viewModel.HomeCopyProgressPercent < 60);
+                Assert.False(string.IsNullOrWhiteSpace(viewModel.HomeCopyProgressSummaryText));
+                CaptureIfRequested(window, captureDir, "file-mapping-copy-progress-light.png");
+
+                // Continue in background -> Home reveals sandbox list (composer cleanly dimmed while single-flight copy runs),
+                // Top-Bar Status Popover retains progress + Cancel!
+                viewModel.ContinueLaunchInBackgroundCommand.Execute(null);
+                viewModel.ToggleStatusPopoverCommand.Execute(null);
+                PumpUi(window);
+                Assert.True(viewModel.IsHomeLaunchBackgrounded);
+                Assert.False(viewModel.IsHomeComposerEnabled);
+                Assert.True(viewModel.HomeComposerOpacity < 1.0);
+                Assert.True(viewModel.IsStatusPopoverOpen);
+                Assert.True(viewModel.HasStatusPopoverActiveProgress);
+                Assert.Equal("42/120, 180.0 MB / 420.0 MB", viewModel.StatusPopoverActiveTaskSubtitle);
+                Assert.Equal(viewModel.HomeCopyProgressSummaryText, viewModel.StatusPopoverActiveTaskTooltip);
+                CaptureIfRequested(window, captureDir, "file-mapping-copy-popover-light.png");
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "file-mapping-copy-popover-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+
+                // Cancel from Status Popover sends CancelLaunchOperation and resolves cleanly.
+                await viewModel.CancelStatusPopoverTaskCommand.ExecuteAsync(null);
+                await copyLaunchTask;
+                backend.CustomHandler = null;
+                backend.ActiveCopyOperations = null;
+                backend.ActiveLaunchPhase = null;
+                viewModel.SetHomeDeliveryAutoCommand.Execute(null);
+                viewModel.CloseStatusPopoverCommand.Execute(null);
+                PumpUi(window);
+                Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.CancelLaunchOperation);
+                Assert.False(viewModel.IsHomeLaunching);
+
+                // 7. SandboxesView Folders & Devices: Temporary session mounts ALWAYS active even when HasPlan9Device == false!
+                viewModel.CurrentSection = NavigationSection.Sandboxes;
+                viewModel.Sandboxes.SelectSandboxById("temp-filemap-noplan9");
+                viewModel.Sandboxes.SelectTabFoldersCommand.Execute(null);
+                PumpUi(window);
+
+                Assert.False(viewModel.Sandboxes.CanEditTemporarySharesLive);
+                Assert.True(viewModel.Sandboxes.ShowSessionMountsSection);
+                Assert.True(viewModel.Sandboxes.CanManageSessionMounts);
+                Assert.Equal(2, viewModel.Sandboxes.ActiveSessionMounts.Count);
+
+                CaptureIfRequested(window, captureDir, "file-mapping-sandboxes-mounts-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "file-mapping-sandboxes-mounts-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+
+                // RO session mount unmounts in 1 click; RW session mount uses two-step confirmation!
+                SessionMountItemViewModel roMount = Assert.Single(viewModel.Sandboxes.ActiveSessionMounts, m => m.IsReadOnly);
+                SessionMountItemViewModel rwMount = Assert.Single(viewModel.Sandboxes.ActiveSessionMounts, m => m.IsReadWrite);
+
+                await viewModel.Sandboxes.UnmountSessionMountCommand.ExecuteAsync(rwMount);
+                PumpUi(window);
+                Assert.True(rwMount.IsConfirmingRwUnmount);
+                Assert.DoesNotContain(backend.SentRequests, r => r.Command == IpcCommands.UnmountSessionShare && r.ShareId == rwMount.ShareId);
+                CaptureIfRequested(window, captureDir, "file-mapping-sandboxes-mounts-rw-confirm-light.png");
+
+                await viewModel.Sandboxes.UnmountSessionMountCommand.ExecuteAsync(rwMount);
+                PumpUi(window);
+                Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.UnmountSessionShare && r.ShareId == rwMount.ShareId);
+
+                await viewModel.Sandboxes.UnmountSessionMountCommand.ExecuteAsync(roMount);
+                PumpUi(window);
+                Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.UnmountSessionShare && r.ShareId == roMount.ShareId);
+
+                // Route 1 in SandboxesView SharedFolders editor: selecting a file locks ReadOnly = true
+                // and surfaces the explanation on the disabled Read-only checkbox tooltip!
+                viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
+                PumpUi(window);
+                viewModel.Sandboxes.NewShareReadOnly = false;
+                viewModel.Sandboxes.NewShareHostPath = sampleFile;
+                PumpUi(window);
+                Assert.True(viewModel.Sandboxes.NewShareIsFile);
+                Assert.True(viewModel.Sandboxes.NewShareReadOnly);
+                Assert.False(viewModel.Sandboxes.CanToggleNewShareReadOnly);
+                Assert.Equal(Loc.Instance.SandboxesSingleFileReadOnlyHint, viewModel.Sandboxes.SingleFileReadOnlyTooltip);
+
+                // 8. ToastXmlBuilder Cancel action & TrayDaemonHost flag parsing (--map-ro / --copy-ephemeral).
+                string cancelXml = ToastXmlBuilder.BuildProgressToastXml(
+                    title: "Copying to Sandbox",
+                    sandboxIdToOpen: ReviewSandboxId,
+                    cancelActionLabel: "Cancel",
+                    cancelOperationId: "op-toast-99");
+                Assert.Contains("action=cancel-op&amp;opId=op-toast-99", cancelXml, StringComparison.Ordinal);
+
+                ToastActivationPayload parsedCancel = ToastXmlBuilder.ParseActivationArguments("action=cancel-op&opId=op-toast-99");
+                Assert.Equal(ToastXmlBuilder.ActionCancelOp, parsedCancel.Action);
+                Assert.Equal("op-toast-99", parsedCancel.OperationId);
+
+                Assert.True(TrayDaemonHost.TryExtractBackgroundRunCommand(
+                    ["--map-ro", sampleFile],
+                    out LifecycleMode mapRoLifecycle,
+                    out FileDeliveryMode mapRoDelivery,
+                    out List<string> mapRoPaths));
+                Assert.Equal(LifecycleMode.Ephemeral, mapRoLifecycle);
+                Assert.Equal(FileDeliveryMode.MapReadOnly, mapRoDelivery);
+                Assert.Equal([sampleFile], mapRoPaths);
+
+                Assert.True(TrayDaemonHost.TryExtractBackgroundRunCommand(
+                    ["--copy-ephemeral", sampleFolder],
+                    out LifecycleMode copyLifecycle,
+                    out FileDeliveryMode copyDelivery,
+                    out List<string> copyPaths));
+                Assert.Equal(LifecycleMode.Ephemeral, copyLifecycle);
+                Assert.Equal(FileDeliveryMode.Copy, copyDelivery);
+                Assert.Equal([sampleFolder], copyPaths);
+            }
+            finally
+            {
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                window.Close();
+                viewModel.Dispose();
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                try
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+            }
         }
     }
 

@@ -24,6 +24,10 @@ public static class SandvisorConstants
     public const uint Plan9Port = 50001;
     public static readonly Guid Plan9ServiceId = new("0000C351-FACB-11E6-BD58-64006A7986D3");
 
+    // Authenticated host-hosted virtual read-only 9P HvSocket port (maps to 0000C352-FACB-11E6-BD58-64006A7986D3)
+    public const uint VirtualPlan9Port = 50002;
+    public static readonly Guid VirtualPlan9ServiceId = new("0000C352-FACB-11E6-BD58-64006A7986D3");
+
     public const string DefaultDataRoot = @"C:\ProgramData\Sandvisor";
     public const string DefaultUpdatesStagingRoot = @"C:\ProgramData\SandvisorUpdates";
     public const string ServiceVersionFileName = "service-version.txt";
@@ -92,6 +96,8 @@ public static class IpcCommandNames
     public const string GrantAdminSession = "GrantAdminSession";
     public const string RevokeAdminSession = "RevokeAdminSession";
     public const string StageVerifiedUpdatePackage = "StageVerifiedUpdatePackage";
+    public const string CancelLaunchOperation = "CancelLaunchOperation";
+    public const string UnmountSessionShare = "UnmountSessionShare";
     public const string GetHostPrerequisites = "GetHostPrerequisites";
     public const string RemediateHostPrerequisites = "RemediateHostPrerequisites";
     public const string GetHostRemediationProgress = "GetHostRemediationProgress";
@@ -103,6 +109,11 @@ public static class IpcErrorCodes
     public const string ElevationRequired = "ElevationRequired";
     public const string UnauthorizedClient = "UnauthorizedClient";
     public const string AccessDenied = "AccessDenied";
+    public const string Plan9RestartRequired = "Plan9RestartRequired";
+    public const string SavedStateBlocksPlan9 = "SavedStateBlocksPlan9";
+    public const string SensitivePathBlocked = "SensitivePathBlocked";
+    public const string SingleFileReadWriteUnsupported = "SingleFileReadWriteUnsupported";
+    public const string OperationCanceled = "OperationCanceled";
     public const string HostEnvironmentNotReady = "HostEnvironmentNotReady";
 }
 
@@ -112,6 +123,9 @@ public static class GuestControlCommands
     public const string MountPlan9Share = "MountPlan9Share";
     public const string UnmountPlan9Share = "UnmountPlan9Share";
     public const string ReceiveFile = "ReceiveFile";
+    public const string PrepareDirectoryCopy = "PrepareDirectoryCopy";
+    public const string CleanupPartialPath = "CleanupPartialPath";
+    public const string GetVolumeFreeBytes = "GetVolumeFreeBytes";
     public const string ReadFile = "ReadFile";
     public const string LaunchProcess = "LaunchProcess";
     public const string GetActiveProcesses = "GetActiveProcesses";
@@ -157,6 +171,8 @@ public sealed record IpcRequest(
     TelemetryPageQueryRequest? TelemetryPageQuery = null,
     int? TargetProcessId = null,
     StageUpdatePackageRequest? StageUpdatePackage = null,
+    string? OperationId = null,
+    string? ShareId = null,
     HostRemediationActions? RemediationActions = null);
 
 public sealed record LaunchSandboxRequest(
@@ -171,7 +187,11 @@ public sealed record LaunchSandboxRequest(
     IReadOnlyList<string>? AdditionalTargetPaths = null,
     ClipboardMode? ClipboardOverride = null,
     bool? BehaviorMonitoringOverride = null,
-    GpuMode? GpuModeOverride = null);
+    GpuMode? GpuModeOverride = null,
+    FileDeliveryMode DeliveryMode = FileDeliveryMode.Auto,
+    IReadOnlyList<TargetDeliveryEntry>? TargetEntries = null,
+    bool RestartForPlan9IfNeeded = false,
+    string? OperationId = null);
 
 public sealed record BuildBaseImageRequest(
     string IsoPath,
@@ -224,6 +244,7 @@ public sealed record IpcResponse(
     bool HasActiveTemplateMaintenance = false,
     string? StagedUpdateInstallerPath = null,
     string? DiagnosticRedactionKey = null,
+    IReadOnlyList<CopyProgressInfo>? ActiveCopyOperations = null,
     bool IsHostEnvironmentReady = true,
     bool IsHostOsSupported = true,
     bool IsHostRebootPending = false,
@@ -280,7 +301,12 @@ public sealed record GuestControlRequest(
     string? VpnAdapterName = null,
     string? ExpectedGpuDriverHash = null,
     string? SessionKeyBase64 = null,
-    bool? RestrictGuestToHostClipboard = null);
+    bool? RestrictGuestToHostClipboard = null,
+    bool UseVirtualPlan9Auth = false,
+    long? LastWriteTimeUtcTicks = null,
+    bool SkipFlush = false,
+    bool SkipAclUpdate = false,
+    IReadOnlyList<string>? RelativeDirectories = null);
 
 public sealed record GuestControlResponse(
     string RequestId,
@@ -303,7 +329,10 @@ public sealed record GuestControlResponse(
     string? AgentInstanceId = null,
     bool? GpuReady = null,
     string? GpuStatusDetail = null,
-    int? AuthProtocolVersion = null);
+    int? AuthProtocolVersion = null,
+    bool? SupportsAuthenticatedVirtualPlan9 = null,
+    bool? SupportsStreamingDirectoryCopy = null,
+    long? FreeBytes = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
@@ -341,6 +370,13 @@ public sealed record GuestControlResponse(
 [JsonSerializable(typeof(HostVpnAdapterInfo))]
 [JsonSerializable(typeof(IReadOnlyList<HostVpnAdapterInfo>))]
 [JsonSerializable(typeof(StageUpdatePackageRequest))]
+[JsonSerializable(typeof(FileDeliveryMode))]
+[JsonSerializable(typeof(TargetDeliveryEntry))]
+[JsonSerializable(typeof(IReadOnlyList<TargetDeliveryEntry>))]
+[JsonSerializable(typeof(SessionMountInfo))]
+[JsonSerializable(typeof(IReadOnlyList<SessionMountInfo>))]
+[JsonSerializable(typeof(CopyProgressInfo))]
+[JsonSerializable(typeof(IReadOnlyList<CopyProgressInfo>))]
 [JsonSerializable(typeof(HostPrerequisiteItem))]
 [JsonSerializable(typeof(IReadOnlyList<HostPrerequisiteItem>))]
 [JsonSerializable(typeof(HostPrerequisiteReport))]

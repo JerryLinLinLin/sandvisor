@@ -175,7 +175,7 @@ public sealed partial class App : Application, IDisposable
                 && !string.IsNullOrWhiteSpace(bridgePipeName))
             {
                 var candidateBridge = new TrayHostBridgeClient(bridgePipeName);
-                if (candidateBridge.TryConnect())
+                if (candidateBridge.TryConnect(startReceiving: false))
                 {
                     bridgeClient = candidateBridge;
                     _trayBridgeClient = candidateBridge;
@@ -252,6 +252,10 @@ public sealed partial class App : Application, IDisposable
                 mainViewModel.Settings.ThemeModeChanged += OnSettingsChangedSyncTrayHost;
                 mainViewModel.Settings.DebugLoggingChanged += OnDebugChangedSyncTrayHost;
                 SandvisorLocalizer.LanguageChanged += OnLanguageChangedSyncTrayHost;
+
+                // Start the bridge read loop strictly AFTER all event handlers are subscribed
+                // so queued startup activations (e.g. >32 paths from Explorer) are never dropped.
+                bridgeClient.StartReceiving();
 
                 _ = InitializeTrayHostSyncAsync(bridgeClient, bridgeRail!, _mainWindow, mainViewModel, openSandboxId);
             }
@@ -348,6 +352,8 @@ public sealed partial class App : Application, IDisposable
             else if (string.Equals(arg, "--choose", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(arg, "--attach", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(arg, "--toast-activated", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--map-ro", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--copy-ephemeral", StringComparison.OrdinalIgnoreCase)
                 || arg.StartsWith("--run-", StringComparison.OrdinalIgnoreCase))
             {
                 return false;
@@ -375,11 +381,24 @@ public sealed partial class App : Application, IDisposable
             }
 
             if (string.Equals(arg, "--run-ephemeral", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(arg, "--run-persistent", StringComparison.OrdinalIgnoreCase))
+                || string.Equals(arg, "--run-persistent", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--map-ro", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--copy-ephemeral", StringComparison.OrdinalIgnoreCase))
             {
                 hasBackgroundRun = true;
-                while (i + 1 < args.Count && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                while (i + 1 < args.Count)
                 {
+                    if (string.Equals(args[i + 1], "--paths-file", StringComparison.OrdinalIgnoreCase) && i + 2 < args.Count)
+                    {
+                        i += 2;
+                        continue;
+                    }
+
+                    if (args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                    {
+                        break;
+                    }
+
                     i++;
                 }
             }
@@ -502,6 +521,17 @@ public sealed partial class App : Application, IDisposable
 
     private void OnStandaloneActionActivated(Sandvisor.Core.Models.ToastActivationPayload payload)
     {
+        if (string.Equals(payload.Action, ToastXmlBuilder.ActionCancelOp, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(payload.OperationId))
+        {
+            if (CurrentMainViewModel is { } vm)
+            {
+                _ = vm.CancelLaunchOperationByIdAsync(payload.OperationId);
+            }
+
+            return;
+        }
+
         if (string.Equals(payload.Action, ToastXmlBuilder.ActionOpenUpdates, StringComparison.OrdinalIgnoreCase))
         {
             Dispatcher.UIThread.Post(() => _ = HandleTrayBridgeActivationAsync(["--open-updates"], null));
@@ -730,7 +760,9 @@ public sealed partial class App : Application, IDisposable
             double progressValue,
             string? valueStringOverride = null,
             bool isIndeterminate = false,
-            string? sandboxIdToOpen = null)
+            string? sandboxIdToOpen = null,
+            string? cancelActionLabel = null,
+            string? cancelOperationId = null)
         {
             if (!bridgeClient.IsConnected)
             {
@@ -748,7 +780,9 @@ public sealed partial class App : Application, IDisposable
                 NotificationProgressValue: progressValue,
                 NotificationValueStringOverride: valueStringOverride,
                 NotificationIsIndeterminate: isIndeterminate,
-                NotificationSandboxId: string.IsNullOrWhiteSpace(sandboxIdToOpen) ? null : sandboxIdToOpen));
+                NotificationSandboxId: string.IsNullOrWhiteSpace(sandboxIdToOpen) ? null : sandboxIdToOpen,
+                NotificationCancelLabel: cancelActionLabel,
+                NotificationCancelOperationId: cancelOperationId));
         }
 
         public void UpdateProgress(

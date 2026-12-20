@@ -7,6 +7,7 @@ using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Shell;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
 using Sandvisor.Service.Networking;
@@ -766,9 +767,11 @@ internal sealed partial class SandboxStorageCoordinator
 
         if (incomingProfile.SharedFolders is { Count: > 0 })
         {
+            string? callerProfileDir = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
             for (int i = 0; i < incomingProfile.SharedFolders.Count; i++)
             {
-                string? rawHostPath = incomingProfile.SharedFolders[i].HostPath;
+                SharedFolderRule rule = incomingProfile.SharedFolders[i];
+                string? rawHostPath = rule.HostPath;
                 if (string.IsNullOrWhiteSpace(rawHostPath))
                 {
                     continue;
@@ -785,6 +788,44 @@ internal sealed partial class SandboxStorageCoordinator
                         Success: false,
                         ErrorMessage: ex.Message,
                         ErrorCode: IpcErrorCodes.AccessDenied);
+                }
+
+                bool effectiveIsFile = rule.IsFile;
+                try
+                {
+                    (bool existsAsFile, bool existsAsDir) = PipeSecurityHelper.RunAsCaller(
+                        caller,
+                        () => (File.Exists(rawHostPath), Directory.Exists(rawHostPath)));
+                    if (existsAsFile && !existsAsDir)
+                    {
+                        effectiveIsFile = true;
+                    }
+                    else if (existsAsDir && !existsAsFile)
+                    {
+                        effectiveIsFile = false;
+                    }
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Policy check below still validates syntax/rules; runtime mount enforces caller ACL.
+                }
+
+                FileDeliveryMode ruleMode = rule.UseSingleCopy
+                    ? FileDeliveryMode.Copy
+                    : (rule.ReadOnly ? FileDeliveryMode.MapReadOnly : FileDeliveryMode.MapReadWrite);
+                HostPathPolicyEvaluation policy = HostPathMappingPolicy.Evaluate(
+                    rawHostPath,
+                    isFile: effectiveIsFile,
+                    ruleMode,
+                    dataRootPath: _configStore.DataRootPath,
+                    callerUserProfilePath: callerProfileDir);
+                if (policy.IsBlocked)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: policy.Message ?? SandvisorLocalizer.Format("ServiceErr.PathBlockedSystem", rawHostPath),
+                        ErrorCode: policy.ErrorCode ?? IpcErrorCodes.SensitivePathBlocked);
                 }
             }
         }
@@ -2259,13 +2300,21 @@ internal sealed partial class SandboxStorageCoordinator
         CancellationToken cancellationToken)
     {
         IReadOnlyList<ActivePlan9Mount> activeMounts = session.GetProfilePlan9MountsSnapshot();
-        List<SharedFolderRule> nextPlan9Rules = [];
+        List<SharedFolderRule> nextPlan9FolderRules = [];
+        List<SharedFolderRule> nextVirtualFileRules = [];
         for (int i = 0; i < updatedProfile.SharedFolders.Count; i++)
         {
             SharedFolderRule rule = updatedProfile.SharedFolders[i];
             if (!rule.UseSingleCopy && !string.IsNullOrWhiteSpace(rule.HostPath))
             {
-                nextPlan9Rules.Add(rule);
+                if (rule.IsFile)
+                {
+                    nextVirtualFileRules.Add(rule);
+                }
+                else
+                {
+                    nextPlan9FolderRules.Add(rule);
+                }
             }
         }
 
@@ -2273,21 +2322,23 @@ internal sealed partial class SandboxStorageCoordinator
         for (int i = 0; i < activeMounts.Count; i++)
         {
             ActivePlan9Mount active = activeMounts[i];
-            if (!ContainsMatchingRule(nextPlan9Rules, active))
+            if (!ContainsMatchingRule(nextPlan9FolderRules, active))
             {
                 toRemove.Add(active);
             }
         }
 
         List<SharedFolderRule> toAdd = [];
-        for (int i = 0; i < nextPlan9Rules.Count; i++)
+        for (int i = 0; i < nextPlan9FolderRules.Count; i++)
         {
-            SharedFolderRule next = nextPlan9Rules[i];
+            SharedFolderRule next = nextPlan9FolderRules[i];
             if (!ContainsMatchingMount(activeMounts, next))
             {
                 toAdd.Add(next);
             }
         }
+
+        bool anySharedFolderLiveApplied = false;
 
         if (toRemove.Count > 0 || toAdd.Count > 0)
         {
@@ -2336,13 +2387,33 @@ internal sealed partial class SandboxStorageCoordinator
                         share,
                         caller,
                         cancellationToken).ConfigureAwait(false);
-                    await _guestControlClient.MountPlan9ShareAsync(
-                        session.RuntimeVmId,
-                        lockedShare.AccessName,
-                        mountPoint,
-                        rule.ReadOnly,
-                        lockedShare.Port,
-                        cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        await _guestControlClient.MountPlan9ShareAsync(
+                            session.RuntimeVmId,
+                            lockedShare.AccessName,
+                            mountPoint,
+                            rule.ReadOnly,
+                            lockedShare.Port,
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        try
+                        {
+                            await _hcsComputeManager.RemovePlan9ShareRuntimeAsync(
+                                session.SystemHandle,
+                                lockedShare,
+                                session.ComputeSystemId,
+                                CancellationToken.None).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // Best-effort rollback of unmounted HCS share.
+                        }
+
+                        throw;
+                    }
 
                     session.AddProfilePlan9Mount(new ActivePlan9Mount(
                         RuleId: rule.Id,
@@ -2350,7 +2421,8 @@ internal sealed partial class SandboxStorageCoordinator
                         GuestMountPoint: mountPoint,
                         ReadOnly: rule.ReadOnly,
                         Share: lockedShare,
-                        ConfiguredHostPath: rule.HostPath));
+                        ConfiguredHostPath: rule.HostPath,
+                        MountedAtUtc: DateTimeOffset.UtcNow));
                     addedMountPoints ??= [];
                     addedMountPoints.Add(mountPoint);
                     LogLivePlan9MountAdded(_logger, session.SandboxId, lockedShare.AccessName, mountPoint, rule.ReadOnly);
@@ -2370,8 +2442,128 @@ internal sealed partial class SandboxStorageCoordinator
                     }
                 }
 
-                liveApplied.Add("SharedFolders");
+                anySharedFolderLiveApplied = true;
             }
+        }
+
+        // Handle persisted live single-file rules via T2 authenticated virtual 9P independently of HasPlan9Device.
+        IReadOnlyList<ActiveVirtualPlan9Mount> allVirtualMounts = session.GetVirtualPlan9MountsSnapshot();
+        List<ActiveVirtualPlan9Mount> activeProfileVirtualMounts = [];
+        for (int i = 0; i < allVirtualMounts.Count; i++)
+        {
+            if (allVirtualMounts[i].IsProfileRule)
+            {
+                activeProfileVirtualMounts.Add(allVirtualMounts[i]);
+            }
+        }
+
+        List<ActiveVirtualPlan9Mount> virtualToRemove = [];
+        for (int i = 0; i < activeProfileVirtualMounts.Count; i++)
+        {
+            ActiveVirtualPlan9Mount vmMount = activeProfileVirtualMounts[i];
+            bool stillPresent = false;
+            for (int j = 0; j < nextVirtualFileRules.Count; j++)
+            {
+                if (IsVirtualMountMatchingRule(vmMount, nextVirtualFileRules[j]))
+                {
+                    stillPresent = true;
+                    break;
+                }
+            }
+
+            if (!stillPresent)
+            {
+                virtualToRemove.Add(vmMount);
+            }
+        }
+
+        List<SharedFolderRule> virtualToAdd = [];
+        for (int i = 0; i < nextVirtualFileRules.Count; i++)
+        {
+            SharedFolderRule next = nextVirtualFileRules[i];
+            bool alreadyActive = false;
+            for (int j = 0; j < activeProfileVirtualMounts.Count; j++)
+            {
+                if (IsVirtualMountMatchingRule(activeProfileVirtualMounts[j], next))
+                {
+                    alreadyActive = true;
+                    break;
+                }
+            }
+
+            if (!alreadyActive)
+            {
+                virtualToAdd.Add(next);
+            }
+        }
+
+        if (virtualToRemove.Count > 0 || virtualToAdd.Count > 0)
+        {
+            if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+            {
+                throw new InvalidOperationException(
+                    SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
+            }
+
+            for (int i = 0; i < virtualToRemove.Count; i++)
+            {
+                await _runtime.UnmountVirtualPlan9EntryOnSessionAsync(session, virtualToRemove[i], cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            List<string>? addedVirtualMountPoints = null;
+            for (int i = 0; i < virtualToAdd.Count; i++)
+            {
+                SharedFolderRule rule = virtualToAdd[i];
+                bool hostFileExists = PipeSecurityHelper.RunAsCaller(caller, () => File.Exists(rule.HostPath));
+                if (!hostFileExists)
+                {
+                    LogMissingSharedFolderHostPath(_logger, session.SandboxId, rule.HostPath);
+                    continue;
+                }
+
+                string shareId = string.IsNullOrWhiteSpace(rule.Id) ? $"vprof-{Guid.NewGuid().ToString("N")[..8]}" : rule.Id;
+                string accessName = $"vprof-{Guid.NewGuid().ToString("N")[..8]}";
+                string fileName = Path.GetFileName(rule.HostPath);
+                string mountPoint = SandboxRuntimeCoordinator.ResolveVirtualFileProfileMountPoint(rule, accessName);
+
+                _ = await _runtime.MountVirtualPlan9FileOnSessionAsync(
+                    session,
+                    shareId,
+                    accessName,
+                    fileName,
+                    rule.HostPath,
+                    mountPoint,
+                    isProfileRule: true,
+                    shareAlreadyMountedInGuest: false,
+                    caller,
+                    cancellationToken).ConfigureAwait(false);
+
+                addedVirtualMountPoints ??= [];
+                addedVirtualMountPoints.Add(mountPoint);
+                LogLivePlan9MountAdded(_logger, session.SandboxId, accessName, mountPoint, readOnly: true);
+            }
+
+            if (addedVirtualMountPoints is { Count: > 0 } && !session.IsTemplateMaintenance)
+            {
+                session.RecordWatchLaunchPaths(addedVirtualMountPoints);
+                if (session.RuntimeVmId != Guid.Empty)
+                {
+                    _ = await _guestControlClient.ConfigureTelemetryAsync(
+                        session.RuntimeVmId,
+                        telemetryEnabled: null,
+                        trackInteractiveShellChildren: null,
+                        watchLaunchPaths: addedVirtualMountPoints,
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            anySharedFolderLiveApplied = true;
+        }
+
+        if (anySharedFolderLiveApplied)
+        {
+            liveApplied.Add("SharedFolders");
         }
 
         if (previousProfile is not null
@@ -2546,7 +2738,7 @@ internal sealed partial class SandboxStorageCoordinator
             for (int i = 0; i < nextProfile.SharedFolders.Count; i++)
             {
                 SharedFolderRule rule = nextProfile.SharedFolders[i];
-                if (!rule.UseSingleCopy && !string.IsNullOrWhiteSpace(rule.HostPath))
+                if (!rule.UseSingleCopy && !rule.IsFile && !string.IsNullOrWhiteSpace(rule.HostPath))
                 {
                     nextPlan9Rules.Add(rule);
                 }
@@ -2566,6 +2758,50 @@ internal sealed partial class SandboxStorageCoordinator
                 {
                     return true;
                 }
+            }
+        }
+
+        // Single-file live T2 mounts apply live even when HasPlan9Device is false.
+        IReadOnlyList<ActiveVirtualPlan9Mount> activeVirtual = session.GetVirtualPlan9MountsSnapshot();
+        List<ActiveVirtualPlan9Mount> profileVirtual = [];
+        for (int i = 0; i < activeVirtual.Count; i++)
+        {
+            if (activeVirtual[i].IsProfileRule)
+            {
+                profileVirtual.Add(activeVirtual[i]);
+            }
+        }
+
+        List<SharedFolderRule> nextVirtualRules = [];
+        for (int i = 0; i < nextProfile.SharedFolders.Count; i++)
+        {
+            SharedFolderRule rule = nextProfile.SharedFolders[i];
+            if (!rule.UseSingleCopy && rule.IsFile && !string.IsNullOrWhiteSpace(rule.HostPath))
+            {
+                nextVirtualRules.Add(rule);
+            }
+        }
+
+        if (profileVirtual.Count != nextVirtualRules.Count)
+        {
+            return true;
+        }
+
+        for (int i = 0; i < profileVirtual.Count; i++)
+        {
+            bool found = false;
+            for (int j = 0; j < nextVirtualRules.Count; j++)
+            {
+                if (IsVirtualMountMatchingRule(profileVirtual[i], nextVirtualRules[j]))
+                {
+                    found = true;
+                    break;
+                }
+            }
+
+            if (!found)
+            {
+                return true;
             }
         }
 
@@ -2663,10 +2899,30 @@ internal sealed partial class SandboxStorageCoordinator
             SharedFolderRule b = rightLive[i];
             if (!string.Equals(a.HostPath?.Trim(), b.HostPath?.Trim(), StringComparison.OrdinalIgnoreCase)
                 || !string.Equals(a.GuestMountPath?.Trim(), b.GuestMountPath?.Trim(), StringComparison.OrdinalIgnoreCase)
-                || a.ReadOnly != b.ReadOnly)
+                || a.ReadOnly != b.ReadOnly
+                || a.IsFile != b.IsFile)
             {
                 return false;
             }
+        }
+
+        return true;
+    }
+
+    private static bool IsVirtualMountMatchingRule(ActiveVirtualPlan9Mount mount, SharedFolderRule rule)
+    {
+        string configuredHost = mount.ConfiguredHostPath ?? mount.HostPath;
+        if (!string.Equals(configuredHost.Trim(), rule.HostPath.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(rule.GuestMountPath))
+        {
+            return string.Equals(
+                Path.TrimEndingDirectorySeparator(mount.GuestMountPoint.Trim()),
+                Path.TrimEndingDirectorySeparator(rule.GuestMountPath.Trim()),
+                StringComparison.OrdinalIgnoreCase);
         }
 
         return true;

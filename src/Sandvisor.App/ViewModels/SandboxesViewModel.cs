@@ -9,6 +9,7 @@ using Sandvisor.App.Localization;
 using Sandvisor.App.Services;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Shell;
 
 namespace Sandvisor.App.ViewModels;
 
@@ -87,6 +88,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     private SandboxProfile? _lastLoadedProfile;
     private TemplateOptionItem? _confirmedTemplateOption;
     private string _defaultBorderAccentHex = "#0066CC";
+    private string? _dataRootPath;
     private bool _defaultBehaviorMonitoring = true;
     private bool _loadingSelection;
     private bool _suppressAutoSave;
@@ -192,6 +194,18 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public ObservableCollection<HostGpuOptionItem> GpuDeviceOptions { get; } = [];
 
     public ObservableCollection<SharedFolderItemViewModel> EditSharedFolders { get; } = [];
+
+    public ObservableCollection<SessionMountItemViewModel> ActiveSessionMounts { get; } = [];
+
+    public bool HasActiveSessionMounts => ActiveSessionMounts.Count > 0;
+
+    public bool HasNoActiveSessionMounts => ActiveSessionMounts.Count == 0;
+
+    public bool ShowSessionMountsSection => IsSelectedSandboxRunning && !IsSelectedSandboxOutdated;
+
+    public bool CanManageSessionMounts => ShowSessionMountsSection && !IsSelectedSandboxAgentUnresponsive;
+
+    public double SessionMountsOpacity => IsSelectedSandboxAgentUnresponsive ? 0.46 : 1.0;
 
     public ObservableCollection<SnapshotItemViewModel> EditSnapshots { get; } = [];
 
@@ -429,7 +443,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public double NetworkTabOpacity => CanEditTemporaryNetworkLive ? 1.0 : 0.42;
 
     public bool CanEditTemporarySharesLive => !IsSelectedSandboxTemporary
-        || SelectedSandboxItem is { HasPlan9Device: true };
+        || SelectedSandboxItem is { IsRunning: true, HasPlan9Device: true };
 
     public double FoldersTabOpacity => CanEditTemporarySharesLive ? 1.0 : 0.42;
 
@@ -748,16 +762,31 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     // ---------- Folders & Devices Tab Fields ----------
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanToggleNewShareReadOnly))]
+    [NotifyPropertyChangedFor(nameof(SingleFileReadOnlyTooltip))]
     public partial string NewShareHostPath { get; set; }
 
     [ObservableProperty]
     public partial string NewShareGuestMountPath { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanToggleNewShareReadOnly))]
+    [NotifyPropertyChangedFor(nameof(SingleFileReadOnlyTooltip))]
+    public partial bool NewShareIsFile { get; set; }
+
+    [ObservableProperty]
     public partial bool NewShareReadOnly { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanToggleNewShareReadOnly))]
+    [NotifyPropertyChangedFor(nameof(SingleFileReadOnlyTooltip))]
     public partial bool NewShareUseSingleCopy { get; set; }
+
+    public bool CanToggleNewShareReadOnly => !(NewShareIsFile && !NewShareUseSingleCopy);
+
+    public string? SingleFileReadOnlyTooltip => NewShareIsFile && !NewShareUseSingleCopy
+        ? Loc.Instance.SandboxesSingleFileReadOnlyHint
+        : null;
 
     [ObservableProperty]
     public partial ClipboardOptionItem? EditSelectedClipboardMode { get; set; }
@@ -824,6 +853,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         _defaultBorderAccentHex = string.IsNullOrWhiteSpace(state.Settings.DefaultBorderAccentHex)
             ? "#0066CC"
             : state.Settings.DefaultBorderAccentHex;
+        _dataRootPath = state.Settings.DataRootPath;
         _defaultBehaviorMonitoring = state.Settings.EnableBehaviorMonitoring;
 
         _runningById.Clear();
@@ -883,6 +913,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             bool isOutdated = !string.IsNullOrWhiteSpace(transientProfile.TemplateId)
                 ? GuestEnvironmentCompatibility.IsSandboxOutdated(state, transientProfile)
                 : !GuestEnvironmentCompatibility.HasAnyCompatibleBaseImage(state);
+            bool hasRwShare = HasActiveReadWriteShare(running);
             SandboxListItemViewModel? existingItem = FindListItem(running.SandboxId);
             if (existingItem is not null)
             {
@@ -894,6 +925,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 existingItem.HasPendingHardwareRestart = running.HasPendingHardwareRestart;
                 existingItem.IsOutdated = isOutdated;
                 existingItem.AgentHealth = running.AgentHealth;
+                existingItem.HasActiveReadWriteShare = hasRwShare;
                 existingItem.BusyAction = busyAction;
             }
             else
@@ -907,7 +939,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                     isOutdated: isOutdated,
                     agentHealth: running.AgentHealth,
                     hasGpuPv: running.HasGpuPv,
-                    hasPendingHardwareRestart: running.HasPendingHardwareRestart)
+                    hasPendingHardwareRestart: running.HasPendingHardwareRestart,
+                    hasActiveReadWriteShare: hasRwShare)
                 {
                     BusyAction = busyAction,
                 };
@@ -923,6 +956,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             bool hasPlan9Device = runInfo?.HasPlan9Device ?? false;
             bool hasGpuPv = runInfo?.HasGpuPv ?? false;
             bool hasPendingHardwareRestart = runInfo?.HasPendingHardwareRestart ?? false;
+            bool hasRwShare = isRunning && runInfo is not null && HasActiveReadWriteShare(runInfo);
             GuestAgentHealth agentHealth = isRunning
                 ? (runInfo?.AgentHealth ?? GuestAgentHealth.Healthy)
                 : GuestAgentHealth.Healthy;
@@ -939,6 +973,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 existingItem.HasPendingHardwareRestart = hasPendingHardwareRestart;
                 existingItem.IsOutdated = isOutdated;
                 existingItem.AgentHealth = agentHealth;
+                existingItem.HasActiveReadWriteShare = hasRwShare;
                 existingItem.BusyAction = busyAction;
             }
             else
@@ -952,7 +987,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                     isOutdated: isOutdated,
                     agentHealth: agentHealth,
                     hasGpuPv: hasGpuPv,
-                    hasPendingHardwareRestart: hasPendingHardwareRestart)
+                    hasPendingHardwareRestart: hasPendingHardwareRestart,
+                    hasActiveReadWriteShare: hasRwShare)
                 {
                     BusyAction = busyAction,
                 };
@@ -983,11 +1019,13 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 ClearPendingRestartNotice();
             }
 
+            SyncActiveSessionMounts(nextSelection.Id);
             NotifySelectionRuntimeProperties();
         }
         else
         {
             _lastLoadedProfile = null;
+            ActiveSessionMounts.Clear();
             ClearPendingRestartNotice();
             NotifySelectionRuntimeProperties();
         }
@@ -1074,6 +1112,11 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             EditSharedFolders[i].RefreshLocalizedText();
         }
 
+        for (int i = 0; i < ActiveSessionMounts.Count; i++)
+        {
+            ActiveSessionMounts[i].RefreshLocalizedText();
+        }
+
         for (int i = 0; i < EditSnapshots.Count; i++)
         {
             EditSnapshots[i].RefreshLocalizedText();
@@ -1109,6 +1152,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(SandboxListToggleTooltip));
         OnPropertyChanged(nameof(TemporaryPersistentOnlyTooltip));
         OnPropertyChanged(nameof(TemporarySingleCopyTooltip));
+        OnPropertyChanged(nameof(SingleFileReadOnlyTooltip));
         OnPropertyChanged(nameof(TemporaryDevicesTooltip));
         OnPropertyChanged(nameof(EditProcessorCountDisplay));
         OnPropertyChanged(nameof(EditMemoryLimitDisplay));
@@ -1179,6 +1223,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         }
 
         LoadEditorFromProfile(value?.Profile);
+        SyncActiveSessionMounts(value?.Id);
         NotifySelectionRuntimeProperties();
 
         ApplyStatusTelemetry(null);
@@ -1376,7 +1421,15 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         string trimmed = value.Trim().Trim('"');
         if (string.IsNullOrWhiteSpace(trimmed))
         {
+            NewShareIsFile = false;
             return;
+        }
+
+        bool detectedFile = File.Exists(trimmed) && !Directory.Exists(trimmed);
+        NewShareIsFile = detectedFile;
+        if (detectedFile && !NewShareUseSingleCopy)
+        {
+            NewShareReadOnly = true;
         }
 
         string currentGuest = NewShareGuestMountPath.Trim();
@@ -1384,6 +1437,22 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             || currentGuest.StartsWith(SandvisorConstants.DefaultGuestSharesRoot + @"\", StringComparison.OrdinalIgnoreCase))
         {
             NewShareGuestMountPath = BuildDefaultGuestMountPath(trimmed);
+        }
+    }
+
+    partial void OnNewShareUseSingleCopyChanged(bool value)
+    {
+        if (NewShareIsFile && !value)
+        {
+            NewShareReadOnly = true;
+        }
+    }
+
+    partial void OnNewShareReadOnlyChanged(bool value)
+    {
+        if (NewShareIsFile && !NewShareUseSingleCopy && !value)
+        {
+            NewShareReadOnly = true;
         }
     }
 
@@ -1621,7 +1690,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             disabledTooltip: Loc.Instance.SandboxesTempPortForwardingTooltip);
     }
 
-    // ---------- Shared Folders ----------
+    // ---------- Shared Folders & Temporary Session Mounts ----------
 
     [RelayCommand]
     private void AddSharedFolder()
@@ -1637,6 +1706,42 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             return;
         }
 
+        bool isFile = (File.Exists(hostPath) && !Directory.Exists(hostPath)) || NewShareIsFile;
+        bool useSingleCopy = IsSelectedSandboxTemporary ? false : NewShareUseSingleCopy;
+        bool readOnly = isFile && !useSingleCopy ? true : NewShareReadOnly;
+
+        FileDeliveryMode deliveryMode = useSingleCopy
+            ? FileDeliveryMode.Copy
+            : readOnly
+                ? FileDeliveryMode.MapReadOnly
+                : FileDeliveryMode.MapReadWrite;
+
+        HostPathPolicyEvaluation evaluation = HostPathMappingPolicy.Evaluate(
+            hostPath,
+            isFile: isFile,
+            deliveryMode,
+            dataRootPath: _dataRootPath,
+            callerUserProfilePath: Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        if (evaluation.IsBlocked)
+        {
+            ShowToast(
+                Loc.Instance.LaunchOptionsSensitivePathBlockedTitle,
+                evaluation.Message ?? Loc.Instance.CommonError,
+                ToastSeverity.Error);
+            return;
+        }
+
+        if (IsSelectedSandboxTemporary
+            && !isFile
+            && SelectedSandboxItem is not { HasPlan9Device: true })
+        {
+            ShowToast(
+                Loc.Instance.DialogErrorTitle,
+                SandvisorLocalizer.Format("ServiceErr.Plan9RestartRequired", SelectedSandboxItem?.Name ?? string.Empty),
+                ToastSeverity.Warning);
+            return;
+        }
+
         string guestMount = string.IsNullOrWhiteSpace(NewShareGuestMountPath)
             ? BuildDefaultGuestMountPath(hostPath)
             : NewShareGuestMountPath.Trim();
@@ -1645,12 +1750,14 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             Id: Guid.NewGuid().ToString("N"),
             HostPath: hostPath,
             GuestMountPath: guestMount,
-            ReadOnly: NewShareReadOnly,
-            UseSingleCopy: IsSelectedSandboxTemporary ? false : NewShareUseSingleCopy);
+            ReadOnly: readOnly,
+            UseSingleCopy: useSingleCopy,
+            IsFile: isFile);
 
         EditSharedFolders.Add(new SharedFolderItemViewModel(rule));
         NewShareHostPath = string.Empty;
         NewShareGuestMountPath = string.Empty;
+        NewShareIsFile = false;
         OnPropertyChanged(nameof(HasSharedFolders));
         OnPropertyChanged(nameof(HasNoSharedFolders));
         TriggerAutoSave(debounce: false, Loc.Instance.SandboxesApplyingShares);
@@ -1668,6 +1775,138 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasSharedFolders));
         OnPropertyChanged(nameof(HasNoSharedFolders));
         TriggerAutoSave(debounce: false, Loc.Instance.SandboxesApplyingShares);
+    }
+
+    [RelayCommand]
+    private async Task UnmountSessionMountAsync(SessionMountItemViewModel? mount)
+    {
+        if (mount is null
+            || mount.IsUnmounting
+            || !CanManageSessionMounts
+            || SelectedSandboxItem is null)
+        {
+            return;
+        }
+
+        if (mount.IsReadWrite && !mount.IsConfirmingRwUnmount)
+        {
+            mount.IsConfirmingRwUnmount = true;
+            return;
+        }
+
+        string sandboxId = SelectedSandboxItem.Id;
+        mount.IsConfirmingRwUnmount = false;
+        mount.IsUnmounting = true;
+        try
+        {
+            IpcResponse response = await _backend.UnmountSessionShareAsync(sandboxId, mount.ShareId);
+            if (!response.Success)
+            {
+                mount.IsUnmounting = false;
+                ShowToast(
+                    Loc.Instance.DialogErrorTitle,
+                    response.ErrorMessage ?? Loc.Instance.CommonError,
+                    ToastSeverity.Error);
+                return;
+            }
+
+            ActiveSessionMounts.Remove(mount);
+            OnPropertyChanged(nameof(HasActiveSessionMounts));
+            OnPropertyChanged(nameof(HasNoActiveSessionMounts));
+            ShowToast(
+                Loc.Instance.SandboxesSessionMountsSection,
+                Loc.FormatApp("Sandboxes.SessionMountUnmountedToast", mount.DisplayName));
+            await _refreshStateAsync();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            mount.IsUnmounting = false;
+            ShowToast(Loc.Instance.DialogErrorTitle, ex.Message, ToastSeverity.Error);
+        }
+    }
+
+    internal static bool HasActiveReadWriteShare(RunningSandboxInfo running)
+    {
+        if (running.ActiveSessionMounts is { Count: > 0 } sessionMounts)
+        {
+            for (int i = 0; i < sessionMounts.Count; i++)
+            {
+                if (!sessionMounts[i].ReadOnly)
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (running.ActiveSharedFolders is { Count: > 0 } sharedFolders)
+        {
+            for (int i = 0; i < sharedFolders.Count; i++)
+            {
+                if (!sharedFolders[i].UseSingleCopy && !sharedFolders[i].ReadOnly)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private void SyncActiveSessionMounts(string? sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId)
+            || !_runningById.TryGetValue(sandboxId, out RunningSandboxInfo? runInfo)
+            || runInfo.ActiveSessionMounts is not { Count: > 0 } incoming)
+        {
+            if (ActiveSessionMounts.Count > 0)
+            {
+                ActiveSessionMounts.Clear();
+            }
+
+            OnPropertyChanged(nameof(HasActiveSessionMounts));
+            OnPropertyChanged(nameof(HasNoActiveSessionMounts));
+            return;
+        }
+
+        HashSet<string> incomingIds = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < incoming.Count; i++)
+        {
+            incomingIds.Add(incoming[i].ShareId);
+        }
+
+        for (int i = ActiveSessionMounts.Count - 1; i >= 0; i--)
+        {
+            if (!incomingIds.Contains(ActiveSessionMounts[i].ShareId))
+            {
+                ActiveSessionMounts.RemoveAt(i);
+            }
+        }
+
+        for (int i = 0; i < incoming.Count; i++)
+        {
+            SessionMountInfo info = incoming[i];
+            int existingIdx = -1;
+            for (int j = 0; j < ActiveSessionMounts.Count; j++)
+            {
+                if (string.Equals(ActiveSessionMounts[j].ShareId, info.ShareId, StringComparison.OrdinalIgnoreCase))
+                {
+                    existingIdx = j;
+                    break;
+                }
+            }
+
+            if (existingIdx < 0)
+            {
+                ActiveSessionMounts.Insert(i, new SessionMountItemViewModel(info));
+            }
+            else if (existingIdx != i)
+            {
+                ActiveSessionMounts.Move(existingIdx, i);
+            }
+        }
+
+        OnPropertyChanged(nameof(HasActiveSessionMounts));
+        OnPropertyChanged(nameof(HasNoActiveSessionMounts));
     }
 
     // ---------- Sandbox Lifecycle & Persistence ----------
@@ -2378,17 +2617,22 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             }
 
             IReadOnlyList<SharedFolderRule> nextShares = existing.SharedFolders;
-            if (SelectedSandboxItem is { HasPlan9Device: true })
+            bool hasPlan9 = SelectedSandboxItem is { HasPlan9Device: true };
+            List<SharedFolderRule> liveShares = new(EditSharedFolders.Count);
+            for (int i = 0; i < EditSharedFolders.Count; i++)
             {
-                List<SharedFolderRule> liveShares = new(EditSharedFolders.Count);
-                for (int i = 0; i < EditSharedFolders.Count; i++)
+                SharedFolderRule r = EditSharedFolders[i].ToRule();
+                if (r.IsFile)
                 {
-                    SharedFolderRule r = EditSharedFolders[i].ToRule();
+                    liveShares.Add(r with { ReadOnly = true, UseSingleCopy = false });
+                }
+                else if (hasPlan9)
+                {
                     liveShares.Add(r with { UseSingleCopy = false });
                 }
-
-                nextShares = liveShares;
             }
+
+            nextShares = liveShares;
 
             return existing with
             {
@@ -2916,6 +3160,11 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(TemporaryDevicesTooltip));
         OnPropertyChanged(nameof(ComputeTabOpacity));
         OnPropertyChanged(nameof(ShowEmptySnapshotsHint));
+        OnPropertyChanged(nameof(ShowSessionMountsSection));
+        OnPropertyChanged(nameof(CanManageSessionMounts));
+        OnPropertyChanged(nameof(SessionMountsOpacity));
+        OnPropertyChanged(nameof(HasActiveSessionMounts));
+        OnPropertyChanged(nameof(HasNoActiveSessionMounts));
     }
 
     private void SyncTemplateOptionsInPlace(IReadOnlyList<SoftwareTemplateRecord> templates)

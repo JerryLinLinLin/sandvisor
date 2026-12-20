@@ -3601,6 +3601,7 @@ public sealed class Plan9MountManager : IAsyncDisposable
         string mountPoint,
         bool readOnly,
         uint plan9Port = SandvisorConstants.Plan9Port,
+        ReadOnlyMemory<byte>? virtualPlan9SessionKey = null,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -3631,6 +3632,15 @@ public sealed class Plan9MountManager : IAsyncDisposable
             Plan9WinFspHost? host = null;
             try
             {
+                if (virtualPlan9SessionKey is { IsEmpty: false } sessionKey)
+                {
+                    await HvSocketChannelAuth.AuthenticateClientAsync(
+                        transport,
+                        sessionKey,
+                        HvSocketAuthChannel.VirtualPlan9,
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                }
+
                 host = await Plan9WinFspHost.ConnectAsync(
                     transport,
                     shareAccessName,

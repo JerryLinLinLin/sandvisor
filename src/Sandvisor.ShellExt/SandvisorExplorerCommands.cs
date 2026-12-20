@@ -6,41 +6,143 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Sandvisor.ShellExt;
 
+public enum ShellSelectionKind
+{
+    None = 0,
+    SingleFile = 1,
+    MultiFiles = 2,
+    SingleFolder = 3,
+    MultiFolders = 4,
+    FolderBackground = 5,
+    Mixed = 6,
+}
+
+public readonly record struct ShellSelectionInfo(ShellSelectionKind Kind, int ItemCount);
+
+public enum SandvisorSubCommandSlot
+{
+    PrimaryDisposable = 0,
+    PrimaryPersistent = 1,
+    SecondaryDisposable = 2,
+    MixedMapReadOnly = 3,
+    ChooseOptions = 4,
+}
+
+internal sealed class SelectionClassificationCache
+{
+    private readonly Lock _gate = new();
+    private WeakReference<IShellItemArray>? _lastItemArrayRef;
+    private bool _lastHadItemArray;
+    private nint _lastSite;
+    private bool _lastIsBackground;
+    private ShellSelectionInfo _lastResult;
+    private bool _hasValue;
+
+    public ShellSelectionInfo Classify(IShellItemArray? itemArray, nint sitePtr, bool isBackgroundVerb)
+    {
+        lock (_gate)
+        {
+            if (_hasValue
+                && _lastSite == sitePtr
+                && _lastIsBackground == isBackgroundVerb)
+            {
+                if (itemArray is null && !_lastHadItemArray)
+                {
+                    return _lastResult;
+                }
+
+                if (itemArray is not null
+                    && _lastHadItemArray
+                    && _lastItemArrayRef is not null
+                    && _lastItemArrayRef.TryGetTarget(out IShellItemArray? cachedArray)
+                    && ReferenceEquals(cachedArray, itemArray))
+                {
+                    return _lastResult;
+                }
+            }
+        }
+
+        ShellSelectionInfo computed = LauncherHelper.ClassifySelection(itemArray, sitePtr, isBackgroundVerb);
+
+        lock (_gate)
+        {
+            _lastHadItemArray = itemArray is not null;
+            _lastItemArrayRef = itemArray is not null ? new WeakReference<IShellItemArray>(itemArray) : null;
+            _lastSite = sitePtr;
+            _lastIsBackground = isBackgroundVerb;
+            _lastResult = computed;
+            _hasValue = true;
+        }
+
+        return computed;
+    }
+
+    public void Invalidate()
+    {
+        lock (_gate)
+        {
+            _hasValue = false;
+            _lastItemArrayRef = null;
+            _lastHadItemArray = false;
+        }
+    }
+}
+
 [GeneratedComClass]
 public sealed partial class SandvisorRootExplorerCommand : IExplorerCommand, IObjectWithSite
 {
     public const string ClsidString = "53414E44-5348-454C-4C00-000000000001";
+    public const string BackgroundClsidString = "53414E44-5348-454C-4C00-000000000010";
     public static readonly Guid Clsid = new(ClsidString);
+    public static readonly Guid BackgroundClsid = new(BackgroundClsidString);
 
     private static readonly Guid s_ephemeralCommandId = new("53414E44-5348-454C-4C00-000000000002");
     private static readonly Guid s_persistentCommandId = new("53414E44-5348-454C-4C00-000000000003");
     private static readonly Guid s_chooseCommandId = new("53414E44-5348-454C-4C00-000000000004");
+    private static readonly Guid s_secondaryDisposableCommandId = new("53414E44-5348-454C-4C00-000000000005");
+    private static readonly Guid s_mixedMapReadOnlyCommandId = new("53414E44-5348-454C-4C00-000000000006");
 
+    private readonly bool _isBackgroundVerb;
+    private readonly SelectionClassificationCache _classificationCache;
     private readonly IReadOnlyList<SandvisorSubCommand> _subCommands;
     private nint _site;
 
-    public SandvisorRootExplorerCommand()
+    public SandvisorRootExplorerCommand(bool isBackgroundVerb = false)
     {
+        _isBackgroundVerb = isBackgroundVerb;
+        _classificationCache = new SelectionClassificationCache();
         _subCommands =
         [
             new SandvisorSubCommand(
                 s_ephemeralCommandId,
-                "ContextMenu.RunEphemeral",
-                "--run-ephemeral",
-                "run --mode ephemeral",
-                EXPCMDFLAGS.ECF_DEFAULT),
+                SandvisorSubCommandSlot.PrimaryDisposable,
+                EXPCMDFLAGS.ECF_DEFAULT,
+                isBackgroundVerb,
+                _classificationCache),
             new SandvisorSubCommand(
                 s_persistentCommandId,
-                "ContextMenu.RunPersistent",
-                "--run-persistent",
-                "run --mode persistent",
-                EXPCMDFLAGS.ECF_DEFAULT),
+                SandvisorSubCommandSlot.PrimaryPersistent,
+                EXPCMDFLAGS.ECF_DEFAULT,
+                isBackgroundVerb,
+                _classificationCache),
+            new SandvisorSubCommand(
+                s_secondaryDisposableCommandId,
+                SandvisorSubCommandSlot.SecondaryDisposable,
+                EXPCMDFLAGS.ECF_DEFAULT,
+                isBackgroundVerb,
+                _classificationCache),
+            new SandvisorSubCommand(
+                s_mixedMapReadOnlyCommandId,
+                SandvisorSubCommandSlot.MixedMapReadOnly,
+                EXPCMDFLAGS.ECF_DEFAULT,
+                isBackgroundVerb,
+                _classificationCache),
             new SandvisorSubCommand(
                 s_chooseCommandId,
-                "ContextMenu.ChooseProfile",
-                "--choose",
-                "choose",
-                EXPCMDFLAGS.ECF_SEPARATORBEFORE),
+                SandvisorSubCommandSlot.ChooseOptions,
+                EXPCMDFLAGS.ECF_SEPARATORBEFORE,
+                isBackgroundVerb,
+                _classificationCache),
         ];
     }
 
@@ -71,13 +173,16 @@ public sealed partial class SandvisorRootExplorerCommand : IExplorerCommand, IOb
 
     public int GetCanonicalName(out Guid pguidCommandName)
     {
-        pguidCommandName = Clsid;
+        pguidCommandName = _isBackgroundVerb ? BackgroundClsid : Clsid;
         return HResult.Ok;
     }
 
     public int GetState(IShellItemArray? psiItemArray, int fOkToBeSlow, out EXPCMDSTATE pCmdState)
     {
-        pCmdState = LauncherHelper.ResolveCommandState(psiItemArray, _site);
+        ShellSelectionInfo selection = _classificationCache.Classify(psiItemArray, _site, _isBackgroundVerb);
+        pCmdState = selection.Kind == ShellSelectionKind.None
+            ? EXPCMDSTATE.ECS_HIDDEN
+            : EXPCMDSTATE.ECS_ENABLED;
         return HResult.Ok;
     }
 
@@ -101,6 +206,7 @@ public sealed partial class SandvisorRootExplorerCommand : IExplorerCommand, IOb
     public int SetSite(nint pUnkSite)
     {
         LauncherHelper.ReplaceSiteReference(ref _site, pUnkSite);
+        _classificationCache.Invalidate();
 
         for (int i = 0; i < _subCommands.Count; i++)
         {
@@ -120,29 +226,30 @@ public sealed partial class SandvisorRootExplorerCommand : IExplorerCommand, IOb
 public sealed partial class SandvisorSubCommand : IExplorerCommand, IObjectWithSite
 {
     private readonly Guid _canonicalName;
-    private readonly string _titleKey;
-    private readonly string _appFlag;
-    private readonly string _cliArgumentsPrefix;
+    private readonly SandvisorSubCommandSlot _slot;
     private readonly EXPCMDFLAGS _flags;
+    private readonly bool _isBackgroundVerb;
+    private readonly SelectionClassificationCache _classificationCache;
     private nint _site;
 
-    public SandvisorSubCommand(
+    internal SandvisorSubCommand(
         Guid canonicalName,
-        string titleKey,
-        string appFlag,
-        string cliArgumentsPrefix,
-        EXPCMDFLAGS flags)
+        SandvisorSubCommandSlot slot,
+        EXPCMDFLAGS flags,
+        bool isBackgroundVerb,
+        SelectionClassificationCache classificationCache)
     {
         _canonicalName = canonicalName;
-        _titleKey = titleKey;
-        _appFlag = appFlag;
-        _cliArgumentsPrefix = cliArgumentsPrefix;
+        _slot = slot;
         _flags = flags;
+        _isBackgroundVerb = isBackgroundVerb;
+        _classificationCache = classificationCache;
     }
 
     public int GetTitle(IShellItemArray? psiItemArray, out string? ppszName)
     {
-        ppszName = ShellExtLocalizer.Get(_titleKey);
+        ShellSelectionInfo selection = _classificationCache.Classify(psiItemArray, _site, _isBackgroundVerb);
+        ppszName = LauncherHelper.ResolveSubCommandTitle(_slot, selection);
         return HResult.Ok;
     }
 
@@ -166,24 +273,28 @@ public sealed partial class SandvisorSubCommand : IExplorerCommand, IObjectWithS
 
     public int GetState(IShellItemArray? psiItemArray, int fOkToBeSlow, out EXPCMDSTATE pCmdState)
     {
-        pCmdState = LauncherHelper.ResolveCommandState(psiItemArray, _site);
+        ShellSelectionInfo selection = _classificationCache.Classify(psiItemArray, _site, _isBackgroundVerb);
+        pCmdState = LauncherHelper.ResolveSubCommandState(_slot, selection);
         return HResult.Ok;
     }
 
     public int Invoke(IShellItemArray? psiItemArray, nint pbc)
     {
+        ShellSelectionInfo selection = _classificationCache.Classify(psiItemArray, _site, _isBackgroundVerb);
+        (string appFlag, string cliPrefix) = LauncherHelper.ResolveLaunchFlags(_slot, selection);
+
         IReadOnlyList<string> selectedPaths = LauncherHelper.ExtractSelectedPaths(psiItemArray, _site);
         if (selectedPaths.Count == 0)
         {
-            ShellExtFailureLog.RecordInvokeFailure(_appFlag, "No selected file paths resolved from IShellItemArray or site.", HResult.InvalidArg);
+            ShellExtFailureLog.RecordInvokeFailure(appFlag, "No selected file paths resolved from IShellItemArray or site.", HResult.InvalidArg);
             return HResult.InvalidArg;
         }
 
-        int hr = LauncherHelper.LaunchTarget(_appFlag, _cliArgumentsPrefix, selectedPaths);
+        int hr = LauncherHelper.LaunchTarget(appFlag, cliPrefix, selectedPaths);
         if (hr < 0)
         {
             ShellExtFailureLog.RecordInvokeFailure(
-                _appFlag,
+                appFlag,
                 string.Create(CultureInfo.InvariantCulture, $"LaunchTarget failed for {selectedPaths.Count} path(s)."),
                 hr);
         }
@@ -359,6 +470,14 @@ public static unsafe class LauncherHelper
     private const int InitialPathBufferLength = 512;
     private const int MaxPathBufferLength = 32768;
     private const int PidlPathBufferLength = 4096;
+    private const int MaxClassificationScanCount = 128;
+
+    public const int MaxInlineCommandLineLength = 24_000;
+    public const int MaxInlinePathCount = 32;
+    public const int MaxPathsFileEntries = 4096;
+    public const int MaxPathsFileBytes = 2 * 1024 * 1024;
+
+    private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private static readonly Guid s_iidServiceProvider = new("6d5140c1-7436-11ce-8034-00aa006009fa");
     private static readonly Guid s_sidTopLevelBrowser = new("4C96BE40-915C-11CF-99D3-00AA004AE837");
@@ -475,32 +594,274 @@ public static unsafe class LauncherHelper
         return Path.Combine(moduleDirectory, CliExecutableName);
     }
 
-    public static EXPCMDSTATE ResolveCommandState(IShellItemArray? itemArray, nint sitePtr = 0)
+    public static EXPCMDSTATE ResolveCommandState(
+        IShellItemArray? itemArray,
+        nint sitePtr = 0,
+        bool isBackgroundVerb = false)
     {
-        if (itemArray is not null && itemArray.GetCount(out uint count) >= 0 && count > 0)
-        {
-            for (uint i = 0; i < count; i++)
-            {
-                if (itemArray.GetItemAt(i, out IShellItem? item) >= 0
-                    && item is not null
-                    && item.GetDisplayName(SIGDN.SIGDN_FILESYSPATH, out string? path) >= 0
-                    && !string.IsNullOrWhiteSpace(path))
-                {
-                    return EXPCMDSTATE.ECS_ENABLED;
-                }
-            }
+        ShellSelectionInfo selection = ClassifySelection(itemArray, sitePtr, isBackgroundVerb);
+        return selection.Kind == ShellSelectionKind.None
+            ? EXPCMDSTATE.ECS_HIDDEN
+            : EXPCMDSTATE.ECS_ENABLED;
+    }
 
+    public static EXPCMDSTATE ResolveSubCommandState(
+        SandvisorSubCommandSlot slot,
+        ShellSelectionInfo selection)
+    {
+        if (selection.Kind == ShellSelectionKind.None)
+        {
             return EXPCMDSTATE.ECS_HIDDEN;
         }
 
-        if (sitePtr != 0)
+        if (slot == SandvisorSubCommandSlot.MixedMapReadOnly
+            && selection.Kind != ShellSelectionKind.Mixed)
         {
-            return !string.IsNullOrWhiteSpace(TryResolveFolderPathFromSite(sitePtr))
-                ? EXPCMDSTATE.ECS_ENABLED
-                : EXPCMDSTATE.ECS_HIDDEN;
+            return EXPCMDSTATE.ECS_HIDDEN;
         }
 
         return EXPCMDSTATE.ECS_ENABLED;
+    }
+
+    public static string ResolveSubCommandTitle(
+        SandvisorSubCommandSlot slot,
+        ShellSelectionInfo selection)
+    {
+        int count = Math.Max(1, selection.ItemCount);
+
+        return slot switch
+        {
+            SandvisorSubCommandSlot.PrimaryDisposable => selection.Kind switch
+            {
+                ShellSelectionKind.MultiFiles => ShellExtLocalizer.Format("ContextMenu.RunEphemeralMultiFilesFormat", count),
+                ShellSelectionKind.SingleFolder => ShellExtLocalizer.Get("ContextMenu.OpenFolderEphemeral"),
+                ShellSelectionKind.MultiFolders => ShellExtLocalizer.Format("ContextMenu.OpenFolderEphemeralMultiFormat", count),
+                ShellSelectionKind.FolderBackground => ShellExtLocalizer.Get("ContextMenu.OpenCurrentFolderEphemeral"),
+                ShellSelectionKind.Mixed => ShellExtLocalizer.Format("ContextMenu.OpenMixedEphemeralFormat", count),
+                _ => ShellExtLocalizer.Get("ContextMenu.RunEphemeral"),
+            },
+            SandvisorSubCommandSlot.PrimaryPersistent => selection.Kind switch
+            {
+                ShellSelectionKind.MultiFiles => ShellExtLocalizer.Format("ContextMenu.RunPersistentMultiFilesFormat", count),
+                ShellSelectionKind.SingleFolder => ShellExtLocalizer.Get("ContextMenu.OpenFolderPersistent"),
+                ShellSelectionKind.MultiFolders => ShellExtLocalizer.Format("ContextMenu.OpenFolderPersistentMultiFormat", count),
+                ShellSelectionKind.FolderBackground => ShellExtLocalizer.Get("ContextMenu.OpenCurrentFolderPersistent"),
+                ShellSelectionKind.Mixed => ShellExtLocalizer.Format("ContextMenu.OpenMixedPersistentFormat", count),
+                _ => ShellExtLocalizer.Get("ContextMenu.RunPersistent"),
+            },
+            SandvisorSubCommandSlot.SecondaryDisposable => selection.Kind switch
+            {
+                ShellSelectionKind.MultiFiles => ShellExtLocalizer.Format("ContextMenu.OpenReadOnlyEphemeralMultiFilesFormat", count),
+                ShellSelectionKind.SingleFolder => ShellExtLocalizer.Get("ContextMenu.CopyFolderEphemeral"),
+                ShellSelectionKind.MultiFolders => ShellExtLocalizer.Format("ContextMenu.CopyFolderEphemeralMultiFormat", count),
+                ShellSelectionKind.FolderBackground => ShellExtLocalizer.Get("ContextMenu.CopyCurrentFolderEphemeral"),
+                ShellSelectionKind.Mixed => ShellExtLocalizer.Format("ContextMenu.CopyAllEphemeralFormat", count),
+                _ => ShellExtLocalizer.Get("ContextMenu.OpenReadOnlyEphemeral"),
+            },
+            SandvisorSubCommandSlot.MixedMapReadOnly =>
+                ShellExtLocalizer.Format("ContextMenu.MapAllReadOnlyEphemeralFormat", count),
+            SandvisorSubCommandSlot.ChooseOptions =>
+                ShellExtLocalizer.Get("ContextMenu.ChooseProfile"),
+            _ => ShellExtLocalizer.Get("ContextMenu.RunEphemeral"),
+        };
+    }
+
+    public static (string AppFlag, string CliPrefix) ResolveLaunchFlags(
+        SandvisorSubCommandSlot slot,
+        ShellSelectionInfo selection)
+    {
+        return slot switch
+        {
+            SandvisorSubCommandSlot.PrimaryDisposable => ("--run-ephemeral", "run --mode ephemeral --delivery auto"),
+            SandvisorSubCommandSlot.PrimaryPersistent => ("--run-persistent", "run --mode persistent --delivery auto"),
+            SandvisorSubCommandSlot.SecondaryDisposable => selection.Kind is ShellSelectionKind.SingleFile or ShellSelectionKind.MultiFiles
+                ? ("--map-ro", "run --mode ephemeral --delivery map-ro")
+                : ("--copy-ephemeral", "run --mode ephemeral --delivery copy"),
+            SandvisorSubCommandSlot.MixedMapReadOnly => ("--map-ro", "run --mode ephemeral --delivery map-ro"),
+            SandvisorSubCommandSlot.ChooseOptions => ("--choose", "choose"),
+            _ => ("--run-ephemeral", "run --mode ephemeral --delivery auto"),
+        };
+    }
+
+    public static ShellSelectionInfo ClassifySelection(
+        IShellItemArray? itemArray,
+        nint sitePtr = 0,
+        bool isBackgroundVerb = false)
+    {
+        const uint Mask = ShellAttributes.SfgaoFileSystem
+            | ShellAttributes.SfgaoFolder
+            | ShellAttributes.SfgaoStream;
+
+        if (isBackgroundVerb)
+        {
+            if (itemArray is not null && itemArray.GetCount(out uint bgCount) >= 0 && bgCount > 0)
+            {
+                if (itemArray.GetAttributes(ShellAttributes.SiAttribFlagsOr, ShellAttributes.SfgaoFileSystem, out uint bgAttrs) >= 0)
+                {
+                    return (bgAttrs & ShellAttributes.SfgaoFileSystem) != 0
+                        ? new ShellSelectionInfo(ShellSelectionKind.FolderBackground, 1)
+                        : new ShellSelectionInfo(ShellSelectionKind.None, 0);
+                }
+
+                if (itemArray.GetItemAt(0, out IShellItem? bgItem) >= 0
+                    && bgItem is not null
+                    && bgItem.GetAttributes(ShellAttributes.SfgaoFileSystem, out uint itemBgAttrs) >= 0)
+                {
+                    return (itemBgAttrs & ShellAttributes.SfgaoFileSystem) != 0
+                        ? new ShellSelectionInfo(ShellSelectionKind.FolderBackground, 1)
+                        : new ShellSelectionInfo(ShellSelectionKind.None, 0);
+                }
+
+                return new ShellSelectionInfo(ShellSelectionKind.None, 0);
+            }
+
+            if (sitePtr != 0)
+            {
+                return !string.IsNullOrWhiteSpace(TryResolveFolderPathFromSite(sitePtr))
+                    ? new ShellSelectionInfo(ShellSelectionKind.FolderBackground, 1)
+                    : new ShellSelectionInfo(ShellSelectionKind.None, 0);
+            }
+
+            return new ShellSelectionInfo(ShellSelectionKind.FolderBackground, 1);
+        }
+
+        if (itemArray is null || itemArray.GetCount(out uint count) < 0 || count == 0)
+        {
+            if (sitePtr != 0)
+            {
+                return !string.IsNullOrWhiteSpace(TryResolveFolderPathFromSite(sitePtr))
+                    ? new ShellSelectionInfo(ShellSelectionKind.FolderBackground, 1)
+                    : new ShellSelectionInfo(ShellSelectionKind.None, 0);
+            }
+
+            return itemArray is null
+                ? new ShellSelectionInfo(ShellSelectionKind.SingleFile, 1)
+                : new ShellSelectionInfo(ShellSelectionKind.None, 0);
+        }
+
+        int totalCount = count > int.MaxValue ? int.MaxValue : (int)count;
+
+        // O(1) attribute-mask classification: avoids SIGDN_FILESYSPATH disk I/O during menu render.
+        bool gotOr = itemArray.GetAttributes(ShellAttributes.SiAttribFlagsOr, Mask, out uint orAttrs) >= 0;
+        bool gotAnd = itemArray.GetAttributes(ShellAttributes.SiAttribFlagsAnd, Mask, out uint andAttrs) >= 0;
+
+        if (gotOr && gotAnd)
+        {
+            if ((orAttrs & ShellAttributes.SfgaoFileSystem) == 0)
+            {
+                return new ShellSelectionInfo(ShellSelectionKind.None, 0);
+            }
+
+            if ((andAttrs & ShellAttributes.SfgaoFileSystem) != 0)
+            {
+                bool anyFolder = (orAttrs & ShellAttributes.SfgaoFolder) != 0;
+                bool allFolder = (andAttrs & ShellAttributes.SfgaoFolder) != 0;
+                bool anyStream = (orAttrs & ShellAttributes.SfgaoStream) != 0;
+                bool allStream = (andAttrs & ShellAttributes.SfgaoStream) != 0;
+
+                // 1. No item has SFGAO_FOLDER -> all regular files.
+                if (!anyFolder)
+                {
+                    return new ShellSelectionInfo(
+                        totalCount == 1 ? ShellSelectionKind.SingleFile : ShellSelectionKind.MultiFiles,
+                        totalCount);
+                }
+
+                // 2. All items have SFGAO_FOLDER and none have SFGAO_STREAM -> all real directories.
+                if (allFolder && !anyStream)
+                {
+                    return new ShellSelectionInfo(
+                        totalCount == 1 ? ShellSelectionKind.SingleFolder : ShellSelectionKind.MultiFolders,
+                        totalCount);
+                }
+
+                // 3. All items have SFGAO_STREAM (e.g., compressed .zip/.cab archives) -> treat as files.
+                if (allStream)
+                {
+                    return new ShellSelectionInfo(
+                        totalCount == 1 ? ShellSelectionKind.SingleFile : ShellSelectionKind.MultiFiles,
+                        totalCount);
+                }
+
+                // 4. Some items have SFGAO_FOLDER and none have SFGAO_STREAM -> unambiguous mix of files and folders.
+                if (!allFolder && !anyStream)
+                {
+                    return new ShellSelectionInfo(ShellSelectionKind.Mixed, totalCount);
+                }
+            }
+        }
+
+        // Bounded per-item SFGAO fallback ONLY when stream-folder (.zip) or partial-virtual ambiguity exists
+        // or when IShellItemArray.GetAttributes is unavailable.
+        return ClassifySelectionBoundedScan(itemArray, totalCount, Mask);
+    }
+
+    private static ShellSelectionInfo ClassifySelectionBoundedScan(
+        IShellItemArray itemArray,
+        int totalCount,
+        uint attributeMask)
+    {
+        int scanLimit = Math.Min(totalCount, MaxClassificationScanCount);
+        bool hasFile = false;
+        bool hasFolder = false;
+        int fileSystemCount = 0;
+
+        for (int i = 0; i < scanLimit; i++)
+        {
+            if (itemArray.GetItemAt((uint)i, out IShellItem? item) < 0 || item is null)
+            {
+                continue;
+            }
+
+            if (item.GetAttributes(attributeMask, out uint attrs) < 0)
+            {
+                continue;
+            }
+
+            if ((attrs & ShellAttributes.SfgaoFileSystem) == 0)
+            {
+                continue;
+            }
+
+            fileSystemCount++;
+            bool isRealDirectory = (attrs & ShellAttributes.SfgaoFolder) != 0
+                && (attrs & ShellAttributes.SfgaoStream) == 0;
+            if (isRealDirectory)
+            {
+                hasFolder = true;
+            }
+            else
+            {
+                hasFile = true;
+            }
+
+            if (hasFile && hasFolder && totalCount > scanLimit)
+            {
+                return new ShellSelectionInfo(ShellSelectionKind.Mixed, totalCount);
+            }
+        }
+
+        if (fileSystemCount == 0)
+        {
+            return new ShellSelectionInfo(ShellSelectionKind.None, 0);
+        }
+
+        int reportedCount = totalCount > scanLimit ? totalCount : fileSystemCount;
+        if (hasFile && hasFolder)
+        {
+            return new ShellSelectionInfo(ShellSelectionKind.Mixed, reportedCount);
+        }
+
+        if (hasFolder)
+        {
+            return new ShellSelectionInfo(
+                reportedCount == 1 ? ShellSelectionKind.SingleFolder : ShellSelectionKind.MultiFolders,
+                reportedCount);
+        }
+
+        return new ShellSelectionInfo(
+            reportedCount == 1 ? ShellSelectionKind.SingleFile : ShellSelectionKind.MultiFiles,
+            reportedCount);
     }
 
     public static IReadOnlyList<string> ExtractSelectedPaths(IShellItemArray? itemArray, nint sitePtr = 0)
@@ -694,15 +1055,7 @@ public static unsafe class LauncherHelper
         string? appPath = ResolveAppPath();
         if (!string.IsNullOrEmpty(appPath) && File.Exists(appPath))
         {
-            string? workingDirectory = Path.GetDirectoryName(appPath);
-            string commandLine = BuildBatchCommandLine(appPath, appFlag, selectedPaths);
-            int hr = LaunchProcessSilent(appPath, commandLine, workingDirectory);
-            if (hr < 0)
-            {
-                ShellExtFailureLog.RecordInvokeFailure(appFlag, $"CreateProcessW failed for app '{appPath}'.", hr);
-            }
-
-            return hr;
+            return LaunchExecutableBatch(appPath, appFlag, selectedPaths);
         }
 
         return LaunchCli(cliFallbackPrefix, selectedPaths);
@@ -710,6 +1063,11 @@ public static unsafe class LauncherHelper
 
     public static int LaunchCli(string commandPrefix, IReadOnlyList<string> selectedPaths)
     {
+        if (selectedPaths.Count == 0)
+        {
+            return HResult.InvalidArg;
+        }
+
         string? cliPath = ResolveCliPath();
         if (string.IsNullOrEmpty(cliPath) || !File.Exists(cliPath))
         {
@@ -717,20 +1075,187 @@ public static unsafe class LauncherHelper
             return HResult.FileNotFound;
         }
 
-        string? workingDirectory = Path.GetDirectoryName(cliPath);
-        int firstFailureHr = HResult.Ok;
+        return LaunchExecutableBatch(cliPath, commandPrefix, selectedPaths);
+    }
 
-        for (int i = 0; i < selectedPaths.Count; i++)
+    private static int LaunchExecutableBatch(
+        string executablePath,
+        string flagPrefix,
+        IReadOnlyList<string> selectedPaths)
+    {
+        string? commandLine = BuildInvocationCommandLine(
+            executablePath,
+            flagPrefix,
+            selectedPaths,
+            out string? tempPathsFile);
+        if (string.IsNullOrEmpty(commandLine))
         {
-            string commandLine = BuildCommandLine(cliPath, commandPrefix, selectedPaths[i]);
-            int hr = LaunchProcessSilent(cliPath, commandLine, workingDirectory);
-            if (hr < 0 && firstFailureHr >= 0)
-            {
-                firstFailureHr = hr;
-            }
+            ShellExtFailureLog.RecordInvokeFailure(
+                flagPrefix,
+                string.Create(CultureInfo.InvariantCulture, $"Failed to prepare batch command line for {selectedPaths.Count} path(s)."),
+                HResult.InvalidArg);
+            return HResult.InvalidArg;
         }
 
-        return firstFailureHr;
+        string? workingDirectory = Path.GetDirectoryName(executablePath);
+        int hr = LaunchProcessSilent(executablePath, commandLine, workingDirectory);
+        if (hr < 0)
+        {
+            TryDeleteFileBestEffort(tempPathsFile);
+            ShellExtFailureLog.RecordInvokeFailure(flagPrefix, $"CreateProcessW failed for '{executablePath}'.", hr);
+        }
+
+        return hr;
+    }
+
+    public static string? BuildInvocationCommandLine(
+        string executablePath,
+        string flagPrefix,
+        IReadOnlyList<string> targetPaths,
+        out string? tempPathsFile,
+        string? tempRootOverride = null)
+    {
+        tempPathsFile = null;
+        ArgumentException.ThrowIfNullOrWhiteSpace(executablePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(flagPrefix);
+        ArgumentNullException.ThrowIfNull(targetPaths);
+
+        var cleaned = new List<string>(Math.Min(targetPaths.Count, MaxPathsFileEntries));
+        for (int i = 0; i < targetPaths.Count; i++)
+        {
+            string entry = targetPaths[i];
+            if (string.IsNullOrWhiteSpace(entry))
+            {
+                continue;
+            }
+
+            if (cleaned.Count >= MaxPathsFileEntries)
+            {
+                return null;
+            }
+
+            cleaned.Add(entry.Trim());
+        }
+
+        if (cleaned.Count == 0)
+        {
+            return null;
+        }
+
+        string inlineCommandLine = BuildBatchCommandLine(executablePath, flagPrefix, cleaned);
+        if (cleaned.Count <= MaxInlinePathCount && inlineCommandLine.Length <= MaxInlineCommandLineLength)
+        {
+            return inlineCommandLine;
+        }
+
+        if (TryWritePathsFile(cleaned, out string? writtenPath, tempRootOverride) && !string.IsNullOrEmpty(writtenPath))
+        {
+            tempPathsFile = writtenPath;
+            return $"{QuoteArgument(executablePath)} {flagPrefix.Trim()} --paths-file {QuoteArgument(writtenPath)}";
+        }
+
+        // Only fall back to inline if safely under CreateProcessW's command-line length budget.
+        return inlineCommandLine.Length <= MaxInlineCommandLineLength ? inlineCommandLine : null;
+    }
+
+    internal static bool TryWritePathsFile(
+        IReadOnlyList<string> paths,
+        out string? filePath,
+        string? tempRootOverride = null)
+    {
+        filePath = null;
+        if (paths.Count == 0 || paths.Count > MaxPathsFileEntries)
+        {
+            return false;
+        }
+
+        try
+        {
+            string tempDir;
+            if (!string.IsNullOrWhiteSpace(tempRootOverride))
+            {
+                tempDir = Path.GetFullPath(tempRootOverride);
+                Directory.CreateDirectory(tempDir);
+                if ((File.GetAttributes(tempDir) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (string.IsNullOrWhiteSpace(localAppData))
+                {
+                    return false;
+                }
+
+                string sandvisorDir = Path.Combine(localAppData, "Sandvisor");
+                Directory.CreateDirectory(sandvisorDir);
+                if ((File.GetAttributes(sandvisorDir) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return false;
+                }
+
+                tempDir = Path.Combine(sandvisorDir, "temp");
+                Directory.CreateDirectory(tempDir);
+                if ((File.GetAttributes(tempDir) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return false;
+                }
+            }
+
+            var contentBuilder = new StringBuilder(paths.Count * 64);
+            for (int i = 0; i < paths.Count; i++)
+            {
+                if (paths[i].IndexOfAny(['\r', '\n', '\0']) >= 0)
+                {
+                    return false;
+                }
+
+                contentBuilder.Append(paths[i]);
+                contentBuilder.Append('\n');
+            }
+
+            byte[] payload = s_utf8NoBom.GetBytes(contentBuilder.ToString());
+            if (payload.Length > MaxPathsFileBytes)
+            {
+                return false;
+            }
+
+            string candidatePath = Path.Combine(tempDir, $"paths-{Guid.NewGuid():N}.txt");
+            using var stream = new FileStream(
+                candidatePath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 4096,
+                FileOptions.None);
+            stream.Write(payload, 0, payload.Length);
+            stream.Flush();
+            filePath = candidatePath;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    private static void TryDeleteFileBestEffort(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            // Best-effort cleanup on failed launch.
+        }
     }
 
     public static string BuildCommandLine(string executablePath, string commandPrefix, string targetPath)

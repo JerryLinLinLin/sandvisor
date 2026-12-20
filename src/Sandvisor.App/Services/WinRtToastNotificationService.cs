@@ -118,14 +118,16 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
         double progressValue,
         string? valueStringOverride = null,
         bool isIndeterminate = false,
-        string? sandboxIdToOpen = null)
+        string? sandboxIdToOpen = null,
+        string? cancelActionLabel = null,
+        string? cancelOperationId = null)
     {
         if (_disposed || string.IsNullOrWhiteSpace(tag) || string.IsNullOrWhiteSpace(group))
         {
             return;
         }
 
-        string xml = ToastXmlBuilder.BuildProgressToastXml(title, sandboxIdToOpen);
+        string xml = ToastXmlBuilder.BuildProgressToastXml(title, sandboxIdToOpen, cancelActionLabel, cancelOperationId);
         KeyValuePair<string, string>[] values =
         [
             new(ToastXmlBuilder.ProgressTitleKey, targetLabel ?? string.Empty),

@@ -196,6 +196,10 @@ public sealed class HcsComputeManager
                         BindSecurityDescriptor: serviceHvSocketSddl,
                         ConnectSecurityDescriptor: serviceHvSocketSddl,
                         AllowWildcardBinds: false),
+                    [SandvisorConstants.VirtualPlan9ServiceId.ToString("D")] = new HcsHvSocketServiceConfig(
+                        BindSecurityDescriptor: serviceHvSocketSddl,
+                        ConnectSecurityDescriptor: serviceHvSocketSddl,
+                        AllowWildcardBinds: false),
                 }));
 
         HcsPlan9? plan9 = BuildPlan9Device(plan9Shares);
@@ -284,7 +288,8 @@ public sealed class HcsComputeManager
 
     public static bool CanSaveVmState(
         SandboxProfile profile,
-        IReadOnlyList<HcsPlan9Share>? extraPlan9Shares = null)
+        IReadOnlyList<HcsPlan9Share>? extraPlan9Shares = null,
+        bool hasActiveVirtualPlan9Mounts = false)
     {
         ArgumentNullException.ThrowIfNull(profile);
 
@@ -293,7 +298,7 @@ public sealed class HcsComputeManager
             return false;
         }
 
-        if (extraPlan9Shares is { Count: > 0 })
+        if (extraPlan9Shares is { Count: > 0 } || hasActiveVirtualPlan9Mounts)
         {
             return false;
         }

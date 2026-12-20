@@ -486,20 +486,39 @@
                                VerticalAlignment="Center"
                                IsVisible="{Binding HasStatusPopoverActiveProgress}" />
                   </Grid>
+                  <TextBlock Text="{Binding StatusPopoverActiveTaskSubtitle}"
+                             ToolTip.Tip="{Binding StatusPopoverActiveTaskTooltip}"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             IsVisible="{Binding HasStatusPopoverActiveTaskSubtitle}" />
                   <ProgressBar Classes="FlatProgress"
                                Height="4"
                                MinHeight="4"
                                Minimum="0"
                                Maximum="100"
+                               IsIndeterminate="{Binding IsStatusPopoverActiveProgressIndeterminate}"
                                Value="{Binding StatusPopoverActiveProgressPercent}"
                                IsVisible="{Binding HasStatusPopoverActiveProgress}" />
-                  <Button x:Name="StatusPopoverJumpTaskButton"
-                          Classes="BtnQuietLink"
-                          Height="22"
-                          Padding="0"
-                          HorizontalAlignment="Left"
-                          Command="{Binding JumpToActiveSidebarOperationCommand}"
-                          Content="{Binding StatusPopoverViewDetails, Source={x:Static loc:Loc.Instance}}" />
+                  <Grid ColumnDefinitions="*,Auto">
+                    <Button x:Name="StatusPopoverJumpTaskButton"
+                            Grid.Column="0"
+                            Classes="BtnQuietLink"
+                            Height="22"
+                            Padding="0"
+                            HorizontalAlignment="Left"
+                            Command="{Binding JumpToActiveSidebarOperationCommand}"
+                            Content="{Binding StatusPopoverViewDetails, Source={x:Static loc:Loc.Instance}}" />
+                    <Button x:Name="StatusPopoverCancelTaskButton"
+                            Grid.Column="1"
+                            Classes="BtnQuietLink"
+                            Height="22"
+                            Padding="4,0"
+                            IsVisible="{Binding CanCancelStatusPopoverTask}"
+                            IsEnabled="{Binding !IsCancellingHomeLaunch}"
+                            Command="{Binding CancelStatusPopoverTaskCommand}"
+                            Content="{Binding HomeCancelButtonText}" />
+                  </Grid>
                 </StackPanel>
               </Border>
 
@@ -852,6 +871,20 @@
       <ContentControl x:Name="WizardViewHost"
                       HorizontalAlignment="Stretch"
                       MaxWidth="600"
+                      VerticalAlignment="Center" />
+    </Border>
+
+    <!-- OVERLAY 2A: LAUNCH OPTIONS MODAL (Strictly Below CustomNetworkBackdrop ZIndex=85 & DialogBackdrop ZIndex=90) -->
+    <Border x:Name="LaunchOptionsBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding IsLaunchOptionsOpen}"
+            ZIndex="84"
+            Padding="20"
+            PointerPressed="OnLaunchOptionsBackdropPointerPressed">
+      <ContentControl x:Name="LaunchOptionsViewHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="560"
                       VerticalAlignment="Center" />
     </Border>
 

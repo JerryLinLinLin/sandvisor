@@ -236,6 +236,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _runtimeCoordinator.AttachTelemetrySessionLifecycleHooks(
             _telemetryCoordinator.MarkSandboxStopped,
             _telemetryCoordinator.NotifyAgentRestarted);
+        _runtimeCoordinator.AttachTelemetryCopiedInFilesHook(_telemetryCoordinator.RecordCopiedInFiles);
         _runtimeCoordinator.AttachBackgroundDiskMutationHook(InvalidateVhdxSizeCache);
         _storageCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
         _updateStagingCoordinator = new UpdateStagingCoordinator(_configStore.DataRootPath, _logger);
@@ -502,6 +503,10 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     await _telemetryCoordinator.HandleDumpProcessMemoryAsync(requestId, request.DumpProcessMemory, caller, cancellationToken).ConfigureAwait(false),
                 "STAGEVERIFIEDUPDATEPACKAGE" =>
                     await _updateStagingCoordinator.HandleStageVerifiedUpdatePackageAsync(requestId, request.StageUpdatePackage, caller, cancellationToken).ConfigureAwait(false),
+                "CANCELLAUNCHOPERATION" =>
+                    await _runtimeCoordinator.HandleCancelLaunchOperationAsync(requestId, request.OperationId, caller).ConfigureAwait(false),
+                "UNMOUNTSESSIONSHARE" =>
+                    await _runtimeCoordinator.HandleUnmountSessionShareAsync(requestId, request.SandboxId, request.ShareId, caller, cancellationToken).ConfigureAwait(false),
                 _ => new IpcResponse(
                     requestId,
                     Success: false,
@@ -737,6 +742,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             HasOtherUsersResources: hasOtherUsersResources,
             HasOtherUsersRunningSandboxes: hasOtherUsersRunning,
             HasActiveTemplateMaintenance: hasActiveTemplateMaintenance,
+            ActiveCopyOperations: _runtimeCoordinator.GetActiveCopyOperationsForCaller(caller, isAdmin),
             IsHostEnvironmentReady: hostPrerequisites?.IsRuntimeReady ?? true,
             IsHostOsSupported: hostPrerequisites?.IsOsSupported ?? true,
             IsHostRebootPending: hostPrerequisites?.IsRebootPending ?? false,
@@ -931,7 +937,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         }
 
         SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-        SandvisorGlobalSettings effectiveSettings = settings;
+        SandvisorGlobalSettings effectiveSettings = settings.HomeFileDeliveryMode == FileDeliveryMode.MapReadWrite
+            ? settings with { HomeFileDeliveryMode = FileDeliveryMode.Auto }
+            : settings;
 
         if (!isAdmin)
         {

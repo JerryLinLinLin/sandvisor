@@ -76,6 +76,43 @@ public sealed partial class SandboxesView : UserControl
             string? localPath = folders[0].TryGetLocalPath();
             if (!string.IsNullOrWhiteSpace(localPath))
             {
+                vm.NewShareIsFile = false;
+                vm.NewShareHostPath = localPath;
+            }
+        }
+    }
+
+    private async void OnBrowseShareFileClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not SandboxesViewModel vm)
+        {
+            return;
+        }
+
+        TopLevel? topLevel = TopLevel.GetTopLevel(this);
+        if (topLevel?.StorageProvider is null)
+        {
+            return;
+        }
+
+        IReadOnlyList<IStorageFile> files = await topLevel.StorageProvider.OpenFilePickerAsync(
+            new FilePickerOpenOptions
+            {
+                Title = Loc.Instance.SandboxesBrowseFileTooltip,
+                AllowMultiple = false,
+            });
+
+        if (files.Count > 0)
+        {
+            string? localPath = files[0].TryGetLocalPath();
+            if (!string.IsNullOrWhiteSpace(localPath))
+            {
+                vm.NewShareIsFile = true;
+                if (!vm.NewShareUseSingleCopy)
+                {
+                    vm.NewShareReadOnly = true;
+                }
+
                 vm.NewShareHostPath = localPath;
             }
         }

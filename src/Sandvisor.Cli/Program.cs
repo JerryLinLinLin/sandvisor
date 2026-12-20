@@ -93,20 +93,45 @@ internal static class Program
         TextWriter stderr)
     {
         LifecycleMode mode = LifecycleMode.Ephemeral;
+        FileDeliveryMode deliveryMode = FileDeliveryMode.Auto;
         string? templateId = null;
         string? sandboxId = null;
         NetworkIsolationMode? networkOverride = null;
         string? vpnAdapter = null;
         bool forceHostInstalled = false;
-        string? targetPath = null;
         string? passThroughArgs = null;
+        string? pathsFilePath = null;
+        var rawTargets = new List<string>();
 
         for (int i = 0; i < args.Length; i++)
         {
             switch (args[i])
             {
                 case "--mode" when i + 1 < args.Length:
-                    mode = Enum.Parse<LifecycleMode>(args[++i], ignoreCase: true);
+                    if (!Enum.TryParse(args[++i], ignoreCase: true, out LifecycleMode parsedMode)
+                        || !Enum.IsDefined(parsedMode))
+                    {
+                        await stderr.WriteLineAsync("Invalid --mode value. Valid modes: ephemeral, persistent.").ConfigureAwait(false);
+                        return 2;
+                    }
+
+                    mode = parsedMode;
+                    break;
+                case "--delivery" when i + 1 < args.Length:
+                    string rawDelivery = args[++i];
+                    if (!TryParseDeliveryMode(rawDelivery, out FileDeliveryMode parsedDelivery))
+                    {
+                        logger.Warning(CliLogCategory, $"CLI 'run' invoked with invalid --delivery '{rawDelivery}'.");
+                        await stderr.WriteLineAsync(
+                            $"Invalid delivery mode '{rawDelivery}'. Valid modes: auto, copy, map-ro, map-rw.")
+                            .ConfigureAwait(false);
+                        return 2;
+                    }
+
+                    deliveryMode = parsedDelivery;
+                    break;
+                case "--paths-file" when i + 1 < args.Length:
+                    pathsFilePath = args[++i];
                     break;
                 case "--template" when i + 1 < args.Length:
                     templateId = args[++i];
@@ -137,12 +162,21 @@ internal static class Program
                     forceHostInstalled = true;
                     break;
                 default:
-                    if (targetPath is null)
+                    if (!string.IsNullOrWhiteSpace(args[i]))
                     {
-                        targetPath = args[i];
+                        rawTargets.Add(args[i]);
                     }
 
                     break;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(pathsFilePath))
+        {
+            IReadOnlyList<string> filePaths = PathsFileHelper.ReadAndConsumePathsFile(pathsFilePath);
+            for (int i = 0; i < filePaths.Count; i++)
+            {
+                rawTargets.Add(filePaths[i]);
             }
         }
 
@@ -164,39 +198,50 @@ internal static class Program
                 VpnAdapterName: resolvedAdapter?.Name ?? trimmedAdapter);
         }
 
-        if (string.IsNullOrWhiteSpace(targetPath))
+        List<string> fullPaths = NormalizeTargetPaths(rawTargets);
+        if (fullPaths.Count == 0)
         {
             logger.Warning(CliLogCategory, "CLI 'run' invoked without a target file or folder path.");
             await stderr.WriteLineAsync("Missing target file or folder path.").ConfigureAwait(false);
             return 2;
         }
 
-        string fullPath = Path.GetFullPath(targetPath.Trim().Trim('"'));
-
         if (!forceHostInstalled)
         {
-            PathAnalysisResult analysis = PathSafetyAnalyzer.Analyze(fullPath);
-            if (analysis.RequiresHostInstallWarning)
+            for (int i = 0; i < fullPaths.Count; i++)
             {
-                logger.Debug(CliLogCategory, $"Target '{fullPath}' requires host-install confirmation; handing off to desktop UI.");
-                return await LaunchOrActivateDesktopUiAsync(["--choose", fullPath], logger, stderr).ConfigureAwait(false);
+                PathAnalysisResult analysis = PathSafetyAnalyzer.Analyze(fullPaths[i]);
+                if (analysis.RequiresHostInstallWarning)
+                {
+                    logger.Debug(CliLogCategory, $"Target '{fullPaths[i]}' requires host-install confirmation; handing off to desktop UI.");
+                    string[] chooseArgs = BuildChooseActivationArgs(fullPaths, mode, deliveryMode);
+                    return await LaunchOrActivateDesktopUiAsync(chooseArgs, logger, stderr).ConfigureAwait(false);
+                }
             }
         }
 
+        IReadOnlyList<string>? additionalTargets = fullPaths.Count > 1
+            ? fullPaths.GetRange(1, fullPaths.Count - 1)
+            : null;
+
         var launchRequest = new LaunchSandboxRequest(
-            TargetPath: fullPath,
+            TargetPath: fullPaths[0],
             Arguments: passThroughArgs,
             LifecycleMode: mode,
             SandboxId: sandboxId,
             TemplateId: templateId,
             NetworkOverride: networkOverride,
             ForceHostInstalledRun: forceHostInstalled,
-            CustomNetworkProfile: customNetworkProfile);
+            AdditionalTargetPaths: additionalTargets,
+            CustomNetworkProfile: customNetworkProfile,
+            DeliveryMode: deliveryMode,
+            OperationId: Guid.NewGuid().ToString("N"));
 
         IpcResponse response = await SendPipeRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.LaunchSandbox, Launch: launchRequest),
             pipeName,
-            logger)
+            logger,
+            timeout: TimeSpan.FromMinutes(15))
             .ConfigureAwait(false);
 
         if (!response.Success || response.LaunchedSandbox is null)
@@ -204,7 +249,7 @@ internal static class Program
             return await WriteIpcFailureAsync(
                 response,
                 "Failed to launch sandbox.",
-                $"LaunchSandbox for '{fullPath}'",
+                $"LaunchSandbox for '{fullPaths[0]}' ({fullPaths.Count} target(s))",
                 logger,
                 stderr).ConfigureAwait(false);
         }
@@ -219,8 +264,56 @@ internal static class Program
         RollingDiagnosticLogger logger,
         TextWriter stderr)
     {
-        string targetPath = args.Length > 0 ? Path.GetFullPath(args[0].Trim().Trim('"')) : string.Empty;
-        string[] appArgs = string.IsNullOrEmpty(targetPath) ? [] : ["--choose", targetPath];
+        LifecycleMode? mode = null;
+        FileDeliveryMode? deliveryMode = null;
+        string? pathsFilePath = null;
+        var rawTargets = new List<string>();
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--mode" when i + 1 < args.Length:
+                    if (Enum.TryParse(args[++i], ignoreCase: true, out LifecycleMode parsedMode)
+                        && Enum.IsDefined(parsedMode))
+                    {
+                        mode = parsedMode;
+                    }
+
+                    break;
+                case "--delivery" when i + 1 < args.Length:
+                    if (TryParseDeliveryMode(args[++i], out FileDeliveryMode parsedDelivery))
+                    {
+                        deliveryMode = parsedDelivery;
+                    }
+
+                    break;
+                case "--paths-file" when i + 1 < args.Length:
+                    pathsFilePath = args[++i];
+                    break;
+                default:
+                    if (!string.IsNullOrWhiteSpace(args[i]))
+                    {
+                        rawTargets.Add(args[i]);
+                    }
+
+                    break;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(pathsFilePath))
+        {
+            IReadOnlyList<string> filePaths = PathsFileHelper.ReadAndConsumePathsFile(pathsFilePath);
+            for (int i = 0; i < filePaths.Count; i++)
+            {
+                rawTargets.Add(filePaths[i]);
+            }
+        }
+
+        List<string> fullPaths = NormalizeTargetPaths(rawTargets);
+        string[] appArgs = fullPaths.Count == 0
+            ? []
+            : BuildChooseActivationArgs(fullPaths, mode, deliveryMode);
         return await LaunchOrActivateDesktopUiAsync(appArgs, logger, stderr).ConfigureAwait(false);
     }
 
@@ -679,10 +772,11 @@ internal static class Program
     private static async Task<IpcResponse> SendPipeRequestAsync(
         IpcRequest request,
         string pipeName,
-        RollingDiagnosticLogger logger)
+        RollingDiagnosticLogger logger,
+        TimeSpan? timeout = null)
     {
         long startedAt = Stopwatch.GetTimestamp();
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var cts = new CancellationTokenSource(timeout ?? TimeSpan.FromSeconds(60));
         await using var pipe = new NamedPipeClientStream(
             ".",
             pipeName,
@@ -740,19 +834,155 @@ internal static class Program
             return 1;
         }
 
+        string[] startArgs = PrepareProcessStartArguments(arguments);
         var startInfo = new ProcessStartInfo
         {
             FileName = appPath,
             UseShellExecute = false,
         };
-        for (int i = 0; i < arguments.Length; i++)
+        for (int i = 0; i < startArgs.Length; i++)
         {
-            startInfo.ArgumentList.Add(arguments[i]);
+            startInfo.ArgumentList.Add(startArgs[i]);
         }
 
-        logger.Debug(CliLogCategory, $"Starting desktop app '{appPath}' with {arguments.Length} argument(s).");
+        logger.Debug(CliLogCategory, $"Starting desktop app '{appPath}' with {startArgs.Length} argument(s).");
         Process.Start(startInfo);
         return 0;
+    }
+
+    private static string[] PrepareProcessStartArguments(string[] arguments)
+    {
+        if (arguments.Length <= 32)
+        {
+            int totalLength = 0;
+            for (int i = 0; i < arguments.Length; i++)
+            {
+                totalLength += arguments[i].Length + 3;
+            }
+
+            if (totalLength <= 24_000)
+            {
+                return arguments;
+            }
+        }
+
+        var flagArgs = new List<string>();
+        var pathArgs = new List<string>();
+        for (int i = 0; i < arguments.Length; i++)
+        {
+            string arg = arguments[i];
+            if (arg.StartsWith("--", StringComparison.Ordinal))
+            {
+                flagArgs.Add(arg);
+                if (arg is "--mode" or "--delivery" or "--attach" && i + 1 < arguments.Length)
+                {
+                    flagArgs.Add(arguments[++i]);
+                }
+            }
+            else
+            {
+                pathArgs.Add(arg);
+            }
+        }
+
+        if (pathArgs.Count == 0)
+        {
+            return arguments;
+        }
+
+        string pathsFile = PathsFileHelper.WritePathsFile(pathArgs);
+        flagArgs.Add("--paths-file");
+        flagArgs.Add(pathsFile);
+        return [.. flagArgs];
+    }
+
+    private static List<string> NormalizeTargetPaths(List<string> rawTargets)
+    {
+        var results = new List<string>(rawTargets.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < rawTargets.Count; i++)
+        {
+            string trimmed = rawTargets[i].Trim().Trim('"');
+            if (string.IsNullOrWhiteSpace(trimmed))
+            {
+                continue;
+            }
+
+            string fullPath = Path.GetFullPath(trimmed);
+            if (seen.Add(fullPath))
+            {
+                results.Add(fullPath);
+            }
+        }
+
+        return results;
+    }
+
+    private static string[] BuildChooseActivationArgs(
+        List<string> fullPaths,
+        LifecycleMode? mode,
+        FileDeliveryMode? deliveryMode)
+    {
+        var args = new List<string>(fullPaths.Count + 5) { "--choose" };
+        if (mode.HasValue)
+        {
+            args.Add("--mode");
+            args.Add(mode.Value == LifecycleMode.Persistent ? "persistent" : "ephemeral");
+        }
+
+        if (deliveryMode.HasValue && deliveryMode.Value != FileDeliveryMode.Auto)
+        {
+            args.Add("--delivery");
+            args.Add(FormatDeliveryModeCliValue(deliveryMode.Value));
+        }
+
+        for (int i = 0; i < fullPaths.Count; i++)
+        {
+            args.Add(fullPaths[i]);
+        }
+
+        return [.. args];
+    }
+
+    private static string FormatDeliveryModeCliValue(FileDeliveryMode mode) => mode switch
+    {
+        FileDeliveryMode.Copy => "copy",
+        FileDeliveryMode.MapReadOnly => "map-ro",
+        FileDeliveryMode.MapReadWrite => "map-rw",
+        _ => "auto",
+    };
+
+    private static bool TryParseDeliveryMode(string raw, out FileDeliveryMode mode)
+    {
+        mode = FileDeliveryMode.Auto;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        string normalized = raw.Trim().ToLowerInvariant();
+        switch (normalized)
+        {
+            case "auto":
+                mode = FileDeliveryMode.Auto;
+                return true;
+            case "copy":
+                mode = FileDeliveryMode.Copy;
+                return true;
+            case "map-ro":
+            case "mapreadonly":
+            case "readonly":
+                mode = FileDeliveryMode.MapReadOnly;
+                return true;
+            case "map-rw":
+            case "mapreadwrite":
+            case "readwrite":
+                mode = FileDeliveryMode.MapReadWrite;
+                return true;
+            default:
+                return false;
+        }
     }
 
     private static async Task<bool> TryForwardToRunningAppAsync(string[] arguments, RollingDiagnosticLogger logger)
@@ -883,8 +1113,8 @@ internal static class Program
     private static void PrintUsage(TextWriter stdout)
     {
         stdout.WriteLine("Usage:");
-        stdout.WriteLine("  sandvisor-cli run --mode ephemeral|persistent [--template <id>] [--sandbox <id>] [--network AirGapped|InternetOnly|StandardNat|Transparent|VpnTunnel] [--vpn-adapter <name-or-id>] [--args <str>] [--force] <path>");
-        stdout.WriteLine("  sandvisor-cli choose <path>");
+        stdout.WriteLine("  sandvisor-cli run --mode ephemeral|persistent [--delivery auto|copy|map-ro|map-rw] [--template <id>] [--sandbox <id>] [--network AirGapped|InternetOnly|StandardNat|Transparent|VpnTunnel] [--vpn-adapter <name-or-id>] [--args <str>] [--force] [--paths-file <file>] <path...>");
+        stdout.WriteLine("  sandvisor-cli choose [--mode ephemeral|persistent] [--delivery auto|copy|map-ro|map-rw] [--paths-file <file>] <path...>");
         stdout.WriteLine("  sandvisor-cli install-menu");
         stdout.WriteLine("  sandvisor-cli uninstall-menu [--all-users]");
         stdout.WriteLine("  sandvisor-cli status");

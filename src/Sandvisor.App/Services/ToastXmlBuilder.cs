@@ -18,10 +18,12 @@ public static class ToastXmlBuilder
     public const string ActionOpenApp = "open-app";
     public const string ActionOpenSandbox = "open-sandbox";
     public const string ActionOpenUpdates = "open-updates";
+    public const string ActionCancelOp = "cancel-op";
 
     private const string OpenAppArguments = "action=open-app";
     private const string OpenUpdatesArguments = "action=open-updates";
     private const string OpenSandboxPrefix = "action=open-sandbox&sandboxId=";
+    private const string CancelOpPrefix = "action=cancel-op&opId=";
 
     public static string BuildLaunchArguments(string? sandboxIdToOpen)
     {
@@ -35,6 +37,12 @@ public static class ToastXmlBuilder
 
     public static string BuildOpenUpdatesArguments() => OpenUpdatesArguments;
 
+    public static string BuildCancelOpArguments(string operationId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        return CancelOpPrefix + Uri.EscapeDataString(operationId.Trim());
+    }
+
     public static ToastActivationPayload ParseActivationArguments(string? arguments)
     {
         if (string.IsNullOrWhiteSpace(arguments))
@@ -44,6 +52,7 @@ public static class ToastXmlBuilder
 
         string action = ActionOpenApp;
         string? sandboxId = null;
+        string? operationId = null;
 
         ReadOnlySpan<char> remaining = arguments.AsSpan().Trim();
         while (!remaining.IsEmpty)
@@ -83,6 +92,10 @@ public static class ToastXmlBuilder
             {
                 sandboxId = decoded;
             }
+            else if (key.Equals("opId", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(decoded))
+            {
+                operationId = decoded;
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(sandboxId) && string.Equals(action, ActionOpenApp, StringComparison.OrdinalIgnoreCase))
@@ -90,7 +103,7 @@ public static class ToastXmlBuilder
             action = ActionOpenSandbox;
         }
 
-        return new ToastActivationPayload(action, sandboxId);
+        return new ToastActivationPayload(action, sandboxId, operationId);
     }
 
     public static bool TryParseSandboxIdFromArguments(string? arguments, out string? sandboxId)
@@ -149,12 +162,16 @@ public static class ToastXmlBuilder
         return xml.ToString();
     }
 
-    public static string BuildProgressToastXml(string title, string? sandboxIdToOpen = null)
+    public static string BuildProgressToastXml(
+        string title,
+        string? sandboxIdToOpen = null,
+        string? cancelActionLabel = null,
+        string? cancelOperationId = null)
     {
         string safeTitle = EscapeXml(title ?? string.Empty);
         string launchArgs = EscapeXml(BuildLaunchArguments(sandboxIdToOpen));
 
-        var xml = new StringBuilder(384);
+        var xml = new StringBuilder(512);
         xml.Append("<toast launch=\"").Append(launchArgs).Append("\">");
         xml.Append("<visual><binding template=\"ToastGeneric\">");
         xml.Append("<text hint-maxLines=\"1\">").Append(safeTitle).Append("</text>");
@@ -163,6 +180,15 @@ public static class ToastXmlBuilder
         xml.Append("valueStringOverride=\"{").Append(ProgressValueStringKey).Append("}\" ");
         xml.Append("status=\"{").Append(ProgressStatusKey).Append("}\" />");
         xml.Append("</binding></visual>");
+        if (!string.IsNullOrWhiteSpace(cancelActionLabel) && !string.IsNullOrWhiteSpace(cancelOperationId))
+        {
+            string safeLabel = EscapeXml(cancelActionLabel);
+            string cancelArgs = EscapeXml(BuildCancelOpArguments(cancelOperationId));
+            xml.Append("<actions><action content=\"").Append(safeLabel)
+                .Append("\" arguments=\"").Append(cancelArgs)
+                .Append("\" activationType=\"foreground\" /></actions>");
+        }
+
         xml.Append("<audio silent=\"true\" />");
         xml.Append("</toast>");
         return xml.ToString();

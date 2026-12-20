@@ -93,7 +93,8 @@ public sealed record UpdaterLocalState(
 
 public sealed record ToastActivationPayload(
     string Action,
-    string? SandboxId = null);
+    string? SandboxId = null,
+    string? OperationId = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

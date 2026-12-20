@@ -97,7 +97,9 @@ internal sealed record TrayBridgeRequest(
     string? UiLanguage = null,
     UpdateChannel? UpdateChannel = null,
     bool? AutoCheckUpdates = null,
-    bool? AutoDownloadUpdates = null);
+    bool? AutoDownloadUpdates = null,
+    string? NotificationCancelLabel = null,
+    string? NotificationCancelOperationId = null);
 
 internal sealed record TrayBridgeResponse(
     string RequestId,
@@ -617,12 +619,16 @@ internal sealed class TrayHostBridgeClient : IDisposable
 
     public bool IsConnected => !_disposed && Volatile.Read(ref _readLoopExited) == 0 && _pipe.IsConnected;
 
-    public bool TryConnect()
+    public bool TryConnect(bool startReceiving = true)
     {
         try
         {
             _pipe.Connect(ConnectTimeoutMs);
-            _readLoopTask = Task.Run(() => ReadLoopAsync(_cts.Token));
+            if (startReceiving)
+            {
+                StartReceiving();
+            }
+
             return true;
         }
         catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException)
@@ -630,6 +636,17 @@ internal sealed class TrayHostBridgeClient : IDisposable
             AppDiagnostics.Warning("TrayBridge", $"Unable to connect to tray bridge pipe '{_pipeName}': {ex.Message}");
             return false;
         }
+    }
+
+    public void StartReceiving()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_readLoopTask is not null)
+        {
+            return;
+        }
+
+        _readLoopTask = Task.Run(() => ReadLoopAsync(_cts.Token));
     }
 
     public async Task<TrayBridgeResponse> SendRequestAsync(

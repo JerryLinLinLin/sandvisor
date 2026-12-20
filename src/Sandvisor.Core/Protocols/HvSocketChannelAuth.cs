@@ -7,6 +7,7 @@ public enum HvSocketAuthChannel : byte
     Control = 1,
     Vpn = 2,
     Rdp = 3,
+    VirtualPlan9 = 4,
 }
 
 /// <summary>

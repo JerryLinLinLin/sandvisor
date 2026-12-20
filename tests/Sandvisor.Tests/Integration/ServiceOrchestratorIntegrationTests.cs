@@ -640,13 +640,15 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
 
         // 2. Updating Resources + Network topology (InternetOnly -> AirGapped) + SharedFolders (!HasPlan9Device)
         //    must persist changes and accurately report RequiresRestart=true with WarningMessage.
+        string sharedDocsDir = Path.Combine(_tempRoot, "shared-docs");
+        Directory.CreateDirectory(sharedDocsDir);
         SandboxProfile mutatedProfile = liveBorderResp.Sandbox! with
         {
             Resources = sandbox.Resources with { MemoryLimitMb = 6144 },
             Network = new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
             SharedFolders =
             [
-                new SharedFolderRule("sf-1", _tempRoot, @"C:\Shared\Docs", ReadOnly: true),
+                new SharedFolderRule("sf-1", sharedDocsDir, @"C:\Shared\Docs", ReadOnly: true),
             ],
         };
 
@@ -1998,7 +2000,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             activeRoot,
             new DateTimeOffset(baselineTimestamp),
             infraExclusions,
-            ct);
+            cancellationToken: ct);
 
         string expectedDroppedSha256 = Convert.ToHexStringLower(SHA256.HashData(droppedExeBytes));
         string expectedModifiedSha256 = Convert.ToHexStringLower(SHA256.HashData(modifiedBytes));
@@ -7204,6 +7206,185 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         {
             // Best-effort cleanup.
         }
+    }
+
+    [Fact]
+    public async Task GuestControlDirectoryCopyAndFileMappingServiceGuardsEnforceRoute1ProgressAndCancellation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+
+        // 1. UpdateSettings clamps HomeFileDeliveryMode.MapReadWrite -> Auto (never persisted as default).
+        IpcResponse getInitial = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+            ct);
+        Assert.True(getInitial.Success, getInitial.ErrorMessage);
+        Assert.NotNull(getInitial.State);
+
+        IpcResponse updateRwHomeResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.UpdateSettings,
+                Settings: getInitial.State.Settings with { HomeFileDeliveryMode = FileDeliveryMode.MapReadWrite }),
+            ct);
+        Assert.True(updateRwHomeResp.Success, updateRwHomeResp.ErrorMessage);
+        Assert.Equal(FileDeliveryMode.Auto, updateRwHomeResp.State?.Settings.HomeFileDeliveryMode);
+
+        IpcResponse updateRoHomeResp = await _client.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.UpdateSettings,
+                Settings: updateRwHomeResp.State!.Settings with { HomeFileDeliveryMode = FileDeliveryMode.MapReadOnly }),
+            ct);
+        Assert.True(updateRoHomeResp.Success, updateRoHomeResp.ErrorMessage);
+        Assert.Equal(FileDeliveryMode.MapReadOnly, updateRoHomeResp.State?.Settings.HomeFileDeliveryMode);
+
+        // 2. UpsertSandbox enforces Route 1 (rejects single-file RW) and HostPathMappingPolicy,
+        //    while accepting single-file RO shares.
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-map-01", "Win11 Map Base", ct);
+        SoftwareTemplateRecord template = await CreateTemplateViaPipeAsync("Map Template", baseImage.Id, ct);
+
+        string safeDir = Path.Combine(_tempRoot, "safe-map-targets");
+        string safeFile = Path.Combine(safeDir, "script.ps1");
+        Directory.CreateDirectory(safeDir);
+        await File.WriteAllTextAsync(safeFile, "Write-Host 'hello'", ct);
+
+        var singleFileRwProfile = new SandboxProfile(
+            Id: "sbx-file-rw-reject",
+            Name: "File RW Reject",
+            TemplateId: template.Id,
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: string.Empty,
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(),
+            Gpu: new GpuSettings(GpuMode.Disabled),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [new SharedFolderRule("sf-file-rw", safeFile, @"C:\Shared\script.ps1", ReadOnly: false, UseSingleCopy: false, IsFile: true)],
+            Snapshots: [],
+            BorderAccentHex: "#0066CC",
+            PinnedOnHome: false,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            LastUsedAtUtc: DateTimeOffset.UtcNow);
+
+        IpcResponse rwRejectResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.SaveSandbox, Profile: singleFileRwProfile),
+            ct);
+        Assert.False(rwRejectResp.Success);
+        Assert.Equal(IpcErrorCodes.SingleFileReadWriteUnsupported, rwRejectResp.ErrorCode);
+
+        SandboxProfile singleFileRoProfile = singleFileRwProfile with
+        {
+            Id = "sbx-file-ro-ok",
+            Name = "File RO Allowed",
+            SharedFolders = [new SharedFolderRule("sf-file-ro", safeFile, @"C:\Shared\script.ps1", ReadOnly: true, UseSingleCopy: false, IsFile: true)],
+        };
+        IpcResponse roAcceptResp = await _client.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.SaveSandbox, Profile: singleFileRoProfile),
+            ct);
+        Assert.True(roAcceptResp.Success, roAcceptResp.ErrorMessage);
+        SharedFolderRule persistedRule = Assert.Single(roAcceptResp.Sandbox!.SharedFolders);
+        Assert.True(persistedRule.IsFile);
+        Assert.True(persistedRule.ReadOnly);
+
+        // CancelLaunchOperation is idempotent when the operation already completed; UnmountSessionShare fails cleanly when absent.
+        IpcResponse cancelMissing = await _client.CancelLaunchOperationAsync("op-does-not-exist", ct);
+        Assert.True(cancelMissing.Success, cancelMissing.ErrorMessage);
+
+        IpcResponse unmountMissing = await _client.UnmountSessionShareAsync("sbx-file-ro-ok", "share-missing", ct);
+        Assert.False(unmountMissing.Success);
+
+        // 3. Real GuestControlServer + GuestControlClient streaming directory copy over authenticated loopback:
+        //    nested tree, empty directory preserved, timestamp alignment, copied-in baseline callback, progress, and cancel cleanup.
+        byte[] sessionKey = RandomNumberGenerator.GetBytes(HvSocketChannelAuth.SessionKeyBytes);
+        var keyStore = new GuestSessionKeyStore(enableVolatileRegistryPersistence: false);
+        Assert.True(keyStore.TryInitializeKey(sessionKey));
+
+        await using GuestControlServer guestServer = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            sessionKeyStore: keyStore);
+        guestServer.Start();
+        Assert.NotNull(guestServer.LocalListenPort);
+        int serverPort = guestServer.LocalListenPort.Value;
+        Assert.True(serverPort > 0);
+
+        Guid fakeVmId = Guid.NewGuid();
+        var controlClient = new GuestControlClient(
+            NullLogger.Instance,
+            customStreamConnector: async (_, token) =>
+            {
+                var tcp = new TcpClient { NoDelay = true };
+                await tcp.ConnectAsync(IPAddress.Loopback, serverPort, token).ConfigureAwait(false);
+                return tcp.GetStream();
+            });
+        controlClient.RegisterVmSessionKey(fakeVmId, sessionKey);
+
+        string sourceTree = Path.Combine(_tempRoot, "copy-source-tree");
+        string nestedDir = Path.Combine(sourceTree, "sub", "nested");
+        string emptyDir = Path.Combine(sourceTree, "empty-folder");
+        Directory.CreateDirectory(nestedDir);
+        Directory.CreateDirectory(emptyDir);
+
+        string fileA = Path.Combine(sourceTree, "alpha.txt");
+        string fileB = Path.Combine(nestedDir, "beta.bin");
+        byte[] bytesA = "alpha-content-12345"u8.ToArray();
+        byte[] bytesB = new byte[4096];
+        RandomNumberGenerator.Fill(bytesB);
+        DateTime fixedTimestamp = new(2026, 7, 1, 8, 30, 0, DateTimeKind.Utc);
+        await File.WriteAllBytesAsync(fileA, bytesA, ct);
+        await File.WriteAllBytesAsync(fileB, bytesB, ct);
+        File.SetLastWriteTimeUtc(fileA, fixedTimestamp);
+        File.SetLastWriteTimeUtc(fileB, fixedTimestamp);
+
+        string guestDestRoot = Path.Combine(_tempRoot, "guest-dest", "copy-source-tree");
+        var currentCaller = new CallerIdentityInfo(
+            ProcessId: Environment.ProcessId,
+            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            IsElevatedAdmin: false);
+
+        List<(int Done, int Total, long Bytes, long TotalBytes)> progressEvents = [];
+        List<CopiedInBaselineFile> copiedBaseline = [];
+
+        await controlClient.SendDirectoryAsync(
+            fakeVmId,
+            sourceTree,
+            guestDestRoot,
+            "Copy Box",
+            currentCaller,
+            dataRootPath: _dataRoot,
+            onProgress: (done, total, bytes, totalBytes) => progressEvents.Add((done, total, bytes, totalBytes)),
+            onFileCopied: baseline => copiedBaseline.Add(baseline),
+            cancellationToken: ct);
+
+        Assert.True(Directory.Exists(Path.Combine(guestDestRoot, "empty-folder")));
+        Assert.Equal(bytesA, await File.ReadAllBytesAsync(Path.Combine(guestDestRoot, "alpha.txt"), ct));
+        Assert.Equal(bytesB, await File.ReadAllBytesAsync(Path.Combine(guestDestRoot, "sub", "nested", "beta.bin"), ct));
+        Assert.Equal(fixedTimestamp, File.GetLastWriteTimeUtc(Path.Combine(guestDestRoot, "alpha.txt")));
+        Assert.Equal(2, copiedBaseline.Count);
+        Assert.NotEmpty(progressEvents);
+        Assert.Equal(2, progressEvents[^1].Done);
+        Assert.Equal(2, progressEvents[^1].Total);
+
+        // Mid-copy cancellation cleans up the partial destination directory via CleanupPartialPath.
+        string cancelDestRoot = Path.Combine(_tempRoot, "guest-dest", "canceled-copy");
+        using var cancelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => controlClient.SendDirectoryAsync(
+            fakeVmId,
+            sourceTree,
+            cancelDestRoot,
+            "Copy Box",
+            currentCaller,
+            dataRootPath: _dataRoot,
+            onProgress: (done, _, _, _) =>
+            {
+                if (done >= 1)
+                {
+                    cancelCts.Cancel();
+                }
+            },
+            cancellationToken: cancelCts.Token));
+
+        Assert.False(Directory.Exists(cancelDestRoot));
     }
 
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "StageTemplateGuestEnvironmentToRootAsync")]

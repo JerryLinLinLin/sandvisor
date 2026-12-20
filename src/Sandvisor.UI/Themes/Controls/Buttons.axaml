@@ -163,6 +163,32 @@
     <Setter Property="Foreground" Value="#FFFFFF" />
   </Style>
 
+  <Style Selector="Button.BtnWarning">
+    <Setter Property="Height" Value="32" />
+    <Setter Property="Padding" Value="14,0" />
+    <Setter Property="CornerRadius" Value="7" />
+    <Setter Property="Background" Value="{DynamicResource WarnBtnBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource WarnBtnFgBrush}" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="FontSize" Value="13" />
+    <Setter Property="FontWeight" Value="Medium" />
+  </Style>
+  <Style Selector="Button.BtnWarning:pointerover">
+    <Setter Property="Background" Value="{DynamicResource WarnBtnHoverBrush}" />
+  </Style>
+  <Style Selector="Button.BtnWarning:pressed">
+    <Setter Property="Background" Value="{DynamicResource WarnBtnHoverBrush}" />
+    <Setter Property="Opacity" Value="0.9" />
+  </Style>
+  <Style Selector="Button.BtnWarning TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource WarnBtnFgBrush}" />
+  </Style>
+  <Style Selector="Button.BtnWarning.Compact">
+    <Setter Property="Height" Value="28" />
+    <Setter Property="Padding" Value="11,0" />
+    <Setter Property="FontSize" Value="12.5" />
+  </Style>
+
   <!-- Pure Outline Icon Buttons -->
   <Style Selector="Button.IconBtn">
     <Setter Property="Width" Value="30" />

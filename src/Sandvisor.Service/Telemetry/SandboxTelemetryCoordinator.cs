@@ -307,6 +307,33 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             out _);
     }
 
+    public void RecordCopiedInFiles(
+        string sandboxId,
+        string? sandboxName,
+        string? ownerSid,
+        IReadOnlyList<CopiedInBaselineFile> files)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId)
+            || files is null or { Count: 0 }
+            || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        TryExecuteWithDatabase(
+            sandboxId,
+            fallbackName: sandboxName,
+            createIfMissing: true,
+            preOpenGuard: null,
+            db =>
+            {
+                db.RecordCopiedInFiles(files, ownerSid);
+                return true;
+            },
+            out _,
+            ownerSid: ownerSid);
+    }
+
     public async Task PollRunningSessionAsync(
         ActiveSandboxSession session,
         CancellationToken cancellationToken = default)
@@ -853,12 +880,27 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             IReadOnlyList<string> exclusionPrefixes =
                 GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(template, baseImage);
 
+            Dictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)>? copiedInBaseline = null;
+            if (TryExecuteWithDatabase(
+                profile.Id,
+                profile.Name,
+                createIfMissing: false,
+                preOpenGuard: null,
+                db => db.GetCopiedInBaselineFiles(),
+                out Dictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)> loadedCopiedBaseline,
+                ownerSid: profile.OwnerSid)
+                && loadedCopiedBaseline.Count > 0)
+            {
+                copiedInBaseline = loadedCopiedBaseline;
+            }
+
             OfflineDiffResult diff = await _offlineDiffer.ScanVhdxDiffAsync(
                 profile.ActiveVhdxPath,
                 template?.VhdxPath,
                 profile.CreatedAtUtc,
                 exclusionPrefixes,
-                cancellationToken).ConfigureAwait(false);
+                copiedInBaselineFiles: copiedInBaseline,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
 
             MergeOfflineArtifacts(profile.Id, profile.Name, diff, ownerSid: profile.OwnerSid);
             LogOfflineDiskScanCompleted(_logger, profile.Id, profile.ActiveVhdxPath, diff.Files.Count);

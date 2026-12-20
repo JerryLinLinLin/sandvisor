@@ -30,7 +30,9 @@ public interface INativeNotificationService
         double progressValue,
         string? valueStringOverride = null,
         bool isIndeterminate = false,
-        string? sandboxIdToOpen = null);
+        string? sandboxIdToOpen = null,
+        string? cancelActionLabel = null,
+        string? cancelOperationId = null);
 
     void UpdateProgress(
         string tag,

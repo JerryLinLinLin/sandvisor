@@ -85,6 +85,7 @@ internal sealed class VhdxOfflineDiffer
         string? templateVhdxPath,
         DateTimeOffset createdAfterUtc,
         IReadOnlyList<string>? additionalExcludedPrefixes = null,
+        IReadOnlyDictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)>? copiedInBaselineFiles = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(activeVhdxPath);
@@ -139,6 +140,7 @@ internal sealed class VhdxOfflineDiffer
                 baselineFiles,
                 createdAfterUtc,
                 additionalExcludedPrefixes,
+                copiedInBaselineFiles,
                 cancellationToken)),
             cancellationToken).ConfigureAwait(false);
     }
@@ -154,7 +156,8 @@ internal sealed class VhdxOfflineDiffer
             activeRootDir,
             createdAfterUtc,
             additionalExcludedPrefixes: null,
-            cancellationToken);
+            copiedInBaselineFiles: null,
+            cancellationToken: cancellationToken);
     }
 
     public static OfflineDiffResult DiffDirectories(
@@ -162,6 +165,7 @@ internal sealed class VhdxOfflineDiffer
         string activeRootDir,
         DateTimeOffset createdAfterUtc,
         IReadOnlyList<string>? additionalExcludedPrefixes,
+        IReadOnlyDictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)>? copiedInBaselineFiles = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(activeRootDir);
@@ -176,6 +180,7 @@ internal sealed class VhdxOfflineDiffer
             baselineFiles,
             createdAfterUtc,
             additionalExcludedPrefixes,
+            copiedInBaselineFiles,
             cancellationToken);
 
         return new OfflineDiffResult(files);
@@ -345,6 +350,7 @@ internal sealed class VhdxOfflineDiffer
         Dictionary<string, BaselineFileEntry>? templateFiles,
         DateTimeOffset createdAfterUtc,
         IReadOnlyList<string>? additionalExcludedPrefixes,
+        IReadOnlyDictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)>? copiedInBaselineFiles,
         CancellationToken cancellationToken)
     {
         List<TelemetryFileEvent> results = [];
@@ -369,7 +375,20 @@ internal sealed class VhdxOfflineDiffer
                     string guestPath = ToGuestPath(relativePath);
                     string? action = null;
 
-                    if (templateFiles is not null)
+                    // Filter unmodified host-copied input files from offline artifacts while still reporting
+                    // copied-in files that processes inside the sandbox subsequently modified.
+                    if (copiedInBaselineFiles is not null
+                        && copiedInBaselineFiles.TryGetValue(guestPath, out (long SizeBytes, DateTime LastWriteTimeUtc) copiedEntry))
+                    {
+                        if (fileInfo.Length == copiedEntry.SizeBytes
+                            && Math.Abs((fileInfo.LastWriteTimeUtc - copiedEntry.LastWriteTimeUtc).TotalSeconds) <= ModifiedTimestampToleranceSeconds)
+                        {
+                            return true;
+                        }
+
+                        action = "Modified";
+                    }
+                    else if (templateFiles is not null)
                     {
                         if (!templateFiles.TryGetValue(guestPath, out BaselineFileEntry baseEntry))
                         {

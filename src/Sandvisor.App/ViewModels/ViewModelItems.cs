@@ -29,6 +29,52 @@ public enum TemplateBusyAction
     Cloning = 4,
 }
 
+public sealed partial class HomeFileDeliveryOptionItem : ObservableObject
+{
+    public HomeFileDeliveryOptionItem(FileDeliveryMode mode)
+    {
+        Mode = mode;
+    }
+
+    public FileDeliveryMode Mode { get; }
+
+    public IconKind Icon => Mode switch
+    {
+        FileDeliveryMode.Copy => IconKind.Copy,
+        FileDeliveryMode.MapReadOnly => IconKind.Lock,
+        FileDeliveryMode.MapReadWrite => IconKind.FolderPen,
+        _ => IconKind.Zap,
+    };
+
+    public bool IsWarning => Mode == FileDeliveryMode.MapReadWrite;
+
+    public bool IsNormal => !IsWarning;
+
+    public string Label => Mode switch
+    {
+        FileDeliveryMode.Copy => Loc.Instance.HomeFileAccessCopy,
+        FileDeliveryMode.MapReadOnly => Loc.Instance.HomeFileAccessReadOnly,
+        FileDeliveryMode.MapReadWrite => Loc.Instance.HomeFileAccessReadWrite,
+        _ => Loc.Instance.HomeFileAccessAuto,
+    };
+
+    public string Tooltip => Mode switch
+    {
+        FileDeliveryMode.Copy => Loc.Instance.LaunchOptionsDeliveryCopyDesc,
+        FileDeliveryMode.MapReadOnly => Loc.Instance.LaunchOptionsDeliveryMapRoDesc,
+        FileDeliveryMode.MapReadWrite => Loc.Instance.LaunchOptionsDeliveryMapRwDesc,
+        _ => Loc.Instance.LaunchOptionsDeliveryAutoDesc,
+    };
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+        OnPropertyChanged(nameof(Tooltip));
+    }
+
+    public override string ToString() => Label;
+}
+
 public sealed partial class HomeLaunchStepItem : ObservableObject
 {
     public HomeLaunchStepItem(string messageKey, bool isCompleted)
@@ -197,7 +243,8 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         long? diskSizeBytes,
         string borderAccentHex,
         bool isOutdated = false,
-        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy)
+        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy,
+        bool hasActiveReadWriteShare = false)
     {
         SandboxId = sandboxId;
         Name = name;
@@ -209,6 +256,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         BorderAccentHex = string.IsNullOrWhiteSpace(borderAccentHex) ? "#0066CC" : borderAccentHex;
         IsOutdated = isOutdated;
         AgentHealth = agentHealth;
+        HasActiveReadWriteShare = hasActiveReadWriteShare;
     }
 
     public string SandboxId { get; }
@@ -228,6 +276,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsNotRunning))]
     [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
     [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowReadWriteShareIcon))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotOff))]
     [NotifyPropertyChangedFor(nameof(IsDotWarn))]
@@ -262,6 +311,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsNotOutdated))]
     [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
     [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowReadWriteShareIcon))]
     [NotifyPropertyChangedFor(nameof(NameOpacity))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotOff))]
@@ -274,6 +324,14 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(PlayTooltip))]
     [NotifyPropertyChangedFor(nameof(StopTooltip))]
     public partial bool IsOutdated { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowReadWriteShareIcon))]
+    public partial bool HasActiveReadWriteShare { get; set; }
+
+    public bool ShowReadWriteShareIcon => IsRunning && !IsOutdated && HasActiveReadWriteShare;
+
+    public string ReadWriteShareTooltip => Loc.Instance.HomeRwShareIndicatorTooltip;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
@@ -375,7 +433,8 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         long? diskSizeBytes,
         string borderAccentHex,
         bool isOutdated = false,
-        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy)
+        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy,
+        bool hasActiveReadWriteShare = false)
     {
         Name = name;
         LifecycleMode = lifecycleMode;
@@ -386,6 +445,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         BorderAccentHex = string.IsNullOrWhiteSpace(borderAccentHex) ? "#0066CC" : borderAccentHex;
         IsOutdated = isOutdated;
         AgentHealth = agentHealth;
+        HasActiveReadWriteShare = hasActiveReadWriteShare;
     }
 
     public IconKind NetworkIcon => NetworkMode switch
@@ -425,6 +485,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         OnPropertyChanged(nameof(OpenFileTooltip));
         OnPropertyChanged(nameof(PlayTooltip));
         OnPropertyChanged(nameof(StopTooltip));
+        OnPropertyChanged(nameof(ReadWriteShareTooltip));
     }
 
     internal static string FormatSandboxBusyText(SandboxBusyAction action, LifecycleMode lifecycle)
@@ -467,7 +528,8 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
         bool isOutdated = false,
         GuestAgentHealth agentHealth = GuestAgentHealth.Healthy,
         bool hasGpuPv = false,
-        bool hasPendingHardwareRestart = false)
+        bool hasPendingHardwareRestart = false,
+        bool hasActiveReadWriteShare = false)
     {
         Profile = profile;
         IsRunning = isRunning;
@@ -478,6 +540,7 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
         AgentHealth = agentHealth;
         HasGpuPv = hasGpuPv;
         HasPendingHardwareRestart = hasPendingHardwareRestart;
+        HasActiveReadWriteShare = hasActiveReadWriteShare;
     }
 
     public bool IsTemporaryEphemeral { get; }
@@ -516,6 +579,7 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsNotRunning))]
     [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
     [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowReadWriteShareIcon))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotOff))]
     [NotifyPropertyChangedFor(nameof(IsDotWarn))]
@@ -547,6 +611,7 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsNotOutdated))]
     [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
     [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowReadWriteShareIcon))]
     [NotifyPropertyChangedFor(nameof(NameOpacity))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotOff))]
@@ -558,6 +623,14 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(ListItemTooltip))]
     [NotifyPropertyChangedFor(nameof(SubtitleText))]
     public partial bool IsOutdated { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowReadWriteShareIcon))]
+    public partial bool HasActiveReadWriteShare { get; set; }
+
+    public bool ShowReadWriteShareIcon => IsRunning && !IsOutdated && HasActiveReadWriteShare;
+
+    public string ReadWriteShareTooltip => Loc.Instance.HomeRwShareIndicatorTooltip;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
@@ -686,6 +759,7 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
         OnPropertyChanged(nameof(SavedStateBadgeTooltip));
         OnPropertyChanged(nameof(OutdatedIconTooltip));
         OnPropertyChanged(nameof(AgentOfflineIconTooltip));
+        OnPropertyChanged(nameof(ReadWriteShareTooltip));
         OnPropertyChanged(nameof(SubtitleText));
     }
 
@@ -714,8 +788,9 @@ public sealed partial class SharedFolderItemViewModel : ObservableObject
         Id = rule.Id;
         HostPath = rule.HostPath;
         GuestMountPath = rule.GuestMountPath;
+        IsFile = rule.IsFile;
         UseSingleCopy = rule.UseSingleCopy;
-        ReadOnly = rule.ReadOnly;
+        ReadOnly = rule.IsFile && !rule.UseSingleCopy ? true : rule.ReadOnly;
     }
 
     public string Id { get; }
@@ -723,6 +798,10 @@ public sealed partial class SharedFolderItemViewModel : ObservableObject
     public string HostPath { get; }
 
     public string GuestMountPath { get; }
+
+    public bool IsFile { get; }
+
+    public IconKind ItemIcon => IsFile ? IconKind.File : IconKind.Folder;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(SummaryText))]
@@ -738,18 +817,83 @@ public sealed partial class SharedFolderItemViewModel : ObservableObject
         {
             string access = ReadOnly ? Loc.Instance.SandboxesReadOnly : Loc.Instance.SandboxesReadWrite;
             string transport = UseSingleCopy ? Loc.Instance.SandboxesSingleCopyMode : Loc.Instance.SandboxesPlan9Mode;
-            return $"{GuestMountPath} — {access} — {transport}";
+            return Loc.FormatApp("Sandboxes.ShareSummaryFormat", GuestMountPath, access, transport);
         }
     }
 
     public SharedFolderRule ToRule()
     {
-        return new SharedFolderRule(Id, HostPath, GuestMountPath, ReadOnly, UseSingleCopy);
+        bool enforcedReadOnly = IsFile && !UseSingleCopy ? true : ReadOnly;
+        return new SharedFolderRule(Id, HostPath, GuestMountPath, enforcedReadOnly, UseSingleCopy, IsFile);
     }
 
     public void RefreshLocalizedText()
     {
         OnPropertyChanged(nameof(SummaryText));
+    }
+}
+
+public sealed partial class SessionMountItemViewModel : ObservableObject
+{
+    public SessionMountItemViewModel(SessionMountInfo info)
+    {
+        ShareId = info.ShareId;
+        HostPath = info.HostPath;
+        GuestMountPoint = info.GuestMountPath;
+        IsFile = info.IsFile;
+        ReadOnly = info.ReadOnly;
+        MountedAtUtc = info.MountedAtUtc;
+
+        string trimmed = Path.TrimEndingDirectorySeparator(info.HostPath);
+        string leaf = Path.GetFileName(trimmed);
+        DisplayName = string.IsNullOrWhiteSpace(leaf) ? info.HostPath : leaf;
+    }
+
+    public string ShareId { get; }
+
+    public string HostPath { get; }
+
+    public string GuestMountPoint { get; }
+
+    public string DisplayName { get; }
+
+    public bool IsFile { get; }
+
+    public bool ReadOnly { get; }
+
+    public bool IsReadOnly => ReadOnly;
+
+    public bool IsReadWrite => !ReadOnly;
+
+    public DateTimeOffset MountedAtUtc { get; }
+
+    public IconKind ItemIcon => IsFile ? IconKind.File : IconKind.Folder;
+
+    public string AccessTooltip => ReadOnly
+        ? Loc.Instance.SandboxesSessionMountRoTooltip
+        : Loc.Instance.SandboxesSessionMountRwTooltip;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanUnmount))]
+    [NotifyPropertyChangedFor(nameof(UnmountButtonLabel))]
+    public partial bool IsUnmounting { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(UnmountButtonLabel))]
+    public partial bool IsConfirmingRwUnmount { get; set; }
+
+    public bool CanUnmount => !IsUnmounting;
+
+    public string UnmountButtonLabel => IsUnmounting
+        ? Loc.Instance.SandboxesSessionMountUnmounting
+        : IsConfirmingRwUnmount
+            ? Loc.Instance.SandboxesSessionMountConfirmUnmountRw
+            : Loc.Instance.SandboxesSessionMountUnmount;
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(AccessTooltip));
+        OnPropertyChanged(nameof(UnmountButtonLabel));
     }
 }
 
