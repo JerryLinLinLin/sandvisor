@@ -90,6 +90,108 @@ jobs:
       - name: Restore
         run: dotnet restore Sandvisor.slnx --nologo
 
+      - name: Audit NuGet Vulnerabilities (Warn Only)
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Continue'
+
+          $rawJson = (& dotnet package list --project Sandvisor.slnx --vulnerable --include-transitive --no-restore --format json --output-version 1) -join "`n"
+          $exitCode = $LASTEXITCODE
+          if ($exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($rawJson)) {
+            Write-Host "::warning title=NuGet Vulnerability Audit::Unable to complete NuGet vulnerability audit (exit code $exitCode); continuing without blocking CI."
+            exit 0
+          }
+
+          try {
+            $report = $rawJson | ConvertFrom-Json -ErrorAction Stop
+          } catch {
+            Write-Host "::warning title=NuGet Vulnerability Audit::Failed to parse NuGet vulnerability report JSON ($($_.Exception.Message)); continuing without blocking CI."
+            exit 0
+          }
+
+          $findings = @{}
+          if ($report.PSObject.Properties['projects'] -and $null -ne $report.projects) {
+            foreach ($project in @($report.projects)) {
+              if (-not $project.PSObject.Properties['frameworks'] -or $null -eq $project.frameworks) {
+                continue
+              }
+
+              $projectName = [System.IO.Path]::GetFileNameWithoutExtension([string]$project.path)
+              foreach ($fw in @($project.frameworks)) {
+                foreach ($bucket in @(@{ Prop = 'topLevelPackages'; Kind = 'direct' }, @{ Prop = 'transitivePackages'; Kind = 'transitive' })) {
+                  if (-not $fw.PSObject.Properties[$bucket.Prop] -or $null -eq $fw.$($bucket.Prop)) {
+                    continue
+                  }
+
+                  foreach ($pkg in @($fw.$($bucket.Prop))) {
+                    if (-not $pkg.PSObject.Properties['vulnerabilities'] -or $null -eq $pkg.vulnerabilities) {
+                      continue
+                    }
+
+                    foreach ($vuln in @($pkg.vulnerabilities)) {
+                      $id = [string]$pkg.id
+                      $ver = [string]$pkg.resolvedVersion
+                      $sev = [string]$vuln.severity
+                      $url = if ($vuln.PSObject.Properties['advisoryurl']) { [string]$vuln.advisoryurl } else { '' }
+                      $key = "$id|$ver|$sev|$url"
+                      if (-not $findings.ContainsKey($key)) {
+                        $findings[$key] = [pscustomobject]@{
+                          Id       = $id
+                          Version  = $ver
+                          Severity = $sev
+                          Kind     = $bucket.Kind
+                          Url      = $url
+                          Projects = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+                        }
+                      } elseif ($bucket.Kind -eq 'direct') {
+                        $findings[$key].Kind = 'direct'
+                      }
+                      [void]$findings[$key].Projects.Add($projectName)
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          if ($findings.Count -eq 0) {
+            Write-Host 'No known NuGet package vulnerabilities detected.'
+            exit 0
+          }
+
+          $sorted = @(
+            $findings.Values | Sort-Object -Property @{ Expression = {
+              switch ($_.Severity) {
+                'Critical' { 0 }
+                'High'     { 1 }
+                'Moderate' { 2 }
+                'Low'      { 3 }
+                default    { 4 }
+              }
+            } }, Id, Version
+          )
+
+          $summaryLines = New-Object System.Collections.Generic.List[string]
+          $summaryLines.Add('### NuGet Vulnerability Audit Warnings (Non-Blocking)')
+          $summaryLines.Add('')
+          $summaryLines.Add('| Severity | Package | Version | Type | Projects | Advisory |')
+          $summaryLines.Add('| :--- | :--- | :--- | :--- | :--- | :--- |')
+
+          foreach ($item in $sorted) {
+            $projectList = (@($item.Projects) | Sort-Object) -join ', '
+            $msg = "$($item.Id) $($item.Version) ($($item.Kind)) in $projectList - $($item.Url)"
+            Write-Host "::warning title=NuGet Vulnerability ($($item.Severity))::$msg"
+            $safeUrl = if ([string]::IsNullOrWhiteSpace($item.Url)) { '-' } else { "[Advisory]($($item.Url))" }
+            $summaryLines.Add("| $($item.Severity) | ``$($item.Id)`` | ``$($item.Version)`` | $($item.Kind) | $projectList | $safeUrl |")
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
+            $summaryLines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+
+          exit 0
+
       - name: Build (Release, Warnings as Errors)
         run: dotnet build Sandvisor.slnx -c Release --no-restore -p:TreatWarningsAsErrors=true --nologo
 
