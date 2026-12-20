@@ -2536,6 +2536,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     toastTag,
                     ToastGroup,
                     toastSequence,
+                    isVpnNetwork: networkMode == NetworkIsolationMode.VpnTunnel,
                     copyPollCts.Token);
                 try
                 {
@@ -2825,11 +2826,14 @@ internal sealed partial class TrayDaemonHost : IDisposable
         string toastTag,
         string toastGroup,
         uint initialSequence,
+        bool isVpnNetwork,
         CancellationToken cancellationToken)
     {
         uint sequence = initialSequence;
-        long lastSampleTimestamp = Stopwatch.GetTimestamp();
+        long lastSampleTimestamp = 0;
         long lastSampleBytes = 0;
+        bool hasCopySample = false;
+        bool notifiedVpnPhase = false;
         double? lastSpeedBps = null;
 
         try
@@ -2840,37 +2844,73 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 IpcResponse status = await _backend.SendAsync(
                     new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
                     cancellationToken).ConfigureAwait(false);
-                if (!status.Success || status.ActiveCopyOperations is not { Count: > 0 } ops)
+                if (!status.Success)
                 {
                     continue;
                 }
 
                 CopyProgressInfo? match = null;
-                for (int i = 0; i < ops.Count; i++)
+                if (status.ActiveCopyOperations is { Count: > 0 } ops)
                 {
-                    if (string.Equals(ops[i].OperationId, operationId, StringComparison.OrdinalIgnoreCase))
+                    for (int i = 0; i < ops.Count; i++)
                     {
-                        match = ops[i];
-                        break;
+                        if (string.Equals(ops[i].OperationId, operationId, StringComparison.OrdinalIgnoreCase)
+                            && !ops[i].IsCompleted
+                            && !ops[i].IsCanceled)
+                        {
+                            match = ops[i];
+                            break;
+                        }
                     }
                 }
 
                 if (match is null)
                 {
+                    hasCopySample = false;
+                    lastSpeedBps = null;
+
+                    if (isVpnNetwork
+                        && !notifiedVpnPhase
+                        && string.Equals(status.ActiveLaunchPhase, "ConfiguringVpn", StringComparison.OrdinalIgnoreCase))
+                    {
+                        notifiedVpnPhase = true;
+                        sequence++;
+                        _toastNotifications.UpdateProgress(
+                            tag: toastTag,
+                            group: toastGroup,
+                            sequenceNumber: sequence,
+                            statusText: AppStrings.Get("Home.LaunchStepVpn"),
+                            progressValue: 0.85,
+                            valueStringOverride: "85%",
+                            isIndeterminate: false);
+                    }
+
                     continue;
                 }
 
+                notifiedVpnPhase = false;
+
                 long now = Stopwatch.GetTimestamp();
-                double elapsedSeconds = Stopwatch.GetElapsedTime(lastSampleTimestamp, now).TotalSeconds;
-                if (elapsedSeconds >= 0.4 && match.BytesCopied > lastSampleBytes)
+                if (!hasCopySample)
                 {
-                    lastSpeedBps = (match.BytesCopied - lastSampleBytes) / elapsedSeconds;
+                    hasCopySample = true;
                     lastSampleTimestamp = now;
                     lastSampleBytes = match.BytesCopied;
-                }
-                else if (elapsedSeconds >= 2.0 && match.BytesCopied <= lastSampleBytes)
-                {
                     lastSpeedBps = null;
+                }
+                else
+                {
+                    double elapsedSeconds = Stopwatch.GetElapsedTime(lastSampleTimestamp, now).TotalSeconds;
+                    if (elapsedSeconds >= 0.4 && match.BytesCopied > lastSampleBytes)
+                    {
+                        lastSpeedBps = (match.BytesCopied - lastSampleBytes) / elapsedSeconds;
+                        lastSampleTimestamp = now;
+                        lastSampleBytes = match.BytesCopied;
+                    }
+                    else if (elapsedSeconds >= 2.0 && match.BytesCopied <= lastSampleBytes)
+                    {
+                        lastSpeedBps = null;
+                    }
                 }
 
                 bool indeterminate = CopyProgressFormatter.IsIndeterminate(match);

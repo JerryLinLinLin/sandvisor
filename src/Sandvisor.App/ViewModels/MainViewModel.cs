@@ -43,6 +43,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private LifecycleMode? _pendingHostInstallLifecycleOverride;
     private FileDeliveryMode? _pendingHostInstallDeliveryOverride;
     private string? _activeLaunchOperationId;
+    private bool _allowHomeCopyProgressUpdates;
     private readonly object _activationBatchSync = new();
     private PendingActivationBatch? _pendingActivationBatch;
     private bool _homeDefaultsInitialized;
@@ -3175,16 +3176,41 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
 
             IsHomeLaunchBackgrounded = false;
-            IsHomeCopyProgressActive = false;
-            IsHomeCopyIndeterminate = false;
-            HomeCopyProgressPercent = 0;
-            HomeCopyProgressSummaryText = string.Empty;
-            HomeCopyProgressCompactSummaryText = string.Empty;
+            _allowHomeCopyProgressUpdates = hasFilesToCopy;
+            ClearHomeCopyProgressOnUiThread(clearCancellable: false, closeCopyPhase: false);
             IsCancellingHomeLaunch = false;
             HasCancellableLaunchOperation = isCancellable;
             IsHomeLaunching = true;
             NotifySidebarStatusChanged();
         });
+    }
+
+    private void ClearHomeCopyProgress(bool clearCancellable = false, bool closeCopyPhase = false)
+    {
+        RunOnUiThread(() =>
+        {
+            ClearHomeCopyProgressOnUiThread(clearCancellable, closeCopyPhase);
+        });
+    }
+
+    private void ClearHomeCopyProgressOnUiThread(bool clearCancellable, bool closeCopyPhase)
+    {
+        if (closeCopyPhase)
+        {
+            _allowHomeCopyProgressUpdates = false;
+        }
+
+        IsHomeCopyProgressActive = false;
+        IsHomeCopyIndeterminate = false;
+        HomeCopyProgressPercent = 0;
+        HomeCopyProgressSummaryText = string.Empty;
+        HomeCopyProgressCompactSummaryText = string.Empty;
+
+        if (clearCancellable)
+        {
+            IsCancellingHomeLaunch = false;
+            HasCancellableLaunchOperation = false;
+        }
     }
 
     private void AdvanceHomeLaunchToCopying()
@@ -3222,6 +3248,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            ClearHomeCopyProgressOnUiThread(clearCancellable: false, closeCopyPhase: false);
+
             for (int i = 0; i < HomeLaunchSteps.Count; i++)
             {
                 if (string.Equals(HomeLaunchSteps[i].MessageKey, "Home.LaunchStepVpn", StringComparison.Ordinal))
@@ -3246,6 +3274,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         RunOnUiThread(() =>
         {
+            ClearHomeCopyProgressOnUiThread(clearCancellable: true, closeCopyPhase: true);
+
             bool hasCopyStep = false;
             bool hasVpnStep = false;
             for (int i = 0; i < HomeLaunchSteps.Count; i++)
@@ -3298,8 +3328,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         NativeLaunchProgressSession launchProgressToast,
         CancellationToken cancellationToken)
     {
-        long lastSampleTimestamp = Stopwatch.GetTimestamp();
+        long lastSampleTimestamp = 0;
         long lastSampleBytes = 0;
+        bool hasCopySample = false;
+        bool hadActiveCopyProgress = false;
         double? lastSpeedBps = null;
 
         try
@@ -3321,7 +3353,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 {
                     for (int i = 0; i < ops.Count; i++)
                     {
-                        if (string.Equals(ops[i].OperationId, operationId, StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(ops[i].OperationId, operationId, StringComparison.OrdinalIgnoreCase)
+                            && !ops[i].IsCompleted
+                            && !ops[i].IsCanceled)
                         {
                             matchedCopy = ops[i];
                             break;
@@ -3333,16 +3367,26 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 {
                     AdvanceHomeLaunchToCopying();
                     long now = Stopwatch.GetTimestamp();
-                    double elapsedSeconds = Stopwatch.GetElapsedTime(lastSampleTimestamp, now).TotalSeconds;
-                    if (elapsedSeconds >= 0.4 && matchedCopy.BytesCopied > lastSampleBytes)
+                    if (!hasCopySample)
                     {
-                        lastSpeedBps = (matchedCopy.BytesCopied - lastSampleBytes) / elapsedSeconds;
+                        hasCopySample = true;
                         lastSampleTimestamp = now;
                         lastSampleBytes = matchedCopy.BytesCopied;
-                    }
-                    else if (elapsedSeconds >= 2.0 && matchedCopy.BytesCopied <= lastSampleBytes)
-                    {
                         lastSpeedBps = null;
+                    }
+                    else
+                    {
+                        double elapsedSeconds = Stopwatch.GetElapsedTime(lastSampleTimestamp, now).TotalSeconds;
+                        if (elapsedSeconds >= 0.4 && matchedCopy.BytesCopied > lastSampleBytes)
+                        {
+                            lastSpeedBps = (matchedCopy.BytesCopied - lastSampleBytes) / elapsedSeconds;
+                            lastSampleTimestamp = now;
+                            lastSampleBytes = matchedCopy.BytesCopied;
+                        }
+                        else if (elapsedSeconds >= 2.0 && matchedCopy.BytesCopied <= lastSampleBytes)
+                        {
+                            lastSpeedBps = null;
+                        }
                     }
 
                     bool indeterminate = CopyProgressFormatter.IsIndeterminate(matchedCopy);
@@ -3350,9 +3394,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     string summary = CopyProgressFormatter.FormatStatusSummary(matchedCopy, lastSpeedBps);
                     string compactSummary = CopyProgressFormatter.FormatCompactSummary(matchedCopy);
 
+                    hadActiveCopyProgress = true;
                     RunOnUiThread(() =>
                     {
-                        if (!IsHomeLaunching)
+                        if (!IsHomeLaunching
+                            || !_allowHomeCopyProgressUpdates
+                            || cancellationToken.IsCancellationRequested)
                         {
                             return;
                         }
@@ -3366,6 +3413,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
                     launchProgressToast.UpdateCopyProgress(percent, summary, indeterminate);
                     continue;
+                }
+
+                if (hadActiveCopyProgress)
+                {
+                    hadActiveCopyProgress = false;
+                    hasCopySample = false;
+                    lastSpeedBps = null;
+                    ClearHomeCopyProgress(clearCancellable: false, closeCopyPhase: false);
                 }
 
                 if (string.IsNullOrWhiteSpace(status.ActiveLaunchPhase))
@@ -3398,6 +3453,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         RunOnUiThread(() =>
         {
+            ClearHomeCopyProgressOnUiThread(clearCancellable: true, closeCopyPhase: true);
             for (int i = 0; i < HomeLaunchSteps.Count; i++)
             {
                 HomeLaunchSteps[i].IsCompleted = true;
@@ -3411,13 +3467,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             IsHomeLaunching = false;
             IsHomeLaunchBackgrounded = false;
-            IsHomeCopyProgressActive = false;
-            IsHomeCopyIndeterminate = false;
-            HomeCopyProgressPercent = 0;
-            HomeCopyProgressSummaryText = string.Empty;
-            HomeCopyProgressCompactSummaryText = string.Empty;
-            IsCancellingHomeLaunch = false;
-            HasCancellableLaunchOperation = false;
+            ClearHomeCopyProgressOnUiThread(clearCancellable: true, closeCopyPhase: true);
             HomeLaunchSteps.Clear();
             NotifySidebarStatusChanged();
         });

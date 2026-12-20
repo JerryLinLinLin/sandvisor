@@ -14539,6 +14539,314 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
     }
 
     [AvaloniaFact]
+    public async Task HomeSingleFileCopyProgressUpdatesLiveAndDisappearsWhenCopyStepEnds()
+    {
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"sandvisor-copy-progress-ui-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+
+        try
+        {
+            string sampleFile = Path.Combine(tempRoot, "SetupBundle.exe");
+            await File.WriteAllBytesAsync(sampleFile, new byte[2048]);
+
+            SandvisorStateDocument seedState = CreateSeedState("zh-CN");
+            List<RunningSandboxInfo> seedRunning = CreateSeedRunning();
+            var backend = new RecordingBackendClient(seedState, seedRunning);
+            using var rail = new RecordingRailSessionController { AutoEmitWindowReadyOnLaunch = false };
+            var notifications = new RecordingNativeNotificationService();
+            using var viewModel = new MainViewModel(
+                backend,
+                rail,
+                nativeNotifications: notifications)
+            {
+                HomeLaunchResetDelayMs = 0,
+            };
+
+            var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false)
+            {
+                Width = 1160,
+                Height = 720,
+            };
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.Show();
+            try
+            {
+                await window.InitializeAsync();
+                PumpUi(window);
+
+                var launchGate = new TaskCompletionSource<IpcResponse?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var statusPollCount = 0;
+                string? capturedOpId = null;
+                string? capturedRequestId = null;
+                var railConnectedTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+                rail.OnConnectAndLaunch = launched => railConnectedTcs.TrySetResult(launched.SandboxId);
+
+                backend.CustomHandler = (req, _) =>
+                {
+                    if (req.Command == IpcCommands.LaunchSandbox && req.Launch is not null)
+                    {
+                        capturedOpId = req.Launch.OperationId;
+                        capturedRequestId = req.RequestId;
+                        return launchGate.Task;
+                    }
+
+                    if (req.Command == IpcCommands.GetStatus)
+                    {
+                        Interlocked.Increment(ref statusPollCount);
+                    }
+
+                    return Task.FromResult<IpcResponse?>(null);
+                };
+
+                Task launchTask = viewModel.HandleDroppedPathsAsync([sampleFile]);
+
+                // 1. Preparing phase (no active copy operation yet): copy progress bar must stay hidden (no fake 0/0).
+                DateTimeOffset prepDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
+                while (Volatile.Read(ref statusPollCount) < 1 && DateTimeOffset.UtcNow < prepDeadline)
+                {
+                    PumpUi(window);
+                    await Task.Delay(25);
+                }
+
+                PumpUi(window);
+                Assert.True(viewModel.IsHomeLaunching);
+                Assert.False(viewModel.IsHomeCopyProgressActive);
+                StackPanel copyProgressBlock = window.GetVisualDescendants()
+                    .OfType<StackPanel>()
+                    .Single(p => p.Name == "HomeCopyProgressBlock");
+                Assert.False(copyProgressBlock.IsEffectivelyVisible);
+                Assert.Single(viewModel.HomeLaunchSteps);
+                Assert.Equal("Home.LaunchStepPreparing", viewModel.HomeLaunchSteps[0].MessageKey);
+                Assert.True(viewModel.HomeLaunchSteps[0].IsActive);
+
+                // 2. Active single-file copy: progress bar appears and updates MB + percentage in real time.
+                Assert.False(string.IsNullOrWhiteSpace(capturedOpId));
+                const long TotalFileBytes = 500L * 1024 * 1024;
+                backend.ActiveLaunchPhase = "Copying";
+                backend.ActiveCopyOperations =
+                [
+                    new CopyProgressInfo(
+                        OperationId: capturedOpId!,
+                        SandboxId: "sbx-live-copy",
+                        TargetName: "SetupBundle.exe",
+                        FilesCompleted: 0,
+                        TotalFiles: 1,
+                        BytesCopied: 120L * 1024 * 1024,
+                        TotalBytes: TotalFileBytes),
+                ];
+
+                DateTimeOffset copyDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
+                while (!viewModel.IsHomeCopyProgressActive && DateTimeOffset.UtcNow < copyDeadline)
+                {
+                    PumpUi(window);
+                    await Task.Delay(25);
+                }
+
+                PumpUi(window);
+                Assert.True(viewModel.IsHomeCopyProgressActive);
+                Assert.True(copyProgressBlock.IsEffectivelyVisible);
+                Assert.False(viewModel.IsHomeCopyIndeterminate);
+                Assert.Equal("24%", viewModel.HomeCopyProgressPercentText);
+                Assert.Contains(CopyProgressFormatter.FormatByteCount(120L * 1024 * 1024), viewModel.HomeCopyProgressSummaryText, StringComparison.Ordinal);
+                Assert.Contains(CopyProgressFormatter.FormatByteCount(TotalFileBytes), viewModel.HomeCopyProgressSummaryText, StringComparison.Ordinal);
+
+                // Advance copied MB live (simulating real-time chunk updates from SendFileAsync).
+                backend.ActiveCopyOperations =
+                [
+                    new CopyProgressInfo(
+                        OperationId: capturedOpId!,
+                        SandboxId: "sbx-live-copy",
+                        TargetName: "SetupBundle.exe",
+                        FilesCompleted: 0,
+                        TotalFiles: 1,
+                        BytesCopied: 360L * 1024 * 1024,
+                        TotalBytes: TotalFileBytes),
+                ];
+
+                DateTimeOffset updateDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
+                while (viewModel.HomeCopyProgressPercent < 70 && DateTimeOffset.UtcNow < updateDeadline)
+                {
+                    PumpUi(window);
+                    await Task.Delay(25);
+                }
+
+                PumpUi(window);
+                Assert.True(viewModel.IsHomeCopyProgressActive);
+                Assert.Equal("72%", viewModel.HomeCopyProgressPercentText);
+                Assert.Contains(CopyProgressFormatter.FormatByteCount(360L * 1024 * 1024), viewModel.HomeCopyProgressSummaryText, StringComparison.Ordinal);
+
+                CaptureIfRequested(window, captureDir, "copy-progress-live-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "copy-progress-live-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+
+                // 3. Direct non-VPN transition: LaunchSandbox returns WHILE IsHomeCopyProgressActive is still true!
+                //    AdvanceHomeLaunchToAttaching must immediately hide HomeCopyProgressBlock, Cancel/Background buttons,
+                //    and Status Popover copy progress as soon as the copy step ends and Launching begins.
+                var launchedSandbox = new RunningSandboxInfo(
+                    SandboxId: "sbx-live-copy",
+                    ComputeSystemId: "vm-live-copy",
+                    Name: "SetupBundle.exe",
+                    LifecycleMode: LifecycleMode.Ephemeral,
+                    State: SandboxInstanceState.Running,
+                    ActiveWindowCount: 0,
+                    ActiveProcessCount: 0,
+                    LocalRdpTunnelPort: 54019,
+                    BorderAccentHex: "#0066CC",
+                    GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                    ProtectedPasswordBase64: null,
+                    StartedAtUtc: DateTimeOffset.UtcNow,
+                    NetworkMode: NetworkIsolationMode.InternetOnly,
+                    LaunchCommand: new GuestLaunchDescriptor(
+                        ExecutablePath: @"C:\Users\sandbox\Downloads\SetupBundle.exe",
+                        FilePath: null,
+                        WorkingDirectory: @"C:\Users\sandbox\Downloads",
+                        Arguments: null));
+
+                backend.SetRunningSandboxes([.. seedRunning, launchedSandbox]);
+                launchGate.TrySetResult(new IpcResponse(
+                    capturedRequestId ?? "req-copy-launch",
+                    Success: true,
+                    LaunchedSandbox: launchedSandbox));
+
+                string connectedSandboxId = await railConnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal("sbx-live-copy", connectedSandboxId);
+                PumpUi(window);
+
+                Assert.True(viewModel.IsHomeLaunching);
+                Assert.False(viewModel.IsHomeCopyProgressActive);
+                Assert.False(copyProgressBlock.IsEffectivelyVisible);
+                Assert.Equal(string.Empty, viewModel.HomeCopyProgressSummaryText);
+                Assert.False(viewModel.CanCancelHomeLaunch);
+                Assert.False(viewModel.HasStatusPopoverActiveProgress);
+                Assert.False(viewModel.HasStatusPopoverActiveTaskSubtitle);
+                Assert.False(viewModel.CanCancelStatusPopoverTask);
+                Button cancelButton = window.GetVisualDescendants()
+                    .OfType<Button>()
+                    .Single(b => b.Name == "HomeCancelLaunchButton");
+                Assert.False(cancelButton.IsEffectivelyVisible);
+                Assert.True(viewModel.HomeLaunchSteps.Single(s => s.MessageKey == "Home.LaunchStepCopying").IsCompleted);
+                Assert.True(viewModel.HomeLaunchSteps.Single(s => s.MessageKey == "Home.LaunchStepLaunching").IsActive);
+
+                CaptureIfRequested(window, captureDir, "copy-progress-postcopy-launching-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "copy-progress-postcopy-launching-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+
+                // 4. RAIL window becomes ready -> launch completes and Home composer restores cleanly.
+                rail.EmitWindowCount("sbx-live-copy", 1);
+                await launchTask.WaitAsync(TimeSpan.FromSeconds(5));
+                PumpUi(window);
+
+                Assert.False(viewModel.IsHomeLaunching);
+                Assert.True(viewModel.IsHomeIdle);
+                Assert.False(viewModel.IsHomeCopyProgressActive);
+                Assert.Empty(viewModel.HomeLaunchSteps);
+
+                // 5. Mid-launch transition: copy ends while ConfiguringVpn continues -> bar disappears immediately!
+                backend.ActiveCopyOperations = null;
+                backend.ActiveLaunchPhase = null;
+                var vpnLaunchGate = new TaskCompletionSource<IpcResponse?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                string? vpnOpId = null;
+                string? vpnReqId = null;
+                rail.AutoEmitWindowReadyOnLaunch = true;
+                backend.CustomHandler = (req, _) =>
+                {
+                    if (req.Command == IpcCommands.LaunchSandbox && req.Launch is not null)
+                    {
+                        vpnOpId = req.Launch.OperationId;
+                        vpnReqId = req.RequestId;
+                        backend.ActiveLaunchPhase = "Copying";
+                        backend.ActiveCopyOperations =
+                        [
+                            new CopyProgressInfo(
+                                OperationId: vpnOpId!,
+                                SandboxId: "sbx-vpn-copy",
+                                TargetName: "SetupBundle.exe",
+                                FilesCompleted: 0,
+                                TotalFiles: 1,
+                                BytesCopied: 200L * 1024 * 1024,
+                                TotalBytes: TotalFileBytes),
+                        ];
+                        return vpnLaunchGate.Task;
+                    }
+
+                    return Task.FromResult<IpcResponse?>(null);
+                };
+
+                Task vpnLaunchTask = viewModel.HandleDroppedPathsAsync([sampleFile]);
+                DateTimeOffset vpnCopyDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
+                while (!viewModel.IsHomeCopyProgressActive && DateTimeOffset.UtcNow < vpnCopyDeadline)
+                {
+                    PumpUi(window);
+                    await Task.Delay(25);
+                }
+
+                Assert.True(viewModel.IsHomeCopyProgressActive);
+
+                // Backend finishes copy phase while VPN tunnel setup continues.
+                backend.ActiveCopyOperations = null;
+                backend.ActiveLaunchPhase = "ConfiguringVpn";
+
+                DateTimeOffset vpnPhaseDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
+                while ((viewModel.IsHomeCopyProgressActive
+                        || !viewModel.HomeLaunchSteps.Any(s => s.MessageKey == "Home.LaunchStepVpn"))
+                    && DateTimeOffset.UtcNow < vpnPhaseDeadline)
+                {
+                    PumpUi(window);
+                    await Task.Delay(25);
+                }
+
+                PumpUi(window);
+                Assert.False(viewModel.IsHomeCopyProgressActive);
+                Assert.False(copyProgressBlock.IsEffectivelyVisible);
+                Assert.True(viewModel.HomeLaunchSteps.Single(s => s.MessageKey == "Home.LaunchStepCopying").IsCompleted);
+                Assert.True(viewModel.HomeLaunchSteps.Single(s => s.MessageKey == "Home.LaunchStepVpn").IsActive);
+
+                vpnLaunchGate.TrySetResult(new IpcResponse(
+                    vpnReqId ?? "req-vpn-launch",
+                    Success: true,
+                    LaunchedSandbox: launchedSandbox with
+                    {
+                        SandboxId = "sbx-vpn-copy",
+                        ComputeSystemId = "vm-vpn-copy",
+                        NetworkMode = NetworkIsolationMode.VpnTunnel,
+                    }));
+                await vpnLaunchTask.WaitAsync(TimeSpan.FromSeconds(5));
+                PumpUi(window);
+                Assert.False(viewModel.IsHomeLaunching);
+            }
+            finally
+            {
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                window.Close();
+                viewModel.Dispose();
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                try
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+            }
+        }
+    }
+
+    [AvaloniaFact]
     public async Task OnboardingStep0FlowDegradedHomeUnsupportedOsAndAmberSetupRenderAndBehaveCorrectly()
     {
         string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");

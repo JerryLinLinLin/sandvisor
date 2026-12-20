@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net.Sockets;
+using System.Security;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
@@ -52,13 +53,16 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool IsDirectory,
         FileDeliveryMode EffectiveMode);
 
-    private sealed class TrackedCopyOperation
+    internal sealed class TrackedCopyOperation
     {
         private readonly Lock _lock = new();
+        private string _sandboxId;
         private int _filesCompleted;
         private int _totalFiles;
         private long _bytesCopied;
         private long _totalBytes;
+        private bool _isTransferActive;
+        private bool _hasProgress;
         private bool _isCompleted;
         private bool _isCanceled;
         private string? _errorMessage;
@@ -71,7 +75,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             CancellationTokenSource cts)
         {
             OperationId = operationId;
-            SandboxId = sandboxId;
+            _sandboxId = sandboxId;
             OwnerSid = ownerSid;
             TargetName = targetName;
             Cts = cts;
@@ -79,13 +83,47 @@ internal sealed partial class SandboxRuntimeCoordinator
 
         public string OperationId { get; }
 
-        public string SandboxId { get; set; }
+        public string SandboxId
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _sandboxId;
+                }
+            }
+            set
+            {
+                lock (_lock)
+                {
+                    _sandboxId = value;
+                }
+            }
+        }
 
         public string OwnerSid { get; }
 
         public string TargetName { get; }
 
         public CancellationTokenSource Cts { get; }
+
+        public void BeginTransfer()
+        {
+            lock (_lock)
+            {
+                _hasProgress = false;
+                _isTransferActive = true;
+            }
+        }
+
+        public void EndTransfer()
+        {
+            lock (_lock)
+            {
+                _isTransferActive = false;
+                _hasProgress = false;
+            }
+        }
 
         public void UpdateProgress(int filesCompleted, int totalFiles, long bytesCopied, long totalBytes)
         {
@@ -95,6 +133,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 _totalFiles = totalFiles;
                 _bytesCopied = bytesCopied;
                 _totalBytes = totalBytes;
+                _hasProgress = true;
             }
         }
 
@@ -103,6 +142,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             lock (_lock)
             {
                 _isCanceled = true;
+                _isTransferActive = false;
             }
         }
 
@@ -111,17 +151,24 @@ internal sealed partial class SandboxRuntimeCoordinator
             lock (_lock)
             {
                 _isCompleted = true;
+                _isTransferActive = false;
                 _errorMessage = errorMessage;
             }
         }
 
-        public CopyProgressInfo ToInfo()
+        public bool TryGetActiveInfo(out CopyProgressInfo? info)
         {
             lock (_lock)
             {
-                return new CopyProgressInfo(
+                if (!_isTransferActive || !_hasProgress || _isCompleted || _isCanceled)
+                {
+                    info = null;
+                    return false;
+                }
+
+                info = new CopyProgressInfo(
                     OperationId: OperationId,
-                    SandboxId: SandboxId,
+                    SandboxId: _sandboxId,
                     TargetName: TargetName,
                     FilesCompleted: _filesCompleted,
                     TotalFiles: _totalFiles,
@@ -130,7 +177,35 @@ internal sealed partial class SandboxRuntimeCoordinator
                     IsCompleted: _isCompleted,
                     IsCanceled: _isCanceled,
                     ErrorMessage: _errorMessage);
+                return true;
             }
+        }
+    }
+
+    private struct TrackedCopyTransferScope : IDisposable
+    {
+        private SandboxRuntimeCoordinator? _coordinator;
+        private TrackedCopyOperation? _operation;
+
+        public TrackedCopyTransferScope(SandboxRuntimeCoordinator coordinator, TrackedCopyOperation? operation)
+        {
+            _coordinator = coordinator;
+            _operation = operation;
+            Interlocked.Increment(ref coordinator._activeCopyCount);
+            operation?.BeginTransfer();
+        }
+
+        public void Dispose()
+        {
+            SandboxRuntimeCoordinator? coordinator = Interlocked.Exchange(ref _coordinator, null);
+            if (coordinator is null)
+            {
+                return;
+            }
+
+            TrackedCopyOperation? operation = Interlocked.Exchange(ref _operation, null);
+            operation?.EndTransfer();
+            Interlocked.Decrement(ref coordinator._activeCopyCount);
         }
     }
 
@@ -301,10 +376,12 @@ internal sealed partial class SandboxRuntimeCoordinator
         List<CopyProgressInfo>? results = null;
         foreach (TrackedCopyOperation op in _activeCopyOperations.Values)
         {
-            if (isAdmin || HostEnvironmentService.IsOwnedByCaller(op.OwnerSid, caller.Sid))
+            if ((isAdmin || HostEnvironmentService.IsOwnedByCaller(op.OwnerSid, caller.Sid))
+                && op.TryGetActiveInfo(out CopyProgressInfo? activeInfo)
+                && activeInfo is not null)
             {
                 results ??= [];
-                results.Add(op.ToInfo());
+                results.Add(activeInfo);
             }
         }
 
@@ -1613,9 +1690,8 @@ internal sealed partial class SandboxRuntimeCoordinator
             normalizedTargetPaths.Add(targetPath);
         }
 
-        string operationId = NormalizeClientOperationId(launchRequest.OperationId);
-        string operationTrackingKey = BuildOperationTrackingKey(caller.Sid, operationId);
         using var operationCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        string? operationTrackingKey = null;
         TrackedCopyOperation? trackedCopyOp = null;
         if (HasAnyCopyTarget(resolvedTargets))
         {
@@ -1627,24 +1703,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                 targetLabel = resolvedTargets[0].HostPath;
             }
 
-            trackedCopyOp = new TrackedCopyOperation(
-                operationId: operationId,
+            (operationTrackingKey, trackedCopyOp) = RegisterTrackedCopyOperation(
+                requestedOperationId: launchRequest.OperationId,
                 sandboxId: launchRequest.SandboxId?.Trim() ?? string.Empty,
                 ownerSid: caller.Sid,
                 targetName: targetLabel,
                 cts: operationCts);
-            if (!_activeCopyOperations.TryAdd(operationTrackingKey, trackedCopyOp))
-            {
-                operationId = $"op-{Guid.NewGuid():N}";
-                operationTrackingKey = BuildOperationTrackingKey(caller.Sid, operationId);
-                trackedCopyOp = new TrackedCopyOperation(
-                    operationId: operationId,
-                    sandboxId: launchRequest.SandboxId?.Trim() ?? string.Empty,
-                    ownerSid: caller.Sid,
-                    targetName: targetLabel,
-                    cts: operationCts);
-                _activeCopyOperations.TryAdd(operationTrackingKey, trackedCopyOp);
-            }
         }
 
         // Existing sandbox path: serialize with lock order templateLock -> sandboxLock.
@@ -1688,10 +1752,9 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
         finally
         {
-            if (trackedCopyOp is not null)
+            if (trackedCopyOp is not null && operationTrackingKey is not null)
             {
-                trackedCopyOp.MarkCompleted();
-                _activeCopyOperations.TryRemove(new KeyValuePair<string, TrackedCopyOperation>(operationTrackingKey, trackedCopyOp));
+                CompleteAndUnregisterTrackedCopyOperation(operationTrackingKey, trackedCopyOp);
             }
         }
 
@@ -3936,66 +3999,18 @@ internal sealed partial class SandboxRuntimeCoordinator
             string? callerProfileForCopy = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
             List<CopiedInBaselineFile> copiedBaselineFiles = [];
 
-            async Task DeliverPlannedCopiesAsync(CancellationToken phaseToken)
-            {
-                Interlocked.Increment(ref _activeCopyCount);
-                try
-                {
-                    int completedLooseFiles = 0;
-                    long copiedLooseBytes = 0;
-                    int totalLooseFiles = plannedCopies.Count;
-
-                    for (int i = 0; i < plannedCopies.Count; i++)
-                    {
-                        phaseToken.ThrowIfCancellationRequested();
-                        await _guestControlClient.SendFileAsync(
-                            vmGuid,
-                            plannedCopies[i].HostFilePath,
-                            plannedCopies[i].GuestDestinationPath,
-                            caller: caller,
-                            dataRootPath: _configStore.DataRootPath,
-                            onFileCopied: baseline =>
-                            {
-                                copiedBaselineFiles.Add(baseline);
-                                copiedLooseBytes += baseline.SizeBytes;
-                            },
-                            cancellationToken: phaseToken).ConfigureAwait(false);
-                        completedLooseFiles++;
-                        if (plannedDirectoryCopies.Count == 0)
-                        {
-                            trackedCopyOp?.UpdateProgress(completedLooseFiles, totalLooseFiles, copiedLooseBytes, copiedLooseBytes);
-                        }
-                    }
-
-                    for (int i = 0; i < plannedDirectoryCopies.Count; i++)
-                    {
-                        phaseToken.ThrowIfCancellationRequested();
-                        PlannedDirectoryCopy dirCopy = plannedDirectoryCopies[i];
-                        await _guestControlClient.SendDirectoryAsync(
-                            vmGuid,
-                            dirCopy.HostDirectoryPath,
-                            dirCopy.GuestDestinationRoot,
-                            profile.Name,
-                            caller,
-                            dataRootPath: _configStore.DataRootPath,
-                            callerUserProfilePath: callerProfileForCopy,
-                            onProgress: (filesDone, filesTotal, bytesDone, bytesTotal) =>
-                            {
-                                trackedCopyOp?.UpdateProgress(
-                                    completedLooseFiles + filesDone,
-                                    totalLooseFiles + filesTotal,
-                                    copiedLooseBytes + bytesDone,
-                                    copiedLooseBytes + bytesTotal);
-                            },
-                            onFileCopied: baseline => copiedBaselineFiles.Add(baseline),
-                            cancellationToken: phaseToken).ConfigureAwait(false);
-                    }
-                }
-                finally
-                {
-                    Interlocked.Decrement(ref _activeCopyCount);
-                }
-            }
+            Task DeliverPlannedCopiesAsync(CancellationToken phaseToken) =>
+                DeliverCopyBatchAsync(
+                    runtimeVmId: vmGuid,
+                    sandboxDisplayName: profile.Name,
+                    looseCopies: plannedCopies,
+                    directoryCopies: plannedDirectoryCopies,
+                    caller: caller,
+                    callerUserProfilePath: callerProfileForCopy,
+                    copiedBaselineFiles: copiedBaselineFiles,
+                    trackedCopyOp: trackedCopyOp,
+                    onDestinationDelivered: null,
+                    cancellationToken: phaseToken);
 
             async Task<HostVpnTunnelBridge> ConfigureAndStartVpnAsync(CancellationToken phaseToken)
             {
@@ -4359,29 +4374,21 @@ internal sealed partial class SandboxRuntimeCoordinator
                             isDirectory: false,
                             usedEntryNames);
                         string destination = Path.Combine(guestDropFolder, uniqueFileName);
-                        Interlocked.Increment(ref _activeCopyCount);
-                        try
-                        {
-                            await _guestControlClient.SendFileAsync(
-                                session.RuntimeVmId,
-                                item.HostPath,
-                                destination,
-                                caller: caller,
-                                dataRootPath: _configStore.DataRootPath,
-                                onFileCopied: baseline =>
-                                {
-                                    copiedBaselineFiles.Add(baseline);
-                                    trackedCopyOp?.UpdateProgress(1, 1, baseline.SizeBytes, baseline.SizeBytes);
-                                },
-                                cancellationToken: cancellationToken).ConfigureAwait(false);
-                        }
-                        finally
-                        {
-                            Interlocked.Decrement(ref _activeCopyCount);
-                        }
-
-                        session.RecordDeliveredDropPath(destination);
-                        TryAddWatchPath(newWatchPaths, seenWatchPaths, destination);
+                        await DeliverCopyBatchAsync(
+                            runtimeVmId: session.RuntimeVmId,
+                            sandboxDisplayName: session.Name,
+                            looseCopies: [new PlannedSingleCopyFile(item.HostPath, destination)],
+                            directoryCopies: [],
+                            caller: caller,
+                            callerUserProfilePath: callerProfile,
+                            copiedBaselineFiles: copiedBaselineFiles,
+                            trackedCopyOp: trackedCopyOp,
+                            onDestinationDelivered: deliveredPath =>
+                            {
+                                session.RecordDeliveredDropPath(deliveredPath);
+                                TryAddWatchPath(newWatchPaths, seenWatchPaths, deliveredPath);
+                            },
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
 
                         launchDescriptor = BuildGuestLaunchDescriptor(
                             item.HostPath,
@@ -4425,29 +4432,22 @@ internal sealed partial class SandboxRuntimeCoordinator
                             isDirectory: true,
                             usedEntryNames);
                         string destRoot = Path.Combine(guestDropFolder, uniqueFolderName);
-                        Interlocked.Increment(ref _activeCopyCount);
-                        try
-                        {
-                            await _guestControlClient.SendDirectoryAsync(
-                                session.RuntimeVmId,
-                                item.HostPath,
-                                destRoot,
-                                session.Name,
-                                caller,
-                                dataRootPath: _configStore.DataRootPath,
-                                callerUserProfilePath: callerProfile,
-                                onProgress: (filesDone, filesTotal, bytesDone, bytesTotal) =>
-                                    trackedCopyOp?.UpdateProgress(filesDone, filesTotal, bytesDone, bytesTotal),
-                                onFileCopied: baseline => copiedBaselineFiles.Add(baseline),
-                                cancellationToken: cancellationToken).ConfigureAwait(false);
-                        }
-                        finally
-                        {
-                            Interlocked.Decrement(ref _activeCopyCount);
-                        }
+                        await DeliverCopyBatchAsync(
+                            runtimeVmId: session.RuntimeVmId,
+                            sandboxDisplayName: session.Name,
+                            looseCopies: [],
+                            directoryCopies: [new PlannedDirectoryCopy(item.HostPath, destRoot)],
+                            caller: caller,
+                            callerUserProfilePath: callerProfile,
+                            copiedBaselineFiles: copiedBaselineFiles,
+                            trackedCopyOp: trackedCopyOp,
+                            onDestinationDelivered: deliveredPath =>
+                            {
+                                session.RecordDeliveredDropPath(deliveredPath);
+                                TryAddWatchPath(newWatchPaths, seenWatchPaths, deliveredPath);
+                            },
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
 
-                        session.RecordDeliveredDropPath(destRoot);
-                        TryAddWatchPath(newWatchPaths, seenWatchPaths, destRoot);
                         launchDescriptor = CreateFolderExplorerLaunchDescriptor(destRoot);
                     }
                     else if (item.IsDirectory && item.EffectiveMode is FileDeliveryMode.MapReadOnly or FileDeliveryMode.MapReadWrite)
@@ -4539,16 +4539,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                             SandvisorLocalizer.Format("ServiceErr.Plan9RestartRequired", session.Name));
                     }
 
-                    int completedLooseFiles = 0;
-                    long copiedLooseBytes = 0;
-                    int totalLooseFiles = 0;
-                    for (int i = 0; i < resolvedTargets.Count; i++)
-                    {
-                        if (!resolvedTargets[i].IsDirectory && resolvedTargets[i].EffectiveMode == FileDeliveryMode.Copy)
-                        {
-                            totalLooseFiles++;
-                        }
-                    }
+                    List<PlannedSingleCopyFile> runningLooseCopies = [];
+                    List<PlannedDirectoryCopy> runningDirectoryCopies = [];
 
                     for (int i = 0; i < resolvedTargets.Count; i++)
                     {
@@ -4629,35 +4621,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 isDirectory: true,
                                 usedEntryNames);
                             string destRoot = Path.Combine(guestDropFolder, uniqueFolderName);
-                            Interlocked.Increment(ref _activeCopyCount);
-                            try
-                            {
-                                await _guestControlClient.SendDirectoryAsync(
-                                    session.RuntimeVmId,
-                                    item.HostPath,
-                                    destRoot,
-                                    session.Name,
-                                    caller,
-                                    dataRootPath: _configStore.DataRootPath,
-                                    callerUserProfilePath: callerProfile,
-                                    onProgress: (filesDone, filesTotal, bytesDone, bytesTotal) =>
-                                    {
-                                        trackedCopyOp?.UpdateProgress(
-                                            completedLooseFiles + filesDone,
-                                            totalLooseFiles + filesTotal,
-                                            copiedLooseBytes + bytesDone,
-                                            copiedLooseBytes + bytesTotal);
-                                    },
-                                    onFileCopied: baseline => copiedBaselineFiles.Add(baseline),
-                                    cancellationToken: cancellationToken).ConfigureAwait(false);
-                            }
-                            finally
-                            {
-                                Interlocked.Decrement(ref _activeCopyCount);
-                            }
-
-                            session.RecordDeliveredDropPath(destRoot);
-                            TryAddWatchPath(newWatchPaths, seenWatchPaths, destRoot);
+                            runningDirectoryCopies.Add(new PlannedDirectoryCopy(item.HostPath, destRoot));
                         }
                         else if (!item.IsDirectory && item.EffectiveMode == FileDeliveryMode.MapReadOnly)
                         {
@@ -4708,33 +4672,27 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 isDirectory: false,
                                 usedEntryNames);
                             string destination = Path.Combine(guestDropFolder, uniqueFileName);
-
-                            Interlocked.Increment(ref _activeCopyCount);
-                            try
-                            {
-                                await _guestControlClient.SendFileAsync(
-                                    session.RuntimeVmId,
-                                    item.HostPath,
-                                    destination,
-                                    caller: caller,
-                                    dataRootPath: _configStore.DataRootPath,
-                                    onFileCopied: baseline =>
-                                    {
-                                        copiedBaselineFiles.Add(baseline);
-                                        copiedLooseBytes += baseline.SizeBytes;
-                                    },
-                                    cancellationToken: cancellationToken).ConfigureAwait(false);
-                            }
-                            finally
-                            {
-                                Interlocked.Decrement(ref _activeCopyCount);
-                            }
-
-                            completedLooseFiles++;
-                            trackedCopyOp?.UpdateProgress(completedLooseFiles, totalLooseFiles, copiedLooseBytes, copiedLooseBytes);
-                            session.RecordDeliveredDropPath(destination);
-                            TryAddWatchPath(newWatchPaths, seenWatchPaths, destination);
+                            runningLooseCopies.Add(new PlannedSingleCopyFile(item.HostPath, destination));
                         }
+                    }
+
+                    if (runningLooseCopies.Count > 0 || runningDirectoryCopies.Count > 0)
+                    {
+                        await DeliverCopyBatchAsync(
+                            runtimeVmId: session.RuntimeVmId,
+                            sandboxDisplayName: session.Name,
+                            looseCopies: runningLooseCopies,
+                            directoryCopies: runningDirectoryCopies,
+                            caller: caller,
+                            callerUserProfilePath: callerProfile,
+                            copiedBaselineFiles: copiedBaselineFiles,
+                            trackedCopyOp: trackedCopyOp,
+                            onDestinationDelivered: deliveredPath =>
+                            {
+                                session.RecordDeliveredDropPath(deliveredPath);
+                                TryAddWatchPath(newWatchPaths, seenWatchPaths, deliveredPath);
+                            },
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
                     }
 
                     launchDescriptor = CreateFolderExplorerLaunchDescriptor(guestDropFolder);
@@ -6339,6 +6297,201 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
 
         return false;
+    }
+
+    internal (string TrackingKey, TrackedCopyOperation Operation) RegisterTrackedCopyOperation(
+        string? requestedOperationId,
+        string sandboxId,
+        string ownerSid,
+        string targetName,
+        CancellationTokenSource cts)
+    {
+        string operationId = NormalizeClientOperationId(requestedOperationId);
+        string trackingKey = BuildOperationTrackingKey(ownerSid, operationId);
+        var operation = new TrackedCopyOperation(
+            operationId: operationId,
+            sandboxId: sandboxId,
+            ownerSid: ownerSid,
+            targetName: targetName,
+            cts: cts);
+
+        if (!_activeCopyOperations.TryAdd(trackingKey, operation))
+        {
+            operationId = $"op-{Guid.NewGuid():N}";
+            trackingKey = BuildOperationTrackingKey(ownerSid, operationId);
+            operation = new TrackedCopyOperation(
+                operationId: operationId,
+                sandboxId: sandboxId,
+                ownerSid: ownerSid,
+                targetName: targetName,
+                cts: cts);
+            _activeCopyOperations.TryAdd(trackingKey, operation);
+        }
+
+        return (trackingKey, operation);
+    }
+
+    internal void CompleteAndUnregisterTrackedCopyOperation(string trackingKey, TrackedCopyOperation operation)
+    {
+        operation.MarkCompleted();
+        _activeCopyOperations.TryRemove(new KeyValuePair<string, TrackedCopyOperation>(trackingKey, operation));
+    }
+
+    private TrackedCopyTransferScope BeginTrackedCopyTransfer(TrackedCopyOperation? trackedCopyOp) =>
+        new(this, trackedCopyOp);
+
+    internal async Task DeliverCopyBatchAsync(
+        Guid runtimeVmId,
+        string sandboxDisplayName,
+        IReadOnlyList<PlannedSingleCopyFile> looseCopies,
+        IReadOnlyList<PlannedDirectoryCopy> directoryCopies,
+        CallerIdentityInfo caller,
+        string? callerUserProfilePath,
+        List<CopiedInBaselineFile> copiedBaselineFiles,
+        TrackedCopyOperation? trackedCopyOp,
+        Action<string>? onDestinationDelivered,
+        CancellationToken cancellationToken)
+    {
+        if (looseCopies.Count == 0 && directoryCopies.Count == 0)
+        {
+            return;
+        }
+
+        using TrackedCopyTransferScope _ = BeginTrackedCopyTransfer(trackedCopyOp);
+
+        int completedFiles = 0;
+        long copiedBytes = 0;
+
+        if (looseCopies.Count > 0)
+        {
+            int totalLooseFiles = looseCopies.Count;
+            long[]? estimatedSizes = null;
+            long knownLooseTotalBytes = 0;
+
+            if (trackedCopyOp is not null)
+            {
+                (estimatedSizes, knownLooseTotalBytes) = EstimateLooseFileSizesAsCaller(looseCopies, caller);
+                trackedCopyOp.UpdateProgress(0, totalLooseFiles, 0, knownLooseTotalBytes);
+            }
+
+            for (int i = 0; i < looseCopies.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                PlannedSingleCopyFile copy = looseCopies[i];
+                long estimatedSize = estimatedSizes is not null ? estimatedSizes[i] : 0;
+                long actualWrittenBytes = estimatedSize;
+                int filesDoneBeforeCurrent = completedFiles;
+                long bytesDoneBeforeCurrent = copiedBytes;
+
+                await _guestControlClient.SendFileAsync(
+                    runtimeVmId,
+                    copy.HostFilePath,
+                    copy.GuestDestinationPath,
+                    caller: caller,
+                    dataRootPath: _configStore.DataRootPath,
+                    onFileCopied: baseline =>
+                    {
+                        copiedBaselineFiles.Add(baseline);
+                        actualWrittenBytes = baseline.SizeBytes;
+                    },
+                    onProgress: trackedCopyOp is null
+                        ? null
+                        : (fileBytesCopied, fileTotalBytes) =>
+                        {
+                            long currentBytesCopied = bytesDoneBeforeCurrent + fileBytesCopied;
+                            long currentTotalBytes = Math.Max(
+                                knownLooseTotalBytes - estimatedSize + fileTotalBytes,
+                                currentBytesCopied);
+                            trackedCopyOp.UpdateProgress(
+                                filesDoneBeforeCurrent,
+                                totalLooseFiles,
+                                currentBytesCopied,
+                                currentTotalBytes);
+                        },
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                completedFiles++;
+                copiedBytes = bytesDoneBeforeCurrent + actualWrittenBytes;
+                knownLooseTotalBytes = Math.Max(
+                    knownLooseTotalBytes - estimatedSize + actualWrittenBytes,
+                    copiedBytes);
+                trackedCopyOp?.UpdateProgress(
+                    completedFiles,
+                    totalLooseFiles,
+                    copiedBytes,
+                    knownLooseTotalBytes);
+                onDestinationDelivered?.Invoke(copy.GuestDestinationPath);
+            }
+        }
+
+        for (int i = 0; i < directoryCopies.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            PlannedDirectoryCopy dirCopy = directoryCopies[i];
+            int filesDoneBeforeDir = completedFiles;
+            long bytesDoneBeforeDir = copiedBytes;
+            int dirFilesDone = 0;
+            long dirBytesDone = 0;
+
+            await _guestControlClient.SendDirectoryAsync(
+                runtimeVmId,
+                dirCopy.HostDirectoryPath,
+                dirCopy.GuestDestinationRoot,
+                sandboxDisplayName,
+                caller,
+                dataRootPath: _configStore.DataRootPath,
+                callerUserProfilePath: callerUserProfilePath,
+                onProgress: (filesDone, filesTotal, bytesDone, bytesTotal) =>
+                {
+                    dirFilesDone = filesDone;
+                    dirBytesDone = bytesDone;
+                    trackedCopyOp?.UpdateProgress(
+                        filesDoneBeforeDir + filesDone,
+                        filesDoneBeforeDir + filesTotal,
+                        bytesDoneBeforeDir + bytesDone,
+                        bytesDoneBeforeDir + bytesTotal);
+                },
+                onFileCopied: baseline => copiedBaselineFiles.Add(baseline),
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            completedFiles = filesDoneBeforeDir + dirFilesDone;
+            copiedBytes = bytesDoneBeforeDir + dirBytesDone;
+            onDestinationDelivered?.Invoke(dirCopy.GuestDestinationRoot);
+        }
+    }
+
+    private static (long[] Sizes, long TotalBytes) EstimateLooseFileSizesAsCaller(
+        IReadOnlyList<PlannedSingleCopyFile> looseCopies,
+        CallerIdentityInfo caller)
+    {
+        long[] sizes = new long[looseCopies.Count];
+        long totalBytes = PipeSecurityHelper.RunAsCaller(caller, () =>
+        {
+            long sum = 0;
+            for (int i = 0; i < looseCopies.Count; i++)
+            {
+                try
+                {
+                    var info = new FileInfo(looseCopies[i].HostFilePath);
+                    if (info.Exists && !info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    {
+                        long len = Math.Max(0, info.Length);
+                        sizes[i] = len;
+                        sum += len;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or ArgumentException)
+                {
+                    // Best-effort progress estimate only; SendFileAsync enforces pinned non-reparse open and policy.
+                }
+            }
+
+            return sum;
+        });
+
+        return (sizes, totalBytes);
     }
 
     private async Task ResyncRecoveredGuestAgentAsync(
