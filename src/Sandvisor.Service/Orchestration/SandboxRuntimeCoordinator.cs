@@ -33,11 +33,13 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     internal sealed record PlannedSingleCopyFile(
         string HostFilePath,
-        string GuestDestinationPath);
+        string GuestDestinationPath,
+        bool HasExplicitGuestPath = false);
 
     internal sealed record PlannedDirectoryCopy(
         string HostDirectoryPath,
-        string GuestDestinationRoot);
+        string GuestDestinationRoot,
+        bool HasExplicitGuestPath = false);
 
     internal sealed record PlannedVirtualFileMount(
         string ShareId,
@@ -3695,6 +3697,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 .ConfigureAwait(false);
 
             string? initialAgentInstanceId = upgradeResult.AgentInstanceId;
+            string? reportedGuestUserProfilePath = upgradeResult.GuestUserProfilePath;
             bool guestAgentUpToDate = upgradeResult.UpToDate;
             if (!guestAgentUpToDate)
             {
@@ -3709,6 +3712,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
 
                 initialAgentInstanceId = fallbackIdentity.AgentInstanceId ?? initialAgentInstanceId;
+                reportedGuestUserProfilePath = !string.IsNullOrWhiteSpace(fallbackIdentity.GuestUserProfilePath)
+                    ? fallbackIdentity.GuestUserProfilePath
+                    : reportedGuestUserProfilePath;
                 guestAgentUpToDate = await _guestControlClient
                     .IsIdentityUpToDateAsync(fallbackIdentity, cancellationToken)
                     .ConfigureAwait(false);
@@ -3726,6 +3732,40 @@ internal sealed partial class SandboxRuntimeCoordinator
                             CultureInfo.InvariantCulture,
                             $"sandboxId={profile.Id}\nruntimeVmId={vmGuid:D}\ntemplateId={template.Id}\nbaseImageId={baseImage.Id}\nexpectedVersion={GuestControlClient.ExpectedGuestAgentVersion}"),
                         ownerSid: !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid);
+                }
+            }
+
+            // Rebase drop-folder deliveries when an existing persistent sandbox or edited template
+            // already has a disambiguated Windows profile root (for example C:\Users\admin.DESKTOP-XXXX).
+            string resolvedGuestUsername = BaseImageBuilder.ResolveGuestUsername(template, baseImage);
+            string? validatedGuestUserProfilePath = TryValidateGuestUserProfilePath(
+                reportedGuestUserProfilePath,
+                resolvedGuestUsername);
+            if (!string.IsNullOrWhiteSpace(reportedGuestUserProfilePath) && validatedGuestUserProfilePath is null)
+            {
+                LogRejectedGuestProfilePath(_logger, profile.Id, vmGuid, reportedGuestUserProfilePath);
+            }
+            else if (!string.IsNullOrWhiteSpace(validatedGuestUserProfilePath))
+            {
+                string defaultProfileRoot = $@"C:\Users\{NormalizeGuestUsername(resolvedGuestUsername)}";
+                if (!string.Equals(validatedGuestUserProfilePath, defaultProfileRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    string rebasedDropFolder = TryRebasePathUnderPrefix(
+                        guestDropFolder,
+                        defaultProfileRoot,
+                        validatedGuestUserProfilePath);
+                    if (!string.Equals(rebasedDropFolder, guestDropFolder, StringComparison.OrdinalIgnoreCase))
+                    {
+                        launchDescriptor = RebasePlannedDeliveryAndLaunch(
+                            guestDropFolder,
+                            rebasedDropFolder,
+                            plannedMounts,
+                            plannedCopies,
+                            plannedDirectoryCopies,
+                            plannedVirtualMounts,
+                            launchDescriptor);
+                        guestDropFolder = rebasedDropFolder;
+                    }
                 }
             }
 
@@ -4150,7 +4190,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 networkEndpoint: endpoint,
                 effectiveNetwork: profile.Network,
                 borderAccentHex: profile.BorderAccentHex,
-                guestUsername: BaseImageBuilder.ResolveGuestUsername(template, baseImage),
+                guestUsername: resolvedGuestUsername,
                 protectedPasswordBase64: BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage),
                 ownerSid: !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid,
                 isTemplateMaintenance: isTemplateMaintenance,
@@ -4171,7 +4211,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 guestRailTrackerPipeName: BaseImageBuilder.ResolveGuestRailTrackerPipeName(template, baseImage),
                 baseImage: baseImage,
                 template: template,
-                gpuDriverDiffVhdxPath: gpuDriverDiffVhdxPath);
+                gpuDriverDiffVhdxPath: gpuDriverDiffVhdxPath,
+                guestUserProfilePath: validatedGuestUserProfilePath);
 
             session.LastKnownAgentInstanceId = initialAgentInstanceId;
             session.TrackInteractiveShellChildren = trackInteractiveShellChildren;
@@ -4358,7 +4399,10 @@ internal sealed partial class SandboxRuntimeCoordinator
                 SandvisorGlobalSettings settings = await _configStore
                     .GetSettingsAsync(cancellationToken)
                     .ConfigureAwait(false);
-                string guestDropFolder = ResolveGuestDropFolder(settings.DefaultDropLocation, session.GuestUsername);
+                string guestDropFolder = ResolveGuestDropFolder(
+                    settings.DefaultDropLocation,
+                    session.GuestUsername,
+                    session.GuestUserProfilePath);
                 HashSet<string> usedEntryNames = CreateSeededDropEntryNames(
                     session.GetOccupiedGuestMountPointsSnapshot(),
                     session.GetDeliveredDropPathsSnapshot(),
@@ -5472,10 +5516,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                 {
                     if (plannedDirectoryCopies is not null && DirectoryExistsForCaller(rule.HostPath))
                     {
-                        string destRoot = string.IsNullOrWhiteSpace(rule.GuestMountPath)
-                            ? Path.Combine(effectiveDropFolder, Path.GetFileName(Path.TrimEndingDirectorySeparator(rule.HostPath)))
-                            : rule.GuestMountPath.Trim();
-                        plannedDirectoryCopies.Add(new PlannedDirectoryCopy(rule.HostPath, destRoot));
+                        bool hasExplicitGuestPath = !string.IsNullOrWhiteSpace(rule.GuestMountPath);
+                        string destRoot = hasExplicitGuestPath
+                            ? rule.GuestMountPath!.Trim()
+                            : Path.Combine(effectiveDropFolder, Path.GetFileName(Path.TrimEndingDirectorySeparator(rule.HostPath)));
+                        plannedDirectoryCopies.Add(new PlannedDirectoryCopy(rule.HostPath, destRoot, hasExplicitGuestPath));
                     }
                     else
                     {
@@ -6159,18 +6204,253 @@ internal sealed partial class SandboxRuntimeCoordinator
         return trimmed;
     }
 
-    internal static string ResolveGuestDropFolder(string? defaultDropLocation, string? guestUsername = null)
+    internal static string ResolveGuestDropFolder(
+        string? defaultDropLocation,
+        string? guestUsername = null,
+        string? guestUserProfilePath = null)
+    {
+        string effectiveUser = NormalizeGuestUsername(guestUsername);
+        string? validatedProfileRoot = TryValidateGuestUserProfilePath(guestUserProfilePath, effectiveUser);
+        string profileRoot = validatedProfileRoot ?? $@"C:\Users\{effectiveUser}";
+
+        return string.Equals(defaultDropLocation?.Trim(), "downloads", StringComparison.OrdinalIgnoreCase)
+            ? $@"{profileRoot}\Downloads"
+            : $@"{profileRoot}\Desktop";
+    }
+
+    internal static string? TryValidateGuestUserProfilePath(string? rawProfilePath, string? guestUsername)
+    {
+        if (string.IsNullOrWhiteSpace(rawProfilePath))
+        {
+            return null;
+        }
+
+        const int MaxWin32PathChars = 260;
+        const string UsersPrefix = @"Users\";
+
+        for (int i = 0; i < rawProfilePath.Length; i++)
+        {
+            char ch = rawProfilePath[i];
+            if (char.IsControl(ch) || ch is '"' or '/' or '*' or '?' or '<' or '>' or '|' or ';')
+            {
+                return null;
+            }
+        }
+
+        string trimmed = rawProfilePath.Trim();
+        if (trimmed.EndsWith('\\'))
+        {
+            trimmed = trimmed.TrimEnd('\\');
+        }
+
+        if (trimmed.Length < 3 + UsersPrefix.Length + 1
+            || trimmed.Length > MaxWin32PathChars
+            || !char.IsAsciiLetter(trimmed[0])
+            || trimmed[1] != ':'
+            || trimmed[2] != '\\')
+        {
+            return null;
+        }
+
+        // Reject NTFS Alternate Data Streams or additional colons past the drive prefix.
+        if (trimmed.IndexOf(':', 2) >= 0)
+        {
+            return null;
+        }
+
+        ReadOnlySpan<char> afterDrive = trimmed.AsSpan(3);
+        if (!afterDrive.StartsWith(UsersPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        ReadOnlySpan<char> folderSegment = afterDrive[UsersPrefix.Length..];
+        if (folderSegment.IsEmpty
+            || folderSegment.Contains('\\')
+            || folderSegment.ContainsAny(s_invalidGuestUsernameChars)
+            || folderSegment[0] is ' ' or '.'
+            || folderSegment[^1] is ' ' or '.'
+            || folderSegment.Equals("Public", StringComparison.OrdinalIgnoreCase)
+            || folderSegment.Equals("Default", StringComparison.OrdinalIgnoreCase)
+            || folderSegment.Equals("Default User", StringComparison.OrdinalIgnoreCase)
+            || folderSegment.Equals("All Users", StringComparison.OrdinalIgnoreCase)
+            || folderSegment.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        string effectiveUser = NormalizeGuestUsername(guestUsername);
+        if (!folderSegment.Equals(effectiveUser, StringComparison.OrdinalIgnoreCase))
+        {
+            if (folderSegment.Length <= effectiveUser.Length + 1
+                || !folderSegment.StartsWith(effectiveUser, StringComparison.OrdinalIgnoreCase)
+                || folderSegment[effectiveUser.Length] != '.')
+            {
+                return null;
+            }
+
+            ReadOnlySpan<char> suffix = folderSegment[(effectiveUser.Length + 1)..];
+            if (suffix.IsEmpty || suffix[0] == '.' || suffix[^1] == '.')
+            {
+                return null;
+            }
+
+            for (int i = 0; i < suffix.Length; i++)
+            {
+                char ch = suffix[i];
+                if (!char.IsAsciiLetterOrDigit(ch) && ch is not ('-' or '_' or '.'))
+                {
+                    return null;
+                }
+
+                if (ch == '.' && i + 1 < suffix.Length && suffix[i + 1] == '.')
+                {
+                    return null;
+                }
+            }
+        }
+
+        return trimmed;
+    }
+
+    internal static GuestLaunchDescriptor RebasePlannedDeliveryAndLaunch(
+        string oldDropFolder,
+        string newDropFolder,
+        List<PlannedShareMount> plannedMounts,
+        List<PlannedSingleCopyFile> plannedCopies,
+        List<PlannedDirectoryCopy> plannedDirectoryCopies,
+        List<PlannedVirtualFileMount> plannedVirtualMounts,
+        GuestLaunchDescriptor launchDescriptor)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(oldDropFolder);
+        ArgumentException.ThrowIfNullOrWhiteSpace(newDropFolder);
+        ArgumentNullException.ThrowIfNull(plannedMounts);
+        ArgumentNullException.ThrowIfNull(plannedCopies);
+        ArgumentNullException.ThrowIfNull(plannedDirectoryCopies);
+        ArgumentNullException.ThrowIfNull(plannedVirtualMounts);
+        ArgumentNullException.ThrowIfNull(launchDescriptor);
+
+        for (int i = 0; i < plannedMounts.Count; i++)
+        {
+            if (!plannedMounts[i].IsExtraShare)
+            {
+                continue;
+            }
+
+            string rebased = TryRebasePathUnderPrefix(plannedMounts[i].GuestMountPoint, oldDropFolder, newDropFolder);
+            if (!string.Equals(rebased, plannedMounts[i].GuestMountPoint, StringComparison.Ordinal))
+            {
+                plannedMounts[i] = plannedMounts[i] with { GuestMountPoint = rebased };
+            }
+        }
+
+        for (int i = 0; i < plannedCopies.Count; i++)
+        {
+            if (plannedCopies[i].HasExplicitGuestPath)
+            {
+                continue;
+            }
+
+            string rebased = TryRebasePathUnderPrefix(plannedCopies[i].GuestDestinationPath, oldDropFolder, newDropFolder);
+            if (!string.Equals(rebased, plannedCopies[i].GuestDestinationPath, StringComparison.Ordinal))
+            {
+                plannedCopies[i] = plannedCopies[i] with { GuestDestinationPath = rebased };
+            }
+        }
+
+        for (int i = 0; i < plannedDirectoryCopies.Count; i++)
+        {
+            if (plannedDirectoryCopies[i].HasExplicitGuestPath)
+            {
+                continue;
+            }
+
+            string rebased = TryRebasePathUnderPrefix(plannedDirectoryCopies[i].GuestDestinationRoot, oldDropFolder, newDropFolder);
+            if (!string.Equals(rebased, plannedDirectoryCopies[i].GuestDestinationRoot, StringComparison.Ordinal))
+            {
+                plannedDirectoryCopies[i] = plannedDirectoryCopies[i] with { GuestDestinationRoot = rebased };
+            }
+        }
+
+        for (int i = 0; i < plannedVirtualMounts.Count; i++)
+        {
+            if (plannedVirtualMounts[i].IsProfileRule)
+            {
+                continue;
+            }
+
+            string rebased = TryRebasePathUnderPrefix(plannedVirtualMounts[i].GuestMountPoint, oldDropFolder, newDropFolder);
+            if (!string.Equals(rebased, plannedVirtualMounts[i].GuestMountPoint, StringComparison.Ordinal))
+            {
+                plannedVirtualMounts[i] = plannedVirtualMounts[i] with { GuestMountPoint = rebased };
+            }
+        }
+
+        string? rebasedExecutable = string.IsNullOrWhiteSpace(launchDescriptor.ExecutablePath)
+            ? launchDescriptor.ExecutablePath
+            : TryRebasePathUnderPrefix(launchDescriptor.ExecutablePath, oldDropFolder, newDropFolder);
+        string? rebasedFilePath = string.IsNullOrWhiteSpace(launchDescriptor.FilePath)
+            ? launchDescriptor.FilePath
+            : TryRebasePathUnderPrefix(launchDescriptor.FilePath, oldDropFolder, newDropFolder);
+        string? rebasedWorkingDir = string.IsNullOrWhiteSpace(launchDescriptor.WorkingDirectory)
+            ? launchDescriptor.WorkingDirectory
+            : TryRebasePathUnderPrefix(launchDescriptor.WorkingDirectory, oldDropFolder, newDropFolder);
+        string? rebasedArguments = launchDescriptor.Arguments;
+
+        if (!string.IsNullOrWhiteSpace(launchDescriptor.ExecutablePath)
+            && IsExplorerExecutablePath(launchDescriptor.ExecutablePath)
+            && !string.IsNullOrWhiteSpace(launchDescriptor.WorkingDirectory)
+            && !string.IsNullOrWhiteSpace(rebasedWorkingDir)
+            && !string.Equals(rebasedWorkingDir, launchDescriptor.WorkingDirectory, StringComparison.Ordinal)
+            && string.Equals(launchDescriptor.Arguments, $"\"{launchDescriptor.WorkingDirectory}\"", StringComparison.OrdinalIgnoreCase))
+        {
+            rebasedArguments = $"\"{rebasedWorkingDir}\"";
+        }
+
+        return launchDescriptor with
+        {
+            ExecutablePath = rebasedExecutable,
+            FilePath = rebasedFilePath,
+            WorkingDirectory = rebasedWorkingDir,
+            Arguments = rebasedArguments,
+        };
+    }
+
+    private static string NormalizeGuestUsername(string? guestUsername)
     {
         string trimmedUser = guestUsername?.Trim() ?? string.Empty;
-        string effectiveUser = trimmedUser.Length > 0
+        return trimmedUser.Length > 0
             && !trimmedUser.AsSpan().ContainsAny(s_invalidGuestUsernameChars)
             && trimmedUser is not ("." or "..")
             ? trimmedUser
             : SandvisorConstants.DefaultGuestUsername;
+    }
 
-        return string.Equals(defaultDropLocation?.Trim(), "downloads", StringComparison.OrdinalIgnoreCase)
-            ? $@"C:\Users\{effectiveUser}\Downloads"
-            : $@"C:\Users\{effectiveUser}\Desktop";
+    private static string TryRebasePathUnderPrefix(string candidatePath, string oldPrefix, string newPrefix)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath))
+        {
+            return candidatePath;
+        }
+
+        string normalizedOld = Path.TrimEndingDirectorySeparator(oldPrefix.Trim());
+        string normalizedNew = Path.TrimEndingDirectorySeparator(newPrefix.Trim());
+        string trimmedCandidate = candidatePath.Trim();
+        string trimmedCandidateNoSlash = Path.TrimEndingDirectorySeparator(trimmedCandidate);
+
+        if (string.Equals(trimmedCandidateNoSlash, normalizedOld, StringComparison.OrdinalIgnoreCase))
+        {
+            return normalizedNew;
+        }
+
+        if (trimmedCandidate.Length > normalizedOld.Length
+            && trimmedCandidate.StartsWith(normalizedOld, StringComparison.OrdinalIgnoreCase)
+            && trimmedCandidate[normalizedOld.Length] == '\\')
+        {
+            return string.Concat(normalizedNew, trimmedCandidate.AsSpan(normalizedOld.Length));
+        }
+
+        return candidatePath;
     }
 
     internal static string AllocateUniqueDropEntryName(
@@ -6915,9 +7195,10 @@ internal sealed partial class SandboxRuntimeCoordinator
         List<PlannedSingleCopyFile> plannedCopies,
         CallerIdentityInfo? caller = null)
     {
-        string destinationBase = string.IsNullOrWhiteSpace(rule.GuestMountPath)
-            ? defaultDropFolder
-            : rule.GuestMountPath;
+        bool hasExplicitGuestPath = !string.IsNullOrWhiteSpace(rule.GuestMountPath);
+        string destinationBase = hasExplicitGuestPath
+            ? rule.GuestMountPath!.Trim()
+            : defaultDropFolder;
 
         string validatedHostPath = caller is not null
             ? PipeSecurityHelper.ValidateCallerHostPathSyntax(rule.HostPath)
@@ -6930,7 +7211,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 string fileName = Path.GetFileName(validatedHostPath);
                 plannedCopies.Add(new PlannedSingleCopyFile(
                     validatedHostPath,
-                    Path.Combine(destinationBase, fileName)));
+                    Path.Combine(destinationBase, fileName),
+                    hasExplicitGuestPath));
                 return;
             }
 
@@ -6944,7 +7226,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 string relative = Path.GetRelativePath(validatedHostPath, file);
                 plannedCopies.Add(new PlannedSingleCopyFile(
                     file,
-                    Path.Combine(destinationBase, relative)));
+                    Path.Combine(destinationBase, relative),
+                    hasExplicitGuestPath));
             }
         }
 
@@ -7479,4 +7762,14 @@ internal sealed partial class SandboxRuntimeCoordinator
         string sandboxId,
         string hookName,
         Exception exception);
+
+    [LoggerMessage(
+        EventId = 2046,
+        Level = LogLevel.Warning,
+        Message = "Ignoring invalid guest-reported user profile path '{ProfilePath}' for sandbox {SandboxId} (vm={RuntimeVmId}).")]
+    private static partial void LogRejectedGuestProfilePath(
+        ILogger logger,
+        string sandboxId,
+        Guid runtimeVmId,
+        string profilePath);
 }

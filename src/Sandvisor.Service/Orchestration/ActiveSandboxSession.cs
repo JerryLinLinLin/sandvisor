@@ -90,7 +90,8 @@ internal sealed class ActiveSandboxSession
         string? guestRailTrackerPipeName = null,
         BaseImageRecord? baseImage = null,
         SoftwareTemplateRecord? template = null,
-        string? gpuDriverDiffVhdxPath = null)
+        string? gpuDriverDiffVhdxPath = null,
+        string? guestUserProfilePath = null)
     {
         SandboxId = sandboxId;
         ComputeSystemId = computeSystemId;
@@ -108,6 +109,9 @@ internal sealed class ActiveSandboxSession
         _vpnTunnelBridge = vpnTunnelBridge;
         _borderAccentHex = borderAccentHex;
         GuestUsername = guestUsername;
+        GuestUserProfilePath = string.IsNullOrWhiteSpace(guestUserProfilePath)
+            ? null
+            : Path.TrimEndingDirectorySeparator(guestUserProfilePath.Trim());
         ProtectedPasswordBase64 = protectedPasswordBase64;
         OwnerSid = ownerSid;
         IsTemplateMaintenance = isTemplateMaintenance;
@@ -170,6 +174,8 @@ internal sealed class ActiveSandboxSession
     public HcnEndpointAllocation? NetworkEndpoint { get; }
 
     public string GuestUsername { get; }
+
+    public string? GuestUserProfilePath { get; }
 
     public string ProtectedPasswordBase64 { get; }
 

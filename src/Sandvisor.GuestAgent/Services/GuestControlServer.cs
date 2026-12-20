@@ -146,6 +146,8 @@ public sealed class GuestControlServer : IAsyncDisposable
     private readonly Action<string> _scheduleServiceRestartAction;
     private readonly Func<CancellationToken, Task<Stream?>>? _customAcceptAsync;
     private readonly Action? _customStop;
+    private readonly Func<string, GuestProfileEnsureResult>? _ensureUserProfileForPathOverride;
+    private readonly Func<string?>? _resolveGuestUserProfilePathOverride;
     private readonly string? _railTrackerPipeName;
     private readonly bool _applyGuestSessionHardening;
     private readonly bool _launchProcessesWithoutWindow;
@@ -201,6 +203,86 @@ public sealed class GuestControlServer : IAsyncDisposable
         string? vpnExecutablePathForAcl = null,
         string? allowedUpgradeDirectory = null,
         bool launchProcessesWithoutWindow = false)
+        : this(
+            mountManager,
+            ownsMountManager,
+            shutdownAction,
+            logger,
+            railTrackerPipeName,
+            telemetryCollector,
+            ownsTelemetryCollector,
+            scheduleServiceRestartAction,
+            applyGuestSessionHardening,
+            diagnosticRingBuffer,
+            vpnTunnelService,
+            ownsVpnTunnelService,
+            agentInstanceId,
+            sessionKeyStore,
+            enforceRailCallerImagePath,
+            vpnExecutablePathForAcl,
+            allowedUpgradeDirectory,
+            launchProcessesWithoutWindow,
+            ensureUserProfileForPathOverride: null,
+            resolveGuestUserProfilePathOverride: null)
+    {
+    }
+
+    internal GuestControlServer(
+        TcpListener tcpListener,
+        Func<string, GuestProfileEnsureResult>? ensureUserProfileForPathOverride,
+        Func<string?>? resolveGuestUserProfilePathOverride,
+        Plan9MountManager? mountManager = null,
+        bool ownsListener = true,
+        bool ownsMountManager = true,
+        ILogger<GuestControlServer>? logger = null)
+        : this(
+            mountManager,
+            ownsMountManager,
+            shutdownAction: null,
+            logger: logger,
+            railTrackerPipeName: null,
+            telemetryCollector: new KernelTelemetryCollector(enableEtwSession: false),
+            ownsTelemetryCollector: true,
+            scheduleServiceRestartAction: null,
+            applyGuestSessionHardening: false,
+            diagnosticRingBuffer: null,
+            vpnTunnelService: null,
+            ownsVpnTunnelService: true,
+            agentInstanceId: null,
+            sessionKeyStore: null,
+            enforceRailCallerImagePath: false,
+            vpnExecutablePathForAcl: null,
+            allowedUpgradeDirectory: null,
+            launchProcessesWithoutWindow: false,
+            ensureUserProfileForPathOverride: ensureUserProfileForPathOverride,
+            resolveGuestUserProfilePathOverride: resolveGuestUserProfilePathOverride)
+    {
+        ArgumentNullException.ThrowIfNull(tcpListener);
+        _tcpListener = tcpListener;
+        _ownsTcpListener = ownsListener;
+    }
+
+    private GuestControlServer(
+        Plan9MountManager? mountManager,
+        bool ownsMountManager,
+        Func<CancellationToken, Task>? shutdownAction,
+        ILogger<GuestControlServer>? logger,
+        string? railTrackerPipeName,
+        KernelTelemetryCollector? telemetryCollector,
+        bool ownsTelemetryCollector,
+        Action<string>? scheduleServiceRestartAction,
+        bool applyGuestSessionHardening,
+        GuestDiagnosticRingBuffer? diagnosticRingBuffer,
+        GuestVpnTunnelService? vpnTunnelService,
+        bool ownsVpnTunnelService,
+        string? agentInstanceId,
+        GuestSessionKeyStore? sessionKeyStore,
+        bool enforceRailCallerImagePath,
+        string? vpnExecutablePathForAcl,
+        string? allowedUpgradeDirectory,
+        bool launchProcessesWithoutWindow,
+        Func<string, GuestProfileEnsureResult>? ensureUserProfileForPathOverride,
+        Func<string?>? resolveGuestUserProfilePathOverride)
     {
         _mountManager = mountManager ?? new Plan9MountManager();
         _ownsMountManager = mountManager is null || ownsMountManager;
@@ -216,6 +298,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             : Path.GetFullPath(allowedUpgradeDirectory);
         _shutdownAction = shutdownAction ?? InitiateWindowsShutdownAsync;
         _scheduleServiceRestartAction = scheduleServiceRestartAction ?? ScheduleDetachedServiceRestart;
+        _ensureUserProfileForPathOverride = ensureUserProfileForPathOverride;
+        _resolveGuestUserProfilePathOverride = resolveGuestUserProfilePathOverride;
         _logger = logger;
         _applyGuestSessionHardening = applyGuestSessionHardening;
         _launchProcessesWithoutWindow = launchProcessesWithoutWindow;
@@ -720,7 +804,7 @@ public sealed class GuestControlServer : IAsyncDisposable
             if (IsGuestServiceRuntime)
             {
                 ApplyGuestSessionHardeningBestEffort(_logger, _vpnExecutablePathForAcl);
-                _ = GuestProfileInitializer.EnsureUserProfileInitializedBestEffort(
+                _ = GuestProfileInitializer.EnsureUserProfileInitialized(
                     SandvisorConstants.DefaultGuestUsername,
                     _logger);
             }
@@ -1029,6 +1113,7 @@ public sealed class GuestControlServer : IAsyncDisposable
     private GuestControlResponse HandlePing(string requestId)
     {
         (int activeCount, bool exited) = ReadProcessState();
+        string? guestUserProfilePath = ResolveGuestUserProfilePathForPing();
         return new GuestControlResponse(
             RequestId: requestId,
             Success: true,
@@ -1039,7 +1124,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             AgentInstanceId: _agentInstanceId,
             AuthProtocolVersion: _sessionKeyStore is not null ? HvSocketChannelAuth.ProtocolVersion : null,
             SupportsAuthenticatedVirtualPlan9: true,
-            SupportsStreamingDirectoryCopy: true);
+            SupportsStreamingDirectoryCopy: true,
+            GuestUserProfilePath: guestUserProfilePath);
     }
 
     private GuestControlResponse HandleBootstrapSessionKey(GuestControlRequest request)
@@ -1149,9 +1235,9 @@ public sealed class GuestControlServer : IAsyncDisposable
                 ErrorMessage: "MountPoint is required for MountPlan9Share.");
         }
 
-        if (IsGuestServiceRuntime)
+        if (TryCreateProfileInitializationFailureResponse(request.RequestId, request.MountPoint) is GuestControlResponse profileError)
         {
-            _ = GuestProfileInitializer.EnsureUserProfileForPathBestEffort(request.MountPoint, _logger);
+            return profileError;
         }
 
         ReadOnlyMemory<byte>? virtualPlan9SessionKey = null;
@@ -1267,9 +1353,9 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
 
         string destinationPath = Path.GetFullPath(request.DestinationPath.Trim().Trim('"'));
-        if (IsGuestServiceRuntime)
+        if (TryCreateProfileInitializationFailureResponse(request.RequestId, destinationPath) is GuestControlResponse profileError)
         {
-            _ = GuestProfileInitializer.EnsureUserProfileForPathBestEffort(destinationPath, _logger);
+            return profileError;
         }
 
         byte[] payload = string.IsNullOrEmpty(request.ContentBase64)
@@ -1416,9 +1502,9 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
 
         string rootPath = Path.GetFullPath(request.DestinationPath.Trim().Trim('"'));
-        if (IsGuestServiceRuntime)
+        if (TryCreateProfileInitializationFailureResponse(request.RequestId, rootPath) is GuestControlResponse profileError)
         {
-            _ = GuestProfileInitializer.EnsureUserProfileForPathBestEffort(rootPath, _logger);
+            return profileError;
         }
 
         EnsureParentDirectory(rootPath, request.GrantUserAccess);
@@ -1691,6 +1777,47 @@ public sealed class GuestControlServer : IAsyncDisposable
         {
             // Best-effort timestamp alignment for copied-in baseline matching.
         }
+    }
+
+    private string? ResolveGuestUserProfilePathForPing()
+    {
+        if (_resolveGuestUserProfilePathOverride is not null)
+        {
+            return _resolveGuestUserProfilePathOverride();
+        }
+
+        return IsGuestServiceRuntime
+            ? GuestProfileInitializer.TryGetResolvedProfilePath(SandvisorConstants.DefaultGuestUsername)
+            : null;
+    }
+
+    private GuestControlResponse? TryCreateProfileInitializationFailureResponse(string requestId, string guestPath)
+    {
+        GuestProfileEnsureResult profileResult;
+        if (_ensureUserProfileForPathOverride is not null)
+        {
+            profileResult = _ensureUserProfileForPathOverride(guestPath);
+        }
+        else if (IsGuestServiceRuntime)
+        {
+            profileResult = GuestProfileInitializer.EnsureUserProfileForPath(guestPath, _logger);
+        }
+        else
+        {
+            return null;
+        }
+
+        if (profileResult.Status != GuestProfileEnsureStatus.Failed)
+        {
+            return null;
+        }
+
+        return new GuestControlResponse(
+            requestId,
+            Success: false,
+            ErrorMessage: string.Create(
+                CultureInfo.InvariantCulture,
+                $"Failed to initialize guest user profile before writing '{guestPath}' (error=0x{profileResult.ErrorCode:X8})."));
     }
 
     private static void EnsureParentDirectory(string parentDir, bool grantUserAccess)

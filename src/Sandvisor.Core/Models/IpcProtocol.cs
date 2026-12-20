@@ -332,7 +332,8 @@ public sealed record GuestControlResponse(
     int? AuthProtocolVersion = null,
     bool? SupportsAuthenticatedVirtualPlan9 = null,
     bool? SupportsStreamingDirectoryCopy = null,
-    long? FreeBytes = null);
+    long? FreeBytes = null,
+    string? GuestUserProfilePath = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

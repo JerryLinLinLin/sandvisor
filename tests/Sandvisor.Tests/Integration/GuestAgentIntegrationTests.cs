@@ -3524,6 +3524,303 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task GuestProfileInitializerEnforcesMaxPathBufferRetriesTransientRpcAndFailsFastOnControlServer()
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+        CancellationToken ct = timeoutCts.Token;
+
+        Assert.Equal(260u, GuestProfileInitializer.MaxProfilePathBufferChars);
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"sandvisor-profile-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        GuestProfileInitializer.ClearCacheForTesting();
+
+        try
+        {
+            // 1. Registry-first fast path: when ProfileList\<SID>\ProfileImagePath + NTUSER.DAT exist
+            //    (including an already-disambiguated profile root), skip CreateProfile RPC completely,
+            //    create Desktop/Downloads, and satisfy subsequent path checks from dual-key cache in O(1).
+            string taintedProfileDir = Path.Combine(tempRoot, "Users", "admin.DESKTOP-DMN4YNR");
+            Directory.CreateDirectory(taintedProfileDir);
+            await File.WriteAllBytesAsync(Path.Combine(taintedProfileDir, "NTUSER.DAT"), [0x72, 0x65, 0x67, 0x66], ct);
+
+            int lookupCalls = 0;
+            int createProfileCalls = 0;
+            var fastPathOps = new GuestProfileInitializer.Operations(
+                TryLookupLocalUserSid: (string user, out string? sid, out int err) =>
+                {
+                    lookupCalls++;
+                    if (string.Equals(user, "admin", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sid = "S-1-5-21-100-200-300-1001";
+                        err = 0;
+                        return true;
+                    }
+
+                    sid = null;
+                    err = GuestSystemNative.ErrorNoneMapped;
+                    return false;
+                },
+                TryResolveRegisteredProfilePath: _ => taintedProfileDir,
+                IsInitializedProfileDirectory: path =>
+                    Directory.Exists(path) && File.Exists(Path.Combine(path, "NTUSER.DAT")),
+                InvokeCreateProfile: (string _, string _, uint _, out string? created) =>
+                {
+                    createProfileCalls++;
+                    created = null;
+                    return 0;
+                },
+                EnsureStandardSubdirectories: (root, _) =>
+                {
+                    Directory.CreateDirectory(Path.Combine(root, "Desktop"));
+                    Directory.CreateDirectory(Path.Combine(root, "Downloads"));
+                },
+                SleepMilliseconds: _ => { });
+
+            GuestProfileEnsureResult fastResult = GuestProfileInitializer.EnsureUserProfileInitialized("admin", operations: fastPathOps);
+            Assert.Equal(GuestProfileEnsureStatus.AlreadyRegistered, fastResult.Status);
+            Assert.Equal(taintedProfileDir, fastResult.ProfileRootPath);
+            Assert.Equal(1, lookupCalls);
+            Assert.Equal(0, createProfileCalls);
+            Assert.True(Directory.Exists(Path.Combine(taintedProfileDir, "Desktop")));
+            Assert.True(Directory.Exists(Path.Combine(taintedProfileDir, "Downloads")));
+            Assert.Equal(taintedProfileDir, GuestProfileInitializer.TryGetResolvedProfilePath("admin", fastPathOps));
+
+            // Subsequent checks targeting a disambiguated path under C:\Users\admin.DESKTOP-DMN4YNR hit dual-key cache.
+            string simulatedDisambiguatedDrop = @"C:\Users\admin.DESKTOP-DMN4YNR\Desktop\workbuddy2api-hub";
+            GuestProfileInitializer.ClearCacheForTesting();
+            int disambiguatedLookups = 0;
+            var disambiguatedOps = fastPathOps with
+            {
+                TryLookupLocalUserSid = (string user, out string? sid, out int err) =>
+                {
+                    disambiguatedLookups++;
+                    if (string.Equals(user, "admin", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sid = "S-1-5-21-100-200-300-1001";
+                        err = 0;
+                        return true;
+                    }
+
+                    sid = null;
+                    err = GuestSystemNative.ErrorNoneMapped;
+                    return false;
+                },
+                TryResolveRegisteredProfilePath = _ => @"C:\Users\admin.DESKTOP-DMN4YNR",
+                IsInitializedProfileDirectory = path =>
+                    string.Equals(path, @"C:\Users\admin.DESKTOP-DMN4YNR", StringComparison.OrdinalIgnoreCase),
+                EnsureStandardSubdirectories = (_, _) => { },
+            };
+            Assert.Equal(
+                GuestProfileEnsureStatus.AlreadyRegistered,
+                GuestProfileInitializer.EnsureUserProfileInitialized("admin", operations: disambiguatedOps).Status);
+            Assert.Equal(1, disambiguatedLookups);
+
+            GuestProfileEnsureResult cachedPathResult = GuestProfileInitializer.EnsureUserProfileForPath(
+                simulatedDisambiguatedDrop,
+                operations: disambiguatedOps);
+            Assert.Equal(GuestProfileEnsureStatus.AlreadyRegistered, cachedPathResult.Status);
+            Assert.Equal(@"C:\Users\admin.DESKTOP-DMN4YNR", cachedPathResult.ProfileRootPath);
+            Assert.Equal(1, disambiguatedLookups);
+
+            // 2. Transient ProfSvc RPC errors retry up to MaxCreateProfileAttempts with cchProfilePath == 260u;
+            //    a bare directory without NTUSER.DAT does NOT short-circuit CreateProfile.
+            GuestProfileInitializer.ClearCacheForTesting();
+            string bareUnregisteredDir = Path.Combine(tempRoot, "Users", "bare-admin");
+            Directory.CreateDirectory(bareUnregisteredDir);
+            List<uint> observedBufferSizes = [];
+            List<int> observedSleeps = [];
+            int attemptCount = 0;
+
+            var retryOps = new GuestProfileInitializer.Operations(
+                TryLookupLocalUserSid: (string _, out string? sid, out int err) =>
+                {
+                    sid = "S-1-5-21-100-200-300-1002";
+                    err = 0;
+                    return true;
+                },
+                TryResolveRegisteredProfilePath: _ => bareUnregisteredDir,
+                IsInitializedProfileDirectory: path =>
+                    Directory.Exists(path) && File.Exists(Path.Combine(path, "NTUSER.DAT")),
+                InvokeCreateProfile: (string _, string _, uint cch, out string? created) =>
+                {
+                    observedBufferSizes.Add(cch);
+                    attemptCount++;
+                    if (attemptCount == 1)
+                    {
+                        created = null;
+                        return GuestSystemNative.HResultRpcServerUnavailable;
+                    }
+
+                    if (attemptCount == 2)
+                    {
+                        created = null;
+                        return GuestSystemNative.HResultEptNotRegistered;
+                    }
+
+                    created = bareUnregisteredDir;
+                    return 0;
+                },
+                EnsureStandardSubdirectories: (root, _) =>
+                {
+                    Directory.CreateDirectory(Path.Combine(root, "Desktop"));
+                    Directory.CreateDirectory(Path.Combine(root, "Downloads"));
+                },
+                SleepMilliseconds: ms => observedSleeps.Add(ms));
+
+            GuestProfileEnsureResult retryResult = GuestProfileInitializer.EnsureUserProfileInitialized("admin", operations: retryOps);
+            Assert.Equal(GuestProfileEnsureStatus.Initialized, retryResult.Status);
+            Assert.Equal(bareUnregisteredDir, retryResult.ProfileRootPath);
+            Assert.Equal(3, attemptCount);
+            Assert.All(observedBufferSizes, size => Assert.Equal(260u, size));
+            Assert.Equal([GuestProfileInitializer.CreateProfileRetryDelayMs, GuestProfileInitializer.CreateProfileRetryDelayMs], observedSleeps);
+
+            // 3. Non-transient CreateProfile error (e.g., 0x800706F7) fails immediately without retry or caching.
+            GuestProfileInitializer.ClearCacheForTesting();
+            int nonTransientCalls = 0;
+            const int RpcBadStubData = unchecked((int)0x800706F7);
+            var failOps = retryOps with
+            {
+                TryResolveRegisteredProfilePath = _ => null,
+                InvokeCreateProfile = (string _, string _, uint cch, out string? created) =>
+                {
+                    Assert.Equal(260u, cch);
+                    nonTransientCalls++;
+                    created = null;
+                    return RpcBadStubData;
+                },
+                SleepMilliseconds = _ => Assert.Fail("Non-transient CreateProfile failures must not retry/sleep."),
+            };
+
+            GuestProfileEnsureResult failedResult = GuestProfileInitializer.EnsureUserProfileInitialized("admin", operations: failOps);
+            Assert.Equal(GuestProfileEnsureStatus.Failed, failedResult.Status);
+            Assert.Equal(RpcBadStubData, failedResult.ErrorCode);
+            Assert.Equal(1, nonTransientCalls);
+            Assert.False(GuestProfileInitializer.IsProfileCachedInitialized("admin"));
+
+            // 4. ERROR_ALREADY_EXISTS (0x800700B7) resolves ProfileImagePath from registry when pszProfilePath is empty,
+            //    and ERROR_NONE_MAPPED (1332) classifies non-user folder names as NotALocalUser (not Failed).
+            GuestProfileInitializer.ClearCacheForTesting();
+            var alreadyExistsOps = retryOps with
+            {
+                TryResolveRegisteredProfilePath = _ => @"C:\Users\admin.DESKTOP-EXISTING",
+                IsInitializedProfileDirectory = _ => false,
+                InvokeCreateProfile = (string _, string _, uint cch, out string? created) =>
+                {
+                    Assert.Equal(260u, cch);
+                    created = null;
+                    return GuestSystemNative.HResultAlreadyExists;
+                },
+                EnsureStandardSubdirectories = (_, _) => { },
+            };
+            GuestProfileEnsureResult alreadyExistsResult = GuestProfileInitializer.EnsureUserProfileInitialized("admin", operations: alreadyExistsOps);
+            Assert.Equal(GuestProfileEnsureStatus.AlreadyRegistered, alreadyExistsResult.Status);
+            Assert.Equal(@"C:\Users\admin.DESKTOP-EXISTING", alreadyExistsResult.ProfileRootPath);
+
+            GuestProfileInitializer.ClearCacheForTesting();
+            var nonUserOps = failOps with
+            {
+                TryLookupLocalUserSid = (string _, out string? sid, out int err) =>
+                {
+                    sid = null;
+                    err = GuestSystemNative.ErrorNoneMapped;
+                    return false;
+                },
+            };
+            GuestProfileEnsureResult nonUserResult = GuestProfileInitializer.EnsureUserProfileForPath(
+                @"C:\Users\CustomMountFolder\data.txt",
+                operations: nonUserOps);
+            Assert.Equal(GuestProfileEnsureStatus.NotALocalUser, nonUserResult.Status);
+
+            // 5. Real loopback GuestControlServer reports GuestUserProfilePath on Ping and fails-fast on
+            //    ReceiveFile / PrepareDirectoryCopy / MountPlan9Share BEFORE creating orphaned directories
+            //    when profile initialization returns Failed, while allowing NotALocalUser / AlreadyRegistered.
+            string blockedDir = Path.Combine(tempRoot, "blocked-profile");
+            string blockedFile = Path.Combine(blockedDir, "Desktop", "drop.txt");
+            string allowedDir = Path.Combine(tempRoot, "allowed-custom");
+            string allowedFile = Path.Combine(allowedDir, "Desktop", "ok.txt");
+
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            await using var server = new GuestControlServer(
+                listener,
+                ensureUserProfileForPathOverride: path =>
+                    path.StartsWith(blockedDir, StringComparison.OrdinalIgnoreCase)
+                        ? new GuestProfileEnsureResult(GuestProfileEnsureStatus.Failed, ErrorCode: RpcBadStubData)
+                        : new GuestProfileEnsureResult(GuestProfileEnsureStatus.NotALocalUser),
+                resolveGuestUserProfilePathOverride: () => @"C:\Users\admin.DESKTOP-DMN4YNR");
+            server.Start();
+            int port = Assert.NotNull(server.LocalListenPort);
+            using var tcpClient = new TcpClient();
+            await tcpClient.ConnectAsync(IPAddress.Loopback, port, ct);
+            await using NetworkStream stream = tcpClient.GetStream();
+
+            GuestControlResponse pingResponse = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest("req-ping-prof", GuestControlCommands.Ping),
+                ct);
+            Assert.True(pingResponse.Success);
+            Assert.Equal(@"C:\Users\admin.DESKTOP-DMN4YNR", pingResponse.GuestUserProfilePath);
+
+            GuestControlResponse blockedReceive = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest(
+                    "req-recv-blocked",
+                    GuestControlCommands.ReceiveFile,
+                    DestinationPath: blockedFile,
+                    ContentBase64: Convert.ToBase64String("abc"u8.ToArray()),
+                    IsFinalChunk: true,
+                    FileOffset: 0),
+                ct);
+            Assert.False(blockedReceive.Success);
+            Assert.Contains("0x800706F7", blockedReceive.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+            Assert.False(Directory.Exists(blockedDir));
+
+            GuestControlResponse blockedPrep = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest(
+                    "req-prep-blocked",
+                    GuestControlCommands.PrepareDirectoryCopy,
+                    DestinationPath: Path.Combine(blockedDir, "Desktop", "folder")),
+                ct);
+            Assert.False(blockedPrep.Success);
+            Assert.False(Directory.Exists(blockedDir));
+
+            GuestControlResponse blockedMount = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest(
+                    "req-mount-blocked",
+                    GuestControlCommands.MountPlan9Share,
+                    ShareAccessName: "Incoming",
+                    MountPoint: Path.Combine(blockedDir, "Desktop", "mapped")),
+                ct);
+            Assert.False(blockedMount.Success);
+            Assert.False(Directory.Exists(blockedDir));
+
+            GuestControlResponse allowedReceive = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest(
+                    "req-recv-allowed",
+                    GuestControlCommands.ReceiveFile,
+                    DestinationPath: allowedFile,
+                    ContentBase64: Convert.ToBase64String("ok"u8.ToArray()),
+                    IsFinalChunk: true,
+                    FileOffset: 0),
+                ct);
+            Assert.True(allowedReceive.Success);
+            Assert.Equal("ok", await File.ReadAllTextAsync(allowedFile, ct));
+        }
+        finally
+        {
+            GuestProfileInitializer.ClearCacheForTesting();
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public async Task HvSocketChannelAuthBootstrapsOnceAndEnforcesMutualAuthAcrossControlRdpAndVpn()
     {
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);

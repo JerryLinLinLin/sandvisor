@@ -6,28 +6,88 @@ using Microsoft.Win32;
 
 namespace Sandvisor.GuestAgent.Services;
 
+internal enum GuestProfileEnsureStatus
+{
+    NotApplicable = 0,
+    AlreadyRegistered = 1,
+    Initialized = 2,
+    NotALocalUser = 3,
+    Failed = 4,
+}
+
+internal readonly record struct GuestProfileEnsureResult(
+    GuestProfileEnsureStatus Status,
+    string? ProfileRootPath = null,
+    int ErrorCode = 0);
+
 internal static class GuestProfileInitializer
 {
+    internal delegate bool TryLookupUserSidDelegate(
+        string username,
+        out string? sidString,
+        out int win32Error);
+
+    internal delegate int InvokeCreateProfileDelegate(
+        string userSid,
+        string username,
+        uint profilePathBufferChars,
+        out string? profilePath);
+
+    internal sealed record Operations(
+        TryLookupUserSidDelegate TryLookupLocalUserSid,
+        Func<string, string?> TryResolveRegisteredProfilePath,
+        Func<string, bool> IsInitializedProfileDirectory,
+        InvokeCreateProfileDelegate InvokeCreateProfile,
+        Action<string, ILogger?> EnsureStandardSubdirectories,
+        Action<int> SleepMilliseconds);
+
+    // Windows userenv.dll / profsvc.dll RPC proc 6 (CreateProfile) enforces MIDL [range(0, 260)]
+    // on cchProfilePath; passing > MAX_PATH (260) is rejected with 0x800706F7 (RPC_X_BAD_STUB_DATA).
+    internal const uint MaxProfilePathBufferChars = 260u;
+    internal const int MaxCreateProfileAttempts = 4;
+    internal const int CreateProfileRetryDelayMs = 250;
+
     private const string ExtendedPathPrefix = @"\\?\";
     private const string UsersSegmentPrefix = @"Users\";
     private const string ProfileListSubKeyPrefix = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\";
-    private const string ProfileListRootSubKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
     private const string ProfileImagePathValueName = "ProfileImagePath";
-    private const string ProfilesDirectoryValueName = "ProfilesDirectory";
+    private const string NtUserDatFileName = "NTUSER.DAT";
     private const uint InitialSidBufferBytes = 68u;
     private const uint InitialDomainBufferChars = 256u;
     private const uint MaxLookupBufferSize = 4096u;
-    private const uint ProfilePathBufferChars = 1024u;
 
-    private static readonly ConcurrentDictionary<string, byte> s_initializedProfiles =
+    private static readonly Operations s_defaultOperations = new(
+        TryLookupLocalUserSid: TryLookupLocalUserSid,
+        TryResolveRegisteredProfilePath: TryResolveRegisteredProfilePath,
+        IsInitializedProfileDirectory: IsInitializedProfileDirectory,
+        InvokeCreateProfile: InvokeNativeCreateProfile,
+        EnsureStandardSubdirectories: EnsureStandardProfileSubdirectoriesBestEffort,
+        SleepMilliseconds: Thread.Sleep);
+
+    private static readonly ConcurrentDictionary<string, string> s_profileRootsByUsername =
+        new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, byte> s_knownProfileRoots =
         new(StringComparer.OrdinalIgnoreCase);
     private static readonly Lock s_initializationLock = new();
 
     internal static string? TryExtractUserProfileNameFromPath(string? guestPath)
     {
+        return TryExtractUserProfileRootFromPath(guestPath, out _, out string? folderSegment)
+            ? folderSegment
+            : null;
+    }
+
+    internal static bool TryExtractUserProfileRootFromPath(
+        string? guestPath,
+        out string? profileRoot,
+        out string? folderSegment)
+    {
+        profileRoot = null;
+        folderSegment = null;
+
         if (string.IsNullOrWhiteSpace(guestPath))
         {
-            return null;
+            return false;
         }
 
         string candidate = guestPath.Trim().Trim('"');
@@ -41,7 +101,7 @@ internal static class GuestProfileInitializer
             || candidate[1] != ':'
             || (candidate[2] != '\\' && candidate[2] != '/'))
         {
-            return null;
+            return false;
         }
 
         string normalized;
@@ -51,32 +111,32 @@ internal static class GuestProfileInitializer
         }
         catch (ArgumentException)
         {
-            return null;
+            return false;
         }
         catch (NotSupportedException)
         {
-            return null;
+            return false;
         }
         catch (PathTooLongException)
         {
-            return null;
+            return false;
         }
 
         if (normalized.Length <= 3 + UsersSegmentPrefix.Length)
         {
-            return null;
+            return false;
         }
 
         ReadOnlySpan<char> afterDrive = normalized.AsSpan(3);
         if (!afterDrive.StartsWith(UsersSegmentPrefix, StringComparison.OrdinalIgnoreCase))
         {
-            return null;
+            return false;
         }
 
         ReadOnlySpan<char> afterUsers = afterDrive[UsersSegmentPrefix.Length..];
         if (afterUsers.IsEmpty)
         {
-            return null;
+            return false;
         }
 
         int nextSeparator = afterUsers.IndexOf('\\');
@@ -90,52 +150,108 @@ internal static class GuestProfileInitializer
             || userSegment.Equals("..", StringComparison.Ordinal)
             || IsBuiltInNonUserProfileFolder(userSegment))
         {
-            return null;
-        }
-
-        return userSegment.ToString();
-    }
-
-    internal static bool EnsureUserProfileForPathBestEffort(string? guestPath, ILogger? logger = null)
-    {
-        string? username = TryExtractUserProfileNameFromPath(guestPath);
-        if (string.IsNullOrWhiteSpace(username))
-        {
             return false;
         }
 
-        return EnsureUserProfileInitializedBestEffort(username, logger);
+        string segmentString = userSegment.ToString();
+        folderSegment = segmentString;
+        profileRoot = string.Concat(normalized.AsSpan(0, 3), UsersSegmentPrefix, segmentString);
+        return true;
     }
 
-    internal static bool EnsureUserProfileInitializedBestEffort(string username, ILogger? logger = null)
+    internal static GuestProfileEnsureResult EnsureUserProfileForPath(
+        string? guestPath,
+        ILogger? logger = null,
+        Operations? operations = null)
+    {
+        if (!TryExtractUserProfileRootFromPath(guestPath, out string? profileRoot, out string? segment)
+            || string.IsNullOrWhiteSpace(profileRoot)
+            || string.IsNullOrWhiteSpace(segment))
+        {
+            return new GuestProfileEnsureResult(GuestProfileEnsureStatus.NotApplicable);
+        }
+
+        string normalizedRoot = NormalizeProfileRoot(profileRoot);
+        if (s_knownProfileRoots.ContainsKey(normalizedRoot))
+        {
+            return new GuestProfileEnsureResult(GuestProfileEnsureStatus.AlreadyRegistered, normalizedRoot);
+        }
+
+        return EnsureUserProfileInitialized(segment, logger, operations);
+    }
+
+    internal static GuestProfileEnsureResult EnsureUserProfileInitialized(
+        string username,
+        ILogger? logger = null,
+        Operations? operations = null)
     {
         if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(username))
         {
-            return false;
+            return new GuestProfileEnsureResult(GuestProfileEnsureStatus.NotApplicable);
         }
 
         string normalizedUsername = username.Trim();
-        if (s_initializedProfiles.ContainsKey(normalizedUsername))
+        if (s_profileRootsByUsername.TryGetValue(normalizedUsername, out string? cachedRoot))
         {
-            return true;
+            return new GuestProfileEnsureResult(GuestProfileEnsureStatus.AlreadyRegistered, cachedRoot);
         }
 
+        Operations ops = operations ?? s_defaultOperations;
         lock (s_initializationLock)
         {
-            if (s_initializedProfiles.ContainsKey(normalizedUsername))
+            if (s_profileRootsByUsername.TryGetValue(normalizedUsername, out cachedRoot))
             {
-                return true;
+                return new GuestProfileEnsureResult(GuestProfileEnsureStatus.AlreadyRegistered, cachedRoot);
             }
 
-            if (!TryInitializeUserProfileCore(normalizedUsername, logger))
-            {
-                return false;
-            }
-
-            s_initializedProfiles[normalizedUsername] = 1;
-            return true;
+            return InitializeUserProfileCore(normalizedUsername, logger, ops);
         }
     }
+
+    internal static string? TryGetResolvedProfilePath(
+        string username,
+        Operations? operations = null)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(username))
+        {
+            return null;
+        }
+
+        string normalizedUsername = username.Trim();
+        if (s_profileRootsByUsername.TryGetValue(normalizedUsername, out string? cachedRoot))
+        {
+            return cachedRoot;
+        }
+
+        Operations ops = operations ?? s_defaultOperations;
+        if (!ops.TryLookupLocalUserSid(normalizedUsername, out string? sidString, out _)
+            || string.IsNullOrWhiteSpace(sidString))
+        {
+            return null;
+        }
+
+        string? registeredPath = ops.TryResolveRegisteredProfilePath(sidString);
+        if (string.IsNullOrWhiteSpace(registeredPath))
+        {
+            return null;
+        }
+
+        string normalizedRoot = NormalizeProfileRoot(registeredPath);
+        if (!ops.IsInitializedProfileDirectory(normalizedRoot))
+        {
+            return null;
+        }
+
+        CacheProfileRoot(normalizedUsername, normalizedRoot);
+        return normalizedRoot;
+    }
+
+    internal static bool IsTransientCreateProfileError(int hresult) =>
+        hresult is GuestSystemNative.HResultRpcServerUnavailable
+            or GuestSystemNative.HResultRpcServerTooBusy
+            or GuestSystemNative.HResultEptNotRegistered
+            or GuestSystemNative.HResultRpcUnknownInterface
+            or GuestSystemNative.HResultServiceNotActive;
 
     internal static unsafe bool TryLookupLocalUserSid(
         string username,
@@ -216,69 +332,131 @@ internal static class GuestProfileInitializer
     }
 
     internal static bool IsProfileCachedInitialized(string username) =>
-        !string.IsNullOrWhiteSpace(username) && s_initializedProfiles.ContainsKey(username.Trim());
+        !string.IsNullOrWhiteSpace(username) && s_profileRootsByUsername.ContainsKey(username.Trim());
 
     internal static void ClearCacheForTesting()
     {
         lock (s_initializationLock)
         {
-            s_initializedProfiles.Clear();
+            s_profileRootsByUsername.Clear();
+            s_knownProfileRoots.Clear();
         }
     }
 
-    private static unsafe bool TryInitializeUserProfileCore(string username, ILogger? logger)
+    private static GuestProfileEnsureResult InitializeUserProfileCore(
+        string username,
+        ILogger? logger,
+        Operations ops)
     {
-        if (!TryLookupLocalUserSid(username, out string? sidString, out int lookupError)
+        if (!ops.TryLookupLocalUserSid(username, out string? sidString, out int lookupError)
             || string.IsNullOrWhiteSpace(sidString))
         {
+            if (lookupError == 0 || lookupError == GuestSystemNative.ErrorNoneMapped)
+            {
+                if (logger is not null)
+                {
+                    GuestProfileInitializerLog.PathNotALocalUser(logger, username, lookupError);
+                }
+
+                return new GuestProfileEnsureResult(GuestProfileEnsureStatus.NotALocalUser, ErrorCode: lookupError);
+            }
+
             if (logger is not null)
             {
                 GuestProfileInitializerLog.UserSidLookupFailed(logger, username, lookupError);
             }
 
-            return false;
+            return new GuestProfileEnsureResult(GuestProfileEnsureStatus.Failed, ErrorCode: lookupError);
         }
 
-        char* profilePathBuffer = stackalloc char[(int)ProfilePathBufferChars];
-        profilePathBuffer[0] = '\0';
+        // Fast path: check ProfileList\<SID>\ProfileImagePath + NTUSER.DAT before issuing ProfSvc RPC.
+        string? existingProfileRoot = ops.TryResolveRegisteredProfilePath(sidString);
+        if (!string.IsNullOrWhiteSpace(existingProfileRoot))
+        {
+            string normalizedExisting = NormalizeProfileRoot(existingProfileRoot);
+            if (ops.IsInitializedProfileDirectory(normalizedExisting))
+            {
+                ops.EnsureStandardSubdirectories(normalizedExisting, logger);
+                CacheProfileRoot(username, normalizedExisting);
 
-        int hresult;
-        try
-        {
-            hresult = GuestSystemNative.CreateProfile(
-                sidString,
-                username,
-                profilePathBuffer,
-                ProfilePathBufferChars);
-        }
-        catch (DllNotFoundException)
-        {
-            return false;
-        }
-        catch (EntryPointNotFoundException)
-        {
-            return false;
+                if (logger is not null)
+                {
+                    GuestProfileInitializerLog.ProfileAlreadyExists(logger, username, normalizedExisting);
+                }
+
+                return new GuestProfileEnsureResult(GuestProfileEnsureStatus.AlreadyRegistered, normalizedExisting);
+            }
         }
 
-        string? profileRoot;
+        int hresult = 0;
+        string? createdPath = null;
+        for (int attempt = 1; attempt <= MaxCreateProfileAttempts; attempt++)
+        {
+            try
+            {
+                hresult = ops.InvokeCreateProfile(
+                    sidString,
+                    username,
+                    MaxProfilePathBufferChars,
+                    out createdPath);
+            }
+            catch (DllNotFoundException)
+            {
+                return new GuestProfileEnsureResult(GuestProfileEnsureStatus.Failed);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return new GuestProfileEnsureResult(GuestProfileEnsureStatus.Failed);
+            }
+
+            if (hresult == 0 || hresult == GuestSystemNative.HResultAlreadyExists)
+            {
+                break;
+            }
+
+            if (attempt < MaxCreateProfileAttempts && IsTransientCreateProfileError(hresult))
+            {
+                if (logger is not null)
+                {
+                    GuestProfileInitializerLog.CreateProfileTransientRetry(
+                        logger,
+                        username,
+                        hresult,
+                        attempt,
+                        MaxCreateProfileAttempts);
+                }
+
+                ops.SleepMilliseconds(CreateProfileRetryDelayMs);
+                continue;
+            }
+
+            break;
+        }
+
+        string? resolvedRoot;
+        GuestProfileEnsureStatus status;
         if (hresult == 0)
         {
-            profileRoot = ReadNullTerminatedString(profilePathBuffer, (int)ProfilePathBufferChars)
-                ?? TryResolveExistingProfilePath(sidString, username);
+            resolvedRoot = !string.IsNullOrWhiteSpace(createdPath)
+                ? NormalizeProfileRoot(createdPath)
+                : NormalizeProfileRootOrNull(ops.TryResolveRegisteredProfilePath(sidString));
+            status = GuestProfileEnsureStatus.Initialized;
 
             if (logger is not null)
             {
-                GuestProfileInitializerLog.ProfileCreated(logger, username, profileRoot ?? string.Empty);
+                GuestProfileInitializerLog.ProfileCreated(logger, username, resolvedRoot ?? string.Empty);
             }
         }
         else if (hresult == GuestSystemNative.HResultAlreadyExists)
         {
-            profileRoot = ReadNullTerminatedString(profilePathBuffer, (int)ProfilePathBufferChars)
-                ?? TryResolveExistingProfilePath(sidString, username);
+            resolvedRoot = !string.IsNullOrWhiteSpace(createdPath)
+                ? NormalizeProfileRoot(createdPath)
+                : NormalizeProfileRootOrNull(ops.TryResolveRegisteredProfilePath(sidString));
+            status = GuestProfileEnsureStatus.AlreadyRegistered;
 
             if (logger is not null)
             {
-                GuestProfileInitializerLog.ProfileAlreadyExists(logger, username, profileRoot ?? string.Empty);
+                GuestProfileInitializerLog.ProfileAlreadyExists(logger, username, resolvedRoot ?? string.Empty);
             }
         }
         else
@@ -288,16 +466,49 @@ internal static class GuestProfileInitializer
                 GuestProfileInitializerLog.CreateProfileFailed(logger, username, hresult);
             }
 
-            return false;
+            return new GuestProfileEnsureResult(GuestProfileEnsureStatus.Failed, ErrorCode: hresult);
         }
 
-        if (!string.IsNullOrWhiteSpace(profileRoot) && Directory.Exists(profileRoot))
+        if (!string.IsNullOrWhiteSpace(resolvedRoot))
         {
-            EnsureStandardProfileSubdirectoriesBestEffort(profileRoot, logger);
+            ops.EnsureStandardSubdirectories(resolvedRoot, logger);
+            CacheProfileRoot(username, resolvedRoot);
         }
 
-        return true;
+        return new GuestProfileEnsureResult(status, resolvedRoot);
     }
+
+    private static unsafe int InvokeNativeCreateProfile(
+        string userSid,
+        string username,
+        uint profilePathBufferChars,
+        out string? profilePath)
+    {
+        uint effectiveChars = Math.Clamp(profilePathBufferChars, 1u, MaxProfilePathBufferChars);
+        char* profilePathBuffer = stackalloc char[(int)effectiveChars];
+        profilePathBuffer[0] = '\0';
+
+        int hresult = GuestSystemNative.CreateProfile(
+            userSid,
+            username,
+            profilePathBuffer,
+            effectiveChars);
+
+        profilePath = ReadNullTerminatedString(profilePathBuffer, (int)effectiveChars);
+        return hresult;
+    }
+
+    private static void CacheProfileRoot(string username, string normalizedProfileRoot)
+    {
+        s_profileRootsByUsername[username] = normalizedProfileRoot;
+        s_knownProfileRoots[normalizedProfileRoot] = 1;
+    }
+
+    private static string NormalizeProfileRoot(string profileRoot) =>
+        Path.TrimEndingDirectorySeparator(profileRoot.Trim());
+
+    private static string? NormalizeProfileRootOrNull(string? profileRoot) =>
+        string.IsNullOrWhiteSpace(profileRoot) ? null : NormalizeProfileRoot(profileRoot);
 
     private static unsafe bool TryConvertSidPointerToString(
         void* sidPointer,
@@ -325,7 +536,7 @@ internal static class GuestProfileInitializer
         }
     }
 
-    private static string? TryResolveExistingProfilePath(string sidString, string username)
+    private static string? TryResolveRegisteredProfilePath(string sidString)
     {
         try
         {
@@ -335,19 +546,6 @@ internal static class GuestProfileInitializer
                 && !string.IsNullOrWhiteSpace(rawProfilePath))
             {
                 return Environment.ExpandEnvironmentVariables(rawProfilePath.Trim());
-            }
-
-            using RegistryKey? profileListKey = hklm.OpenSubKey(ProfileListRootSubKey, writable: false);
-            if (profileListKey?.GetValue(ProfilesDirectoryValueName) is string rawProfilesDir
-                && !string.IsNullOrWhiteSpace(rawProfilesDir))
-            {
-                string candidate = Path.Combine(
-                    Environment.ExpandEnvironmentVariables(rawProfilesDir.Trim()),
-                    username);
-                if (Directory.Exists(candidate))
-                {
-                    return candidate;
-                }
             }
         }
         catch (UnauthorizedAccessException)
@@ -366,8 +564,30 @@ internal static class GuestProfileInitializer
         return null;
     }
 
+    private static bool IsInitializedProfileDirectory(string profileRoot)
+    {
+        try
+        {
+            return Directory.Exists(profileRoot)
+                && File.Exists(Path.Combine(profileRoot, NtUserDatFileName));
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
     private static void EnsureStandardProfileSubdirectoriesBestEffort(string profileRoot, ILogger? logger)
     {
+        if (!Directory.Exists(profileRoot))
+        {
+            return;
+        }
+
         // Newly created subdirectories inside a Windows-initialized user profile automatically
         // inherit the profile root DACL (Full Control for the profile owner, Administrators, and SYSTEM).
         EnsureSubdirectoryBestEffort(Path.Combine(profileRoot, "Desktop"), logger);
@@ -460,4 +680,21 @@ internal static partial class GuestProfileInitializerLog
         Level = LogLevel.Warning,
         Message = "Failed to ensure profile directory '{DirectoryPath}'.")]
     internal static partial void ProfileSubdirectoryFailed(ILogger logger, string directoryPath, Exception exception);
+
+    [LoggerMessage(
+        EventId = 7006,
+        Level = LogLevel.Debug,
+        Message = "Retrying CreateProfile for user '{Username}' after transient ProfSvc error HRESULT=0x{HResult:X8} (attempt {Attempt}/{MaxAttempts}).")]
+    internal static partial void CreateProfileTransientRetry(
+        ILogger logger,
+        string username,
+        int hresult,
+        int attempt,
+        int maxAttempts);
+
+    [LoggerMessage(
+        EventId = 7007,
+        Level = LogLevel.Debug,
+        Message = "Skipping profile pre-initialization for non-user folder segment '{FolderSegment}' (Win32 error {ErrorCode}).")]
+    internal static partial void PathNotALocalUser(ILogger logger, string folderSegment, int errorCode);
 }
