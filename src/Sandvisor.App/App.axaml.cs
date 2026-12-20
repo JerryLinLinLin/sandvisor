@@ -599,7 +599,7 @@ public sealed partial class App : Application, IDisposable
         }
         else
         {
-            _mainWindow.Activate();
+            _mainWindow.BringToForeground();
         }
 
         if (!string.IsNullOrWhiteSpace(openSandboxId))
@@ -641,7 +641,7 @@ public sealed partial class App : Application, IDisposable
         }
         else
         {
-            _mainWindow.Activate();
+            _mainWindow.BringToForeground();
         }
     }
 

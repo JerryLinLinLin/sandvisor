@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Avalonia.Controls;
@@ -14,6 +15,7 @@ using Sandvisor.App;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
+using Sandvisor.App.Tray;
 using Sandvisor.App.ViewModels;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
@@ -795,6 +797,45 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
             window.AllowExit = true;
             window.Close();
         }
+    }
+
+    [Fact]
+    public async Task TrayBridgeUpdateClientApplyUpdateCompletesForegroundHandoffOverRealPipe()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sid = PipeSecurityHelper.GetCurrentUserSid();
+        string pipeName = $"SandvisorUpdateBridgeFg_{Guid.NewGuid():N}";
+        TrayBridgeRequest? receivedRequest = null;
+
+        using var bridgeServer = new TrayHostBridgeServer(
+            pipeName,
+            new SecurityIdentifier(sid),
+            (request, _) =>
+            {
+                receivedRequest = request;
+                return Task.FromResult(new TrayBridgeResponse(
+                    RequestId: request.RequestId,
+                    Success: true,
+                    UpdateApplyStatus: (int)UpdateApplyLaunchStatus.Launched));
+            },
+            expectedClientPidProvider: () => Environment.ProcessId,
+            enforceAuthenticodeGate: false);
+
+        using var bridgeClient = new TrayHostBridgeClient(pipeName);
+        Assert.True(bridgeClient.TryConnect(startReceiving: true));
+        using var updateClient = new TrayBridgeUpdateClientService(bridgeClient, "1.3.0");
+
+        UpdateApplyLaunchResult result = await updateClient.ApplyStagedUpdateAndRestartAsync("zh-CN", "dark", ct);
+
+        Assert.Equal(UpdateApplyLaunchStatus.Launched, result.Status);
+        Assert.NotNull(receivedRequest);
+        Assert.Equal(TrayBridgeCommands.ApplyUpdateAndShutdown, receivedRequest.Command);
+        Assert.Equal("zh-CN", receivedRequest.UiLanguage);
+        Assert.Equal("dark", receivedRequest.UiTheme);
+
+        // Disconnected/disposed bridge clients must return false cleanly without throwing ObjectDisposedException.
+        bridgeClient.Dispose();
+        Assert.False(bridgeClient.TryAllowSetForegroundWindowForServer());
     }
 
     public void Dispose()

@@ -594,6 +594,11 @@ internal sealed class InstallerEngine
             startInfo.ArgumentList.Add(theme);
         }
 
+        if (!silent)
+        {
+            _ = ForegroundWindowHelper.TryAllowAnySetForegroundWindow();
+        }
+
         using Process? child = Process.Start(startInfo);
         if (child is null)
         {
@@ -2313,11 +2318,17 @@ internal sealed class InstallerEngine
         var startupInfo = new Advapi32.STARTUPINFOW
         {
             cb = (uint)sizeof(Advapi32.STARTUPINFOW),
-            dwFlags = hideWindow ? Advapi32.STARTF_USESHOWWINDOW : 0u,
-            wShowWindow = hideWindow ? Advapi32.SW_HIDE : (ushort)0,
+            dwFlags = Advapi32.STARTF_USESHOWWINDOW,
+            wShowWindow = hideWindow ? Advapi32.SW_HIDE : Advapi32.SW_SHOWNORMAL,
         };
 
         uint creationFlags = hideWindow ? Advapi32.CREATE_NO_WINDOW : 0u;
+        bool isSilentTrayLaunch = !string.IsNullOrWhiteSpace(arguments)
+            && string.Equals(arguments.Trim(), "--tray", StringComparison.OrdinalIgnoreCase);
+        if (!hideWindow && !isSilentTrayLaunch)
+        {
+            _ = ForegroundWindowHelper.TryAllowAnySetForegroundWindow();
+        }
 
         Advapi32.PROCESS_INFORMATION processInfo;
         fixed (char* commandLinePtr = commandLineBuffer)

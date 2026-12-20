@@ -1,5 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Input;
+using Sandvisor.Core.Interop;
 using Sandvisor.Setup.ViewModels;
 
 namespace Sandvisor.Setup.Views;
@@ -23,7 +24,19 @@ internal sealed partial class UpdateProgressWindow : Window
 
     private async void OnWindowOpened(object? sender, EventArgs e)
     {
+        BringToForeground();
         await _viewModel.StartAsync();
+    }
+
+    private void BringToForeground()
+    {
+        nint hwnd = TryGetPlatformHandle()?.Handle ?? nint.Zero;
+        if (hwnd != nint.Zero)
+        {
+            _ = ForegroundWindowHelper.TryBringWindowToForeground(hwnd);
+        }
+
+        Activate();
     }
 
     private void OnWindowClosing(object? sender, WindowClosingEventArgs e)
