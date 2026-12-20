@@ -10,7 +10,7 @@ namespace Sandvisor.App.ViewModels;
 /// </summary>
 public sealed partial class SettingsSearchFilter : ObservableObject
 {
-    private const int TotalSettingsRowCount = 30;
+    private const int TotalSettingsRowCount = 31;
 
     // Section 1: General & Appearance
     [ObservableProperty] public partial bool ShowLanguage { get; set; } = true;
@@ -18,6 +18,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
     [ObservableProperty] public partial bool ShowSidebarMica { get; set; } = true;
     [ObservableProperty] public partial bool ShowToastPosition { get; set; } = true;
     [ObservableProperty] public partial bool ShowAnimations { get; set; } = true;
+    [ObservableProperty] public partial bool ShowAutoStart { get; set; } = true;
     [ObservableProperty] public partial bool ShowExplorerMenu { get; set; } = true;
     [ObservableProperty] public partial bool ShowSectionGeneral { get; set; } = true;
 
@@ -103,8 +104,9 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowSidebarMica = Matches(terms, secGeneral, loc.SettingsSidebarMicaLabel, $"{loc.SettingsSidebarMicaSub} mica backdrop sidebar translucent 侧边栏 材质 半透明");
         ShowToastPosition = Matches(terms, secGeneral, loc.SettingsToastPositionLabel, $"{loc.SettingsToastPosBottomRight} {loc.SettingsToastPosTopRight} {loc.SettingsToastPosBottomLeft} {loc.SettingsToastPosTopLeft} toast notification position corner 通知 弹窗 位置");
         ShowAnimations = Matches(terms, secGeneral, loc.SettingsAnimationsLabel, $"{loc.SettingsAnimationsSub} animation transition motion 界面动画 过渡");
+        ShowAutoStart = Matches(terms, secGeneral, loc.SettingsAutoStartLabel, $"{loc.SettingsAutoStartSub} startup autostart auto-start auto start sign in login tray boot 开机 自启 启动 托盘 登录 スタートアップ 自動起動 サインイン");
         ShowExplorerMenu = Matches(terms, secGeneral, loc.SettingsExplorerMenuLabel, $"{contextMenuSubtitle} explorer context menu right click shell 资源管理器 右键菜单");
-        ShowSectionGeneral = ShowLanguage || ShowAppearance || ShowSidebarMica || ShowToastPosition || ShowAnimations || ShowExplorerMenu;
+        ShowSectionGeneral = ShowLanguage || ShowAppearance || ShowSidebarMica || ShowToastPosition || ShowAnimations || ShowAutoStart || ShowExplorerMenu;
 
         // Section 2: Sandbox Defaults
         string secSandbox = $"{loc.SettingsSectionSandboxDefaults} sandbox defaults 新沙盒 默认配置";
@@ -175,7 +177,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
             terms,
             secAbout,
             $"{loc.AppTitle} {SettingsViewModel.AppAuthorDisplay} {SettingsViewModel.GitHubUsername}",
-            $"{loc.SettingsAboutDescription} {loc.SettingsViewLicensesButton} {loc.SettingsAboutRepoTooltip} {versionDisplay} {SettingsViewModel.ProjectRepositoryUrl} github license open source repository author 版本 开源许可 仓库 作者");
+            $"{loc.SettingsAboutDescription} {loc.SettingsViewLicensesButton} {loc.SettingsPrivacyPolicyButton} {loc.SettingsPrivacyPolicyTooltip} {loc.SettingsAboutRepoTooltip} {versionDisplay} {SettingsViewModel.ProjectRepositoryUrl} {SettingsViewModel.PrivacyPolicyUrl} github license open source repository author privacy policy 版本 开源许可 仓库 作者 隐私政策 隱私權政策 プライバシーポリシー");
 
         int matches = 0;
         if (ShowLanguage) { matches++; }
@@ -183,6 +185,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         if (ShowSidebarMica) { matches++; }
         if (ShowToastPosition) { matches++; }
         if (ShowAnimations) { matches++; }
+        if (ShowAutoStart) { matches++; }
         if (ShowExplorerMenu) { matches++; }
         if (ShowDefaultLifecycle) { matches++; }
         if (ShowDefaultNetwork) { matches++; }
@@ -225,6 +228,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowSidebarMica = true;
         ShowToastPosition = true;
         ShowAnimations = true;
+        ShowAutoStart = true;
         ShowExplorerMenu = true;
         ShowSectionGeneral = true;
 

@@ -1,0 +1,179 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+        xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+        xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+        x:Class="Sandvisor.App.Views.UnsupportedOsWindow"
+        x:DataType="vm:UnsupportedOsViewModel"
+        Title="{Binding AppTitle, Source={x:Static loc:Loc.Instance}}"
+        Icon="avares://Sandvisor.App/Assets/sandvisor.ico"
+        Width="560"
+        Height="412"
+        CanResize="False"
+        WindowStartupLocation="CenterScreen"
+        WindowDecorations="BorderOnly"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaTitleBarHeightHint="48"
+        Background="{DynamicResource MainBgBrush}">
+
+  <Border BorderBrush="{DynamicResource LineBrush}"
+          BorderThickness="1"
+          Background="{DynamicResource MainBgBrush}">
+    <Grid RowDefinitions="48,*">
+      <!-- Borderless Top Chrome -->
+      <Border Grid.Row="0"
+              Height="48"
+              Padding="20,0,12,0"
+              Background="Transparent"
+              PointerPressed="OnTopBarPointerPressed">
+        <Grid ColumnDefinitions="*,Auto">
+          <StackPanel Grid.Column="0"
+                      Orientation="Horizontal"
+                      Spacing="9"
+                      VerticalAlignment="Center"
+                      IsHitTestVisible="False">
+            <controls:BrandLogo Width="22" Height="22" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding AppTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="14.5"
+                       FontWeight="SemiBold"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+
+          <StackPanel Grid.Column="1"
+                      Orientation="Horizontal"
+                      Spacing="4"
+                      VerticalAlignment="Center">
+            <Button Classes="IconBtn"
+                    Command="{Binding ToggleThemeCommand}"
+                    ToolTip.Tip="{Binding SettingsToggleThemeTooltip, Source={x:Static loc:Loc.Instance}}">
+              <Panel>
+                <controls:SvgIcon Kind="Moon" IconSize="15" IsVisible="{Binding IsLightTheme}" />
+                <controls:SvgIcon Kind="Sun" IconSize="15" IsVisible="{Binding IsDarkTheme}" />
+              </Panel>
+            </Button>
+
+            <Border Width="1"
+                    Height="16"
+                    Margin="4,0"
+                    Background="{DynamicResource LineBrush}"
+                    VerticalAlignment="Center" />
+
+            <Button Classes="IconBtn"
+                    Click="OnMinimizeClick"
+                    ToolTip.Tip="{Binding TopbarMinimize, Source={x:Static loc:Loc.Instance}}">
+              <controls:SvgIcon Kind="Minimize" IconSize="14" />
+            </Button>
+
+            <Button Classes="IconBtn Danger"
+                    Click="OnCloseClick"
+                    ToolTip.Tip="{Binding TopbarClose, Source={x:Static loc:Loc.Instance}}">
+              <controls:SvgIcon Kind="Close" IconSize="14" />
+            </Button>
+          </StackPanel>
+        </Grid>
+      </Border>
+
+      <!-- Centered Content Stage -->
+      <StackPanel Grid.Row="1"
+                  MaxWidth="456"
+                  Margin="32,4,32,28"
+                  HorizontalAlignment="Stretch"
+                  VerticalAlignment="Center"
+                  Spacing="0">
+        <Border Width="52"
+                Height="52"
+                CornerRadius="26"
+                Background="{DynamicResource WarnSoftBrush}"
+                HorizontalAlignment="Center"
+                Margin="0,0,0,16">
+          <controls:SvgIcon Kind="AlertTriangle"
+                            IconSize="24"
+                            Foreground="{DynamicResource DotWarnBrush}"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center" />
+        </Border>
+
+        <TextBlock Text="{Binding UnsupportedOsTitle, Source={x:Static loc:Loc.Instance}}"
+                   FontSize="21"
+                   FontWeight="SemiBold"
+                   HorizontalAlignment="Center"
+                   TextAlignment="Center"
+                   Margin="0,0,0,8" />
+
+        <TextBlock Text="{Binding UnsupportedOsSubtitle, Source={x:Static loc:Loc.Instance}}"
+                   FontSize="13"
+                   LineHeight="20"
+                   Foreground="{DynamicResource InkSecondaryBrush}"
+                   HorizontalAlignment="Center"
+                   TextAlignment="Center"
+                   TextWrapping="Wrap" />
+
+        <!-- Flat 2-Row Hairline KV List -->
+        <Border Classes="FlatListHeader" Margin="0,20,0,24">
+          <StackPanel Spacing="0">
+            <Border BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="0,0,0,1"
+                    Padding="4,11">
+              <Grid ColumnDefinitions="Auto,16,*">
+                <TextBlock Grid.Column="0"
+                           Text="{Binding UnsupportedOsCurrentSystem, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="13"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           VerticalAlignment="Center" />
+                <StackPanel Grid.Column="2"
+                            Orientation="Horizontal"
+                            Spacing="7"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Center">
+                  <Ellipse Classes="StatusDot Danger" VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding CurrentSystemDisplay}"
+                             FontSize="13"
+                             FontWeight="Medium"
+                             FontFeatures="tnum"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </StackPanel>
+              </Grid>
+            </Border>
+
+            <Border BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="0,0,0,1"
+                    Padding="4,11">
+              <Grid ColumnDefinitions="Auto,16,*">
+                <TextBlock Grid.Column="0"
+                           Text="{Binding UnsupportedOsRequirement, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="13"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           VerticalAlignment="Center" />
+                <TextBlock Grid.Column="2"
+                           Text="{Binding UnsupportedOsRequirementValue, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="13"
+                           FontWeight="Medium"
+                           FontFeatures="tnum"
+                           HorizontalAlignment="Right"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+              </Grid>
+            </Border>
+          </StackPanel>
+        </Border>
+
+        <!-- Centered Action Pair -->
+        <StackPanel Orientation="Horizontal"
+                    HorizontalAlignment="Center"
+                    Spacing="10">
+          <Button Classes="BtnSecondary"
+                  Height="34"
+                  Padding="16,0"
+                  Command="{Binding OpenRequirementsCommand}"
+                  Content="{Binding UnsupportedOsViewRequirements, Source={x:Static loc:Loc.Instance}}" />
+          <Button Classes="BtnPrimary"
+                  Height="34"
+                  Padding="22,0"
+                  Command="{Binding CloseCommand}"
+                  Content="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}" />
+        </StackPanel>
+      </StackPanel>
+    </Grid>
+  </Border>
+</Window>

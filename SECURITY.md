@@ -6,7 +6,7 @@ Security fixes are released for the latest stable version of Sandvisor. Users on
 
 | Version | Supported |
 | :--- | :--- |
-| Latest stable release (`1.2.x`) | Yes |
+| Latest stable release (`1.3.x`) | Yes |
 | Pre-releases (`-rc`, `-beta`, `-alpha`) | Best-effort (fixed in the next pre-release or stable release) |
 | Older releases | No |
 
@@ -27,10 +27,10 @@ To help triage and fix the issue quickly, please include:
 
 ### In Scope
 
-- Guest-to-host isolation escapes, including shared folder path traversal or symlink escapes, guest-to-host communication parsing flaws, clipboard or display redirection bugs, and host-side handling of untrusted guest telemetry or extracted artifacts.
-- Host local privilege escalation from a non-elevated user account via the Sandvisor system service, installer, or data directory permissions (`C:\ProgramData\Sandvisor`).
+- Guest-to-host isolation escapes, including shared folder path traversal or symlink escapes, HvSocket authentication or guest-to-host protocol parsing flaws, guest-triggered host resource exhaustion, clipboard or display redirection bugs, and host-side handling of untrusted guest telemetry or extracted artifacts.
+- Host local privilege escalation from a non-elevated user account via the Sandvisor system service, installer, or data and update staging directory permissions (`C:\ProgramData\Sandvisor`, `C:\ProgramData\SandvisorUpdates`).
 - Network isolation or VPN kill-switch bypasses that let sandbox traffic reach the host, local network, or unintended interfaces when restricted.
-- Integrity or verification flaws in release packaging, payload verification, or bundled vendor downloads.
+- Integrity, downgrade, or signature verification flaws in release packaging, automatic update feeds and staging, payload verification, or bundled vendor downloads.
 
 ### Out of Scope
 
@@ -51,4 +51,4 @@ To help triage and fix the issue quickly, please include:
 
 Official Sandvisor installers are published exclusively on [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases).
 
-Starting with signed releases (`v1.2.3-rc.1` and later), official releases carry Authenticode digital signatures (`Open Source Developer Hai Lin`) with RFC 3161 timestamps across host-side binaries and the standalone installer (`Sandvisor-Setup-<version>-win-x64.exe`), alongside a matching `SHA256SUMS.txt` file; releases that include the Windows 11 sparse-package shell extension also sign `Sandvisor.ShellExt.dll` and `Sandvisor.ShellExt.msix`. Verify both the digital signature and the SHA-256 checksum before running a downloaded installer.
+Starting with signed releases (`v1.2.3-rc.1` and later), official releases carry Authenticode digital signatures (`Open Source Developer Hai Lin`) with RFC 3161 timestamps across every shipped PE payload binary (`Sandvisor.App.exe`, `Sandvisor.Service.exe`, `sandvisor-cli.exe`, `Sandvisor.ShellExt.dll`, `e_sqlite3.dll`, `Sandvisor.GuestAgent.exe`, and `hev-socks5-tunnel.exe`) and the standalone installer (`Sandvisor-Setup-<version>-win-x64.exe`), alongside a matching `SHA256SUMS.txt` file; releases that include the Windows 11 sparse-package shell extension also sign `Sandvisor.ShellExt.msix`. Third-party vendor binaries (`wintun.dll`, `winfsp-*.msi`) retain their original vendor signatures. Before injecting `Sandvisor.GuestAgent.exe` or `hev-socks5-tunnel.exe` into an isolated guest VM, the host verifies their Authenticode signature and strips the Authenticode certificate table in memory so host signer metadata is not exposed inside untrusted sandboxes. Verify both the digital signature and the SHA-256 checksum before running a downloaded installer.

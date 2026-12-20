@@ -24,8 +24,39 @@ internal static class SetupDiagnosticLog
     private static readonly string s_dataRoot = SandvisorConstants.DefaultDataRoot;
     private static readonly string s_logsDirectory = Path.Combine(s_dataRoot, LogsDirectoryName);
     private static readonly string s_activeLogPath = Path.Combine(s_logsDirectory, $"{FilePrefix}.log");
+    private static int s_writesSuppressed;
 
     public static string LogFilePath => s_activeLogPath;
+
+    public static bool IsWritesSuppressed => Volatile.Read(ref s_writesSuppressed) != 0;
+
+    /// <summary>
+    /// Permanently latches log suppression for the rest of this process after waiting for any in-flight write,
+    /// preventing post-uninstall writes from recreating <c>C:\ProgramData\Sandvisor\logs\setup.log</c>.
+    /// </summary>
+    public static void SuppressWrites()
+    {
+        lock (s_writeLock)
+        {
+            Volatile.Write(ref s_writesSuppressed, 1);
+        }
+    }
+
+    internal static void ResetSuppressionForTesting()
+    {
+        lock (s_writeLock)
+        {
+            Volatile.Write(ref s_writesSuppressed, 0);
+        }
+    }
+
+    internal static void WriteForTesting(string testDataRoot, string message)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(testDataRoot);
+        string logsDirectory = Path.Combine(testDataRoot, LogsDirectoryName);
+        string activeLogPath = Path.Combine(logsDirectory, $"{FilePrefix}.log");
+        WriteToPaths(testDataRoot, logsDirectory, activeLogPath, "INF", message, exception: null, enforceAdminOwner: false);
+    }
 
     public static void Info(string message)
     {
@@ -44,6 +75,30 @@ internal static class SetupDiagnosticLog
 
     private static void Write(string levelTag, string message, Exception? exception)
     {
+        WriteToPaths(
+            s_dataRoot,
+            s_logsDirectory,
+            s_activeLogPath,
+            levelTag,
+            message,
+            exception,
+            enforceAdminOwner: true);
+    }
+
+    private static void WriteToPaths(
+        string dataRoot,
+        string logsDirectory,
+        string activeLogPath,
+        string levelTag,
+        string message,
+        Exception? exception,
+        bool enforceAdminOwner)
+    {
+        if (Volatile.Read(ref s_writesSuppressed) != 0)
+        {
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(message) && exception is null)
         {
             return;
@@ -54,39 +109,45 @@ internal static class SetupDiagnosticLog
 
         lock (s_writeLock)
         {
+            if (Volatile.Read(ref s_writesSuppressed) != 0)
+            {
+                return;
+            }
+
             try
             {
-                if (!IsLogPathSafeLocked())
+                if (!IsLogPathSafeLocked(dataRoot, logsDirectory, activeLogPath, enforceAdminOwner))
                 {
                     return;
                 }
 
-                if (!Directory.Exists(s_dataRoot)
+                if (!Directory.Exists(dataRoot)
+                    && enforceAdminOwner
                     && PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
                 {
                     _ = DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
-                        s_dataRoot,
+                        dataRoot,
                         quarantineUntrustedExisting: false,
                         takeOwnershipIfExistingRealDirectory: false);
                 }
 
-                Directory.CreateDirectory(s_logsDirectory);
+                Directory.CreateDirectory(logsDirectory);
 
-                if (DirectoryAclHelper.IsDirectoryReparsePoint(s_logsDirectory)
-                    || IsFileReparsePoint(s_activeLogPath))
+                if (DirectoryAclHelper.IsDirectoryReparsePoint(logsDirectory)
+                    || IsFileReparsePoint(activeLogPath))
                 {
                     return;
                 }
 
-                RotateIfNeededLocked(entryBytes.Length);
+                RotateIfNeededLocked(logsDirectory, activeLogPath, entryBytes.Length);
 
-                if (IsFileReparsePoint(s_activeLogPath))
+                if (IsFileReparsePoint(activeLogPath))
                 {
                     return;
                 }
 
                 using var stream = new FileStream(
-                    s_activeLogPath,
+                    activeLogPath,
                     FileMode.Append,
                     FileAccess.Write,
                     FileShare.ReadWrite | FileShare.Delete,
@@ -102,18 +163,23 @@ internal static class SetupDiagnosticLog
         }
     }
 
-    private static bool IsLogPathSafeLocked()
+    private static bool IsLogPathSafeLocked(
+        string dataRoot,
+        string logsDirectory,
+        string activeLogPath,
+        bool enforceAdminOwner)
     {
-        if (DirectoryAclHelper.IsDirectoryReparsePoint(s_dataRoot)
-            || DirectoryAclHelper.IsDirectoryReparsePoint(s_logsDirectory)
-            || IsFileReparsePoint(s_activeLogPath))
+        if (DirectoryAclHelper.IsDirectoryReparsePoint(dataRoot)
+            || DirectoryAclHelper.IsDirectoryReparsePoint(logsDirectory)
+            || IsFileReparsePoint(activeLogPath))
         {
             return false;
         }
 
-        if (Directory.Exists(s_dataRoot)
+        if (enforceAdminOwner
+            && Directory.Exists(dataRoot)
             && PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
-            && !DirectoryAclHelper.IsOwnedByAdminOrSystem(s_dataRoot))
+            && !DirectoryAclHelper.IsOwnedByAdminOrSystem(dataRoot))
         {
             return false;
         }
@@ -138,9 +204,9 @@ internal static class SetupDiagnosticLog
         }
     }
 
-    private static void RotateIfNeededLocked(int incomingBytes)
+    private static void RotateIfNeededLocked(string logsDirectory, string activeLogPath, int incomingBytes)
     {
-        if (!File.Exists(s_activeLogPath))
+        if (!File.Exists(activeLogPath))
         {
             return;
         }
@@ -148,7 +214,7 @@ internal static class SetupDiagnosticLog
         long currentLength;
         try
         {
-            currentLength = new FileInfo(s_activeLogPath).Length;
+            currentLength = new FileInfo(activeLogPath).Length;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -161,18 +227,18 @@ internal static class SetupDiagnosticLog
         }
 
         string stamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture);
-        string archivePath = Path.Combine(s_logsDirectory, $"{FilePrefix}-{stamp}.log");
+        string archivePath = Path.Combine(logsDirectory, $"{FilePrefix}-{stamp}.log");
 
         try
         {
-            File.Move(s_activeLogPath, archivePath, overwrite: true);
+            File.Move(activeLogPath, archivePath, overwrite: true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             try
             {
                 using var truncate = new FileStream(
-                    s_activeLogPath,
+                    activeLogPath,
                     FileMode.Truncate,
                     FileAccess.Write,
                     FileShare.ReadWrite | FileShare.Delete);
@@ -182,14 +248,14 @@ internal static class SetupDiagnosticLog
             }
         }
 
-        PruneArchivedFilesLocked();
+        PruneArchivedFilesLocked(logsDirectory);
     }
 
-    private static void PruneArchivedFilesLocked()
+    private static void PruneArchivedFilesLocked(string logsDirectory)
     {
         try
         {
-            string[] files = Directory.GetFiles(s_logsDirectory, $"{FilePrefix}*.log", SearchOption.TopDirectoryOnly);
+            string[] files = Directory.GetFiles(logsDirectory, $"{FilePrefix}*.log", SearchOption.TopDirectoryOnly);
             if (files.Length <= MaxRetainedFiles)
             {
                 return;

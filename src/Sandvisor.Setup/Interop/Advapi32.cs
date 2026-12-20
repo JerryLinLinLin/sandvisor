@@ -66,6 +66,7 @@ internal static partial class Advapi32
 
     public const uint TOKEN_ASSIGN_PRIMARY = 0x0001;
     public const uint TOKEN_DUPLICATE = 0x0002;
+    public const uint TOKEN_IMPERSONATE = 0x0004;
     public const uint TOKEN_QUERY = 0x0008;
     public const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
     public const uint TOKEN_ADJUST_DEFAULT = 0x0080;
@@ -79,7 +80,15 @@ internal static partial class Advapi32
 
     public const int SecurityImpersonation = 2;
     public const int TokenPrimary = 1;
+    public const int TokenImpersonation = 2;
     public const uint TokenUser = 1;
+    public const uint TokenElevationType = 18;
+    public const uint TokenLinkedToken = 19;
+    public const uint TokenElevation = 20;
+    public const uint TokenElevationTypeDefault = 1;
+    public const uint TokenElevationTypeFull = 2;
+    public const uint TokenElevationTypeLimited = 3;
+    public const uint LUA_TOKEN = 0x00000004;
 
     public const string SE_INCREASE_QUOTA_NAME = "SeIncreaseQuotaPrivilege";
     public const string SE_DEBUG_NAME = "SeDebugPrivilege";
@@ -345,6 +354,19 @@ internal static partial class Advapi32
         int impersonationLevel,
         int tokenType,
         out nint phNewToken);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    public static partial int CreateRestrictedToken(
+        nint existingTokenHandle,
+        uint flags,
+        uint disableSidCount,
+        nint sidsToDisable,
+        uint deletePrivilegeCount,
+        nint privilegesToDelete,
+        uint restrictedSidCount,
+        nint sidsToRestrict,
+        out nint newTokenHandle);
 
     [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

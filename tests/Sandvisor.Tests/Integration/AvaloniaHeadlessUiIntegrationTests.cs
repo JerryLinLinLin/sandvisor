@@ -27,12 +27,14 @@ using Sandvisor.App.Tray;
 using Sandvisor.App.ViewModels;
 using Sandvisor.App.Views;
 using Sandvisor.Service.Ipc;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 using Sandvisor.GuestAgent.Services;
+using Sandvisor.Tests.Helpers;
 using Sandvisor.UI.Controls;
 using Xunit;
 
@@ -103,6 +105,20 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         public bool HasAdminAccess { get; set; }
 
         public bool HasOtherUsersResources { get; set; }
+
+        public bool IsHostEnvironmentReady { get; set; } = true;
+
+        public bool IsHostOsSupported { get; set; } = true;
+
+        public bool IsHostRebootPending { get; set; }
+
+        public bool IsHostRemediationInProgress { get; set; }
+
+        public HostPrerequisiteReport? HostPrerequisites { get; set; }
+
+        public HostRemediationProgress? HostRemediationProgress { get; set; }
+
+        public Queue<HostRemediationProgress> HostRemediationSequence { get; } = new();
 
         public bool ApproveAdminElevation { get; set; } = true;
 
@@ -290,6 +306,28 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
                 IpcCommands.UpdateSettings when request.Settings is not null => HandleUpdateSettings(request),
 
+                IpcCommands.GetHostPrerequisites => new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    IsHostEnvironmentReady: IsHostEnvironmentReady,
+                    IsHostOsSupported: IsHostOsSupported,
+                    IsHostRebootPending: IsHostRebootPending,
+                    IsHostRemediationInProgress: IsHostRemediationInProgress,
+                    HostPrerequisites: HostPrerequisites,
+                    HostRemediationProgress: HostRemediationProgress),
+
+                IpcCommands.RemediateHostPrerequisites => HandleRemediateHostPrerequisites(request),
+
+                IpcCommands.GetHostRemediationProgress => HandleGetHostRemediationProgress(request),
+
+                IpcCommands.RequestSystemRestart => new IpcResponse(
+                    request.RequestId,
+                    Success: IsHostRebootPending,
+                    ErrorMessage: IsHostRebootPending ? null : "No pending restart.",
+                    IsHostEnvironmentReady: IsHostEnvironmentReady,
+                    IsHostOsSupported: IsHostOsSupported,
+                    IsHostRebootPending: IsHostRebootPending),
+
                 IpcCommands.RevokeAdminSession => HandleRevokeAdminSession(request),
 
                 IpcCommands.CancelLaunchOperation => HandleCancelLaunchOperation(request),
@@ -346,10 +384,82 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             return new IpcResponse(request.RequestId, Success: true, State: _state, RunningSandboxes: [.. _running]);
         }
 
+        private IpcResponse HandleRemediateHostPrerequisites(IpcRequest request)
+        {
+            IsHostRemediationInProgress = true;
+            HostRemediationProgress initial = HostRemediationSequence.Count > 0
+                ? HostRemediationSequence.Dequeue()
+                : HostRemediationProgress ?? new HostRemediationProgress(
+                    OperationId: "env-op-1",
+                    IsRunning: true,
+                    IsCompleted: false,
+                    Succeeded: false,
+                    RequiresReboot: false,
+                    RecoveredWithoutReboot: false,
+                    PercentComplete: 25,
+                    Stage: SandvisorLocalizer.Get("RemediationStep.EnablingVmp"),
+                    StageKey: "RemediationStep.EnablingVmp",
+                    CompletedSteps:
+                    [
+                        new BuildStepProgress("RemediationStep.AdminAuthorized", SandvisorLocalizer.Get("RemediationStep.AdminAuthorized")),
+                    ]);
+            HostRemediationProgress = initial;
+            if (initial.IsCompleted)
+            {
+                IsHostRemediationInProgress = false;
+                IsHostRebootPending = initial.RequiresReboot;
+                if (initial.UpdatedReport is not null)
+                {
+                    HostPrerequisites = initial.UpdatedReport;
+                    IsHostEnvironmentReady = initial.UpdatedReport.IsRuntimeReady;
+                }
+            }
+
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                IsHostEnvironmentReady: IsHostEnvironmentReady,
+                IsHostOsSupported: IsHostOsSupported,
+                IsHostRebootPending: IsHostRebootPending,
+                IsHostRemediationInProgress: IsHostRemediationInProgress,
+                HostPrerequisites: HostPrerequisites,
+                HostRemediationProgress: initial);
+        }
+
+        private IpcResponse HandleGetHostRemediationProgress(IpcRequest request)
+        {
+            if (HostRemediationSequence.Count > 0)
+            {
+                HostRemediationProgress = HostRemediationSequence.Dequeue();
+            }
+
+            if (HostRemediationProgress is { IsCompleted: true } done)
+            {
+                IsHostRemediationInProgress = false;
+                IsHostRebootPending = done.RequiresReboot;
+                if (done.UpdatedReport is not null)
+                {
+                    HostPrerequisites = done.UpdatedReport;
+                    IsHostEnvironmentReady = done.UpdatedReport.IsRuntimeReady;
+                }
+            }
+
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                IsHostEnvironmentReady: IsHostEnvironmentReady,
+                IsHostOsSupported: IsHostOsSupported,
+                IsHostRebootPending: IsHostRebootPending,
+                IsHostRemediationInProgress: IsHostRemediationInProgress,
+                HostPrerequisites: HostPrerequisites,
+                HostRemediationProgress: HostRemediationProgress);
+        }
+
         private IpcResponse HandleGetStatus(IpcRequest request)
         {
             bool hasCompatibleBaseImage = GuestEnvironmentCompatibility.HasAnyCompatibleBaseImage(_state);
-            bool standbyEligible = hasCompatibleBaseImage
+            bool standbyEligible = IsHostEnvironmentReady
+                && hasCompatibleBaseImage
                 && !GuestEnvironmentCompatibility.HasOutdatedTemplatesWithoutCompatible(_state);
             return new IpcResponse(
                 request.RequestId,
@@ -367,7 +477,13 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 ActiveLaunchPhase: ActiveLaunchPhase,
                 HasAdminAccess: HasAdminAccess,
                 HasOtherUsersResources: HasOtherUsersResources,
-                ActiveCopyOperations: ActiveCopyOperations);
+                ActiveCopyOperations: ActiveCopyOperations,
+                IsHostEnvironmentReady: IsHostEnvironmentReady,
+                IsHostOsSupported: IsHostOsSupported,
+                IsHostRebootPending: IsHostRebootPending,
+                IsHostRemediationInProgress: IsHostRemediationInProgress,
+                HostPrerequisites: HostPrerequisites,
+                HostRemediationProgress: HostRemediationProgress);
         }
 
         private IpcResponse HandleSaveSandbox(IpcRequest request)
@@ -13006,15 +13122,65 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Contains(WindowTransparencyLevel.Mica, window.TransparencyLevelHint);
             Assert.True(backend.CurrentState.Settings.EnableSidebarMica);
 
-            // 7. Unified non-bold SegBtn + 29px SelectField/Field + 32x18 FlatToggle across Home and Settings.
+            // 7. Unified Soft Recessed SegTrack/SegBtn + 29px SelectField/Field + 32x18 FlatToggle across Home and Settings.
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
             viewModel.NavigateHomeCommand.Execute(null);
             PumpUi(window);
             HomeView homeView = FindSingleDescendant<HomeView>(window);
-            Button activeSegBtn = homeView
+            Border segTrack = homeView
+                .GetVisualDescendants()
+                .OfType<Border>()
+                .First(static b => b.IsEffectivelyVisible && b.Classes.Contains("SegTrack"));
+            Assert.Equal(new CornerRadius(7), segTrack.CornerRadius);
+            Assert.Equal(new Thickness(1), segTrack.BorderThickness);
+            Assert.Equal(new Thickness(2), segTrack.Padding);
+            SolidColorBrush lightTrackBg = Assert.IsType<SolidColorBrush>(segTrack.Background);
+            SolidColorBrush lightTrackBorder = Assert.IsType<SolidColorBrush>(segTrack.BorderBrush);
+            Assert.Equal(Color.Parse("#EBEEF3"), lightTrackBg.Color);
+            Assert.Equal(lightTrackBg.Color, lightTrackBorder.Color);
+
+            List<Button> lifecycleSegButtons = homeView
+                .GetVisualDescendants()
+                .OfType<Border>()
+                .Where(static b => b.IsEffectivelyVisible && b.Classes.Contains("SegTrack"))
+                .Skip(1)
+                .First()
                 .GetVisualDescendants()
                 .OfType<Button>()
-                .First(static b => b.Classes.Contains("SegBtn") && b.Classes.Contains("Active"));
+                .Where(static b => b.Classes.Contains("SegBtn"))
+                .ToList();
+            Assert.Equal(2, lifecycleSegButtons.Count);
+            Button activeSegBtn = Assert.Single(lifecycleSegButtons, static b => b.Classes.Contains("Active"));
+            Button inactiveSegBtn = Assert.Single(lifecycleSegButtons, static b => !b.Classes.Contains("Active"));
+            Assert.Equal(FontWeight.Medium, activeSegBtn.FontWeight);
+            Assert.Equal(FontWeight.Normal, inactiveSegBtn.FontWeight);
+            Assert.Equal(new Thickness(0), activeSegBtn.BorderThickness);
+            Assert.Equal(Color.Parse("#FFFFFF"), Assert.IsType<SolidColorBrush>(activeSegBtn.Background).Color);
+            Assert.Equal(Color.Parse("#111827"), Assert.IsType<SolidColorBrush>(activeSegBtn.Foreground).Color);
+            Border activeSegBorder = activeSegBtn.GetVisualDescendants().OfType<Border>().First(static b => b.Name == "PART_Border");
+            Border inactiveSegBorder = inactiveSegBtn.GetVisualDescendants().OfType<Border>().First(static b => b.Name == "PART_Border");
+            Assert.NotEqual(default, activeSegBorder.BoxShadow);
+            Assert.Equal(default, inactiveSegBorder.BoxShadow);
+
+            // Toggling active segment cleanly moves elevated thumb styling and shadow without stale state.
+            viewModel.SetLifecyclePersistentCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(default, activeSegBorder.BoxShadow);
+            Assert.NotEqual(default, inactiveSegBorder.BoxShadow);
             Assert.Equal(FontWeight.Normal, activeSegBtn.FontWeight);
+            Assert.Equal(FontWeight.Medium, inactiveSegBtn.FontWeight);
+            viewModel.SetLifecycleEphemeralCommand.Execute(null);
+            PumpUi(window);
+
+            // Dark theme updates Soft Recessed well and lifted graphite thumb tokens reactively.
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            Assert.Equal(Color.Parse("#121316"), Assert.IsType<SolidColorBrush>(segTrack.Background).Color);
+            Assert.Equal(Color.Parse("#26282F"), Assert.IsType<SolidColorBrush>(segTrack.BorderBrush).Color);
+            Assert.Equal(Color.Parse("#2C2F37"), Assert.IsType<SolidColorBrush>(activeSegBtn.Background).Color);
+            Assert.Equal(Color.Parse("#F3F4F6"), Assert.IsType<SolidColorBrush>(activeSegBtn.Foreground).Color);
+            Assert.NotEqual(default, activeSegBorder.BoxShadow);
+
             ComboBox homeClipboardCombo = Assert.IsType<ComboBox>(homeView.FindControl<ComboBox>("HomeClipboardComboBox"));
             Assert.Equal(29.0, homeClipboardCombo.Height);
             ToggleButton homeGpuToggle = Assert.IsType<ToggleButton>(homeView.FindControl<ToggleButton>("HomeGpuToggle"));
@@ -13181,7 +13347,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(searchHeader.IsEffectivelyVisible);
             Assert.False(emptyState.IsEffectivelyVisible);
             Assert.False(viewModel.Settings.HasSearchQuery);
-            Assert.Equal(30, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(31, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -13193,12 +13359,15 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 PumpUi(window);
             }
 
-            Point? headerBeforeScroll = searchHeader.TranslatePoint(new Point(0, 0), window);
+            // Measure relative to settingsView (not window) so MainWindow's 150ms page-entrance TranslateTransform.Y
+            // animation on settingsView cannot race with scroll-pinning verification when screenshot capture is off.
+            Point? headerBeforeScroll = searchHeader.TranslatePoint(new Point(0, 0), settingsView);
             settingsScroll.Offset = new Vector(0, 1400);
             PumpUi(window);
-            Point? headerAfterScroll = searchHeader.TranslatePoint(new Point(0, 0), window);
+            Point? headerAfterScroll = searchHeader.TranslatePoint(new Point(0, 0), settingsView);
             Assert.NotNull(headerBeforeScroll);
             Assert.NotNull(headerAfterScroll);
+            Assert.True(settingsScroll.Offset.Y > 0.0, "Settings ScrollViewer should scroll before verifying header pinning.");
             Assert.Equal(headerBeforeScroll.Value.Y, headerAfterScroll.Value.Y, precision: 1);
 
             // 3. About section shows GitHub author credit and ExternalLink repository button opening the exact repo URL.
@@ -13274,7 +13443,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(viewModel.Settings.Search.ShowSectionAbout);
             Assert.True(viewModel.Settings.Search.IsAboutFirstVisible);
 
-            // Non-matching query displays empty state and ClearSearch restores all 30 rows.
+            // Non-matching query displays empty state and ClearSearch restores all 31 rows.
             viewModel.Settings.SearchQuery = "nonexistent-setting-xyz";
             PumpUi(window);
             Assert.True(viewModel.Settings.Search.HasNoMatches);
@@ -13284,7 +13453,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
             Assert.False(viewModel.Settings.HasSearchQuery);
             Assert.False(emptyState.IsEffectivelyVisible);
-            Assert.Equal(30, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(31, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
 
             // Ctrl+F focuses the search input cleanly.
@@ -14285,6 +14454,1020 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 {
                 }
             }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task OnboardingStep0FlowDegradedHomeUnsupportedOsAndAmberSetupRenderAndBehaveCorrectly()
+    {
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+
+        HostPrerequisiteReport win11HomeUnready = HostPrerequisiteEvaluator.Evaluate(
+            probe: FakeHostPrerequisiteProbe.CreateWin11HomeNoVmp());
+        HostPrerequisiteReport biosDisabledReport = HostPrerequisiteEvaluator.Evaluate(
+            probe: FakeHostPrerequisiteProbe.CreateBiosDisabled());
+        HostPrerequisiteReport readyReport = HostPrerequisiteEvaluator.Evaluate(
+            probe: FakeHostPrerequisiteProbe.CreateReady());
+
+        FakeHostPrerequisiteProbe rebootPendingProbe = FakeHostPrerequisiteProbe.CreateWin11HomeNoVmp();
+        rebootPendingProbe.VirtualMachinePlatformEnablePending = true;
+        HostPrerequisiteReport rebootPendingReport = HostPrerequisiteEvaluator.Evaluate(probe: rebootPendingProbe);
+
+        // 1. Fresh install on Windows 11 Home without VMP -> enters 4-step Onboarding at Step 0 (Auto-Fix).
+        var freshEmptyState = new SandvisorStateDocument(
+            SchemaVersion: 1,
+            Settings: new SandvisorGlobalSettings(
+                DataRootPath: @"C:\ProgramData\Sandvisor",
+                UiLanguage: "zh-CN",
+                UiTheme: "light",
+                OnboardingCompleted: false),
+            BaseImages: [],
+            Templates: [],
+            Sandboxes: []);
+
+        var backend = new RecordingBackendClient(freshEmptyState)
+        {
+            IsHostEnvironmentReady = false,
+            IsHostOsSupported = true,
+            IsHostRebootPending = false,
+            HostPrerequisites = win11HomeUnready,
+        };
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail);
+        viewModel.Onboarding.EnvRemediationPollInterval = TimeSpan.FromMilliseconds(20);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.True(viewModel.IsOnboardingActive);
+            Assert.True(viewModel.Onboarding.ShowEnvironmentStep);
+            Assert.True(viewModel.Onboarding.ShowStepper);
+            Assert.Equal(OnboardingStep.EnvironmentSetup, viewModel.Onboarding.CurrentStep);
+            Assert.Equal(EnvSetupSubState.AutoFix, viewModel.Onboarding.EnvSubState);
+            Assert.True(viewModel.Onboarding.IsEnvOsPassed);
+            Assert.True(viewModel.Onboarding.IsEnvVirtPassed);
+            Assert.True(viewModel.Onboarding.IsEnvVmpWarn);
+            Assert.Equal("家庭版 26100", viewModel.Onboarding.EnvOsValueText);
+            Assert.True(viewModel.Onboarding.ShowSkipButton);
+
+            CaptureIfRequested(window, captureDir, "pr1-onboarding-step0-autofix-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "pr1-onboarding-step0-autofix-dark.png");
+
+            // Compact width + English check.
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.Width = 820;
+            window.Height = 560;
+            PumpUi(window);
+            Assert.Equal("Home 26100", viewModel.Onboarding.EnvOsValueText);
+            CaptureIfRequested(window, captureDir, "pr1-onboarding-step0-autofix-compact-en-light.png", minWidth: 800, minHeight: 540);
+
+            // Restore 1160x700 zh-CN for remaining captures.
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            window.Width = 1160;
+            window.Height = 700;
+            PumpUi(window);
+
+            // 2. Enabling progressive checklist (ONLY completed + active items, zero future bullets, skip hidden).
+            var enablingInProgress = new HostRemediationProgress(
+                OperationId: "env-op-ui-1",
+                IsRunning: true,
+                IsCompleted: false,
+                Succeeded: false,
+                RequiresReboot: false,
+                RecoveredWithoutReboot: false,
+                PercentComplete: 42,
+                Stage: SandvisorLocalizer.Format("RemediationStep.EnablingVmpPercent", "42"),
+                StageKey: "RemediationStep.EnablingVmpPercent",
+                StageArgs: ["42"],
+                CompletedSteps:
+                [
+                    new BuildStepProgress("RemediationStep.AdminAuthorized", SandvisorLocalizer.Get("RemediationStep.AdminAuthorized")),
+                ]);
+
+            viewModel.Onboarding.EnvSubState = EnvSetupSubState.Enabling;
+            viewModel.Onboarding.IsRemediatingEnvironment = true;
+            viewModel.Onboarding.ApplyEnvRemediationProgress(enablingInProgress);
+            PumpUi(window);
+
+            Assert.False(viewModel.Onboarding.ShowSkipButton);
+            Assert.Equal(2, viewModel.Onboarding.EnvRemediationSteps.Count);
+            Assert.True(viewModel.Onboarding.EnvRemediationSteps[0].IsCompleted);
+            Assert.True(viewModel.Onboarding.EnvRemediationSteps[1].IsActive);
+            CaptureIfRequested(window, captureDir, "pr1-onboarding-step0-enabling-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "pr1-onboarding-step0-enabling-dark.png");
+
+            // 3. Reboot Required centered hero + secondary confirmation modal before RequestSystemRestart.
+            backend.IsHostRebootPending = true;
+            backend.HostPrerequisites = rebootPendingReport;
+            viewModel.Onboarding.IsRemediatingEnvironment = false;
+            viewModel.Onboarding.EnvSubState = EnvSetupSubState.RebootRequired;
+            PumpUi(window);
+
+            Assert.False(viewModel.Onboarding.ShowSkipButton);
+            CaptureIfRequested(window, captureDir, "pr1-onboarding-step0-reboot-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "pr1-onboarding-step0-reboot-light.png");
+
+            // Clicking Restart now opens secondary confirmation dialog (does NOT send RequestSystemRestart yet).
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            viewModel.Onboarding.RequestRestartCommand.Execute(null);
+            PumpUi(window);
+            Assert.NotNull(viewModel.ActiveDialog);
+            Assert.DoesNotContain(backend.SentRequests, r => r.Command == IpcCommands.RequestSystemRestart);
+            CaptureIfRequested(window, captureDir, "pr1-onboarding-step0-reboot-confirm-dark.png");
+
+            // Confirming secondary modal sends RequestSystemRestart.
+            await viewModel.ActiveDialog.ExecutePrimaryCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.RequestSystemRestart);
+            Assert.Null(viewModel.ActiveDialog);
+
+            // 4. Manual BIOS guide (3 crisp numbered steps + Re-check + bottom-right Skip).
+            viewModel.Notifications.Clear();
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            backend.IsHostRebootPending = false;
+            backend.HostPrerequisites = biosDisabledReport;
+            viewModel.Onboarding.SyncHostEnvironment(biosDisabledReport, null, isRemediationInProgress: false);
+            PumpUi(window);
+
+            Assert.Equal(EnvSetupSubState.ManualBios, viewModel.Onboarding.EnvSubState);
+            Assert.True(viewModel.Onboarding.ShowSkipButton);
+            CaptureIfRequested(window, captureDir, "pr1-onboarding-step0-bios-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "pr1-onboarding-step0-bios-dark.png");
+
+            // 5. Clicking Skip on Step 0 dismisses for session ONLY — NEVER persists OnboardingCompleted = true!
+            backend.SentRequests.Clear();
+            await viewModel.Onboarding.SkipOnboardingCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(viewModel.IsOnboardingActive);
+            Assert.DoesNotContain(backend.SentRequests, r => r.Command == IpcCommands.UpdateSettings);
+            Assert.False(backend.CurrentState.Settings.OnboardingCompleted);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+
+        // 6. HomeView Degraded State (reuses HomeOutdatedComposerOverlay + TopBarStatusWarnButton, blocks sandbox row Play)
+        //    and Environment-Only re-entry mode (hides stepper, returns straight to Home on hot recovery).
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+        SandvisorStateDocument seededState = CreateSeedState("zh-CN");
+        var degradedBackend = new RecordingBackendClient(seededState, [])
+        {
+            IsHostEnvironmentReady = false,
+            IsHostOsSupported = true,
+            IsHostRebootPending = false,
+            HostPrerequisites = win11HomeUnready,
+        };
+        using var degradedRail = new RecordingRailSessionController();
+        var degradedVm = new MainViewModel(degradedBackend, degradedRail);
+        var degradedWindow = new MainWindow(degradedVm, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            degradedWindow.Show();
+            await degradedVm.RefreshStateAsync();
+            PumpUi(degradedWindow);
+
+            // Already-onboarded user lands on HomeView with degraded overlay and amber topbar pill.
+            Assert.False(degradedVm.IsOnboardingActive);
+            Assert.True(degradedVm.IsHostEnvironmentDegraded);
+            Assert.True(degradedVm.ShowHomeOutdatedComposerOverlay);
+            Assert.True(degradedVm.ShowHomeOverlayOutdatedIcon);
+            Assert.True(degradedVm.IsTopBarStatusWarnPill);
+            Assert.Equal(Loc.Instance.HomeEnvNotReadyTitle, degradedVm.HomeOutdatedOverlayTitle);
+            Assert.Equal(Loc.Instance.StandbyEnvNotReady, degradedVm.StandbyStatusText);
+            Assert.NotEmpty(degradedVm.HomeSandboxes);
+            Assert.All(degradedVm.HomeSandboxes, row => Assert.False(row.CanLaunch));
+            Assert.False(degradedVm.Sandboxes.CanLaunchSelected);
+
+            CaptureIfRequested(degradedWindow, captureDir, "pr1-home-degraded-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(degradedWindow);
+            CaptureIfRequested(degradedWindow, captureDir, "pr1-home-degraded-dark.png");
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            degradedWindow.Width = 820;
+            degradedWindow.Height = 560;
+            PumpUi(degradedWindow);
+            CaptureIfRequested(degradedWindow, captureDir, "pr1-home-degraded-compact-en-light.png", minWidth: 800, minHeight: 540);
+
+            // Clicking Home overlay primary action enters Environment-Only mode (stepper hidden).
+            degradedVm.NavigateFromHomeOutdatedOverlayCommand.Execute(null);
+            PumpUi(degradedWindow);
+            Assert.True(degradedVm.IsOnboardingActive);
+            Assert.True(degradedVm.Onboarding.IsEnvironmentOnlyMode);
+            Assert.False(degradedVm.Onboarding.ShowStepper);
+            Assert.Equal(OnboardingStep.EnvironmentSetup, degradedVm.Onboarding.CurrentStep);
+
+            // Hot recovery on re-check returns straight to Home (not ISO import!).
+            degradedBackend.IsHostEnvironmentReady = true;
+            degradedBackend.HostPrerequisites = readyReport;
+            await degradedVm.Onboarding.RecheckEnvironmentCommand.ExecuteAsync(null);
+            PumpUi(degradedWindow);
+            Assert.False(degradedVm.IsOnboardingActive);
+            Assert.Equal(NavigationSection.Home, degradedVm.CurrentSection);
+            Assert.False(degradedVm.ShowHomeOutdatedComposerOverlay);
+        }
+        finally
+        {
+            degradedWindow.AllowExit = true;
+            degradedWindow.Close();
+        }
+
+        // 7. UnsupportedOsWindow for Windows 10 Build 19045 (Light & Dark).
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+        HostPrerequisiteItem win10Check = HostPrerequisiteEvaluator.CheckWindowsVersion(FakeHostPrerequisiteProbe.CreateWin10(19045));
+        var unsupportedWindow = new UnsupportedOsWindow(win10Check);
+        try
+        {
+            unsupportedWindow.Show();
+            PumpUi(unsupportedWindow);
+            Assert.Contains("19045", unsupportedWindow.ViewModel.CurrentSystemDisplay, StringComparison.Ordinal);
+            CaptureIfRequested(unsupportedWindow, captureDir, "pr1-win10-unsupported-light.png", minWidth: 500, minHeight: 380);
+
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            unsupportedWindow.ViewModel.IsDarkTheme = true;
+            PumpUi(unsupportedWindow);
+            CaptureIfRequested(unsupportedWindow, captureDir, "pr1-win10-unsupported-dark.png", minWidth: 500, minHeight: 380);
+        }
+        finally
+        {
+            unsupportedWindow.Close();
+        }
+
+        // 8. Sandvisor.Setup non-blocking amber Ready screen (Win11 Home without VMP).
+        Assembly setupAssembly = SetupAndCliSecurityIntegrationTests.LoadSetupAssembly();
+        Type optionsType = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
+        Type setupVmType = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupViewModel", throwOnError: true)!;
+        Type setupWindowType = setupAssembly.GetType("Sandvisor.Setup.MainWindow", throwOnError: true)!;
+
+        string[] setupArgs = ["--lang", "zh-CN", "--theme", "light"];
+        object setupOptions = optionsType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!
+            .Invoke(null, [setupArgs])!;
+        object setupVm = Activator.CreateInstance(
+            setupVmType,
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+            binder: null,
+            args: [setupOptions, FakeHostPrerequisiteProbe.CreateWin11HomeNoVmp()],
+            culture: null)!;
+        Window setupWindow = (Window)Activator.CreateInstance(
+            setupWindowType,
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+            binder: null,
+            args: [setupVm],
+            culture: null)!;
+        setupWindow.Styles.Add(new global::Avalonia.Markup.Xaml.Styling.StyleInclude(new Uri("avares://Sandvisor.Setup/App.axaml"))
+        {
+            Source = new Uri("avares://Sandvisor.Setup/Styles/SetupTheme.axaml"),
+        });
+
+        setupWindow.Show();
+        try
+        {
+            Assert.True((bool)setupVmType.GetProperty("CanInstall")!.GetValue(setupVm)!);
+            Assert.True((bool)setupVmType.GetProperty("IsPrerequisiteWarning")!.GetValue(setupVm)!);
+            Assert.False((bool)setupVmType.GetProperty("IsPrerequisiteBlocked")!.GetValue(setupVm)!);
+
+            // Windows 10 is still blocked cleanly in interactive Setup GUI.
+            object win10SetupVm = Activator.CreateInstance(
+                setupVmType,
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+                binder: null,
+                args: [setupOptions, FakeHostPrerequisiteProbe.CreateWin10()],
+                culture: null)!;
+            Assert.False((bool)setupVmType.GetProperty("CanInstall")!.GetValue(win10SetupVm)!);
+            Assert.True((bool)setupVmType.GetProperty("IsPrerequisiteBlocked")!.GetValue(win10SetupVm)!);
+
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            setupWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Light;
+            PumpUi(setupWindow);
+            CaptureIfRequested(setupWindow, captureDir, "pr1-setup-ready-amber-light.png", minWidth: 500, minHeight: 400);
+
+            setupWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Dark;
+            PumpUi(setupWindow);
+            CaptureIfRequested(setupWindow, captureDir, "pr1-setup-ready-amber-dark.png", minWidth: 500, minHeight: 400);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            setupWindow.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task OnboardingEnvRemediationSyncRacesStatusPopoverAndEditionFormattingWorkCleanly()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+
+        // 1. FormatHostOsSummary maps ProWorkstation, CoreCountrySpecific, ProEducation, and IoTEnterprise cleanly.
+        HostPrerequisiteReport EvalWithEdition(string editionId, string productName)
+        {
+            FakeHostPrerequisiteProbe p = FakeHostPrerequisiteProbe.CreateReady();
+            p.EditionId = editionId;
+            p.ProductName = productName;
+            p.OsBuildNumber = 26100;
+            return HostPrerequisiteEvaluator.Evaluate(dataRootPath: null, probe: p);
+        }
+
+        Assert.Equal("Pro for Workstations 26100", OnboardingViewModel.FormatHostOsSummary(EvalWithEdition("ProfessionalWorkstation", "Windows 11 Pro for Workstations")));
+        Assert.Equal("Home 26100", OnboardingViewModel.FormatHostOsSummary(EvalWithEdition("CoreCountrySpecific", "Windows 10 Home China")));
+        Assert.Equal("Pro Education 26100", OnboardingViewModel.FormatHostOsSummary(EvalWithEdition("ProfessionalEducation", "Windows 11 Pro Education")));
+        Assert.Equal("IoT Enterprise 26100", OnboardingViewModel.FormatHostOsSummary(EvalWithEdition("IoTEnterprise", "Windows 11 IoT Enterprise")));
+
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        Assert.Equal("专业工作站版 26100", OnboardingViewModel.FormatHostOsSummary(EvalWithEdition("ProfessionalWorkstation", "Windows 11 Pro for Workstations")));
+        Assert.Equal("家庭版 26100", OnboardingViewModel.FormatHostOsSummary(EvalWithEdition("CoreCountrySpecific", "Windows 10 Home China")));
+        Assert.Equal("专业教育版 26100", OnboardingViewModel.FormatHostOsSummary(EvalWithEdition("ProfessionalEducation", "Windows 11 Pro Education")));
+        Assert.Equal("IoT 企业版 26100", OnboardingViewModel.FormatHostOsSummary(EvalWithEdition("IoTEnterprise", "Windows 11 IoT Enterprise")));
+
+        // 2. SyncHostEnvironment arriving during UAC wait or active 500ms polling must NOT clobber remediation state
+        //    or dismiss Environment-Only before the hot-recovery toast is displayed.
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        HostPrerequisiteReport unreadyReport = HostPrerequisiteEvaluator.Evaluate(
+            dataRootPath: null,
+            probe: FakeHostPrerequisiteProbe.CreateWin11ServicesDisabled());
+        HostPrerequisiteReport readyReport = HostPrerequisiteEvaluator.Evaluate(
+            dataRootPath: null,
+            probe: FakeHostPrerequisiteProbe.CreateReady());
+
+        SandvisorStateDocument seededState = CreateSeedState("en-US");
+        var uacGate = new TaskCompletionSource<IpcResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int pollCount = 0;
+
+        var backend = new RecordingBackendClient(seededState, [])
+        {
+            IsHostEnvironmentReady = false,
+            IsHostOsSupported = true,
+            IsHostRebootPending = false,
+            IsHostRemediationInProgress = false,
+            HostPrerequisites = unreadyReport,
+        };
+        backend.CustomHandler = async (req, _) =>
+        {
+            if (req.Command == IpcCommands.RemediateHostPrerequisites)
+            {
+                return await uacGate.Task;
+            }
+
+            if (req.Command == IpcCommands.GetHostRemediationProgress)
+            {
+                pollCount++;
+                if (pollCount == 1)
+                {
+                    return new IpcResponse(
+                        req.RequestId,
+                        Success: true,
+                        IsHostEnvironmentReady: false,
+                        IsHostOsSupported: true,
+                        IsHostRemediationInProgress: true,
+                        HostPrerequisites: unreadyReport,
+                        HostRemediationProgress: new HostRemediationProgress(
+                            OperationId: "op-new",
+                            IsRunning: true,
+                            IsCompleted: false,
+                            Succeeded: false,
+                            RequiresReboot: false,
+                            RecoveredWithoutReboot: false,
+                            PercentComplete: 55,
+                            Stage: "Configuring services",
+                            StageKey: "RemediationStep.ConfiguringServices"));
+                }
+
+                backend.IsHostEnvironmentReady = true;
+                backend.IsHostRemediationInProgress = false;
+                backend.HostPrerequisites = readyReport;
+                return new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    IsHostEnvironmentReady: true,
+                    IsHostOsSupported: true,
+                    IsHostRemediationInProgress: false,
+                    HostPrerequisites: readyReport,
+                    HostRemediationProgress: new HostRemediationProgress(
+                        OperationId: "op-new",
+                        IsRunning: false,
+                        IsCompleted: true,
+                        Succeeded: true,
+                        RequiresReboot: false,
+                        RecoveredWithoutReboot: true,
+                        PercentComplete: 100,
+                        Stage: "Ready",
+                        StageKey: "RemediationStep.Ready",
+                        UpdatedReport: readyReport));
+            }
+
+            return null;
+        };
+
+        using var rail = new RecordingRailSessionController();
+        var vm = new MainViewModel(backend, rail);
+        var window = new MainWindow(vm, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await vm.RefreshStateAsync();
+            PumpUi(window);
+
+            // Enter Environment-Only mode from degraded Home.
+            vm.NavigateFromHomeOutdatedOverlayCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(vm.IsOnboardingActive);
+            Assert.True(vm.Onboarding.IsEnvironmentOnlyMode);
+
+            // Start remediation (paused on UAC prompt).
+            Task enableTask = vm.Onboarding.EnableEnvironmentCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(vm.Onboarding.IsRemediatingEnvironment);
+
+            // Periodic 4s GetStatus arrives with isRemediationInProgress=false and a stale prior completed op.
+            var staleCompletedOp = new HostRemediationProgress(
+                OperationId: "op-stale-previous",
+                IsRunning: false,
+                IsCompleted: true,
+                Succeeded: false,
+                RequiresReboot: false,
+                RecoveredWithoutReboot: false,
+                PercentComplete: 0,
+                Stage: "Failed",
+                ErrorMessage: "Stale prior error");
+            vm.Onboarding.SyncHostEnvironment(unreadyReport, staleCompletedOp, isRemediationInProgress: false);
+            PumpUi(window);
+
+            // Must NOT clobber UAC wait or inject stale error.
+            Assert.True(vm.Onboarding.IsRemediatingEnvironment);
+            Assert.Equal(string.Empty, vm.Onboarding.EnvRemediationErrorMessage);
+            Assert.True(vm.IsOnboardingActive);
+
+            // Release UAC gate with running op-new; poller runs and completes hot recovery.
+            uacGate.TrySetResult(new IpcResponse(
+                "uac-ok",
+                Success: true,
+                IsHostEnvironmentReady: false,
+                IsHostOsSupported: true,
+                IsHostRemediationInProgress: true,
+                HostPrerequisites: unreadyReport,
+                HostRemediationProgress: new HostRemediationProgress(
+                    OperationId: "op-new",
+                    IsRunning: true,
+                    IsCompleted: false,
+                    Succeeded: false,
+                    RequiresReboot: false,
+                    RecoveredWithoutReboot: false,
+                    PercentComplete: 25,
+                    Stage: "Configuring services",
+                    StageKey: "RemediationStep.ConfiguringServices")));
+
+            // Simulate a 4s GetStatus arriving mid-poll with readyReport & isRemediationInProgress=false.
+            await Task.Delay(150);
+            vm.Onboarding.SyncHostEnvironment(readyReport, null, isRemediationInProgress: false);
+            PumpUi(window);
+            // Still owned by the active 500ms poller until poller handles completion + toast!
+            Assert.True(vm.IsOnboardingActive);
+
+            await enableTask.WaitAsync(TimeSpan.FromSeconds(5));
+            PumpUi(window);
+
+            // After poller completes, toast was shown AND Environment-Only dismissed back to Home.
+            Assert.False(vm.IsOnboardingActive);
+            Assert.Equal(NavigationSection.Home, vm.CurrentSection);
+            Assert.Contains(
+                vm.Notifications,
+                n => string.Equals(n.Title, Loc.Instance.EnvSetupHotRecoveredToastTitle, StringComparison.Ordinal));
+
+            // 3. TopBarStatusPopoverOverlay wires active host remediation progress & View details jump.
+            backend.CustomHandler = null;
+            backend.IsHostEnvironmentReady = false;
+            backend.IsHostRemediationInProgress = true;
+            backend.HostPrerequisites = unreadyReport;
+            backend.HostRemediationProgress = new HostRemediationProgress(
+                OperationId: "op-popover",
+                IsRunning: true,
+                IsCompleted: false,
+                Succeeded: false,
+                RequiresReboot: false,
+                RecoveredWithoutReboot: false,
+                PercentComplete: 42,
+                Stage: "Enabling Virtual Machine Platform (42%)",
+                StageKey: "RemediationStep.EnablingVmpPercent",
+                StageArgs: ["42"]);
+
+            await vm.RefreshStateAsync();
+            PumpUi(window);
+
+            // While not on Step 0 (so _envRemediationPollCts is null) with _activeEnvRemediationOpId == "op-popover",
+            // a stale completed snapshot with a DIFFERENT OperationId must NOT complete or inject an error.
+            vm.Onboarding.CurrentStep = OnboardingStep.SelectIso;
+            vm.Onboarding.SyncHostEnvironment(unreadyReport, backend.HostRemediationProgress, isRemediationInProgress: true);
+            vm.Onboarding.SyncHostEnvironment(
+                unreadyReport,
+                new HostRemediationProgress(
+                    OperationId: "op-older-mismatched",
+                    IsRunning: false,
+                    IsCompleted: true,
+                    Succeeded: false,
+                    RequiresReboot: false,
+                    RecoveredWithoutReboot: false,
+                    PercentComplete: 0,
+                    Stage: "Failed",
+                    ErrorMessage: "Mismatched stale failure"),
+                isRemediationInProgress: false);
+            PumpUi(window);
+            Assert.Equal(string.Empty, vm.Onboarding.EnvRemediationErrorMessage);
+            Assert.True(vm.Onboarding.IsRemediatingEnvironment);
+
+            Assert.True(vm.IsTopBarStatusBusyPill);
+            Assert.True(vm.HasStatusPopoverActiveTask);
+            Assert.Equal(Loc.Instance.StandbyEnvConfiguring, vm.StatusPopoverActiveTaskTitle);
+            Assert.True(vm.HasStatusPopoverActiveProgress);
+            Assert.Equal(42, vm.StatusPopoverActiveProgressPercent);
+            Assert.Equal("42%", vm.StatusPopoverActiveProgressText);
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            vm.Notifications.Clear();
+            vm.IsStatusPopoverOpen = true;
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "pr1-topbar-popover-remediation-light.png");
+
+            vm.JumpToActiveSidebarOperationCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(vm.IsStatusPopoverOpen);
+            Assert.True(vm.IsOnboardingActive);
+            Assert.Equal(OnboardingStep.EnvironmentSetup, vm.Onboarding.CurrentStep);
+            Assert.Equal(EnvSetupSubState.Enabling, vm.Onboarding.EnvSubState);
+
+            // Return to Home to test connection-drop property notifications while degraded.
+            vm.IsOnboardingActive = false;
+            vm.CurrentSection = NavigationSection.Home;
+            PumpUi(window);
+            Assert.True(vm.IsHostEnvironmentDegraded);
+            Assert.True(vm.ShowHomeOutdatedComposerOverlay);
+            Assert.False(vm.IsHomeComposerEnabled);
+
+            HashSet<string> notifiedProps = new(StringComparer.Ordinal);
+            vm.PropertyChanged += (_, args) =>
+            {
+                if (!string.IsNullOrWhiteSpace(args.PropertyName))
+                {
+                    notifiedProps.Add(args.PropertyName);
+                }
+            };
+
+            backend.IsServiceConnected = false;
+            PumpUi(window);
+
+            Assert.False(vm.IsHostEnvironmentDegraded);
+            Assert.False(vm.ShowHomeOutdatedComposerOverlay);
+            Assert.True(vm.IsHomeComposerEnabled);
+            Assert.Contains(nameof(MainViewModel.IsHostEnvironmentDegraded), notifiedProps);
+            Assert.Contains(nameof(MainViewModel.ShowHomeOutdatedComposerOverlay), notifiedProps);
+            Assert.Contains(nameof(MainViewModel.IsHomeComposerEnabled), notifiedProps);
+            Assert.Contains(nameof(MainViewModel.HomeOutdatedOverlayTitle), notifiedProps);
+
+            // 4. Detached DISM timeout drain (IsHostRemediationInProgress=true, progress IsCompleted=true & Succeeded=false):
+            //    no stuck 0% popover progress bar, no Enabling oscillation loop, and no forced Enabling on UI reopen.
+            backend.IsServiceConnected = true;
+            var detachedTimeoutProgress = new HostRemediationProgress(
+                OperationId: "op-detached-timeout",
+                IsRunning: false,
+                IsCompleted: true,
+                Succeeded: false,
+                RequiresReboot: false,
+                RecoveredWithoutReboot: false,
+                PercentComplete: 0,
+                Stage: "Failed",
+                ErrorMessage: "Enabling Virtual Machine Platform timed out.",
+                ErrorCode: "DISM_TIMEOUT");
+            backend.IsHostEnvironmentReady = false;
+            backend.IsHostRemediationInProgress = true;
+            backend.HostPrerequisites = unreadyReport;
+            backend.HostRemediationProgress = detachedTimeoutProgress;
+
+            await vm.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.True(vm.HasStatusPopoverActiveTask);
+            Assert.False(vm.HasStatusPopoverActiveProgress);
+
+            vm.Onboarding.EnterEnvironmentSetup(
+                isEnvironmentOnlyMode: true,
+                report: unreadyReport,
+                remediationProgress: detachedTimeoutProgress,
+                isRemediationInProgress: true);
+            vm.IsOnboardingActive = true;
+            PumpUi(window);
+
+            Assert.Equal(EnvSetupSubState.AutoFix, vm.Onboarding.EnvSubState);
+            Assert.False(vm.Onboarding.IsRemediatingEnvironment);
+            Assert.Equal("Enabling Virtual Machine Platform timed out.", vm.Onboarding.EnvRemediationErrorMessage);
+
+            // Repeating 4s GetStatus sync during detached drain must stay on AutoFix (zero Enabling oscillation).
+            vm.Onboarding.SyncHostEnvironment(unreadyReport, detachedTimeoutProgress, isRemediationInProgress: true);
+            PumpUi(window);
+            Assert.Equal(EnvSetupSubState.AutoFix, vm.Onboarding.EnvSubState);
+            Assert.False(vm.Onboarding.IsRemediatingEnvironment);
+
+            // Fresh UI reopen during detached drain must NOT force-enter Enabling.
+            using var reopenRail = new RecordingRailSessionController();
+            var reopenVm = new MainViewModel(backend, reopenRail);
+            await reopenVm.RefreshStateAsync();
+            Assert.False(reopenVm.IsOnboardingActive);
+            Assert.False(reopenVm.HasStatusPopoverActiveProgress);
+            reopenVm.Dispose();
+
+            // 5. Partial failure after committed reboot change surfaces EnvRebootErrorWell on EnvStepRebootPanel,
+            //    while a clean reboot-required result hides EnvRebootErrorWell.
+            FakeHostPrerequisiteProbe rebootProbe = FakeHostPrerequisiteProbe.CreateWin11HomeNoVmp();
+            rebootProbe.VirtualMachinePlatformEnablePending = true;
+            HostPrerequisiteReport rebootPendingReport = HostPrerequisiteEvaluator.Evaluate(
+                dataRootPath: null,
+                probe: rebootProbe);
+            var partialFailProgress = new HostRemediationProgress(
+                OperationId: "op-partial-reboot",
+                IsRunning: false,
+                IsCompleted: true,
+                Succeeded: false,
+                RequiresReboot: true,
+                RecoveredWithoutReboot: false,
+                PercentComplete: 0,
+                Stage: "Failed",
+                ErrorMessage: "Failed to configure vmcompute.",
+                ErrorCode: "SCM_CONFIG_FAILED",
+                UpdatedReport: rebootPendingReport);
+
+            backend.IsHostRemediationInProgress = false;
+            backend.IsHostRebootPending = true;
+            backend.HostPrerequisites = rebootPendingReport;
+            backend.HostRemediationProgress = partialFailProgress;
+            vm.Onboarding.IsRemediatingEnvironment = true;
+            vm.Onboarding.SyncHostEnvironment(rebootPendingReport, partialFailProgress, isRemediationInProgress: false);
+            await Task.Delay(50);
+            PumpUi(window);
+
+            Assert.Equal(EnvSetupSubState.RebootRequired, vm.Onboarding.EnvSubState);
+            Assert.True(vm.Onboarding.HasEnvRemediationError);
+            Assert.Equal("Failed to configure vmcompute.", vm.Onboarding.EnvRemediationErrorMessage);
+            Border rebootErrorWell = window
+                .GetVisualDescendants()
+                .OfType<Border>()
+                .Single(b => string.Equals(b.Name, "EnvRebootErrorWell", StringComparison.Ordinal));
+            Assert.True(rebootErrorWell.IsVisible);
+
+            // Clean reboot-required success hides EnvRebootErrorWell cleanly.
+            var cleanRebootProgress = new HostRemediationProgress(
+                OperationId: "op-clean-reboot",
+                IsRunning: false,
+                IsCompleted: true,
+                Succeeded: true,
+                RequiresReboot: true,
+                RecoveredWithoutReboot: false,
+                PercentComplete: 100,
+                Stage: "Restart required",
+                UpdatedReport: rebootPendingReport);
+            vm.Onboarding.IsRemediatingEnvironment = true;
+            vm.Onboarding.SyncHostEnvironment(rebootPendingReport, cleanRebootProgress, isRemediationInProgress: false);
+            await Task.Delay(50);
+            PumpUi(window);
+            Assert.Equal(EnvSetupSubState.RebootRequired, vm.Onboarding.EnvSubState);
+            Assert.False(vm.Onboarding.HasEnvRemediationError);
+            Assert.False(rebootErrorWell.IsVisible);
+
+            // 6. PollHostRemediationProgressAsync adopts a live superseded OperationId and also exits cleanly
+            //    when a mismatched non-running snapshot arrives with IsHostRemediationInProgress == false.
+            int supersedeStep = 0;
+            backend.IsHostEnvironmentReady = false;
+            backend.IsHostRebootPending = false;
+            backend.IsHostRemediationInProgress = true;
+            backend.HostPrerequisites = unreadyReport;
+            backend.CustomHandler = (req, _) =>
+            {
+                if (req.Command == IpcCommands.RemediateHostPrerequisites)
+                {
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        req.RequestId,
+                        Success: true,
+                        IsHostEnvironmentReady: false,
+                        IsHostOsSupported: true,
+                        IsHostRemediationInProgress: true,
+                        HostPrerequisites: unreadyReport,
+                        HostRemediationProgress: new HostRemediationProgress(
+                            OperationId: "op-orig",
+                            IsRunning: true,
+                            IsCompleted: false,
+                            Succeeded: false,
+                            RequiresReboot: false,
+                            RecoveredWithoutReboot: false,
+                            PercentComplete: 15,
+                            Stage: "Starting")));
+                }
+
+                if (req.Command == IpcCommands.GetHostRemediationProgress)
+                {
+                    supersedeStep++;
+                    if (supersedeStep == 1)
+                    {
+                        return Task.FromResult<IpcResponse?>(new IpcResponse(
+                            req.RequestId,
+                            Success: true,
+                            IsHostEnvironmentReady: false,
+                            IsHostOsSupported: true,
+                            IsHostRemediationInProgress: true,
+                            HostPrerequisites: unreadyReport,
+                            HostRemediationProgress: new HostRemediationProgress(
+                                OperationId: "op-superseded",
+                                IsRunning: true,
+                                IsCompleted: false,
+                                Succeeded: false,
+                                RequiresReboot: false,
+                                RecoveredWithoutReboot: false,
+                                PercentComplete: 60,
+                                Stage: "Configuring services")));
+                    }
+
+                    backend.IsHostEnvironmentReady = true;
+                    backend.IsHostRemediationInProgress = false;
+                    backend.HostPrerequisites = readyReport;
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        req.RequestId,
+                        Success: true,
+                        IsHostEnvironmentReady: true,
+                        IsHostOsSupported: true,
+                        IsHostRemediationInProgress: false,
+                        HostPrerequisites: readyReport,
+                        HostRemediationProgress: new HostRemediationProgress(
+                            OperationId: "op-superseded",
+                            IsRunning: false,
+                            IsCompleted: true,
+                            Succeeded: true,
+                            RequiresReboot: false,
+                            RecoveredWithoutReboot: true,
+                            PercentComplete: 100,
+                            Stage: "Ready",
+                            UpdatedReport: readyReport)));
+                }
+
+                return Task.FromResult<IpcResponse?>(null);
+            };
+
+            vm.Onboarding.EnterEnvironmentSetup(
+                isEnvironmentOnlyMode: true,
+                report: unreadyReport,
+                remediationProgress: null,
+                isRemediationInProgress: false);
+            vm.IsOnboardingActive = true;
+            PumpUi(window);
+
+            await vm.Onboarding.EnableEnvironmentCommand.ExecuteAsync(null).WaitAsync(TimeSpan.FromSeconds(5));
+            PumpUi(window);
+            Assert.False(vm.Onboarding.IsRemediatingEnvironment);
+            Assert.False(vm.IsOnboardingActive);
+            Assert.Equal(100, vm.Onboarding.EnvRemediationPercent);
+
+            // Mismatched non-running snapshot with IsHostRemediationInProgress == false exits polling cleanly.
+            backend.IsHostEnvironmentReady = false;
+            backend.IsHostRemediationInProgress = false;
+            backend.HostPrerequisites = unreadyReport;
+            backend.CustomHandler = (req, _) =>
+            {
+                if (req.Command == IpcCommands.RemediateHostPrerequisites)
+                {
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        req.RequestId,
+                        Success: true,
+                        IsHostEnvironmentReady: false,
+                        IsHostOsSupported: true,
+                        IsHostRemediationInProgress: true,
+                        HostPrerequisites: unreadyReport,
+                        HostRemediationProgress: new HostRemediationProgress(
+                            OperationId: "op-orig-2",
+                            IsRunning: true,
+                            IsCompleted: false,
+                            Succeeded: false,
+                            RequiresReboot: false,
+                            RecoveredWithoutReboot: false,
+                            PercentComplete: 20,
+                            Stage: "Starting")));
+                }
+
+                if (req.Command == IpcCommands.GetHostRemediationProgress)
+                {
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        req.RequestId,
+                        Success: true,
+                        IsHostEnvironmentReady: false,
+                        IsHostOsSupported: true,
+                        IsHostRemediationInProgress: false,
+                        HostPrerequisites: unreadyReport,
+                        HostRemediationProgress: new HostRemediationProgress(
+                            OperationId: "op-different-finished",
+                            IsRunning: false,
+                            IsCompleted: true,
+                            Succeeded: true,
+                            RequiresReboot: false,
+                            RecoveredWithoutReboot: false,
+                            PercentComplete: 100,
+                            Stage: "Done")));
+                }
+
+                return Task.FromResult<IpcResponse?>(null);
+            };
+
+            vm.Onboarding.EnterEnvironmentSetup(
+                isEnvironmentOnlyMode: true,
+                report: unreadyReport,
+                remediationProgress: null,
+                isRemediationInProgress: false);
+            vm.IsOnboardingActive = true;
+            PumpUi(window);
+
+            await vm.Onboarding.EnableEnvironmentCommand.ExecuteAsync(null).WaitAsync(TimeSpan.FromSeconds(5));
+            PumpUi(window);
+            Assert.False(vm.Onboarding.IsRemediatingEnvironment);
+            Assert.Equal(EnvSetupSubState.AutoFix, vm.Onboarding.EnvSubState);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    private sealed class RecordingAutoStartService : IAutoStartService
+    {
+        public bool Enabled { get; set; }
+
+        public int SetCallCount { get; private set; }
+
+        public string? LastInstallDirectory { get; private set; }
+
+        public bool IsEnabled() => Enabled;
+
+        public void SetEnabled(bool enabled, string installDirectory)
+        {
+            Enabled = enabled;
+            LastInstallDirectory = installDirectory;
+            SetCallCount++;
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SettingsAutoStartToggleAndAboutPrivacyPolicyRenderCleanlyAtCompactWidthsAcrossLocales()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        var backend = new RecordingBackendClient(CreateSeedState("en-US"), CreateSeedRunning());
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var autoStart = new RecordingAutoStartService { Enabled = false };
+        viewModel.Settings.SetAutoStartServiceForTesting(autoStart);
+
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false)
+        {
+            Width = 1160,
+            Height = 700,
+        };
+
+        try
+        {
+            window.Show();
+            await window.InitializeAsync();
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+            ScrollViewer settingsScroll = Assert.IsType<ScrollViewer>(settingsView.FindControl<ScrollViewer>("SettingsScrollViewer"));
+            ToggleButton autoStartToggle = Assert.IsType<ToggleButton>(settingsView.FindControl<ToggleButton>("AutoStartToggle"));
+            Button privacyButton = Assert.IsType<Button>(settingsView.FindControl<Button>("PrivacyPolicyButton"));
+
+            // 1. Per-user sign-in toggle updates IAutoStartService directly without UpdateSettings IPC.
+            Assert.True(autoStartToggle.IsEffectivelyVisible);
+            Assert.False(viewModel.Settings.EnableAutoStart);
+            int ipcCountBefore = backend.SentRequests.Count;
+
+            viewModel.Settings.EnableAutoStart = true;
+            PumpUi(window);
+            Assert.True(autoStart.Enabled);
+            Assert.Equal(1, autoStart.SetCallCount);
+            Assert.False(string.IsNullOrWhiteSpace(autoStart.LastInstallDirectory));
+            Assert.Equal(ipcCountBefore, backend.SentRequests.Count);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                viewModel.Notifications.Clear();
+                settingsScroll.Offset = new Vector(0, 0);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "pr2-settings-general-en-light.png");
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "pr2-settings-general-en-dark.png");
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            viewModel.Settings.EnableAutoStart = false;
+            PumpUi(window);
+            Assert.False(autoStart.Enabled);
+            Assert.Equal(2, autoStart.SetCallCount);
+
+            // 2. Settings search indexes both Auto-Start and Privacy Policy across languages.
+            viewModel.Settings.SearchQuery = "autostart";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowSectionGeneral);
+            Assert.True(viewModel.Settings.Search.ShowAutoStart);
+
+            viewModel.Settings.SearchQuery = "privacy";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowSectionAbout);
+
+            viewModel.Settings.SearchQuery = "プライバシー";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowSectionAbout);
+
+            viewModel.Settings.ClearSearchCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(31, viewModel.Settings.Search.MatchCount);
+
+            // 3. Privacy Policy button opens exact Policy 10.5.1 static URL.
+            string? openedUrl = null;
+            viewModel.Settings.OpenExternalUrlOverride = url => openedUrl = url;
+            Assert.NotNull(privacyButton.Command);
+            privacyButton.Command.Execute(privacyButton.CommandParameter);
+            Assert.Equal(SettingsViewModel.PrivacyPolicyUrl, openedUrl);
+
+            // 4. Compact 820x560 layout & visual screenshot check in en-US and ja-JP (Light + Dark).
+            window.Width = 820;
+            window.Height = 560;
+            PumpUi(window);
+            settingsScroll.Offset = new Vector(0, 10000);
+            PumpUi(window);
+            Assert.True(privacyButton.IsEffectivelyVisible);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                viewModel.Notifications.Clear();
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "pr2-settings-about-compact-en-light.png", minWidth: 800, minHeight: 540);
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "pr2-settings-about-compact-en-dark.png", minWidth: 800, minHeight: 540);
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.JapaneseLanguageCode);
+                PumpUi(window);
+                settingsScroll.Offset = new Vector(0, 10000);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "pr2-settings-about-compact-ja-light.png", minWidth: 800, minHeight: 540);
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "pr2-settings-about-compact-ja-dark.png", minWidth: 800, minHeight: 540);
+
+                window.Width = 1160;
+                window.Height = 700;
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+                settingsScroll.Offset = new Vector(0, 10000);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "pr2-settings-about-default-ja-light.png");
+            }
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
         }
     }
 

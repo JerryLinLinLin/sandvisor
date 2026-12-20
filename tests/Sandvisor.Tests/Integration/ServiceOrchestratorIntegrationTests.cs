@@ -16,6 +16,7 @@ using System.Xml.Linq;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.App.Services;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -28,6 +29,7 @@ using Sandvisor.GuestAgent.Services;
 using Sandvisor.GuestAgent.WinFsp;
 using Sandvisor.Service.Ipc;
 using Sandvisor.Service.Orchestration;
+using Sandvisor.Tests.Helpers;
 using Xunit;
 
 namespace Sandvisor.Tests.Integration;
@@ -87,7 +89,8 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             baseImageBuilder,
             warmStandbyPool,
             templateProvisioningHook: RunTestTemplateProvisioningHookAsync,
-            ownsDependencies: true);
+            ownsDependencies: true,
+            hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady());
 
         var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
         _ipcServer = new NamedPipeIpcServer(_orchestrator, _pipeName, allowedUserSid: currentUserSid);
@@ -4781,9 +4784,9 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Directory.CreateDirectory(windowsRootA);
         Directory.CreateDirectory(windowsRootB);
 
-        byte[] agentStubBytes = "stub-template-guest-agent-pe"u8.ToArray();
+        byte[] agentStubBytes = PeTestHelper.BuildMinimalUnsignedPeBytes("stub-template-guest-agent-pe");
         byte[] wintunStubBytes = "stub-template-wintun-dll"u8.ToArray();
-        byte[] hevStubBytes = "stub-template-hev-tunnel-exe"u8.ToArray();
+        byte[] hevStubBytes = PeTestHelper.BuildMinimalUnsignedPeBytes("stub-template-hev-tunnel-exe");
         byte[] winFspMsiStubBytes = "stub-template-winfsp-msi"u8.ToArray();
 
         string hostAgentPath = Path.Combine(hostStagingDir, "Sandvisor.GuestAgent.exe");
@@ -6513,6 +6516,631 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         [LibraryImport("advapi32.dll")]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static partial int RegCloseKey(nint hKey);
+    }
+
+    private sealed class FakeHostRemediationExecutor : IHostRemediationExecutor
+    {
+        public Func<Action<double>, CancellationToken, Task<HostProcessExecutionResult>>? DismHandler { get; set; }
+
+        public Func<CancellationToken, Task<HostProcessExecutionResult>>? BcdeditHandler { get; set; }
+
+        public Action<string, uint>? ServiceStartTypeHandler { get; set; }
+
+        public Func<string, bool>? ServiceStartHandler { get; set; }
+
+        public Action<string?>? SystemRestartHandler { get; set; }
+
+        public List<(string ServiceName, uint StartType)> ConfiguredServices { get; } = [];
+
+        public List<string> StartedServices { get; } = [];
+
+        public int RestartCallCount { get; private set; }
+
+        public Task<HostProcessExecutionResult> RunDismEnableVirtualMachinePlatformAsync(
+            Action<double> onPercentUpdate,
+            CancellationToken timeoutToken)
+        {
+            if (DismHandler is not null)
+            {
+                return DismHandler(onPercentUpdate, timeoutToken);
+            }
+
+            onPercentUpdate(100);
+            return Task.FromResult(new HostProcessExecutionResult(0, string.Empty, string.Empty));
+        }
+
+        public Task<HostProcessExecutionResult> RunBcdeditEnableHypervisorAsync(CancellationToken timeoutToken)
+        {
+            if (BcdeditHandler is not null)
+            {
+                return BcdeditHandler(timeoutToken);
+            }
+
+            return Task.FromResult(new HostProcessExecutionResult(0, string.Empty, string.Empty));
+        }
+
+        public void SetServiceStartType(string serviceName, uint startType)
+        {
+            ConfiguredServices.Add((serviceName, startType));
+            ServiceStartTypeHandler?.Invoke(serviceName, startType);
+        }
+
+        public bool TryStartServiceBestEffort(string serviceName)
+        {
+            StartedServices.Add(serviceName);
+            return ServiceStartHandler?.Invoke(serviceName) ?? true;
+        }
+
+        public void InitiatePlannedSystemRestart(string? message)
+        {
+            RestartCallCount++;
+            SystemRestartHandler?.Invoke(message);
+        }
+    }
+
+    [Fact]
+    public async Task DegradedOrchestratorStartsCleanlyBlocksVirtualizationAndAllowsSettingsAndDiagnostics()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string degradedRoot = Path.Combine(_tempRoot, "degraded-orchestrator");
+        Directory.CreateDirectory(degradedRoot);
+
+        var configStore = new SandvisorConfigStore(degradedRoot);
+        var vhdxManager = new VhdxManager();
+        var baseImageBuilder = new BaseImageBuilder(vhdxManager);
+        var hcs = new HcsComputeManager();
+        var hcn = new HcnNetworkManager();
+        var standby = new WarmStandbyPool(configStore, hcs, hcn, vhdxManager);
+        FakeHostPrerequisiteProbe probe = FakeHostPrerequisiteProbe.CreateWin11HomeNoVmp();
+        var executor = new FakeHostRemediationExecutor();
+
+        await using var orchestrator = new SandboxOrchestrator(
+            configStore,
+            hcs,
+            hcn,
+            vhdxManager,
+            baseImageBuilder,
+            standby,
+            templateProvisioningHook: null,
+            ownsDependencies: true,
+            hostPrerequisiteProbe: probe,
+            hostRemediationExecutor: executor);
+
+        await orchestrator.InitializeAsync(ct);
+
+        Assert.False(orchestrator.IsHostEnvironmentReady);
+        Assert.True(orchestrator.IsHostOsSupported);
+        Assert.False(orchestrator.IsHostRebootPending);
+        Assert.False(standby.GetStatus().Ready);
+        Assert.False(standby.GetStatus().IsPreparing);
+
+        var adminCaller = new CallerIdentityInfo(Environment.ProcessId, PipeSecurityHelper.GetCurrentUserSid(), IsElevatedAdmin: true);
+        var standardCaller = new CallerIdentityInfo(Environment.ProcessId, PipeSecurityHelper.GetCurrentUserSid(), IsElevatedAdmin: false);
+
+        // 1. GetStatus exposes degraded flags and prerequisite report cleanly.
+        IpcResponse status = await orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            adminCaller,
+            ct);
+        Assert.True(status.Success, status.ErrorMessage);
+        Assert.False(status.IsHostEnvironmentReady);
+        Assert.True(status.IsHostOsSupported);
+        Assert.False(status.IsHostRebootPending);
+        Assert.NotNull(status.HostPrerequisites);
+        Assert.True(status.HostPrerequisites.CanAutoRemediate);
+
+        // 2. Virtualization commands return HostEnvironmentNotReady cleanly.
+        string[] blockedCommands =
+        [
+            IpcCommandNames.InspectIso,
+            IpcCommandNames.BuildBaseImage,
+            IpcCommandNames.CreateTemplate,
+            IpcCommandNames.UpsertSandbox,
+            IpcCommandNames.LaunchSandbox,
+            IpcCommandNames.RunOfflineDiskScan,
+        ];
+        for (int i = 0; i < blockedCommands.Length; i++)
+        {
+            IpcResponse blocked = await orchestrator.HandleRequestAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), blockedCommands[i]),
+                adminCaller,
+                ct);
+            Assert.False(blocked.Success);
+            Assert.Equal(IpcErrorCodes.HostEnvironmentNotReady, blocked.ErrorCode);
+        }
+
+        // 3. UpdateSettings works without waking WarmStandbyPool.
+        IpcResponse updateSettings = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: status.State!.Settings with { UiTheme = "dark", EnableWarmStandby = true }),
+            adminCaller,
+            ct);
+        Assert.True(updateSettings.Success, updateSettings.ErrorMessage);
+        Assert.False(standby.GetStatus().IsPreparing);
+
+        // 4. ExportDiagnostics succeeds and skips HCS/HCN cleanly while recording Host Prerequisites.
+        string diagZip = Path.Combine(_tempRoot, "degraded-diag.zip");
+        IpcResponse diagResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics, Path: diagZip),
+            adminCaller,
+            ct);
+        Assert.True(diagResp.Success, diagResp.ErrorMessage);
+        Assert.True(File.Exists(diagZip));
+        using (ZipArchive zip = ZipFile.OpenRead(diagZip))
+        {
+            ZipArchiveEntry? envEntry = zip.GetEntry("environment.txt");
+            Assert.NotNull(envEntry);
+            using var reader = new StreamReader(envEntry.Open());
+            string envText = await reader.ReadToEndAsync(ct);
+            Assert.Contains("Host Prerequisites", envText, StringComparison.Ordinal);
+            Assert.Contains("IsRuntimeReady: False", envText, StringComparison.Ordinal);
+        }
+
+        // 5. Non-admin callers are strictly rejected on RemediateHostPrerequisites and RequestSystemRestart.
+        IpcResponse nonAdminRemediate = await orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.RemediateHostPrerequisites),
+            standardCaller,
+            ct);
+        Assert.False(nonAdminRemediate.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, nonAdminRemediate.ErrorCode);
+
+        IpcResponse nonAdminRestart = await orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.RequestSystemRestart),
+            standardCaller,
+            ct);
+        Assert.False(nonAdminRestart.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, nonAdminRestart.ErrorCode);
+
+        // 6. Restart is refused when no reboot is pending.
+        IpcResponse restartBeforePending = await orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.RequestSystemRestart),
+            adminCaller,
+            ct);
+        Assert.False(restartBeforePending.Success);
+        Assert.Equal(0, executor.RestartCallCount);
+    }
+
+    [Fact]
+    public async Task HostRemediationHandlesDismChunkProgressRebootMarkerErrorsHotRecoveryAndIpcJsonRoundTrip()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. Verify \r chunk reader parses real DISM progress percentages incrementally.
+        List<double> parsedPercents = [];
+        using (var dismReader = new StringReader("Enabling feature(s)\r[=== 20.0% ]\r[========= 65.5% ]\r[============= 100.0% ]\n"))
+        {
+            await HostPrerequisiteRemediationService.ReadDismOutputAsync(
+                dismReader,
+                pct => parsedPercents.Add(pct),
+                ct);
+        }
+
+        Assert.Equal([20.0, 65.5, 100.0], parsedPercents);
+
+        var adminCaller = new CallerIdentityInfo(Environment.ProcessId, PipeSecurityHelper.GetCurrentUserSid(), IsElevatedAdmin: true);
+
+        // 2. VMP enable returning 3010 writes boot-session reboot marker, blocks concurrent start, and permits planned restart.
+        string rebootRoot = Path.Combine(_tempRoot, "remediation-reboot");
+        Directory.CreateDirectory(rebootRoot);
+        var dismGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        FakeHostPrerequisiteProbe rebootProbe = FakeHostPrerequisiteProbe.CreateWin11HomeNoVmp();
+        var rebootExecutor = new FakeHostRemediationExecutor
+        {
+            DismHandler = async (onPercent, _) =>
+            {
+                onPercent(45.0);
+                await dismGate.Task.ConfigureAwait(false);
+                onPercent(100.0);
+                return new HostProcessExecutionResult(3010, "The operation completed successfully.", string.Empty);
+            },
+        };
+
+        await using (var orch = new SandboxOrchestrator(
+            new SandvisorConfigStore(rebootRoot),
+            new HcsComputeManager(),
+            new HcnNetworkManager(),
+            new VhdxManager(),
+            new BaseImageBuilder(new VhdxManager()),
+            new WarmStandbyPool(new SandvisorConfigStore(rebootRoot), new HcsComputeManager(), new HcnNetworkManager(), new VhdxManager()),
+            templateProvisioningHook: null,
+            ownsDependencies: true,
+            hostPrerequisiteProbe: rebootProbe,
+            hostRemediationExecutor: rebootExecutor))
+        {
+            await orch.InitializeAsync(ct);
+
+            IpcResponse startResp = await orch.HandleRequestAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.RemediateHostPrerequisites),
+                adminCaller,
+                ct);
+            Assert.True(startResp.Success, startResp.ErrorMessage);
+            Assert.True(startResp.IsHostRemediationInProgress);
+            Assert.NotNull(startResp.HostRemediationProgress);
+
+            // Second concurrent invocation must be rejected single-flight.
+            IpcResponse secondResp = await orch.HandleRequestAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.RemediateHostPrerequisites),
+                adminCaller,
+                ct);
+            Assert.False(secondResp.Success);
+
+            // RequestSystemRestart must ALSO be blocked while remediation is in progress.
+            HostPrerequisiteEvaluator.WriteRebootPendingMarker(rebootRoot, "test-in-flight", probe: rebootProbe);
+            IpcResponse restartWhileRunning = await orch.HandleRequestAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.RequestSystemRestart),
+                adminCaller,
+                ct);
+            Assert.False(restartWhileRunning.Success);
+            Assert.Equal(0, rebootExecutor.RestartCallCount);
+            HostPrerequisiteEvaluator.ClearRebootPendingMarkerBestEffort(rebootRoot);
+
+            dismGate.TrySetResult();
+
+            HostRemediationProgress? completedProgress = null;
+            for (int attempt = 0; attempt < 50; attempt++)
+            {
+                IpcResponse poll = await orch.HandleRequestAsync(
+                    new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetHostRemediationProgress),
+                    adminCaller,
+                    ct);
+                if (poll.HostRemediationProgress is { IsCompleted: true } done)
+                {
+                    completedProgress = done;
+                    break;
+                }
+
+                await Task.Delay(25, ct);
+            }
+
+            Assert.NotNull(completedProgress);
+            Assert.True(completedProgress.Succeeded);
+            Assert.True(completedProgress.RequiresReboot);
+            Assert.False(completedProgress.RecoveredWithoutReboot);
+            Assert.True(orch.IsHostRebootPending);
+            Assert.True(File.Exists(HostPrerequisiteEvaluator.GetRebootPendingMarkerPath(rebootRoot)));
+
+            // Now RequestSystemRestart must succeed and call executor once (no real OS restart!).
+            IpcResponse restartResp = await orch.HandleRequestAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.RequestSystemRestart),
+                adminCaller,
+                ct);
+            Assert.True(restartResp.Success, restartResp.ErrorMessage);
+            Assert.Equal(1, rebootExecutor.RestartCallCount);
+
+            // Verify source-generated JSON round-trip of IpcResponse with HostPrerequisites & HostRemediationProgress.
+            string json = JsonSerializer.Serialize(startResp, SandvisorIpcJsonContext.Default.IpcResponse);
+            IpcResponse? roundTripped = JsonSerializer.Deserialize(json, SandvisorIpcJsonContext.Default.IpcResponse);
+            Assert.NotNull(roundTripped);
+            Assert.Equal(startResp.HostRemediationProgress.OperationId, roundTripped.HostRemediationProgress?.OperationId);
+            Assert.Equal(startResp.HostPrerequisites?.OsEditionKey, roundTripped.HostPrerequisites?.OsEditionKey);
+        }
+
+        // 3. Service-only disabled remediation recovers hot WITHOUT requiring a reboot.
+        string hotRoot = Path.Combine(_tempRoot, "remediation-hot");
+        Directory.CreateDirectory(hotRoot);
+        FakeHostPrerequisiteProbe hotProbe = FakeHostPrerequisiteProbe.CreateWin11ServicesDisabled();
+        var hotExecutor = new FakeHostRemediationExecutor
+        {
+            ServiceStartTypeHandler = (svc, startType) => hotProbe.ServiceStartTypes[svc] = startType,
+        };
+
+        await using (var hotOrch = new SandboxOrchestrator(
+            new SandvisorConfigStore(hotRoot),
+            new HcsComputeManager(),
+            new HcnNetworkManager(),
+            new VhdxManager(),
+            new BaseImageBuilder(new VhdxManager()),
+            new WarmStandbyPool(new SandvisorConfigStore(hotRoot), new HcsComputeManager(), new HcnNetworkManager(), new VhdxManager()),
+            templateProvisioningHook: null,
+            ownsDependencies: true,
+            hostPrerequisiteProbe: hotProbe,
+            hostRemediationExecutor: hotExecutor))
+        {
+            await hotOrch.InitializeAsync(ct);
+            Assert.False(hotOrch.IsHostEnvironmentReady);
+
+            IpcResponse hotStart = await hotOrch.HandleRequestAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.RemediateHostPrerequisites),
+                adminCaller,
+                ct);
+            Assert.True(hotStart.Success, hotStart.ErrorMessage);
+
+            HostRemediationProgress? hotDone = null;
+            for (int attempt = 0; attempt < 50; attempt++)
+            {
+                IpcResponse poll = await hotOrch.HandleRequestAsync(
+                    new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetHostRemediationProgress),
+                    adminCaller,
+                    ct);
+                if (poll.HostRemediationProgress is { IsCompleted: true } done)
+                {
+                    hotDone = done;
+                    break;
+                }
+
+                await Task.Delay(25, ct);
+            }
+
+            Assert.NotNull(hotDone);
+            Assert.True(hotDone.Succeeded);
+            Assert.False(hotDone.RequiresReboot);
+            Assert.True(hotDone.RecoveredWithoutReboot);
+            Assert.True(hotOrch.IsHostEnvironmentReady);
+            Assert.Contains(hotExecutor.ConfiguredServices, s => s.ServiceName == "vmcompute" && s.StartType == Advapi32ServiceConfig.ServiceDemandStart);
+            Assert.Contains(hotExecutor.ConfiguredServices, s => s.ServiceName == "hns" && s.StartType == Advapi32ServiceConfig.ServiceDemandStart);
+        }
+
+        // 4. DISM error codes 3017, 0x800f081f, and 0x800f0806 surface explicit mapped error codes and messages.
+        int[] errorExitCodes = [3017, unchecked((int)0x800F081F), unchecked((int)0x800F0806)];
+        string[] expectedCodes = ["DISM_3017", "DISM_0x800F081F", "DISM_0x800F0806"];
+        for (int idx = 0; idx < errorExitCodes.Length; idx++)
+        {
+            int code = errorExitCodes[idx];
+            string errRoot = Path.Combine(_tempRoot, $"remediation-err-{idx}");
+            Directory.CreateDirectory(errRoot);
+            var errService = new HostPrerequisiteRemediationService(
+                errRoot,
+                new ActivityLogStore(),
+                probe: FakeHostPrerequisiteProbe.CreateWin11HomeNoVmp(),
+                executor: new FakeHostRemediationExecutor
+                {
+                    DismHandler = (_, _) => Task.FromResult(new HostProcessExecutionResult(code, string.Empty, "error")),
+                });
+
+            try
+            {
+                HostRemediationStartResult started = errService.StartRemediation(HostRemediationActions.EnableVirtualMachinePlatform);
+                Assert.True(started.Started);
+
+                HostRemediationProgress? failed = null;
+                for (int attempt = 0; attempt < 50; attempt++)
+                {
+                    HostRemediationProgress? p = errService.GetLatestProgress();
+                    if (p is { IsCompleted: true })
+                    {
+                        failed = p;
+                        break;
+                    }
+
+                    await Task.Delay(20, ct);
+                }
+
+                Assert.NotNull(failed);
+                Assert.False(failed.Succeeded);
+                Assert.Equal(expectedCodes[idx], failed.ErrorCode);
+                Assert.False(string.IsNullOrWhiteSpace(failed.ErrorMessage));
+            }
+            finally
+            {
+                await errService.DisposeAsync();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task HostRemediationHandlesDetachedDismTimeoutBfeServiceStartAndDisposeSafety()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. Detached DISM timeout keeps IsRemediationInProgress == true and blocks retries + restarts until child exits;
+        //    once detached dism.exe exits with 3010, it writes the reboot marker and refreshes cached host readiness.
+        string timeoutRoot = Path.Combine(_tempRoot, "remediation-detached-timeout");
+        Directory.CreateDirectory(timeoutRoot);
+        var detachedExitTcs = new TaskCompletionSource<int?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        HostPrerequisiteReport? latestTimeoutReport = null;
+        int timeoutReportUpdates = 0;
+        var timeoutExecutor = new FakeHostRemediationExecutor
+        {
+            DismHandler = (_, _) => Task.FromResult(
+                new HostProcessExecutionResult(
+                    ExitCode: -1,
+                    StandardOutput: string.Empty,
+                    StandardError: string.Empty,
+                    TimedOut: true,
+                    DetachedExitTask: detachedExitTcs.Task)),
+        };
+
+        await using (var timeoutService = new HostPrerequisiteRemediationService(
+            timeoutRoot,
+            new ActivityLogStore(),
+            probe: FakeHostPrerequisiteProbe.CreateWin11HomeNoVmp(),
+            executor: timeoutExecutor,
+            onReportUpdated: (report, _) =>
+            {
+                latestTimeoutReport = report;
+                Interlocked.Increment(ref timeoutReportUpdates);
+                return Task.CompletedTask;
+            }))
+        {
+            HostRemediationStartResult started = timeoutService.StartRemediation(
+                HostRemediationActions.EnableVirtualMachinePlatform);
+            Assert.True(started.Started);
+
+            HostRemediationProgress? timedOutProgress = null;
+            for (int attempt = 0; attempt < 50; attempt++)
+            {
+                HostRemediationProgress? p = timeoutService.GetLatestProgress();
+                if (p is { IsCompleted: true })
+                {
+                    timedOutProgress = p;
+                    break;
+                }
+
+                await Task.Delay(20, ct);
+            }
+
+            Assert.NotNull(timedOutProgress);
+            Assert.False(timedOutProgress.Succeeded);
+            Assert.Equal("DISM_TIMEOUT", timedOutProgress.ErrorCode);
+
+            // Detached child is still running: IsRemediationInProgress stays true and blocks retry + restart!
+            Assert.True(timeoutService.IsRemediationInProgress);
+            HostRemediationStartResult retryWhileDetached = timeoutService.StartRemediation(
+                HostRemediationActions.EnableVirtualMachinePlatform);
+            Assert.False(retryWhileDetached.Started);
+
+            HostRestartResult restartWhileDetached = timeoutService.RequestSystemRestart(isHostRebootPending: true);
+            Assert.False(restartWhileDetached.Succeeded);
+            Assert.Equal(0, timeoutExecutor.RestartCallCount);
+
+            int updatesBeforeExit = Volatile.Read(ref timeoutReportUpdates);
+
+            // Once detached child exits with 3010, marker is written, report refreshes with IsRebootPending=true,
+            // and run gate / IsRemediationInProgress release cleanly.
+            detachedExitTcs.TrySetResult(3010);
+            for (int attempt = 0; attempt < 50 && timeoutService.IsRemediationInProgress; attempt++)
+            {
+                await Task.Delay(20, ct);
+            }
+
+            Assert.False(timeoutService.IsRemediationInProgress);
+            Assert.True(Volatile.Read(ref timeoutReportUpdates) > updatesBeforeExit);
+            Assert.True(File.Exists(HostPrerequisiteEvaluator.GetRebootPendingMarkerPath(timeoutRoot)));
+            Assert.NotNull(latestTimeoutReport);
+            Assert.True(latestTimeoutReport.IsRebootPending);
+
+            HostRestartResult restartAfterExit = timeoutService.RequestSystemRestart(isHostRebootPending: true);
+            Assert.True(restartAfterExit.Succeeded, restartAfterExit.ErrorMessage);
+            Assert.Equal(1, timeoutExecutor.RestartCallCount);
+        }
+
+        // 2. Service-only BFE remediation sets SERVICE_AUTO_START AND best-effort starts BFE so NatAndFirewall passes.
+        string bfeRoot = Path.Combine(_tempRoot, "remediation-bfe-start");
+        Directory.CreateDirectory(bfeRoot);
+        FakeHostPrerequisiteProbe bfeProbe = FakeHostPrerequisiteProbe.CreateReady();
+        bfeProbe.ServiceStartTypes["BFE"] = Advapi32ServiceConfig.ServiceDisabled;
+        bfeProbe.ServiceStates["BFE"] = Advapi32ServiceConfig.ServiceStopped;
+
+        var bfeExecutor = new FakeHostRemediationExecutor
+        {
+            ServiceStartTypeHandler = (svc, startType) => bfeProbe.ServiceStartTypes[svc] = startType,
+            ServiceStartHandler = svc =>
+            {
+                bfeProbe.ServiceStates[svc] = Advapi32ServiceConfig.ServiceRunning;
+                return true;
+            },
+        };
+
+        HostPrerequisiteReport? refreshedAfterBfe = null;
+        await using (var bfeService = new HostPrerequisiteRemediationService(
+            bfeRoot,
+            new ActivityLogStore(),
+            probe: bfeProbe,
+            executor: bfeExecutor,
+            onReportUpdated: (report, _) =>
+            {
+                refreshedAfterBfe = report;
+                return Task.CompletedTask;
+            }))
+        {
+            HostRemediationStartResult started = bfeService.StartRemediation(HostRemediationActions.EnableBfeService);
+            Assert.True(started.Started);
+
+            HostRemediationProgress? done = null;
+            for (int attempt = 0; attempt < 50; attempt++)
+            {
+                HostRemediationProgress? p = bfeService.GetLatestProgress();
+                if (p is { IsCompleted: true })
+                {
+                    done = p;
+                    break;
+                }
+
+                await Task.Delay(20, ct);
+            }
+
+            Assert.NotNull(done);
+            Assert.True(done.Succeeded);
+            Assert.False(done.RequiresReboot);
+            Assert.Contains("BFE", bfeExecutor.StartedServices);
+            Assert.NotNull(refreshedAfterBfe);
+            HostPrerequisiteItem natItem = Assert.Single(
+                refreshedAfterBfe.Items,
+                i => i.Id == PrerequisiteCheckId.NatAndFirewall);
+            Assert.Equal(PrerequisiteStatus.Passed, natItem.Status);
+        }
+
+        // 3. Disposing while a remediation is finishing never throws ObjectDisposedException and rejects new starts.
+        string disposeRoot = Path.Combine(_tempRoot, "remediation-dispose-race");
+        Directory.CreateDirectory(disposeRoot);
+        var disposeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposeService = new HostPrerequisiteRemediationService(
+            disposeRoot,
+            new ActivityLogStore(),
+            probe: FakeHostPrerequisiteProbe.CreateWin11HomeNoVmp(),
+            executor: new FakeHostRemediationExecutor
+            {
+                DismHandler = async (_, _) =>
+                {
+                    await disposeGate.Task.ConfigureAwait(false);
+                    return new HostProcessExecutionResult(0, string.Empty, string.Empty);
+                },
+            });
+
+        HostRemediationStartResult beforeDispose = disposeService.StartRemediation(
+            HostRemediationActions.EnableVirtualMachinePlatform);
+        Assert.True(beforeDispose.Started);
+
+        ValueTask disposeTask = disposeService.DisposeAsync();
+        Assert.Throws<ObjectDisposedException>(
+            () => disposeService.StartRemediation(HostRemediationActions.EnableVirtualMachinePlatform));
+        disposeGate.TrySetResult();
+        await disposeTask;
+
+        // 4. Partial failure after DISM 3010 or bcdedit succeeds preserves the committed reboot marker
+        //    and propagates RequiresReboot == true + UpdatedReport.IsRebootPending == true on the failure progress.
+        string partialRoot = Path.Combine(_tempRoot, "remediation-partial-reboot-fail");
+        Directory.CreateDirectory(partialRoot);
+        HostPrerequisiteReport? partialRefreshed = null;
+        var partialExecutor = new FakeHostRemediationExecutor
+        {
+            DismHandler = (_, _) => Task.FromResult(new HostProcessExecutionResult(3010, string.Empty, string.Empty)),
+            BcdeditHandler = _ => Task.FromResult(new HostProcessExecutionResult(0, string.Empty, string.Empty)),
+            ServiceStartTypeHandler = (svc, _) => throw new System.ComponentModel.Win32Exception(5, $"Access denied configuring {svc}"),
+        };
+
+        await using (var partialService = new HostPrerequisiteRemediationService(
+            partialRoot,
+            new ActivityLogStore(),
+            probe: FakeHostPrerequisiteProbe.CreateWin11HomeNoVmp(),
+            executor: partialExecutor,
+            onReportUpdated: (report, _) =>
+            {
+                partialRefreshed = report;
+                return Task.CompletedTask;
+            }))
+        {
+            HostRemediationStartResult started = partialService.StartRemediation(
+                HostRemediationActions.EnableVirtualMachinePlatform
+                | HostRemediationActions.EnableHypervisorAutoLaunch
+                | HostRemediationActions.EnableVmComputeService);
+            Assert.True(started.Started);
+
+            HostRemediationProgress? failed = null;
+            for (int attempt = 0; attempt < 50; attempt++)
+            {
+                HostRemediationProgress? p = partialService.GetLatestProgress();
+                if (p is { IsCompleted: true })
+                {
+                    failed = p;
+                    break;
+                }
+
+                await Task.Delay(20, ct);
+            }
+
+            Assert.NotNull(failed);
+            Assert.False(failed.Succeeded);
+            Assert.True(failed.RequiresReboot);
+            Assert.Equal("SCM_CONFIG_FAILED", failed.ErrorCode);
+            Assert.True(File.Exists(HostPrerequisiteEvaluator.GetRebootPendingMarkerPath(partialRoot)));
+            Assert.NotNull(failed.UpdatedReport);
+            Assert.True(failed.UpdatedReport.IsRebootPending);
+            Assert.NotNull(partialRefreshed);
+            Assert.True(partialRefreshed.IsRebootPending);
+        }
     }
 
     private static void CreateNtfsJunction(string junctionPath, string targetDirectory)

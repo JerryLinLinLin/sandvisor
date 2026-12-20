@@ -5,6 +5,7 @@ using Avalonia.Styling;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Setup.Engine;
 using Sandvisor.Setup.Localization;
 
@@ -16,12 +17,19 @@ public sealed partial class SetupViewModel : ObservableObject
     private readonly SetupOptions _options;
     private readonly InstalledVersionInfo _existingInstall;
     private readonly bool _launchedDirectlyInUninstallMode;
-    private PrerequisiteReport _prerequisites = null!;
+    private readonly IHostPrerequisiteProbe? _prerequisiteProbe;
+    private HostPrerequisiteReport _prerequisites = null!;
     private string _lastCheckedVolumeRoot = string.Empty;
 
     internal SetupViewModel(SetupOptions options)
+        : this(options, prerequisiteProbe: null)
+    {
+    }
+
+    internal SetupViewModel(SetupOptions options, IHostPrerequisiteProbe? prerequisiteProbe)
     {
         _options = options;
+        _prerequisiteProbe = prerequisiteProbe;
         Loc = new SetupLoc(options.InitialLanguage);
         Loc.PropertyChanged += OnLocalizationChanged;
 
@@ -50,7 +58,7 @@ public sealed partial class SetupViewModel : ObservableObject
 
         RefreshPrerequisites(force: true);
 
-        InstallContextMenu = true;
+        InstallContextMenu = !options.NoContextMenu;
         CreateShortcuts = true;
         PurgeUserData = options.PurgeData;
 
@@ -140,15 +148,18 @@ public sealed partial class SetupViewModel : ObservableObject
 
     public bool CanReturnFromUninstall => !_launchedDirectlyInUninstallMode;
 
-    public bool CanInstall => _prerequisites.CanInstall;
+    public bool CanInstall => _prerequisites.CanInstallGui;
 
-    public bool HasPrerequisiteWarnings => _prerequisites.HasWarnings;
+    public bool HasPrerequisiteWarnings => _prerequisites.HasRuntimeRequiredIssues || _prerequisites.HasWarnings;
 
-    public bool IsPrerequisiteReady => _prerequisites.CanInstall && !_prerequisites.HasWarnings;
+    public bool IsPrerequisiteReady => _prerequisites.CanInstallGui
+        && !_prerequisites.HasRuntimeRequiredIssues
+        && !_prerequisites.HasWarnings;
 
-    public bool IsPrerequisiteWarning => _prerequisites.CanInstall && _prerequisites.HasWarnings;
+    public bool IsPrerequisiteWarning => _prerequisites.CanInstallGui
+        && (_prerequisites.HasRuntimeRequiredIssues || _prerequisites.HasWarnings);
 
-    public bool IsPrerequisiteBlocked => !_prerequisites.CanInstall;
+    public bool IsPrerequisiteBlocked => !_prerequisites.CanInstallGui;
 
     public string PrerequisiteSummaryText => Loc.FormatPrerequisiteSummary(_prerequisites);
 
@@ -274,7 +285,9 @@ public sealed partial class SetupViewModel : ObservableObject
             InstallService: true,
             InstallContextMenu: InstallContextMenu,
             CreateShortcuts: CreateShortcuts,
-            PayloadDirectory: _options.PayloadDirectory);
+            PayloadDirectory: _options.PayloadDirectory,
+            CreateDesktopShortcut: CreateShortcuts && !_options.NoDesktopShortcut,
+            EnableAutoStart: !_options.NoAutoStart);
 
         var progress = new Progress<SetupProgress>(report =>
         {
@@ -342,7 +355,8 @@ public sealed partial class SetupViewModel : ObservableObject
                     purgeData: PurgeUserData,
                     autoConfirm: true,
                     language: Loc.CurrentLanguageCode,
-                    theme: IsDarkTheme ? "dark" : "light");
+                    theme: IsDarkTheme ? "dark" : "light",
+                    keepData: _options.KeepData);
 
                 RequestCloseWindow?.Invoke();
                 return;
@@ -383,10 +397,10 @@ public sealed partial class SetupViewModel : ObservableObject
         }
 
         _lastCheckedVolumeRoot = volumeRoot;
-        _prerequisites = PrerequisiteChecker.Evaluate(InstallDirectory);
+        _prerequisites = PrerequisiteChecker.Evaluate(InstallDirectory, _prerequisiteProbe);
 
-        ReconcilePrerequisiteCollection(RequiredPrerequisiteItems, _prerequisites.RequiredChecks);
-        ReconcilePrerequisiteCollection(RecommendedPrerequisiteItems, _prerequisites.RecommendedChecks);
+        ReconcilePrerequisiteCollection(RequiredPrerequisiteItems, PrerequisiteChecker.GetRequiredChecks(_prerequisites));
+        ReconcilePrerequisiteCollection(RecommendedPrerequisiteItems, PrerequisiteChecker.GetRecommendedChecks(_prerequisites));
 
         OnPropertyChanged(nameof(CanInstall));
         OnPropertyChanged(nameof(HasPrerequisiteWarnings));
@@ -400,7 +414,7 @@ public sealed partial class SetupViewModel : ObservableObject
 
     private void ReconcilePrerequisiteCollection(
         ObservableCollection<PrerequisiteItemViewModel> target,
-        IReadOnlyList<PrerequisiteItem> source)
+        IReadOnlyList<HostPrerequisiteItem> source)
     {
         if (target.Count == source.Count)
         {
@@ -450,7 +464,9 @@ public sealed partial class SetupViewModel : ObservableObject
 
         var request = new UninstallRequest(
             InstallDirectory: InstallDirectory,
-            PurgeData: PurgeUserData);
+            PurgeData: PurgeUserData,
+            KeepData: _options.KeepData,
+            AutoCleanEmptyDataRoot: false);
 
         var progress = new Progress<SetupProgress>(report =>
         {

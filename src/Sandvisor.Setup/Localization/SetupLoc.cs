@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CommunityToolkit.Mvvm.ComponentModel;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Setup.Engine;
 
 namespace Sandvisor.Setup.Localization;
@@ -192,13 +193,50 @@ public sealed partial class SetupLoc : ObservableObject
         return Format("Version.InstalledUpgradeFormat", installedVersion, targetVersion);
     }
 
-    internal string FormatPrerequisiteSummary(PrerequisiteReport report)
+    internal string FormatPrerequisiteSummary(HostPrerequisiteReport report)
     {
-        if (!report.CanInstall)
+        if (!report.CanInstallGui)
         {
-            return report.FailedRequiredCount == 1
+            int guiBlockerCount = 0;
+            for (int i = 0; i < report.Items.Count; i++)
+            {
+                HostPrerequisiteItem item = report.Items[i];
+                if (item.Status != PrerequisiteStatus.Passed
+                    && (item.Severity == PrerequisiteSeverity.InstallBlocker || item.Id == PrerequisiteCheckId.WindowsVersion))
+                {
+                    guiBlockerCount++;
+                }
+            }
+
+            return guiBlockerCount <= 1
                 ? Get("Prerequisites.SummaryFailedSingle")
-                : Format("Prerequisites.SummaryFailedFormat", report.FailedRequiredCount);
+                : Format("Prerequisites.SummaryFailedFormat", guiBlockerCount);
+        }
+
+        if (report.HasRuntimeRequiredIssues)
+        {
+            if (report.IsRebootPending)
+            {
+                return Get("Prerequisites.SummaryRebootAfterInstall");
+            }
+
+            if (report.CanAutoRemediate)
+            {
+                return Get("Prerequisites.SummarySetupAfterInstall");
+            }
+
+            for (int i = 0; i < report.Items.Count; i++)
+            {
+                HostPrerequisiteItem item = report.Items[i];
+                if (item.Severity == PrerequisiteSeverity.RuntimeRequired
+                    && item.Status != PrerequisiteStatus.Passed
+                    && item.RemediationKind == PrerequisiteRemediationKind.ManualBios)
+                {
+                    return Get("Prerequisites.SummaryManualBiosAfterInstall");
+                }
+            }
+
+            return Get("Prerequisites.SummaryRuntimeSetupNeeded");
         }
 
         if (report.HasWarnings)
@@ -211,7 +249,7 @@ public sealed partial class SetupLoc : ObservableObject
         return Get("Prerequisites.SummaryAllMet");
     }
 
-    internal string FormatPrerequisiteTitle(PrerequisiteItem item)
+    internal string FormatPrerequisiteTitle(HostPrerequisiteItem item)
     {
         return item.Id switch
         {
@@ -229,7 +267,7 @@ public sealed partial class SetupLoc : ObservableObject
         };
     }
 
-    internal string FormatPrerequisiteDetail(PrerequisiteItem item)
+    internal string FormatPrerequisiteDetail(HostPrerequisiteItem item)
     {
         string driveLabel = item.DriveLabel ?? string.Empty;
         string measuredSize = PrerequisiteChecker.FormatBytes(item.MeasuredBytes);
@@ -263,6 +301,7 @@ public sealed partial class SetupLoc : ObservableObject
             PrerequisiteReason.BiosVirtualizationDisabled => Get("Prereq.Detail.BiosVirtualizationDisabled"),
             PrerequisiteReason.SlatNotSupported => Get("Prereq.Detail.SlatNotSupported"),
             PrerequisiteReason.VirtualMachinePlatformMissing => Get("Prereq.Detail.VirtualMachinePlatformMissing"),
+            PrerequisiteReason.VirtualMachinePlatformRebootPending => Get("Prereq.Detail.VirtualMachinePlatformRebootPending"),
             PrerequisiteReason.VmComputeDisabled => Get("Prereq.Detail.VmComputeDisabled"),
             PrerequisiteReason.HvSocketControlNotRunning => Get("Prereq.Detail.HvSocketControlNotRunning"),
             PrerequisiteReason.VirtualNetworkingMissing => Get("Prereq.Detail.VirtualNetworkingMissing"),

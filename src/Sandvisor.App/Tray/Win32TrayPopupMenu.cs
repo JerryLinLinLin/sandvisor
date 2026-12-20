@@ -91,6 +91,8 @@ internal sealed partial class Win32TrayPopupMenu : IDisposable
 
     public event Action? ExitRequested;
 
+    public bool IsVisible => _isVisible;
+
     public void SetReadyUpdateVersion(string? version)
     {
         _readyUpdateVersion = string.IsNullOrWhiteSpace(version) ? null : version.Trim();

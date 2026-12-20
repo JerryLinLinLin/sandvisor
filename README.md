@@ -66,37 +66,55 @@
 | :--- | :---: | :---: | :---: | :---: |
 | Hardware-level isolation & security | ✅ | ✅ | ❌ | ✅ |
 | Full Windows OS & kernel-mode drivers | ✅ | ⚠️¹ | ❌ | ✅ |
-| Launches in seconds | ✅ | ⚠️² | ✅ | ❌ |
-| Native windows on your desktop | ✅ | ❌ | ✅ | ⚠️³ |
-| Built-in behavior monitoring & trace graph | ✅ | ❌ | ❌ | ❌ |
-| Offline / Internet-only / Custom network modes | ✅ | ⚠️⁴ | ⚠️⁵ | ✅ |
-| Host VPN adapter routing & kill switch | ✅ | ❌ | ⚠️⁶ | ❌ |
-| Customizable templates, snapshots & saved states | ✅ | ❌ | ⚠️⁷ | ⚠️⁸ |
+| Works on Windows 11 Home | ✅ | ❌ | ✅ | ⚠️² |
+| Launches in seconds | ✅ | ⚠️³ | ✅ | ❌ |
+| Auto-clean ephemeral & persistent modes | ✅ | ⚠️⁴ | ✅ | ⚠️⁵ |
+| One-click right-click & drag-and-drop launch | ✅ | ❌ | ✅ | ❌ |
+| Native desktop windows with isolation borders | ✅ | ❌ | ✅ | ⚠️⁶ |
+| Lightweight tray controls & low idle footprint | ✅ | ❌ | ✅ | ❌ |
+| Isolated GPU acceleration & multi-GPU selection | ✅ | ⚠️⁷ | ❌ | ⚠️⁸ |
+| Real-time behavior monitoring & interactive trace graph | ✅ | ❌ | ❌ | ❌ |
+| Post-shutdown disk change review & safe artifact extraction | ✅ | ❌ | ⚠️⁹ | ❌ |
+| Offline / Internet-only / Bridge / Custom networks | ✅ | ⚠️¹⁰ | ⚠️¹¹ | ✅ |
+| Host VPN adapter routing & automatic kill switch | ✅ | ❌ | ⚠️¹² | ❌ |
+| Per-sandbox shared folders, clipboard & live controls | ✅ | ⚠️¹³ | ⚠️¹⁴ | ⚠️¹⁵ |
+| Reusable software templates & shared base OS | ✅ | ❌ | ❌ | ⚠️¹⁶ |
+| Disk snapshots & hibernation saved states | ✅ | ❌ | ❌ | ✅ |
+| Non-admin daily use & multi-user isolation | ✅ | ✅ | ✅ | ⚠️¹⁷ |
 
-¹ Windows Sandbox runs a minimal Windows image and discards state on reboot, so drivers or installers that require a restart cannot complete.<br>
-² Windows Sandbox starts fresh each time, typically taking 5 to 15 seconds.<br>
-³ Full VMs open in a separate desktop window by default; individual app windows require extra guest tools and manual setup.<br>
-⁴ Windows Sandbox only toggles networking on or off, without blocking access to your PC or local network.<br>
-⁵ Sandboxie-Plus filters connections with per-box firewall rules on your PC's existing network, without an isolated virtual network.<br>
-⁶ Sandboxie-Plus binds boxes to a network adapter at the application level, which does not cover software that bypasses standard Windows network APIs.<br>
-⁷ Sandboxie-Plus supports per-box settings and persistent boxes, without reusable OS templates, disk snapshots, or saved states.<br>
-⁸ Full VMs support snapshots, saved states, and custom hardware, while reusable templates require manual base image setup and ongoing maintenance.
+¹ Windows Sandbox runs a stripped-down Windows image missing Microsoft Store and optional system components, and discards all installed drivers and OS changes once closed.<br>
+² Hyper-V requires Windows 11 Pro or higher, while third-party hypervisors such as VMware run on Home.<br>
+³ Windows Sandbox starts fresh each time, typically taking 5 to 15 seconds.<br>
+⁴ Windows Sandbox only supports disposable sessions and discards all changes on close, with no persistent workspace mode.<br>
+⁵ Full VMs keep state persistently by default; disposable auto-clean runs require creating and restoring snapshots manually.<br>
+⁶ Full VMs open in a separate desktop window by default; individual app windows require extra guest tools and manual setup, without color-coded isolation borders.<br>
+⁷ Windows Sandbox provides only a single default virtual graphics switch, without per-sandbox toggles or multi-GPU selection.<br>
+⁸ Full VMs typically rely on emulated 3D graphics by default, while using your PC's dedicated GPU requires complex manual setup.<br>
+⁹ Sandboxie-Plus lets you browse its sandbox folder and recover user files, without full-system disk change verification.<br>
+¹⁰ Windows Sandbox only toggles networking on or off, without isolating your PC and local network while online.<br>
+¹¹ Sandboxie-Plus filters connections with rules on your PC's existing network, without an isolated virtual network.<br>
+¹² Sandboxie-Plus binds individual apps to a network adapter, which can be bypassed and lacks a system-wide disconnect kill switch.<br>
+¹³ Windows Sandbox runs a single disposable session with basic clipboard on/off only (no one-way mode); runtime toggles (Windows 11 24H2+) cover only folder sharing and basic devices, with no live network, VPN, or monitoring controls.<br>
+¹⁴ Sandboxie-Plus controls folder and clipboard access through rules on your host OS, without full peripheral and environment isolation.<br>
+¹⁵ Full VMs support shared folders and clipboard, while changing network isolation, VPN routing, or device access typically requires manual reconfiguration or a restart.<br>
+¹⁶ Full VMs support reusable templates, though base OS images must be prepared and maintained manually.<br>
+¹⁷ Full VM management typically requires administrator or specialized group permissions and lacks automatic per-user sandbox isolation across shared PC accounts.
 
 ## System Requirements
 
 | Component | Requirement |
 | :--- | :--- |
-| Operating System | Windows 11 x64 (22H2 or later; Home, Pro, Enterprise, or Education) with Virtual Machine Platform or Hyper-V enabled |
+| Operating System | Windows 11 x64 (Build 22000 or later; Home, Pro, Enterprise, or Education). Sandvisor can enable Windows Virtual Machine Platform automatically after installation |
 | Processor | 64-bit CPU with hardware virtualization (Intel VT-x or AMD-V) enabled in BIOS/UEFI |
 | Memory | 8 GB RAM minimum (16 GB or more recommended) |
 | Storage | SSD with at least 20 GB of free space |
-| Windows 11 ISO | Official Windows 11 Pro, Enterprise, or Education x64 ISO for one-time initial setup (Home ISOs omit the desktop window streaming components) |
+| Windows 11 ISO | Official Windows 11 multi-edition ISO containing Pro, Enterprise, or Education (x64) for one-time initial setup, including on Windows 11 Home PCs (Home editions inside the ISO omit desktop window streaming components) |
 
 ## Quick Start
 
 1. Download the latest installer from [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest).
 2. Run the installer (`Sandvisor-Setup-<version>-win-x64.exe`).
-3. Follow the built-in onboarding guide to import a Windows 11 ISO and start using sandboxes.
+3. Launch Sandvisor and follow the built-in onboarding guide to enable Windows Virtual Machine Platform (if needed), import a Windows 11 ISO, and start using sandboxes.
 
 ## Documentation
 

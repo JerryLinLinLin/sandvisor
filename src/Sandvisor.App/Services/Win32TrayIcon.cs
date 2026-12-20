@@ -16,17 +16,30 @@ public sealed partial class Win32TrayIcon : IDisposable
     private const uint WmTrayCallback = WmApp + 1;
     private const uint WmInvokeAction = WmApp + 2;
     private const uint WmEndSession = 0x0016;
+    private const uint WmTimer = 0x0113;
+    private const uint WmMouseMove = 0x0200;
     private const uint WmLButtonUp = 0x0202;
+    private const uint WmLButtonDblClk = 0x0203;
     private const uint WmRButtonUp = 0x0205;
     private const uint WmContextMenu = 0x007B;
+    private const uint NinSelect = 0x0400;
+    private const uint NinKeySelect = 0x0401;
+    private const uint NinPopupOpen = 0x0406;
 
     private const uint NimAdd = 0x00000000;
     private const uint NimModify = 0x00000001;
     private const uint NimDelete = 0x00000002;
+    private const uint NimSetVersion = 0x00000004;
+    private const uint NotifyIconVersion4 = 4;
 
     private const uint NifMessage = 0x00000001;
     private const uint NifIcon = 0x00000002;
     private const uint NifTip = 0x00000004;
+
+    private const nuint TimerIdHoverDwell = 1;
+    private const nuint TimerIdCursorExitWatch = 2;
+    private const uint HoverPollIntervalMs = 50;
+    private const long HoverDwellThresholdMs = 350;
 
     private const uint ImageIcon = 1;
     private const uint LrDefaultColor = 0x00000000;
@@ -43,13 +56,27 @@ public sealed partial class Win32TrayIcon : IDisposable
     private static uint s_taskbarCreatedMessage;
 
     private readonly ConcurrentQueue<Action> _postedActions = new();
+    private Func<bool>? _shouldSuppressHover;
     private nint _hwnd;
     private nint _iconHandle;
     private string _tooltipText;
     private bool _iconAdded;
+    private bool _hoverDwellArmed;
+    private long _hoverDwellStartedTickMs;
+    private bool _waitForCursorExitBeforeHover;
+    private bool _suppressNextLeftButtonUp;
+    private long _lastDoubleClickTickMs;
+    private long _lastLeftClickTickMs;
+    private long _lastRightClickTickMs;
     private bool _disposed;
 
     public event Action? LeftClicked;
+
+    public event Action<int, int, int, int>? LeftClickedWithAnchor;
+
+    public event Action? LeftDoubleClicked;
+
+    public event Action<int, int, int, int>? Hovered;
 
     public event Action<int, int>? RightClicked;
 
@@ -58,6 +85,76 @@ public sealed partial class Win32TrayIcon : IDisposable
     public event Action? SystemResumed;
 
     internal nint WindowHandle => _hwnd;
+
+    internal void SetHoverSuppression(Func<bool>? shouldSuppressHover)
+    {
+        _shouldSuppressHover = shouldSuppressHover;
+    }
+
+    internal void SuppressHoverUntilCursorExitsIcon()
+    {
+        if (_disposed || _hwnd == nint.Zero)
+        {
+            return;
+        }
+
+        CancelHoverDwell();
+        _waitForCursorExitBeforeHover = true;
+        _ = SetTimer(_hwnd, TimerIdCursorExitWatch, HoverPollIntervalMs, nint.Zero);
+    }
+
+    internal bool TryGetIconRect(out int left, out int top, out int right, out int bottom)
+    {
+        if (TryGetActualIconRect(out left, out top, out right, out bottom))
+        {
+            return true;
+        }
+
+        if (GetCursorPos(out Win32Point pt))
+        {
+            left = pt.X - 12;
+            top = pt.Y - 12;
+            right = pt.X + 12;
+            bottom = pt.Y + 12;
+            return true;
+        }
+
+        left = 0;
+        top = 0;
+        right = 0;
+        bottom = 0;
+        return false;
+    }
+
+    private bool TryGetActualIconRect(out int left, out int top, out int right, out int bottom)
+    {
+        if (!_disposed && _hwnd != nint.Zero && _iconAdded)
+        {
+            var identifier = new NotifyIconIdentifier
+            {
+                CbSize = (uint)Marshal.SizeOf<NotifyIconIdentifier>(),
+                Hwnd = _hwnd,
+                UId = TrayIconId,
+            };
+
+            if (ShellNotifyIconGetRect(in identifier, out Win32Rect rect) == 0
+                && rect.Right > rect.Left
+                && rect.Bottom > rect.Top)
+            {
+                left = rect.Left;
+                top = rect.Top;
+                right = rect.Right;
+                bottom = rect.Bottom;
+                return true;
+            }
+        }
+
+        left = 0;
+        top = 0;
+        right = 0;
+        bottom = 0;
+        return false;
+    }
 
     internal bool PostToTrayThread(Action action)
     {
@@ -135,6 +232,9 @@ public sealed partial class Win32TrayIcon : IDisposable
 
         if (_hwnd != nint.Zero)
         {
+            _ = KillTimer(_hwnd, TimerIdHoverDwell);
+            _ = KillTimer(_hwnd, TimerIdCursorExitWatch);
+
             if (_iconAdded)
             {
                 NotifyIconDataW data = BuildNotifyIconData(0);
@@ -177,6 +277,102 @@ public sealed partial class Win32TrayIcon : IDisposable
 
         NotifyIconDataW data = BuildNotifyIconData(flags);
         _iconAdded = ShellNotifyIconW(NimAdd, ref data);
+        if (_iconAdded)
+        {
+            // Opt into NOTIFYICON_VERSION_4 without NIF_SHOWTIP so Windows suppresses the duplicate
+            // standard tooltip while keeping szTip available for accessibility and taskbar settings.
+            NotifyIconDataW versionData = BuildNotifyIconData(0);
+            versionData.TimeoutOrVersion = NotifyIconVersion4;
+            _ = ShellNotifyIconW(NimSetVersion, ref versionData);
+        }
+    }
+
+    private void BeginOrContinueHoverDwell()
+    {
+        if (_disposed || _hwnd == nint.Zero || _waitForCursorExitBeforeHover)
+        {
+            return;
+        }
+
+        if (_shouldSuppressHover?.Invoke() == true)
+        {
+            CancelHoverDwell();
+            return;
+        }
+
+        if (!_hoverDwellArmed)
+        {
+            _hoverDwellArmed = true;
+            _hoverDwellStartedTickMs = Environment.TickCount64;
+            _ = SetTimer(_hwnd, TimerIdHoverDwell, HoverPollIntervalMs, nint.Zero);
+        }
+    }
+
+    private void CancelHoverDwell()
+    {
+        if (_hoverDwellArmed && _hwnd != nint.Zero)
+        {
+            _hoverDwellArmed = false;
+            _hoverDwellStartedTickMs = 0;
+            _ = KillTimer(_hwnd, TimerIdHoverDwell);
+        }
+    }
+
+    private void OnHoverDwellTimerTick()
+    {
+        if (_disposed || !_hoverDwellArmed || _waitForCursorExitBeforeHover || _shouldSuppressHover?.Invoke() == true)
+        {
+            CancelHoverDwell();
+            return;
+        }
+
+        if (!IsCursorOverTrayIcon(out int left, out int top, out int right, out int bottom))
+        {
+            CancelHoverDwell();
+            return;
+        }
+
+        if (Environment.TickCount64 - _hoverDwellStartedTickMs >= HoverDwellThresholdMs)
+        {
+            CancelHoverDwell();
+            Hovered?.Invoke(left, top, right, bottom);
+        }
+    }
+
+    private void OnCursorExitWatchTick()
+    {
+        if (_disposed || !_waitForCursorExitBeforeHover)
+        {
+            if (_hwnd != nint.Zero)
+            {
+                _ = KillTimer(_hwnd, TimerIdCursorExitWatch);
+            }
+
+            return;
+        }
+
+        if (!IsCursorOverTrayIcon(out _, out _, out _, out _))
+        {
+            _waitForCursorExitBeforeHover = false;
+            if (_hwnd != nint.Zero)
+            {
+                _ = KillTimer(_hwnd, TimerIdCursorExitWatch);
+            }
+        }
+    }
+
+    private bool IsCursorOverTrayIcon(out int left, out int top, out int right, out int bottom)
+    {
+        if (!TryGetActualIconRect(out left, out top, out right, out bottom) || !GetCursorPos(out Win32Point pt))
+        {
+            return false;
+        }
+
+        const int PaddingPx = 4;
+        return pt.X >= left - PaddingPx
+            && pt.X <= right + PaddingPx
+            && pt.Y >= top - PaddingPx
+            && pt.Y <= bottom + PaddingPx;
     }
 
     private unsafe NotifyIconDataW BuildNotifyIconData(uint flags)
@@ -303,14 +499,76 @@ public sealed partial class Win32TrayIcon : IDisposable
                 if (msg == WmTrayCallback)
                 {
                     uint mouseMsg = unchecked((uint)(lParam & 0xFFFF));
-                    if (mouseMsg == WmLButtonUp)
+                    if (mouseMsg == WmMouseMove)
                     {
+                        instance.BeginOrContinueHoverDwell();
+                        return nint.Zero;
+                    }
+
+                    if (mouseMsg == NinPopupOpen)
+                    {
+                        if (!instance._waitForCursorExitBeforeHover
+                            && instance._shouldSuppressHover?.Invoke() != true
+                            && instance.IsCursorOverTrayIcon(out int left, out int top, out int right, out int bottom))
+                        {
+                            instance.CancelHoverDwell();
+                            instance.Hovered?.Invoke(left, top, right, bottom);
+                        }
+
+                        return nint.Zero;
+                    }
+
+                    if (mouseMsg == WmLButtonDblClk)
+                    {
+                        long now = Environment.TickCount64;
+                        instance.SuppressHoverUntilCursorExitsIcon();
+                        instance._suppressNextLeftButtonUp = true;
+                        instance._lastDoubleClickTickMs = now;
+                        instance._lastLeftClickTickMs = now;
+                        instance.LeftDoubleClicked?.Invoke();
+                        return nint.Zero;
+                    }
+
+                    if (mouseMsg is WmLButtonUp or NinKeySelect or NinSelect)
+                    {
+                        long now = Environment.TickCount64;
+                        if (mouseMsg == WmLButtonUp && instance._suppressNextLeftButtonUp)
+                        {
+                            instance._suppressNextLeftButtonUp = false;
+                            if (now - instance._lastDoubleClickTickMs < 600)
+                            {
+                                instance._lastLeftClickTickMs = now;
+                                return nint.Zero;
+                            }
+                        }
+
+                        if (mouseMsg == NinSelect && now - instance._lastLeftClickTickMs < 140)
+                        {
+                            return nint.Zero;
+                        }
+
+                        instance._suppressNextLeftButtonUp = false;
+                        instance._lastLeftClickTickMs = now;
+                        instance.CancelHoverDwell();
+                        if (instance.TryGetIconRect(out int left, out int top, out int right, out int bottom))
+                        {
+                            instance.LeftClickedWithAnchor?.Invoke(left, top, right, bottom);
+                        }
+
                         instance.LeftClicked?.Invoke();
                         return nint.Zero;
                     }
 
                     if (mouseMsg is WmRButtonUp or WmContextMenu)
                     {
+                        long now = Environment.TickCount64;
+                        if (now - instance._lastRightClickTickMs < 120)
+                        {
+                            return nint.Zero;
+                        }
+
+                        instance._lastRightClickTickMs = now;
+                        instance.SuppressHoverUntilCursorExitsIcon();
                         if (GetCursorPos(out Win32Point cursor))
                         {
                             instance.RightClicked?.Invoke(cursor.X, cursor.Y);
@@ -318,6 +576,19 @@ public sealed partial class Win32TrayIcon : IDisposable
 
                         return nint.Zero;
                     }
+                }
+                else if (msg == WmTimer)
+                {
+                    if (wParam == TimerIdHoverDwell)
+                    {
+                        instance.OnHoverDwellTimerTick();
+                    }
+                    else if (wParam == TimerIdCursorExitWatch)
+                    {
+                        instance.OnCursorExitWatchTick();
+                    }
+
+                    return nint.Zero;
                 }
                 else if (msg == WmInvokeAction)
                 {
@@ -368,6 +639,24 @@ public sealed partial class Win32TrayIcon : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    private struct Win32Rect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NotifyIconIdentifier
+    {
+        public uint CbSize;
+        public nint Hwnd;
+        public uint UId;
+        public Guid GuidItem;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private unsafe struct WndClassExW
     {
         public uint Size;
@@ -408,6 +697,19 @@ public sealed partial class Win32TrayIcon : IDisposable
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool ShellNotifyIconW(uint dwMessage, ref NotifyIconDataW lpData);
+
+    [LibraryImport("shell32.dll", EntryPoint = "Shell_NotifyIconGetRect")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int ShellNotifyIconGetRect(in NotifyIconIdentifier identifier, out Win32Rect iconLocation);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nuint SetTimer(nint hWnd, nuint nIDEvent, uint uElapse, nint lpTimerFunc);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool KillTimer(nint hWnd, nuint uIDEvent);
 
     [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

@@ -9,6 +9,8 @@ using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
 using Sandvisor.App.Tray;
 using Sandvisor.App.ViewModels;
+using Sandvisor.App.Views;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 
 namespace Sandvisor.App;
@@ -48,6 +50,8 @@ public sealed partial class App : Application, IDisposable
     public static Func<IRailSessionController>? RailControllerFactory { get; set; }
 
     public static Func<IUpdateClientService>? UpdateServiceFactory { get; set; }
+
+    public static HostPrerequisiteItem? UnsupportedOsCheckOverride { get; set; }
 
     public static MainViewModel? CurrentMainViewModel { get; private set; }
 
@@ -137,6 +141,26 @@ public sealed partial class App : Application, IDisposable
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             _desktopLifetime = desktop;
+
+            if (UnsupportedOsCheckOverride is { } unsupportedOsCheck)
+            {
+                desktop.ShutdownMode = ShutdownMode.OnMainWindowClose;
+                desktop.MainWindow = new UnsupportedOsWindow(unsupportedOsCheck);
+                desktop.Exit += (_, _) =>
+                {
+                    UnsupportedOsCheckOverride = null;
+                    if (_languageHandlerAttached)
+                    {
+                        _languageHandlerAttached = false;
+                        SandvisorLocalizer.LanguageChanged -= OnLocalizerLanguageChanged;
+                    }
+
+                    _desktopLifetime = null;
+                };
+                base.OnFrameworkInitializationCompleted();
+                return;
+            }
+
             IReadOnlyList<string> rawArgs = desktop.Args is { Length: > 0 } ? desktop.Args : [];
 
             ISandvisorBackendClient? backend = _injectedBackend ?? BackendClientFactory?.Invoke();

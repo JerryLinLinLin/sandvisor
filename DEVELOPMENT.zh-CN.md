@@ -29,7 +29,7 @@ dotnet build Sandvisor.slnx -c Release -p:TreatWarningsAsErrors=true
 
 ### 常规回归测试套件（无需管理员权限或 Hyper-V）
 
-涵盖磁盘差分、IPC 通信、行为数据存储、多语言目录一致性校验以及 Avalonia 无头界面交互测试：
+涵盖磁盘差分、IPC 通信、行为数据存储、自动更新校验、本机安全加固、多语言目录一致性校验以及 Avalonia 无头界面交互测试：
 
 ```powershell
 dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj -c Release --filter "Category!=PrivilegedHyperV"
@@ -76,6 +76,7 @@ Pull Request 规范、测试要求、文档同步原则以及必填的 AI 辅助
 ## 发布版本与代码签名
 
 - **本地构建保持未签名**：`Build-Installer.ps1` 仅用于本地构建未签名开发安装包（其 `-StageOnly` 与 `-PackOnly` 开关供 CI 将编译与签名步骤隔离）。
-- **预发布版本（Pre-release）**：推送带连字符后缀的 SemVer 标签（如 `v1.3.0-rc.1`、`v1.3.0-beta.1`）会触发 `.github/workflows/release.yml`，通过受保护的 `release-signing` GitHub Environment 对主机侧二进制（`Sandvisor.App.exe`、`Sandvisor.Service.exe`、`sandvisor-cli.exe`、`Sandvisor.ShellExt.dll`、`e_sqlite3.dll`）进行签名，动态打包并签名 `Sandvisor.ShellExt.msix`，再对最终安装器进行签名（保持 Guest 侧组件未签名及第三方原有签名不变），随后自动发布为 GitHub **Pre-release**，不会覆盖 `Latest` 稳定版。
+- **预发布版本（Pre-release）**：推送带连字符后缀的 SemVer 标签（如 `v1.3.0-rc.1`、`v1.3.0-beta.1`）会触发 `.github/workflows/release.yml`，通过受保护的 `release-signing` GitHub Environment 对本机侧二进制（`Sandvisor.App.exe`、`Sandvisor.Service.exe`、`sandvisor-cli.exe`、`Sandvisor.ShellExt.dll`、`e_sqlite3.dll`）进行签名，动态打包并签名 `Sandvisor.ShellExt.msix`，再对最终安装器进行签名（保持沙盒代理组件未签名及第三方原有签名不变），随后自动发布为 GitHub **Pre-release**，不会覆盖 `Latest` 稳定版。
 - **正式版本**：推送不带后缀的正式标签（如 `v1.3.0`）会执行相同的校验与签名流程，并自动更新为 `Latest` 正式版。
+- **自动更新清单发布**：签名正式版或预发布版推送到 GitHub Releases 后，串行执行的 `publish-update-manifest` 任务会按 SemVer 2.0.0 单调递增校验同步更新 `gh-pages` 分支上的 `updates/prerelease.json`（正式版同时更新 `updates/stable.json`）。
 - **手动触发测试包**：也可以在 `main` 分支通过 `workflow_dispatch` 手动触发构建，仅上传签名测试产物供下载（或关闭 `sign` 生成未签名测试产物；未签名构建不允许发布为 GitHub Release）。若目标提交已通过 `ci-gate`，工作流会自动跳过重复的回归测试。

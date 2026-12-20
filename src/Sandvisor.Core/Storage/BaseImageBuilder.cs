@@ -1806,7 +1806,8 @@ public sealed partial class BaseImageBuilder
         Directory.CreateDirectory(guestAgentDir);
 
         string destinationExe = Path.Combine(guestAgentDir, guestLayout.GuestAgentFileName);
-        File.Copy(guestAgentBinaryPath, destinationExe, overwrite: true);
+        await PeAuthenticodeStripper.CopyStrippedToFileAsync(guestAgentBinaryPath, destinationExe, cancellationToken)
+            .ConfigureAwait(false);
 
         string? hostAgentDir = Path.GetDirectoryName(Path.GetFullPath(guestAgentBinaryPath));
         if (!string.IsNullOrEmpty(hostAgentDir))
@@ -1830,10 +1831,10 @@ public sealed partial class BaseImageBuilder
 
                 if (File.Exists(hostHevPath))
                 {
-                    File.Copy(
+                    await PeAuthenticodeStripper.CopyStrippedToFileAsync(
                         hostHevPath,
                         Path.Combine(guestVpnDir, guestLayout.GuestVpnTunnelFileName),
-                        overwrite: true);
+                        cancellationToken).ConfigureAwait(false);
                 }
             }
         }

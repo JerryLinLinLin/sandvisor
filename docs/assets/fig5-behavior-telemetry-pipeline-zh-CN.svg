@@ -35,7 +35,7 @@
   </defs>
 
   <rect width="1080" height="540" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">图 5  沙盒操作系统层行为监控与离线核验管线</text>
+  <text x="40" y="38" class="f h1">图 7  沙盒操作系统层行为监控、防滥用边界与离线核验管线</text>
 
   <!-- Left Zone: Isolated Sandbox VM -->
   <rect x="40" y="58" width="452" height="446" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
@@ -86,14 +86,14 @@
 
   <!-- Right Zone: Host Control Plane & Inspector -->
   <rect x="564" y="58" width="476" height="446" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="582" y="80" class="f zone">宿主机控制层与行为检查器</text>
+  <text x="582" y="80" class="f zone">本机控制层与行为检查器</text>
 
   <!-- Node 6: Multi-Condition Filter & Forensics Drawer -->
   <rect x="582" y="96" width="440" height="74" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
   <circle cx="606" cy="133" r="10" fill="#1D1D1F"/><text x="606" y="133" class="f num">6</text>
   <use href="#i-filter" x="628" y="124" width="17" height="17" class="ic" stroke="#6E6E73"/>
   <text x="655" y="129" class="f node">多条件筛选器与侧边详情抽屉</text>
-  <text x="655" y="147" class="f meta">单列筛选、全局 AND/OR 组合条件与衍生物导出</text>
+  <text x="655" y="147" class="f meta">单列筛选、全局 AND/OR 条件与限额衍生物导出</text>
 
   <!-- Arrow 5 -> 6 -->
   <line x1="802" y1="204" x2="802" y2="174" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
@@ -115,11 +115,11 @@
   <circle cx="604" cy="362" r="10" fill="#0071E3"/><text x="604" y="362" class="f num">3</text>
   <use href="#i-server" x="622" y="353" width="16" height="16" class="ic" stroke="#0071E3"/>
   <text x="646" y="366" class="f node-inv">SQLite WAL 存储</text>
-  <text x="646" y="383" class="f meta-inv">每沙盒独立数据库</text>
+  <text x="646" y="383" class="f meta-inv">2 MB 缓存与空闲释放</text>
 
   <rect x="596" y="398" width="184" height="72" rx="6" fill="#2C2C2E" stroke="#48484A"/>
-  <text x="608" y="420" class="f node-inv-sm">配额管理与安全查询</text>
-  <text x="608" y="438" class="f meta-inv-sm">可配置滚动容量清理</text>
+  <text x="608" y="420" class="f node-inv-sm">配额与防滥用守卫</text>
+  <text x="608" y="438" class="f meta-inv-sm">PNG 头部核验与 512 上限</text>
   <text x="608" y="454" class="f meta-inv-sm">字段白名单与参数绑定</text>
 
   <!-- Arrow 4 -> 3 -->
@@ -130,12 +130,12 @@
   <circle cx="840" cy="362" r="10" fill="#1D1D1F"/><text x="840" y="362" class="f num">4</text>
   <use href="#i-drive" x="858" y="353" width="16" height="16" class="ic" stroke="#6E6E73"/>
   <text x="882" y="366" class="f node">离线磁盘差分核验</text>
-  <text x="882" y="383" class="f meta">只读 VHDX 变更扫描</text>
+  <text x="882" y="383" class="f meta">有界只读 VHDX 扫描</text>
 
   <rect x="832" y="398" width="176" height="72" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
   <text x="844" y="420" class="f node-sm">顺序只读挂载比对</text>
-  <text x="844" y="438" class="f meta-sm">阻断符号链接路径穿越</text>
-  <text x="844" y="454" class="f meta-sm">SHA-256 摘要与 ZIP 导出</text>
+  <text x="844" y="438" class="f meta-sm">阻断符号链接与稀疏文件</text>
+  <text x="844" y="454" class="f meta-sm">512 MiB 哈希与 45 秒上限</text>
 
   <!-- Center Isolation Wall & Cross-boundary HvSocket Pipe -->
   <line x1="528" y1="58" x2="528" y2="504" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
@@ -144,6 +144,6 @@
   <text x="528" y="181" class="f edge">HvSocket</text>
 
   <line x1="474" y1="410" x2="578" y2="410" stroke="#0071E3" stroke-width="2" marker-end="url(#a-blue)"/>
-  <rect x="480" y="376" width="96" height="22" rx="11" fill="#0071E3"/>
-  <text x="528" y="387" class="f num">HvSocket 批次</text>
+  <rect x="478" y="376" width="100" height="22" rx="11" fill="#0071E3"/>
+  <text x="528" y="387" class="f num">SVA1 认证批次</text>
 </svg>

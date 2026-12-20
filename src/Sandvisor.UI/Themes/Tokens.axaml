@@ -49,9 +49,14 @@
           <SolidColorBrush x:Key="DangerHoverBrush" Color="#B91C1C" />
           <SolidColorBrush x:Key="DangerSoftBrush" Color="#14DC2626" />
 
+          <SolidColorBrush x:Key="SegTrackBgBrush" Color="#EBEEF3" />
+          <SolidColorBrush x:Key="SegTrackBorderBrush" Color="#EBEEF3" />
+          <SolidColorBrush x:Key="SegBtnBgBrush" Color="#00FFFFFF" />
+          <SolidColorBrush x:Key="SegHoverBgBrush" Color="#0D0F172A" />
+          <SolidColorBrush x:Key="SegPressedBgBrush" Color="#160F172A" />
           <SolidColorBrush x:Key="SegActiveBgBrush" Color="#FFFFFF" />
-          <SolidColorBrush x:Key="SegActiveBorderBrush" Color="#E2E6EE" />
-          <SolidColorBrush x:Key="SegActiveFgBrush" Color="#0066CC" />
+          <SolidColorBrush x:Key="SegActiveFgBrush" Color="#111827" />
+          <BoxShadows x:Key="SegActiveShadow">0 1 2 0 #1A0F172A, 0 0 1 0 #120F172A</BoxShadows>
           <SolidColorBrush x:Key="MaskBgBrush" Color="#5C0F172A" />
           <SolidColorBrush x:Key="PopBorderBrush" Color="#180F172A" />
           <SolidColorBrush x:Key="TooltipBgBrush" Color="#FFFFFF" />
@@ -114,9 +119,14 @@
           <SolidColorBrush x:Key="DangerHoverBrush" Color="#B91C1C" />
           <SolidColorBrush x:Key="DangerSoftBrush" Color="#14DC2626" />
 
+          <SolidColorBrush x:Key="SegTrackBgBrush" Color="#EBEEF3" />
+          <SolidColorBrush x:Key="SegTrackBorderBrush" Color="#EBEEF3" />
+          <SolidColorBrush x:Key="SegBtnBgBrush" Color="#00FFFFFF" />
+          <SolidColorBrush x:Key="SegHoverBgBrush" Color="#0D0F172A" />
+          <SolidColorBrush x:Key="SegPressedBgBrush" Color="#160F172A" />
           <SolidColorBrush x:Key="SegActiveBgBrush" Color="#FFFFFF" />
-          <SolidColorBrush x:Key="SegActiveBorderBrush" Color="#E2E6EE" />
-          <SolidColorBrush x:Key="SegActiveFgBrush" Color="#0066CC" />
+          <SolidColorBrush x:Key="SegActiveFgBrush" Color="#111827" />
+          <BoxShadows x:Key="SegActiveShadow">0 1 2 0 #1A0F172A, 0 0 1 0 #120F172A</BoxShadows>
           <SolidColorBrush x:Key="MaskBgBrush" Color="#5C0F172A" />
           <SolidColorBrush x:Key="PopBorderBrush" Color="#180F172A" />
           <SolidColorBrush x:Key="TooltipBgBrush" Color="#FFFFFF" />
@@ -180,9 +190,14 @@
           <SolidColorBrush x:Key="DangerHoverBrush" Color="#DC2626" />
           <SolidColorBrush x:Key="DangerSoftBrush" Color="#22EF4444" />
 
-          <SolidColorBrush x:Key="SegActiveBgBrush" Color="#2E3138" />
-          <SolidColorBrush x:Key="SegActiveBorderBrush" Color="#40444F" />
-          <SolidColorBrush x:Key="SegActiveFgBrush" Color="#4B9EFF" />
+          <SolidColorBrush x:Key="SegTrackBgBrush" Color="#121316" />
+          <SolidColorBrush x:Key="SegTrackBorderBrush" Color="#26282F" />
+          <SolidColorBrush x:Key="SegBtnBgBrush" Color="#002C2F37" />
+          <SolidColorBrush x:Key="SegHoverBgBrush" Color="#0EFFFFFF" />
+          <SolidColorBrush x:Key="SegPressedBgBrush" Color="#17FFFFFF" />
+          <SolidColorBrush x:Key="SegActiveBgBrush" Color="#2C2F37" />
+          <SolidColorBrush x:Key="SegActiveFgBrush" Color="#F3F4F6" />
+          <BoxShadows x:Key="SegActiveShadow">0 1 2 0 #80000000, inset 0 1 0 0 #18FFFFFF</BoxShadows>
           <SolidColorBrush x:Key="MaskBgBrush" Color="#8F000000" />
           <SolidColorBrush x:Key="PopBorderBrush" Color="#26FFFFFF" />
           <SolidColorBrush x:Key="TooltipBgBrush" Color="#26282E" />

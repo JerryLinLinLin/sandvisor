@@ -44,4 +44,8 @@ public static class IpcCommands
     public const string StageVerifiedUpdatePackage = IpcCommandNames.StageVerifiedUpdatePackage;
     public const string CancelLaunchOperation = IpcCommandNames.CancelLaunchOperation;
     public const string UnmountSessionShare = IpcCommandNames.UnmountSessionShare;
+    public const string GetHostPrerequisites = IpcCommandNames.GetHostPrerequisites;
+    public const string RemediateHostPrerequisites = IpcCommandNames.RemediateHostPrerequisites;
+    public const string GetHostRemediationProgress = IpcCommandNames.GetHostRemediationProgress;
+    public const string RequestSystemRestart = IpcCommandNames.RequestSystemRestart;
 }
