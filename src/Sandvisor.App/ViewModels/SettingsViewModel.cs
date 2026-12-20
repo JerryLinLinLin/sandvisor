@@ -21,7 +21,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 {
     public const string GitHubUsername = "JerryLinLinLin";
     public const string ProjectRepositoryUrl = "https://github.com/JerryLinLinLin/sandvisor";
-    public const string PrivacyPolicyUrl = "https://jerrylinlinlin.github.io/sandvisor/privacy.html";
+    public const string PrivacyPolicyUrl = $"{ProjectRepositoryUrl}/blob/main/PRIVACY.md";
     public const string AppAuthorDisplay = $"by {GitHubUsername}";
 
     private const int SliderDebounceDelayMs = 350;

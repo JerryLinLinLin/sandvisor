@@ -20,8 +20,8 @@ Sandvisor is an open-source (Apache-2.0) Windows 11 x64 desktop application that
 - Silent uninstall (`QuietUninstallString`): `"C:\Program Files\Sandvisor\Sandvisor-Setup.exe" --uninstall --silent`
   - Executes synchronously (returns exit code `0` only after `SandvisorService`, registry entries, shortcuts, `C:\Program Files\Sandvisor`, per-user `%LOCALAPPDATA%\Sandvisor` cache/logs, and empty `C:\ProgramData\Sandvisor` are completely removed; returns `3010` if a locked file required reboot-deferred cleanup).
 - Sandvisor includes an opt-outable, Authenticode-verified in-app updater (Settings -> Software Updates) in compliance with Policy `10.2.9` / `10.2.5`.
-- Public installer exit code documentation (`genericDocUrl`): `https://jerrylinlinlin.github.io/sandvisor/installer-exit-codes.html`
-- Privacy Policy (`Policy 10.5.1`): `https://jerrylinlinlin.github.io/sandvisor/privacy.html` (zero usage telemetry, zero crash uploads, zero personal data collection).
+- Public installer exit code documentation (`genericDocUrl`): `https://github.com/JerryLinLinLin/sandvisor/blob/main/docs/store/installer-exit-codes.md`
+- Privacy Policy (`Policy 10.5.1`): `https://github.com/JerryLinLinLin/sandvisor/blob/main/PRIVACY.md` (zero usage telemetry, zero crash uploads, zero personal data collection).
 
 **Testing Steps for Certification Reviewers**
 1. **Silent Install & Launch (Windows 11 x64)**:

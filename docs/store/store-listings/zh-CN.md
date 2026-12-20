@@ -36,4 +36,4 @@ Sandvisor 让你在硬件隔离的 Windows 11 沙盒中安全运行未知程序�
 ## 相关链接
 - **项目主页**：https://github.com/JerryLinLinLin/sandvisor
 - **问题反馈**：https://github.com/JerryLinLinLin/sandvisor/issues
-- **隐私政策**：https://jerrylinlinlin.github.io/sandvisor/privacy.html
+- **隐私政策**：https://github.com/JerryLinLinLin/sandvisor/blob/main/PRIVACY.md

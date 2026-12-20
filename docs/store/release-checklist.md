@@ -8,9 +8,9 @@
 
 ## 2. Pre-Submission Verification (Before Every Store Release)
 
-1. Confirm `.github/workflows/publish-privacy-page.yml` has run on `main` and verify both static URLs return HTTP `200 OK`:
-   - Privacy Policy: `https://jerrylinlinlin.github.io/sandvisor/privacy.html`
-   - Installer Exit Codes (`genericDocUrl`): `https://jerrylinlinlin.github.io/sandvisor/installer-exit-codes.html`
+1. Verify both public repository documentation URLs on `main` return HTTP `200 OK`:
+   - Privacy Policy: `https://github.com/JerryLinLinLin/sandvisor/blob/main/PRIVACY.md`
+   - Installer Exit Codes (`genericDocUrl`): `https://github.com/JerryLinLinLin/sandvisor/blob/main/docs/store/installer-exit-codes.md`
 2. Tag and publish a signed stable release (`vX.Y.Z`) through `.github/workflows/release.yml`:
    - Confirm the release signing job passed the all-PE `Valid` audit and the post-sign `hev-socks5-tunnel.exe` `CryptCATAdminCalcHashFromFileHandle2` SHA-256 gate.
    - Confirm the final asset `Sandvisor-Setup-<version>-win-x64.exe` and `SHA256SUMS.txt` are live on GitHub Releases.
@@ -25,7 +25,7 @@
 - **Package type**: Win32 EXE (Policy `10.2.9`)
 - **Architecture**: `x64`
 - **Silent install switches**: `--silent --no-launch --no-autostart --no-desktop-shortcut`
-- **Installer exit codes (`genericDocUrl`)**: `https://jerrylinlinlin.github.io/sandvisor/installer-exit-codes.html`
+- **Installer exit codes (`genericDocUrl`)**: `https://github.com/JerryLinLinLin/sandvisor/blob/main/docs/store/installer-exit-codes.md`
   - `0` → Success
   - `1` → Generic Error
   - `2` → Invalid Arguments
@@ -34,7 +34,7 @@
   - `5` → Downgrade Rejected
   - `6` → Disk Full
   - `3010` → Reboot Required
-- **Privacy Policy URL**: `https://jerrylinlinlin.github.io/sandvisor/privacy.html`
+- **Privacy Policy URL**: `https://github.com/JerryLinLinLin/sandvisor/blob/main/PRIVACY.md`
 - **Store Listings**: Copy localized titles, descriptions, and feature bullets from `docs/store/store-listings/{en-US,zh-CN,zh-TW,ja-JP}.md`.
 - **Notes for Certification**: Paste `docs/store/certification-notes.md`.
 
