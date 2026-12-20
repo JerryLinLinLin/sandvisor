@@ -26,10 +26,10 @@
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-context-menu-dark.png">
-        <img src="docs/images/feature-context-menu-light.png" alt="Windows 11 File Explorer multi-select Sandvisor context menu, per-item Launch Options dialog, and silent launch progress notification">
+        <img src="docs/images/feature-context-menu-light.png" alt="Windows 11 File Explorer multi-select Sandvisor context menu, per-item Launch Options dialog, and background launch progress notification">
       </picture>
-      <p><strong>Right-Click Multi-Select &amp; Silent Launch</strong></p>
-      <p>Right-click single or multiple files and folders in Windows 11 File Explorer to run them directly in Sandvisor. Pick auto-clean or keep-data sessions, or choose isolated copy, read-only sharing, or confirmation-gated read-write access per item in Launch Options. One-click menu launches run silently in the background with a cancellable Windows 11 progress notification.</p>
+      <p><strong>Right-Click Multi-Select &amp; Launch Options</strong></p>
+      <p>Right-click single or multiple files and folders in Windows 11 File Explorer to run them directly in Sandvisor. Pick auto-clean or keep-data sessions, or choose isolated copy, read-only sharing, or confirmation-gated read-write access per item in Launch Options. One-click menu launches run in the background with a cancellable Windows 11 progress notification.</p>
     </td>
     <td width="50%" valign="top">
       <picture>

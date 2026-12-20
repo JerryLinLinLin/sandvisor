@@ -26,10 +26,10 @@
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-context-menu-dark.png">
-        <img src="docs/images/feature-context-menu-light.png" alt="Windows 11 檔案總管多選右鍵 Sandvisor 選單、逐項啟動選項視窗與靜默啟動進度通知">
+        <img src="docs/images/feature-context-menu-light.png" alt="Windows 11 檔案總管多選右鍵 Sandvisor 選單、逐項啟動選項視窗與背景啟動進度通知">
       </picture>
-      <p><strong>右鍵多選與多方式靜默執行</strong></p>
-      <p>在 Windows 11 檔案總管中單選或多選檔案與資料夾，即可透過右鍵選單直接送入沙盒執行。可依需求選擇自動清除或保留資料，或在啟動選項中逐項指定隔離複製、唯讀共用或二次確認讀寫共用。一鍵啟動會在背景靜默執行，透過 Windows 11 原生進度通知即時顯示進度並支援隨時取消。</p>
+      <p><strong>右鍵多選與多種執行方式</strong></p>
+      <p>在 Windows 11 檔案總管中單選或多選檔案與資料夾，即可透過右鍵選單直接送入沙盒執行。可依需求選擇自動清除或保留資料，或在啟動選項中逐項指定隔離複製、唯讀共用或二次確認讀寫共用。一鍵啟動會在背景直接執行，透過 Windows 11 原生進度通知即時顯示進度並支援隨時取消。</p>
     </td>
     <td width="50%" valign="top">
       <picture>
