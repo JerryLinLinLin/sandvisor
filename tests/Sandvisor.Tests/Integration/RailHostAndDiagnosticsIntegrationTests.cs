@@ -879,7 +879,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
                 ReadyUpdateVersion: null,
                 RunningSandboxes: []);
 
-            // 1. Default active state (no hover): calm metadata zones, zero inline action zones.
+            // 1. Default active state (no hover): distilled 304px flyout, calm right-aligned metadata strip, zero inline action zones.
             byte[] lightDefault = Win32TrayStatusFlyout.RenderSnapshotToBgra(
                 activeSnapshot,
                 isDarkMode: false,
@@ -889,11 +889,13 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
                 out int defaultW,
                 out int defaultH,
                 out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> defaultZones);
-            Assert.Equal(320, defaultW);
-            Assert.True(defaultH > 180);
+            Assert.Equal(304, defaultW);
+            Assert.InRange(defaultH, 150, 200);
             Assert.Equal(defaultW * defaultH * 4, lightDefault.Length);
             Assert.DoesNotContain(defaultZones, static z => z.Kind == "SandboxAction");
-            Assert.Contains(defaultZones, static z => z.Kind == "MetaBadge" && z.SandboxId == "sb-office");
+            Assert.Equal(2, defaultZones.Count(static z => z.Kind == "MetaBadge" && z.SandboxId == "sb-office"));
+            Assert.Equal(3, defaultZones.Count(static z => z.Kind == "MetaBadge" && z.SandboxId == "sb-sample"));
+            Assert.Equal(3, defaultZones.Count(static z => z.Kind == "MetaBadge" && z.SandboxId == "sb-finance"));
 
             // Verify Light vs Dark theme canvas polarity (center background pixel).
             byte[] darkDefault = Win32TrayStatusFlyout.RenderSnapshotToBgra(
@@ -907,7 +909,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
                 out _);
             Assert.Equal(defaultW, darkW);
             Assert.Equal(defaultH, darkH);
-            int sampleOffset = ((defaultW * 6) + 160) * 4;
+            int sampleOffset = ((defaultW * 4) + 150) * 4;
             Assert.True(lightDefault[sampleOffset + 2] > 240, "Light theme background should be white.");
             Assert.True(darkDefault[sampleOffset + 2] < 60, "Dark theme background should be graphite.");
 
@@ -971,7 +973,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
             Assert.True(unrespByAction[TraySandboxActionKind.Stop].Enabled);
             Assert.False(string.IsNullOrWhiteSpace(unrespByAction[TraySandboxActionKind.Hibernate].Tooltip));
 
-            // 5. Update + Busy, Idle, Offline, and 150% DPI scaling checks.
+            // 5. Update + Busy, Idle, Launching, Offline, and 150% DPI scaling checks.
             byte[] lightUpdateBusy = Win32TrayStatusFlyout.RenderSnapshotToBgra(
                 updateBusySnapshot,
                 isDarkMode: false,
@@ -1002,7 +1004,9 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
                 out int idleW,
                 out int idleH,
                 out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> idleZones);
-            Assert.Contains(idleZones, static z => z.Kind == "IdleQuickLaunch" && z.Enabled);
+            Assert.InRange(idleH, 70, 96);
+            Assert.Contains(idleZones, static z => z.Kind == "MetaBadge" && !string.IsNullOrWhiteSpace(z.Tooltip));
+            Assert.Contains(idleZones, static z => z.Kind == "FooterQuickLaunch" && z.Enabled);
 
             byte[] darkIdle = Win32TrayStatusFlyout.RenderSnapshotToBgra(
                 idleSnapshot,
@@ -1014,6 +1018,29 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
                 out int dIdleH,
                 out _);
 
+            // Launching or no compatible template disables the footer '+' button with clear status tooltip.
+            byte[] lightIdleLaunching = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                idleSnapshot with { IsLaunchingNewSandbox = true },
+                isDarkMode: false,
+                dpi: 96,
+                simulatedHoverRowIndex: -1,
+                simulatedHoverActionOffset: -1,
+                out int ilW,
+                out int ilH,
+                out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> launchingZones);
+            Assert.Contains(launchingZones, static z => z.Kind == "FooterQuickLaunch" && !z.Enabled && !string.IsNullOrWhiteSpace(z.Tooltip));
+
+            _ = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                idleSnapshot with { CanQuickLaunchNew = false },
+                isDarkMode: false,
+                dpi: 96,
+                simulatedHoverRowIndex: -1,
+                simulatedHoverActionOffset: -1,
+                out _,
+                out _,
+                out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> noTemplateZones);
+            Assert.Contains(noTemplateZones, static z => z.Kind == "FooterQuickLaunch" && !z.Enabled && !string.IsNullOrWhiteSpace(z.Tooltip));
+
             byte[] darkOffline = Win32TrayStatusFlyout.RenderSnapshotToBgra(
                 offlineSnapshot,
                 isDarkMode: true,
@@ -1023,6 +1050,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
                 out int offW,
                 out int offH,
                 out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> offlineZones);
+            Assert.InRange(offH, 70, 96);
             Assert.Contains(offlineZones, static z => z.Kind == "FooterQuickLaunch" && !z.Enabled);
 
             byte[] dpi150Hover = Win32TrayStatusFlyout.RenderSnapshotToBgra(
@@ -1034,7 +1062,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
                 out int hiW,
                 out int hiH,
                 out _);
-            Assert.Equal(480, hiW);
+            Assert.Equal(456, hiW);
             Assert.True(hiH > defaultH);
 
             // Optional visual review PNG export when SANDVISOR_CAPTURE_SCREENSHOTS is configured.
@@ -1051,6 +1079,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
                 WriteBgraPng(Path.Combine(captureDir, "tray-flyout-update-busy-dark.png"), darkUpdateBusy, dubW, dubH);
                 WriteBgraPng(Path.Combine(captureDir, "tray-flyout-idle-light.png"), lightIdle, idleW, idleH);
                 WriteBgraPng(Path.Combine(captureDir, "tray-flyout-idle-dark.png"), darkIdle, dIdleW, dIdleH);
+                WriteBgraPng(Path.Combine(captureDir, "tray-flyout-idle-launching-light.png"), lightIdleLaunching, ilW, ilH);
                 WriteBgraPng(Path.Combine(captureDir, "tray-flyout-offline-dark.png"), darkOffline, offW, offH);
                 WriteBgraPng(Path.Combine(captureDir, "tray-flyout-dpi150-hover-light.png"), dpi150Hover, hiW, hiH);
             }

@@ -12,7 +12,7 @@ namespace Sandvisor.App.Tray;
 
 /// <summary>
 /// Pure Win32 + DWM + GDI+ Scheme A system tray status and quick-action flyout
-/// (<c>320px</c> logical width, zero Avalonia/Skia/GPU dependencies).
+/// (<c>304px</c> logical width, zero Avalonia/Skia/GPU dependencies).
 /// Supports hybrid Windows 11 triggering (non-activating hover dwell with cursor-bridge grace period
 /// plus focus-managed pinned left-click toggle), per-monitor DPI scaling, automatic Light/Dark
 /// Sandvisor theme parity, hover-revealed per-sandbox Lucide outline actions, and styled tooltips.
@@ -61,14 +61,11 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
     private const uint DtSingleLine = 0x00000020;
     private const uint DtVCenter = 0x00000004;
     private const uint DtLeft = 0x00000000;
-    private const uint DtCenter = 0x00000001;
-    private const uint DtRight = 0x00000002;
     private const uint DtNoPrefix = 0x00000800;
     private const uint DtEndEllipsis = 0x00008000;
     private const int ClearTypeQuality = 5;
     private const int FwNormal = 400;
     private const int FwMedium = 500;
-    private const int FwSemiBold = 600;
     private const int IdcArrow = 32512;
     private const int IdcHand = 32649;
     private const int MdtEffectiveDpi = 0;
@@ -85,7 +82,7 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
     private const uint TooltipDelayMs = 260;
     private const uint SpinnerIntervalMs = 33;
 
-    private const int LogicalWidth = 320;
+    private const int LogicalWidth = 304;
     private const int MaxVisibleSandboxRows = 6;
 
     private static readonly string s_windowClassName = "SandvisorWin32TrayStatusFlyout";
@@ -635,27 +632,26 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
     {
         double scale = _dpi / 96.0;
         int widthPx = ScalePx(LogicalWidth, scale);
-        int headerHeightPx = ScalePx(40, scale);
-        int footerHeightPx = ScalePx(40, scale);
+        int footerHeightPx = ScalePx(38, scale);
         int hairlinePx = Math.Max(1, ScalePx(1, scale));
 
-        int y = headerHeightPx;
+        int y = 0;
         var hitZones = new List<HitZone>(24);
 
-        // Optional Update Ready banner
+        // Optional Update Ready banner (rendered only when an update is staged to apply)
         Win32Rect updateRect = default;
         bool hasUpdateBanner = !string.IsNullOrWhiteSpace(_snapshot.ReadyUpdateVersion);
         if (hasUpdateBanner)
         {
-            int insetX = ScalePx(8, scale);
-            int topGap = ScalePx(8, scale);
+            int insetX = ScalePx(6, scale);
+            int topGap = ScalePx(6, scale);
             int bannerH = ScalePx(32, scale);
             updateRect = new Win32Rect
             {
                 Left = insetX,
-                Top = y + topGap,
+                Top = topGap,
                 Right = widthPx - insetX,
-                Bottom = y + topGap + bannerH,
+                Bottom = topGap + bannerH,
             };
             hitZones.Add(new HitZone(
                 HitZoneKind.UpdateBanner,
@@ -668,55 +664,47 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
             y = updateRect.Bottom;
         }
 
-        // Body section: Offline, Idle, or Running Sandboxes list
+        // Body section: single quiet row when Offline/Idle, or crisp list when Running
         int bodyTopPx = y;
         var rowLayouts = new List<SandboxRowLayout>();
-        Win32Rect idleLaunchRect = default;
-        bool showIdleLaunchButton = false;
+        Win32Rect statusRowRect = default;
 
-        if (!_snapshot.IsServiceConnected)
+        if (!_snapshot.IsServiceConnected || _snapshot.RunningSandboxes.Count == 0)
         {
-            y += ScalePx(108, scale);
-        }
-        else if (_snapshot.RunningSandboxes.Count == 0)
-        {
-            showIdleLaunchButton = _snapshot.CanQuickLaunchNew;
-            int idleHeight = showIdleLaunchButton ? ScalePx(144, scale) : ScalePx(106, scale);
-            if (showIdleLaunchButton)
+            int rowHeight = ScalePx(44, scale);
+            statusRowRect = new Win32Rect
             {
-                string btnLabel = AppStrings.Get("Tray.QuickLaunchButton");
-                int labelWidth = MeasureTextWidth(measureDc, btnLabel, 12.0, FwMedium, isMono: false);
-                int iconSize = ScalePx(13, scale);
-                int gap = ScalePx(5, scale);
-                int padX = ScalePx(10, scale);
-                int btnW = Math.Min(widthPx - ScalePx(32, scale), labelWidth + iconSize + gap + (padX * 2));
-                int btnH = ScalePx(26, scale);
-                int btnLeft = (widthPx - btnW) / 2;
-                int btnTop = bodyTopPx + ScalePx(102, scale);
-                idleLaunchRect = new Win32Rect
-                {
-                    Left = btnLeft,
-                    Top = btnTop,
-                    Right = btnLeft + btnW,
-                    Bottom = btnTop + btnH,
-                };
-                hitZones.Add(new HitZone(
-                    HitZoneKind.IdleQuickLaunch,
-                    idleLaunchRect,
-                    RowIndex: -1,
-                    SandboxId: null,
-                    ActionKind: default,
-                    Enabled: !_snapshot.IsLaunchingNewSandbox,
-                    Tooltip: AppStrings.Get("Tray.QuickLaunchTooltip")));
-            }
+                Left = ScalePx(12, scale),
+                Top = bodyTopPx,
+                Right = widthPx - ScalePx(12, scale),
+                Bottom = bodyTopPx + rowHeight,
+            };
 
-            y += idleHeight;
+            string statusTip = !_snapshot.IsServiceConnected
+                ? AppStrings.Get("Tray.OfflineHint")
+                : _snapshot.QuickLaunchStatus switch
+                {
+                    TrayQuickLaunchStatus.Ready => AppStrings.Get("Standby.ReadyTooltip"),
+                    TrayQuickLaunchStatus.Preparing => AppStrings.Get("Standby.WarmingTooltip"),
+                    _ => AppStrings.Get("Standby.IdleTooltip"),
+                };
+
+            hitZones.Add(new HitZone(
+                HitZoneKind.MetaBadge,
+                statusRowRect,
+                RowIndex: -1,
+                SandboxId: null,
+                ActionKind: default,
+                Enabled: true,
+                Tooltip: statusTip));
+
+            y += rowHeight;
         }
         else
         {
             ClampScrollOffset();
             int padPx = ScalePx(6, scale);
-            int rowHeightPx = ScalePx(44, scale);
+            int rowHeightPx = ScalePx(40, scale);
             int rowGapPx = ScalePx(2, scale);
             int visibleCount = Math.Min(_snapshot.RunningSandboxes.Count - _scrollOffsetRows, MaxVisibleSandboxRows);
             bool hasScroll = _snapshot.RunningSandboxes.Count > MaxVisibleSandboxRows;
@@ -747,7 +735,7 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                         int btnGap = ScalePx(2, scale);
                         int btnTop = rowRect.Top + ((rowHeightPx - btnSize) / 2);
 
-                        // Build Scheme A hover buttons left-to-right: [OpenWindow] ([Moon] [Refresh]) [Stop/Power]
+                        // Hover action buttons: [OpenWindow] ([Moon] [Refresh]) [Stop/Power]
                         var specs = new List<(TraySandboxActionKind Kind, TrayVectorIcon Icon, bool Enabled, bool IsDanger, bool EmphasizeDanger, string Tooltip)>(4)
                         {
                             (
@@ -822,56 +810,99 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                     }
                     else
                     {
-                        // Calm default right metadata: [Network icon]  [AppWindow icon + N]
+                        // Calm right-aligned icon strip: [Unplug?] [Hourglass?] [Network]  [AppWindow N]
                         string countStr = item.ActiveWindowCount.ToString(CultureInfo.InvariantCulture);
                         int countW = MeasureTextWidth(measureDc, countStr, 11.5, FwNormal, isMono: true);
                         int winIconSize = ScalePx(13, scale);
-                        int netIconSize = ScalePx(13, scale);
+                        int metaIconSize = ScalePx(13, scale);
                         int countGap = ScalePx(4, scale);
                         int groupGap = ScalePx(10, scale);
+                        int badgeGap = ScalePx(7, scale);
                         int rightPad = ScalePx(10, scale);
                         int winGroupW = winIconSize + countGap + countW;
 
-                        int winRight = rowRect.Right - rightPad;
-                        int winLeft = winRight - winGroupW;
-                        int netRight = winLeft - groupGap;
-                        int netLeft = netRight - netIconSize;
-                        rightSlotWidth = (rowRect.Right - netLeft) + ScalePx(8, scale);
-
-                        var winRect = new Win32Rect
-                        {
-                            Left = winLeft - ScalePx(2, scale),
-                            Top = rowRect.Top + ScalePx(8, scale),
-                            Right = winRight + ScalePx(2, scale),
-                            Bottom = rowRect.Bottom - ScalePx(8, scale),
-                        };
-                        var netRect = new Win32Rect
-                        {
-                            Left = netLeft - ScalePx(3, scale),
-                            Top = rowRect.Top + ScalePx(8, scale),
-                            Right = netRight + ScalePx(3, scale),
-                            Bottom = rowRect.Bottom - ScalePx(8, scale),
-                        };
+                        int cursorRight = rowRect.Right - rightPad;
+                        int winLeft = cursorRight - winGroupW;
                         hitZones.Add(new HitZone(
                             HitZoneKind.MetaBadge,
-                            winRect,
+                            new Win32Rect
+                            {
+                                Left = winLeft - ScalePx(2, scale),
+                                Top = rowRect.Top + ScalePx(7, scale),
+                                Right = cursorRight + ScalePx(2, scale),
+                                Bottom = rowRect.Bottom - ScalePx(7, scale),
+                            },
                             RowIndex: itemIndex,
                             SandboxId: item.SandboxId,
                             ActionKind: default,
                             Enabled: true,
                             Tooltip: AppStrings.Format("Tray.WindowCountTooltipFormat", item.ActiveWindowCount)));
+
+                        cursorRight = winLeft - groupGap;
+                        int netLeft = cursorRight - metaIconSize;
                         hitZones.Add(new HitZone(
                             HitZoneKind.MetaBadge,
-                            netRect,
+                            new Win32Rect
+                            {
+                                Left = netLeft - ScalePx(2, scale),
+                                Top = rowRect.Top + ScalePx(7, scale),
+                                Right = cursorRight + ScalePx(2, scale),
+                                Bottom = rowRect.Bottom - ScalePx(7, scale),
+                            },
                             RowIndex: itemIndex,
                             SandboxId: item.SandboxId,
                             ActionKind: default,
                             Enabled: true,
                             Tooltip: AppStrings.Format("Tray.NetworkTooltipFormat", ResolveNetworkLabel(item.NetworkMode))));
+                        cursorRight = netLeft;
+
+                        if (item.IsEphemeral)
+                        {
+                            cursorRight -= badgeGap;
+                            int hLeft = cursorRight - metaIconSize;
+                            hitZones.Add(new HitZone(
+                                HitZoneKind.MetaBadge,
+                                new Win32Rect
+                                {
+                                    Left = hLeft - ScalePx(2, scale),
+                                    Top = rowRect.Top + ScalePx(7, scale),
+                                    Right = cursorRight + ScalePx(2, scale),
+                                    Bottom = rowRect.Bottom - ScalePx(7, scale),
+                                },
+                                RowIndex: itemIndex,
+                                SandboxId: item.SandboxId,
+                                ActionKind: default,
+                                Enabled: true,
+                                Tooltip: AppStrings.Get("Sandboxes.TempBadgeTooltip")));
+                            cursorRight = hLeft;
+                        }
+
+                        if (item.IsAgentUnresponsive)
+                        {
+                            cursorRight -= badgeGap;
+                            int uLeft = cursorRight - metaIconSize;
+                            hitZones.Add(new HitZone(
+                                HitZoneKind.MetaBadge,
+                                new Win32Rect
+                                {
+                                    Left = uLeft - ScalePx(2, scale),
+                                    Top = rowRect.Top + ScalePx(7, scale),
+                                    Right = cursorRight + ScalePx(2, scale),
+                                    Bottom = rowRect.Bottom - ScalePx(7, scale),
+                                },
+                                RowIndex: itemIndex,
+                                SandboxId: item.SandboxId,
+                                ActionKind: default,
+                                Enabled: true,
+                                Tooltip: AppStrings.Get("Agent.UnresponsiveRowTooltip")));
+                            cursorRight = uLeft;
+                        }
+
+                        rightSlotWidth = (rowRect.Right - cursorRight) + ScalePx(10, scale);
                     }
                 }
 
-                // Status dot / spinner tooltip zone
+                // Status dot / spinner slot
                 int dotLeft = rowRect.Left + ScalePx(8, scale);
                 int dotSize = ScalePx(15, scale);
                 int dotTop = rowRect.Top + ((rowHeightPx - dotSize) / 2);
@@ -883,65 +914,21 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                     Bottom = dotTop + dotSize,
                 };
 
-                // Row badge tooltips (Hourglass / Unplug) — clicking still opens sandbox detail.
                 if (!item.IsBusy)
                 {
-                    int badgeCountForHit = (item.IsEphemeral ? 1 : 0) + (item.IsAgentUnresponsive ? 1 : 0);
-                    if (badgeCountForHit > 0)
-                    {
-                        int modeIconSize = ScalePx(12, scale);
-                        int nameLeft = dotRect.Right + ScalePx(7, scale);
-                        int nameMaxRight = rowRect.Right - rightSlotWidth;
-                        int badgesReserve = (badgeCountForHit * (modeIconSize + ScalePx(5, scale))) + ScalePx(2, scale);
-                        int maxNameWidth = Math.Max(ScalePx(36, scale), nameMaxRight - nameLeft - badgesReserve);
-                        int measuredNameW = Math.Min(
-                            maxNameWidth,
-                            MeasureTextWidth(measureDc, item.Name, 13.0, FwMedium, isMono: false));
-                        int badgeX = nameLeft + measuredNameW + ScalePx(5, scale);
-                        int badgeY = rowRect.Top + ((rowHeightPx - modeIconSize) / 2);
-
-                        if (item.IsEphemeral && badgeX + modeIconSize <= nameMaxRight)
-                        {
-                            var bRect = new Win32Rect
-                            {
-                                Left = badgeX - ScalePx(2, scale),
-                                Top = badgeY - ScalePx(4, scale),
-                                Right = badgeX + modeIconSize + ScalePx(2, scale),
-                                Bottom = badgeY + modeIconSize + ScalePx(4, scale),
-                            };
-                            hitZones.Add(new HitZone(
-                                HitZoneKind.SandboxRow,
-                                bRect,
-                                RowIndex: itemIndex,
-                                SandboxId: item.SandboxId,
-                                ActionKind: TraySandboxActionKind.OpenDetail,
-                                Enabled: true,
-                                Tooltip: AppStrings.Get("Sandboxes.TempBadgeTooltip")));
-                            badgeX += modeIconSize + ScalePx(5, scale);
-                        }
-
-                        if (item.IsAgentUnresponsive && badgeX + modeIconSize <= nameMaxRight)
-                        {
-                            var bRect = new Win32Rect
-                            {
-                                Left = badgeX - ScalePx(2, scale),
-                                Top = badgeY - ScalePx(4, scale),
-                                Right = badgeX + modeIconSize + ScalePx(2, scale),
-                                Bottom = badgeY + modeIconSize + ScalePx(4, scale),
-                            };
-                            hitZones.Add(new HitZone(
-                                HitZoneKind.SandboxRow,
-                                bRect,
-                                RowIndex: itemIndex,
-                                SandboxId: item.SandboxId,
-                                ActionKind: TraySandboxActionKind.OpenDetail,
-                                Enabled: true,
-                                Tooltip: AppStrings.Get("Agent.UnresponsiveRowTooltip")));
-                        }
-                    }
+                    hitZones.Add(new HitZone(
+                        HitZoneKind.SandboxRow,
+                        dotRect,
+                        RowIndex: itemIndex,
+                        SandboxId: item.SandboxId,
+                        ActionKind: TraySandboxActionKind.OpenDetail,
+                        Enabled: true,
+                        Tooltip: item.IsAgentUnresponsive
+                            ? AppStrings.Get("Agent.UnresponsiveRowTooltip")
+                            : AppStrings.Get("Tray.RunningStatusTooltip")));
                 }
 
-                // Row click target (added AFTER action buttons & badges so they take hit priority)
+                // Row click target (added AFTER action buttons & status dot so they take hit priority)
                 hitZones.Add(new HitZone(
                     HitZoneKind.SandboxRow,
                     rowRect,
@@ -966,17 +953,17 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
             y = rowY + padPx;
         }
 
-        // Footer section (40px)
+        // Footer section (38px): Open Sandvisor (left) | + Quick launch & Exit (right)
         int footerTopPx = y;
         int footerPadX = ScalePx(6, scale);
-        int footerBtnH = ScalePx(28, scale);
+        int footerBtnH = ScalePx(26, scale);
         int footerBtnTop = footerTopPx + ((footerHeightPx - footerBtnH) / 2);
 
         string openLabel = AppStrings.Get("Tray.OpenApp");
         int openTextW = MeasureTextWidth(measureDc, openLabel, 12.0, FwMedium, isMono: false);
         int openBtnW = Math.Min(
-            widthPx - ScalePx(84, scale),
-            ScalePx(10, scale) + ScalePx(14, scale) + ScalePx(6, scale) + openTextW + ScalePx(10, scale));
+            widthPx - ScalePx(80, scale),
+            ScalePx(9, scale) + ScalePx(13, scale) + ScalePx(8, scale) + openTextW + ScalePx(9, scale));
         var openAppRect = new Win32Rect
         {
             Left = footerPadX,
@@ -985,7 +972,7 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
             Bottom = footerBtnTop + footerBtnH,
         };
 
-        int iconBtnSize = ScalePx(28, scale);
+        int iconBtnSize = ScalePx(26, scale);
         int iconBtnGap = ScalePx(2, scale);
         var exitRect = new Win32Rect
         {
@@ -1002,6 +989,17 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
             Bottom = footerBtnTop + iconBtnSize,
         };
 
+        bool quickLaunchEnabled = _snapshot.IsServiceConnected
+            && _snapshot.CanQuickLaunchNew
+            && !_snapshot.IsLaunchingNewSandbox;
+        string quickLaunchTip = !_snapshot.IsServiceConnected
+            ? AppStrings.Get("Tray.OfflineHint")
+            : _snapshot.IsLaunchingNewSandbox
+                ? AppStrings.Get("Sandboxes.StatusStarting")
+                : !_snapshot.CanQuickLaunchNew
+                    ? AppStrings.Get("Sandboxes.NewSandboxNoCompatibleTemplateTooltip")
+                    : AppStrings.Get("Tray.QuickLaunchTooltip");
+
         hitZones.Add(new HitZone(
             HitZoneKind.FooterOpenApp,
             openAppRect,
@@ -1016,8 +1014,8 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
             RowIndex: -1,
             SandboxId: null,
             ActionKind: default,
-            Enabled: _snapshot.IsServiceConnected && !_snapshot.IsLaunchingNewSandbox,
-            Tooltip: AppStrings.Get("Tray.QuickLaunchTooltip")));
+            Enabled: quickLaunchEnabled,
+            Tooltip: quickLaunchTip));
         hitZones.Add(new HitZone(
             HitZoneKind.FooterExit,
             exitRect,
@@ -1031,14 +1029,12 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
         return new FlyoutLayout(
             widthPx,
             totalHeightPx,
-            headerHeightPx,
             hairlinePx,
             hasUpdateBanner,
             updateRect,
             bodyTopPx,
             footerTopPx,
-            showIdleLaunchButton,
-            idleLaunchRect,
+            statusRowRect,
             openAppRect,
             footerQuickLaunchRect,
             exitRect,
@@ -1154,33 +1150,26 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
         var fullRect = new Win32Rect { Left = 0, Top = 0, Right = width, Bottom = height };
         FillSolidRect(hdc, in fullRect, pal.BgRef);
 
-        // 2. Header
-        PaintHeader(hdc, pal, scale);
-
-        // 3. Optional Update Ready Banner
+        // 2. Optional Update Ready Banner
         if (_layout.HasUpdateBanner)
         {
             PaintUpdateBanner(hdc, pal, scale);
         }
 
-        // 4. Body
-        if (!_snapshot.IsServiceConnected)
+        // 3. Body
+        if (!_snapshot.IsServiceConnected || _snapshot.RunningSandboxes.Count == 0)
         {
-            PaintOfflineBody(hdc, pal, scale);
-        }
-        else if (_snapshot.RunningSandboxes.Count == 0)
-        {
-            PaintIdleBody(hdc, pal, scale);
+            PaintStatusRow(hdc, pal, scale);
         }
         else
         {
             PaintSandboxRows(hdc, pal, scale);
         }
 
-        // 5. Footer
+        // 4. Footer
         PaintFooter(hdc, pal, scale);
 
-        // 6. Optional crisp 1px outer frame when exported off-screen (on-screen DWM draws the border).
+        // 5. Optional crisp 1px outer frame when exported off-screen (on-screen DWM draws the border).
         if (includeOuterBorder)
         {
             nint gfx = Win32GdiPlusVectorRenderer.CreateGraphicsFromHdc(hdc);
@@ -1204,83 +1193,6 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                 }
             }
         }
-    }
-
-    private void PaintHeader(nint hdc, in FlyoutPalette pal, double scale)
-    {
-        int headerH = _layout.HeaderHeightPx;
-        int padX = ScalePx(14, scale);
-        int logoSize = ScalePx(17, scale);
-        int logoTop = (headerH - logoSize) / 2;
-
-        // Right-side concise status text & indicator
-        ResolveHeaderStatus(out string statusText, out uint dotArgb, out bool showSpinner);
-        int statusTextW = MeasureTextWidth(hdc, statusText, 11.5, FwNormal, isMono: false);
-        int statusRight = _layout.WidthPx - padX;
-        int statusTextLeft = statusRight - statusTextW;
-        int indicatorSize = showSpinner ? ScalePx(12, scale) : ScalePx(7, scale);
-        int indicatorCenterX = statusTextLeft - ScalePx(6, scale) - (indicatorSize / 2);
-        int indicatorCenterY = headerH / 2;
-
-        // Vector drawing: BrandLogo + status dot/spinner
-        nint gfx = Win32GdiPlusVectorRenderer.CreateGraphicsFromHdc(hdc);
-        if (gfx != nint.Zero)
-        {
-            try
-            {
-                Win32GdiPlusVectorRenderer.DrawBrandLogo(gfx, padX, logoTop, logoSize, pal.AccentArgb);
-                if (showSpinner)
-                {
-                    Win32GdiPlusVectorRenderer.DrawSpinnerArc(
-                        gfx,
-                        indicatorCenterX,
-                        indicatorCenterY,
-                        indicatorSize,
-                        Math.Max(1.5f, (float)(1.6 * scale)),
-                        _spinnerAngleDeg,
-                        pal.LineStrongArgb,
-                        pal.AccentTextArgb);
-                }
-                else
-                {
-                    Win32GdiPlusVectorRenderer.FillCircle(gfx, indicatorCenterX, indicatorCenterY, indicatorSize, dotArgb);
-                }
-            }
-            finally
-            {
-                Win32GdiPlusVectorRenderer.DeleteGraphics(gfx);
-            }
-        }
-
-        // Brand title & status text
-        int titleLeft = padX + logoSize + ScalePx(8, scale);
-        var titleRect = new Win32Rect
-        {
-            Left = titleLeft,
-            Top = 0,
-            Right = Math.Max(titleLeft, indicatorCenterX - indicatorSize),
-            Bottom = headerH,
-        };
-        DrawStyledText(hdc, "Sandvisor", in titleRect, 13.0, FwSemiBold, pal.InkRef, DtLeft | DtEndEllipsis, isMono: false);
-
-        var statusRect = new Win32Rect
-        {
-            Left = statusTextLeft,
-            Top = 0,
-            Right = statusRight,
-            Bottom = headerH,
-        };
-        DrawStyledText(hdc, statusText, in statusRect, 11.5, FwNormal, pal.InkSecondaryRef, DtRight, isMono: false);
-
-        // Header bottom hairline
-        var hairline = new Win32Rect
-        {
-            Left = 0,
-            Top = headerH - _layout.HairlinePx,
-            Right = _layout.WidthPx,
-            Bottom = headerH,
-        };
-        FillSolidRect(hdc, in hairline, pal.LineRef);
     }
 
     private void PaintUpdateBanner(nint hdc, in FlyoutPalette pal, double scale)
@@ -1317,7 +1229,7 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                 Win32GdiPlusVectorRenderer.DrawIcon(
                     gfx,
                     TrayVectorIcon.CircleArrowUp,
-                    rect.Left + ScalePx(10, scale),
+                    rect.Left + (float)(8.5 * scale),
                     iconY,
                     iconSize,
                     pal.AccentTextArgb,
@@ -1325,7 +1237,7 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                 Win32GdiPlusVectorRenderer.DrawIcon(
                     gfx,
                     TrayVectorIcon.ChevronRight,
-                    rect.Right - ScalePx(10, scale) - iconSize,
+                    rect.Right - ScalePx(9, scale) - iconSize,
                     iconY,
                     iconSize,
                     pal.AccentTextArgb);
@@ -1339,121 +1251,62 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
         string label = AppStrings.Format("Tray.RestartToUpdateFormat", $"v{_snapshot.ReadyUpdateVersion}");
         var textRect = new Win32Rect
         {
-            Left = rect.Left + ScalePx(10, scale) + iconSize + ScalePx(8, scale),
+            Left = rect.Left + ScalePx(30, scale),
             Top = rect.Top,
-            Right = rect.Right - ScalePx(10, scale) - iconSize - ScalePx(6, scale),
+            Right = rect.Right - ScalePx(9, scale) - iconSize - ScalePx(6, scale),
             Bottom = rect.Bottom,
         };
         DrawStyledText(hdc, label, in textRect, 12.5, FwMedium, pal.AccentTextRef, DtLeft | DtEndEllipsis, isMono: false);
     }
 
-    private void PaintOfflineBody(nint hdc, in FlyoutPalette pal, double scale)
+    private void PaintStatusRow(nint hdc, in FlyoutPalette pal, double scale)
     {
-        int top = _layout.BodyTopPx;
-        int boxSize = ScalePx(32, scale);
-        int boxLeft = (_layout.WidthPx - boxSize) / 2;
-        int boxTop = top + ScalePx(18, scale);
-        int iconSize = ScalePx(16, scale);
+        Win32Rect row = _layout.StatusRowRect;
+        int slotLeft = ScalePx(14, scale);
+        int slotSize = ScalePx(15, scale);
+        float slotCenterX = slotLeft + (slotSize * 0.5f);
+        float slotCenterY = (row.Top + row.Bottom) * 0.5f;
 
         nint gfx = Win32GdiPlusVectorRenderer.CreateGraphicsFromHdc(hdc);
         if (gfx != nint.Zero)
         {
             try
             {
-                Win32GdiPlusVectorRenderer.FillRoundedRect(gfx, boxLeft, boxTop, boxSize, boxSize, (float)(8.0 * scale), pal.SubtleBgArgb);
-                Win32GdiPlusVectorRenderer.DrawRoundedRect(gfx, boxLeft, boxTop, boxSize, boxSize, (float)(8.0 * scale), pal.LineArgb, Math.Max(1f, (float)scale));
-                Win32GdiPlusVectorRenderer.DrawIcon(
-                    gfx,
-                    TrayVectorIcon.Unplug,
-                    boxLeft + ((boxSize - iconSize) / 2f),
-                    boxTop + ((boxSize - iconSize) / 2f),
-                    iconSize,
-                    pal.DangerArgb,
-                    strokeThickness: 1.75f);
-            }
-            finally
-            {
-                Win32GdiPlusVectorRenderer.DeleteGraphics(gfx);
-            }
-        }
-
-        var titleRect = new Win32Rect
-        {
-            Left = ScalePx(16, scale),
-            Top = boxTop + boxSize + ScalePx(8, scale),
-            Right = _layout.WidthPx - ScalePx(16, scale),
-            Bottom = boxTop + boxSize + ScalePx(26, scale),
-        };
-        DrawStyledText(hdc, AppStrings.Get("Standby.Offline"), in titleRect, 12.5, FwMedium, pal.InkRef, DtCenter | DtEndEllipsis, isMono: false);
-
-        var subRect = new Win32Rect
-        {
-            Left = ScalePx(16, scale),
-            Top = titleRect.Bottom + ScalePx(2, scale),
-            Right = _layout.WidthPx - ScalePx(16, scale),
-            Bottom = titleRect.Bottom + ScalePx(20, scale),
-        };
-        DrawStyledText(hdc, AppStrings.Get("Tray.OfflineHint"), in subRect, 11.5, FwNormal, pal.InkMutedRef, DtCenter | DtEndEllipsis, isMono: false);
-    }
-
-    private void PaintIdleBody(nint hdc, in FlyoutPalette pal, double scale)
-    {
-        int top = _layout.BodyTopPx;
-        int boxSize = ScalePx(32, scale);
-        int boxLeft = (_layout.WidthPx - boxSize) / 2;
-        int boxTop = top + ScalePx(16, scale);
-        int iconSize = ScalePx(16, scale);
-
-        nint gfx = Win32GdiPlusVectorRenderer.CreateGraphicsFromHdc(hdc);
-        if (gfx != nint.Zero)
-        {
-            try
-            {
-                Win32GdiPlusVectorRenderer.FillRoundedRect(gfx, boxLeft, boxTop, boxSize, boxSize, (float)(8.0 * scale), pal.SubtleBgArgb);
-                Win32GdiPlusVectorRenderer.DrawRoundedRect(gfx, boxLeft, boxTop, boxSize, boxSize, (float)(8.0 * scale), pal.LineArgb, Math.Max(1f, (float)scale));
-                Win32GdiPlusVectorRenderer.DrawIcon(
-                    gfx,
-                    TrayVectorIcon.Box,
-                    boxLeft + ((boxSize - iconSize) / 2f),
-                    boxTop + ((boxSize - iconSize) / 2f),
-                    iconSize,
-                    pal.InkMutedArgb);
-
-                if (_layout.ShowIdleLaunchButton)
+                if (!_snapshot.IsServiceConnected)
                 {
-                    Win32Rect btn = _layout.IdleLaunchButtonRect;
-                    bool hovered = IsZoneHovered(HitZoneKind.IdleQuickLaunch);
-                    bool disabled = _snapshot.IsLaunchingNewSandbox;
-                    float radius = (float)(6.0 * scale);
-                    Win32GdiPlusVectorRenderer.FillRoundedRect(
-                        gfx,
-                        btn.Left,
-                        btn.Top,
-                        btn.Right - btn.Left,
-                        btn.Bottom - btn.Top,
-                        radius,
-                        hovered && !disabled ? pal.ActiveBgArgb : pal.AccentSoftArgb);
-                    Win32GdiPlusVectorRenderer.DrawRoundedRect(
-                        gfx,
-                        btn.Left,
-                        btn.Top,
-                        btn.Right - btn.Left,
-                        btn.Bottom - btn.Top,
-                        radius,
-                        pal.AccentBorderArgb,
-                        Math.Max(1f, (float)scale));
-
-                    int plusSize = ScalePx(13, scale);
-                    int plusX = btn.Left + ScalePx(10, scale);
-                    int plusY = btn.Top + ((btn.Bottom - btn.Top - plusSize) / 2);
+                    int iconSize = ScalePx(14, scale);
                     Win32GdiPlusVectorRenderer.DrawIcon(
                         gfx,
-                        TrayVectorIcon.Plus,
-                        plusX,
-                        plusY,
-                        plusSize,
-                        disabled ? pal.InkMutedArgb : pal.AccentTextArgb,
-                        strokeThickness: 1.85f);
+                        TrayVectorIcon.Unplug,
+                        slotCenterX - (iconSize * 0.5f),
+                        slotCenterY - (iconSize * 0.5f),
+                        iconSize,
+                        pal.DangerArgb,
+                        strokeThickness: 1.75f);
+                }
+                else if (_snapshot.QuickLaunchStatus == TrayQuickLaunchStatus.Preparing)
+                {
+                    Win32GdiPlusVectorRenderer.DrawSpinnerArc(
+                        gfx,
+                        slotCenterX,
+                        slotCenterY,
+                        (float)(12.0 * scale),
+                        Math.Max(1.5f, (float)(1.6 * scale)),
+                        _spinnerAngleDeg,
+                        pal.LineStrongArgb,
+                        pal.AccentTextArgb);
+                }
+                else
+                {
+                    uint dotArgb = _snapshot.QuickLaunchStatus == TrayQuickLaunchStatus.Ready
+                        ? pal.DotOnArgb
+                        : pal.DotOffArgb;
+                    Win32GdiPlusVectorRenderer.FillCircle(
+                        gfx,
+                        slotCenterX,
+                        slotCenterY,
+                        (float)(7.0 * scale),
+                        dotArgb);
                 }
             }
             finally
@@ -1462,57 +1315,33 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
             }
         }
 
-        var titleRect = new Win32Rect
+        string text = _snapshot.IsServiceConnected
+            ? AppStrings.Get("Tray.IdleTitle")
+            : AppStrings.Get("Standby.Offline");
+        var textRect = new Win32Rect
         {
-            Left = ScalePx(16, scale),
-            Top = boxTop + boxSize + ScalePx(8, scale),
-            Right = _layout.WidthPx - ScalePx(16, scale),
-            Bottom = boxTop + boxSize + ScalePx(25, scale),
+            Left = slotLeft + slotSize + ScalePx(7, scale),
+            Top = row.Top,
+            Right = row.Right,
+            Bottom = row.Bottom,
         };
-        DrawStyledText(hdc, AppStrings.Get("Tray.IdleTitle"), in titleRect, 12.5, FwMedium, pal.InkRef, DtCenter | DtEndEllipsis, isMono: false);
-
-        string subtitle = _snapshot.QuickLaunchStatus == TrayQuickLaunchStatus.Ready
-            ? AppStrings.Get("Tray.IdleReadySubtitle")
-            : AppStrings.Get("Tray.IdleConnectedSubtitle");
-        var subRect = new Win32Rect
-        {
-            Left = ScalePx(16, scale),
-            Top = titleRect.Bottom + ScalePx(2, scale),
-            Right = _layout.WidthPx - ScalePx(16, scale),
-            Bottom = titleRect.Bottom + ScalePx(19, scale),
-        };
-        DrawStyledText(hdc, subtitle, in subRect, 11.5, FwNormal, pal.InkMutedRef, DtCenter | DtEndEllipsis, isMono: false);
-
-        if (_layout.ShowIdleLaunchButton)
-        {
-            Win32Rect btn = _layout.IdleLaunchButtonRect;
-            int plusSize = ScalePx(13, scale);
-            var btnTextRect = new Win32Rect
-            {
-                Left = btn.Left + ScalePx(10, scale) + plusSize + ScalePx(5, scale),
-                Top = btn.Top,
-                Right = btn.Right - ScalePx(10, scale),
-                Bottom = btn.Bottom,
-            };
-            DrawStyledText(
-                hdc,
-                AppStrings.Get("Tray.QuickLaunchButton"),
-                in btnTextRect,
-                12.0,
-                FwMedium,
-                _snapshot.IsLaunchingNewSandbox ? pal.InkMutedRef : pal.AccentTextRef,
-                DtLeft | DtEndEllipsis,
-                isMono: false);
-        }
+        DrawStyledText(
+            hdc,
+            text,
+            in textRect,
+            12.5,
+            _snapshot.IsServiceConnected ? FwNormal : FwMedium,
+            _snapshot.IsServiceConnected ? pal.InkSecondaryRef : pal.InkRef,
+            DtLeft | DtEndEllipsis,
+            isMono: false);
     }
 
     private void PaintSandboxRows(nint hdc, in FlyoutPalette pal, double scale)
     {
         float rowRadius = (float)(7.0 * scale);
         float btnRadius = (float)(6.0 * scale);
-        int modeIconSize = ScalePx(12, scale);
         int actionIconSize = ScalePx(14, scale);
-        int netIconSize = ScalePx(13, scale);
+        int metaIconSize = ScalePx(13, scale);
         int winIconSize = ScalePx(13, scale);
 
         nint gfx = Win32GdiPlusVectorRenderer.CreateGraphicsFromHdc(hdc);
@@ -1561,80 +1390,40 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                     }
                 }
 
-                // Compute available space for name + quiet badges
                 int nameLeft = row.DotRect.Right + ScalePx(7, scale);
-                int nameMaxRight = r.Right - row.RightSlotWidth;
-                int badgeCount = (item.IsEphemeral ? 1 : 0) + (item.IsAgentUnresponsive ? 1 : 0);
-                int badgesReserve = badgeCount > 0
-                    ? (badgeCount * (modeIconSize + ScalePx(5, scale))) + ScalePx(2, scale)
-                    : 0;
-                int maxNameWidth = Math.Max(ScalePx(36, scale), nameMaxRight - nameLeft - badgesReserve);
-                int measuredNameW = Math.Min(
-                    maxNameWidth,
-                    MeasureTextWidth(hdc, item.Name, 13.0, FwMedium, isMono: false));
-
                 if (item.IsBusy)
                 {
                     var nameRect = new Win32Rect
                     {
                         Left = nameLeft,
-                        Top = r.Top + ScalePx(4, scale),
+                        Top = r.Top + ScalePx(2, scale),
                         Right = Math.Max(nameLeft, r.Right - ScalePx(10, scale)),
-                        Bottom = r.Top + ScalePx(22, scale),
+                        Bottom = r.Top + ScalePx(21, scale),
                     };
                     DrawStyledText(hdc, item.Name, in nameRect, 13.0, FwMedium, pal.InkDimmedRef, DtLeft | DtEndEllipsis, isMono: false);
 
                     var busyRect = new Win32Rect
                     {
                         Left = nameLeft,
-                        Top = r.Top + ScalePx(23, scale),
+                        Top = r.Top + ScalePx(21, scale),
                         Right = Math.Max(nameLeft, r.Right - ScalePx(10, scale)),
-                        Bottom = r.Bottom - ScalePx(3, scale),
+                        Bottom = r.Bottom - ScalePx(2, scale),
                     };
                     DrawStyledText(hdc, ResolveBusyStatusText(item), in busyRect, 11.5, FwMedium, pal.AccentTextRef, DtLeft | DtEndEllipsis, isMono: false);
                     continue;
                 }
 
+                int nameMaxRight = Math.Max(nameLeft, r.Right - row.RightSlotWidth);
                 var normalNameRect = new Win32Rect
                 {
                     Left = nameLeft,
                     Top = r.Top,
-                    Right = nameLeft + maxNameWidth,
+                    Right = nameMaxRight,
                     Bottom = r.Bottom,
                 };
                 DrawStyledText(hdc, item.Name, in normalNameRect, 13.0, FwMedium, pal.InkRef, DtLeft | DtEndEllipsis, isMono: false);
 
-                // Quiet mode badges right beside name (Hourglass / Unplug)
-                if (gfx != nint.Zero && badgeCount > 0)
-                {
-                    int badgeX = nameLeft + measuredNameW + ScalePx(5, scale);
-                    int badgeY = r.Top + ((r.Bottom - r.Top - modeIconSize) / 2);
-                    if (item.IsEphemeral && badgeX + modeIconSize <= nameMaxRight)
-                    {
-                        Win32GdiPlusVectorRenderer.DrawIcon(
-                            gfx,
-                            TrayVectorIcon.Hourglass,
-                            badgeX,
-                            badgeY,
-                            modeIconSize,
-                            pal.InkMutedArgb);
-                        badgeX += modeIconSize + ScalePx(5, scale);
-                    }
-
-                    if (item.IsAgentUnresponsive && badgeX + modeIconSize <= nameMaxRight)
-                    {
-                        Win32GdiPlusVectorRenderer.DrawIcon(
-                            gfx,
-                            TrayVectorIcon.Unplug,
-                            badgeX,
-                            badgeY,
-                            modeIconSize,
-                            pal.DotWarnArgb,
-                            strokeThickness: 1.75f);
-                    }
-                }
-
-                // Right slot: Scheme A hover action icons OR calm default metadata
+                // Right slot: Scheme A hover action icons OR calm right-aligned metadata strip
                 if (row.IsHovered)
                 {
                     for (int b = 0; b < row.ActionButtons.Count; b++)
@@ -1694,23 +1483,22 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                 }
                 else
                 {
+                    // Calm right-aligned strip matching BuildLayout: [Unplug?] [Hourglass?] [Network]  [AppWindow N]
                     string countStr = item.ActiveWindowCount.ToString(CultureInfo.InvariantCulture);
                     int countW = MeasureTextWidth(hdc, countStr, 11.5, FwNormal, isMono: true);
+                    int countGap = ScalePx(4, scale);
+                    int groupGap = ScalePx(10, scale);
+                    int badgeGap = ScalePx(7, scale);
                     int rightPad = ScalePx(10, scale);
+
                     int countRight = r.Right - rightPad;
                     int countLeft = countRight - countW;
-                    int winIconLeft = countLeft - ScalePx(4, scale) - winIconSize;
-                    int netIconLeft = winIconLeft - ScalePx(10, scale) - netIconSize;
+                    int winIconLeft = countLeft - countGap - winIconSize;
+                    int netIconLeft = winIconLeft - groupGap - metaIconSize;
+                    float metaTop = r.Top + ((r.Bottom - r.Top - metaIconSize) * 0.5f);
 
                     if (gfx != nint.Zero)
                     {
-                        Win32GdiPlusVectorRenderer.DrawIcon(
-                            gfx,
-                            ResolveNetworkIcon(item.NetworkMode),
-                            netIconLeft,
-                            r.Top + ((r.Bottom - r.Top - netIconSize) * 0.5f),
-                            netIconSize,
-                            pal.InkMutedArgb);
                         Win32GdiPlusVectorRenderer.DrawIcon(
                             gfx,
                             TrayVectorIcon.AppWindow,
@@ -1718,6 +1506,42 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                             r.Top + ((r.Bottom - r.Top - winIconSize) * 0.5f),
                             winIconSize,
                             pal.InkMutedArgb);
+                        Win32GdiPlusVectorRenderer.DrawIcon(
+                            gfx,
+                            ResolveNetworkIcon(item.NetworkMode),
+                            netIconLeft,
+                            metaTop,
+                            metaIconSize,
+                            pal.InkMutedArgb);
+
+                        int cursorRight = netIconLeft;
+                        if (item.IsEphemeral)
+                        {
+                            cursorRight -= badgeGap;
+                            int hourglassLeft = cursorRight - metaIconSize;
+                            Win32GdiPlusVectorRenderer.DrawIcon(
+                                gfx,
+                                TrayVectorIcon.Hourglass,
+                                hourglassLeft,
+                                metaTop,
+                                metaIconSize,
+                                pal.InkMutedArgb);
+                            cursorRight = hourglassLeft;
+                        }
+
+                        if (item.IsAgentUnresponsive)
+                        {
+                            cursorRight -= badgeGap;
+                            int unplugLeft = cursorRight - metaIconSize;
+                            Win32GdiPlusVectorRenderer.DrawIcon(
+                                gfx,
+                                TrayVectorIcon.Unplug,
+                                unplugLeft,
+                                metaTop,
+                                metaIconSize,
+                                pal.DotWarnArgb,
+                                strokeThickness: 1.75f);
+                        }
                     }
 
                     var countRect = new Win32Rect
@@ -1768,15 +1592,17 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
         bool openHovered = IsZoneHovered(HitZoneKind.FooterOpenApp);
         bool quickHovered = IsZoneHovered(HitZoneKind.FooterQuickLaunch);
         bool exitHovered = IsZoneHovered(HitZoneKind.FooterExit);
-        bool quickEnabled = _snapshot.IsServiceConnected && !_snapshot.IsLaunchingNewSandbox;
+        bool quickEnabled = _snapshot.IsServiceConnected
+            && _snapshot.CanQuickLaunchNew
+            && !_snapshot.IsLaunchingNewSandbox;
 
         Win32Rect openRect = _layout.FooterOpenAppRect;
         Win32Rect quickRect = _layout.FooterQuickLaunchRect;
         Win32Rect exitRect = _layout.FooterExitRect;
 
         int openIconSize = ScalePx(13, scale);
-        int plusIconSize = ScalePx(15, scale);
-        int exitIconSize = ScalePx(14, scale);
+        int plusIconSize = ScalePx(14, scale);
+        int exitIconSize = ScalePx(13, scale);
 
         nint gfx = Win32GdiPlusVectorRenderer.CreateGraphicsFromHdc(hdc);
         if (gfx != nint.Zero)
@@ -1803,25 +1629,40 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                     openIconSize,
                     openHovered ? pal.InkArgb : pal.InkSecondaryArgb);
 
-                if (quickHovered && quickEnabled)
+                if (_snapshot.IsLaunchingNewSandbox)
                 {
-                    Win32GdiPlusVectorRenderer.FillRoundedRect(
+                    Win32GdiPlusVectorRenderer.DrawSpinnerArc(
                         gfx,
-                        quickRect.Left,
-                        quickRect.Top,
-                        quickRect.Right - quickRect.Left,
-                        quickRect.Bottom - quickRect.Top,
-                        radius,
-                        pal.HoverBgArgb);
+                        (quickRect.Left + quickRect.Right) * 0.5f,
+                        (quickRect.Top + quickRect.Bottom) * 0.5f,
+                        (float)(13.0 * scale),
+                        Math.Max(1.5f, (float)(1.6 * scale)),
+                        _spinnerAngleDeg,
+                        pal.LineStrongArgb,
+                        pal.AccentTextArgb);
                 }
+                else
+                {
+                    if (quickHovered && quickEnabled)
+                    {
+                        Win32GdiPlusVectorRenderer.FillRoundedRect(
+                            gfx,
+                            quickRect.Left,
+                            quickRect.Top,
+                            quickRect.Right - quickRect.Left,
+                            quickRect.Bottom - quickRect.Top,
+                            radius,
+                            pal.HoverBgArgb);
+                    }
 
-                Win32GdiPlusVectorRenderer.DrawIcon(
-                    gfx,
-                    TrayVectorIcon.Plus,
-                    quickRect.Left + ((quickRect.Right - quickRect.Left - plusIconSize) * 0.5f),
-                    quickRect.Top + ((quickRect.Bottom - quickRect.Top - plusIconSize) * 0.5f),
-                    plusIconSize,
-                    !quickEnabled ? pal.InkDisabledArgb : (quickHovered ? pal.InkArgb : pal.InkSecondaryArgb));
+                    Win32GdiPlusVectorRenderer.DrawIcon(
+                        gfx,
+                        TrayVectorIcon.Plus,
+                        quickRect.Left + ((quickRect.Right - quickRect.Left - plusIconSize) * 0.5f),
+                        quickRect.Top + ((quickRect.Bottom - quickRect.Top - plusIconSize) * 0.5f),
+                        plusIconSize,
+                        !quickEnabled ? pal.InkDisabledArgb : (quickHovered ? pal.InkArgb : pal.InkSecondaryArgb));
+                }
 
                 if (exitHovered)
                 {
@@ -1851,7 +1692,7 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
 
         var openTextRect = new Win32Rect
         {
-            Left = openRect.Left + ScalePx(9, scale) + openIconSize + ScalePx(6, scale),
+            Left = openRect.Left + ScalePx(9, scale) + openIconSize + ScalePx(8, scale),
             Top = openRect.Top,
             Right = openRect.Right - ScalePx(6, scale),
             Bottom = openRect.Bottom,
@@ -2050,7 +1891,6 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                 UpdateRequested?.Invoke();
                 break;
 
-            case HitZoneKind.IdleQuickLaunch:
             case HitZoneKind.FooterQuickLaunch:
                 QuickLaunchRequested?.Invoke();
                 break;
@@ -2143,53 +1983,6 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
     }
 
     // ---------- Copy & Semantic Mapping Helpers ----------
-
-    private void ResolveHeaderStatus(out string text, out uint dotArgb, out bool showSpinner)
-    {
-        FlyoutPalette pal = FlyoutPalette.ForTheme(_isDarkMode);
-        showSpinner = false;
-
-        if (!_snapshot.IsServiceConnected)
-        {
-            text = AppStrings.Get("Standby.Offline");
-            dotArgb = pal.DangerArgb;
-            return;
-        }
-
-        if (_snapshot.IsLaunchingNewSandbox)
-        {
-            text = AppStrings.Get("Tray.StatusLaunchingNew");
-            dotArgb = pal.AccentTextArgb;
-            showSpinner = true;
-            return;
-        }
-
-        if (_snapshot.RunningSandboxes.Count > 0)
-        {
-            text = AppStrings.Format("Tray.RunningCountFormat", _snapshot.RunningSandboxes.Count);
-            dotArgb = pal.DotOnArgb;
-            return;
-        }
-
-        switch (_snapshot.QuickLaunchStatus)
-        {
-            case TrayQuickLaunchStatus.Ready:
-                text = AppStrings.Get("Tray.QuickLaunchReady");
-                dotArgb = pal.DotOnArgb;
-                return;
-
-            case TrayQuickLaunchStatus.Preparing:
-                text = AppStrings.Get("Tray.QuickLaunchPreparing");
-                dotArgb = pal.AccentTextArgb;
-                showSpinner = true;
-                return;
-
-            default:
-                text = AppStrings.Get("Standby.StandingBy");
-                dotArgb = pal.DotOffArgb;
-                return;
-        }
-    }
 
     private static string ResolveBusyStatusText(TrayFlyoutSandboxItem item)
     {
@@ -2728,7 +2521,6 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
     private enum HitZoneKind
     {
         UpdateBanner,
-        IdleQuickLaunch,
         SandboxAction,
         MetaBadge,
         SandboxRow,
@@ -2767,14 +2559,12 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
     private sealed record FlyoutLayout(
         int WidthPx,
         int HeightPx,
-        int HeaderHeightPx,
         int HairlinePx,
         bool HasUpdateBanner,
         Win32Rect UpdateBannerRect,
         int BodyTopPx,
         int FooterTopPx,
-        bool ShowIdleLaunchButton,
-        Win32Rect IdleLaunchButtonRect,
+        Win32Rect StatusRowRect,
         Win32Rect FooterOpenAppRect,
         Win32Rect FooterQuickLaunchRect,
         Win32Rect FooterExitRect,
@@ -2784,13 +2574,11 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
         public static FlyoutLayout Empty { get; } = new(
             0,
             0,
-            0,
             1,
             false,
             default,
             0,
             0,
-            false,
             default,
             default,
             default,
@@ -2801,13 +2589,11 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
 
     private readonly record struct FlyoutPalette(
         uint BgRef,
-        uint SubtleBgArgb,
         uint HoverBgArgb,
         uint ButtonHoverOnRowArgb,
         uint PressedBgArgb,
         uint ActiveBgArgb,
         uint LineRef,
-        uint LineArgb,
         uint LineStrongArgb,
         uint InkRef,
         uint InkArgb,
@@ -2817,7 +2603,6 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
         uint InkMutedRef,
         uint InkMutedArgb,
         uint InkDisabledArgb,
-        uint AccentArgb,
         uint AccentTextRef,
         uint AccentTextArgb,
         uint AccentSoftArgb,
@@ -2834,13 +2619,11 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
             {
                 return new FlyoutPalette(
                     BgRef: MakeColorRef(0x25, 0x28, 0x30),
-                    SubtleBgArgb: Win32GdiPlusVectorRenderer.MakeRgb(0x1E, 0x20, 0x26),
                     HoverBgArgb: Win32GdiPlusVectorRenderer.MakeRgb(0x2E, 0x32, 0x3C),
                     ButtonHoverOnRowArgb: Win32GdiPlusVectorRenderer.MakeRgb(0x38, 0x3D, 0x49),
                     PressedBgArgb: Win32GdiPlusVectorRenderer.MakeRgb(0x41, 0x46, 0x54),
                     ActiveBgArgb: Win32GdiPlusVectorRenderer.MakeRgb(0x1C, 0x2A, 0x3B),
                     LineRef: MakeColorRef(0x30, 0x33, 0x3C),
-                    LineArgb: Win32GdiPlusVectorRenderer.MakeRgb(0x30, 0x33, 0x3C),
                     LineStrongArgb: Win32GdiPlusVectorRenderer.MakeRgb(0x3A, 0x3D, 0x46),
                     InkRef: MakeColorRef(0xF3, 0xF4, 0xF6),
                     InkArgb: Win32GdiPlusVectorRenderer.MakeRgb(0xF3, 0xF4, 0xF6),
@@ -2850,7 +2633,6 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                     InkMutedRef: MakeColorRef(0x7B, 0x82, 0x91),
                     InkMutedArgb: Win32GdiPlusVectorRenderer.MakeRgb(0x7B, 0x82, 0x91),
                     InkDisabledArgb: Win32GdiPlusVectorRenderer.MakeArgb(0x5C, 0xA1, 0xA7, 0xB3),
-                    AccentArgb: Win32GdiPlusVectorRenderer.MakeRgb(0x0A, 0x6C, 0xD6),
                     AccentTextRef: MakeColorRef(0x4B, 0x9E, 0xFF),
                     AccentTextArgb: Win32GdiPlusVectorRenderer.MakeRgb(0x4B, 0x9E, 0xFF),
                     AccentSoftArgb: Win32GdiPlusVectorRenderer.MakeRgb(0x1A, 0x26, 0x36),
@@ -2864,13 +2646,11 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
 
             return new FlyoutPalette(
                 BgRef: MakeColorRef(0xFF, 0xFF, 0xFF),
-                SubtleBgArgb: Win32GdiPlusVectorRenderer.MakeRgb(0xF6, 0xF7, 0xFA),
                 HoverBgArgb: Win32GdiPlusVectorRenderer.MakeRgb(0xEC, 0xEF, 0xF4),
                 ButtonHoverOnRowArgb: Win32GdiPlusVectorRenderer.MakeRgb(0xE0, 0xE5, 0xEE),
                 PressedBgArgb: Win32GdiPlusVectorRenderer.MakeRgb(0xD5, 0xDC, 0xE7),
                 ActiveBgArgb: Win32GdiPlusVectorRenderer.MakeRgb(0xE8, 0xF2, 0xFC),
                 LineRef: MakeColorRef(0xE5, 0xE8, 0xEE),
-                LineArgb: Win32GdiPlusVectorRenderer.MakeRgb(0xE5, 0xE8, 0xEE),
                 LineStrongArgb: Win32GdiPlusVectorRenderer.MakeRgb(0xCF, 0xD5, 0xE0),
                 InkRef: MakeColorRef(0x11, 0x18, 0x27),
                 InkArgb: Win32GdiPlusVectorRenderer.MakeRgb(0x11, 0x18, 0x27),
@@ -2880,7 +2660,6 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                 InkMutedRef: MakeColorRef(0x85, 0x90, 0xA2),
                 InkMutedArgb: Win32GdiPlusVectorRenderer.MakeRgb(0x85, 0x90, 0xA2),
                 InkDisabledArgb: Win32GdiPlusVectorRenderer.MakeArgb(0x5C, 0x52, 0x5E, 0x70),
-                AccentArgb: Win32GdiPlusVectorRenderer.MakeRgb(0x00, 0x66, 0xCC),
                 AccentTextRef: MakeColorRef(0x00, 0x66, 0xCC),
                 AccentTextArgb: Win32GdiPlusVectorRenderer.MakeRgb(0x00, 0x66, 0xCC),
                 AccentSoftArgb: Win32GdiPlusVectorRenderer.MakeRgb(0xED, 0xF5, 0xFD),
