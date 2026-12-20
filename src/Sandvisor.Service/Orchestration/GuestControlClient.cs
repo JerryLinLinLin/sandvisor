@@ -5,10 +5,12 @@ using System.Reflection;
 using System.Security.Cryptography;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Shell;
 using Sandvisor.Service.Diagnostics;
 using Sandvisor.Core.Storage;
 
@@ -34,6 +36,9 @@ internal sealed partial class GuestControlClient
     private const string FallbackGuestAgentVersion = "1.4.0";
     private const int FileTransferChunkBytes = 1024 * 1024;
     private const int MaxDiagnosticsChars = 1024 * 1024;
+    private const int MaxDirectoryCopyDepth = 64;
+    private const int MaxPrepareDirectoryBatchSize = 500;
+    private const long GuestCopyFreeSpaceSafetyMarginBytes = 256L * 1024 * 1024;
     internal const long DefaultMaxReadFileBytes = 512L * 1024 * 1024;
     internal const long MinHostFreeDiskReserveBytes = 1024L * 1024 * 1024;
 
@@ -53,11 +58,15 @@ internal sealed partial class GuestControlClient
         new(StringComparer.OrdinalIgnoreCase);
 
     private readonly ILogger _logger;
+    private readonly Func<Guid, CancellationToken, Task<Stream>>? _customStreamConnector;
     private readonly ConcurrentDictionary<Guid, byte[]> _vmSessionKeys = new();
 
-    public GuestControlClient(ILogger? logger = null)
+    public GuestControlClient(
+        ILogger? logger = null,
+        Func<Guid, CancellationToken, Task<Stream>>? customStreamConnector = null)
     {
         _logger = logger ?? NullLogger.Instance;
+        _customStreamConnector = customStreamConnector;
     }
 
     public static string ExpectedGuestAgentVersion { get; } = ResolveExpectedGuestAgentVersion();
@@ -427,7 +436,7 @@ internal sealed partial class GuestControlClient
 
         try
         {
-            await using HvSocketStream stream = await ConnectControlStreamAsync(
+            await using Stream stream = await ConnectControlStreamAsync(
                 runtimeVmId,
                 timeoutCts.Token).ConfigureAwait(false);
 
@@ -546,6 +555,7 @@ internal sealed partial class GuestControlClient
         string mountPoint,
         bool readOnly,
         uint plan9Port,
+        bool useVirtualPlan9Auth = false,
         CancellationToken cancellationToken = default)
     {
         GuestControlResponse response = await SendRequestAsync(
@@ -556,7 +566,8 @@ internal sealed partial class GuestControlClient
                 ShareAccessName: shareAccessName,
                 MountPoint: mountPoint,
                 ReadOnly: readOnly,
-                Plan9Port: plan9Port),
+                Plan9Port: plan9Port,
+                UseVirtualPlan9Auth: useVirtualPlan9Auth),
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         if (!response.Success)
@@ -1224,34 +1235,71 @@ internal sealed partial class GuestControlClient
         string guestDestinationPath,
         bool grantUserAccess = true,
         CallerIdentityInfo? caller = null,
+        string? dataRootPath = null,
+        Action<CopiedInBaselineFile>? onFileCopied = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hostFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(guestDestinationPath);
 
-        await using FileStream fileStream = caller is not null
-            ? PipeSecurityHelper.OpenFileStreamAsCaller(
-                caller,
-                hostFilePath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete,
-                bufferSize: FileTransferChunkBytes,
-                options: FileOptions.Asynchronous | FileOptions.SequentialScan)
-            : new FileStream(
+        long fileLength;
+        DateTime lastWriteTimeUtc;
+        FileStream fileStream;
+        if (caller is not null)
+        {
+            (SafeFileHandle pinnedHandle, string finalPath, long len, DateTime writeUtc, _, _) =
+                PipeSecurityHelper.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, hostFilePath);
+            fileLength = len;
+            lastWriteTimeUtc = writeUtc;
+            try
+            {
+                // Re-evaluate HostPathMappingPolicy against canonical finalPath to defeat ancestor NTFS junctions/symlinks.
+                string? callerProfile = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
+                HostPathPolicyEvaluation finalPolicy = HostPathMappingPolicy.Evaluate(
+                    finalPath,
+                    isFile: true,
+                    FileDeliveryMode.Copy,
+                    dataRootPath: dataRootPath,
+                    callerUserProfilePath: callerProfile);
+                if (finalPolicy.IsBlocked)
+                {
+                    throw new UnauthorizedAccessException(
+                        finalPolicy.Message ?? SandvisorLocalizer.Format("ServiceErr.PathBlockedSystem", finalPath));
+                }
+
+                fileStream = new FileStream(pinnedHandle, FileAccess.Read, FileTransferChunkBytes, isAsync: false);
+            }
+            catch
+            {
+                pinnedHandle.Dispose();
+                throw;
+            }
+        }
+        else
+        {
+            fileStream = new FileStream(
                 hostFilePath,
                 FileMode.Open,
                 FileAccess.Read,
                 FileShare.Read,
                 bufferSize: FileTransferChunkBytes,
                 FileOptions.Asynchronous | FileOptions.SequentialScan);
+            fileLength = fileStream.Length;
+            lastWriteTimeUtc = File.GetLastWriteTimeUtc(hostFilePath);
+        }
 
-        await SendFileFromStreamAsync(
-            runtimeVmId,
-            fileStream,
-            guestDestinationPath,
-            grantUserAccess,
-            cancellationToken).ConfigureAwait(false);
+        await using (fileStream)
+        {
+            await SendFileFromStreamAsync(
+                runtimeVmId,
+                fileStream,
+                guestDestinationPath,
+                grantUserAccess,
+                lastWriteTimeUtcTicks: lastWriteTimeUtc > DateTime.UnixEpoch ? lastWriteTimeUtc.Ticks : null,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+
+        onFileCopied?.Invoke(new CopiedInBaselineFile(guestDestinationPath, fileLength, lastWriteTimeUtc));
     }
 
     public async Task SendFileFromStreamAsync(
@@ -1259,6 +1307,9 @@ internal sealed partial class GuestControlClient
         Stream sourceStream,
         string guestDestinationPath,
         bool grantUserAccess = true,
+        long? lastWriteTimeUtcTicks = null,
+        bool skipFlush = false,
+        bool skipAclUpdate = false,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(sourceStream);
@@ -1270,57 +1321,20 @@ internal sealed partial class GuestControlClient
         try
         {
             // Stream all chunks over ONE persistent HvSocket connection to avoid per-chunk handshakes.
-            await using HvSocketStream stream = await ConnectControlStreamAsync(
+            await using Stream stream = await ConnectControlStreamAsync(
                 runtimeVmId,
                 cancellationToken).ConfigureAwait(false);
 
-            totalLength = sourceStream.Length;
-            byte[] buffer = new byte[Math.Min(FileTransferChunkBytes, (int)Math.Max(1L, totalLength))];
-            long offset = 0;
-
-            do
-            {
-                int bytesRead = await sourceStream
-                    .ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)
-                    .ConfigureAwait(false);
-
-                bool isFinal = offset + bytesRead >= totalLength;
-                string payloadBase64 = bytesRead > 0
-                    ? Convert.ToBase64String(buffer, 0, bytesRead)
-                    : string.Empty;
-
-                var chunkRequest = new GuestControlRequest(
-                    RequestId: Guid.NewGuid().ToString("N"),
-                    Command: GuestControlCommands.ReceiveFile,
-                    DestinationPath: guestDestinationPath,
-                    ContentBase64: payloadBase64,
-                    IsFinalChunk: isFinal,
-                    FileOffset: offset,
-                    GrantUserAccess: grantUserAccess);
-
-                using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                chunkTimeoutCts.CancelAfter(s_defaultRequestTimeout);
-
-                await IpcFraming.SendAsync(
-                    stream,
-                    chunkRequest,
-                    SandvisorIpcJsonContext.Default.GuestControlRequest,
-                    chunkTimeoutCts.Token).ConfigureAwait(false);
-
-                GuestControlResponse? response = await IpcFraming.ReceiveAsync(
-                    stream,
-                    SandvisorIpcJsonContext.Default.GuestControlResponse,
-                    chunkTimeoutCts.Token).ConfigureAwait(false);
-
-                if (response is null || !response.Success)
-                {
-                    throw new IOException(
-                        $"GuestAgent failed to receive file chunk for '{guestDestinationPath}' at offset {offset}: {response?.ErrorMessage ?? "Connection closed."}");
-                }
-
-                offset += bytesRead;
-            }
-            while (offset < totalLength);
+            totalLength = await SendFileOverControlStreamAsync(
+                stream,
+                sourceStream,
+                guestDestinationPath,
+                grantUserAccess,
+                lastWriteTimeUtcTicks,
+                skipFlush,
+                skipAclUpdate,
+                onBytesWritten: null,
+                cancellationToken).ConfigureAwait(false);
 
             if (_logger.IsEnabled(LogLevel.Debug))
             {
@@ -1333,6 +1347,477 @@ internal sealed partial class GuestControlClient
             LogSendFileFailed(_logger, runtimeVmId, guestDestinationPath, totalLength, ex);
             throw;
         }
+    }
+
+    public async Task<long?> TryGetGuestVolumeFreeBytesAsync(
+        Guid runtimeVmId,
+        string guestPath,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            GuestControlResponse response = await SendRequestAsync(
+                runtimeVmId,
+                new GuestControlRequest(
+                    RequestId: Guid.NewGuid().ToString("N"),
+                    Command: GuestControlCommands.GetVolumeFreeBytes,
+                    DestinationPath: guestPath),
+                s_pingTimeout,
+                cancellationToken).ConfigureAwait(false);
+
+            return response.Success ? response.FreeBytes : null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or SocketException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    public async Task TryCleanupPartialGuestPathBestEffortAsync(
+        Guid runtimeVmId,
+        string guestPath)
+    {
+        if (string.IsNullOrWhiteSpace(guestPath))
+        {
+            return;
+        }
+
+        try
+        {
+            _ = await SendRequestAsync(
+                runtimeVmId,
+                new GuestControlRequest(
+                    RequestId: Guid.NewGuid().ToString("N"),
+                    Command: GuestControlCommands.CleanupPartialPath,
+                    DestinationPath: guestPath),
+                s_defaultRequestTimeout,
+                CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or SocketException or IOException or UnauthorizedAccessException)
+        {
+            // Best-effort partial cleanup after canceled/failed directory copy.
+        }
+    }
+
+    public async Task SendDirectoryAsync(
+        Guid runtimeVmId,
+        string hostDirectoryPath,
+        string guestDestinationRoot,
+        string sandboxDisplayName,
+        CallerIdentityInfo caller,
+        string? dataRootPath = null,
+        string? callerUserProfilePath = null,
+        Action<int, int, long, long>? onProgress = null,
+        Action<CopiedInBaselineFile>? onFileCopied = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(hostDirectoryPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(guestDestinationRoot);
+        ArgumentNullException.ThrowIfNull(caller);
+
+        SafeKernelHandle? callerToken = null;
+        bool hasCallerToken = PipeSecurityHelper.TryOpenVerifiedCallerPrimaryToken(caller, out SafeKernelHandle openedToken);
+        if (hasCallerToken && !openedToken.IsInvalid)
+        {
+            callerToken = openedToken;
+        }
+        else
+        {
+            openedToken.Dispose();
+            if (caller.RunImpersonated is not null)
+            {
+                throw new UnauthorizedAccessException(
+                    "Unable to verify caller identity token for recursive host directory copy.");
+            }
+        }
+
+        using (callerToken)
+        {
+            (SafeFileHandle rootDirHandle, string finalRootPath) =
+                PipeSecurityHelper.OpenDirectoryHandleLockedNoReparseAsCaller(
+                    caller,
+                    hostDirectoryPath,
+                    requireWriteAccess: false,
+                    callerPrimaryToken: callerToken);
+
+            using (rootDirHandle)
+            {
+                HostPathPolicyEvaluation rootPolicy = HostPathMappingPolicy.Evaluate(
+                    finalRootPath,
+                    isFile: false,
+                    FileDeliveryMode.Copy,
+                    dataRootPath: dataRootPath,
+                    callerUserProfilePath: callerUserProfilePath);
+                if (rootPolicy.IsBlocked)
+                {
+                    throw new UnauthorizedAccessException(
+                        rootPolicy.Message ?? SandvisorLocalizer.Format("ServiceErr.PathBlockedSystem", finalRootPath));
+                }
+
+                List<string> relativeDirs = [];
+                List<(string HostPath, string RelativePath, long Length)> filesToCopy = [];
+                long totalBytes = 0;
+
+                EnumerateDirectoryTreeForCopy(
+                    caller,
+                    callerToken,
+                    finalRootPath,
+                    relativeDirs,
+                    filesToCopy,
+                    out totalBytes,
+                    cancellationToken);
+
+                int totalFiles = filesToCopy.Count;
+                onProgress?.Invoke(0, totalFiles, 0, totalBytes);
+
+                long? guestFreeBytes = await TryGetGuestVolumeFreeBytesAsync(
+                    runtimeVmId,
+                    guestDestinationRoot,
+                    cancellationToken).ConfigureAwait(false);
+                long requiredBytes = totalBytes + GuestCopyFreeSpaceSafetyMarginBytes;
+                if (guestFreeBytes.HasValue && guestFreeBytes.Value < requiredBytes)
+                {
+                    string folderLabel = Path.GetFileName(Path.TrimEndingDirectorySeparator(finalRootPath));
+                    if (string.IsNullOrWhiteSpace(folderLabel))
+                    {
+                        folderLabel = finalRootPath;
+                    }
+
+                    throw new IOException(SandvisorLocalizer.Format(
+                        "ServiceErr.CopyInsufficientGuestSpace",
+                        sandboxDisplayName,
+                        folderLabel,
+                        FormatByteCountForError(requiredBytes),
+                        FormatByteCountForError(guestFreeBytes.Value)));
+                }
+
+                bool startedGuestWrites = false;
+                try
+                {
+                    await using Stream stream = await ConnectControlStreamAsync(
+                        runtimeVmId,
+                        cancellationToken).ConfigureAwait(false);
+
+                    // Prepare root folder + single inherited user ACL + all nested/empty directories.
+                    bool streamingSupported = await TryPrepareDirectoryTreeOverStreamAsync(
+                        stream,
+                        guestDestinationRoot,
+                        relativeDirs,
+                        cancellationToken).ConfigureAwait(false);
+                    startedGuestWrites = true;
+
+                    long bytesCopied = 0;
+                    int filesCompleted = 0;
+                    long lastProgressTick = Environment.TickCount64;
+
+                    for (int i = 0; i < filesToCopy.Count; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        (string hostFilePath, string relFilePath, _) = filesToCopy[i];
+                        string guestFilePath = Path.Combine(guestDestinationRoot, relFilePath);
+
+                        (SafeFileHandle pinnedHandle, string finalFilePath, long liveLength, DateTime lastWriteUtc, _, _) =
+                            PipeSecurityHelper.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(
+                                caller,
+                                hostFilePath,
+                                callerToken);
+
+                        using (pinnedHandle)
+                        {
+                            if (!HostPathMappingPolicy.IsSameOrDescendant(finalFilePath, finalRootPath))
+                            {
+                                throw new UnauthorizedAccessException(
+                                    $"File '{hostFilePath}' resolved outside source directory '{finalRootPath}'.");
+                            }
+
+                            await using var fileStream = new FileStream(
+                                pinnedHandle,
+                                FileAccess.Read,
+                                FileTransferChunkBytes,
+                                isAsync: false);
+
+                            long written = await SendFileOverControlStreamAsync(
+                                stream,
+                                fileStream,
+                                guestFilePath,
+                                grantUserAccess: !streamingSupported,
+                                lastWriteTimeUtcTicks: lastWriteUtc > DateTime.UnixEpoch ? lastWriteUtc.Ticks : null,
+                                skipFlush: streamingSupported,
+                                skipAclUpdate: streamingSupported,
+                                onBytesWritten: chunkBytes =>
+                                {
+                                    bytesCopied += chunkBytes;
+                                    long now = Environment.TickCount64;
+                                    if (now - lastProgressTick >= 150)
+                                    {
+                                        lastProgressTick = now;
+                                        onProgress?.Invoke(filesCompleted, totalFiles, bytesCopied, Math.Max(totalBytes, bytesCopied));
+                                    }
+                                },
+                                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                            filesCompleted++;
+                            onFileCopied?.Invoke(new CopiedInBaselineFile(guestFilePath, written, lastWriteUtc));
+                            onProgress?.Invoke(filesCompleted, totalFiles, bytesCopied, Math.Max(totalBytes, bytesCopied));
+                        }
+                    }
+
+                    onProgress?.Invoke(filesCompleted, totalFiles, bytesCopied, Math.Max(totalBytes, bytesCopied));
+                }
+                catch
+                {
+                    if (startedGuestWrites)
+                    {
+                        await TryCleanupPartialGuestPathBestEffortAsync(runtimeVmId, guestDestinationRoot)
+                            .ConfigureAwait(false);
+                    }
+
+                    throw;
+                }
+            }
+        }
+    }
+
+    private static void EnumerateDirectoryTreeForCopy(
+        CallerIdentityInfo caller,
+        SafeKernelHandle? callerToken,
+        string canonicalRoot,
+        List<string> relativeDirectories,
+        List<(string HostPath, string RelativePath, long Length)> files,
+        out long totalBytes,
+        CancellationToken cancellationToken)
+    {
+        long accumulatedBytes = 0;
+        var enumOptions = new EnumerationOptions
+        {
+            AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = false,
+            RecurseSubdirectories = false,
+        };
+
+        var stack = new Stack<(string FullDir, string RelDir, int Depth)>();
+        stack.Push((canonicalRoot, string.Empty, 0));
+
+        while (stack.Count > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            (string currentDir, string currentRel, int depth) = stack.Pop();
+
+            (List<string> childDirs, List<(string Path, long Length)> childFiles) = PipeSecurityHelper.RunWithCallerToken(
+                caller,
+                callerToken,
+                () =>
+                {
+                    var dirs = new List<string>();
+                    var fList = new List<(string, long)>();
+
+                    foreach (string subDir in Directory.EnumerateDirectories(currentDir, "*", enumOptions))
+                    {
+                        dirs.Add(subDir);
+                    }
+
+                    foreach (string file in Directory.EnumerateFiles(currentDir, "*", enumOptions))
+                    {
+                        var fi = new FileInfo(file);
+                        fList.Add((file, Math.Max(0L, fi.Length)));
+                    }
+
+                    return (dirs, fList);
+                });
+
+            for (int i = 0; i < childFiles.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string fileName = Path.GetFileName(childFiles[i].Path);
+                string relFile = string.IsNullOrEmpty(currentRel)
+                    ? fileName
+                    : Path.Combine(currentRel, fileName);
+                files.Add((childFiles[i].Path, relFile, childFiles[i].Length));
+                accumulatedBytes += childFiles[i].Length;
+            }
+
+            if (depth < MaxDirectoryCopyDepth)
+            {
+                for (int i = 0; i < childDirs.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string dirName = Path.GetFileName(Path.TrimEndingDirectorySeparator(childDirs[i]));
+                    if (string.IsNullOrEmpty(dirName))
+                    {
+                        continue;
+                    }
+
+                    string relSub = string.IsNullOrEmpty(currentRel)
+                        ? dirName
+                        : Path.Combine(currentRel, dirName);
+                    relativeDirectories.Add(relSub);
+                    stack.Push((childDirs[i], relSub, depth + 1));
+                }
+            }
+        }
+
+        totalBytes = accumulatedBytes;
+    }
+
+    private static async Task<bool> TryPrepareDirectoryTreeOverStreamAsync(
+        Stream stream,
+        string guestDestinationRoot,
+        List<string> relativeDirectories,
+        CancellationToken cancellationToken)
+    {
+        int total = relativeDirectories.Count;
+        int offset = 0;
+
+        do
+        {
+            int count = Math.Min(MaxPrepareDirectoryBatchSize, total - offset);
+            IReadOnlyList<string>? batch = count > 0
+                ? relativeDirectories.GetRange(offset, count)
+                : null;
+
+            var request = new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.PrepareDirectoryCopy,
+                DestinationPath: guestDestinationRoot,
+                GrantUserAccess: true,
+                RelativeDirectories: batch);
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(s_defaultRequestTimeout);
+
+            await IpcFraming.SendAsync(
+                stream,
+                request,
+                SandvisorIpcJsonContext.Default.GuestControlRequest,
+                timeoutCts.Token).ConfigureAwait(false);
+
+            GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+                stream,
+                SandvisorIpcJsonContext.Default.GuestControlResponse,
+                timeoutCts.Token).ConfigureAwait(false);
+
+            if (response is null)
+            {
+                throw new IOException("GuestAgent closed control channel during PrepareDirectoryCopy.");
+            }
+
+            if (!response.Success)
+            {
+                if (offset == 0
+                    && response.ErrorMessage is not null
+                    && response.ErrorMessage.Contains("Unsupported guest control command", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                throw new IOException(
+                    $"GuestAgent failed to prepare directory '{guestDestinationRoot}': {response.ErrorMessage}");
+            }
+
+            offset += count;
+        }
+        while (offset < total);
+
+        return true;
+    }
+
+    private static async Task<long> SendFileOverControlStreamAsync(
+        Stream stream,
+        Stream sourceStream,
+        string guestDestinationPath,
+        bool grantUserAccess,
+        long? lastWriteTimeUtcTicks,
+        bool skipFlush,
+        bool skipAclUpdate,
+        Action<int>? onBytesWritten,
+        CancellationToken cancellationToken)
+    {
+        long totalLength = sourceStream.Length;
+        byte[] buffer = new byte[Math.Min(FileTransferChunkBytes, (int)Math.Max(1L, totalLength))];
+        long offset = 0;
+
+        do
+        {
+            int bytesRead = await sourceStream
+                .ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)
+                .ConfigureAwait(false);
+
+            bool isFinal = offset + bytesRead >= totalLength || bytesRead == 0;
+            string payloadBase64 = bytesRead > 0
+                ? Convert.ToBase64String(buffer, 0, bytesRead)
+                : string.Empty;
+
+            var chunkRequest = new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.ReceiveFile,
+                DestinationPath: guestDestinationPath,
+                ContentBase64: payloadBase64,
+                IsFinalChunk: isFinal,
+                FileOffset: offset,
+                GrantUserAccess: grantUserAccess,
+                LastWriteTimeUtcTicks: isFinal ? lastWriteTimeUtcTicks : null,
+                SkipFlush: skipFlush,
+                SkipAclUpdate: skipAclUpdate);
+
+            using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            chunkTimeoutCts.CancelAfter(s_defaultRequestTimeout);
+
+            await IpcFraming.SendAsync(
+                stream,
+                chunkRequest,
+                SandvisorIpcJsonContext.Default.GuestControlRequest,
+                chunkTimeoutCts.Token).ConfigureAwait(false);
+
+            GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+                stream,
+                SandvisorIpcJsonContext.Default.GuestControlResponse,
+                chunkTimeoutCts.Token).ConfigureAwait(false);
+
+            if (response is null || !response.Success)
+            {
+                throw new IOException(
+                    $"GuestAgent failed to receive file chunk for '{guestDestinationPath}' at offset {offset}: {response?.ErrorMessage ?? "Connection closed."}");
+            }
+
+            offset += bytesRead;
+            if (bytesRead > 0)
+            {
+                onBytesWritten?.Invoke(bytesRead);
+            }
+
+            if (isFinal)
+            {
+                break;
+            }
+        }
+        while (offset < totalLength);
+
+        return offset;
+    }
+
+    private static string FormatByteCountForError(long bytes)
+    {
+        if (bytes >= 1024L * 1024L * 1024L)
+        {
+            return string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{bytes / (1024.0 * 1024.0 * 1024.0):F2} GB");
+        }
+
+        if (bytes >= 1024L * 1024L)
+        {
+            return string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{bytes / (1024.0 * 1024.0):F1} MB");
+        }
+
+        if (bytes >= 1024L)
+        {
+            return string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{bytes / 1024.0:F1} KB");
+        }
+
+        return string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{bytes} B");
     }
 
     public async Task ReadFileAsync(
@@ -1411,7 +1896,7 @@ internal sealed partial class GuestControlClient
 
         try
         {
-            await using HvSocketStream stream = await ConnectControlStreamAsync(
+            await using Stream stream = await ConnectControlStreamAsync(
                 runtimeVmId,
                 overallCts.Token).ConfigureAwait(false);
 
@@ -1578,15 +2063,17 @@ internal sealed partial class GuestControlClient
         }
     }
 
-    private async Task<HvSocketStream> ConnectControlStreamAsync(
+    private async Task<Stream> ConnectControlStreamAsync(
         Guid runtimeVmId,
         CancellationToken cancellationToken)
     {
-        HvSocketStream stream = await HvSocketClient.ConnectAsync(
-            runtimeVmId,
-            SandvisorConstants.ControlChannelServiceId,
-            s_connectTimeout,
-            cancellationToken).ConfigureAwait(false);
+        Stream stream = _customStreamConnector is not null
+            ? await _customStreamConnector(runtimeVmId, cancellationToken).ConfigureAwait(false)
+            : await HvSocketClient.ConnectAsync(
+                runtimeVmId,
+                SandvisorConstants.ControlChannelServiceId,
+                s_connectTimeout,
+                cancellationToken).ConfigureAwait(false);
 
         if (_vmSessionKeys.TryGetValue(runtimeVmId, out byte[]? sessionKey))
         {

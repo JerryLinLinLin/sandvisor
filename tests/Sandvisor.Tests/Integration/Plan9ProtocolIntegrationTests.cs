@@ -1,7 +1,12 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Service.Orchestration;
 using Sandvisor.Tests.Helpers;
 using Xunit;
 
@@ -369,6 +374,182 @@ public sealed class Plan9ProtocolIntegrationTests : IAsyncDisposable
         Assert.Equal(originalBytes, await File.ReadAllBytesAsync(hostFilePath, ct));
         Assert.False(File.Exists(Path.Combine(shareRoot, "blocked.txt")));
         Assert.False(Directory.Exists(Path.Combine(shareRoot, "blocked-dir")));
+    }
+
+    [Fact]
+    public async Task VirtualReadOnlyPlan9ServerEnforcesAuthServesPinnedFilesLiveAppendsAndBlocksWrites()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string hostDir = Path.Combine(_tempRoot, "virtual-ro-host");
+        Directory.CreateDirectory(hostDir);
+
+        string reportPath = Path.Combine(hostDir, "Report.txt");
+        string notesPath = Path.Combine(hostDir, "Notes.md");
+        string secretSiblingPath = Path.Combine(hostDir, "SecretSibling.txt");
+
+        byte[] initialReportBytes = "Initial report line.\n"u8.ToArray();
+        byte[] notesBytes = "# Notes\nPinned read-only.\n"u8.ToArray();
+        await File.WriteAllBytesAsync(reportPath, initialReportBytes, ct);
+        await File.WriteAllBytesAsync(notesPath, notesBytes, ct);
+        await File.WriteAllTextAsync(secretSiblingPath, "MUST-NEVER-BE-EXPOSED", ct);
+
+        byte[] sessionKey = RandomNumberGenerator.GetBytes(HvSocketChannelAuth.SessionKeyBytes);
+        byte[] wrongKey = RandomNumberGenerator.GetBytes(HvSocketChannelAuth.SessionKeyBytes);
+
+        await using VirtualReadOnlyPlan9Server server = VirtualReadOnlyPlan9Server.CreateForTcpLoopback(
+            () => sessionKey,
+            listenPort: 0);
+        server.Start();
+        Assert.NotNull(server.LocalListenPort);
+        int serverPort = server.LocalListenPort.Value;
+        Assert.True(serverPort > 0);
+
+        var reportInfo = new FileInfo(reportPath);
+        SafeFileHandle reportHandle = File.OpenHandle(
+            reportPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete);
+        server.AddOrAppendFile(
+            "vmap-files",
+            "entry-report",
+            "Report.txt",
+            reportPath,
+            reportHandle,
+            reportInfo.Length,
+            reportInfo.CreationTimeUtc,
+            reportInfo.LastWriteTimeUtc,
+            reportInfo.LastAccessTimeUtc);
+
+        // 1. Unauthenticated / wrong-key / wrong-channel handshakes MUST fail.
+        using (var badKeyTcp = new TcpClient { NoDelay = true })
+        {
+            await badKeyTcp.ConnectAsync(IPAddress.Loopback, serverPort, ct);
+            await Assert.ThrowsAnyAsync<Exception>(() => HvSocketChannelAuth.AuthenticateClientAsync(
+                badKeyTcp.GetStream(),
+                wrongKey,
+                HvSocketAuthChannel.VirtualPlan9,
+                cancellationToken: ct));
+        }
+
+        using (var badChannelTcp = new TcpClient { NoDelay = true })
+        {
+            await badChannelTcp.ConnectAsync(IPAddress.Loopback, serverPort, ct);
+            await Assert.ThrowsAnyAsync<Exception>(() => HvSocketChannelAuth.AuthenticateClientAsync(
+                badChannelTcp.GetStream(),
+                sessionKey,
+                HvSocketAuthChannel.Control,
+                cancellationToken: ct));
+        }
+
+        // 2. Authenticated VirtualPlan9 session attaches, reads only pinned files (never siblings),
+        //    reflects host appends, bumps root Qid.Version on live entry append, and rejects all writes with EROFS.
+        using var clientTcp = new TcpClient { NoDelay = true };
+        await clientTcp.ConnectAsync(IPAddress.Loopback, serverPort, ct);
+        NetworkStream stream = clientTcp.GetStream();
+        await HvSocketChannelAuth.AuthenticateClientAsync(
+            stream,
+            sessionKey,
+            HvSocketAuthChannel.VirtualPlan9,
+            cancellationToken: ct);
+
+        await using var client = new Plan9Client(stream, leaveOpen: true);
+        P9VersionResult version = await client.NegotiateVersionAsync(NegotiatedMSize, Plan9Protocol.ProtocolVersion, ct);
+        Assert.Equal(Plan9Protocol.ProtocolVersion, version.Version);
+
+        uint rootFid = await client.AttachAsync("vmap-files", nUname: 0, ct);
+        P9StatAttr rootStatBefore = await client.GetAttrAsync(rootFid, P9GetattrMask.All, ct);
+        uint rootVersionBefore = rootStatBefore.Qid.Version;
+
+        // Walk case-insensitively to pinned Report.txt; secret sibling MUST return ENOENT.
+        P9WalkResult reportWalk = await client.WalkAsync(rootFid, ["report.txt"], ct);
+        Assert.Single(reportWalk.Qids);
+        uint reportFid = reportWalk.NewFid;
+
+        P9Exception siblingErr = await Assert.ThrowsAsync<P9Exception>(
+            () => client.WalkAsync(rootFid, ["SecretSibling.txt"], ct));
+        Assert.Equal(P9Errno.ENOENT, siblingErr.ErrorCode);
+
+        _ = await client.OpenAsync(reportFid, P9OpenFlags.O_RDONLY, ct);
+        byte[] readInitial = await client.ReadAsync(reportFid, offset: 0, count: 4096, ct);
+        Assert.Equal(initialReportBytes, readInitial);
+
+        // Append on host while pinned handle is open; GetAttr + Read must observe live growth.
+        byte[] appendedSuffix = "Appended on host.\n"u8.ToArray();
+        await using (var appendStream = new FileStream(
+            reportPath,
+            FileMode.Append,
+            FileAccess.Write,
+            FileShare.ReadWrite | FileShare.Delete))
+        {
+            await appendStream.WriteAsync(appendedSuffix, ct);
+            await appendStream.FlushAsync(ct);
+        }
+
+        P9StatAttr grownStat = await client.GetAttrAsync(reportFid, P9GetattrMask.Size, ct);
+        Assert.Equal((ulong)(initialReportBytes.Length + appendedSuffix.Length), grownStat.Size);
+        byte[] readTail = await client.ReadAsync(reportFid, (ulong)initialReportBytes.Length, 4096, ct);
+        Assert.Equal(appendedSuffix, readTail);
+
+        // Fsync is a no-op success on read-only virtual files.
+        await client.FsyncAsync(reportFid, cancellationToken: ct);
+
+        // Live append of a second file bumps root Qid.Version and exposes both entries without remount.
+        var notesInfo = new FileInfo(notesPath);
+        SafeFileHandle notesHandle = File.OpenHandle(
+            notesPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete);
+        server.AddOrAppendFile(
+            "vmap-files",
+            "entry-notes",
+            "Notes.md",
+            notesPath,
+            notesHandle,
+            notesInfo.Length,
+            notesInfo.CreationTimeUtc,
+            notesInfo.LastWriteTimeUtc,
+            notesInfo.LastAccessTimeUtc);
+
+        P9StatAttr rootStatAfter = await client.GetAttrAsync(rootFid, P9GetattrMask.All, ct);
+        Assert.True(rootStatAfter.Qid.Version > rootVersionBefore);
+
+        P9WalkResult dirWalk = await client.WalkAsync(rootFid, [], ct);
+        _ = await client.OpenAsync(dirWalk.NewFid, P9OpenFlags.O_RDONLY | P9OpenFlags.O_DIRECTORY, ct);
+        IReadOnlyList<P9DirEntry> entries = await client.ReadDirAsync(dirWalk.NewFid, offset: 0, count: 8192, ct);
+        Assert.Contains(entries, e => e.Name == "Report.txt");
+        Assert.Contains(entries, e => e.Name == "Notes.md");
+        Assert.DoesNotContain(entries, e => e.Name == "SecretSibling.txt");
+        await client.ClunkAsync(dirWalk.NewFid, ct);
+
+        // Every mutating operation MUST fail with EROFS.
+        P9Exception writeErr = await Assert.ThrowsAsync<P9Exception>(
+            () => client.WriteAsync(reportFid, 0, "mutate"u8.ToArray(), ct));
+        Assert.Equal(P9Errno.EROFS, writeErr.ErrorCode);
+
+        P9Exception mkdirErr = await Assert.ThrowsAsync<P9Exception>(
+            () => client.MkDirAsync(rootFid, "sub", P9FileMode.DefaultDirectoryPermissions, gid: 0, ct));
+        Assert.Equal(P9Errno.EROFS, mkdirErr.ErrorCode);
+
+        P9Exception unlinkErr = await Assert.ThrowsAsync<P9Exception>(
+            () => client.UnlinkAtAsync(rootFid, "Notes.md", flags: 0, ct));
+        Assert.Equal(P9Errno.EROFS, unlinkErr.ErrorCode);
+
+        // Removing Notes.md live immediately hides it and disposes its pinned handle so host file can be deleted.
+        bool removed = server.RemoveEntry("vmap-files", "entry-notes", out bool shareIsNowEmpty);
+        Assert.True(removed);
+        Assert.False(shareIsNowEmpty);
+
+        P9Exception removedWalkErr = await Assert.ThrowsAsync<P9Exception>(
+            () => client.WalkAsync(rootFid, ["Notes.md"], ct));
+        Assert.Equal(P9Errno.ENOENT, removedWalkErr.ErrorCode);
+
+        File.Delete(notesPath);
+        Assert.False(File.Exists(notesPath));
+
+        await client.ClunkAsync(reportFid, ct);
+        await client.ClunkAsync(rootFid, ct);
     }
 
     public ValueTask DisposeAsync()

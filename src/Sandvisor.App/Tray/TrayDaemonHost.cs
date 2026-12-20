@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
@@ -33,9 +34,11 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private static readonly TimeSpan s_backgroundWatchdogInterval = TimeSpan.FromSeconds(12);
     private static readonly TimeSpan s_uiGracefulShutdownTimeout = TimeSpan.FromSeconds(2);
 
-    private sealed class PendingBackgroundBatch(LifecycleMode lifecycle)
+    private sealed class PendingBackgroundBatch(LifecycleMode lifecycle, FileDeliveryMode deliveryMode)
     {
         public LifecycleMode Lifecycle { get; } = lifecycle;
+
+        public FileDeliveryMode DeliveryMode { get; } = deliveryMode;
 
         public List<string> Paths { get; } = [];
 
@@ -411,8 +414,19 @@ internal sealed partial class TrayDaemonHost : IDisposable
             return;
         }
 
-        // Background Explorer context menu runs (--run-ephemeral / --run-persistent).
-        if (TryExtractBackgroundRunCommand(args, out LifecycleMode lifecycle, out List<string> paths))
+        // Consume --paths-file strictly once at ingress so neither tray nor --ui re-reads a deleted temp file.
+        if (!TryExpandPathsFileArguments(args, out IReadOnlyList<string> expandedArgs, out string? pathsFileError))
+        {
+            AppDiagnostics.Warning("TrayHost", $"Rejected --paths-file activation: {pathsFileError}");
+            ShowTrayNotification(
+                AppStrings.Get("Notify.FailedTitle"),
+                pathsFileError ?? SandvisorLocalizer.Get("Common.Error"),
+                NativeNotificationSeverity.Error);
+            return;
+        }
+
+        // Background Explorer context menu runs (--run-ephemeral / --run-persistent / --map-ro / --copy-ephemeral).
+        if (TryExtractBackgroundRunCommand(expandedArgs, out LifecycleMode lifecycle, out FileDeliveryMode deliveryMode, out List<string> paths))
         {
             bool uiActiveAndNotClosing;
             lock (_uiProcessLock)
@@ -423,20 +437,20 @@ internal sealed partial class TrayDaemonHost : IDisposable
             if (uiActiveAndNotClosing)
             {
                 // UI is already open: let UI handle the drop with live progress checklist while tray owns RAIL.
-                OpenOrActivateUi(args, openSandboxId: null);
+                OpenOrActivateUi(expandedArgs, openSandboxId: null);
             }
             else
             {
-                EnqueueBackgroundRunBatch(lifecycle, paths);
+                EnqueueBackgroundRunBatch(lifecycle, deliveryMode, paths);
             }
 
             return;
         }
 
         // Normal launch (no args), --choose, --attach, etc. -> open or focus on-demand --ui process.
-        if (isInitialLaunch || args.Count == 0 || !IsPureTrayFlagOnly(args))
+        if (isInitialLaunch || expandedArgs.Count == 0 || !IsPureTrayFlagOnly(expandedArgs))
         {
-            OpenOrActivateUi(args, openSandboxId: null);
+            OpenOrActivateUi(expandedArgs, openSandboxId: null);
         }
     }
 
@@ -458,6 +472,14 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
     private void OnToastActionActivated(ToastActivationPayload payload)
     {
+        if (string.Equals(payload.Action, ToastXmlBuilder.ActionCancelOp, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(payload.OperationId))
+        {
+            string opId = payload.OperationId;
+            _ = Task.Run(() => CancelBackgroundOperationAsync(opId), CancellationToken.None);
+            return;
+        }
+
         if (string.Equals(payload.Action, ToastXmlBuilder.ActionOpenUpdates, StringComparison.OrdinalIgnoreCase))
         {
             OpenOrActivateUi(["--open-updates"], openSandboxId: null);
@@ -465,6 +487,19 @@ internal sealed partial class TrayDaemonHost : IDisposable
         }
 
         OpenOrActivateUi([], openSandboxId: payload.SandboxId);
+    }
+
+    private async Task CancelBackgroundOperationAsync(string operationId)
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            _ = await _backend.CancelLaunchOperationAsync(operationId, cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("TrayHost", $"CancelLaunchOperation failed for '{operationId}': {ex.Message}", ex);
+        }
     }
 
     private void OnSystemResumed()
@@ -807,14 +842,18 @@ internal sealed partial class TrayDaemonHost : IDisposable
             startInfo.ArgumentList.Add(openSandboxId);
         }
 
-        for (int i = 0; i < forwardedArgs.Count; i++)
+        bool deliverOverBridge = ShouldDeliverArgsOverBridge(forwardedArgs);
+        if (!deliverOverBridge)
         {
-            string arg = forwardedArgs[i];
-            if (!string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase)
-                && !string.Equals(arg, "--toast-activated", StringComparison.OrdinalIgnoreCase)
-                && !string.Equals(arg, UiProcessFlag, StringComparison.OrdinalIgnoreCase))
+            for (int i = 0; i < forwardedArgs.Count; i++)
             {
-                startInfo.ArgumentList.Add(arg);
+                string arg = forwardedArgs[i];
+                if (!string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(arg, "--toast-activated", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(arg, UiProcessFlag, StringComparison.OrdinalIgnoreCase))
+                {
+                    startInfo.ArgumentList.Add(arg);
+                }
             }
         }
 
@@ -825,6 +864,11 @@ internal sealed partial class TrayDaemonHost : IDisposable
             {
                 AppDiagnostics.Error("TrayHost", "Process.Start returned null for --ui child process.");
                 return null;
+            }
+
+            if (deliverOverBridge)
+            {
+                _pendingUiActivations.Enqueue((forwardedArgs, openSandboxId));
             }
 
             process.EnableRaisingEvents = true;
@@ -1076,7 +1120,9 @@ internal sealed partial class TrayDaemonHost : IDisposable
                         request.NotificationProgressValue ?? 0.0,
                         request.NotificationValueStringOverride,
                         request.NotificationIsIndeterminate ?? false,
-                        request.NotificationSandboxId);
+                        request.NotificationSandboxId,
+                        request.NotificationCancelLabel,
+                        request.NotificationCancelOperationId);
                 }
 
                 return new TrayBridgeResponse(request.RequestId, Success: true);
@@ -1373,9 +1419,9 @@ internal sealed partial class TrayDaemonHost : IDisposable
         _toastNotifications.Show(title, message, severity, sandboxIdToOpen, tag, group);
     }
 
-    // ---------- Direct Background Context-Menu Launches (--run-ephemeral / --run-persistent) ----------
+    // ---------- Direct Background Context-Menu Launches (--run-ephemeral / --run-persistent / --map-ro / --copy-ephemeral) ----------
 
-    private void EnqueueBackgroundRunBatch(LifecycleMode lifecycle, List<string> rawPaths)
+    private void EnqueueBackgroundRunBatch(LifecycleMode lifecycle, FileDeliveryMode deliveryMode, List<string> rawPaths)
     {
         if (rawPaths.Count == 0)
         {
@@ -1396,7 +1442,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
             if (_pendingBackgroundBatch is { Sealed: false } existing)
             {
-                if (existing.Lifecycle == lifecycle)
+                if (existing.Lifecycle == lifecycle && existing.DeliveryMode == deliveryMode)
                 {
                     batch = existing;
                     CancellationTokenSource oldCts = batch.DelayCts;
@@ -1414,7 +1460,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
                     delayCts = new CancellationTokenSource();
                     delayToken = delayCts.Token;
-                    batch = new PendingBackgroundBatch(lifecycle) { DelayCts = delayCts };
+                    batch = new PendingBackgroundBatch(lifecycle, deliveryMode) { DelayCts = delayCts };
                     _pendingBackgroundBatch = batch;
                 }
             }
@@ -1422,7 +1468,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
             {
                 delayCts = new CancellationTokenSource();
                 delayToken = delayCts.Token;
-                batch = new PendingBackgroundBatch(lifecycle) { DelayCts = delayCts };
+                batch = new PendingBackgroundBatch(lifecycle, deliveryMode) { DelayCts = delayCts };
                 _pendingBackgroundBatch = batch;
             }
 
@@ -1438,7 +1484,10 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
         if (previousToFlush is not null)
         {
-            _ = Task.Run(() => ExecuteBackgroundRunBatchAsync(previousToFlush.Lifecycle, previousToFlush.Paths));
+            _ = Task.Run(() => ExecuteBackgroundRunBatchAsync(
+                previousToFlush.Lifecycle,
+                previousToFlush.DeliveryMode,
+                previousToFlush.Paths));
         }
 
         _ = Task.Run(async () =>
@@ -1471,12 +1520,15 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
             if (shouldExecute)
             {
-                await ExecuteBackgroundRunBatchAsync(batch.Lifecycle, batch.Paths).ConfigureAwait(false);
+                await ExecuteBackgroundRunBatchAsync(batch.Lifecycle, batch.DeliveryMode, batch.Paths).ConfigureAwait(false);
             }
         });
     }
 
-    private async Task ExecuteBackgroundRunBatchAsync(LifecycleMode lifecycle, List<string> rawPaths)
+    private async Task ExecuteBackgroundRunBatchAsync(
+        LifecycleMode lifecycle,
+        FileDeliveryMode deliveryMode,
+        List<string> rawPaths)
     {
         if (_disposed || _exiting || rawPaths.Count == 0)
         {
@@ -1523,13 +1575,27 @@ internal sealed partial class TrayDaemonHost : IDisposable
             return;
         }
 
-        // Escalate to --ui when interactive host-installed confirmation is required.
+        // Escalate to --ui when interactive host-installed confirmation is required, preserving lifecycle and delivery mode.
         if (requiresHostInstallWarning)
         {
-            List<string> escalatedArgs = new(normalizedPaths.Count + 1)
+            List<string> escalatedArgs = new(normalizedPaths.Count + 5)
             {
-                lifecycle == LifecycleMode.Persistent ? "--run-persistent" : "--run-ephemeral",
+                "--choose",
+                "--mode",
+                lifecycle == LifecycleMode.Persistent ? "persistent" : "ephemeral",
             };
+            if (deliveryMode != FileDeliveryMode.Auto)
+            {
+                escalatedArgs.Add("--delivery");
+                escalatedArgs.Add(deliveryMode switch
+                {
+                    FileDeliveryMode.Copy => "copy",
+                    FileDeliveryMode.MapReadOnly => "map-ro",
+                    FileDeliveryMode.MapReadWrite => "map-rw",
+                    _ => "auto",
+                });
+            }
+
             escalatedArgs.AddRange(normalizedPaths);
             OpenOrActivateUi(escalatedArgs, openSandboxId: null);
             return;
@@ -1569,8 +1635,23 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 return;
             }
 
+            bool mayCopy = deliveryMode == FileDeliveryMode.Copy;
+            if (!mayCopy && deliveryMode == FileDeliveryMode.Auto)
+            {
+                for (int i = 0; i < normalizedPaths.Count; i++)
+                {
+                    if (!Directory.Exists(normalizedPaths[i]))
+                    {
+                        mayCopy = true;
+                        break;
+                    }
+                }
+            }
+
+            string operationId = Guid.NewGuid().ToString("N");
             string displayLabel = FormatLaunchDisplayLabel(normalizedPaths);
             toastTag = $"launch-{Guid.NewGuid():N}"[..24];
+            uint toastSequence = 1u;
             _toastNotifications.ShowProgress(
                 tag: toastTag,
                 group: ToastGroup,
@@ -1578,7 +1659,9 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 targetLabel: displayLabel,
                 statusText: AppStrings.Get("Home.LaunchStepPreparing"),
                 progressValue: 0.25,
-                valueStringOverride: "25%");
+                valueStringOverride: "25%",
+                cancelActionLabel: mayCopy ? SandvisorLocalizer.Get("Common.Cancel") : null,
+                cancelOperationId: mayCopy ? operationId : null);
 
             IReadOnlyList<SoftwareTemplateRecord> compatibleTemplates =
                 GuestEnvironmentCompatibility.GetCompatibleSealedTemplates(state);
@@ -1605,14 +1688,58 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 NetworkOverride: networkMode,
                 ForceHostInstalledRun: false,
                 CustomNetworkProfile: customNet,
-                AdditionalTargetPaths: additionalPaths);
+                AdditionalTargetPaths: additionalPaths,
+                DeliveryMode: deliveryMode,
+                OperationId: operationId);
 
-            IpcResponse launchResp = await _backend.SendAsync(
-                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.LaunchSandbox, Launch: launchRequest),
-                ct).ConfigureAwait(false);
+            IpcResponse launchResp;
+            if (mayCopy)
+            {
+                using var copyPollCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                Task<uint> pollTask = MonitorBackgroundCopyProgressAsync(
+                    operationId,
+                    toastTag,
+                    ToastGroup,
+                    toastSequence,
+                    copyPollCts.Token);
+                try
+                {
+                    launchResp = await _backend.SendAsync(
+                        new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.LaunchSandbox, Launch: launchRequest),
+                        ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    await copyPollCts.CancelAsync().ConfigureAwait(false);
+                    try
+                    {
+                        toastSequence = await pollTask.ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                }
+            }
+            else
+            {
+                launchResp = await _backend.SendAsync(
+                    new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.LaunchSandbox, Launch: launchRequest),
+                    ct).ConfigureAwait(false);
+            }
 
             if (!launchResp.Success || launchResp.LaunchedSandbox is null)
             {
+                if (string.Equals(launchResp.ErrorCode, IpcErrorCodes.OperationCanceled, StringComparison.OrdinalIgnoreCase))
+                {
+                    ShowTrayNotification(
+                        AppStrings.Get("Notify.StartingTitle"),
+                        AppStrings.Get("Home.CopyCancelledToast"),
+                        NativeNotificationSeverity.Info,
+                        tag: toastTag,
+                        group: ToastGroup);
+                    return;
+                }
+
                 ShowTrayNotification(
                     AppStrings.Get("Notify.FailedTitle"),
                     launchResp.ErrorMessage ?? SandvisorLocalizer.Get("Common.Error"),
@@ -1627,13 +1754,14 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
             if (launched.LocalRdpTunnelPort > 0)
             {
+                toastSequence++;
                 _toastNotifications.UpdateProgress(
                     tag: toastTag,
                     group: ToastGroup,
-                    sequenceNumber: 2u,
+                    sequenceNumber: toastSequence,
                     statusText: AppStrings.Get("Home.LaunchStepLaunching"),
-                    progressValue: 0.75,
-                    valueStringOverride: "75%");
+                    progressValue: 0.90,
+                    valueStringOverride: "90%");
 
                 var redirection = new DeviceRedirectionSettings(Clipboard: state.Settings.DefaultClipboardMode);
                 GuestLaunchDescriptor? cmd = launched.LaunchCommand;
@@ -1849,12 +1977,175 @@ internal sealed partial class TrayDaemonHost : IDisposable
         return hasTrayFlag;
     }
 
-    private static bool TryExtractBackgroundRunCommand(
+    private async Task<uint> MonitorBackgroundCopyProgressAsync(
+        string operationId,
+        string toastTag,
+        string toastGroup,
+        uint initialSequence,
+        CancellationToken cancellationToken)
+    {
+        uint sequence = initialSequence;
+        long lastSampleTimestamp = Stopwatch.GetTimestamp();
+        long lastSampleBytes = 0;
+        double? lastSpeedBps = null;
+
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+                IpcResponse status = await _backend.SendAsync(
+                    new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+                    cancellationToken).ConfigureAwait(false);
+                if (!status.Success || status.ActiveCopyOperations is not { Count: > 0 } ops)
+                {
+                    continue;
+                }
+
+                CopyProgressInfo? match = null;
+                for (int i = 0; i < ops.Count; i++)
+                {
+                    if (string.Equals(ops[i].OperationId, operationId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        match = ops[i];
+                        break;
+                    }
+                }
+
+                if (match is null)
+                {
+                    continue;
+                }
+
+                long now = Stopwatch.GetTimestamp();
+                double elapsedSeconds = Stopwatch.GetElapsedTime(lastSampleTimestamp, now).TotalSeconds;
+                if (elapsedSeconds >= 0.4 && match.BytesCopied > lastSampleBytes)
+                {
+                    lastSpeedBps = (match.BytesCopied - lastSampleBytes) / elapsedSeconds;
+                    lastSampleTimestamp = now;
+                    lastSampleBytes = match.BytesCopied;
+                }
+                else if (elapsedSeconds >= 2.0 && match.BytesCopied <= lastSampleBytes)
+                {
+                    lastSpeedBps = null;
+                }
+
+                bool indeterminate = CopyProgressFormatter.IsIndeterminate(match);
+                double percent = CopyProgressFormatter.ComputePercent(match);
+                double scaledFraction = indeterminate ? 0.0 : Math.Clamp(0.25 + (percent / 100.0 * 0.60), 0.25, 0.85);
+                string statusText = CopyProgressFormatter.FormatStatusSummary(match, lastSpeedBps);
+                string valueString = indeterminate ? string.Empty : $"{(int)Math.Round(percent)}%";
+
+                sequence++;
+                _toastNotifications.UpdateProgress(
+                    tag: toastTag,
+                    group: toastGroup,
+                    sequenceNumber: sequence,
+                    statusText: statusText,
+                    progressValue: scaledFraction,
+                    valueStringOverride: valueString,
+                    isIndeterminate: indeterminate);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Debug("TrayHost", $"Background copy progress poll stopped: {ex.Message}");
+        }
+
+        return sequence;
+    }
+
+    internal static bool TryExpandPathsFileArguments(
+        IReadOnlyList<string> args,
+        out IReadOnlyList<string> expanded,
+        out string? errorMessage)
+    {
+        errorMessage = null;
+        bool hasPathsFile = false;
+        for (int i = 0; i < args.Count; i++)
+        {
+            if (string.Equals(args[i], "--paths-file", StringComparison.OrdinalIgnoreCase))
+            {
+                hasPathsFile = true;
+                break;
+            }
+        }
+
+        if (!hasPathsFile)
+        {
+            expanded = args;
+            return true;
+        }
+
+        var result = new List<string>(args.Count + 16);
+        for (int i = 0; i < args.Count; i++)
+        {
+            if (string.Equals(args[i], "--paths-file", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Count || string.IsNullOrWhiteSpace(args[i + 1]))
+                {
+                    expanded = [];
+                    errorMessage = "Missing file path after --paths-file.";
+                    return false;
+                }
+
+                string filePath = args[++i];
+                try
+                {
+                    IReadOnlyList<string> filePaths = PathsFileHelper.ReadAndConsumePathsFile(filePath);
+                    for (int j = 0; j < filePaths.Count; j++)
+                    {
+                        result.Add(filePaths[j]);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or Win32Exception)
+                {
+                    expanded = [];
+                    errorMessage = ex.Message;
+                    return false;
+                }
+            }
+            else
+            {
+                result.Add(args[i]);
+            }
+        }
+
+        expanded = result;
+        return true;
+    }
+
+    private static bool ShouldDeliverArgsOverBridge(IReadOnlyList<string> args)
+    {
+        if (args.Count > 32)
+        {
+            return true;
+        }
+
+        int totalChars = 0;
+        for (int i = 0; i < args.Count; i++)
+        {
+            totalChars += args[i].Length + 3;
+            if (totalChars > 24_000)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool TryExtractBackgroundRunCommand(
         IReadOnlyList<string> args,
         out LifecycleMode lifecycle,
+        out FileDeliveryMode deliveryMode,
         out List<string> paths)
     {
         lifecycle = LifecycleMode.Ephemeral;
+        deliveryMode = FileDeliveryMode.Auto;
         paths = [];
 
         if (args.Count == 0)
@@ -1873,12 +2164,31 @@ internal sealed partial class TrayDaemonHost : IDisposable
             }
 
             if (string.Equals(arg, "--run-ephemeral", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(arg, "--run-persistent", StringComparison.OrdinalIgnoreCase))
+                || string.Equals(arg, "--run-persistent", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--map-ro", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--copy-ephemeral", StringComparison.OrdinalIgnoreCase))
             {
                 found = true;
-                lifecycle = string.Equals(arg, "--run-persistent", StringComparison.OrdinalIgnoreCase)
-                    ? LifecycleMode.Persistent
-                    : LifecycleMode.Ephemeral;
+                if (string.Equals(arg, "--run-persistent", StringComparison.OrdinalIgnoreCase))
+                {
+                    lifecycle = LifecycleMode.Persistent;
+                    deliveryMode = FileDeliveryMode.Auto;
+                }
+                else if (string.Equals(arg, "--map-ro", StringComparison.OrdinalIgnoreCase))
+                {
+                    lifecycle = LifecycleMode.Ephemeral;
+                    deliveryMode = FileDeliveryMode.MapReadOnly;
+                }
+                else if (string.Equals(arg, "--copy-ephemeral", StringComparison.OrdinalIgnoreCase))
+                {
+                    lifecycle = LifecycleMode.Ephemeral;
+                    deliveryMode = FileDeliveryMode.Copy;
+                }
+                else
+                {
+                    lifecycle = LifecycleMode.Ephemeral;
+                    deliveryMode = FileDeliveryMode.Auto;
+                }
 
                 while (i + 1 < args.Count && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
                 {

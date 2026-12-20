@@ -152,6 +152,9 @@ public sealed class SandvisorConfigStore : IDisposable
             SandvisorGlobalSettings normalized = settings with
             {
                 DataRootPath = Path.GetFullPath(settings.DataRootPath),
+                HomeFileDeliveryMode = settings.HomeFileDeliveryMode == FileDeliveryMode.MapReadWrite
+                    ? FileDeliveryMode.Auto
+                    : settings.HomeFileDeliveryMode,
             };
 
             bool dataRootChanged = !string.Equals(
@@ -978,6 +981,9 @@ public sealed class SandvisorConfigStore : IDisposable
         string? resolvedHomeSelectedSandboxId = string.IsNullOrWhiteSpace(settings.HomeSelectedSandboxId)
             ? null
             : settings.HomeSelectedSandboxId.Trim();
+        FileDeliveryMode resolvedHomeFileDeliveryMode = settings.HomeFileDeliveryMode == FileDeliveryMode.MapReadWrite
+            ? FileDeliveryMode.Auto
+            : settings.HomeFileDeliveryMode;
 
         if (ReferenceEquals(resolvedDataRoot, settings.DataRootPath)
             && ReferenceEquals(resolvedAccent, settings.DefaultBorderAccentHex)
@@ -994,7 +1000,8 @@ public sealed class SandvisorConfigStore : IDisposable
             && resolvedTemplateMemoryMb == settings.TemplateMemoryLimitMb
             && resolvedMaxTelemetryMb == settings.MaxTelemetryStorageMb
             && string.Equals(resolvedHomeTargetMode, settings.HomeTargetMode, StringComparison.Ordinal)
-            && string.Equals(resolvedHomeSelectedSandboxId, settings.HomeSelectedSandboxId, StringComparison.Ordinal))
+            && string.Equals(resolvedHomeSelectedSandboxId, settings.HomeSelectedSandboxId, StringComparison.Ordinal)
+            && resolvedHomeFileDeliveryMode == settings.HomeFileDeliveryMode)
         {
             return settings;
         }
@@ -1017,6 +1024,7 @@ public sealed class SandvisorConfigStore : IDisposable
             MaxTelemetryStorageMb = resolvedMaxTelemetryMb,
             HomeTargetMode = resolvedHomeTargetMode,
             HomeSelectedSandboxId = resolvedHomeSelectedSandboxId,
+            HomeFileDeliveryMode = resolvedHomeFileDeliveryMode,
         };
     }
 
@@ -1136,6 +1144,7 @@ public sealed class SandvisorConfigStore : IDisposable
                 || profile.Snapshots is null
                 || string.IsNullOrWhiteSpace(profile.BorderAccentHex)
                 || ContainsNullElement(profile.SharedFolders)
+                || NeedsSharedFolderNormalization(profile.SharedFolders)
                 || ContainsNullElement(profile.Snapshots)
                 || (profile.OwnerSid is not null
                     && (string.IsNullOrWhiteSpace(profile.OwnerSid)
@@ -1160,7 +1169,7 @@ public sealed class SandvisorConfigStore : IDisposable
                 continue;
             }
 
-            IReadOnlyList<SharedFolderRule> normalizedShares = RemoveNullElements(profile.SharedFolders);
+            IReadOnlyList<SharedFolderRule> normalizedShares = NormalizeSharedFolders(profile.SharedFolders);
             IReadOnlyList<SnapshotRecord> normalizedSnapshots = RemoveNullElements(profile.Snapshots);
             string? normalizedOwnerSid = string.IsNullOrWhiteSpace(profile.OwnerSid)
                 ? null
@@ -1219,6 +1228,40 @@ public sealed class SandvisorConfigStore : IDisposable
             ? gpu.DeviceInterfacePath.Trim()
             : null;
         return new GpuSettings(mode, interfacePath);
+    }
+
+    private static bool NeedsSharedFolderNormalization(IReadOnlyList<SharedFolderRule> shares)
+    {
+        for (int i = 0; i < shares.Count; i++)
+        {
+            SharedFolderRule? rule = shares[i];
+            if (rule is not null && rule.IsFile && !rule.UseSingleCopy && !rule.ReadOnly)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static IReadOnlyList<SharedFolderRule> NormalizeSharedFolders(IReadOnlyList<SharedFolderRule>? shares)
+    {
+        IReadOnlyList<SharedFolderRule> nonNull = RemoveNullElements(shares);
+        if (!NeedsSharedFolderNormalization(nonNull))
+        {
+            return nonNull;
+        }
+
+        List<SharedFolderRule> normalized = new(nonNull.Count);
+        for (int i = 0; i < nonNull.Count; i++)
+        {
+            SharedFolderRule rule = nonNull[i];
+            normalized.Add(rule.IsFile && !rule.UseSingleCopy && !rule.ReadOnly
+                ? rule with { ReadOnly = true }
+                : rule);
+        }
+
+        return normalized;
     }
 
     private static bool ContainsNullElement<T>(IReadOnlyList<T> items)

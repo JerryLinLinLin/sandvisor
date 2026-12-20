@@ -34,6 +34,106 @@ internal sealed partial class SandboxRuntimeCoordinator
         string HostFilePath,
         string GuestDestinationPath);
 
+    internal sealed record PlannedDirectoryCopy(
+        string HostDirectoryPath,
+        string GuestDestinationRoot);
+
+    internal sealed record PlannedVirtualFileMount(
+        string ShareId,
+        string ShareAccessName,
+        string VirtualFileName,
+        string HostFilePath,
+        string GuestMountPoint,
+        bool IsProfileRule,
+        string? ConfiguredHostPath = null);
+
+    internal sealed record ResolvedTargetItem(
+        string HostPath,
+        bool IsDirectory,
+        FileDeliveryMode EffectiveMode);
+
+    private sealed class TrackedCopyOperation
+    {
+        private readonly Lock _lock = new();
+        private int _filesCompleted;
+        private int _totalFiles;
+        private long _bytesCopied;
+        private long _totalBytes;
+        private bool _isCompleted;
+        private bool _isCanceled;
+        private string? _errorMessage;
+
+        public TrackedCopyOperation(
+            string operationId,
+            string sandboxId,
+            string ownerSid,
+            string targetName,
+            CancellationTokenSource cts)
+        {
+            OperationId = operationId;
+            SandboxId = sandboxId;
+            OwnerSid = ownerSid;
+            TargetName = targetName;
+            Cts = cts;
+        }
+
+        public string OperationId { get; }
+
+        public string SandboxId { get; set; }
+
+        public string OwnerSid { get; }
+
+        public string TargetName { get; }
+
+        public CancellationTokenSource Cts { get; }
+
+        public void UpdateProgress(int filesCompleted, int totalFiles, long bytesCopied, long totalBytes)
+        {
+            lock (_lock)
+            {
+                _filesCompleted = filesCompleted;
+                _totalFiles = totalFiles;
+                _bytesCopied = bytesCopied;
+                _totalBytes = totalBytes;
+            }
+        }
+
+        public void MarkCanceled()
+        {
+            lock (_lock)
+            {
+                _isCanceled = true;
+            }
+        }
+
+        public void MarkCompleted(string? errorMessage = null)
+        {
+            lock (_lock)
+            {
+                _isCompleted = true;
+                _errorMessage = errorMessage;
+            }
+        }
+
+        public CopyProgressInfo ToInfo()
+        {
+            lock (_lock)
+            {
+                return new CopyProgressInfo(
+                    OperationId: OperationId,
+                    SandboxId: SandboxId,
+                    TargetName: TargetName,
+                    FilesCompleted: _filesCompleted,
+                    TotalFiles: _totalFiles,
+                    BytesCopied: _bytesCopied,
+                    TotalBytes: _totalBytes,
+                    IsCompleted: _isCompleted,
+                    IsCanceled: _isCanceled,
+                    ErrorMessage: _errorMessage);
+            }
+        }
+    }
+
     private readonly record struct VpnAvailabilityWarningResult(
         string Message,
         string ResourceKey,
@@ -44,6 +144,8 @@ internal sealed partial class SandboxRuntimeCoordinator
     private const string MaintenanceBorderAccentHex = "#FF9F0A";
     private const string ExplorerExecutablePath = @"C:\Windows\explorer.exe";
     private const string DefaultExplorerWorkingDirectory = @"C:\Users";
+    internal const string AggregatedMappedFilesShareAccessName = "vmap-files";
+    internal const string AggregatedMappedFilesFolderName = "Mapped Files";
     private const string VpnNotConfiguredWarningKey = "ServiceWarn.VpnNotConfiguredBlocked";
     private const string VpnUnavailableWarningKey = "ServiceWarn.VpnUnavailableBlocked";
     private const int MaxRetainedGuestLogFiles = 16;
@@ -86,6 +188,7 @@ internal sealed partial class SandboxRuntimeCoordinator
     private Action<string>? _onSandboxTelemetryCleanup;
     private Action<string>? _onSandboxStopped;
     private Action<string, string?>? _onAgentRestarted;
+    private Action<string, string?, string?, IReadOnlyList<CopiedInBaselineFile>>? _onCopiedInFilesRecorded;
     private Action? _onBackgroundDiskMutation;
     private bool _defaultBehaviorMonitoringEnabled = true;
     private int _debugLoggingEnabled;
@@ -93,6 +196,8 @@ internal sealed partial class SandboxRuntimeCoordinator
     private int _activeVpnSetupCount;
 
     private readonly ConcurrentDictionary<string, ActiveSandboxSession> _runningSessions =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, TrackedCopyOperation> _activeCopyOperations =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _sandboxLocks =
         new(StringComparer.OrdinalIgnoreCase);
@@ -175,6 +280,235 @@ internal sealed partial class SandboxRuntimeCoordinator
     {
         ArgumentNullException.ThrowIfNull(onBackgroundDiskMutation);
         _onBackgroundDiskMutation = onBackgroundDiskMutation;
+    }
+
+    internal void AttachTelemetryCopiedInFilesHook(
+        Action<string, string?, string?, IReadOnlyList<CopiedInBaselineFile>> onCopiedInFilesRecorded)
+    {
+        ArgumentNullException.ThrowIfNull(onCopiedInFilesRecorded);
+        _onCopiedInFilesRecorded = onCopiedInFilesRecorded;
+    }
+
+    public IReadOnlyList<CopyProgressInfo>? GetActiveCopyOperationsForCaller(
+        CallerIdentityInfo caller,
+        bool isAdmin)
+    {
+        if (_activeCopyOperations.IsEmpty)
+        {
+            return null;
+        }
+
+        List<CopyProgressInfo>? results = null;
+        foreach (TrackedCopyOperation op in _activeCopyOperations.Values)
+        {
+            if (isAdmin || HostEnvironmentService.IsOwnedByCaller(op.OwnerSid, caller.Sid))
+            {
+                results ??= [];
+                results.Add(op.ToInfo());
+            }
+        }
+
+        return results;
+    }
+
+    public Task<IpcResponse> HandleCancelLaunchOperationAsync(
+        string requestId,
+        string? operationId,
+        CallerIdentityInfo caller)
+    {
+        if (string.IsNullOrWhiteSpace(operationId))
+        {
+            return Task.FromResult(new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload")));
+        }
+
+        string trimmedId = operationId.Trim();
+        TrackedCopyOperation? op = null;
+        string scopedKey = BuildOperationTrackingKey(caller.Sid, trimmedId);
+        if (!_activeCopyOperations.TryGetValue(scopedKey, out op))
+        {
+            if (IsEffectiveAdmin(caller))
+            {
+                foreach (TrackedCopyOperation candidate in _activeCopyOperations.Values)
+                {
+                    if (string.Equals(candidate.OperationId, trimmedId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        op = candidate;
+                        break;
+                    }
+                }
+            }
+
+            if (op is null)
+            {
+                return Task.FromResult(new IpcResponse(requestId, Success: true));
+            }
+        }
+
+        if (!IsAuthorizedForSandbox(caller, op.OwnerSid))
+        {
+            return Task.FromResult(ElevationRequiredResponse(requestId));
+        }
+
+        op.MarkCanceled();
+        try
+        {
+            op.Cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Operation already finished and cleaned up its CTS.
+        }
+
+        return Task.FromResult(new IpcResponse(requestId, Success: true));
+    }
+
+    public async Task<IpcResponse> HandleUnmountSessionShareAsync(
+        string requestId,
+        string? sandboxId,
+        string? shareId,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || string.IsNullOrWhiteSpace(shareId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedSandboxId = sandboxId.Trim();
+        string trimmedShareId = shareId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedSandboxId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedSandboxId);
+        }
+
+        SemaphoreSlim sandboxLock = GetSandboxLock(trimmedSandboxId);
+        await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!_runningSessions.TryGetValue(trimmedSandboxId, out ActiveSandboxSession? session))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", trimmedSandboxId));
+            }
+
+            if (!IsAuthorizedForSession(caller, session))
+            {
+                return ElevationRequiredResponse(requestId);
+            }
+
+            if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
+            }
+
+            await session.SessionLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                string? unmountedHostPath = null;
+
+                // 1. Check transient HCS Plan 9 folder mounts.
+                IReadOnlyList<ActivePlan9Mount> extraMounts = session.GetExtraPlan9MountsSnapshot();
+                ActivePlan9Mount? matchedFolderMount = null;
+                for (int i = 0; i < extraMounts.Count; i++)
+                {
+                    if (string.Equals(extraMounts[i].RuleId, trimmedShareId, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(extraMounts[i].Share.Name, trimmedShareId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchedFolderMount = extraMounts[i];
+                        break;
+                    }
+                }
+
+                if (matchedFolderMount is not null)
+                {
+                    try
+                    {
+                        await _guestControlClient
+                            .UnmountPlan9ShareAsync(session.RuntimeVmId, matchedFolderMount.GuestMountPoint, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // Guest share may already have been unmounted; continue cleaning up host HCS share.
+                    }
+
+                    await _hcsComputeManager.RemovePlan9ShareRuntimeAsync(
+                        session.SystemHandle,
+                        matchedFolderMount.Share,
+                        session.ComputeSystemId,
+                        cancellationToken).ConfigureAwait(false);
+                    _ = session.RemoveExtraPlan9Mount(trimmedShareId);
+                    unmountedHostPath = matchedFolderMount.ConfiguredHostPath ?? matchedFolderMount.HostPath;
+                }
+                else
+                {
+                    // 2. Check transient T2 virtual read-only file mounts.
+                    IReadOnlyList<ActiveVirtualPlan9Mount> virtualMounts = session.GetVirtualPlan9MountsSnapshot();
+                    ActiveVirtualPlan9Mount? matchedVirtual = null;
+                    for (int i = 0; i < virtualMounts.Count; i++)
+                    {
+                        if (!virtualMounts[i].IsProfileRule
+                            && string.Equals(virtualMounts[i].ShareId, trimmedShareId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matchedVirtual = virtualMounts[i];
+                            break;
+                        }
+                    }
+
+                    if (matchedVirtual is null)
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SessionShareNotFound", trimmedShareId, session.Name));
+                    }
+
+                    await UnmountVirtualPlan9EntryOnSessionAsync(session, matchedVirtual, cancellationToken)
+                        .ConfigureAwait(false);
+                    unmountedHostPath = matchedVirtual.ConfiguredHostPath ?? matchedVirtual.HostPath;
+                }
+
+                string itemLabel = Path.GetFileName(Path.TrimEndingDirectorySeparator(unmountedHostPath ?? trimmedShareId));
+                if (string.IsNullOrWhiteSpace(itemLabel))
+                {
+                    itemLabel = unmountedHostPath ?? trimmedShareId;
+                }
+
+                _activityLog?.Record(
+                    ActivityCategory.Sandbox,
+                    ActivitySeverity.Info,
+                    SandvisorLocalizer.Format("Activity.SessionShareUnmounted", itemLabel, session.Name),
+                    unmountedHostPath,
+                    session.SandboxId,
+                    titleKey: "Activity.SessionShareUnmounted",
+                    titleArgs: [itemLabel, session.Name],
+                    ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
+
+                return new IpcResponse(
+                    RequestId: requestId,
+                    Success: true,
+                    LaunchedSandbox: session.ToRunningInfo());
+            }
+            finally
+            {
+                session.SessionLock.Release();
+            }
+        }
+        finally
+        {
+            sandboxLock.Release();
+        }
     }
 
     internal bool DefaultBehaviorMonitoringEnabled => Volatile.Read(ref _defaultBehaviorMonitoringEnabled);
@@ -586,13 +920,28 @@ internal sealed partial class SandboxRuntimeCoordinator
         ArgumentNullException.ThrowIfNull(share);
         ArgumentNullException.ThrowIfNull(caller);
 
-        (SafeFileHandle lockedDirHandle, string finalPath) = PipeSecurityHelper.OpenPathHandleLockedForReadAsCaller(
+        bool isReadOnly = (share.Flags & (int)HcsPlan9ShareFlags.ReadOnly) != 0;
+
+        (SafeFileHandle lockedDirHandle, string finalPath) = PipeSecurityHelper.OpenDirectoryHandleLockedNoReparseAsCaller(
             caller,
             share.Path,
-            isDirectory: true);
+            requireWriteAccess: !isReadOnly);
 
         using (lockedDirHandle)
         {
+            string? callerProfile = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
+            HostPathPolicyEvaluation policy = HostPathMappingPolicy.Evaluate(
+                finalPath,
+                isFile: false,
+                isReadOnly ? FileDeliveryMode.MapReadOnly : FileDeliveryMode.MapReadWrite,
+                dataRootPath: _configStore.DataRootPath,
+                callerUserProfilePath: callerProfile);
+            if (policy.IsBlocked)
+            {
+                throw new UnauthorizedAccessException(
+                    policy.Message ?? SandvisorLocalizer.Format("ServiceErr.PathBlockedSystem", finalPath));
+            }
+
             if (!PipeSecurityHelper.TryOpenVerifiedCallerPrimaryToken(caller, out SafeKernelHandle callerToken)
                 || callerToken.IsInvalid)
             {
@@ -613,6 +962,178 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
 
             return lockedShare;
+        }
+    }
+
+    internal VirtualReadOnlyPlan9Server EnsureVirtualPlan9ServerStarted(ActiveSandboxSession session)
+    {
+        VirtualReadOnlyPlan9Server? existing = session.VirtualPlan9Server;
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        Guid vmGuid = session.RuntimeVmId;
+        var server = new VirtualReadOnlyPlan9Server(
+            vmGuid,
+            () => _guestControlClient.TryGetVmSessionKey(vmGuid),
+            _logger);
+        server.Start();
+        session.VirtualPlan9Server = server;
+        return server;
+    }
+
+    internal async Task<ActiveVirtualPlan9Mount> MountVirtualPlan9FileOnSessionAsync(
+        ActiveSandboxSession session,
+        string shareId,
+        string shareAccessName,
+        string virtualFileName,
+        string hostFilePath,
+        string guestMountPoint,
+        bool isProfileRule,
+        bool shareAlreadyMountedInGuest,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (!_guestControlClient.HasVmSessionKey(session.RuntimeVmId))
+        {
+            _ = await _guestControlClient
+                .TryBootstrapSessionKeyAsync(session.RuntimeVmId, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (!_guestControlClient.HasVmSessionKey(session.RuntimeVmId))
+        {
+            throw new InvalidOperationException(
+                "GuestAgent does not have an active authenticated session key required for read-only file mapping.");
+        }
+
+        (SafeFileHandle pinnedHandle, string finalPath, long length, DateTime lastWriteUtc, DateTime creationUtc, DateTime lastAccessUtc) =
+            PipeSecurityHelper.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, hostFilePath);
+
+        VirtualReadOnlyPlan9Server server;
+        bool handleOwnershipTransferred = false;
+        try
+        {
+            string? callerProfile = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
+            HostPathPolicyEvaluation policy = HostPathMappingPolicy.Evaluate(
+                finalPath,
+                isFile: true,
+                FileDeliveryMode.MapReadOnly,
+                dataRootPath: _configStore.DataRootPath,
+                callerUserProfilePath: callerProfile);
+            if (policy.IsBlocked)
+            {
+                throw new UnauthorizedAccessException(
+                    policy.Message ?? SandvisorLocalizer.Format("ServiceErr.PathBlockedSystem", finalPath));
+            }
+
+            server = EnsureVirtualPlan9ServerStarted(session);
+            server.AddOrAppendFile(
+                shareAccessName,
+                shareId,
+                virtualFileName,
+                finalPath,
+                pinnedHandle,
+                length,
+                creationUtc,
+                lastWriteUtc,
+                lastAccessUtc);
+            handleOwnershipTransferred = true;
+        }
+        finally
+        {
+            if (!handleOwnershipTransferred)
+            {
+                pinnedHandle.Dispose();
+            }
+        }
+
+        try
+        {
+            if (!shareAlreadyMountedInGuest)
+            {
+                await _guestControlClient.MountPlan9ShareAsync(
+                    session.RuntimeVmId,
+                    shareAccessName,
+                    guestMountPoint,
+                    readOnly: true,
+                    SandvisorConstants.VirtualPlan9Port,
+                    useVirtualPlan9Auth: true,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            _ = server.RemoveEntry(shareAccessName, shareId, out _);
+            if (session.GetVirtualPlan9MountsSnapshot().Count == 0 && server.ShareCount == 0)
+            {
+                await DisposeVirtualPlan9ServerBestEffortAsync(session).ConfigureAwait(false);
+            }
+
+            throw;
+        }
+
+        var mount = new ActiveVirtualPlan9Mount(
+            ShareId: shareId,
+            ShareAccessName: shareAccessName,
+            VirtualFileName: virtualFileName,
+            HostPath: finalPath,
+            GuestMountPoint: guestMountPoint,
+            IsProfileRule: isProfileRule,
+            MountedAtUtc: DateTimeOffset.UtcNow,
+            ConfiguredHostPath: hostFilePath);
+        session.AddVirtualPlan9Mount(mount);
+        return mount;
+    }
+
+    internal async Task UnmountVirtualPlan9EntryOnSessionAsync(
+        ActiveSandboxSession session,
+        ActiveVirtualPlan9Mount mount,
+        CancellationToken cancellationToken)
+    {
+        bool shareIsNowEmpty = true;
+        VirtualReadOnlyPlan9Server? server = session.VirtualPlan9Server;
+        if (server is not null)
+        {
+            _ = server.RemoveEntry(mount.ShareAccessName, mount.ShareId, out shareIsNowEmpty);
+        }
+
+        if (shareIsNowEmpty && session.RuntimeVmId != Guid.Empty)
+        {
+            try
+            {
+                await _guestControlClient
+                    .UnmountPlan9ShareAsync(session.RuntimeVmId, mount.GuestMountPoint, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (InvalidOperationException)
+            {
+                // Share may already be unmounted in guest.
+            }
+
+            if (session.TryGetAggregatedMappedFilesMount(out string aggShare, out _)
+                && string.Equals(aggShare, mount.ShareAccessName, StringComparison.OrdinalIgnoreCase))
+            {
+                session.SetAggregatedMappedFilesMount(null, null);
+            }
+        }
+
+        _ = session.RemoveVirtualPlan9Mount(mount.ShareId);
+
+        if (session.GetVirtualPlan9MountsSnapshot().Count == 0)
+        {
+            await DisposeVirtualPlan9ServerBestEffortAsync(session).ConfigureAwait(false);
+        }
+    }
+
+    internal static async Task DisposeVirtualPlan9ServerBestEffortAsync(ActiveSandboxSession session)
+    {
+        VirtualReadOnlyPlan9Server? server = session.VirtualPlan9Server;
+        session.VirtualPlan9Server = null;
+        if (server is not null)
+        {
+            await server.DisposeAsync().ConfigureAwait(false);
         }
     }
 
@@ -1013,10 +1534,10 @@ internal sealed partial class SandboxRuntimeCoordinator
             return InvalidResourceIdResponse(requestId, launchRequest.TemplateId.Trim());
         }
 
-        List<string> normalizedTargetPaths;
+        List<(string Path, FileDeliveryMode RequestedMode)> requestedTargets;
         try
         {
-            normalizedTargetPaths = CollectNormalizedTargetPaths(launchRequest);
+            requestedTargets = CollectRequestedTargets(launchRequest);
         }
         catch (ArgumentException ex)
         {
@@ -1027,15 +1548,20 @@ internal sealed partial class SandboxRuntimeCoordinator
                 ErrorCode: IpcErrorCodes.AccessDenied);
         }
 
-        for (int i = 0; i < normalizedTargetPaths.Count; i++)
+        string? callerUserProfile = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
+        List<ResolvedTargetItem> resolvedTargets = new(requestedTargets.Count);
+        List<string> normalizedTargetPaths = new(requestedTargets.Count);
+
+        for (int i = 0; i < requestedTargets.Count; i++)
         {
-            string targetPath = normalizedTargetPaths[i];
-            bool targetExists;
+            (string targetPath, FileDeliveryMode requestedMode) = requestedTargets[i];
+            bool isFile;
+            bool isDirectory;
             try
             {
-                targetExists = PipeSecurityHelper.RunAsCaller(
+                (isFile, isDirectory) = PipeSecurityHelper.RunAsCaller(
                     caller,
-                    () => File.Exists(targetPath) || Directory.Exists(targetPath));
+                    () => (File.Exists(targetPath), Directory.Exists(targetPath)));
             }
             catch (UnauthorizedAccessException ex)
             {
@@ -1046,12 +1572,28 @@ internal sealed partial class SandboxRuntimeCoordinator
                     ErrorCode: IpcErrorCodes.AccessDenied);
             }
 
-            if (!targetExists)
+            if (!isFile && !isDirectory)
             {
                 return new IpcResponse(
                     requestId,
                     Success: false,
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TargetNotFound", targetPath));
+            }
+
+            FileDeliveryMode effectiveMode = HostPathMappingPolicy.ResolveEffectiveMode(requestedMode, isFile: !isDirectory);
+            HostPathPolicyEvaluation policy = HostPathMappingPolicy.Evaluate(
+                targetPath,
+                isFile: !isDirectory,
+                effectiveMode,
+                dataRootPath: _configStore.DataRootPath,
+                callerUserProfilePath: callerUserProfile);
+            if (policy.IsBlocked)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: policy.Message ?? SandvisorLocalizer.Format("ServiceErr.PathBlockedSystem", targetPath),
+                    ErrorCode: policy.ErrorCode ?? IpcErrorCodes.SensitivePathBlocked);
             }
 
             if (!launchRequest.ForceHostInstalledRun)
@@ -1066,29 +1608,91 @@ internal sealed partial class SandboxRuntimeCoordinator
                             ?? "Target executable resides in a host installation directory.");
                 }
             }
+
+            resolvedTargets.Add(new ResolvedTargetItem(targetPath, isDirectory, effectiveMode));
+            normalizedTargetPaths.Add(targetPath);
+        }
+
+        string operationId = NormalizeClientOperationId(launchRequest.OperationId);
+        string operationTrackingKey = BuildOperationTrackingKey(caller.Sid, operationId);
+        using var operationCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        TrackedCopyOperation? trackedCopyOp = null;
+        if (HasAnyCopyTarget(resolvedTargets))
+        {
+            string targetLabel = resolvedTargets.Count == 1
+                ? Path.GetFileName(Path.TrimEndingDirectorySeparator(resolvedTargets[0].HostPath))
+                : string.Create(CultureInfo.InvariantCulture, $"{resolvedTargets.Count} items");
+            if (string.IsNullOrWhiteSpace(targetLabel))
+            {
+                targetLabel = resolvedTargets[0].HostPath;
+            }
+
+            trackedCopyOp = new TrackedCopyOperation(
+                operationId: operationId,
+                sandboxId: launchRequest.SandboxId?.Trim() ?? string.Empty,
+                ownerSid: caller.Sid,
+                targetName: targetLabel,
+                cts: operationCts);
+            if (!_activeCopyOperations.TryAdd(operationTrackingKey, trackedCopyOp))
+            {
+                operationId = $"op-{Guid.NewGuid():N}";
+                operationTrackingKey = BuildOperationTrackingKey(caller.Sid, operationId);
+                trackedCopyOp = new TrackedCopyOperation(
+                    operationId: operationId,
+                    sandboxId: launchRequest.SandboxId?.Trim() ?? string.Empty,
+                    ownerSid: caller.Sid,
+                    targetName: targetLabel,
+                    cts: operationCts);
+                _activeCopyOperations.TryAdd(operationTrackingKey, trackedCopyOp);
+            }
         }
 
         // Existing sandbox path: serialize with lock order templateLock -> sandboxLock.
         IpcResponse response;
-        if (!string.IsNullOrWhiteSpace(launchRequest.SandboxId))
+        try
         {
-            string targetSandboxId = launchRequest.SandboxId.Trim();
-            response = await LaunchExistingSandboxAsync(
-                requestId,
-                launchRequest with { SandboxId = targetSandboxId },
-                targetSandboxId,
-                normalizedTargetPaths,
-                caller,
-                cancellationToken).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(launchRequest.SandboxId))
+            {
+                string targetSandboxId = launchRequest.SandboxId.Trim();
+                response = await LaunchExistingSandboxAsync(
+                    requestId,
+                    launchRequest with { SandboxId = targetSandboxId },
+                    targetSandboxId,
+                    resolvedTargets,
+                    normalizedTargetPaths,
+                    trackedCopyOp,
+                    caller,
+                    operationCts.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                response = await LaunchNewSandboxAsync(
+                    requestId,
+                    launchRequest,
+                    resolvedTargets,
+                    normalizedTargetPaths,
+                    trackedCopyOp,
+                    caller,
+                    operationCts.Token).ConfigureAwait(false);
+            }
         }
-        else
+        catch (OperationCanceledException) when (operationCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
-            response = await LaunchNewSandboxAsync(
+            trackedCopyOp?.MarkCanceled();
+            string sandboxLabel = launchRequest.SandboxId?.Trim() ?? "sandbox";
+            return new IpcResponse(
                 requestId,
-                launchRequest,
-                normalizedTargetPaths,
-                caller,
-                cancellationToken).ConfigureAwait(false);
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.CopyCanceled", sandboxLabel),
+                ErrorCode: IpcErrorCodes.OperationCanceled);
+        }
+        finally
+        {
+            if (trackedCopyOp is not null)
+            {
+                trackedCopyOp.MarkCompleted();
+                _activeCopyOperations.TryRemove(new KeyValuePair<string, TrackedCopyOperation>(operationTrackingKey, trackedCopyOp));
+            }
         }
 
         if (response is { Success: true, LaunchedSandbox: RunningSandboxInfo launched })
@@ -1474,7 +2078,10 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             if (!session.CanSaveVmState
                 || session.HasPlan9Device
-                || !HcsComputeManager.CanSaveVmState(profile, extraShares))
+                || !HcsComputeManager.CanSaveVmState(
+                    profile,
+                    extraShares,
+                    hasActiveVirtualPlan9Mounts: session.GetVirtualPlan9MountsSnapshot().Count > 0))
             {
                 return new IpcResponse(
                     requestId,
@@ -1495,6 +2102,17 @@ internal sealed partial class SandboxRuntimeCoordinator
                         requestId,
                         Success: false,
                         ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", trimmedId));
+                }
+
+                // Re-check under SessionLock in case a temporary T2 file mount was attached concurrently.
+                if (!session.CanSaveVmState
+                    || session.HasPlan9Device
+                    || session.GetVirtualPlan9MountsSnapshot().Count > 0)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Get("ServiceErr.SandboxCannotSaveStatePlan9"));
                 }
 
                 if (session.AgentHealth == GuestAgentHealth.Unresponsive)
@@ -1573,6 +2191,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 {
                     removed = _runningSessions.TryRemove(trimmedId, out _);
                     HostEnvironmentService.TryDeleteSavedStateBestEffort(saveStateFilePath, _logger);
+                    await DisposeVirtualPlan9ServerBestEffortAsync(session).ConfigureAwait(false);
                     await DisposeVpnTunnelBridgeBestEffortAsync(session).ConfigureAwait(false);
                     await session.RdpTunnel.DisposeAsync().ConfigureAwait(false);
                     await ShutdownOrTerminateVmAsync(
@@ -1649,6 +2268,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             removed = true;
             session.State = SandboxInstanceState.Draining;
             await StopWatcherAsync(session, calledFromWatcher).ConfigureAwait(false);
+            await DisposeVirtualPlan9ServerBestEffortAsync(session).ConfigureAwait(false);
             await DisposeVpnTunnelBridgeBestEffortAsync(session).ConfigureAwait(false);
             await session.RdpTunnel.DisposeAsync().ConfigureAwait(false);
 
@@ -1933,10 +2553,14 @@ internal sealed partial class SandboxRuntimeCoordinator
         string requestId,
         LaunchSandboxRequest launchRequest,
         string targetSandboxId,
+        IReadOnlyList<ResolvedTargetItem> resolvedTargets,
         IReadOnlyList<string> normalizedTargetPaths,
+        TrackedCopyOperation? trackedCopyOp,
         CallerIdentityInfo caller,
         CancellationToken cancellationToken)
     {
+        bool needsHcsPlan9 = HasAnyDirectoryMapTarget(resolvedTargets);
+
         // Fast path: reuse an already-running session without acquiring templateLock.
         if (_runningSessions.ContainsKey(targetSandboxId))
         {
@@ -1962,17 +2586,45 @@ internal sealed partial class SandboxRuntimeCoordinator
                             ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", fastPersisted.Name));
                     }
 
-                    RunningSandboxInfo reused = await LaunchInsideExistingSessionAsync(
-                        existingSession,
-                        normalizedTargetPaths,
-                        launchRequest.Arguments,
-                        caller,
-                        cancellationToken).ConfigureAwait(false);
+                    if (needsHcsPlan9 && !existingSession.HasPlan9Device)
+                    {
+                        if (existingSession.LifecycleMode != LifecycleMode.Persistent || existingSession.IsTemplateMaintenance)
+                        {
+                            return new IpcResponse(
+                                requestId,
+                                Success: false,
+                                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.SandboxCannotRestartEphemeral"));
+                        }
 
-                    return new IpcResponse(
-                        RequestId: requestId,
-                        Success: true,
-                        LaunchedSandbox: reused);
+                        if (!launchRequest.RestartForPlan9IfNeeded)
+                        {
+                            return new IpcResponse(
+                                requestId,
+                                Success: false,
+                                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.Plan9RestartRequired", existingSession.Name),
+                                ErrorCode: IpcErrorCodes.Plan9RestartRequired);
+                        }
+
+                        // Stop the running session under fastSandboxLock, then release fastSandboxLock
+                        // before falling through to templateLock -> sandboxLock cold boot.
+                        await StopSandboxLockedAsync(targetSandboxId, caller, cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        RunningSandboxInfo reused = await LaunchInsideExistingSessionAsync(
+                            existingSession,
+                            resolvedTargets,
+                            normalizedTargetPaths,
+                            launchRequest.Arguments,
+                            trackedCopyOp,
+                            caller,
+                            cancellationToken).ConfigureAwait(false);
+
+                        return new IpcResponse(
+                            RequestId: requestId,
+                            Success: true,
+                            LaunchedSandbox: reused);
+                    }
                 }
             }
             finally
@@ -2012,23 +2664,49 @@ internal sealed partial class SandboxRuntimeCoordinator
                             return ElevationRequiredResponse(requestId);
                         }
 
-                        if (templateLockHeld)
+                        if (needsHcsPlan9 && !existingSession.HasPlan9Device)
                         {
-                            templateLock!.Release();
-                            templateLockHeld = false;
+                            if (existingSession.LifecycleMode != LifecycleMode.Persistent || existingSession.IsTemplateMaintenance)
+                            {
+                                return new IpcResponse(
+                                    requestId,
+                                    Success: false,
+                                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.SandboxCannotRestartEphemeral"));
+                            }
+
+                            if (!launchRequest.RestartForPlan9IfNeeded)
+                            {
+                                return new IpcResponse(
+                                    requestId,
+                                    Success: false,
+                                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.Plan9RestartRequired", existingSession.Name),
+                                    ErrorCode: IpcErrorCodes.Plan9RestartRequired);
+                            }
+
+                            await StopSandboxLockedAsync(targetSandboxId, caller, cancellationToken).ConfigureAwait(false);
                         }
+                        else
+                        {
+                            if (templateLockHeld)
+                            {
+                                templateLock!.Release();
+                                templateLockHeld = false;
+                            }
 
-                        RunningSandboxInfo reused = await LaunchInsideExistingSessionAsync(
-                            existingSession,
-                            normalizedTargetPaths,
-                            launchRequest.Arguments,
-                            caller,
-                            cancellationToken).ConfigureAwait(false);
+                            RunningSandboxInfo reused = await LaunchInsideExistingSessionAsync(
+                                existingSession,
+                                resolvedTargets,
+                                normalizedTargetPaths,
+                                launchRequest.Arguments,
+                                trackedCopyOp,
+                                caller,
+                                cancellationToken).ConfigureAwait(false);
 
-                        return new IpcResponse(
-                            RequestId: requestId,
-                            Success: true,
-                            LaunchedSandbox: reused);
+                            return new IpcResponse(
+                                RequestId: requestId,
+                                Success: true,
+                                LaunchedSandbox: reused);
+                        }
                     }
 
                     SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
@@ -2111,6 +2789,27 @@ internal sealed partial class SandboxRuntimeCoordinator
                         persisted.Network,
                         effectiveProfile.Network);
 
+                    bool hasValidSavedState = allowSavedStateRestore
+                        && persisted.LifecycleMode == LifecycleMode.Persistent
+                        && !string.IsNullOrWhiteSpace(persisted.SavedStateFilePath)
+                        && File.Exists(persisted.SavedStateFilePath)
+                        && effectiveProfile.Gpu.Mode == GpuMode.Disabled
+                        && HcsComputeManager.CanSaveVmState(effectiveProfile);
+
+                    if (hasValidSavedState && needsHcsPlan9)
+                    {
+                        if (!launchRequest.RestartForPlan9IfNeeded)
+                        {
+                            return new IpcResponse(
+                                requestId,
+                                Success: false,
+                                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SavedStateBlocksPlan9", persisted.Name),
+                                ErrorCode: IpcErrorCodes.SavedStateBlocksPlan9);
+                        }
+
+                        allowSavedStateRestore = false;
+                    }
+
                     await _configStore.UpdateSandboxAsync(
                         persisted.Id,
                         p => p with { LastUsedAtUtc = DateTimeOffset.UtcNow },
@@ -2132,9 +2831,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                         effectiveProfile: effectiveProfile,
                         template: template,
                         baseImage: baseImage,
+                        resolvedTargets: resolvedTargets,
                         normalizedTargetPaths: normalizedTargetPaths,
                         arguments: launchRequest.Arguments,
                         guestDropFolder: guestDropFolder,
+                        trackedCopyOp: trackedCopyOp,
                         caller: caller,
                         claimedStandby: null,
                         defaultBehaviorMonitoring: state.Settings.EnableBehaviorMonitoring,
@@ -2164,7 +2865,9 @@ internal sealed partial class SandboxRuntimeCoordinator
     private async Task<IpcResponse> LaunchNewSandboxAsync(
         string requestId,
         LaunchSandboxRequest launchRequest,
+        IReadOnlyList<ResolvedTargetItem> resolvedTargets,
         IReadOnlyList<string> normalizedTargetPaths,
+        TrackedCopyOperation? trackedCopyOp,
         CallerIdentityInfo caller,
         CancellationToken cancellationToken)
     {
@@ -2366,14 +3069,21 @@ internal sealed partial class SandboxRuntimeCoordinator
                     ErrorMessage: errorMessage);
             }
 
+            if (trackedCopyOp is not null)
+            {
+                trackedCopyOp.SandboxId = effectiveProfile.Id;
+            }
+
             return await BootNewSessionWithActivityAsync(
                 requestId: requestId,
                 effectiveProfile: effectiveProfile,
                 template: resolvedTemplate,
                 baseImage: baseImage,
+                resolvedTargets: resolvedTargets,
                 normalizedTargetPaths: normalizedTargetPaths,
                 arguments: launchRequest.Arguments,
                 guestDropFolder: guestDropFolder,
+                trackedCopyOp: trackedCopyOp,
                 caller: caller,
                 claimedStandby: claimedStandby,
                 defaultBehaviorMonitoring: defaultBehaviorMonitoring,
@@ -2390,9 +3100,11 @@ internal sealed partial class SandboxRuntimeCoordinator
         SandboxProfile effectiveProfile,
         SoftwareTemplateRecord template,
         BaseImageRecord baseImage,
+        IReadOnlyList<ResolvedTargetItem> resolvedTargets,
         IReadOnlyList<string> normalizedTargetPaths,
         string? arguments,
         string guestDropFolder,
+        TrackedCopyOperation? trackedCopyOp,
         CallerIdentityInfo caller,
         ActiveVmHandle? claimedStandby,
         bool defaultBehaviorMonitoring,
@@ -2447,6 +3159,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 standbyVm: claimedStandby,
                 defaultBehaviorMonitoring: defaultBehaviorMonitoring,
                 allowSavedStateRestore: allowSavedStateRestore,
+                resolvedTargets: resolvedTargets,
+                trackedCopyOp: trackedCopyOp,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             string runningLifecycleKey = ActivityLogStore.GetLifecycleKey(launchedSession.LifecycleMode);
@@ -2503,6 +3217,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         ActiveVmHandle? standbyVm,
         bool? defaultBehaviorMonitoring = null,
         bool allowSavedStateRestore = true,
+        IReadOnlyList<ResolvedTargetItem>? resolvedTargets = null,
+        TrackedCopyOperation? trackedCopyOp = null,
         CancellationToken cancellationToken = default)
     {
         bool fromStandby = standbyVm is not null;
@@ -2542,6 +3258,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         string? gpuDriverDiffVhdxPath = fromStandby ? standbyVm!.GpuDriverDiffVhdxPath : null;
         LoopbackHvSocketTunnel? rdpTunnel = null;
         HostVpnTunnelBridge? vpnTunnelBridge = null;
+        VirtualReadOnlyPlan9Server? virtualPlan9Server = null;
         bool guestAgentReached = fromStandby && standbyVm!.GuestAgentReady;
         bool committed = false;
 
@@ -2549,6 +3266,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         {
             List<PlannedShareMount> plannedMounts = [];
             List<PlannedSingleCopyFile> plannedCopies = [];
+            List<PlannedDirectoryCopy> plannedDirectoryCopies = [];
+            List<PlannedVirtualFileMount> plannedVirtualMounts = [];
             GuestLaunchDescriptor launchDescriptor = PlanDeliveryAndLaunch(
                 profile: profile,
                 targetPaths: targetPaths,
@@ -2558,6 +3277,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                 restoringSavedState: restoringSavedState,
                 plannedMounts: plannedMounts,
                 plannedCopies: plannedCopies,
+                plannedDirectoryCopies: plannedDirectoryCopies,
+                plannedVirtualMounts: plannedVirtualMounts,
+                resolvedTargets: resolvedTargets,
                 caller: caller);
 
             // Defensively clear any stale .vmrs file when skipping saved-state restore (e.g., GPU or network changed),
@@ -3069,7 +3791,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     mount.GuestMountPoint,
                     mount.ReadOnly,
                     mount.Share.Port,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
 
                 if (mount.IsExtraShare)
                 {
@@ -3083,7 +3805,102 @@ internal sealed partial class SandboxRuntimeCoordinator
                         GuestMountPoint: mount.GuestMountPoint,
                         ReadOnly: mount.ReadOnly,
                         Share: mount.Share,
-                        ConfiguredHostPath: mount.ConfiguredHostPath ?? mount.Share.Path));
+                        ConfiguredHostPath: mount.ConfiguredHostPath ?? mount.Share.Path,
+                        MountedAtUtc: DateTimeOffset.UtcNow));
+                }
+            }
+
+            // Mount T2 authenticated virtual read-only single/multi-file shares.
+            List<ActiveVirtualPlan9Mount> activeVirtualMounts = [];
+            string? aggregatedShareName = null;
+            string? aggregatedGuestMountPoint = null;
+            if (plannedVirtualMounts.Count > 0)
+            {
+                if (!_guestControlClient.HasVmSessionKey(vmGuid))
+                {
+                    throw new InvalidOperationException(
+                        "GuestAgent does not have an active authenticated session key required for read-only file mapping.");
+                }
+
+                Guid virtualVmGuid = vmGuid;
+                virtualPlan9Server = new VirtualReadOnlyPlan9Server(
+                    virtualVmGuid,
+                    () => _guestControlClient.TryGetVmSessionKey(virtualVmGuid),
+                    _logger);
+                virtualPlan9Server.Start();
+
+                string? callerProfileForVirtual = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
+                var mountedVirtualShares = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                for (int i = 0; i < plannedVirtualMounts.Count; i++)
+                {
+                    PlannedVirtualFileMount vmMount = plannedVirtualMounts[i];
+                    (SafeFileHandle pinnedHandle, string finalPath, long len, DateTime writeUtc, DateTime createUtc, DateTime accessUtc) =
+                        PipeSecurityHelper.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, vmMount.HostFilePath);
+
+                    bool handleOwnershipTransferred = false;
+                    try
+                    {
+                        HostPathPolicyEvaluation virtualPolicy = HostPathMappingPolicy.Evaluate(
+                            finalPath,
+                            isFile: true,
+                            FileDeliveryMode.MapReadOnly,
+                            dataRootPath: _configStore.DataRootPath,
+                            callerUserProfilePath: callerProfileForVirtual);
+                        if (virtualPolicy.IsBlocked)
+                        {
+                            throw new UnauthorizedAccessException(
+                                virtualPolicy.Message ?? SandvisorLocalizer.Format("ServiceErr.PathBlockedSystem", finalPath));
+                        }
+
+                        virtualPlan9Server.AddOrAppendFile(
+                            vmMount.ShareAccessName,
+                            vmMount.ShareId,
+                            vmMount.VirtualFileName,
+                            finalPath,
+                            pinnedHandle,
+                            len,
+                            createUtc,
+                            writeUtc,
+                            accessUtc);
+                        handleOwnershipTransferred = true;
+                    }
+                    finally
+                    {
+                        if (!handleOwnershipTransferred)
+                        {
+                            pinnedHandle.Dispose();
+                        }
+                    }
+
+                    if (mountedVirtualShares.Add(vmMount.ShareAccessName))
+                    {
+                        await _guestControlClient.MountPlan9ShareAsync(
+                            vmGuid,
+                            vmMount.ShareAccessName,
+                            vmMount.GuestMountPoint,
+                            readOnly: true,
+                            SandvisorConstants.VirtualPlan9Port,
+                            useVirtualPlan9Auth: true,
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
+                    }
+
+                    if (!vmMount.IsProfileRule
+                        && string.Equals(vmMount.ShareAccessName, AggregatedMappedFilesShareAccessName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        aggregatedShareName = vmMount.ShareAccessName;
+                        aggregatedGuestMountPoint = vmMount.GuestMountPoint;
+                    }
+
+                    activeVirtualMounts.Add(new ActiveVirtualPlan9Mount(
+                        ShareId: vmMount.ShareId,
+                        ShareAccessName: vmMount.ShareAccessName,
+                        VirtualFileName: vmMount.VirtualFileName,
+                        HostPath: finalPath,
+                        GuestMountPoint: vmMount.GuestMountPoint,
+                        IsProfileRule: vmMount.IsProfileRule,
+                        MountedAtUtc: DateTimeOffset.UtcNow,
+                        ConfiguredHostPath: vmMount.ConfiguredHostPath ?? vmMount.HostFilePath));
                 }
             }
 
@@ -3094,7 +3911,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                 && ShouldTrackInteractiveShellChildren(targetPaths, launchDescriptor);
             List<string>? watchPaths = isTemplateMaintenance
                 ? null
-                : BuildWatchLaunchPaths(launchDescriptor, plannedCopies, plannedMounts, guestDropFolder);
+                : BuildWatchLaunchPaths(
+                    launchDescriptor,
+                    plannedCopies,
+                    plannedMounts,
+                    guestDropFolder,
+                    plannedDirectoryCopies,
+                    plannedVirtualMounts);
 
             _ = await _guestControlClient.ConfigureTelemetryAsync(
                 vmGuid,
@@ -3110,19 +3933,62 @@ internal sealed partial class SandboxRuntimeCoordinator
                 restrictGuestToHostClipboard: effectiveProfile.Redirection.Clipboard == ClipboardMode.HostToGuestOnly,
                 cancellationToken).ConfigureAwait(false);
 
+            string? callerProfileForCopy = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
+            List<CopiedInBaselineFile> copiedBaselineFiles = [];
+
             async Task DeliverPlannedCopiesAsync(CancellationToken phaseToken)
             {
                 Interlocked.Increment(ref _activeCopyCount);
                 try
                 {
+                    int completedLooseFiles = 0;
+                    long copiedLooseBytes = 0;
+                    int totalLooseFiles = plannedCopies.Count;
+
                     for (int i = 0; i < plannedCopies.Count; i++)
                     {
+                        phaseToken.ThrowIfCancellationRequested();
                         await _guestControlClient.SendFileAsync(
                             vmGuid,
                             plannedCopies[i].HostFilePath,
                             plannedCopies[i].GuestDestinationPath,
-                            cancellationToken: phaseToken,
-                            caller: caller).ConfigureAwait(false);
+                            caller: caller,
+                            dataRootPath: _configStore.DataRootPath,
+                            onFileCopied: baseline =>
+                            {
+                                copiedBaselineFiles.Add(baseline);
+                                copiedLooseBytes += baseline.SizeBytes;
+                            },
+                            cancellationToken: phaseToken).ConfigureAwait(false);
+                        completedLooseFiles++;
+                        if (plannedDirectoryCopies.Count == 0)
+                        {
+                            trackedCopyOp?.UpdateProgress(completedLooseFiles, totalLooseFiles, copiedLooseBytes, copiedLooseBytes);
+                        }
+                    }
+
+                    for (int i = 0; i < plannedDirectoryCopies.Count; i++)
+                    {
+                        phaseToken.ThrowIfCancellationRequested();
+                        PlannedDirectoryCopy dirCopy = plannedDirectoryCopies[i];
+                        await _guestControlClient.SendDirectoryAsync(
+                            vmGuid,
+                            dirCopy.HostDirectoryPath,
+                            dirCopy.GuestDestinationRoot,
+                            profile.Name,
+                            caller,
+                            dataRootPath: _configStore.DataRootPath,
+                            callerUserProfilePath: callerProfileForCopy,
+                            onProgress: (filesDone, filesTotal, bytesDone, bytesTotal) =>
+                            {
+                                trackedCopyOp?.UpdateProgress(
+                                    completedLooseFiles + filesDone,
+                                    totalLooseFiles + filesTotal,
+                                    copiedLooseBytes + bytesDone,
+                                    copiedLooseBytes + bytesTotal);
+                            },
+                            onFileCopied: baseline => copiedBaselineFiles.Add(baseline),
+                            cancellationToken: phaseToken).ConfigureAwait(false);
                     }
                 }
                 finally
@@ -3180,7 +4046,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
             }
 
-            bool hasCopies = plannedCopies.Count > 0;
+            bool hasCopies = plannedCopies.Count > 0 || plannedDirectoryCopies.Count > 0;
             bool useVpnTunnel = profile.Network.Mode == NetworkIsolationMode.VpnTunnel;
             if (hasCopies && useVpnTunnel)
             {
@@ -3237,6 +4103,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                 vpnTunnelBridge = await ConfigureAndStartVpnAsync(cancellationToken).ConfigureAwait(false);
             }
 
+            if (copiedBaselineFiles.Count > 0 && !isTemplateMaintenance)
+            {
+                string ownerSidForTelemetry = !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid;
+                InvokeTelemetryCopiedInFilesBestEffort(profile.Id, profile.Name, ownerSidForTelemetry, copiedBaselineFiles);
+            }
+
             // P0-1: Interactive GUI apps are NOT spawned in Session 0!
             // Instead, return LaunchCommand on RunningSandboxInfo so Sandvisor.App launches them
             // inside the interactive RDP RAIL session via ITSRemoteProgram3.ServerStartProgram ->
@@ -3247,7 +4119,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 && !hasPlan9Device
                 && !hasGpuPv
                 && profile.Gpu.Mode == GpuMode.Disabled
-                && HcsComputeManager.CanSaveVmState(profile, trackedExtraShares);
+                && HcsComputeManager.CanSaveVmState(profile, trackedExtraShares, hasActiveVirtualPlan9Mounts: false);
 
             var session = new ActiveSandboxSession(
                 sandboxId: profile.Id,
@@ -3288,6 +4160,17 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             session.LastKnownAgentInstanceId = initialAgentInstanceId;
             session.TrackInteractiveShellChildren = trackInteractiveShellChildren;
+            session.VirtualPlan9Server = virtualPlan9Server;
+            if (!string.IsNullOrWhiteSpace(aggregatedShareName) && !string.IsNullOrWhiteSpace(aggregatedGuestMountPoint))
+            {
+                session.SetAggregatedMappedFilesMount(aggregatedShareName, aggregatedGuestMountPoint);
+            }
+
+            for (int i = 0; i < activeVirtualMounts.Count; i++)
+            {
+                session.AddVirtualPlan9Mount(activeVirtualMounts[i]);
+            }
+
             if (watchPaths is { Count: > 0 })
             {
                 session.RecordWatchLaunchPaths(watchPaths);
@@ -3309,13 +4192,19 @@ internal sealed partial class SandboxRuntimeCoordinator
                         GuestMountPoint: extraMount.GuestMountPoint,
                         ReadOnly: extraMount.ReadOnly,
                         Share: extraMount.Share,
-                        ConfiguredHostPath: extraMount.ConfiguredHostPath ?? extraMount.Share.Path));
+                        ConfiguredHostPath: extraMount.ConfiguredHostPath ?? extraMount.Share.Path,
+                        MountedAtUtc: DateTimeOffset.UtcNow));
                 }
             }
 
             for (int i = 0; i < plannedCopies.Count; i++)
             {
                 session.RecordDeliveredDropPath(plannedCopies[i].GuestDestinationPath);
+            }
+
+            for (int i = 0; i < plannedDirectoryCopies.Count; i++)
+            {
+                session.RecordDeliveredDropPath(plannedDirectoryCopies[i].GuestDestinationRoot);
             }
 
             session.WatcherTask = Task.Run(() => WatchSessionLifecycleAsync(session), CancellationToken.None);
@@ -3347,6 +4236,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                         forcePersist: true,
                         reason: "launch-failure",
                         CancellationToken.None).ConfigureAwait(false);
+                }
+
+                if (virtualPlan9Server is not null)
+                {
+                    await virtualPlan9Server.DisposeAsync().ConfigureAwait(false);
                 }
 
                 if (vpnTunnelBridge is not null)
@@ -3404,8 +4298,10 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     private async Task<RunningSandboxInfo> LaunchInsideExistingSessionAsync(
         ActiveSandboxSession session,
+        IReadOnlyList<ResolvedTargetItem> resolvedTargets,
         IReadOnlyList<string> targetPaths,
         string? arguments,
+        TrackedCopyOperation? trackedCopyOp,
         CallerIdentityInfo caller,
         CancellationToken cancellationToken)
     {
@@ -3431,11 +4327,18 @@ internal sealed partial class SandboxRuntimeCoordinator
                 session.RdpTunnel.AllowProcessId(caller.ProcessId);
             }
 
+            if (trackedCopyOp is not null)
+            {
+                trackedCopyOp.SandboxId = session.SandboxId;
+            }
+
             List<string> newWatchPaths = [];
             var seenWatchPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<CopiedInBaselineFile> copiedBaselineFiles = [];
+            string? callerProfile = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
 
             GuestLaunchDescriptor launchDescriptor;
-            if (targetPaths.Count == 1)
+            if (resolvedTargets.Count > 0)
             {
                 SandvisorGlobalSettings settings = await _configStore
                     .GetSettingsAsync(cancellationToken)
@@ -3446,136 +4349,133 @@ internal sealed partial class SandboxRuntimeCoordinator
                     session.GetDeliveredDropPathsSnapshot(),
                     guestDropFolder);
 
-                string targetPath = targetPaths[0];
-                bool isDirectory = PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(targetPath));
-
-                if (!isDirectory)
+                if (resolvedTargets.Count == 1)
                 {
-                    string uniqueFileName = AllocateUniqueDropEntryName(
-                        targetPath,
-                        isDirectory: false,
-                        usedEntryNames);
-                    string destination = Path.Combine(guestDropFolder, uniqueFileName);
-                    Interlocked.Increment(ref _activeCopyCount);
-                    try
+                    ResolvedTargetItem item = resolvedTargets[0];
+                    if (!item.IsDirectory && item.EffectiveMode == FileDeliveryMode.Copy)
                     {
-                        await _guestControlClient.SendFileAsync(
-                            session.RuntimeVmId,
-                            targetPath,
-                            destination,
-                            cancellationToken: cancellationToken,
-                            caller: caller).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        Interlocked.Decrement(ref _activeCopyCount);
-                    }
-
-                    session.RecordDeliveredDropPath(destination);
-                    TryAddWatchPath(newWatchPaths, seenWatchPaths, destination);
-
-                    launchDescriptor = BuildGuestLaunchDescriptor(
-                        targetPath,
-                        isDirectory: false,
-                        guestDropFolder,
-                        arguments,
-                        guestFileNameOverride: uniqueFileName);
-                }
-                else if (session.HasPlan9Device)
-                {
-                    string uniqueFolderName = AllocateUniqueDropEntryName(
-                        targetPath,
-                        isDirectory: true,
-                        usedEntryNames);
-                    string mountPoint = Path.Combine(guestDropFolder, uniqueFolderName);
-                    int mountIndex = session.AllocateDynamicMountIndex();
-                    string accessName = string.Create(CultureInfo.InvariantCulture, $"Incoming{mountIndex}");
-
-                    var share = new HcsPlan9Share(
-                        Name: $"incoming-{Guid.NewGuid().ToString("N")[..8]}",
-                        AccessName: accessName,
-                        Path: targetPath,
-                        Port: SandvisorConstants.Plan9Port,
-                        Flags: (int)(HcsPlan9ShareFlags.ReadOnly | HcsPlan9ShareFlags.AllowSubPaths));
-
-                    HcsPlan9Share lockedShare = await AddUserPlan9ShareWithCallerLockAsync(
-                        session.SystemHandle,
-                        session.ComputeSystemId,
-                        share,
-                        caller,
-                        cancellationToken).ConfigureAwait(false);
-                    session.RecordExtraPlan9Share(lockedShare);
-
-                    await _guestControlClient.MountPlan9ShareAsync(
-                        session.RuntimeVmId,
-                        lockedShare.AccessName,
-                        mountPoint,
-                        readOnly: true,
-                        SandvisorConstants.Plan9Port,
-                        cancellationToken).ConfigureAwait(false);
-                    session.RecordExtraPlan9Mount(new ActivePlan9Mount(
-                        RuleId: lockedShare.Name,
-                        HostPath: lockedShare.Path,
-                        GuestMountPoint: mountPoint,
-                        ReadOnly: true,
-                        Share: lockedShare,
-                        ConfiguredHostPath: targetPath));
-                    TryAddWatchPath(newWatchPaths, seenWatchPaths, mountPoint);
-
-                    launchDescriptor = BuildGuestLaunchDescriptor(targetPath, isDirectory: true, mountPoint, arguments);
-                }
-                else
-                {
-                    throw new InvalidOperationException(
-                        "Cannot dynamically share a directory into a running sandbox configured without Plan 9. Restart the sandbox with Plan 9 enabled.");
-                }
-            }
-            else if (targetPaths.Count > 1)
-            {
-                SandvisorGlobalSettings settings = await _configStore
-                    .GetSettingsAsync(cancellationToken)
-                    .ConfigureAwait(false);
-                string guestDropFolder = ResolveGuestDropFolder(settings.DefaultDropLocation, session.GuestUsername);
-
-                if (!session.HasPlan9Device)
-                {
-                    for (int i = 0; i < targetPaths.Count; i++)
-                    {
-                        string path = targetPaths[i];
-                        if (PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(path)))
+                        string uniqueFileName = AllocateUniqueDropEntryName(
+                            item.HostPath,
+                            isDirectory: false,
+                            usedEntryNames);
+                        string destination = Path.Combine(guestDropFolder, uniqueFileName);
+                        Interlocked.Increment(ref _activeCopyCount);
+                        try
                         {
-                            throw new InvalidOperationException(
-                                "Cannot dynamically share a directory into a running sandbox configured without Plan 9. Restart the sandbox with Plan 9 enabled.");
+                            await _guestControlClient.SendFileAsync(
+                                session.RuntimeVmId,
+                                item.HostPath,
+                                destination,
+                                caller: caller,
+                                dataRootPath: _configStore.DataRootPath,
+                                onFileCopied: baseline =>
+                                {
+                                    copiedBaselineFiles.Add(baseline);
+                                    trackedCopyOp?.UpdateProgress(1, 1, baseline.SizeBytes, baseline.SizeBytes);
+                                },
+                                cancellationToken: cancellationToken).ConfigureAwait(false);
                         }
+                        finally
+                        {
+                            Interlocked.Decrement(ref _activeCopyCount);
+                        }
+
+                        session.RecordDeliveredDropPath(destination);
+                        TryAddWatchPath(newWatchPaths, seenWatchPaths, destination);
+
+                        launchDescriptor = BuildGuestLaunchDescriptor(
+                            item.HostPath,
+                            isDirectory: false,
+                            guestDropFolder,
+                            arguments,
+                            guestFileNameOverride: uniqueFileName);
                     }
-                }
+                    else if (!item.IsDirectory && item.EffectiveMode == FileDeliveryMode.MapReadOnly)
+                    {
+                        string shortId = Guid.NewGuid().ToString("N")[..8];
+                        string shareId = $"vmap-{shortId}";
+                        string shareAccessName = $"vfile-{shortId}";
+                        string virtualFileName = Path.GetFileName(item.HostPath);
+                        string guestMountPoint = $@"{SandvisorConstants.DefaultGuestSharesRoot}\Mapped\{shortId}";
 
-                HashSet<string> usedEntryNames = CreateSeededDropEntryNames(
-                    session.GetOccupiedGuestMountPointsSnapshot(),
-                    session.GetDeliveredDropPathsSnapshot(),
-                    guestDropFolder);
+                        _ = await MountVirtualPlan9FileOnSessionAsync(
+                            session,
+                            shareId,
+                            shareAccessName,
+                            virtualFileName,
+                            item.HostPath,
+                            guestMountPoint,
+                            isProfileRule: false,
+                            shareAlreadyMountedInGuest: false,
+                            caller,
+                            cancellationToken).ConfigureAwait(false);
 
-                for (int i = 0; i < targetPaths.Count; i++)
-                {
-                    string targetPath = targetPaths[i];
-                    bool isDirectory = PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(targetPath));
-
-                    if (isDirectory)
+                        TryAddWatchPath(newWatchPaths, seenWatchPaths, guestMountPoint);
+                        launchDescriptor = BuildGuestLaunchDescriptor(
+                            item.HostPath,
+                            isDirectory: false,
+                            guestMountPoint,
+                            arguments,
+                            guestFileNameOverride: virtualFileName);
+                    }
+                    else if (item.IsDirectory && item.EffectiveMode == FileDeliveryMode.Copy)
                     {
                         string uniqueFolderName = AllocateUniqueDropEntryName(
-                            targetPath,
+                            item.HostPath,
+                            isDirectory: true,
+                            usedEntryNames);
+                        string destRoot = Path.Combine(guestDropFolder, uniqueFolderName);
+                        Interlocked.Increment(ref _activeCopyCount);
+                        try
+                        {
+                            await _guestControlClient.SendDirectoryAsync(
+                                session.RuntimeVmId,
+                                item.HostPath,
+                                destRoot,
+                                session.Name,
+                                caller,
+                                dataRootPath: _configStore.DataRootPath,
+                                callerUserProfilePath: callerProfile,
+                                onProgress: (filesDone, filesTotal, bytesDone, bytesTotal) =>
+                                    trackedCopyOp?.UpdateProgress(filesDone, filesTotal, bytesDone, bytesTotal),
+                                onFileCopied: baseline => copiedBaselineFiles.Add(baseline),
+                                cancellationToken: cancellationToken).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            Interlocked.Decrement(ref _activeCopyCount);
+                        }
+
+                        session.RecordDeliveredDropPath(destRoot);
+                        TryAddWatchPath(newWatchPaths, seenWatchPaths, destRoot);
+                        launchDescriptor = CreateFolderExplorerLaunchDescriptor(destRoot);
+                    }
+                    else if (item.IsDirectory && item.EffectiveMode is FileDeliveryMode.MapReadOnly or FileDeliveryMode.MapReadWrite)
+                    {
+                        if (!session.HasPlan9Device)
+                        {
+                            throw new InvalidOperationException(
+                                SandvisorLocalizer.Format("ServiceErr.Plan9RestartRequired", session.Name));
+                        }
+
+                        bool isReadOnly = item.EffectiveMode == FileDeliveryMode.MapReadOnly;
+                        string uniqueFolderName = AllocateUniqueDropEntryName(
+                            item.HostPath,
                             isDirectory: true,
                             usedEntryNames);
                         string mountPoint = Path.Combine(guestDropFolder, uniqueFolderName);
                         int mountIndex = session.AllocateDynamicMountIndex();
-                        string accessName = string.Create(CultureInfo.InvariantCulture, $"DropDir{mountIndex}");
+                        string accessName = string.Create(CultureInfo.InvariantCulture, $"Incoming{mountIndex}");
+                        HcsPlan9ShareFlags shareFlags = isReadOnly
+                            ? HcsPlan9ShareFlags.ReadOnly | HcsPlan9ShareFlags.AllowSubPaths
+                            : HcsPlan9ShareFlags.AllowSubPaths;
 
                         var share = new HcsPlan9Share(
-                            Name: $"drop-{Guid.NewGuid().ToString("N")[..8]}",
+                            Name: $"incoming-{Guid.NewGuid().ToString("N")[..8]}",
                             AccessName: accessName,
-                            Path: targetPath,
+                            Path: item.HostPath,
                             Port: SandvisorConstants.Plan9Port,
-                            Flags: (int)(HcsPlan9ShareFlags.ReadOnly | HcsPlan9ShareFlags.AllowSubPaths));
+                            Flags: (int)shareFlags);
 
                         HcsPlan9Share lockedShare = await AddUserPlan9ShareWithCallerLockAsync(
                             session.SystemHandle,
@@ -3585,55 +4485,273 @@ internal sealed partial class SandboxRuntimeCoordinator
                             cancellationToken).ConfigureAwait(false);
                         session.RecordExtraPlan9Share(lockedShare);
 
-                        await _guestControlClient.MountPlan9ShareAsync(
-                            session.RuntimeVmId,
-                            lockedShare.AccessName,
-                            mountPoint,
-                            readOnly: true,
-                            SandvisorConstants.Plan9Port,
-                            cancellationToken).ConfigureAwait(false);
+                        try
+                        {
+                            await _guestControlClient.MountPlan9ShareAsync(
+                                session.RuntimeVmId,
+                                lockedShare.AccessName,
+                                mountPoint,
+                                readOnly: isReadOnly,
+                                SandvisorConstants.Plan9Port,
+                                cancellationToken: cancellationToken).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            session.RemoveExtraPlan9Share(lockedShare.Name);
+                            try
+                            {
+                                await _hcsComputeManager.RemovePlan9ShareRuntimeAsync(
+                                    session.SystemHandle,
+                                    lockedShare,
+                                    session.ComputeSystemId,
+                                    CancellationToken.None).ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                                // Best-effort rollback of unmounted HCS share.
+                            }
+
+                            throw;
+                        }
                         session.RecordExtraPlan9Mount(new ActivePlan9Mount(
                             RuleId: lockedShare.Name,
                             HostPath: lockedShare.Path,
                             GuestMountPoint: mountPoint,
-                            ReadOnly: true,
+                            ReadOnly: isReadOnly,
                             Share: lockedShare,
-                            ConfiguredHostPath: targetPath));
+                            ConfiguredHostPath: item.HostPath,
+                            MountedAtUtc: DateTimeOffset.UtcNow));
                         TryAddWatchPath(newWatchPaths, seenWatchPaths, mountPoint);
+
+                        launchDescriptor = BuildGuestLaunchDescriptor(item.HostPath, isDirectory: true, mountPoint, arguments);
                     }
                     else
                     {
-                        string uniqueFileName = AllocateUniqueDropEntryName(
-                            targetPath,
-                            isDirectory: false,
-                            usedEntryNames);
-                        string destination = Path.Combine(guestDropFolder, uniqueFileName);
-
-                        Interlocked.Increment(ref _activeCopyCount);
-                        try
-                        {
-                            await _guestControlClient.SendFileAsync(
-                                session.RuntimeVmId,
-                                targetPath,
-                                destination,
-                                cancellationToken: cancellationToken,
-                                caller: caller).ConfigureAwait(false);
-                        }
-                        finally
-                        {
-                            Interlocked.Decrement(ref _activeCopyCount);
-                        }
-
-                        session.RecordDeliveredDropPath(destination);
-                        TryAddWatchPath(newWatchPaths, seenWatchPaths, destination);
+                        throw new InvalidOperationException(
+                            SandvisorLocalizer.Get("ServiceErr.SingleFileReadWriteUnsupported"));
                     }
                 }
+                else
+                {
+                    if (!session.HasPlan9Device && HasAnyDirectoryMapTarget(resolvedTargets))
+                    {
+                        throw new InvalidOperationException(
+                            SandvisorLocalizer.Format("ServiceErr.Plan9RestartRequired", session.Name));
+                    }
 
-                launchDescriptor = CreateFolderExplorerLaunchDescriptor(guestDropFolder);
+                    int completedLooseFiles = 0;
+                    long copiedLooseBytes = 0;
+                    int totalLooseFiles = 0;
+                    for (int i = 0; i < resolvedTargets.Count; i++)
+                    {
+                        if (!resolvedTargets[i].IsDirectory && resolvedTargets[i].EffectiveMode == FileDeliveryMode.Copy)
+                        {
+                            totalLooseFiles++;
+                        }
+                    }
+
+                    for (int i = 0; i < resolvedTargets.Count; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        ResolvedTargetItem item = resolvedTargets[i];
+
+                        if (item.IsDirectory && item.EffectiveMode is FileDeliveryMode.MapReadOnly or FileDeliveryMode.MapReadWrite)
+                        {
+                            bool isReadOnly = item.EffectiveMode == FileDeliveryMode.MapReadOnly;
+                            string uniqueFolderName = AllocateUniqueDropEntryName(
+                                item.HostPath,
+                                isDirectory: true,
+                                usedEntryNames);
+                            string mountPoint = Path.Combine(guestDropFolder, uniqueFolderName);
+                            int mountIndex = session.AllocateDynamicMountIndex();
+                            string accessName = string.Create(CultureInfo.InvariantCulture, $"DropDir{mountIndex}");
+                            HcsPlan9ShareFlags shareFlags = isReadOnly
+                                ? HcsPlan9ShareFlags.ReadOnly | HcsPlan9ShareFlags.AllowSubPaths
+                                : HcsPlan9ShareFlags.AllowSubPaths;
+
+                            var share = new HcsPlan9Share(
+                                Name: $"drop-{Guid.NewGuid().ToString("N")[..8]}",
+                                AccessName: accessName,
+                                Path: item.HostPath,
+                                Port: SandvisorConstants.Plan9Port,
+                                Flags: (int)shareFlags);
+
+                            HcsPlan9Share lockedShare = await AddUserPlan9ShareWithCallerLockAsync(
+                                session.SystemHandle,
+                                session.ComputeSystemId,
+                                share,
+                                caller,
+                                cancellationToken).ConfigureAwait(false);
+                            session.RecordExtraPlan9Share(lockedShare);
+
+                            try
+                            {
+                                await _guestControlClient.MountPlan9ShareAsync(
+                                    session.RuntimeVmId,
+                                    lockedShare.AccessName,
+                                    mountPoint,
+                                    readOnly: isReadOnly,
+                                    SandvisorConstants.Plan9Port,
+                                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                                session.RemoveExtraPlan9Share(lockedShare.Name);
+                                try
+                                {
+                                    await _hcsComputeManager.RemovePlan9ShareRuntimeAsync(
+                                        session.SystemHandle,
+                                        lockedShare,
+                                        session.ComputeSystemId,
+                                        CancellationToken.None).ConfigureAwait(false);
+                                }
+                                catch
+                                {
+                                    // Best-effort rollback of unmounted HCS share.
+                                }
+
+                                throw;
+                            }
+                            session.RecordExtraPlan9Mount(new ActivePlan9Mount(
+                                RuleId: lockedShare.Name,
+                                HostPath: lockedShare.Path,
+                                GuestMountPoint: mountPoint,
+                                ReadOnly: isReadOnly,
+                                Share: lockedShare,
+                                ConfiguredHostPath: item.HostPath,
+                                MountedAtUtc: DateTimeOffset.UtcNow));
+                            TryAddWatchPath(newWatchPaths, seenWatchPaths, mountPoint);
+                        }
+                        else if (item.IsDirectory && item.EffectiveMode == FileDeliveryMode.Copy)
+                        {
+                            string uniqueFolderName = AllocateUniqueDropEntryName(
+                                item.HostPath,
+                                isDirectory: true,
+                                usedEntryNames);
+                            string destRoot = Path.Combine(guestDropFolder, uniqueFolderName);
+                            Interlocked.Increment(ref _activeCopyCount);
+                            try
+                            {
+                                await _guestControlClient.SendDirectoryAsync(
+                                    session.RuntimeVmId,
+                                    item.HostPath,
+                                    destRoot,
+                                    session.Name,
+                                    caller,
+                                    dataRootPath: _configStore.DataRootPath,
+                                    callerUserProfilePath: callerProfile,
+                                    onProgress: (filesDone, filesTotal, bytesDone, bytesTotal) =>
+                                    {
+                                        trackedCopyOp?.UpdateProgress(
+                                            completedLooseFiles + filesDone,
+                                            totalLooseFiles + filesTotal,
+                                            copiedLooseBytes + bytesDone,
+                                            copiedLooseBytes + bytesTotal);
+                                    },
+                                    onFileCopied: baseline => copiedBaselineFiles.Add(baseline),
+                                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                Interlocked.Decrement(ref _activeCopyCount);
+                            }
+
+                            session.RecordDeliveredDropPath(destRoot);
+                            TryAddWatchPath(newWatchPaths, seenWatchPaths, destRoot);
+                        }
+                        else if (!item.IsDirectory && item.EffectiveMode == FileDeliveryMode.MapReadOnly)
+                        {
+                            bool alreadyMounted = session.TryGetAggregatedMappedFilesMount(
+                                out string aggShareName,
+                                out string aggMountPoint);
+                            if (!alreadyMounted)
+                            {
+                                aggShareName = AggregatedMappedFilesShareAccessName;
+                                string uniqueAggFolder = AllocateUniqueDropEntryName(
+                                    AggregatedMappedFilesFolderName,
+                                    isDirectory: true,
+                                    usedEntryNames);
+                                aggMountPoint = Path.Combine(guestDropFolder, uniqueAggFolder);
+                            }
+
+                            HashSet<string> usedVirtualNames = session.VirtualPlan9Server?.GetEntryNamesSnapshot(aggShareName)
+                                ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            string uniqueVirtualFile = AllocateUniqueDropEntryName(
+                                item.HostPath,
+                                isDirectory: false,
+                                usedVirtualNames);
+                            string shareId = $"vmap-{Guid.NewGuid().ToString("N")[..8]}";
+
+                            _ = await MountVirtualPlan9FileOnSessionAsync(
+                                session,
+                                shareId,
+                                aggShareName,
+                                uniqueVirtualFile,
+                                item.HostPath,
+                                aggMountPoint,
+                                isProfileRule: false,
+                                shareAlreadyMountedInGuest: alreadyMounted,
+                                caller,
+                                cancellationToken).ConfigureAwait(false);
+
+                            if (!alreadyMounted)
+                            {
+                                session.SetAggregatedMappedFilesMount(aggShareName, aggMountPoint);
+                            }
+
+                            TryAddWatchPath(newWatchPaths, seenWatchPaths, aggMountPoint);
+                        }
+                        else
+                        {
+                            string uniqueFileName = AllocateUniqueDropEntryName(
+                                item.HostPath,
+                                isDirectory: false,
+                                usedEntryNames);
+                            string destination = Path.Combine(guestDropFolder, uniqueFileName);
+
+                            Interlocked.Increment(ref _activeCopyCount);
+                            try
+                            {
+                                await _guestControlClient.SendFileAsync(
+                                    session.RuntimeVmId,
+                                    item.HostPath,
+                                    destination,
+                                    caller: caller,
+                                    dataRootPath: _configStore.DataRootPath,
+                                    onFileCopied: baseline =>
+                                    {
+                                        copiedBaselineFiles.Add(baseline);
+                                        copiedLooseBytes += baseline.SizeBytes;
+                                    },
+                                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                Interlocked.Decrement(ref _activeCopyCount);
+                            }
+
+                            completedLooseFiles++;
+                            trackedCopyOp?.UpdateProgress(completedLooseFiles, totalLooseFiles, copiedLooseBytes, copiedLooseBytes);
+                            session.RecordDeliveredDropPath(destination);
+                            TryAddWatchPath(newWatchPaths, seenWatchPaths, destination);
+                        }
+                    }
+
+                    launchDescriptor = CreateFolderExplorerLaunchDescriptor(guestDropFolder);
+                }
             }
             else
             {
                 launchDescriptor = CreateDefaultExplorerLaunchDescriptor();
+            }
+
+            if (copiedBaselineFiles.Count > 0 && !session.IsTemplateMaintenance)
+            {
+                InvokeTelemetryCopiedInFilesBestEffort(
+                    session.SandboxId,
+                    session.Name,
+                    session.OwnerSid,
+                    copiedBaselineFiles);
             }
 
             if (!session.IsTemplateMaintenance)
@@ -3984,6 +5102,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 removed = true;
                 session.State = SandboxInstanceState.Draining;
                 await StopWatcherAsync(session, calledFromWatcher: true).ConfigureAwait(false);
+                await DisposeVirtualPlan9ServerBestEffortAsync(session).ConfigureAwait(false);
                 await DisposeVpnTunnelBridgeBestEffortAsync(session).ConfigureAwait(false);
                 await session.RdpTunnel.DisposeAsync().ConfigureAwait(false);
 
@@ -4337,6 +5456,35 @@ internal sealed partial class SandboxRuntimeCoordinator
         List<PlannedSingleCopyFile> plannedCopies,
         CallerIdentityInfo? caller = null)
     {
+        return PlanDeliveryAndLaunch(
+            profile,
+            targetPaths,
+            arguments,
+            guestDropFolder,
+            fromStandby,
+            restoringSavedState,
+            plannedMounts,
+            plannedCopies,
+            plannedDirectoryCopies: null,
+            plannedVirtualMounts: null,
+            resolvedTargets: null,
+            caller: caller);
+    }
+
+    internal static GuestLaunchDescriptor PlanDeliveryAndLaunch(
+        SandboxProfile profile,
+        IReadOnlyList<string> targetPaths,
+        string? arguments,
+        string guestDropFolder,
+        bool fromStandby,
+        bool restoringSavedState,
+        List<PlannedShareMount> plannedMounts,
+        List<PlannedSingleCopyFile> plannedCopies,
+        List<PlannedDirectoryCopy>? plannedDirectoryCopies,
+        List<PlannedVirtualFileMount>? plannedVirtualMounts,
+        IReadOnlyList<ResolvedTargetItem>? resolvedTargets = null,
+        CallerIdentityInfo? caller = null)
+    {
         _ = fromStandby;
         string effectiveDropFolder = string.IsNullOrWhiteSpace(guestDropFolder)
             ? ResolveGuestDropFolder(defaultDropLocation: null)
@@ -4346,6 +5494,11 @@ internal sealed partial class SandboxRuntimeCoordinator
             caller is not null
                 ? PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(path))
                 : Directory.Exists(path);
+
+        bool FileExistsForCaller(string path) =>
+            caller is not null
+                ? PipeSecurityHelper.RunAsCaller(caller, () => File.Exists(path))
+                : File.Exists(path);
 
         if (profile.SharedFolders is { Count: > 0 })
         {
@@ -4359,7 +5512,35 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 if (rule.UseSingleCopy)
                 {
-                    CollectSingleCopyFiles(rule, effectiveDropFolder, plannedCopies, caller);
+                    if (plannedDirectoryCopies is not null && DirectoryExistsForCaller(rule.HostPath))
+                    {
+                        string destRoot = string.IsNullOrWhiteSpace(rule.GuestMountPath)
+                            ? Path.Combine(effectiveDropFolder, Path.GetFileName(Path.TrimEndingDirectorySeparator(rule.HostPath)))
+                            : rule.GuestMountPath.Trim();
+                        plannedDirectoryCopies.Add(new PlannedDirectoryCopy(rule.HostPath, destRoot));
+                    }
+                    else
+                    {
+                        CollectSingleCopyFiles(rule, effectiveDropFolder, plannedCopies, caller);
+                    }
+                }
+                else if (rule.IsFile)
+                {
+                    if (plannedVirtualMounts is not null && FileExistsForCaller(rule.HostPath))
+                    {
+                        string shareId = string.IsNullOrWhiteSpace(rule.Id) ? $"vprof-{Guid.NewGuid().ToString("N")[..8]}" : rule.Id;
+                        string accessName = $"vprof-{Guid.NewGuid().ToString("N")[..8]}";
+                        string fileName = Path.GetFileName(rule.HostPath);
+                        string mountPoint = ResolveVirtualFileProfileMountPoint(rule, accessName);
+                        plannedVirtualMounts.Add(new PlannedVirtualFileMount(
+                            ShareId: shareId,
+                            ShareAccessName: accessName,
+                            VirtualFileName: fileName,
+                            HostFilePath: rule.HostPath,
+                            GuestMountPoint: mountPoint,
+                            IsProfileRule: true,
+                            ConfiguredHostPath: rule.HostPath));
+                    }
                 }
                 else if (DirectoryExistsForCaller(rule.HostPath))
                 {
@@ -4378,7 +5559,31 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
         }
 
-        if (targetPaths.Count == 0)
+        IReadOnlyList<ResolvedTargetItem> effectiveTargets;
+        if (resolvedTargets is not null)
+        {
+            effectiveTargets = resolvedTargets;
+        }
+        else if (targetPaths.Count == 0)
+        {
+            effectiveTargets = [];
+        }
+        else
+        {
+            var synthesized = new List<ResolvedTargetItem>(targetPaths.Count);
+            for (int i = 0; i < targetPaths.Count; i++)
+            {
+                bool isDir = DirectoryExistsForCaller(targetPaths[i]);
+                synthesized.Add(new ResolvedTargetItem(
+                    targetPaths[i],
+                    isDir,
+                    HostPathMappingPolicy.ResolveEffectiveMode(FileDeliveryMode.Auto, isFile: !isDir)));
+            }
+
+            effectiveTargets = synthesized;
+        }
+
+        if (effectiveTargets.Count == 0)
         {
             // Always populate a visible interactive window launch command (Explorer) when TargetPath is null.
             return CreateDefaultExplorerLaunchDescriptor();
@@ -4387,27 +5592,64 @@ internal sealed partial class SandboxRuntimeCoordinator
         HashSet<string> usedEntryNames = CreateSeededDropEntryNames(
             plannedMounts,
             plannedCopies,
-            effectiveDropFolder);
+            effectiveDropFolder,
+            plannedDirectoryCopies,
+            plannedVirtualMounts);
 
-        if (targetPaths.Count == 1)
+        if (effectiveTargets.Count == 1)
         {
-            string targetPath = targetPaths[0];
-            bool isDirectory = DirectoryExistsForCaller(targetPath);
+            ResolvedTargetItem item = effectiveTargets[0];
 
-            if (!isDirectory)
+            if (!item.IsDirectory && item.EffectiveMode == FileDeliveryMode.Copy)
             {
                 string uniqueFileName = AllocateUniqueDropEntryName(
-                    targetPath,
+                    item.HostPath,
                     isDirectory: false,
                     usedEntryNames);
                 string guestDestination = Path.Combine(effectiveDropFolder, uniqueFileName);
-                plannedCopies.Add(new PlannedSingleCopyFile(targetPath, guestDestination));
+                plannedCopies.Add(new PlannedSingleCopyFile(item.HostPath, guestDestination));
                 return BuildGuestLaunchDescriptor(
-                    targetPath,
+                    item.HostPath,
                     isDirectory: false,
                     effectiveDropFolder,
                     arguments,
                     guestFileNameOverride: uniqueFileName);
+            }
+
+            if (!item.IsDirectory && item.EffectiveMode == FileDeliveryMode.MapReadOnly)
+            {
+                string shortId = Guid.NewGuid().ToString("N")[..8];
+                string shareId = $"vmap-{shortId}";
+                string shareAccessName = $"vfile-{shortId}";
+                string fileName = Path.GetFileName(item.HostPath);
+                string guestMountPoint = $@"{SandvisorConstants.DefaultGuestSharesRoot}\Mapped\{shortId}";
+
+                plannedVirtualMounts?.Add(new PlannedVirtualFileMount(
+                    ShareId: shareId,
+                    ShareAccessName: shareAccessName,
+                    VirtualFileName: fileName,
+                    HostFilePath: item.HostPath,
+                    GuestMountPoint: guestMountPoint,
+                    IsProfileRule: false,
+                    ConfiguredHostPath: item.HostPath));
+
+                return BuildGuestLaunchDescriptor(
+                    item.HostPath,
+                    isDirectory: false,
+                    guestMountPoint,
+                    arguments,
+                    guestFileNameOverride: fileName);
+            }
+
+            if (item.IsDirectory && item.EffectiveMode == FileDeliveryMode.Copy)
+            {
+                string uniqueFolderName = AllocateUniqueDropEntryName(
+                    item.HostPath,
+                    isDirectory: true,
+                    usedEntryNames);
+                string guestDestRoot = Path.Combine(effectiveDropFolder, uniqueFolderName);
+                plannedDirectoryCopies?.Add(new PlannedDirectoryCopy(item.HostPath, guestDestRoot));
+                return CreateFolderExplorerLaunchDescriptor(guestDestRoot);
             }
 
             if (restoringSavedState)
@@ -4416,39 +5658,44 @@ internal sealed partial class SandboxRuntimeCoordinator
                     SandvisorLocalizer.Get("ServiceErr.SandboxCannotRestoreDirectory"));
             }
 
-            string uniqueFolderName = AllocateUniqueDropEntryName(
-                targetPath,
+            bool isReadOnly = item.EffectiveMode == FileDeliveryMode.MapReadOnly;
+            string uniqueMappedFolder = AllocateUniqueDropEntryName(
+                item.HostPath,
                 isDirectory: true,
                 usedEntryNames);
-            string guestMountPoint = Path.Combine(effectiveDropFolder, uniqueFolderName);
+            string guestMountPointDir = Path.Combine(effectiveDropFolder, uniqueMappedFolder);
+            HcsPlan9ShareFlags incomingFlags = isReadOnly
+                ? HcsPlan9ShareFlags.ReadOnly | HcsPlan9ShareFlags.AllowSubPaths
+                : HcsPlan9ShareFlags.AllowSubPaths;
 
             var incomingShare = new HcsPlan9Share(
                 Name: "incoming",
                 AccessName: "Incoming",
-                Path: targetPath,
+                Path: item.HostPath,
                 Port: SandvisorConstants.Plan9Port,
-                Flags: (int)(HcsPlan9ShareFlags.ReadOnly | HcsPlan9ShareFlags.AllowSubPaths));
+                Flags: (int)incomingFlags);
 
             plannedMounts.Add(new PlannedShareMount(
                 RuleId: null,
                 Share: incomingShare,
-                GuestMountPoint: guestMountPoint,
-                ReadOnly: true,
+                GuestMountPoint: guestMountPointDir,
+                ReadOnly: isReadOnly,
                 AddAtRuntime: true,
                 IsExtraShare: true,
-                ConfiguredHostPath: targetPath));
+                ConfiguredHostPath: item.HostPath));
 
-            return BuildGuestLaunchDescriptor(targetPath, isDirectory: true, guestMountPoint, arguments);
+            return BuildGuestLaunchDescriptor(item.HostPath, isDirectory: true, guestMountPointDir, arguments);
         }
 
         int batchShareIndex = 0;
+        string? aggregatedMountPoint = null;
+        HashSet<string>? usedVirtualMappedNames = null;
 
-        for (int i = 0; i < targetPaths.Count; i++)
+        for (int i = 0; i < effectiveTargets.Count; i++)
         {
-            string targetPath = targetPaths[i];
-            bool isDirectory = DirectoryExistsForCaller(targetPath);
+            ResolvedTargetItem item = effectiveTargets[i];
 
-            if (isDirectory)
+            if (item.IsDirectory && item.EffectiveMode is FileDeliveryMode.MapReadOnly or FileDeliveryMode.MapReadWrite)
             {
                 if (restoringSavedState)
                 {
@@ -4456,41 +5703,104 @@ internal sealed partial class SandboxRuntimeCoordinator
                         SandvisorLocalizer.Get("ServiceErr.SandboxCannotRestoreDirectory"));
                 }
 
+                bool isReadOnly = item.EffectiveMode == FileDeliveryMode.MapReadOnly;
                 string uniqueFolderName = AllocateUniqueDropEntryName(
-                    targetPath,
+                    item.HostPath,
                     isDirectory: true,
                     usedEntryNames);
                 string guestMountPoint = Path.Combine(effectiveDropFolder, uniqueFolderName);
                 batchShareIndex++;
+                HcsPlan9ShareFlags shareFlags = isReadOnly
+                    ? HcsPlan9ShareFlags.ReadOnly | HcsPlan9ShareFlags.AllowSubPaths
+                    : HcsPlan9ShareFlags.AllowSubPaths;
 
                 var batchShare = new HcsPlan9Share(
                     Name: string.Create(CultureInfo.InvariantCulture, $"drop-{batchShareIndex}"),
                     AccessName: string.Create(CultureInfo.InvariantCulture, $"DropDir{batchShareIndex}"),
-                    Path: targetPath,
+                    Path: item.HostPath,
                     Port: SandvisorConstants.Plan9Port,
-                    Flags: (int)(HcsPlan9ShareFlags.ReadOnly | HcsPlan9ShareFlags.AllowSubPaths));
+                    Flags: (int)shareFlags);
 
                 plannedMounts.Add(new PlannedShareMount(
                     RuleId: null,
                     Share: batchShare,
                     GuestMountPoint: guestMountPoint,
-                    ReadOnly: true,
+                    ReadOnly: isReadOnly,
                     AddAtRuntime: true,
                     IsExtraShare: true,
-                    ConfiguredHostPath: targetPath));
+                    ConfiguredHostPath: item.HostPath));
+            }
+            else if (item.IsDirectory && item.EffectiveMode == FileDeliveryMode.Copy)
+            {
+                string uniqueFolderName = AllocateUniqueDropEntryName(
+                    item.HostPath,
+                    isDirectory: true,
+                    usedEntryNames);
+                string guestDestRoot = Path.Combine(effectiveDropFolder, uniqueFolderName);
+                plannedDirectoryCopies?.Add(new PlannedDirectoryCopy(item.HostPath, guestDestRoot));
+            }
+            else if (!item.IsDirectory && item.EffectiveMode == FileDeliveryMode.MapReadOnly)
+            {
+                if (aggregatedMountPoint is null)
+                {
+                    string uniqueAggFolder = AllocateUniqueDropEntryName(
+                        AggregatedMappedFilesFolderName,
+                        isDirectory: true,
+                        usedEntryNames);
+                    aggregatedMountPoint = Path.Combine(effectiveDropFolder, uniqueAggFolder);
+                    usedVirtualMappedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                }
+
+                string uniqueVirtualFile = AllocateUniqueDropEntryName(
+                    item.HostPath,
+                    isDirectory: false,
+                    usedVirtualMappedNames!);
+                string shareId = $"vmap-{Guid.NewGuid().ToString("N")[..8]}";
+                plannedVirtualMounts?.Add(new PlannedVirtualFileMount(
+                    ShareId: shareId,
+                    ShareAccessName: AggregatedMappedFilesShareAccessName,
+                    VirtualFileName: uniqueVirtualFile,
+                    HostFilePath: item.HostPath,
+                    GuestMountPoint: aggregatedMountPoint,
+                    IsProfileRule: false,
+                    ConfiguredHostPath: item.HostPath));
             }
             else
             {
                 string uniqueFileName = AllocateUniqueDropEntryName(
-                    targetPath,
+                    item.HostPath,
                     isDirectory: false,
                     usedEntryNames);
                 string guestDestination = Path.Combine(effectiveDropFolder, uniqueFileName);
-                plannedCopies.Add(new PlannedSingleCopyFile(targetPath, guestDestination));
+                plannedCopies.Add(new PlannedSingleCopyFile(item.HostPath, guestDestination));
             }
         }
 
         return CreateFolderExplorerLaunchDescriptor(effectiveDropFolder);
+    }
+
+    internal static string ResolveVirtualFileProfileMountPoint(SharedFolderRule rule, string fallbackAccessName)
+    {
+        if (!string.IsNullOrWhiteSpace(rule.GuestMountPath))
+        {
+            return rule.GuestMountPath.Trim();
+        }
+
+        return $@"{SandvisorConstants.DefaultGuestSharesRoot}\{fallbackAccessName}";
+    }
+
+    private static string SanitizeShortId(string raw)
+    {
+        var sb = new StringBuilder(Math.Min(16, raw.Length));
+        for (int i = 0; i < raw.Length && sb.Length < 12; i++)
+        {
+            if (char.IsAsciiLetterOrDigit(raw[i]))
+            {
+                sb.Append(char.ToLowerInvariant(raw[i]));
+            }
+        }
+
+        return sb.Length > 0 ? sb.ToString() : Guid.NewGuid().ToString("N")[..8];
     }
 
     internal static string? EvaluateVpnAvailabilityWarning(
@@ -4762,7 +6072,9 @@ internal sealed partial class SandboxRuntimeCoordinator
         GuestLaunchDescriptor launchDescriptor,
         IReadOnlyList<PlannedSingleCopyFile> plannedCopies,
         IReadOnlyList<PlannedShareMount> plannedMounts,
-        string? guestDropFolder = null)
+        string? guestDropFolder = null,
+        IReadOnlyList<PlannedDirectoryCopy>? plannedDirectoryCopies = null,
+        IReadOnlyList<PlannedVirtualFileMount>? plannedVirtualMounts = null)
     {
         List<string> watchPaths = [];
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -4775,9 +6087,26 @@ internal sealed partial class SandboxRuntimeCoordinator
             TryAddWatchPath(watchPaths, seen, plannedCopies[i].GuestDestinationPath);
         }
 
+        if (plannedDirectoryCopies is { Count: > 0 })
+        {
+            // Register ONLY the root destination folder for copied directories to stay well within MaxWatchedPaths = 512.
+            for (int i = 0; i < plannedDirectoryCopies.Count; i++)
+            {
+                TryAddWatchPath(watchPaths, seen, plannedDirectoryCopies[i].GuestDestinationRoot);
+            }
+        }
+
         for (int i = 0; i < plannedMounts.Count; i++)
         {
             TryAddWatchPath(watchPaths, seen, plannedMounts[i].GuestMountPoint);
+        }
+
+        if (plannedVirtualMounts is { Count: > 0 })
+        {
+            for (int i = 0; i < plannedVirtualMounts.Count; i++)
+            {
+                TryAddWatchPath(watchPaths, seen, plannedVirtualMounts[i].GuestMountPoint);
+            }
         }
 
         TryAddWatchPath(watchPaths, seen, guestDropFolder);
@@ -4842,6 +6171,36 @@ internal sealed partial class SandboxRuntimeCoordinator
             Arguments: $"\"{guestFolderPath}\"");
     }
 
+    private static string BuildOperationTrackingKey(string ownerSid, string operationId)
+    {
+        return $"{ownerSid}|{operationId}";
+    }
+
+    private static string NormalizeClientOperationId(string? rawOperationId)
+    {
+        if (string.IsNullOrWhiteSpace(rawOperationId))
+        {
+            return $"op-{Guid.NewGuid():N}";
+        }
+
+        string trimmed = rawOperationId.Trim();
+        if (trimmed.Length > 64)
+        {
+            return $"op-{Guid.NewGuid():N}";
+        }
+
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_'))
+            {
+                return $"op-{Guid.NewGuid():N}";
+            }
+        }
+
+        return trimmed;
+    }
+
     internal static string ResolveGuestDropFolder(string? defaultDropLocation, string? guestUsername = null)
     {
         string trimmedUser = guestUsername?.Trim() ?? string.Empty;
@@ -4903,12 +6262,12 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
     }
 
-    private static List<string> CollectNormalizedTargetPaths(LaunchSandboxRequest launchRequest)
+    private static List<(string Path, FileDeliveryMode RequestedMode)> CollectRequestedTargets(LaunchSandboxRequest launchRequest)
     {
-        List<string> results = [];
+        List<(string Path, FileDeliveryMode RequestedMode)> results = [];
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        void TryAddPath(string? rawPath)
+        void TryAddEntry(string? rawPath, FileDeliveryMode mode)
         {
             if (string.IsNullOrWhiteSpace(rawPath))
             {
@@ -4924,21 +6283,62 @@ internal sealed partial class SandboxRuntimeCoordinator
             string normalized = Path.TrimEndingDirectorySeparator(PipeSecurityHelper.ValidateCallerHostPathSyntax(cleaned));
             if (seen.Add(normalized))
             {
-                results.Add(normalized);
+                results.Add((normalized, mode));
             }
         }
 
-        TryAddPath(launchRequest.TargetPath);
+        if (launchRequest.TargetEntries is { Count: > 0 })
+        {
+            for (int i = 0; i < launchRequest.TargetEntries.Count; i++)
+            {
+                TargetDeliveryEntry entry = launchRequest.TargetEntries[i];
+                if (entry is not null)
+                {
+                    TryAddEntry(entry.HostPath, entry.DeliveryMode);
+                }
+            }
+
+            return results;
+        }
+
+        TryAddEntry(launchRequest.TargetPath, launchRequest.DeliveryMode);
 
         if (launchRequest.AdditionalTargetPaths is { Count: > 0 })
         {
             for (int i = 0; i < launchRequest.AdditionalTargetPaths.Count; i++)
             {
-                TryAddPath(launchRequest.AdditionalTargetPaths[i]);
+                TryAddEntry(launchRequest.AdditionalTargetPaths[i], launchRequest.DeliveryMode);
             }
         }
 
         return results;
+    }
+
+    private static bool HasAnyDirectoryMapTarget(IReadOnlyList<ResolvedTargetItem> targets)
+    {
+        for (int i = 0; i < targets.Count; i++)
+        {
+            if (targets[i].IsDirectory
+                && targets[i].EffectiveMode is FileDeliveryMode.MapReadOnly or FileDeliveryMode.MapReadWrite)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasAnyCopyTarget(List<ResolvedTargetItem> targets)
+    {
+        for (int i = 0; i < targets.Count; i++)
+        {
+            if (targets[i].EffectiveMode == FileDeliveryMode.Copy)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private async Task ResyncRecoveredGuestAgentAsync(
@@ -5016,6 +6416,43 @@ internal sealed partial class SandboxRuntimeCoordinator
                 Share: share);
             await TryMountPlan9ShareDuringResyncAsync(session, fallbackMount, cancellationToken).ConfigureAwait(false);
         }
+
+        // Re-mount T2 authenticated virtual read-only file shares (profile and session mounts).
+        IReadOnlyList<ActiveVirtualPlan9Mount> virtualMounts = session.GetVirtualPlan9MountsSnapshot();
+        var remountedVirtualShares = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < virtualMounts.Count; i++)
+        {
+            ActiveVirtualPlan9Mount vmMount = virtualMounts[i];
+            if (!remountedVirtualShares.Add(vmMount.ShareAccessName))
+            {
+                continue;
+            }
+
+            try
+            {
+                await _guestControlClient.MountPlan9ShareAsync(
+                    session.RuntimeVmId,
+                    vmMount.ShareAccessName,
+                    vmMount.GuestMountPoint,
+                    readOnly: true,
+                    SandvisorConstants.VirtualPlan9Port,
+                    useVirtualPlan9Auth: true,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                LogGuestAgentResyncMountWarning(
+                    _logger,
+                    session.SandboxId,
+                    vmMount.ShareAccessName,
+                    vmMount.GuestMountPoint,
+                    ex);
+            }
+        }
     }
 
     private async Task TryMountPlan9ShareDuringResyncAsync(
@@ -5031,7 +6468,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 mount.GuestMountPoint,
                 mount.ReadOnly,
                 mount.Share.Port,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -5172,10 +6609,28 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
     }
 
+    private void InvokeTelemetryCopiedInFilesBestEffort(
+        string sandboxId,
+        string? sandboxName,
+        string? ownerSid,
+        IReadOnlyList<CopiedInBaselineFile> files)
+    {
+        try
+        {
+            _onCopiedInFilesRecorded?.Invoke(sandboxId, sandboxName, ownerSid, files);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogTelemetryLifecycleHookWarning(_logger, sandboxId, "copied-in-files", ex);
+        }
+    }
+
     private static HashSet<string> CreateSeededDropEntryNames(
         List<PlannedShareMount> plannedMounts,
         List<PlannedSingleCopyFile> plannedCopies,
-        string guestDropFolder)
+        string guestDropFolder,
+        List<PlannedDirectoryCopy>? plannedDirectoryCopies = null,
+        List<PlannedVirtualFileMount>? plannedVirtualMounts = null)
     {
         var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string normalizedDropFolder = Path.TrimEndingDirectorySeparator(guestDropFolder.Trim());
@@ -5188,6 +6643,22 @@ internal sealed partial class SandboxRuntimeCoordinator
         for (int i = 0; i < plannedCopies.Count; i++)
         {
             TryAddMatchingLeafName(plannedCopies[i].GuestDestinationPath, normalizedDropFolder, used);
+        }
+
+        if (plannedDirectoryCopies is { Count: > 0 })
+        {
+            for (int i = 0; i < plannedDirectoryCopies.Count; i++)
+            {
+                TryAddMatchingLeafName(plannedDirectoryCopies[i].GuestDestinationRoot, normalizedDropFolder, used);
+            }
+        }
+
+        if (plannedVirtualMounts is { Count: > 0 })
+        {
+            for (int i = 0; i < plannedVirtualMounts.Count; i++)
+            {
+                TryAddMatchingLeafName(plannedVirtualMounts[i].GuestMountPoint, normalizedDropFolder, used);
+            }
         }
 
         return used;

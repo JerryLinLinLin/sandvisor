@@ -1110,14 +1110,14 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 Assert.True(migratedChild.IsAlive);
             }
 
-            // Inspect migrated SQLite table directly to confirm schema_version='2' and synthesized instance_key values.
+            // Inspect migrated SQLite table directly to confirm schema_version='3' (v1->v2->v3) and synthesized instance_key values.
             using (var verifyConn = new SqliteConnection(legacyConnBuilder.ToString()))
             {
                 verifyConn.Open();
                 using (SqliteCommand verCmd = verifyConn.CreateCommand())
                 {
                     verCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                    Assert.Equal("2", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal("3", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
 
                 Dictionary<int, string> keysByPid = [];
@@ -1245,6 +1245,167 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 catch (UnauthorizedAccessException)
                 {
                     // Best-effort temp cleanup.
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void TelemetrySqliteV2ToV3MigrationAndOfflineDiffExcludeUnmodifiedCopiedInFiles()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorTelemetryV3_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        string dbPath = Path.Combine(tempRoot, "sbx-v2-upgrade.db");
+
+        try
+        {
+            // 1. Seed a genuine v2 SQLite telemetry database and open it with SandboxTelemetryDatabase.
+            var connBuilder = new SqliteConnectionStringBuilder
+            {
+                DataSource = dbPath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = false,
+            };
+
+            DateTimeOffset seededTime = DateTimeOffset.UtcNow.AddMinutes(-10);
+            using (var seedConn = new SqliteConnection(connBuilder.ToString()))
+            {
+                seedConn.Open();
+                using SqliteCommand cmd = seedConn.CreateCommand();
+                cmd.CommandText = """
+                    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    INSERT INTO meta (key, value) VALUES ('schema_version', '2'), ('sandbox_name', 'V2 Upgrade Box');
+                    CREATE TABLE processes (
+                        instance_key TEXT PRIMARY KEY,
+                        process_id INTEGER NOT NULL,
+                        parent_process_id INTEGER NOT NULL,
+                        process_start_key INTEGER NOT NULL DEFAULT 0,
+                        parent_process_start_key INTEGER NOT NULL DEFAULT 0,
+                        creator_process_id INTEGER NOT NULL DEFAULT 0,
+                        creation_method TEXT,
+                        image_name TEXT NOT NULL,
+                        image_path TEXT,
+                        command_line TEXT,
+                        started_at_ticks INTEGER NOT NULL,
+                        exited_at_ticks INTEGER,
+                        exit_code INTEGER,
+                        is_alive INTEGER NOT NULL,
+                        is_tracked_root INTEGER NOT NULL,
+                        source INTEGER NOT NULL
+                    );
+                    CREATE TABLE file_events (
+                        sequence INTEGER PRIMARY KEY,
+                        timestamp_utc TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        process_name TEXT,
+                        process_id INTEGER NOT NULL,
+                        size_bytes INTEGER NOT NULL,
+                        sha256 TEXT,
+                        can_extract INTEGER NOT NULL,
+                        source INTEGER NOT NULL
+                    );
+                    INSERT INTO processes (
+                        instance_key, process_id, parent_process_id, image_name, image_path,
+                        command_line, started_at_ticks, is_alive, is_tracked_root, source)
+                    VALUES ('p:4200:1', 4200, 4, 'sample.exe', 'C:\Users\admin\Desktop\sample.exe',
+                        'sample.exe', $ticks, 0, 1, 0);
+                    INSERT INTO file_events (
+                        sequence, timestamp_utc, action, path, process_name, process_id, size_bytes, can_extract, source)
+                    VALUES (1, $ts, 'Created', 'C:\Users\admin\Desktop\keep.txt', 'sample.exe', 4200, 12, 1, 0);
+                    """;
+                cmd.Parameters.AddWithValue("$ticks", seededTime.UtcTicks);
+                cmd.Parameters.AddWithValue("$ts", seededTime.ToString("O", CultureInfo.InvariantCulture));
+                cmd.ExecuteNonQuery();
+            }
+
+            Dictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)> baseline;
+            DateTime copiedTimestamp = new(2026, 6, 15, 12, 0, 0, DateTimeKind.Utc);
+            byte[] unmodifiedBytes = "copied-in-unmodified-payload"u8.ToArray();
+            byte[] modifiedInitialBytes = "copied-in-before-modification"u8.ToArray();
+            byte[] modifiedAfterBytes = "copied-in-MODIFIED-by-sandbox-process!"u8.ToArray();
+
+            using (var db = new SandboxTelemetryDatabase("sbx-v2-upgrade", "V2 Upgrade Box", dbPath, NullLogger.Instance))
+            {
+                // Pre-migration .bak-v2 backup must exist and schema_version must be upgraded to 3.
+                Assert.True(File.Exists($"{dbPath}.bak-v2"));
+                TelemetrySummaryResponse summary = db.GetSummary(
+                    sandboxNameOverride: "V2 Upgrade Box",
+                    isRunning: false,
+                    isMonitoringEnabled: true,
+                    canOfflineScan: true);
+                Assert.Equal(1, summary.ProcessCount);
+                Assert.Equal(1, summary.FileCount);
+
+                db.RecordCopiedInFiles(
+                [
+                    new CopiedInBaselineFile(@"C:\Users\admin\Desktop\Project\readme.txt", unmodifiedBytes.Length, copiedTimestamp),
+                    new CopiedInBaselineFile(@"C:\Users\admin\Desktop\Project\config.json", modifiedInitialBytes.Length, copiedTimestamp),
+                ]);
+
+                baseline = db.GetCopiedInBaselineFiles();
+                Assert.Equal(2, baseline.Count);
+            }
+
+            using (var verifyConn = new SqliteConnection(connBuilder.ToString()))
+            {
+                verifyConn.Open();
+                using SqliteCommand verCmd = verifyConn.CreateCommand();
+                verCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
+                Assert.Equal("3", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+            }
+
+            // 2. Run VhdxOfflineDiffer with the copied_in_files baseline:
+            //    - unmodified copied-in file MUST be filtered out
+            //    - modified copied-in file MUST still be reported
+            //    - newly dropped file MUST still be reported
+            string templateRoot = Path.Combine(tempRoot, "template");
+            string activeRoot = Path.Combine(tempRoot, "active");
+            Directory.CreateDirectory(templateRoot);
+            Directory.CreateDirectory(Path.Combine(activeRoot, "Users", "admin", "Desktop", "Project"));
+
+            string unmodifiedPath = Path.Combine(activeRoot, "Users", "admin", "Desktop", "Project", "readme.txt");
+            string modifiedPath = Path.Combine(activeRoot, "Users", "admin", "Desktop", "Project", "config.json");
+            string droppedPath = Path.Combine(activeRoot, "Users", "admin", "Desktop", "dropped-artifact.bin");
+
+            File.WriteAllBytes(unmodifiedPath, unmodifiedBytes);
+            File.SetLastWriteTimeUtc(unmodifiedPath, copiedTimestamp);
+
+            File.WriteAllBytes(modifiedPath, modifiedAfterBytes);
+            File.SetLastWriteTimeUtc(modifiedPath, copiedTimestamp.AddMinutes(2));
+
+            File.WriteAllBytes(droppedPath, "real-sandbox-artifact"u8.ToArray());
+
+            OfflineDiffResult diff = VhdxOfflineDiffer.DiffDirectories(
+                templateRoot,
+                activeRoot,
+                createdAfterUtc: new DateTimeOffset(copiedTimestamp.AddHours(-1)),
+                additionalExcludedPrefixes: null,
+                copiedInBaselineFiles: baseline,
+                cancellationToken: ct);
+
+            Assert.DoesNotContain(
+                diff.Files,
+                f => string.Equals(f.Path, @"C:\Users\admin\Desktop\Project\readme.txt", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(
+                diff.Files,
+                f => string.Equals(f.Path, @"C:\Users\admin\Desktop\Project\config.json", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(
+                diff.Files,
+                f => string.Equals(f.Path, @"C:\Users\admin\Desktop\dropped-artifact.bin", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+            if (Directory.Exists(tempRoot))
+            {
+                try
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+                catch (IOException)
+                {
                 }
             }
         }

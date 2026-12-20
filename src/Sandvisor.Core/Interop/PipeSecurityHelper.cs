@@ -3,6 +3,7 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
 namespace Sandvisor.Core.Interop;
@@ -30,6 +31,7 @@ public static class PipeSecurityHelper
     private static readonly byte[] s_builtinAdministratorsSidBytes = CreateWellKnownSidBinaryForm(
         WellKnownSidType.BuiltinAdministratorsSid);
     private static readonly Guid s_folderIdDesktop = new("B4BFCC3A-DB2C-424C-B029-7FE99A87C641");
+    private static readonly Guid s_folderIdProfile = new("5E6C858F-0E22-4760-9AFE-EA3317B67173");
 
     public static PipeSecurity CreateRestrictedPipeSecurity(SecurityIdentifier? allowedUserSid = null)
     {
@@ -232,6 +234,19 @@ public static class PipeSecurityHelper
 
     public static string? TryResolveCallerDesktopDirectory(CallerIdentityInfo caller)
     {
+        return TryResolveCallerKnownFolder(caller, s_folderIdDesktop, Environment.SpecialFolder.DesktopDirectory);
+    }
+
+    public static string? TryResolveCallerUserProfileDirectory(CallerIdentityInfo caller)
+    {
+        return TryResolveCallerKnownFolder(caller, s_folderIdProfile, Environment.SpecialFolder.UserProfile);
+    }
+
+    private static string? TryResolveCallerKnownFolder(
+        CallerIdentityInfo caller,
+        Guid folderId,
+        Environment.SpecialFolder fallbackSpecialFolder)
+    {
         ArgumentNullException.ThrowIfNull(caller);
 
         if (TryOpenVerifiedCallerPrimaryToken(caller, out SafeKernelHandle tokenHandle))
@@ -241,19 +256,19 @@ public static class PipeSecurityHelper
                 nint pathPtr = nint.Zero;
                 try
                 {
-                    Guid desktopFolderId = s_folderIdDesktop;
+                    Guid knownFolderId = folderId;
                     int hr = PipeSecurityNative.SHGetKnownFolderPath(
-                        ref desktopFolderId,
+                        ref knownFolderId,
                         dwFlags: 0u,
                         tokenHandle,
                         out pathPtr);
 
                     if (hr >= 0 && pathPtr != nint.Zero)
                     {
-                        string? desktopPath = Marshal.PtrToStringUni(pathPtr);
-                        if (!string.IsNullOrWhiteSpace(desktopPath))
+                        string? resolvedPath = Marshal.PtrToStringUni(pathPtr);
+                        if (!string.IsNullOrWhiteSpace(resolvedPath))
                         {
-                            return desktopPath;
+                            return resolvedPath;
                         }
                     }
                 }
@@ -269,11 +284,94 @@ public static class PipeSecurityHelper
 
         if (caller.RunImpersonated is null)
         {
-            string fallbackDesktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-            return string.IsNullOrWhiteSpace(fallbackDesktop) ? null : fallbackDesktop;
+            string fallbackPath = Environment.GetFolderPath(fallbackSpecialFolder);
+            return string.IsNullOrWhiteSpace(fallbackPath) ? null : fallbackPath;
+        }
+
+        if (folderId == s_folderIdProfile && !string.IsNullOrWhiteSpace(caller.Sid))
+        {
+            string? regProfile = TryResolveProfilePathFromRegistry(caller.Sid);
+            if (!string.IsNullOrWhiteSpace(regProfile))
+            {
+                return regProfile;
+            }
         }
 
         return null;
+    }
+
+    private static string? TryResolveProfilePathFromRegistry(string sid)
+    {
+        if (string.IsNullOrWhiteSpace(sid)
+            || !sid.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase)
+            || sid.Contains('\\', StringComparison.Ordinal)
+            || sid.Contains('/', StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        try
+        {
+            using RegistryKey? profileKey = Registry.LocalMachine.OpenSubKey(
+                $@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}",
+                writable: false);
+            string? rawPath = profileKey?.GetValue("ProfileImagePath") as string;
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                return null;
+            }
+
+            string expanded = Environment.ExpandEnvironmentVariables(rawPath.Trim());
+            return string.IsNullOrWhiteSpace(expanded) ? null : expanded;
+        }
+        catch (System.Security.SecurityException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+    }
+
+    public static T RunWithCallerToken<T>(
+        CallerIdentityInfo caller,
+        SafeKernelHandle? verifiedPrimaryToken,
+        Func<T> action)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+        ArgumentNullException.ThrowIfNull(action);
+
+        if (verifiedPrimaryToken is not null && !verifiedPrimaryToken.IsInvalid)
+        {
+            if (!PipeSecurityNative.ImpersonateLoggedOnUser(verifiedPrimaryToken))
+            {
+                int error = Marshal.GetLastPInvokeError();
+                throw new Win32Exception(
+                    error,
+                    $"ImpersonateLoggedOnUser failed with Win32 error {error}.");
+            }
+
+            try
+            {
+                return action();
+            }
+            finally
+            {
+                if (!PipeSecurityNative.RevertToSelf())
+                {
+                    int revertError = Marshal.GetLastPInvokeError();
+                    Environment.FailFast(
+                        $"RevertToSelf failed with Win32 error {revertError}; terminating to prevent caller token leak.");
+                }
+            }
+        }
+
+        return RunAsCaller(caller, action);
     }
 
     public static CallerIdentityInfo InspectProcessIdentity(
@@ -679,6 +777,455 @@ public static class PipeSecurityHelper
         });
     }
 
+    public static (SafeFileHandle Handle, string FinalPath, long FileLength, DateTime LastWriteTimeUtc, DateTime CreationTimeUtc, DateTime LastAccessTimeUtc)
+        OpenPinnedReadOnlyFileHandleNoReparseAsCaller(
+            CallerIdentityInfo caller,
+            string hostPath,
+            SafeKernelHandle? callerPrimaryToken = null)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+
+        string fullPath = ValidateCallerHostPathSyntax(hostPath);
+
+        return RunWithCallerToken(caller, callerPrimaryToken, () =>
+        {
+            const uint ShareAll = PipeSecurityNative.FileShareRead
+                | PipeSecurityNative.FileShareWrite
+                | PipeSecurityNative.FileShareDelete;
+
+            SafeFileHandle handle = PipeSecurityNative.CreateFileW(
+                fullPath,
+                PipeSecurityNative.GenericRead,
+                ShareAll,
+                nint.Zero,
+                PipeSecurityNative.OpenExisting,
+                PipeSecurityNative.FileAttributeNormal | PipeSecurityNative.FileFlagOpenReparsePoint,
+                nint.Zero);
+
+            if (handle.IsInvalid)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                handle.Dispose();
+                throw CreateOpenPathException(fullPath, isDirectory: false, error);
+            }
+
+            try
+            {
+                if (NeedsFilterHydrationReopen(handle, fullPath))
+                {
+                    if (!PipeSecurityNative.GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION initialInfo))
+                    {
+                        int error = Marshal.GetLastPInvokeError();
+                        throw new Win32Exception(
+                            error,
+                            $"GetFileInformationByHandle failed for '{fullPath}' with Win32 error {error}.");
+                    }
+
+                    // Keep the initial FILE_FLAG_OPEN_REPARSE_POINT handle open across reopen and verify
+                    // identical volume serial + file index so a swapped symlink/junction cannot escape detection.
+                    SafeFileHandle hydratedHandle = PipeSecurityNative.CreateFileW(
+                        fullPath,
+                        PipeSecurityNative.GenericRead,
+                        ShareAll,
+                        nint.Zero,
+                        PipeSecurityNative.OpenExisting,
+                        PipeSecurityNative.FileAttributeNormal,
+                        nint.Zero);
+
+                    if (hydratedHandle.IsInvalid)
+                    {
+                        int error = Marshal.GetLastPInvokeError();
+                        hydratedHandle.Dispose();
+                        throw CreateOpenPathException(fullPath, isDirectory: false, error);
+                    }
+
+                    try
+                    {
+                        EnsureNoForbiddenReparseTag(hydratedHandle, fullPath);
+                        if (!PipeSecurityNative.GetFileInformationByHandle(hydratedHandle, out BY_HANDLE_FILE_INFORMATION hydratedInfo))
+                        {
+                            int error = Marshal.GetLastPInvokeError();
+                            throw new Win32Exception(
+                                error,
+                                $"GetFileInformationByHandle failed for '{fullPath}' with Win32 error {error}.");
+                        }
+
+                        if (!HasSameFileIdentity(initialInfo, hydratedInfo))
+                        {
+                            throw new UnauthorizedAccessException(
+                                $"Host file '{fullPath}' changed identity during hydration reopen.");
+                        }
+                    }
+                    catch
+                    {
+                        hydratedHandle.Dispose();
+                        throw;
+                    }
+
+                    handle.Dispose();
+                    handle = hydratedHandle;
+                }
+
+                uint fileType = PipeSecurityNative.GetFileType(handle);
+                if (fileType != PipeSecurityNative.FileTypeDisk)
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Host path '{fullPath}' does not refer to a regular disk file.");
+                }
+
+                if (!PipeSecurityNative.GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION fileInfo))
+                {
+                    int error = Marshal.GetLastPInvokeError();
+                    throw new Win32Exception(
+                        error,
+                        $"GetFileInformationByHandle failed for '{fullPath}' with Win32 error {error}.");
+                }
+
+                if ((fileInfo.dwFileAttributes & PipeSecurityNative.FileAttributeDirectory) != 0)
+                {
+                    throw new FileNotFoundException($"Host path '{fullPath}' is a directory, not a file.", fullPath);
+                }
+
+                string finalPath = ResolveFinalPathByHandle(handle);
+                long length = ((long)fileInfo.nFileSizeHigh << 32) | fileInfo.nFileSizeLow;
+                DateTime lastWriteUtc = FileTimeToDateTimeUtc(fileInfo.ftLastWriteTime);
+                DateTime creationUtc = FileTimeToDateTimeUtc(fileInfo.ftCreationTime);
+                DateTime lastAccessUtc = FileTimeToDateTimeUtc(fileInfo.ftLastAccessTime);
+                return (handle, finalPath, length, lastWriteUtc, creationUtc, lastAccessUtc);
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        });
+    }
+
+    public static (SafeFileHandle Handle, string FinalPath) OpenDirectoryHandleLockedNoReparseAsCaller(
+        CallerIdentityInfo caller,
+        string hostPath,
+        bool requireWriteAccess,
+        SafeKernelHandle? callerPrimaryToken = null)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+
+        string fullPath = ValidateCallerHostPathSyntax(hostPath);
+
+        return RunWithCallerToken(caller, callerPrimaryToken, () =>
+        {
+            uint desiredAccess = requireWriteAccess
+                ? PipeSecurityNative.FileListDirectory
+                    | PipeSecurityNative.FileAddFile
+                    | PipeSecurityNative.FileAddSubdirectory
+                    | PipeSecurityNative.FileReadAttributes
+                    | PipeSecurityNative.Synchronize
+                : PipeSecurityNative.GenericRead;
+
+            const uint ShareReadWrite = PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite;
+
+            SafeFileHandle handle = PipeSecurityNative.CreateFileW(
+                fullPath,
+                desiredAccess,
+                ShareReadWrite,
+                nint.Zero,
+                PipeSecurityNative.OpenExisting,
+                PipeSecurityNative.FileFlagBackupSemantics | PipeSecurityNative.FileFlagOpenReparsePoint,
+                nint.Zero);
+
+            if (handle.IsInvalid)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                handle.Dispose();
+                throw CreateOpenPathException(fullPath, isDirectory: true, error);
+            }
+
+            try
+            {
+                if (NeedsFilterHydrationReopen(handle, fullPath))
+                {
+                    if (!PipeSecurityNative.GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION initialInfo))
+                    {
+                        int error = Marshal.GetLastPInvokeError();
+                        throw new Win32Exception(
+                            error,
+                            $"GetFileInformationByHandle failed for '{fullPath}' with Win32 error {error}.");
+                    }
+
+                    // Keep the initial delete-locked handle open across reopen and verify identical
+                    // volume serial + file index so a swapped symlink/junction cannot bypass TOCTOU defense.
+                    SafeFileHandle hydratedHandle = PipeSecurityNative.CreateFileW(
+                        fullPath,
+                        desiredAccess,
+                        ShareReadWrite,
+                        nint.Zero,
+                        PipeSecurityNative.OpenExisting,
+                        PipeSecurityNative.FileFlagBackupSemantics,
+                        nint.Zero);
+
+                    if (hydratedHandle.IsInvalid)
+                    {
+                        int error = Marshal.GetLastPInvokeError();
+                        hydratedHandle.Dispose();
+                        throw CreateOpenPathException(fullPath, isDirectory: true, error);
+                    }
+
+                    try
+                    {
+                        EnsureNoForbiddenReparseTag(hydratedHandle, fullPath);
+                        if (!PipeSecurityNative.GetFileInformationByHandle(hydratedHandle, out BY_HANDLE_FILE_INFORMATION hydratedInfo))
+                        {
+                            int error = Marshal.GetLastPInvokeError();
+                            throw new Win32Exception(
+                                error,
+                                $"GetFileInformationByHandle failed for '{fullPath}' with Win32 error {error}.");
+                        }
+
+                        if (!HasSameFileIdentity(initialInfo, hydratedInfo))
+                        {
+                            throw new UnauthorizedAccessException(
+                                $"Host directory '{fullPath}' changed identity during hydration reopen.");
+                        }
+                    }
+                    catch
+                    {
+                        hydratedHandle.Dispose();
+                        throw;
+                    }
+
+                    handle.Dispose();
+                    handle = hydratedHandle;
+                }
+
+                if (!PipeSecurityNative.GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION fileInfo))
+                {
+                    int error = Marshal.GetLastPInvokeError();
+                    throw new Win32Exception(
+                        error,
+                        $"GetFileInformationByHandle failed for '{fullPath}' with Win32 error {error}.");
+                }
+
+                if ((fileInfo.dwFileAttributes & PipeSecurityNative.FileAttributeDirectory) == 0)
+                {
+                    throw new DirectoryNotFoundException($"Host path '{fullPath}' is not a directory.");
+                }
+
+                string finalPath = ResolveFinalPathByHandle(handle);
+                return (handle, finalPath);
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        });
+    }
+
+    public static string GetHandleOwnerSid(SafeFileHandle handle)
+    {
+        ArgumentNullException.ThrowIfNull(handle);
+
+        uint result = PipeSecurityNative.GetSecurityInfo(
+            handle,
+            PipeSecurityNative.SeFileObject,
+            PipeSecurityNative.OwnerSecurityInformation,
+            out nint ownerSidPtr,
+            out _,
+            out _,
+            out _,
+            out nint securityDescriptorPtr);
+
+        if (result != 0)
+        {
+            throw new Win32Exception(
+                unchecked((int)result),
+                $"GetSecurityInfo failed with Win32 error {result}.");
+        }
+
+        try
+        {
+            if (ownerSidPtr == nint.Zero)
+            {
+                throw new InvalidOperationException("Security descriptor did not contain an owner SID.");
+            }
+
+            if (!PipeSecurityNative.ConvertSidToStringSidW(ownerSidPtr, out nint stringSidPtr))
+            {
+                int error = Marshal.GetLastPInvokeError();
+                throw new Win32Exception(error, $"ConvertSidToStringSidW failed with Win32 error {error}.");
+            }
+
+            try
+            {
+                string? sid = Marshal.PtrToStringUni(stringSidPtr);
+                if (string.IsNullOrEmpty(sid))
+                {
+                    throw new InvalidOperationException("ConvertSidToStringSidW returned an empty SID string.");
+                }
+
+                return sid;
+            }
+            finally
+            {
+                if (stringSidPtr != nint.Zero)
+                {
+                    _ = PipeSecurityNative.LocalFree(stringSidPtr);
+                }
+            }
+        }
+        finally
+        {
+            if (securityDescriptorPtr != nint.Zero)
+            {
+                _ = PipeSecurityNative.LocalFree(securityDescriptorPtr);
+            }
+        }
+    }
+
+    public static bool TryInspectLocalPathNoReparse(
+        string fullPath,
+        out bool exists,
+        out bool isDirectory,
+        out bool isReparsePoint,
+        out string? canonicalFinalPath,
+        out int win32Error)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fullPath);
+
+        exists = false;
+        isDirectory = false;
+        isReparsePoint = false;
+        canonicalFinalPath = null;
+        win32Error = 0;
+
+        using SafeFileHandle handle = PipeSecurityNative.CreateFileW(
+            fullPath,
+            PipeSecurityNative.FileReadAttributes,
+            PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite | PipeSecurityNative.FileShareDelete,
+            nint.Zero,
+            PipeSecurityNative.OpenExisting,
+            PipeSecurityNative.FileFlagBackupSemantics | PipeSecurityNative.FileFlagOpenReparsePoint,
+            nint.Zero);
+
+        if (handle.IsInvalid)
+        {
+            win32Error = Marshal.GetLastPInvokeError();
+            if (win32Error is 2 or 3)
+            {
+                exists = false;
+                win32Error = 0;
+                return true;
+            }
+
+            return false;
+        }
+
+        exists = true;
+        if (!PipeSecurityNative.GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION info))
+        {
+            win32Error = Marshal.GetLastPInvokeError();
+            return false;
+        }
+
+        isDirectory = (info.dwFileAttributes & PipeSecurityNative.FileAttributeDirectory) != 0;
+        isReparsePoint = (info.dwFileAttributes & PipeSecurityNative.FileAttributeReparsePoint) != 0;
+        if (!isReparsePoint)
+        {
+            canonicalFinalPath = ResolveFinalPathByHandle(handle).TrimEnd('\\');
+        }
+
+        return true;
+    }
+
+    private static bool HasSameFileIdentity(
+        in BY_HANDLE_FILE_INFORMATION left,
+        in BY_HANDLE_FILE_INFORMATION right)
+    {
+        return left.dwVolumeSerialNumber == right.dwVolumeSerialNumber
+            && left.nFileIndexHigh == right.nFileIndexHigh
+            && left.nFileIndexLow == right.nFileIndexLow;
+    }
+
+    internal static unsafe bool NeedsFilterHydrationReopen(SafeFileHandle handle, string fullPath)
+    {
+        FILE_ATTRIBUTE_TAG_INFO tagInfo = default;
+        if (!PipeSecurityNative.GetFileInformationByHandleEx(
+                handle,
+                PipeSecurityNative.FileAttributeTagInfoClass,
+                &tagInfo,
+                (uint)sizeof(FILE_ATTRIBUTE_TAG_INFO)))
+        {
+            int error = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(
+                error,
+                $"GetFileInformationByHandleEx(FileAttributeTagInfo) failed for '{fullPath}' with Win32 error {error}.");
+        }
+
+        if ((tagInfo.FileAttributes & PipeSecurityNative.FileAttributeReparsePoint) == 0)
+        {
+            return false;
+        }
+
+        if (IsSafeNonRedirectingFilterReparseTag(tagInfo.ReparseTag))
+        {
+            return true;
+        }
+
+        throw new UnauthorizedAccessException(
+            $"Host path '{fullPath}' is a symbolic link, junction, or unsupported reparse point (0x{tagInfo.ReparseTag:X8}).");
+    }
+
+    internal static unsafe void EnsureNoForbiddenReparseTag(SafeFileHandle handle, string fullPath)
+    {
+        FILE_ATTRIBUTE_TAG_INFO tagInfo = default;
+        if (!PipeSecurityNative.GetFileInformationByHandleEx(
+                handle,
+                PipeSecurityNative.FileAttributeTagInfoClass,
+                &tagInfo,
+                (uint)sizeof(FILE_ATTRIBUTE_TAG_INFO)))
+        {
+            int error = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(
+                error,
+                $"GetFileInformationByHandleEx(FileAttributeTagInfo) failed for '{fullPath}' with Win32 error {error}.");
+        }
+
+        if ((tagInfo.FileAttributes & PipeSecurityNative.FileAttributeReparsePoint) != 0
+            && !IsSafeNonRedirectingFilterReparseTag(tagInfo.ReparseTag))
+        {
+            throw new UnauthorizedAccessException(
+                $"Host path '{fullPath}' is a symbolic link, junction, or unsupported reparse point (0x{tagInfo.ReparseTag:X8}).");
+        }
+    }
+
+    internal static bool IsSafeNonRedirectingFilterReparseTag(uint reparseTag)
+    {
+        if ((reparseTag & PipeSecurityNative.ReparseTagNameSurrogateBit) != 0)
+        {
+            return false;
+        }
+
+        return reparseTag is PipeSecurityNative.IoReparseTagWof or PipeSecurityNative.IoReparseTagDedup
+            || (reparseTag & PipeSecurityNative.IoReparseTagCloudMask) == PipeSecurityNative.IoReparseTagCloudBase;
+    }
+
+    private static DateTime FileTimeToDateTimeUtc(FILETIME ft)
+    {
+        long raw = ((long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+        if (raw <= 0)
+        {
+            return DateTime.UnixEpoch;
+        }
+
+        try
+        {
+            return DateTime.FromFileTimeUtc(raw);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return DateTime.UnixEpoch;
+        }
+    }
+
     private static bool TryDuplicateImpersonatedCallerPrimaryToken(
         CallerIdentityInfo caller,
         out SafeKernelHandle primaryToken)
@@ -789,7 +1336,7 @@ public static class PipeSecurityHelper
         };
     }
 
-    private static unsafe string ResolveFinalPathByHandle(SafeFileHandle handle)
+    internal static unsafe string ResolveFinalPathByHandle(SafeFileHandle handle)
     {
         uint capacity = 512;
         for (int attempt = 0; attempt < 4; attempt++)
@@ -1164,6 +1711,13 @@ internal struct BY_HANDLE_FILE_INFORMATION
     public uint nFileIndexLow;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal struct FILE_ATTRIBUTE_TAG_INFO
+{
+    public uint FileAttributes;
+    public uint ReparseTag;
+}
+
 internal static partial class PipeSecurityNative
 {
     internal const uint ProcessQueryLimitedInformation = 0x1000u;
@@ -1176,16 +1730,32 @@ internal static partial class PipeSecurityNative
     internal const uint SeGroupUseForDenyOnly = 0x00000010u;
 
     internal const uint GenericRead = 0x80000000u;
+    internal const uint DeleteAccess = 0x00010000u;
+    internal const uint Synchronize = 0x00100000u;
+    internal const uint FileListDirectory = 0x00000001u;
+    internal const uint FileAddFile = 0x00000002u;
+    internal const uint FileAddSubdirectory = 0x00000004u;
+    internal const uint FileReadAttributes = 0x00000080u;
     internal const uint FileShareRead = 0x00000001u;
     internal const uint FileShareWrite = 0x00000002u;
+    internal const uint FileShareDelete = 0x00000004u;
     internal const uint OpenExisting = 3u;
     internal const uint FileAttributeDirectory = 0x00000010u;
     internal const uint FileAttributeNormal = 0x00000080u;
     internal const uint FileAttributeReparsePoint = 0x00000400u;
     internal const uint FileFlagOpenReparsePoint = 0x00200000u;
     internal const uint FileFlagBackupSemantics = 0x02000000u;
+    internal const uint FileFlagDeleteOnClose = 0x04000000u;
     internal const uint FileTypeDisk = 0x0001u;
     internal const uint VolumeNameDos = 0x00000000u;
+    internal const int FileAttributeTagInfoClass = 9;
+    internal const uint ReparseTagNameSurrogateBit = 0x20000000u;
+    internal const uint IoReparseTagDedup = 0x80000013u;
+    internal const uint IoReparseTagWof = 0x80000017u;
+    internal const uint IoReparseTagCloudMask = 0xFFFF0FFFu;
+    internal const uint IoReparseTagCloudBase = 0x9000001Au;
+    internal const uint SeFileObject = 1u;
+    internal const uint OwnerSecurityInformation = 0x00000001u;
 
     internal const int ErrorFileNotFound = 2;
     internal const int ErrorPathNotFound = 3;
@@ -1263,6 +1833,24 @@ internal static partial class PipeSecurityNative
         SafeFileHandle hFile,
         out BY_HANDLE_FILE_INFORMATION lpFileInformation);
 
+    [LibraryImport(Kernel32Dll, EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static unsafe partial bool GetFileInformationByHandleEx(
+        SafeFileHandle hFile,
+        int fileInformationClass,
+        void* lpFileInformation,
+        uint dwBufferSize);
+
+    [LibraryImport(Kernel32Dll, EntryPoint = "SetFileInformationByHandle", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static unsafe partial bool SetFileInformationByHandle(
+        SafeFileHandle hFile,
+        int fileInformationClass,
+        void* lpFileInformation,
+        uint dwBufferSize);
+
     [LibraryImport(Kernel32Dll, EntryPoint = "GetFinalPathNameByHandleW", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static unsafe partial uint GetFinalPathNameByHandleW(
@@ -1330,6 +1918,28 @@ internal static partial class PipeSecurityNative
         SecurityImpersonationLevel impersonationLevel,
         TokenType tokenType,
         out SafeKernelHandle newToken);
+
+    [LibraryImport(Advapi32Dll, EntryPoint = "ImpersonateLoggedOnUser", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool ImpersonateLoggedOnUser(SafeKernelHandle hToken);
+
+    [LibraryImport(Advapi32Dll, EntryPoint = "RevertToSelf", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool RevertToSelf();
+
+    [LibraryImport(Advapi32Dll, EntryPoint = "GetSecurityInfo")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial uint GetSecurityInfo(
+        SafeFileHandle handle,
+        uint objectType,
+        uint securityInfo,
+        out nint ppsidOwner,
+        out nint ppsidGroup,
+        out nint ppDacl,
+        out nint ppSacl,
+        out nint ppSecurityDescriptor);
 
     [LibraryImport(Shell32Dll, EntryPoint = "SHGetKnownFolderPath")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

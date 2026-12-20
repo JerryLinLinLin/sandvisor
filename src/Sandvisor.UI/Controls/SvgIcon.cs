@@ -58,6 +58,7 @@ public enum IconKind
     Unplug,
     CircleArrowUp,
     ExternalLink,
+    FolderPen,
 }
 
 /// <summary>
@@ -481,6 +482,14 @@ public sealed class SvgIcon : Control
                     "M15 3H21V9",
                     "M10 14L21 3",
                     "M18 13V19A2 2 0 0 1 16 21H5A2 2 0 0 1 3 19V8A2 2 0 0 1 5 6H11",
+                ],
+                [],
+                []),
+
+            IconKind.FolderPen => new(
+                [
+                    "M11.378 13.626a1 1 0 10-3.004-3.004l-5.01 5.012a2 2 0 00-.506.854l-.837 2.87a.5.5 0 00.62.62l2.87-.837a2 2 0 00.854-.506z",
+                    "M2 11.5V5a2 2 0 012-2h3.9c.7 0 1.3.3 1.7.9l.8 1.2c.4.6 1 .9 1.7.9H20a2 2 0 012 2v10a2 2 0 01-2 2h-9.5",
                 ],
                 [],
                 []),

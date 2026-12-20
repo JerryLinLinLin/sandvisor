@@ -88,6 +88,35 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
             : [];
     }
 
+    public Task<IpcResponse> CancelLaunchOperationAsync(
+        string operationId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.CancelLaunchOperation,
+                OperationId: operationId),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> UnmountSessionShareAsync(
+        string sandboxId,
+        string shareId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(shareId);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.UnmountSessionShare,
+                SandboxId: sandboxId,
+                ShareId: shareId),
+            cancellationToken);
+    }
+
     public async Task<bool> RequestAdminSessionAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);

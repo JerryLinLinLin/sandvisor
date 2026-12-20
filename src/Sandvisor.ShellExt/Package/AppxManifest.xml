@@ -62,6 +62,10 @@
                 Id="53414E44-5348-454C-4C00-000000000001"
                 Path="Sandvisor.ShellExt.dll"
                 ThreadingModel="STA" />
+              <com:Class
+                Id="53414E44-5348-454C-4C00-000000000010"
+                Path="Sandvisor.ShellExt.dll"
+                ThreadingModel="STA" />
             </com:SurrogateServer>
           </com:ComServer>
         </com:Extension>
@@ -80,7 +84,7 @@
             <desktop5:ItemType Type="Directory\Background">
               <desktop5:Verb
                 Id="SandvisorDirectoryBackground"
-                Clsid="53414E44-5348-454C-4C00-000000000001" />
+                Clsid="53414E44-5348-454C-4C00-000000000010" />
             </desktop5:ItemType>
           </desktop4:FileExplorerContextMenus>
         </desktop4:Extension>

@@ -40,6 +40,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private SandvisorGlobalSettings _loadedSettings = new(SandvisorConstants.DefaultDataRoot);
     private string _homeTargetMode = "new";
     private string? _homeSelectedSandboxId;
+    private FileDeliveryMode _homeFileDeliveryMode = FileDeliveryMode.Auto;
     private Application? _subscribedApp;
     private CancellationTokenSource? _debounceCts;
     private Task _debounceTask = Task.CompletedTask;
@@ -636,7 +637,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         bool persistToBackend,
         bool templateEdited = false,
         ClipboardMode? clipboardMode = null,
-        bool? gpuEnabled = null)
+        bool? gpuEnabled = null,
+        FileDeliveryMode? homeFileDeliveryMode = null)
     {
         if (_disposed)
         {
@@ -662,6 +664,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             if (gpuEnabled.HasValue)
             {
                 DefaultGpuEnabled = gpuEnabled.Value;
+            }
+
+            if (homeFileDeliveryMode.HasValue)
+            {
+                _homeFileDeliveryMode = homeFileDeliveryMode.Value == FileDeliveryMode.MapReadWrite
+                    ? FileDeliveryMode.Auto
+                    : homeFileDeliveryMode.Value;
             }
 
             _homeTargetMode = normalizedTarget;
@@ -1816,6 +1825,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         DefaultDropLocation = NormalizeDropLocation(settings.DefaultDropLocation);
         _homeTargetMode = NormalizeHomeTargetMode(settings.HomeTargetMode);
         _homeSelectedSandboxId = NormalizeOptionalId(settings.HomeSelectedSandboxId);
+        _homeFileDeliveryMode = settings.HomeFileDeliveryMode == FileDeliveryMode.MapReadWrite
+            ? FileDeliveryMode.Auto
+            : settings.HomeFileDeliveryMode;
 
         CpuOptionItem cpuOption = FindNearestCpuOption(settings.DefaultProcessorCount);
         SelectedCpuOption = cpuOption;
@@ -1958,6 +1970,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             HomeTargetMode = _homeTargetMode,
             HomeSelectedSandboxId = _homeSelectedSandboxId,
             EnableSidebarMica = EnableSidebarMica,
+            HomeFileDeliveryMode = _homeFileDeliveryMode,
         };
     }
 
@@ -1997,7 +2010,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             && left.MaxTelemetryStorageMb == right.MaxTelemetryStorageMb
             && string.Equals(NormalizeHomeTargetMode(left.HomeTargetMode), NormalizeHomeTargetMode(right.HomeTargetMode), StringComparison.Ordinal)
             && string.Equals(NormalizeOptionalId(left.HomeSelectedSandboxId), NormalizeOptionalId(right.HomeSelectedSandboxId), StringComparison.OrdinalIgnoreCase)
-            && left.EnableSidebarMica == right.EnableSidebarMica;
+            && left.EnableSidebarMica == right.EnableSidebarMica
+            && left.HomeFileDeliveryMode == right.HomeFileDeliveryMode;
     }
 
     private static void RunOnUiThread(Action action)

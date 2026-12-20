@@ -12,6 +12,17 @@ internal sealed record ActivePlan9Mount(
     string GuestMountPoint,
     bool ReadOnly,
     HcsPlan9Share Share,
+    string? ConfiguredHostPath = null,
+    DateTimeOffset? MountedAtUtc = null);
+
+internal sealed record ActiveVirtualPlan9Mount(
+    string ShareId,
+    string ShareAccessName,
+    string VirtualFileName,
+    string HostPath,
+    string GuestMountPoint,
+    bool IsProfileRule,
+    DateTimeOffset MountedAtUtc,
     string? ConfiguredHostPath = null);
 
 internal sealed class ActiveSandboxSession
@@ -20,6 +31,7 @@ internal sealed class ActiveSandboxSession
     private readonly List<HcsPlan9Share> _extraPlan9Shares = [];
     private readonly List<ActivePlan9Mount> _extraPlan9Mounts = [];
     private readonly List<ActivePlan9Mount> _profilePlan9Mounts = [];
+    private readonly List<ActiveVirtualPlan9Mount> _virtualPlan9Mounts = [];
     private readonly HashSet<string> _occupiedGuestMountPoints = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _deliveredDropPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _watchLaunchPaths = [];
@@ -39,6 +51,9 @@ internal sealed class ActiveSandboxSession
     private bool _hasLaunchedTargetProcess;
     private NetworkProfileConfig _effectiveNetwork;
     private HostVpnTunnelBridge? _vpnTunnelBridge;
+    private VirtualReadOnlyPlan9Server? _virtualPlan9Server;
+    private string? _aggregatedMappedFilesShareAccessName;
+    private string? _aggregatedMappedFilesGuestMountPoint;
     private string _borderAccentHex;
     private GuestLaunchDescriptor? _lastLaunchCommand;
 
@@ -213,6 +228,7 @@ internal sealed class ActiveSandboxSession
                     && !HasGpuPv
                     && !HasPlan9Device
                     && _extraPlan9Shares.Count == 0
+                    && _virtualPlan9Mounts.Count == 0
                     && !_hasPendingHardwareRestart;
             }
         }
@@ -433,6 +449,51 @@ internal sealed class ActiveSandboxSession
         }
     }
 
+    public VirtualReadOnlyPlan9Server? VirtualPlan9Server
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _virtualPlan9Server;
+            }
+        }
+        set
+        {
+            lock (_stateLock)
+            {
+                _virtualPlan9Server = value;
+            }
+        }
+    }
+
+    public bool TryGetAggregatedMappedFilesMount(out string shareAccessName, out string guestMountPoint)
+    {
+        lock (_stateLock)
+        {
+            if (!string.IsNullOrWhiteSpace(_aggregatedMappedFilesShareAccessName)
+                && !string.IsNullOrWhiteSpace(_aggregatedMappedFilesGuestMountPoint))
+            {
+                shareAccessName = _aggregatedMappedFilesShareAccessName;
+                guestMountPoint = _aggregatedMappedFilesGuestMountPoint;
+                return true;
+            }
+
+            shareAccessName = string.Empty;
+            guestMountPoint = string.Empty;
+            return false;
+        }
+    }
+
+    public void SetAggregatedMappedFilesMount(string? shareAccessName, string? guestMountPoint)
+    {
+        lock (_stateLock)
+        {
+            _aggregatedMappedFilesShareAccessName = string.IsNullOrWhiteSpace(shareAccessName) ? null : shareAccessName;
+            _aggregatedMappedFilesGuestMountPoint = string.IsNullOrWhiteSpace(guestMountPoint) ? null : guestMountPoint;
+        }
+    }
+
     public GuestLaunchDescriptor? LastLaunchCommand
     {
         get
@@ -497,12 +558,160 @@ internal sealed class ActiveSandboxSession
         }
     }
 
+    public void RemoveExtraPlan9Share(string shareName)
+    {
+        if (string.IsNullOrWhiteSpace(shareName))
+        {
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            for (int i = _extraPlan9Shares.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(_extraPlan9Shares[i].Name, shareName, StringComparison.OrdinalIgnoreCase))
+                {
+                    _extraPlan9Shares.RemoveAt(i);
+                }
+            }
+        }
+    }
+
     public IReadOnlyList<ActivePlan9Mount> GetExtraPlan9MountsSnapshot()
     {
         lock (_stateLock)
         {
             return [.. _extraPlan9Mounts];
         }
+    }
+
+    public ActivePlan9Mount? RemoveExtraPlan9Mount(string shareId)
+    {
+        if (string.IsNullOrWhiteSpace(shareId))
+        {
+            return null;
+        }
+
+        lock (_stateLock)
+        {
+            int index = -1;
+            for (int i = 0; i < _extraPlan9Mounts.Count; i++)
+            {
+                if (string.Equals(_extraPlan9Mounts[i].RuleId, shareId, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(_extraPlan9Mounts[i].Share.Name, shareId, StringComparison.OrdinalIgnoreCase))
+                {
+                    index = i;
+                    break;
+                }
+            }
+
+            if (index < 0)
+            {
+                return null;
+            }
+
+            ActivePlan9Mount removed = _extraPlan9Mounts[index];
+            _extraPlan9Mounts.RemoveAt(index);
+
+            for (int i = _extraPlan9Shares.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(_extraPlan9Shares[i].Name, removed.Share.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    _extraPlan9Shares.RemoveAt(i);
+                }
+            }
+
+            ReleaseOccupiedMountPointIfUnusedLocked(removed.GuestMountPoint);
+            return removed;
+        }
+    }
+
+    public IReadOnlyList<ActiveVirtualPlan9Mount> GetVirtualPlan9MountsSnapshot()
+    {
+        lock (_stateLock)
+        {
+            return [.. _virtualPlan9Mounts];
+        }
+    }
+
+    public void AddVirtualPlan9Mount(ActiveVirtualPlan9Mount mount)
+    {
+        ArgumentNullException.ThrowIfNull(mount);
+
+        lock (_stateLock)
+        {
+            _virtualPlan9Mounts.Add(mount);
+            if (!string.IsNullOrWhiteSpace(mount.GuestMountPoint))
+            {
+                _occupiedGuestMountPoints.Add(Path.TrimEndingDirectorySeparator(mount.GuestMountPoint.Trim()));
+            }
+        }
+    }
+
+    public ActiveVirtualPlan9Mount? RemoveVirtualPlan9Mount(string shareId)
+    {
+        if (string.IsNullOrWhiteSpace(shareId))
+        {
+            return null;
+        }
+
+        lock (_stateLock)
+        {
+            int index = -1;
+            for (int i = 0; i < _virtualPlan9Mounts.Count; i++)
+            {
+                if (string.Equals(_virtualPlan9Mounts[i].ShareId, shareId, StringComparison.OrdinalIgnoreCase))
+                {
+                    index = i;
+                    break;
+                }
+            }
+
+            if (index < 0)
+            {
+                return null;
+            }
+
+            ActiveVirtualPlan9Mount removed = _virtualPlan9Mounts[index];
+            _virtualPlan9Mounts.RemoveAt(index);
+            ReleaseOccupiedMountPointIfUnusedLocked(removed.GuestMountPoint);
+            return removed;
+        }
+    }
+
+    private void ReleaseOccupiedMountPointIfUnusedLocked(string guestMountPoint)
+    {
+        if (string.IsNullOrWhiteSpace(guestMountPoint))
+        {
+            return;
+        }
+
+        string trimmed = Path.TrimEndingDirectorySeparator(guestMountPoint.Trim());
+        for (int i = 0; i < _profilePlan9Mounts.Count; i++)
+        {
+            if (string.Equals(Path.TrimEndingDirectorySeparator(_profilePlan9Mounts[i].GuestMountPoint.Trim()), trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        for (int i = 0; i < _extraPlan9Mounts.Count; i++)
+        {
+            if (string.Equals(Path.TrimEndingDirectorySeparator(_extraPlan9Mounts[i].GuestMountPoint.Trim()), trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        for (int i = 0; i < _virtualPlan9Mounts.Count; i++)
+        {
+            if (string.Equals(Path.TrimEndingDirectorySeparator(_virtualPlan9Mounts[i].GuestMountPoint.Trim()), trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        _occupiedGuestMountPoints.Remove(trimmed);
     }
 
     public IReadOnlyList<ActivePlan9Mount> GetProfilePlan9MountsSnapshot()
@@ -625,7 +834,7 @@ internal sealed class ActiveSandboxSession
     {
         lock (_stateLock)
         {
-            List<SharedFolderRule> activeSharedFolders = new(_profilePlan9Mounts.Count);
+            List<SharedFolderRule> activeSharedFolders = new(_profilePlan9Mounts.Count + _virtualPlan9Mounts.Count);
             for (int i = 0; i < _profilePlan9Mounts.Count; i++)
             {
                 ActivePlan9Mount mount = _profilePlan9Mounts[i];
@@ -634,7 +843,47 @@ internal sealed class ActiveSandboxSession
                     HostPath: mount.ConfiguredHostPath ?? mount.HostPath,
                     GuestMountPath: mount.GuestMountPoint,
                     ReadOnly: mount.ReadOnly,
-                    UseSingleCopy: false));
+                    UseSingleCopy: false,
+                    IsFile: false));
+            }
+
+            List<SessionMountInfo> activeSessionMounts = new(_extraPlan9Mounts.Count + _virtualPlan9Mounts.Count);
+            for (int i = 0; i < _extraPlan9Mounts.Count; i++)
+            {
+                ActivePlan9Mount extra = _extraPlan9Mounts[i];
+                activeSessionMounts.Add(new SessionMountInfo(
+                    ShareId: extra.RuleId,
+                    HostPath: extra.ConfiguredHostPath ?? extra.HostPath,
+                    GuestMountPath: extra.GuestMountPoint,
+                    ReadOnly: extra.ReadOnly,
+                    IsFile: false,
+                    MountedAtUtc: extra.MountedAtUtc ?? StartedAtUtc));
+            }
+
+            for (int i = 0; i < _virtualPlan9Mounts.Count; i++)
+            {
+                ActiveVirtualPlan9Mount vm = _virtualPlan9Mounts[i];
+                if (vm.IsProfileRule)
+                {
+                    activeSharedFolders.Add(new SharedFolderRule(
+                        Id: vm.ShareId,
+                        HostPath: vm.ConfiguredHostPath ?? vm.HostPath,
+                        GuestMountPath: vm.GuestMountPoint,
+                        ReadOnly: true,
+                        UseSingleCopy: false,
+                        IsFile: true));
+                }
+                else
+                {
+                    string guestDisplayPath = Path.Combine(vm.GuestMountPoint, vm.VirtualFileName);
+                    activeSessionMounts.Add(new SessionMountInfo(
+                        ShareId: vm.ShareId,
+                        HostPath: vm.ConfiguredHostPath ?? vm.HostPath,
+                        GuestMountPath: guestDisplayPath,
+                        ReadOnly: true,
+                        IsFile: true,
+                        MountedAtUtc: vm.MountedAtUtc));
+                }
             }
 
             return new RunningSandboxInfo(
@@ -659,6 +908,7 @@ internal sealed class ActiveSandboxSession
                     && !HasGpuPv
                     && !HasPlan9Device
                     && _extraPlan9Shares.Count == 0
+                    && _virtualPlan9Mounts.Count == 0
                     && !_hasPendingHardwareRestart,
                 GuestAgentExecutablePath: GuestAgentExecutablePath,
                 HasPlan9Device: HasPlan9Device,
@@ -668,7 +918,8 @@ internal sealed class ActiveSandboxSession
                 GuestRailTrackerPipeName: GuestRailTrackerPipeName,
                 AgentHealth: _agentHealth,
                 HasGpuPv: HasGpuPv,
-                HasPendingHardwareRestart: _hasPendingHardwareRestart);
+                HasPendingHardwareRestart: _hasPendingHardwareRestart,
+                ActiveSessionMounts: activeSessionMounts.Count > 0 ? activeSessionMounts : null);
         }
     }
 }

@@ -856,6 +856,12 @@ public sealed class GuestControlServer : IAsyncDisposable
                     await HandleUnmountPlan9ShareAsync(request, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.ReceiveFile, StringComparison.OrdinalIgnoreCase) =>
                     await HandleReceiveFileAsync(request, openReceiveStreams, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.PrepareDirectoryCopy, StringComparison.OrdinalIgnoreCase) =>
+                    HandlePrepareDirectoryCopy(request),
+                string c when c.Equals(GuestControlCommands.CleanupPartialPath, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleCleanupPartialPathAsync(request, openReceiveStreams).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.GetVolumeFreeBytes, StringComparison.OrdinalIgnoreCase) =>
+                    HandleGetVolumeFreeBytes(request),
                 string c when c.Equals(GuestControlCommands.ReadFile, StringComparison.OrdinalIgnoreCase) =>
                     await HandleReadFileAsync(request, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.LaunchProcess, StringComparison.OrdinalIgnoreCase) =>
@@ -1031,7 +1037,9 @@ public sealed class GuestControlServer : IAsyncDisposable
             GuestAgentVersion: AgentVersion,
             AgentSha256: AgentSha256,
             AgentInstanceId: _agentInstanceId,
-            AuthProtocolVersion: _sessionKeyStore is not null ? HvSocketChannelAuth.ProtocolVersion : null);
+            AuthProtocolVersion: _sessionKeyStore is not null ? HvSocketChannelAuth.ProtocolVersion : null,
+            SupportsAuthenticatedVirtualPlan9: true,
+            SupportsStreamingDirectoryCopy: true);
     }
 
     private GuestControlResponse HandleBootstrapSessionKey(GuestControlRequest request)
@@ -1087,7 +1095,9 @@ public sealed class GuestControlServer : IAsyncDisposable
             GuestAgentVersion: AgentVersion,
             AgentSha256: AgentSha256,
             AgentInstanceId: _agentInstanceId,
-            AuthProtocolVersion: HvSocketChannelAuth.ProtocolVersion);
+            AuthProtocolVersion: HvSocketChannelAuth.ProtocolVersion,
+            SupportsAuthenticatedVirtualPlan9: true,
+            SupportsStreamingDirectoryCopy: true);
     }
 
     private GuestControlResponse HandleConfigureClipboardPolicy(GuestControlRequest request)
@@ -1144,12 +1154,35 @@ public sealed class GuestControlServer : IAsyncDisposable
             _ = GuestProfileInitializer.EnsureUserProfileForPathBestEffort(request.MountPoint, _logger);
         }
 
+        ReadOnlyMemory<byte>? virtualPlan9SessionKey = null;
+        if (request.UseVirtualPlan9Auth)
+        {
+            if (!request.ReadOnly)
+            {
+                return new GuestControlResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: "Authenticated virtual Plan 9 shares must be mounted read-only.");
+            }
+
+            if (_sessionKeyStore is null || !_sessionKeyStore.TryGetKey(out byte[]? sessionKey))
+            {
+                return new GuestControlResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: "Virtual Plan 9 authentication requires an initialized guest session key.");
+            }
+
+            virtualPlan9SessionKey = sessionKey;
+        }
+
         uint port = request.Plan9Port == 0 ? SandvisorConstants.Plan9Port : request.Plan9Port;
         Plan9MountEntry mount = await _mountManager.MountAsync(
             request.ShareAccessName,
             request.MountPoint,
             request.ReadOnly,
             port,
+            virtualPlan9SessionKey,
             cancellationToken).ConfigureAwait(false);
 
         _telemetryCollector.RegisterLiveMountPoint(mount.MountPoint);
@@ -1264,7 +1297,7 @@ public sealed class GuestControlServer : IAsyncDisposable
                 string? parentDir = Path.GetDirectoryName(destinationPath);
                 if (!string.IsNullOrEmpty(parentDir))
                 {
-                    EnsureParentDirectory(parentDir, request.GrantUserAccess);
+                    EnsureParentDirectory(parentDir, request.GrantUserAccess && !request.SkipAclUpdate);
                 }
 
                 FileMode fileMode = request.FileOffset == 0 ? FileMode.Create : FileMode.OpenOrCreate;
@@ -1293,12 +1326,21 @@ public sealed class GuestControlServer : IAsyncDisposable
                 if (request.IsFinalChunk)
                 {
                     await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
-                    fileStream.Flush(flushToDisk: true);
+                    if (!request.SkipFlush)
+                    {
+                        fileStream.Flush(flushToDisk: true);
+                    }
+
                     openReceiveStreams.Remove(destinationPath);
                     await fileStream.DisposeAsync().ConfigureAwait(false);
-                    if (request.GrantUserAccess)
+                    if (request.GrantUserAccess && !request.SkipAclUpdate)
                     {
                         TryGrantInteractiveUsersFileAccess(destinationPath);
+                    }
+
+                    if (request.LastWriteTimeUtcTicks is long ticks && ticks > 0)
+                    {
+                        TrySetLastWriteTimeUtcBestEffort(destinationPath, ticks);
                     }
                 }
             }
@@ -1314,7 +1356,7 @@ public sealed class GuestControlServer : IAsyncDisposable
             string? parentDir = Path.GetDirectoryName(destinationPath);
             if (!string.IsNullOrEmpty(parentDir))
             {
-                EnsureParentDirectory(parentDir, request.GrantUserAccess);
+                EnsureParentDirectory(parentDir, request.GrantUserAccess && !request.SkipAclUpdate);
             }
 
             FileMode fileMode = request.FileOffset == 0 ? FileMode.Create : FileMode.OpenOrCreate;
@@ -1337,15 +1379,23 @@ public sealed class GuestControlServer : IAsyncDisposable
                 }
 
                 await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
-                if (request.IsFinalChunk)
+                if (request.IsFinalChunk && !request.SkipFlush)
                 {
                     fileStream.Flush(flushToDisk: true);
                 }
             }
 
-            if (request.IsFinalChunk && request.GrantUserAccess)
+            if (request.IsFinalChunk)
             {
-                TryGrantInteractiveUsersFileAccess(destinationPath);
+                if (request.GrantUserAccess && !request.SkipAclUpdate)
+                {
+                    TryGrantInteractiveUsersFileAccess(destinationPath);
+                }
+
+                if (request.LastWriteTimeUtcTicks is long ticks && ticks > 0)
+                {
+                    TrySetLastWriteTimeUtcBestEffort(destinationPath, ticks);
+                }
             }
         }
 
@@ -1353,6 +1403,294 @@ public sealed class GuestControlServer : IAsyncDisposable
             RequestId: request.RequestId,
             Success: true,
             ResolvedGuestPath: destinationPath);
+    }
+
+    private GuestControlResponse HandlePrepareDirectoryCopy(GuestControlRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.DestinationPath))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "DestinationPath is required for PrepareDirectoryCopy.");
+        }
+
+        string rootPath = Path.GetFullPath(request.DestinationPath.Trim().Trim('"'));
+        if (IsGuestServiceRuntime)
+        {
+            _ = GuestProfileInitializer.EnsureUserProfileForPathBestEffort(rootPath, _logger);
+        }
+
+        EnsureParentDirectory(rootPath, request.GrantUserAccess);
+        if (request.GrantUserAccess)
+        {
+            TryGrantInteractiveUsersDirectoryAccess(rootPath);
+        }
+
+        if (request.RelativeDirectories is { Count: > 0 } relDirs)
+        {
+            for (int i = 0; i < relDirs.Count; i++)
+            {
+                string rawRel = relDirs[i];
+                if (string.IsNullOrWhiteSpace(rawRel))
+                {
+                    continue;
+                }
+
+                string trimmedRel = rawRel.Trim().TrimStart('\\', '/');
+                if (trimmedRel.Length == 0 || Path.IsPathRooted(trimmedRel))
+                {
+                    return new GuestControlResponse(
+                        request.RequestId,
+                        Success: false,
+                        ErrorMessage: $"Relative directory '{rawRel}' is invalid.");
+                }
+
+                string combined = Path.GetFullPath(Path.Combine(rootPath, trimmedRel));
+                if (!IsPathWithinDirectory(combined, rootPath))
+                {
+                    return new GuestControlResponse(
+                        request.RequestId,
+                        Success: false,
+                        ErrorMessage: $"Relative directory '{rawRel}' escapes destination root.");
+                }
+
+                Directory.CreateDirectory(combined);
+            }
+        }
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            ResolvedGuestPath: rootPath);
+    }
+
+    private static GuestControlResponse HandleGetVolumeFreeBytes(GuestControlRequest request)
+    {
+        string target = string.IsNullOrWhiteSpace(request.DestinationPath)
+            ? @"C:\"
+            : Path.GetFullPath(request.DestinationPath.Trim().Trim('"'));
+
+        string? root = Path.GetPathRoot(target);
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: $"Could not resolve drive root for '{target}'.");
+        }
+
+        var driveInfo = new DriveInfo(root);
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            ResolvedGuestPath: root,
+            FreeBytes: driveInfo.AvailableFreeSpace);
+    }
+
+    private async Task<GuestControlResponse> HandleCleanupPartialPathAsync(
+        GuestControlRequest request,
+        Dictionary<string, FileStream>? openReceiveStreams)
+    {
+        if (string.IsNullOrWhiteSpace(request.DestinationPath))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "DestinationPath is required for CleanupPartialPath.");
+        }
+
+        string rawTrimmed = request.DestinationPath.Trim().Trim('"');
+        if (rawTrimmed.StartsWith(@"\\", StringComparison.Ordinal)
+            || rawTrimmed.Length < 3
+            || !char.IsAsciiLetter(rawTrimmed[0])
+            || rawTrimmed[1] != ':'
+            || (rawTrimmed[2] != '\\' && rawTrimmed[2] != '/'))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: $"Path '{rawTrimmed}' is not a valid local path for partial copy cleanup.");
+        }
+
+        string targetPath = Path.GetFullPath(rawTrimmed).TrimEnd('\\');
+        if (!IsSafeCleanupTarget(targetPath))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: $"Path '{targetPath}' is not eligible for partial copy cleanup.");
+        }
+
+        if (openReceiveStreams is not null && openReceiveStreams.Count > 0)
+        {
+            List<string>? toClose = null;
+            foreach (string openPath in openReceiveStreams.Keys)
+            {
+                if (string.Equals(openPath, targetPath, StringComparison.OrdinalIgnoreCase)
+                    || IsPathWithinDirectory(openPath, targetPath))
+                {
+                    toClose ??= [];
+                    toClose.Add(openPath);
+                }
+            }
+
+            if (toClose is not null)
+            {
+                for (int i = 0; i < toClose.Count; i++)
+                {
+                    string key = toClose[i];
+                    if (openReceiveStreams.Remove(key, out FileStream? stream))
+                    {
+                        await stream.DisposeAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+        }
+
+        if (!Directory.Exists(targetPath) && !File.Exists(targetPath))
+        {
+            return new GuestControlResponse(
+                RequestId: request.RequestId,
+                Success: true,
+                ResolvedGuestPath: targetPath);
+        }
+
+        // Open with FILE_FLAG_OPEN_REPARSE_POINT and resolve canonical final path to defeat both
+        // leaf reparse points and ancestor NTFS junctions redirecting deletion outside guest drop roots.
+        if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+                targetPath,
+                out bool targetExists,
+                out bool isDirectoryTarget,
+                out bool isReparsePoint,
+                out string? canonicalTargetPath,
+                out int win32Err))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: $"Could not inspect '{targetPath}' for cleanup (Win32 error {win32Err}).");
+        }
+
+        if (!targetExists)
+        {
+            return new GuestControlResponse(
+                RequestId: request.RequestId,
+                Success: true,
+                ResolvedGuestPath: targetPath);
+        }
+
+        if (isReparsePoint)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: $"Refusing to delete reparse point '{targetPath}'.");
+        }
+
+        if (string.IsNullOrWhiteSpace(canonicalTargetPath) || !IsSafeCleanupTarget(canonicalTargetPath))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: $"Canonical path '{canonicalTargetPath}' is outside allowed partial copy cleanup roots.");
+        }
+
+        if (isDirectoryTarget)
+        {
+            Directory.Delete(canonicalTargetPath, recursive: true);
+        }
+        else
+        {
+            File.Delete(canonicalTargetPath);
+        }
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            ResolvedGuestPath: canonicalTargetPath);
+    }
+
+    private static bool IsSafeCleanupTarget(string normalizedPath)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedPath)
+            || normalizedPath.StartsWith(@"\\", StringComparison.Ordinal)
+            || normalizedPath.Length < 4
+            || !char.IsAsciiLetter(normalizedPath[0])
+            || normalizedPath[1] != ':'
+            || normalizedPath[2] != '\\'
+            || normalizedPath.IndexOf(':', 2) >= 0)
+        {
+            return false;
+        }
+
+        string trimmed = normalizedPath.TrimEnd('\\');
+
+        // Strict allowlist of Sandvisor guest drop & temporary roots (never deleting the roots themselves):
+        // 1. C:\Shared\<child...>
+        if (IsStrictDescendantOf(trimmed, SandvisorConstants.DefaultGuestSharesRoot))
+        {
+            return true;
+        }
+
+        // 2. %SystemRoot%\Temp\<child...>
+        string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (!string.IsNullOrEmpty(windowsDir)
+            && IsStrictDescendantOf(trimmed, Path.Combine(windowsDir, "Temp")))
+        {
+            return true;
+        }
+
+        // 3. Process temp directory (%TEMP%\<child...>)
+        string processTemp = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\');
+        if (!string.IsNullOrEmpty(processTemp) && IsStrictDescendantOf(trimmed, processTemp))
+        {
+            return true;
+        }
+
+        // 4. <SystemDrive>\Users\<user>\{Desktop,Downloads,SandvisorDrop}\<child...>
+        string? systemRoot = !string.IsNullOrEmpty(windowsDir) ? Path.GetPathRoot(windowsDir) : @"C:\";
+        if (!string.IsNullOrEmpty(systemRoot)
+            && trimmed.StartsWith(systemRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            string relative = trimmed[systemRoot.Length..];
+            string[] segments = relative.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length >= 4
+                && string.Equals(segments[0], "Users", StringComparison.OrdinalIgnoreCase)
+                && (string.Equals(segments[2], "Desktop", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(segments[2], "Downloads", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(segments[2], "SandvisorDrop", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsStrictDescendantOf(string candidateTrimmed, string allowedRoot)
+    {
+        if (string.IsNullOrWhiteSpace(allowedRoot))
+        {
+            return false;
+        }
+
+        string rootTrimmed = Path.GetFullPath(allowedRoot).TrimEnd('\\');
+        return candidateTrimmed.Length > rootTrimmed.Length + 1
+            && candidateTrimmed.StartsWith(rootTrimmed, StringComparison.OrdinalIgnoreCase)
+            && candidateTrimmed[rootTrimmed.Length] == '\\';
+    }
+
+    private static void TrySetLastWriteTimeUtcBestEffort(string filePath, long utcTicks)
+    {
+        try
+        {
+            File.SetLastWriteTimeUtc(filePath, new DateTime(utcTicks, DateTimeKind.Utc));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException)
+        {
+            // Best-effort timestamp alignment for copied-in baseline matching.
+        }
     }
 
     private static void EnsureParentDirectory(string parentDir, bool grantUserAccess)

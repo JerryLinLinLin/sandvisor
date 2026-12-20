@@ -9,6 +9,7 @@ using CommunityToolkit.Mvvm.Input;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
+using Sandvisor.App.Tray;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
@@ -37,6 +38,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private IReadOnlyList<string> _pendingHostInstallAdditionalPaths = [];
     private string? _pendingHostInstallTargetSandboxId;
     private LifecycleMode? _pendingHostInstallLifecycleOverride;
+    private FileDeliveryMode? _pendingHostInstallDeliveryOverride;
+    private string? _activeLaunchOperationId;
     private readonly object _activationBatchSync = new();
     private PendingActivationBatch? _pendingActivationBatch;
     private bool _homeDefaultsInitialized;
@@ -79,12 +82,22 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             new ClipboardOptionItem(ClipboardMode.Bidirectional),
         ];
 
+        HomeFileDeliveryOptions =
+        [
+            new HomeFileDeliveryOptionItem(FileDeliveryMode.Auto),
+            new HomeFileDeliveryOptionItem(FileDeliveryMode.Copy),
+            new HomeFileDeliveryOptionItem(FileDeliveryMode.MapReadOnly),
+            new HomeFileDeliveryOptionItem(FileDeliveryMode.MapReadWrite),
+        ];
+
         CurrentSection = NavigationSection.Home;
         IsSidebarExpanded = true;
         _isApplyingHomeSettingsFromState = true;
         try
         {
             TargetMode = HomeTargetMode.NewSandbox;
+            SelectedHomeFileDeliveryMode = FileDeliveryMode.Auto;
+            SelectedHomeFileDeliveryOption = HomeFileDeliveryOptions[0];
             SelectedLifecycleMode = LifecycleMode.Ephemeral;
             SelectedNetworkMode = NetworkIsolationMode.InternetOnly;
             SelectedHomeClipboardOption = HomeClipboardOptions[0];
@@ -159,6 +172,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             EnumerateHostPhysicalAdaptersSafeAsync,
             EnumerateHostVpnAdaptersSafeAsync);
 
+        LaunchOptions = new LaunchOptionsViewModel(
+            ExecuteLaunchOptionsResultAsync,
+            CloseLaunchOptionsDialog,
+            OpenCustomNetworkDialogAsync);
+
         Onboarding = new OnboardingViewModel(
             _backend,
             () => RefreshStateAsync(),
@@ -212,6 +230,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public NewSandboxWizardViewModel NewSandboxWizard { get; }
 
+    public LaunchOptionsViewModel LaunchOptions { get; }
+
     public OnboardingViewModel Onboarding { get; }
 
     [ObservableProperty]
@@ -241,13 +261,78 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     internal TimeSpan LaunchReadinessPollInterval { get; set; } = TimeSpan.FromMilliseconds(500);
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHomeLaunchingOverlayVisible))]
     [NotifyPropertyChangedFor(nameof(IsHomeIdle))]
     [NotifyPropertyChangedFor(nameof(ShowHomeOutdatedComposerOverlay))]
     [NotifyPropertyChangedFor(nameof(IsHomeComposerEnabled))]
     [NotifyPropertyChangedFor(nameof(HomeComposerOpacity))]
+    [NotifyPropertyChangedFor(nameof(CanCancelHomeLaunch))]
+    [NotifyPropertyChangedFor(nameof(CanCancelStatusPopoverTask))]
     public partial bool IsHomeLaunching { get; set; }
 
-    public bool IsHomeIdle => !IsHomeLaunching;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHomeLaunchingOverlayVisible))]
+    [NotifyPropertyChangedFor(nameof(IsHomeIdle))]
+    [NotifyPropertyChangedFor(nameof(ShowHomeOutdatedComposerOverlay))]
+    [NotifyPropertyChangedFor(nameof(IsHomeComposerEnabled))]
+    [NotifyPropertyChangedFor(nameof(HomeComposerOpacity))]
+    public partial bool IsHomeLaunchBackgrounded { get; set; }
+
+    public bool IsHomeLaunchingOverlayVisible => IsHomeLaunching && !IsHomeLaunchBackgrounded;
+
+    public bool IsHomeIdle => !IsHomeLaunchingOverlayVisible;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasStatusPopoverActiveTaskSubtitle))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveTaskSubtitle))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveTaskTooltip))]
+    [NotifyPropertyChangedFor(nameof(HasStatusPopoverActiveProgress))]
+    [NotifyPropertyChangedFor(nameof(IsStatusPopoverActiveProgressIndeterminate))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveProgressPercent))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveProgressText))]
+    public partial bool IsHomeCopyProgressActive { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HomeCopyProgressPercentText))]
+    [NotifyPropertyChangedFor(nameof(IsStatusPopoverActiveProgressIndeterminate))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveProgressText))]
+    public partial bool IsHomeCopyIndeterminate { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HomeCopyProgressPercentText))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveProgressPercent))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveProgressText))]
+    public partial double HomeCopyProgressPercent { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasStatusPopoverActiveTaskSubtitle))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveTaskSubtitle))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveTaskTooltip))]
+    public partial string HomeCopyProgressSummaryText { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasStatusPopoverActiveTaskSubtitle))]
+    [NotifyPropertyChangedFor(nameof(StatusPopoverActiveTaskSubtitle))]
+    public partial string HomeCopyProgressCompactSummaryText { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HomeCancelButtonText))]
+    public partial bool IsCancellingHomeLaunch { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanCancelHomeLaunch))]
+    [NotifyPropertyChangedFor(nameof(CanCancelStatusPopoverTask))]
+    public partial bool HasCancellableLaunchOperation { get; set; }
+
+    public bool CanCancelHomeLaunch => IsHomeLaunching && HasCancellableLaunchOperation;
+
+    public string HomeCopyProgressPercentText => IsHomeCopyIndeterminate
+        ? string.Empty
+        : $"{(int)Math.Round(HomeCopyProgressPercent)}%";
+
+    public string HomeCancelButtonText => IsCancellingHomeLaunch
+        ? Loc.Instance.HomeLaunchCancelling
+        : Loc.Instance.CommonCancel;
 
     public bool HasHomeSandboxes => HomeSandboxes.Count > 0;
 
@@ -347,6 +432,28 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool IsTargetNew => TargetMode == HomeTargetMode.NewSandbox;
 
     public bool IsTargetExisting => TargetMode == HomeTargetMode.ExistingSandbox;
+
+    public IReadOnlyList<HomeFileDeliveryOptionItem> HomeFileDeliveryOptions { get; }
+
+    private bool _syncingHomeFileDeliveryOption;
+
+    [ObservableProperty]
+    public partial HomeFileDeliveryOptionItem? SelectedHomeFileDeliveryOption { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHomeDeliveryAuto))]
+    [NotifyPropertyChangedFor(nameof(IsHomeDeliveryCopy))]
+    [NotifyPropertyChangedFor(nameof(IsHomeDeliveryMapRo))]
+    [NotifyPropertyChangedFor(nameof(IsHomeDeliveryMapRw))]
+    public partial FileDeliveryMode SelectedHomeFileDeliveryMode { get; set; }
+
+    public bool IsHomeDeliveryAuto => SelectedHomeFileDeliveryMode == FileDeliveryMode.Auto;
+
+    public bool IsHomeDeliveryCopy => SelectedHomeFileDeliveryMode == FileDeliveryMode.Copy;
+
+    public bool IsHomeDeliveryMapRo => SelectedHomeFileDeliveryMode == FileDeliveryMode.MapReadOnly;
+
+    public bool IsHomeDeliveryMapRw => SelectedHomeFileDeliveryMode == FileDeliveryMode.MapReadWrite;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HomeDropHeading))]
@@ -471,6 +578,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     public partial bool IsWizardOpen { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsLaunchOptionsOpen { get; set; }
 
     [ObservableProperty]
     public partial bool IsCustomNetworkDialogOpen { get; set; }
@@ -608,9 +718,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public bool ShowHomeOutdatedComposerOverlay => IsHomeIdle && IsHomeComposerLocked;
 
-    public bool IsHomeComposerEnabled => !ShowHomeOutdatedComposerOverlay;
+    public bool IsHomeComposerEnabled => !ShowHomeOutdatedComposerOverlay && !IsHomeLaunching;
 
-    public double HomeComposerOpacity => ShowHomeOutdatedComposerOverlay ? 0.38 : 1.0;
+    public double HomeComposerOpacity => ShowHomeOutdatedComposerOverlay
+        ? 0.38
+        : (IsHomeLaunching ? 0.52 : 1.0);
 
     public bool ShowHomeOverlayOutdatedIcon =>
         HasAllBaseImagesOutdated || (HasAllTemplatesOutdated && !Library.IsTemplateBuilding);
@@ -839,17 +951,44 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         ? title
         : string.Empty;
 
-    public bool HasStatusPopoverActiveProgress => !IsHomeLaunching && (Library.IsBuilding || Library.IsTemplateBuilding);
+    public bool HasStatusPopoverActiveTaskSubtitle =>
+        IsHomeLaunching
+        && IsHomeCopyProgressActive
+        && (!string.IsNullOrWhiteSpace(HomeCopyProgressCompactSummaryText)
+            || !string.IsNullOrWhiteSpace(HomeCopyProgressSummaryText));
+
+    public string StatusPopoverActiveTaskSubtitle =>
+        HasStatusPopoverActiveTaskSubtitle
+            ? (!string.IsNullOrWhiteSpace(HomeCopyProgressCompactSummaryText)
+                ? HomeCopyProgressCompactSummaryText
+                : HomeCopyProgressSummaryText)
+            : string.Empty;
+
+    public string? StatusPopoverActiveTaskTooltip =>
+        HasStatusPopoverActiveTaskSubtitle && !string.IsNullOrWhiteSpace(HomeCopyProgressSummaryText)
+            ? HomeCopyProgressSummaryText
+            : null;
+
+    public bool HasStatusPopoverActiveProgress =>
+        (IsHomeLaunching && IsHomeCopyProgressActive)
+        || (!IsHomeLaunching && (Library.IsBuilding || Library.IsTemplateBuilding));
+
+    public bool IsStatusPopoverActiveProgressIndeterminate =>
+        IsHomeLaunching && IsHomeCopyProgressActive && IsHomeCopyIndeterminate;
 
     public double StatusPopoverActiveProgressPercent => IsHomeLaunching
-        ? 0
+        ? (IsHomeCopyProgressActive ? HomeCopyProgressPercent : 0)
         : Library.IsBuilding
             ? Library.BuildProgressPercent
             : Library.IsTemplateBuilding
                 ? Library.TemplateBuildProgressPercent
                 : 0;
 
-    public string StatusPopoverActiveProgressText => $"{(int)StatusPopoverActiveProgressPercent}%";
+    public string StatusPopoverActiveProgressText => IsStatusPopoverActiveProgressIndeterminate
+        ? string.Empty
+        : $"{(int)Math.Round(StatusPopoverActiveProgressPercent)}%";
+
+    public bool CanCancelStatusPopoverTask => IsHomeLaunching && HasCancellableLaunchOperation;
 
     public bool HasStatusPopoverWarningCard => !HasStatusPopoverActiveTask && (IsStandbyDotWarn || !IsServiceConnected);
 
@@ -1022,6 +1161,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         if (TryResolveActiveOperation(out _, out _, out NavigationSection target))
         {
+            if (target == NavigationSection.Home && IsHomeLaunching)
+            {
+                IsHomeLaunchBackgrounded = false;
+            }
+
             CurrentSection = target;
             return;
         }
@@ -1110,6 +1254,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     }
 
     partial void OnIsWizardOpenChanged(bool value)
+    {
+        if (value)
+        {
+            IsStatusPopoverOpen = false;
+        }
+    }
+
+    partial void OnIsLaunchOptionsOpenChanged(bool value)
     {
         if (value)
         {
@@ -1365,13 +1517,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         string? targetSandboxId = null,
         CancellationToken cancellationToken = default)
     {
-        await HandleDroppedPathsCoreAsync(paths, targetSandboxId, lifecycleOverride: null, cancellationToken);
+        await HandleDroppedPathsCoreAsync(
+            paths,
+            targetSandboxId,
+            lifecycleOverride: null,
+            deliveryModeOverride: null,
+            cancellationToken);
     }
 
     private async Task HandleDroppedPathsCoreAsync(
         IReadOnlyList<string> paths,
         string? targetSandboxId,
         LifecycleMode? lifecycleOverride,
+        FileDeliveryMode? deliveryModeOverride,
         CancellationToken cancellationToken)
     {
         if (paths is null || paths.Count == 0)
@@ -1379,6 +1537,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
+        bool isDirectRowDrop = !string.IsNullOrWhiteSpace(targetSandboxId);
         string? effectiveTargetId = targetSandboxId;
         if (string.IsNullOrWhiteSpace(effectiveTargetId)
             && !lifecycleOverride.HasValue
@@ -1392,6 +1551,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             effectiveTargetId = SelectedExistingSandbox.Id;
         }
+
+        // Direct row drops ALWAYS use safe Auto (never silently inheriting Home's Read-Write toggle).
+        FileDeliveryMode effectiveDelivery = deliveryModeOverride
+            ?? (isDirectRowDrop ? FileDeliveryMode.Auto : SelectedHomeFileDeliveryMode);
 
         List<string> normalizedPaths = new(paths.Count);
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
@@ -1444,9 +1607,22 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
+        // Ironclad UI rule: Read-Write selected on Home ALWAYS opens LaunchOptionsDialog for explicit confirmation
+        // and immediately resets Home's selector back to Auto so RW is strictly one-shot.
+        if (!deliveryModeOverride.HasValue && effectiveDelivery == FileDeliveryMode.MapReadWrite)
+        {
+            SelectedHomeFileDeliveryMode = FileDeliveryMode.Auto;
+            OpenLaunchOptionsDialog(
+                normalizedPaths,
+                lifecycleOverride: lifecycleOverride,
+                deliveryOverride: FileDeliveryMode.MapReadWrite,
+                initialExistingSandboxId: effectiveTargetId);
+            return;
+        }
+
         AppDiagnostics.Debug(
             "DropIntake",
-            $"Accepted {normalizedPaths.Count} path(s) targetSandbox='{effectiveTargetId ?? "<new>"}' lifecycleOverride={lifecycleOverride?.ToString() ?? "<none>"} hostInstallWarning={hostInstallWarning is not null}.");
+            $"Accepted {normalizedPaths.Count} path(s) targetSandbox='{effectiveTargetId ?? "<new>"}' lifecycleOverride={lifecycleOverride?.ToString() ?? "<none>"} delivery={effectiveDelivery} hostInstallWarning={hostInstallWarning is not null}.");
 
         // Enforce F-05 host-installed warning for ALL entry points (Home drop well, Paste, Browse, Explorer context menu, AND existing sandbox rows).
         if (hostInstallWarning is not null)
@@ -1458,6 +1634,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 : [];
             _pendingHostInstallTargetSandboxId = effectiveTargetId;
             _pendingHostInstallLifecycleOverride = lifecycleOverride;
+            _pendingHostInstallDeliveryOverride = effectiveDelivery;
 
             ShowDialog(new ModalDialogViewModel(
                 kind: ModalDialogKind.HostInstalledWarning,
@@ -1483,7 +1660,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             effectiveTargetId,
             forceHostInstalledRun: false,
             cancellationToken,
-            lifecycleOverride);
+            lifecycleOverride: lifecycleOverride,
+            deliveryMode: effectiveDelivery);
     }
 
     public async Task PastePathFromClipboardAsync(
@@ -1541,11 +1719,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        NotifyStartupActivationArgs(args);
-
-        for (int i = 0; i < args.Count; i++)
+        if (!TrayDaemonHost.TryExpandPathsFileArguments(args, out IReadOnlyList<string> expandedArgs, out string? pathsError))
         {
-            if (string.Equals(args[i], "--open-updates", StringComparison.OrdinalIgnoreCase))
+            ShowErrorDialog(pathsError ?? Loc.Instance.CommonError);
+            return;
+        }
+
+        NotifyStartupActivationArgs(expandedArgs);
+
+        for (int i = 0; i < expandedArgs.Count; i++)
+        {
+            if (string.Equals(expandedArgs[i], "--open-updates", StringComparison.OrdinalIgnoreCase))
             {
                 await SyncInitialUpdateStatusAsync(cancellationToken);
                 if (HasStatusPopoverUpdateCard)
@@ -1565,33 +1749,42 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            if (string.Equals(args[i], "--apply-update", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(expandedArgs[i], "--apply-update", StringComparison.OrdinalIgnoreCase))
             {
                 await SyncInitialUpdateStatusAsync(cancellationToken);
                 await RequestRestartToUpdateAsync();
                 return;
             }
 
-            if (string.Equals(args[i], "--choose", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(expandedArgs[i], "--choose", StringComparison.OrdinalIgnoreCase))
             {
-                List<string> rawPaths = CollectFollowingPaths(args, ref i);
+                List<string> rawPaths = CollectChooseArguments(
+                    expandedArgs,
+                    ref i,
+                    out LifecycleMode? chooseLifecycle,
+                    out FileDeliveryMode? chooseDelivery);
                 if (rawPaths.Count > 0)
                 {
-                    await EnqueueBatchedActivationAsync(ActivationBatchKind.Choose, rawPaths, cancellationToken);
+                    await EnqueueBatchedActivationAsync(
+                        ActivationBatchKind.Choose,
+                        rawPaths,
+                        cancellationToken,
+                        chooseLifecycle,
+                        chooseDelivery);
                     return;
                 }
             }
 
-            if (string.Equals(args[i], "--attach", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
+            if (string.Equals(expandedArgs[i], "--attach", StringComparison.OrdinalIgnoreCase) && i + 1 < expandedArgs.Count)
             {
-                string sandboxId = args[++i];
+                string sandboxId = expandedArgs[++i];
                 await AttachToRunningSandboxAsync(sandboxId, cancellationToken);
                 return;
             }
 
-            if (string.Equals(args[i], "--maintenance-closed", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
+            if (string.Equals(expandedArgs[i], "--maintenance-closed", StringComparison.OrdinalIgnoreCase) && i + 1 < expandedArgs.Count)
             {
-                string maintenanceSandboxId = args[++i];
+                string maintenanceSandboxId = expandedArgs[++i];
                 await HandleRailDisconnectedAsync(
                     maintenanceSandboxId,
                     disconnectReason: 1,
@@ -1600,9 +1793,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            if (string.Equals(args[i], "--run-ephemeral", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(expandedArgs[i], "--run-ephemeral", StringComparison.OrdinalIgnoreCase))
             {
-                List<string> rawPaths = CollectFollowingPaths(args, ref i);
+                List<string> rawPaths = CollectFollowingPaths(expandedArgs, ref i);
                 if (rawPaths.Count > 0)
                 {
                     await EnqueueBatchedActivationAsync(ActivationBatchKind.RunEphemeral, rawPaths, cancellationToken);
@@ -1610,12 +1803,32 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 }
             }
 
-            if (string.Equals(args[i], "--run-persistent", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(expandedArgs[i], "--run-persistent", StringComparison.OrdinalIgnoreCase))
             {
-                List<string> rawPaths = CollectFollowingPaths(args, ref i);
+                List<string> rawPaths = CollectFollowingPaths(expandedArgs, ref i);
                 if (rawPaths.Count > 0)
                 {
                     await EnqueueBatchedActivationAsync(ActivationBatchKind.RunPersistent, rawPaths, cancellationToken);
+                    return;
+                }
+            }
+
+            if (string.Equals(expandedArgs[i], "--map-ro", StringComparison.OrdinalIgnoreCase))
+            {
+                List<string> rawPaths = CollectFollowingPaths(expandedArgs, ref i);
+                if (rawPaths.Count > 0)
+                {
+                    await EnqueueBatchedActivationAsync(ActivationBatchKind.RunMapReadOnly, rawPaths, cancellationToken);
+                    return;
+                }
+            }
+
+            if (string.Equals(expandedArgs[i], "--copy-ephemeral", StringComparison.OrdinalIgnoreCase))
+            {
+                List<string> rawPaths = CollectFollowingPaths(expandedArgs, ref i);
+                if (rawPaths.Count > 0)
+                {
+                    await EnqueueBatchedActivationAsync(ActivationBatchKind.RunCopyEphemeral, rawPaths, cancellationToken);
                     return;
                 }
             }
@@ -1902,6 +2115,111 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    partial void OnSelectedHomeFileDeliveryOptionChanged(HomeFileDeliveryOptionItem? value)
+    {
+        if (_syncingHomeFileDeliveryOption || value is null)
+        {
+            return;
+        }
+
+        if (SelectedHomeFileDeliveryMode != value.Mode)
+        {
+            SelectedHomeFileDeliveryMode = value.Mode;
+        }
+    }
+
+    partial void OnSelectedHomeFileDeliveryModeChanged(FileDeliveryMode value)
+    {
+        if (!_syncingHomeFileDeliveryOption && HomeFileDeliveryOptions is not null)
+        {
+            _syncingHomeFileDeliveryOption = true;
+            try
+            {
+                for (int i = 0; i < HomeFileDeliveryOptions.Count; i++)
+                {
+                    if (HomeFileDeliveryOptions[i].Mode == value)
+                    {
+                        SelectedHomeFileDeliveryOption = HomeFileDeliveryOptions[i];
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                _syncingHomeFileDeliveryOption = false;
+            }
+        }
+
+        // MapReadWrite is strictly one-shot and never persisted into state.json.
+        if (!_isApplyingHomeSettingsFromState && value != FileDeliveryMode.MapReadWrite)
+        {
+            PersistHomePreferencesFromUserEdit();
+        }
+    }
+
+    [RelayCommand]
+    private void SetHomeDeliveryAuto() => SelectedHomeFileDeliveryMode = FileDeliveryMode.Auto;
+
+    [RelayCommand]
+    private void SetHomeDeliveryCopy() => SelectedHomeFileDeliveryMode = FileDeliveryMode.Copy;
+
+    [RelayCommand]
+    private void SetHomeDeliveryMapRo() => SelectedHomeFileDeliveryMode = FileDeliveryMode.MapReadOnly;
+
+    [RelayCommand]
+    private void SetHomeDeliveryMapRw() => SelectedHomeFileDeliveryMode = FileDeliveryMode.MapReadWrite;
+
+    [RelayCommand]
+    private void ContinueLaunchInBackground()
+    {
+        if (!IsHomeLaunching)
+        {
+            return;
+        }
+
+        IsHomeLaunchBackgrounded = true;
+        NotifySidebarStatusChanged();
+    }
+
+    [RelayCommand]
+    private async Task CancelHomeLaunchAsync()
+    {
+        string? opId = _activeLaunchOperationId;
+        if (string.IsNullOrWhiteSpace(opId) || IsCancellingHomeLaunch)
+        {
+            return;
+        }
+
+        IsCancellingHomeLaunch = true;
+        await CancelLaunchOperationByIdAsync(opId);
+    }
+
+    [RelayCommand]
+    private Task CancelStatusPopoverTaskAsync() => CancelHomeLaunchAsync();
+
+    public async Task CancelLaunchOperationByIdAsync(string operationId)
+    {
+        if (string.IsNullOrWhiteSpace(operationId))
+        {
+            return;
+        }
+
+        try
+        {
+            if (string.Equals(_activeLaunchOperationId, operationId, StringComparison.OrdinalIgnoreCase))
+            {
+                RunOnUiThread(() => IsCancellingHomeLaunch = true);
+            }
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            _ = await _backend.CancelLaunchOperationAsync(operationId, cts.Token);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Launch", $"CancelLaunchOperation failed for '{operationId}': {ex.Message}", ex);
+        }
+    }
+
     [RelayCommand]
     private void SetTargetNew()
     {
@@ -2076,6 +2394,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         IReadOnlyList<string> additionalPaths = _pendingHostInstallAdditionalPaths;
         string? targetSandboxId = _pendingHostInstallTargetSandboxId;
         LifecycleMode? lifecycleOverride = _pendingHostInstallLifecycleOverride;
+        FileDeliveryMode? deliveryOverride = _pendingHostInstallDeliveryOverride;
         ClearPendingHostInstallWarning();
         CloseDialog();
 
@@ -2095,7 +2414,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             targetSandboxId,
             forceHostInstalledRun: true,
             CancellationToken.None,
-            lifecycleOverride);
+            lifecycleOverride: lifecycleOverride,
+            deliveryMode: deliveryOverride ?? FileDeliveryMode.Auto);
     }
 
     [RelayCommand]
@@ -2276,7 +2596,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         string? targetSandboxId,
         bool forceHostInstalledRun,
         CancellationToken cancellationToken,
-        LifecycleMode? lifecycleOverride = null)
+        LifecycleMode? lifecycleOverride = null,
+        FileDeliveryMode deliveryMode = FileDeliveryMode.Auto,
+        IReadOnlyList<TargetDeliveryEntry>? targetDeliveries = null,
+        bool allowRestartForPlan9 = false,
+        bool discardSavedStateForPlan9 = false,
+        string? templateIdOverride = null,
+        NetworkIsolationMode? networkModeOverride = null,
+        NetworkProfileConfig? customNetworkOverride = null)
     {
         if (normalizedPaths.Count == 0)
         {
@@ -2286,23 +2613,53 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         bool hasTargetSandbox = !string.IsNullOrWhiteSpace(targetSandboxId);
         bool hasFilesToCopy = false;
         bool hasDirectoriesToShare = false;
-        for (int i = 0; i < normalizedPaths.Count; i++)
+
+        if (targetDeliveries is { Count: > 0 })
         {
-            if (Directory.Exists(normalizedPaths[i]))
+            for (int i = 0; i < targetDeliveries.Count; i++)
             {
-                hasDirectoriesToShare = true;
+                bool isDir = Directory.Exists(targetDeliveries[i].HostPath);
+                FileDeliveryMode itemMode = targetDeliveries[i].DeliveryMode == FileDeliveryMode.Auto
+                    ? (isDir ? FileDeliveryMode.MapReadOnly : FileDeliveryMode.Copy)
+                    : targetDeliveries[i].DeliveryMode;
+                if (itemMode == FileDeliveryMode.Copy)
+                {
+                    hasFilesToCopy = true;
+                }
+                else
+                {
+                    hasDirectoriesToShare = true;
+                }
             }
-            else
+        }
+        else
+        {
+            for (int i = 0; i < normalizedPaths.Count; i++)
             {
-                hasFilesToCopy = true;
+                bool isDir = Directory.Exists(normalizedPaths[i]);
+                FileDeliveryMode itemMode = deliveryMode == FileDeliveryMode.Auto
+                    ? (isDir ? FileDeliveryMode.MapReadOnly : FileDeliveryMode.Copy)
+                    : deliveryMode;
+                if (itemMode == FileDeliveryMode.Copy)
+                {
+                    hasFilesToCopy = true;
+                }
+                else
+                {
+                    hasDirectoriesToShare = true;
+                }
             }
         }
 
+        NetworkIsolationMode effectiveNewNetworkMode = networkModeOverride ?? SelectedNetworkMode;
         bool isTargetAlreadyRunning = hasTargetSandbox && IsSandboxCurrentlyRunning(targetSandboxId!);
         bool isVpnNetwork = !isTargetAlreadyRunning
             && (hasTargetSandbox
                 ? ResolveNetworkModeForSandbox(targetSandboxId!) == NetworkIsolationMode.VpnTunnel
-                : SelectedNetworkMode == NetworkIsolationMode.VpnTunnel);
+                : effectiveNewNetworkMode == NetworkIsolationMode.VpnTunnel);
+
+        string operationId = Guid.NewGuid().ToString("N");
+        _activeLaunchOperationId = operationId;
 
         EnterBusy();
         if (hasTargetSandbox)
@@ -2310,7 +2667,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             Sandboxes.SetSandboxBusy(targetSandboxId!, SandboxBusyAction.Starting);
         }
 
-        BeginHomeLaunchProgress(hasFilesToCopy, isTargetAlreadyRunning);
+        BeginHomeLaunchProgress(hasFilesToCopy, isTargetAlreadyRunning, isCancellable: hasFilesToCopy);
         string targetDisplayLabel = FormatLaunchTargetDisplayLabel(normalizedPaths);
         string launchToastTag = $"launch-{Interlocked.Increment(ref _launchNotificationCounter)}";
         using var launchProgressToast = new NativeLaunchProgressSession(
@@ -2320,7 +2677,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             targetDisplayLabel,
             hasFilesToCopy,
             isVpnNetwork,
-            isTargetAlreadyRunning);
+            isTargetAlreadyRunning,
+            cancelOperationId: hasFilesToCopy ? operationId : null);
 
         try
         {
@@ -2329,8 +2687,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     ? ResolveLifecycleForSandbox(targetSandboxId!)
                     : SelectedLifecycleMode);
 
-            NetworkProfileConfig? customNet = !hasTargetSandbox && IsNetworkCustom
-                ? (_customHomeNetworkConfig ?? new NetworkProfileConfig(SelectedNetworkMode))
+            bool effectiveIsCustomNet = effectiveNewNetworkMode is NetworkIsolationMode.StandardNat
+                or NetworkIsolationMode.Transparent
+                or NetworkIsolationMode.VpnTunnel;
+            NetworkProfileConfig? customNet = !hasTargetSandbox && effectiveIsCustomNet
+                ? (customNetworkOverride ?? _customHomeNetworkConfig ?? new NetworkProfileConfig(effectiveNewNetworkMode))
                 : null;
 
             IReadOnlyList<string>? additionalTargetPaths = normalizedPaths.Count > 1
@@ -2352,27 +2713,32 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 Arguments: null,
                 LifecycleMode: lifecycle,
                 SandboxId: hasTargetSandbox ? targetSandboxId : null,
-                TemplateId: hasTargetSandbox ? null : SelectedTemplateId,
-                NetworkOverride: hasTargetSandbox ? null : SelectedNetworkMode,
+                TemplateId: hasTargetSandbox ? null : (templateIdOverride ?? SelectedTemplateId),
+                NetworkOverride: hasTargetSandbox ? null : effectiveNewNetworkMode,
                 ForceHostInstalledRun: forceHostInstalledRun,
                 CustomNetworkProfile: customNet,
                 AdditionalTargetPaths: additionalTargetPaths,
                 ClipboardOverride: clipboardOverride,
                 BehaviorMonitoringOverride: behaviorMonitoringOverride,
-                GpuModeOverride: gpuModeOverride);
+                GpuModeOverride: gpuModeOverride,
+                DeliveryMode: deliveryMode,
+                TargetEntries: targetDeliveries,
+                RestartForPlan9IfNeeded: allowRestartForPlan9 || discardSavedStateForPlan9,
+                OperationId: operationId);
 
             AppDiagnostics.Debug(
                 "Launch",
-                $"Launching {normalizedPaths.Count} path(s) target='{hasTargetSandbox}' sandboxId='{targetSandboxId ?? "<new>"}' lifecycle={lifecycle}.");
+                $"Launching {normalizedPaths.Count} path(s) target='{hasTargetSandbox}' sandboxId='{targetSandboxId ?? "<new>"}' lifecycle={lifecycle} delivery={deliveryMode}.");
 
             launchProgressToast.Start();
 
             DateTimeOffset launchStartedUtc = DateTimeOffset.UtcNow;
             IpcResponse response;
-            if ((hasFilesToCopy || isVpnNetwork) && !isTargetAlreadyRunning)
+            // Poll launch phase AND live copy progress even when targeting an already-running sandbox!
+            if (hasFilesToCopy || isVpnNetwork)
             {
                 using var phaseCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                Task phaseMonitorTask = MonitorLaunchPhaseAsync(launchProgressToast, phaseCts.Token);
+                Task phaseMonitorTask = MonitorLaunchPhaseAsync(operationId, launchProgressToast, phaseCts.Token);
                 try
                 {
                     response = await _backend.SendAsync(
@@ -2400,6 +2766,45 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             if (!response.Success || response.LaunchedSandbox is null)
             {
+                if (string.Equals(response.ErrorCode, IpcErrorCodes.OperationCanceled, StringComparison.OrdinalIgnoreCase))
+                {
+                    launchProgressToast.Cancel();
+                    ShowToast(Loc.Instance.NotifyStartingTitle, Loc.Instance.HomeCopyCancelledToast);
+                    return;
+                }
+
+                if (string.Equals(response.ErrorCode, IpcErrorCodes.Plan9RestartRequired, StringComparison.OrdinalIgnoreCase)
+                    && hasTargetSandbox)
+                {
+                    launchProgressToast.Cancel();
+                    ShowPlan9RestartChoiceDialog(
+                        response.ErrorMessage ?? Loc.Instance.LaunchOptionsPlan9RestartNotice,
+                        normalizedPaths,
+                        targetSandboxId!,
+                        forceHostInstalledRun,
+                        lifecycleOverride,
+                        deliveryMode,
+                        targetDeliveries,
+                        isSavedStateConflict: false);
+                    return;
+                }
+
+                if (string.Equals(response.ErrorCode, IpcErrorCodes.SavedStateBlocksPlan9, StringComparison.OrdinalIgnoreCase)
+                    && hasTargetSandbox)
+                {
+                    launchProgressToast.Cancel();
+                    ShowPlan9RestartChoiceDialog(
+                        response.ErrorMessage ?? Loc.Instance.LaunchOptionsSavedStateMapNotice,
+                        normalizedPaths,
+                        targetSandboxId!,
+                        forceHostInstalledRun,
+                        lifecycleOverride,
+                        deliveryMode,
+                        targetDeliveries,
+                        isSavedStateConflict: true);
+                    return;
+                }
+
                 string errorMessage = response.ErrorMessage ?? Loc.Instance.CommonError;
                 AppDiagnostics.Warning("Launch", $"LaunchSandbox failed for '{normalizedPaths[0]}': {response.ErrorMessage}");
                 if (_nativeNotifications is { IsMainWindowFocused: false })
@@ -2481,6 +2886,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
         finally
         {
+            if (string.Equals(_activeLaunchOperationId, operationId, StringComparison.Ordinal))
+            {
+                _activeLaunchOperationId = null;
+            }
+
             EndHomeLaunchProgress();
             if (hasTargetSandbox)
             {
@@ -2489,6 +2899,49 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             ExitBusy();
         }
+    }
+
+    private void ShowPlan9RestartChoiceDialog(
+        string message,
+        List<string> normalizedPaths,
+        string targetSandboxId,
+        bool forceHostInstalledRun,
+        LifecycleMode? lifecycleOverride,
+        FileDeliveryMode deliveryMode,
+        IReadOnlyList<TargetDeliveryEntry>? targetDeliveries,
+        bool isSavedStateConflict)
+    {
+        ShowDialog(new ModalDialogViewModel(
+            kind: ModalDialogKind.Confirm,
+            title: isSavedStateConflict
+                ? Loc.Instance.HomeSavedStatePlan9Title
+                : Loc.Instance.HomePlan9RestartTitle,
+            message: message,
+            primaryLabel: isSavedStateConflict
+                ? Loc.Instance.HomeSavedStatePlan9StartFreshAction
+                : Loc.Instance.HomePlan9RestartAction,
+            close: CloseDialog,
+            isPrimaryDanger: true,
+            secondaryLabel: Loc.Instance.HomePlan9SwitchToCopyAction,
+            cancelLabel: Loc.Instance.CommonCancel,
+            onPrimaryAsync: () => LaunchPathsCoreAsync(
+                normalizedPaths,
+                targetSandboxId,
+                forceHostInstalledRun,
+                CancellationToken.None,
+                lifecycleOverride: lifecycleOverride,
+                deliveryMode: deliveryMode,
+                targetDeliveries: targetDeliveries,
+                allowRestartForPlan9: !isSavedStateConflict,
+                discardSavedStateForPlan9: isSavedStateConflict),
+            onSecondaryAsync: () => LaunchPathsCoreAsync(
+                normalizedPaths,
+                targetSandboxId,
+                forceHostInstalledRun,
+                CancellationToken.None,
+                lifecycleOverride: lifecycleOverride,
+                deliveryMode: FileDeliveryMode.Copy,
+                targetDeliveries: null)));
     }
 
     private void EnterBusy()
@@ -2508,7 +2961,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void BeginHomeLaunchProgress(bool hasFilesToCopy = false, bool isTargetAlreadyRunning = false)
+    private void BeginHomeLaunchProgress(
+        bool hasFilesToCopy = false,
+        bool isTargetAlreadyRunning = false,
+        bool isCancellable = false)
     {
         RunOnUiThread(() =>
         {
@@ -2523,6 +2979,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 HomeLaunchSteps.Add(new HomeLaunchStepItem("Home.LaunchStepPreparing", isCompleted: false));
             }
 
+            IsHomeLaunchBackgrounded = false;
+            IsHomeCopyProgressActive = false;
+            IsHomeCopyIndeterminate = false;
+            HomeCopyProgressPercent = 0;
+            HomeCopyProgressSummaryText = string.Empty;
+            HomeCopyProgressCompactSummaryText = string.Empty;
+            IsCancellingHomeLaunch = false;
+            HasCancellableLaunchOperation = isCancellable;
             IsHomeLaunching = true;
             NotifySidebarStatusChanged();
         });
@@ -2635,19 +3099,81 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     }
 
     private async Task MonitorLaunchPhaseAsync(
+        string operationId,
         NativeLaunchProgressSession launchProgressToast,
         CancellationToken cancellationToken)
     {
+        long lastSampleTimestamp = Stopwatch.GetTimestamp();
+        long lastSampleBytes = 0;
+        double? lastSpeedBps = null;
+
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                await Task.Delay(150, cancellationToken);
+                await Task.Delay(250, cancellationToken);
                 IpcResponse status = await _backend.SendAsync(
                     new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
                     cancellationToken);
 
-                if (!status.Success || string.IsNullOrWhiteSpace(status.ActiveLaunchPhase))
+                if (!status.Success)
+                {
+                    continue;
+                }
+
+                CopyProgressInfo? matchedCopy = null;
+                if (status.ActiveCopyOperations is { Count: > 0 } ops)
+                {
+                    for (int i = 0; i < ops.Count; i++)
+                    {
+                        if (string.Equals(ops[i].OperationId, operationId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matchedCopy = ops[i];
+                            break;
+                        }
+                    }
+                }
+
+                if (matchedCopy is not null)
+                {
+                    AdvanceHomeLaunchToCopying();
+                    long now = Stopwatch.GetTimestamp();
+                    double elapsedSeconds = Stopwatch.GetElapsedTime(lastSampleTimestamp, now).TotalSeconds;
+                    if (elapsedSeconds >= 0.4 && matchedCopy.BytesCopied > lastSampleBytes)
+                    {
+                        lastSpeedBps = (matchedCopy.BytesCopied - lastSampleBytes) / elapsedSeconds;
+                        lastSampleTimestamp = now;
+                        lastSampleBytes = matchedCopy.BytesCopied;
+                    }
+                    else if (elapsedSeconds >= 2.0 && matchedCopy.BytesCopied <= lastSampleBytes)
+                    {
+                        lastSpeedBps = null;
+                    }
+
+                    bool indeterminate = CopyProgressFormatter.IsIndeterminate(matchedCopy);
+                    double percent = CopyProgressFormatter.ComputePercent(matchedCopy);
+                    string summary = CopyProgressFormatter.FormatStatusSummary(matchedCopy, lastSpeedBps);
+                    string compactSummary = CopyProgressFormatter.FormatCompactSummary(matchedCopy);
+
+                    RunOnUiThread(() =>
+                    {
+                        if (!IsHomeLaunching)
+                        {
+                            return;
+                        }
+
+                        IsHomeCopyProgressActive = true;
+                        IsHomeCopyIndeterminate = indeterminate;
+                        HomeCopyProgressPercent = percent;
+                        HomeCopyProgressSummaryText = summary;
+                        HomeCopyProgressCompactSummaryText = compactSummary;
+                    });
+
+                    launchProgressToast.UpdateCopyProgress(percent, summary, indeterminate);
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(status.ActiveLaunchPhase))
                 {
                     continue;
                 }
@@ -2689,6 +3215,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         RunOnUiThread(() =>
         {
             IsHomeLaunching = false;
+            IsHomeLaunchBackgrounded = false;
+            IsHomeCopyProgressActive = false;
+            IsHomeCopyIndeterminate = false;
+            HomeCopyProgressPercent = 0;
+            HomeCopyProgressSummaryText = string.Empty;
+            HomeCopyProgressCompactSummaryText = string.Empty;
+            IsCancellingHomeLaunch = false;
+            HasCancellableLaunchOperation = false;
             HomeLaunchSteps.Clear();
             NotifySidebarStatusChanged();
         });
@@ -3038,7 +3572,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         return readyTcs.Task.IsCompleted ? await readyTcs.Task : true;
     }
 
-    private void PrepareChooseTargetDialog(List<string> rawPaths)
+    private void PrepareChooseTargetDialog(
+        List<string> rawPaths,
+        LifecycleMode? lifecycleOverride = null,
+        FileDeliveryMode? deliveryOverride = null)
     {
         if (rawPaths.Count == 0)
         {
@@ -3047,7 +3584,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         List<string> normalizedPaths = new(rawPaths.Count);
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
-        bool requiresHostInstallWarning = false;
 
         for (int i = 0; i < rawPaths.Count; i++)
         {
@@ -3072,11 +3608,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             {
                 normalizedPaths.Add(analysis.NormalizedPath);
             }
-
-            if (analysis.RequiresHostInstallWarning)
-            {
-                requiresHostInstallWarning = true;
-            }
         }
 
         if (normalizedPaths.Count == 0)
@@ -3084,25 +3615,76 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (requiresHostInstallWarning)
+        string? initialExistingId = !lifecycleOverride.HasValue && IsTargetExisting
+            ? SelectedExistingSandbox?.Id
+            : null;
+        OpenLaunchOptionsDialog(
+            normalizedPaths,
+            lifecycleOverride: lifecycleOverride,
+            deliveryOverride: deliveryOverride,
+            initialExistingSandboxId: initialExistingId);
+    }
+
+    public void OpenLaunchOptionsDialog(
+        IReadOnlyList<string> normalizedPaths,
+        LifecycleMode? lifecycleOverride = null,
+        FileDeliveryMode? deliveryOverride = null,
+        string? initialExistingSandboxId = null)
+    {
+        if (normalizedPaths.Count == 0)
         {
-            _ = HandleDroppedPathsAsync(normalizedPaths);
             return;
         }
 
-        string displayTarget = normalizedPaths.Count == 1
-            ? normalizedPaths[0]
-            : $"{Path.GetFileName(normalizedPaths[0])} (+{normalizedPaths.Count - 1})";
+        RunOnUiThread(() =>
+        {
+            LaunchOptions.Load(
+                normalizedPaths: normalizedPaths,
+                existingSandboxes: ExistingSandboxes,
+                templates: TemplateOptions,
+                defaultTemplateId: SelectedTemplateId,
+                defaultLifecycle: lifecycleOverride ?? SelectedLifecycleMode,
+                defaultNetworkMode: SelectedNetworkMode,
+                defaultCustomNetwork: _customHomeNetworkConfig,
+                initialDeliveryMode: deliveryOverride ?? SelectedHomeFileDeliveryMode,
+                initialExistingSandboxId: initialExistingSandboxId,
+                dataRootPath: _lastState?.Settings.DataRootPath);
+            IsLaunchOptionsOpen = true;
+            RequestRestoreWindow?.Invoke();
+        });
+    }
 
-        ShowDialog(new ModalDialogViewModel(
-            kind: ModalDialogKind.PendingChooseTarget,
-            title: Loc.Instance.HomePendingTargetTitle,
-            message: Loc.FormatApp("Home.PendingTargetMessage", displayTarget),
-            primaryLabel: Loc.Instance.HomeLaunchSelectedTarget,
-            close: CloseDialog,
-            isPrimaryDanger: false,
-            cancelLabel: Loc.Instance.CommonCancel,
-            onPrimaryAsync: () => HandleDroppedPathsAsync(normalizedPaths)));
+    private void CloseLaunchOptionsDialog()
+    {
+        IsLaunchOptionsOpen = false;
+    }
+
+    private async Task ExecuteLaunchOptionsResultAsync(LaunchOptionsResult result)
+    {
+        if (result.TargetDeliveries.Count == 0)
+        {
+            return;
+        }
+
+        List<string> paths = new(result.TargetDeliveries.Count);
+        for (int i = 0; i < result.TargetDeliveries.Count; i++)
+        {
+            paths.Add(result.TargetDeliveries[i].HostPath);
+        }
+
+        await LaunchPathsCoreAsync(
+            paths,
+            result.TargetSandboxId,
+            forceHostInstalledRun: result.ForceHostInstalledRun,
+            CancellationToken.None,
+            lifecycleOverride: result.TargetSandboxId is null ? result.LifecycleMode : null,
+            deliveryMode: result.EffectiveDeliveryMode,
+            targetDeliveries: result.TargetDeliveries,
+            allowRestartForPlan9: result.AllowRestartForPlan9,
+            discardSavedStateForPlan9: result.DiscardSavedStateForPlan9,
+            templateIdOverride: result.TemplateId,
+            networkModeOverride: result.NetworkMode,
+            customNetworkOverride: result.CustomNetworkProfile);
     }
 
     private void SwitchToPersistentInstaller()
@@ -3135,13 +3717,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _pendingHostInstallAdditionalPaths = [];
         _pendingHostInstallTargetSandboxId = null;
         _pendingHostInstallLifecycleOverride = null;
+        _pendingHostInstallDeliveryOverride = null;
         OnPropertyChanged(nameof(HasHostInstallWarning));
     }
 
     private async Task EnqueueBatchedActivationAsync(
         ActivationBatchKind kind,
         List<string> rawPaths,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        LifecycleMode? chooseLifecycle = null,
+        FileDeliveryMode? chooseDelivery = null)
     {
         if (rawPaths.Count == 0)
         {
@@ -3150,7 +3735,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         if (ActivationBatchDelayMs <= 0)
         {
-            await ExecuteActivationBatchCoreAsync(kind, rawPaths, cancellationToken);
+            await ExecuteActivationBatchCoreAsync(kind, rawPaths, chooseLifecycle, chooseDelivery, cancellationToken);
             return;
         }
 
@@ -3168,7 +3753,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             if (_pendingActivationBatch is { Sealed: false } existing)
             {
-                if (existing.Kind == kind)
+                if (existing.Kind == kind
+                    && existing.ChooseLifecycle == chooseLifecycle
+                    && existing.ChooseDelivery == chooseDelivery)
                 {
                     batch = existing;
                     CancellationTokenSource oldCts = batch.DelayCts;
@@ -3185,7 +3772,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
                     delayCts = new CancellationTokenSource();
                     delayToken = delayCts.Token;
-                    batch = new PendingActivationBatch { Kind = kind, DelayCts = delayCts };
+                    batch = new PendingActivationBatch
+                    {
+                        Kind = kind,
+                        ChooseLifecycle = chooseLifecycle,
+                        ChooseDelivery = chooseDelivery,
+                        DelayCts = delayCts,
+                    };
                     _pendingActivationBatch = batch;
                 }
             }
@@ -3193,7 +3786,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             {
                 delayCts = new CancellationTokenSource();
                 delayToken = delayCts.Token;
-                batch = new PendingActivationBatch { Kind = kind, DelayCts = delayCts };
+                batch = new PendingActivationBatch
+                {
+                    Kind = kind,
+                    ChooseLifecycle = chooseLifecycle,
+                    ChooseDelivery = chooseDelivery,
+                    DelayCts = delayCts,
+                };
                 _pendingActivationBatch = batch;
             }
 
@@ -3261,7 +3860,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         try
         {
-            await ExecuteActivationBatchCoreAsync(batch.Kind, batch.Paths, CancellationToken.None);
+            await ExecuteActivationBatchCoreAsync(
+                batch.Kind,
+                batch.Paths,
+                batch.ChooseLifecycle,
+                batch.ChooseDelivery,
+                CancellationToken.None);
             batch.Completion.TrySetResult();
         }
         catch (Exception ex)
@@ -3273,6 +3877,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private async Task ExecuteActivationBatchCoreAsync(
         ActivationBatchKind kind,
         List<string> rawPaths,
+        LifecycleMode? chooseLifecycle,
+        FileDeliveryMode? chooseDelivery,
         CancellationToken cancellationToken)
     {
         switch (kind)
@@ -3282,6 +3888,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     rawPaths,
                     targetSandboxId: null,
                     lifecycleOverride: LifecycleMode.Ephemeral,
+                    deliveryModeOverride: FileDeliveryMode.Auto,
                     cancellationToken);
                 break;
 
@@ -3290,6 +3897,25 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     rawPaths,
                     targetSandboxId: null,
                     lifecycleOverride: LifecycleMode.Persistent,
+                    deliveryModeOverride: FileDeliveryMode.Auto,
+                    cancellationToken);
+                break;
+
+            case ActivationBatchKind.RunMapReadOnly:
+                await HandleDroppedPathsCoreAsync(
+                    rawPaths,
+                    targetSandboxId: null,
+                    lifecycleOverride: LifecycleMode.Ephemeral,
+                    deliveryModeOverride: FileDeliveryMode.MapReadOnly,
+                    cancellationToken);
+                break;
+
+            case ActivationBatchKind.RunCopyEphemeral:
+                await HandleDroppedPathsCoreAsync(
+                    rawPaths,
+                    targetSandboxId: null,
+                    lifecycleOverride: LifecycleMode.Ephemeral,
+                    deliveryModeOverride: FileDeliveryMode.Copy,
                     cancellationToken);
                 break;
 
@@ -3297,7 +3923,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 RunOnUiThread(() =>
                 {
                     CurrentSection = NavigationSection.Home;
-                    PrepareChooseTargetDialog(rawPaths);
+                    PrepareChooseTargetDialog(rawPaths, chooseLifecycle, chooseDelivery);
                 });
                 break;
         }
@@ -3356,7 +3982,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             if (string.Equals(arg, "--choose", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(arg, "--attach", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(arg, "--run-ephemeral", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(arg, "--run-persistent", StringComparison.OrdinalIgnoreCase))
+                || string.Equals(arg, "--run-persistent", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--map-ro", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--copy-ephemeral", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -3520,7 +4148,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             persistToBackend: _lastState is not null,
             templateEdited: templateEdited,
             clipboardMode: SelectedHomeClipboardOption?.Value,
-            gpuEnabled: HomeGpuEnabled);
+            gpuEnabled: HomeGpuEnabled,
+            homeFileDeliveryMode: SelectedHomeFileDeliveryMode == FileDeliveryMode.MapReadWrite
+                ? null
+                : SelectedHomeFileDeliveryMode);
     }
 
     private void SyncHomeSettingsFromState(SandvisorStateDocument state)
@@ -3571,6 +4202,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             if (targetChanged)
             {
                 RestoreHomeTargetSelection(incoming.HomeTargetMode, incoming.HomeSelectedSandboxId);
+                if (SelectedHomeFileDeliveryMode != FileDeliveryMode.MapReadWrite)
+                {
+                    SelectedHomeFileDeliveryMode = incoming.HomeFileDeliveryMode == FileDeliveryMode.MapReadWrite
+                        ? FileDeliveryMode.Auto
+                        : incoming.HomeFileDeliveryMode;
+                }
             }
         }
         finally
@@ -3684,7 +4321,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             && string.Equals(
                 SettingsViewModel.NormalizeOptionalId(left.HomeSelectedSandboxId),
                 SettingsViewModel.NormalizeOptionalId(right.HomeSelectedSandboxId),
-                StringComparison.OrdinalIgnoreCase);
+                StringComparison.OrdinalIgnoreCase)
+            && left.HomeFileDeliveryMode == right.HomeFileDeliveryMode;
     }
 
     private void OnSettingsSandboxDefaultsChanged()
@@ -3760,6 +4398,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 _lastSyncedDefaultBehaviorMonitoring = reverted.EnableBehaviorMonitoring;
                 HomeGpuEnabled = reverted.DefaultGpuMode != GpuMode.Disabled;
                 RestoreHomeTargetSelection(reverted.HomeTargetMode, reverted.HomeSelectedSandboxId);
+                SelectedHomeFileDeliveryMode = reverted.HomeFileDeliveryMode == FileDeliveryMode.MapReadWrite
+                    ? FileDeliveryMode.Auto
+                    : reverted.HomeFileDeliveryMode;
             }
             finally
             {
@@ -3869,6 +4510,62 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         return collected;
     }
 
+    private static List<string> CollectChooseArguments(
+        IReadOnlyList<string> args,
+        ref int index,
+        out LifecycleMode? lifecycleMode,
+        out FileDeliveryMode? deliveryMode)
+    {
+        lifecycleMode = null;
+        deliveryMode = null;
+        List<string> collected = [];
+
+        while (index + 1 < args.Count)
+        {
+            string next = args[index + 1];
+            if (string.Equals(next, "--mode", StringComparison.OrdinalIgnoreCase) && index + 2 < args.Count)
+            {
+                index += 2;
+                if (Enum.TryParse(args[index], ignoreCase: true, out LifecycleMode parsedMode)
+                    && Enum.IsDefined(parsedMode))
+                {
+                    lifecycleMode = parsedMode;
+                }
+
+                continue;
+            }
+
+            if (string.Equals(next, "--delivery", StringComparison.OrdinalIgnoreCase) && index + 2 < args.Count)
+            {
+                index += 2;
+                string rawDelivery = args[index].Trim().ToLowerInvariant();
+                deliveryMode = rawDelivery switch
+                {
+                    "copy" => FileDeliveryMode.Copy,
+                    "map-ro" or "mapreadonly" or "readonly" => FileDeliveryMode.MapReadOnly,
+                    "map-rw" or "mapreadwrite" or "readwrite" => FileDeliveryMode.MapReadWrite,
+                    "auto" => FileDeliveryMode.Auto,
+                    _ => deliveryMode,
+                };
+
+                continue;
+            }
+
+            if (next.StartsWith("--", StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            index++;
+            if (!string.IsNullOrWhiteSpace(next))
+            {
+                collected.Add(next);
+            }
+        }
+
+        return collected;
+    }
+
     internal static string FormatLaunchTargetDisplayLabel(IReadOnlyList<string> normalizedPaths)
     {
         if (normalizedPaths.Count == 0)
@@ -3898,15 +4595,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             profilesById[state.Sandboxes[i].Id] = state.Sandboxes[i];
         }
 
-        Dictionary<string, GuestAgentHealth> runningHealthById = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, RunningSandboxInfo> runningById = new(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < runningSandboxes.Count; i++)
         {
-            runningHealthById[runningSandboxes[i].SandboxId] = runningSandboxes[i].AgentHealth;
+            runningById[runningSandboxes[i].SandboxId] = runningSandboxes[i];
         }
 
         // Reconcile ExistingSandboxes IN PLACE so open dropdowns never flicker on 4s polling.
         string? prevExistingId = SelectedExistingSandbox?.Id;
-        List<(SandboxProfile Profile, bool IsRunning, bool IsTemporary, GuestAgentHealth AgentHealth)> desiredExisting = [];
+        List<(SandboxProfile Profile, bool IsRunning, bool IsTemporary, GuestAgentHealth AgentHealth, bool HasPlan9Device, bool HasActiveRwShare)> desiredExisting = [];
         HashSet<string> addedExistingIds = new(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < runningSandboxes.Count; i++)
@@ -3927,7 +4624,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 continue;
             }
 
-            desiredExisting.Add((transient, true, true, running.AgentHealth));
+            desiredExisting.Add((
+                transient,
+                true,
+                true,
+                running.AgentHealth,
+                running.HasPlan9Device,
+                SandboxesViewModel.HasActiveReadWriteShare(running)));
         }
 
         for (int i = 0; i < state.Sandboxes.Count; i++)
@@ -3938,8 +4641,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 continue;
             }
 
-            bool isRunning = runningHealthById.TryGetValue(p.Id, out GuestAgentHealth health);
-            desiredExisting.Add((p, isRunning, false, isRunning ? health : GuestAgentHealth.Healthy));
+            bool isRunning = runningById.TryGetValue(p.Id, out RunningSandboxInfo? runInfo);
+            desiredExisting.Add((
+                p,
+                isRunning,
+                false,
+                isRunning && runInfo is not null ? runInfo.AgentHealth : GuestAgentHealth.Healthy,
+                isRunning && runInfo is not null && runInfo.HasPlan9Device,
+                isRunning && runInfo is not null && SandboxesViewModel.HasActiveReadWriteShare(runInfo)));
         }
 
         for (int i = ExistingSandboxes.Count - 1; i >= 0; i--)
@@ -3953,7 +4662,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         SandboxListItemViewModel? restoredExisting = null;
         for (int i = 0; i < desiredExisting.Count; i++)
         {
-            (SandboxProfile profile, bool isRunning, bool isTemp, GuestAgentHealth agentHealth) = desiredExisting[i];
+            (SandboxProfile profile, bool isRunning, bool isTemp, GuestAgentHealth agentHealth, bool hasPlan9, bool hasRw) = desiredExisting[i];
             int existingIdx = FindExistingSandboxIndex(profile.Id);
             SandboxListItemViewModel item;
 
@@ -3962,6 +4671,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 item = ExistingSandboxes[existingIdx];
                 item.Profile = profile;
                 item.IsRunning = isRunning;
+                item.HasPlan9Device = hasPlan9;
+                item.HasActiveReadWriteShare = hasRw;
                 item.AgentHealth = agentHealth;
                 if (existingIdx != i)
                 {
@@ -3979,7 +4690,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     profile,
                     isRunning,
                     isTemporaryEphemeral: isTemp,
-                    agentHealth: agentHealth);
+                    hasPlan9Device: hasPlan9,
+                    agentHealth: agentHealth,
+                    hasActiveReadWriteShare: hasRw);
                 ExistingSandboxes.Insert(i, item);
             }
 
@@ -4008,7 +4721,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(SelectedExistingSandboxSummary));
 
         // Reconcile flat HomeSandboxes list IN PLACE (running first, then pinned/persistent).
-        List<(string Id, string Name, LifecycleMode Lifecycle, NetworkIsolationMode NetMode, bool IsRunning, int Windows, long? DiskBytes, string BorderHex, bool IsOutdated, GuestAgentHealth AgentHealth)> desiredHome = [];
+        List<(string Id, string Name, LifecycleMode Lifecycle, NetworkIsolationMode NetMode, bool IsRunning, int Windows, long? DiskBytes, string BorderHex, bool IsOutdated, GuestAgentHealth AgentHealth, bool HasRwShare)> desiredHome = [];
         HashSet<string> includedIds = new(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < runningSandboxes.Count; i++)
@@ -4043,7 +4756,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 diskSize,
                 running.BorderAccentHex,
                 isOutdated,
-                running.AgentHealth));
+                running.AgentHealth,
+                SandboxesViewModel.HasActiveReadWriteShare(running)));
         }
 
         for (int i = 0; i < state.Sandboxes.Count; i++)
@@ -4071,7 +4785,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 diskSize,
                 profile.BorderAccentHex,
                 isOutdated,
-                GuestAgentHealth.Healthy));
+                GuestAgentHealth.Healthy,
+                false));
         }
 
         for (int i = HomeSandboxes.Count - 1; i >= 0; i--)
@@ -4098,7 +4813,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     entry.DiskBytes,
                     entry.BorderHex,
                     entry.IsOutdated,
-                    entry.AgentHealth);
+                    entry.AgentHealth,
+                    entry.HasRwShare);
                 HomeSandboxes[existingIdx].BusyAction = busyAction;
                 if (existingIdx != i)
                 {
@@ -4117,7 +4833,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     entry.DiskBytes,
                     entry.BorderHex,
                     entry.IsOutdated,
-                    entry.AgentHealth)
+                    entry.AgentHealth,
+                    entry.HasRwShare)
                 {
                     BusyAction = busyAction,
                 };
@@ -4383,6 +5100,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 HomeClipboardOptions[i].RefreshLocalizedText();
             }
 
+            for (int i = 0; i < HomeFileDeliveryOptions.Count; i++)
+            {
+                HomeFileDeliveryOptions[i].RefreshLocalizedText();
+            }
+
             for (int i = 0; i < ExistingSandboxes.Count; i++)
             {
                 ExistingSandboxes[i].RefreshLocalizedText();
@@ -4405,6 +5127,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             Settings.RefreshLocalizedText();
             CustomNetworkDialog.RefreshLocalizedText();
             NewSandboxWizard.RefreshLocalizedText();
+            LaunchOptions.RefreshLocalizedText();
             Onboarding.RefreshLocalizedText();
 
             OnPropertyChanged(nameof(CurrentPageTitle));
@@ -4412,6 +5135,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(HomeCustomNetworkButtonLabel));
             OnPropertyChanged(nameof(HomeCustomNetworkButtonTooltip));
             OnPropertyChanged(nameof(HomeGpuTooltip));
+            OnPropertyChanged(nameof(HomeCancelButtonText));
             OnPropertyChanged(nameof(SelectedExistingSandboxSummary));
             OnPropertyChanged(nameof(ThirdPartyLicensesText));
             NotifySidebarStatusChanged();
@@ -4469,9 +5193,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(StatusPopoverServiceValue));
         OnPropertyChanged(nameof(HasStatusPopoverActiveTask));
         OnPropertyChanged(nameof(StatusPopoverActiveTaskTitle));
+        OnPropertyChanged(nameof(HasStatusPopoverActiveTaskSubtitle));
+        OnPropertyChanged(nameof(StatusPopoverActiveTaskSubtitle));
+        OnPropertyChanged(nameof(StatusPopoverActiveTaskTooltip));
         OnPropertyChanged(nameof(HasStatusPopoverActiveProgress));
+        OnPropertyChanged(nameof(IsStatusPopoverActiveProgressIndeterminate));
         OnPropertyChanged(nameof(StatusPopoverActiveProgressPercent));
         OnPropertyChanged(nameof(StatusPopoverActiveProgressText));
+        OnPropertyChanged(nameof(CanCancelStatusPopoverTask));
         OnPropertyChanged(nameof(HasStatusPopoverWarningCard));
         OnPropertyChanged(nameof(StatusPopoverWarningMessage));
         OnPropertyChanged(nameof(HasStatusPopoverWarningJump));
@@ -4495,12 +5224,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         RunEphemeral,
         RunPersistent,
+        RunMapReadOnly,
+        RunCopyEphemeral,
         Choose,
     }
 
     private sealed class PendingActivationBatch
     {
         public required ActivationBatchKind Kind { get; init; }
+
+        public LifecycleMode? ChooseLifecycle { get; init; }
+
+        public FileDeliveryMode? ChooseDelivery { get; init; }
 
         public List<string> Paths { get; } = [];
 
@@ -4521,6 +5256,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         private readonly string _targetLabel;
         private readonly bool _hasFilesToCopy;
         private readonly bool _isTargetAlreadyRunning;
+        private readonly string? _cancelOperationId;
         private readonly Lock _sync = new();
 
         private int _totalSteps;
@@ -4537,7 +5273,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             string targetLabel,
             bool hasFilesToCopy,
             bool isVpnNetwork,
-            bool isTargetAlreadyRunning)
+            bool isTargetAlreadyRunning,
+            string? cancelOperationId = null)
         {
             _notifications = notifications;
             _tag = tag;
@@ -4545,6 +5282,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _targetLabel = targetLabel;
             _hasFilesToCopy = hasFilesToCopy;
             _isTargetAlreadyRunning = isTargetAlreadyRunning;
+            _cancelOperationId = cancelOperationId;
             _totalSteps = isTargetAlreadyRunning && hasFilesToCopy
                 ? 2
                 : 2 + (hasFilesToCopy ? 1 : 0) + (isVpnNetwork ? 1 : 0);
@@ -4577,6 +5315,54 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             int stepIndex = _isTargetAlreadyRunning ? 1 : 2;
             AdvanceToStep("Home.LaunchStepCopying", stepIndex, reserveFinalStep: true);
+        }
+
+        public void UpdateCopyProgress(double percent, string statusSummary, bool isIndeterminate)
+        {
+            lock (_sync)
+            {
+                if (_notifications is null || _isFinalized)
+                {
+                    return;
+                }
+
+                double progressFraction = isIndeterminate ? 0.0 : Math.Clamp(0.20 + (percent / 100.0 * 0.65), 0.20, 0.85);
+                string valueString = isIndeterminate ? string.Empty : $"{(int)Math.Round(percent)}%";
+
+                if (!_hasShownInitialToast)
+                {
+                    if (_notifications.IsMainWindowFocused)
+                    {
+                        return;
+                    }
+
+                    _hasShownInitialToast = true;
+                    _sequenceNumber = 1;
+                    _notifications.ShowProgress(
+                        _tag,
+                        _group,
+                        Loc.Instance.NotifyStartingTitle,
+                        _targetLabel,
+                        statusSummary,
+                        progressFraction,
+                        valueString,
+                        isIndeterminate: isIndeterminate,
+                        cancelActionLabel: !string.IsNullOrWhiteSpace(_cancelOperationId) ? Loc.Instance.CommonCancel : null,
+                        cancelOperationId: _cancelOperationId);
+                }
+                else
+                {
+                    _sequenceNumber++;
+                    _notifications.UpdateProgress(
+                        _tag,
+                        _group,
+                        _sequenceNumber,
+                        statusSummary,
+                        progressFraction,
+                        valueString,
+                        isIndeterminate: isIndeterminate);
+                }
+            }
         }
 
         public void AdvanceToConfiguringVpn()
@@ -4725,7 +5511,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     _targetLabel,
                     statusText,
                     progressValue,
-                    valueString);
+                    valueString,
+                    cancelActionLabel: !string.IsNullOrWhiteSpace(_cancelOperationId) ? Loc.Instance.CommonCancel : null,
+                    cancelOperationId: _cancelOperationId);
             }
             else
             {

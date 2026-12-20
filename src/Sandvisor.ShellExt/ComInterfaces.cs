@@ -64,6 +64,17 @@ public enum EXPCMDFLAGS : uint
     ECF_AUTOMENUICONS = 0x00000200,
 }
 
+internal static class ShellAttributes
+{
+    internal const uint SiAttribFlagsAnd = 0x00000001;
+    internal const uint SiAttribFlagsOr = 0x00000002;
+    internal const uint SiAttribFlagsAppCompat = 0x00000003;
+
+    internal const uint SfgaoStream = 0x00400000;
+    internal const uint SfgaoFolder = 0x20000000;
+    internal const uint SfgaoFileSystem = 0x40000000;
+}
+
 internal static class HResult
 {
     internal const int Ok = 0x00000000;

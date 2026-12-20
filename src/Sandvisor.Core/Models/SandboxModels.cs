@@ -157,12 +157,46 @@ public enum DropTargetKind
     HostInstalledExecutable = 4,
 }
 
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<FileDeliveryMode>))]
+public enum FileDeliveryMode
+{
+    Auto = 0,
+    Copy = 1,
+    MapReadOnly = 2,
+    MapReadWrite = 3,
+}
+
+public sealed record TargetDeliveryEntry(
+    string HostPath,
+    FileDeliveryMode DeliveryMode);
+
+public sealed record SessionMountInfo(
+    string ShareId,
+    string HostPath,
+    string GuestMountPath,
+    bool ReadOnly,
+    bool IsFile,
+    DateTimeOffset MountedAtUtc);
+
+public sealed record CopyProgressInfo(
+    string OperationId,
+    string SandboxId,
+    string TargetName,
+    int FilesCompleted,
+    int TotalFiles,
+    long BytesCopied,
+    long TotalBytes,
+    bool IsCompleted = false,
+    bool IsCanceled = false,
+    string? ErrorMessage = null);
+
 public sealed record SharedFolderRule(
     string Id,
     string HostPath,
     string GuestMountPath,
     bool ReadOnly,
-    bool UseSingleCopy = false);
+    bool UseSingleCopy = false,
+    bool IsFile = false);
 
 public sealed record NetworkWhitelistRule(
     string Id,
@@ -319,7 +353,8 @@ public sealed record RunningSandboxInfo(
     string? GuestRailTrackerPipeName = null,
     GuestAgentHealth AgentHealth = GuestAgentHealth.Healthy,
     bool HasGpuPv = false,
-    bool HasPendingHardwareRestart = false);
+    bool HasPendingHardwareRestart = false,
+    IReadOnlyList<SessionMountInfo>? ActiveSessionMounts = null);
 
 public sealed record WarmStandbyStatus(
     bool Enabled,
@@ -374,7 +409,8 @@ public sealed record SandvisorGlobalSettings(
     NetworkProfileConfig? TemplateCustomNetworkProfile = null,
     string HomeTargetMode = "new",
     string? HomeSelectedSandboxId = null,
-    bool EnableSidebarMica = true);
+    bool EnableSidebarMica = true,
+    FileDeliveryMode HomeFileDeliveryMode = FileDeliveryMode.Auto);
 
 public sealed record SandvisorStateDocument(
     int SchemaVersion,
@@ -407,4 +443,11 @@ public sealed record SandvisorStateDocument(
 [JsonSerializable(typeof(IReadOnlyList<HostVpnAdapterInfo>))]
 [JsonSerializable(typeof(IReadOnlyList<IsoEditionInfo>))]
 [JsonSerializable(typeof(IReadOnlyList<RunningSandboxInfo>))]
+[JsonSerializable(typeof(FileDeliveryMode))]
+[JsonSerializable(typeof(TargetDeliveryEntry))]
+[JsonSerializable(typeof(IReadOnlyList<TargetDeliveryEntry>))]
+[JsonSerializable(typeof(SessionMountInfo))]
+[JsonSerializable(typeof(IReadOnlyList<SessionMountInfo>))]
+[JsonSerializable(typeof(CopyProgressInfo))]
+[JsonSerializable(typeof(IReadOnlyList<CopyProgressInfo>))]
 public sealed partial class SandvisorStateJsonContext : JsonSerializerContext;

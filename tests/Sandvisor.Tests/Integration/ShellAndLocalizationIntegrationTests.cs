@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using System.Globalization;
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Text.Json;
@@ -22,6 +23,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
     private sealed partial class TestLocaleJsonContext : JsonSerializerContext;
 
     private const string ExpectedShellExtClsid = "53414E44-5348-454C-4C00-000000000001";
+    private const string ExpectedShellExtBackgroundClsid = "53414E44-5348-454C-4C00-000000000010";
     private const string ExpectedCertumPublisherSubject =
         "CN=Open Source Developer Hai Lin, O=Open Source Developer, L=Spring, S=Texas, C=US";
 
@@ -219,10 +221,18 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         string[] expectedManifestLocales = ["en-us", "ja-jp", "zh-cn", "zh-tw"];
         Assert.Equal(expectedManifestLocales, manifestLocales, StringComparer.OrdinalIgnoreCase);
 
-        XElement comClass = Assert.Single(manifestDoc.Descendants(com + "Class"));
-        Assert.Equal(ExpectedShellExtClsid, comClass.Attribute("Id")?.Value);
-        Assert.Equal(ModernContextMenuRegistrar.ShellExtDllFileName, comClass.Attribute("Path")?.Value);
-        Assert.Equal("STA", comClass.Attribute("ThreadingModel")?.Value);
+        Dictionary<string, XElement> comClassesById = manifestDoc.Descendants(com + "Class")
+            .ToDictionary(
+                static e => e.Attribute("Id")?.Value ?? string.Empty,
+                static e => e,
+                StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(2, comClassesById.Count);
+        Assert.True(comClassesById.TryGetValue(ExpectedShellExtClsid, out XElement? selectionComClass));
+        Assert.True(comClassesById.TryGetValue(ExpectedShellExtBackgroundClsid, out XElement? backgroundComClass));
+        Assert.Equal(ModernContextMenuRegistrar.ShellExtDllFileName, selectionComClass.Attribute("Path")?.Value);
+        Assert.Equal("STA", selectionComClass.Attribute("ThreadingModel")?.Value);
+        Assert.Equal(ModernContextMenuRegistrar.ShellExtDllFileName, backgroundComClass.Attribute("Path")?.Value);
+        Assert.Equal("STA", backgroundComClass.Attribute("ThreadingModel")?.Value);
 
         Dictionary<string, string> verbsByItemType = manifestDoc.Descendants(desktop5 + "ItemType")
             .ToDictionary(
@@ -231,7 +241,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
                 StringComparer.Ordinal);
         Assert.Equal(ExpectedShellExtClsid, verbsByItemType["*"]);
         Assert.Equal(ExpectedShellExtClsid, verbsByItemType["Directory"]);
-        Assert.Equal(ExpectedShellExtClsid, verbsByItemType[@"Directory\Background"]);
+        Assert.Equal(ExpectedShellExtBackgroundClsid, verbsByItemType[@"Directory\Background"]);
 
         // 3. Sandvisor.Cli --help reflects modern install-menu / uninstall-menu commands and rejects bad flags cleanly.
         using var helpOut = new StringWriter();
@@ -251,6 +261,117 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
             errorWriter: badFlagErr);
         Assert.Equal(2, badFlagExitCode);
         Assert.Contains("--invalid-flag", badFlagErr.ToString(), StringComparison.Ordinal);
+
+        // 4. Sandvisor.Cli validates --delivery flag values cleanly.
+        using var badDeliveryOut = new StringWriter();
+        using var badDeliveryErr = new StringWriter();
+        int badDeliveryExit = await Sandvisor.Cli.Program.RunAsync(
+            ["run", "--delivery", "invalid-mode", @"C:\sample.exe"],
+            outputWriter: badDeliveryOut,
+            errorWriter: badDeliveryErr);
+        Assert.Equal(2, badDeliveryExit);
+    }
+
+    [Fact]
+    public void ShellExtSchemeASlotVisibilityTitlesLaunchFlagsAndPathsFileSpillMeetSpec()
+    {
+        string shellExtAssemblyPath = ResolveManagedShellExtAssemblyPath();
+        byte[] assemblyBytes = File.ReadAllBytes(shellExtAssemblyPath);
+        var loadContext = new AssemblyLoadContext("SandvisorShellExtSchemeATest", isCollectible: true);
+        try
+        {
+            using var assemblyStream = new MemoryStream(assemblyBytes, writable: false);
+            Assembly shellExtAssembly = loadContext.LoadFromStream(assemblyStream);
+
+            Type kindEnum = shellExtAssembly.GetType("Sandvisor.ShellExt.ShellSelectionKind", throwOnError: true)!;
+            Type infoType = shellExtAssembly.GetType("Sandvisor.ShellExt.ShellSelectionInfo", throwOnError: true)!;
+            Type slotEnum = shellExtAssembly.GetType("Sandvisor.ShellExt.SandvisorSubCommandSlot", throwOnError: true)!;
+            Type launcherType = shellExtAssembly.GetType("Sandvisor.ShellExt.LauncherHelper", throwOnError: true)!;
+
+            MethodInfo resolveState = launcherType.GetMethod("ResolveSubCommandState", BindingFlags.Public | BindingFlags.Static)!;
+            MethodInfo resolveTitle = launcherType.GetMethod("ResolveSubCommandTitle", BindingFlags.Public | BindingFlags.Static)!;
+            MethodInfo resolveFlags = launcherType.GetMethod("ResolveLaunchFlags", BindingFlags.Public | BindingFlags.Static)!;
+            MethodInfo buildInvocation = launcherType.GetMethod("BuildInvocationCommandLine", BindingFlags.Public | BindingFlags.Static)!;
+
+            object MakeInfo(string kindName, int count) =>
+                Activator.CreateInstance(infoType, [Enum.Parse(kindEnum, kindName), count])!;
+
+            object Slot(string name) => Enum.Parse(slotEnum, name);
+
+            // 1. MixedMapReadOnly (slot 4) is HIDDEN for every non-Mixed selection and ENABLED only for Mixed.
+            foreach (string nonMixed in new[] { "SingleFile", "MultiFiles", "SingleFolder", "MultiFolders", "FolderBackground" })
+            {
+                object info = MakeInfo(nonMixed, nonMixed.StartsWith("Multi", StringComparison.Ordinal) ? 3 : 1);
+                Assert.Equal(2, Convert.ToInt32(resolveState.Invoke(null, [Slot("MixedMapReadOnly"), info]), CultureInfo.InvariantCulture));
+                Assert.Equal(0, Convert.ToInt32(resolveState.Invoke(null, [Slot("PrimaryDisposable"), info]), CultureInfo.InvariantCulture));
+                Assert.Equal(0, Convert.ToInt32(resolveState.Invoke(null, [Slot("SecondaryDisposable"), info]), CultureInfo.InvariantCulture));
+                Assert.Equal(0, Convert.ToInt32(resolveState.Invoke(null, [Slot("ChooseOptions"), info]), CultureInfo.InvariantCulture));
+            }
+
+            object mixedInfo = MakeInfo("Mixed", 5);
+            Assert.Equal(0, Convert.ToInt32(resolveState.Invoke(null, [Slot("MixedMapReadOnly"), mixedInfo]), CultureInfo.InvariantCulture));
+
+            object noneInfo = MakeInfo("None", 0);
+            Assert.Equal(2, Convert.ToInt32(resolveState.Invoke(null, [Slot("PrimaryDisposable"), noneInfo]), CultureInfo.InvariantCulture));
+
+            // 2. Titles include dynamic item counts for multi-select & Mixed, and launch flags match Scheme A
+            //    (NEVER one-click map-rw!).
+            string multiFilesTitle = Assert.IsType<string>(resolveTitle.Invoke(null, [Slot("PrimaryDisposable"), MakeInfo("MultiFiles", 4)]));
+            Assert.Contains("4", multiFilesTitle, StringComparison.Ordinal);
+
+            string multiFoldersCopyTitle = Assert.IsType<string>(resolveTitle.Invoke(null, [Slot("SecondaryDisposable"), MakeInfo("MultiFolders", 2)]));
+            Assert.Contains("2", multiFoldersCopyTitle, StringComparison.Ordinal);
+
+            object? singleFileSecondaryFlags = resolveFlags.Invoke(null, [Slot("SecondaryDisposable"), MakeInfo("SingleFile", 1)]);
+            Assert.Contains("--map-ro", singleFileSecondaryFlags?.ToString() ?? string.Empty, StringComparison.Ordinal);
+
+            object? singleFolderSecondaryFlags = resolveFlags.Invoke(null, [Slot("SecondaryDisposable"), MakeInfo("SingleFolder", 1)]);
+            Assert.Contains("--copy-ephemeral", singleFolderSecondaryFlags?.ToString() ?? string.Empty, StringComparison.Ordinal);
+
+            object? mixedMapRoFlags = resolveFlags.Invoke(null, [Slot("MixedMapReadOnly"), mixedInfo]);
+            Assert.Contains("--map-ro", mixedMapRoFlags?.ToString() ?? string.Empty, StringComparison.Ordinal);
+
+            // Verify NO subcommand slot ever emits map-rw!
+            foreach (string kindName in new[] { "SingleFile", "MultiFiles", "SingleFolder", "MultiFolders", "FolderBackground", "Mixed" })
+            {
+                object info = MakeInfo(kindName, 2);
+                foreach (string slotName in Enum.GetNames(slotEnum))
+                {
+                    string flagsText = resolveFlags.Invoke(null, [Slot(slotName), info])?.ToString() ?? string.Empty;
+                    Assert.DoesNotContain("map-rw", flagsText, StringComparison.OrdinalIgnoreCase);
+                }
+            }
+
+            // 3. BuildInvocationCommandLine spills to --paths-file when > 32 paths, into isolated temp root.
+            string isolatedSpillRoot = Path.Combine(_tempRoot, "shellext-spill");
+            List<string> fortyPaths = [];
+            for (int i = 0; i < 40; i++)
+            {
+                fortyPaths.Add($@"C:\Work\Sample\item_{i:D2}.txt");
+            }
+
+            object?[] invokeArgs =
+            [
+                @"C:\Program Files\Sandvisor\sandvisor-cli.exe",
+                "run --mode ephemeral --delivery auto",
+                fortyPaths,
+                null,
+                isolatedSpillRoot,
+            ];
+            string? spilledCmdLine = Assert.IsType<string>(buildInvocation.Invoke(null, invokeArgs));
+            string? tempPathsFile = Assert.IsType<string>(invokeArgs[3]);
+            Assert.Contains("--paths-file", spilledCmdLine, StringComparison.Ordinal);
+            Assert.True(File.Exists(tempPathsFile));
+            IReadOnlyList<string> roundTripped = PathsFileHelper.ReadAndConsumePathsFile(tempPathsFile, isolatedSpillRoot);
+            Assert.Equal(40, roundTripped.Count);
+            Assert.Equal(fortyPaths[0], roundTripped[0]);
+            Assert.Equal(fortyPaths[39], roundTripped[39]);
+            Assert.False(File.Exists(tempPathsFile));
+        }
+        finally
+        {
+            loadContext.Unload();
+        }
     }
 
     [Fact]

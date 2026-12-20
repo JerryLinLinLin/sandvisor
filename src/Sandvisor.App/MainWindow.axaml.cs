@@ -319,6 +319,7 @@ public sealed partial class MainWindow : Window
         UnmountHost(SettingsViewHost);
         UnmountHost(OnboardingViewHost);
         UnmountHost(WizardViewHost);
+        UnmountHost(LaunchOptionsViewHost);
         UnmountHost(CustomNetworkEditorHost);
         UnmountHost(LicensesContentHost);
 
@@ -653,6 +654,13 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            if (_viewModel.IsLaunchOptionsOpen)
+            {
+                _viewModel.LaunchOptions.CancelCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
             if (_viewModel.Library.IsCreateTemplateOpen)
             {
                 _viewModel.Library.CloseCreateTemplatePanelCommand.Execute(null);
@@ -724,6 +732,7 @@ public sealed partial class MainWindow : Window
             && !_viewModel.HasActiveDialog
             && !_viewModel.IsStatusPopoverOpen
             && !_viewModel.IsWizardOpen
+            && !_viewModel.IsLaunchOptionsOpen
             && !_viewModel.IsCustomNetworkDialogOpen
             && !_viewModel.IsLicensesDialogOpen)
         {
@@ -748,6 +757,7 @@ public sealed partial class MainWindow : Window
             || _viewModel.HasActiveDialog
             || _viewModel.IsStatusPopoverOpen
             || _viewModel.IsWizardOpen
+            || _viewModel.IsLaunchOptionsOpen
             || _viewModel.IsCustomNetworkDialogOpen
             || _viewModel.IsLicensesDialogOpen
             || _viewModel.Library.IsCreateTemplateOpen
@@ -786,6 +796,15 @@ public sealed partial class MainWindow : Window
         if (ReferenceEquals(e.Source, LicensesBackdrop))
         {
             _viewModel.CloseLicensesDialogCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void OnLaunchOptionsBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, LaunchOptionsBackdrop))
+        {
+            _viewModel.LaunchOptions.CancelCommand.Execute(null);
             e.Handled = true;
         }
     }
@@ -862,6 +881,7 @@ public sealed partial class MainWindow : Window
         }
 
         if (e.PropertyName is nameof(MainViewModel.IsWizardOpen)
+            or nameof(MainViewModel.IsLaunchOptionsOpen)
             or nameof(MainViewModel.IsCustomNetworkDialogOpen)
             or nameof(MainViewModel.IsLicensesDialogOpen))
         {
@@ -1018,6 +1038,21 @@ public sealed partial class MainWindow : Window
         else
         {
             UnmountHost(WizardViewHost);
+        }
+
+        if (_viewModel.IsLaunchOptionsOpen)
+        {
+            if (LaunchOptionsViewHost.Content is not LaunchOptionsDialog)
+            {
+                LaunchOptionsViewHost.Content = new LaunchOptionsDialog
+                {
+                    DataContext = _viewModel.LaunchOptions,
+                };
+            }
+        }
+        else
+        {
+            UnmountHost(LaunchOptionsViewHost);
         }
 
         if (_viewModel.IsCustomNetworkDialogOpen)

@@ -7,6 +7,13 @@ namespace Sandvisor.ShellExt;
 [GeneratedComClass]
 public sealed partial class SandvisorClassFactory : IClassFactory
 {
+    private readonly bool _isBackgroundVerb;
+
+    public SandvisorClassFactory(bool isBackgroundVerb = false)
+    {
+        _isBackgroundVerb = isBackgroundVerb;
+    }
+
     public int CreateInstance(nint pUnkOuter, in Guid riid, out nint ppvObject)
     {
         ppvObject = 0;
@@ -16,7 +23,7 @@ public sealed partial class SandvisorClassFactory : IClassFactory
             return HResult.ClassNoAggregation;
         }
 
-        var command = new SandvisorRootExplorerCommand();
+        var command = new SandvisorRootExplorerCommand(_isBackgroundVerb);
         return ComExports.CreateInterfacePointer(command, in riid, out ppvObject);
     }
 
@@ -49,14 +56,23 @@ public static unsafe class ComExports
             return HResult.InvalidArg;
         }
 
-        if (*rclsid != SandvisorRootExplorerCommand.Clsid)
+        bool isBackgroundVerb;
+        if (*rclsid == SandvisorRootExplorerCommand.Clsid)
+        {
+            isBackgroundVerb = false;
+        }
+        else if (*rclsid == SandvisorRootExplorerCommand.BackgroundClsid)
+        {
+            isBackgroundVerb = true;
+        }
+        else
         {
             return HResult.ClassNotAvailable;
         }
 
         try
         {
-            var factory = new SandvisorClassFactory();
+            var factory = new SandvisorClassFactory(isBackgroundVerb);
             int hr = CreateInterfacePointer(factory, in *riid, out nint interfacePtr);
             if (hr < 0)
             {

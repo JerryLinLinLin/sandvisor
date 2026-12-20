@@ -12,6 +12,7 @@ using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Shell;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
 using Sandvisor.Service.Ipc;
@@ -1637,6 +1638,156 @@ public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
         catch (UnauthorizedAccessException)
         {
             // Best-effort cleanup.
+        }
+    }
+
+    [Fact]
+    public void HostPathMappingPolicyPathsFileAndNoReparseHandlesEnforceSecurityBoundaries()
+    {
+        string customDataRoot = Path.Combine(_tempRoot, "sandvisor-data");
+        string customUpdatesRoot = Path.Combine(_tempRoot, "sandvisor-updates");
+        string fakeUserProfile = Path.Combine(_tempRoot, "UsersRoot", "Alice");
+        string safeWorkDir = Path.Combine(fakeUserProfile, "Projects", "DemoApp");
+        string safeFile = Path.Combine(safeWorkDir, "app.txt");
+        Directory.CreateDirectory(customDataRoot);
+        Directory.CreateDirectory(safeWorkDir);
+        File.WriteAllText(safeFile, "pinned-content");
+
+        // 1. Hard-blocked system & Sandvisor data roots (exact, ancestor, descendant) for both Copy and Map.
+        string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        string systemDriveRoot = Path.GetPathRoot(windowsDir) ?? @"C:\";
+        string programDataRoot = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+
+        foreach (string hardBlocked in new[]
+        {
+            systemDriveRoot,
+            windowsDir,
+            Path.Combine(windowsDir, "System32"),
+            programDataRoot,
+            Path.Combine(_tempRoot, "UsersRoot"),
+            customDataRoot,
+            Path.Combine(customDataRoot, "sandboxes"),
+            _tempRoot, // ancestor of customDataRoot!
+            customUpdatesRoot,
+        })
+        {
+            HostPathPolicyEvaluation roEval = HostPathMappingPolicy.Evaluate(
+                hardBlocked,
+                isFile: false,
+                FileDeliveryMode.MapReadOnly,
+                dataRootPath: customDataRoot,
+                updatesStagingRootPath: customUpdatesRoot,
+                callerUserProfilePath: fakeUserProfile);
+            Assert.True(roEval.IsBlocked, $"Expected hard block (RO) for '{hardBlocked}', got {roEval.Decision}.");
+            Assert.Equal(IpcErrorCodes.SensitivePathBlocked, roEval.ErrorCode);
+
+            HostPathPolicyEvaluation copyEval = HostPathMappingPolicy.Evaluate(
+                hardBlocked,
+                isFile: false,
+                FileDeliveryMode.Copy,
+                dataRootPath: customDataRoot,
+                updatesStagingRootPath: customUpdatesRoot,
+                callerUserProfilePath: fakeUserProfile);
+            Assert.True(copyEval.IsBlocked, $"Expected hard block (Copy) for '{hardBlocked}', got {copyEval.Decision}.");
+        }
+
+        // 2. Route 1: single/multi-file Read-Write mapping is ALWAYS blocked with SingleFileReadWriteUnsupported.
+        HostPathPolicyEvaluation fileRwEval = HostPathMappingPolicy.Evaluate(
+            safeFile,
+            isFile: true,
+            FileDeliveryMode.MapReadWrite,
+            dataRootPath: customDataRoot,
+            updatesStagingRootPath: customUpdatesRoot,
+            callerUserProfilePath: fakeUserProfile);
+        Assert.Equal(HostPathPolicyDecision.BlockedSingleFileReadWrite, fileRwEval.Decision);
+        Assert.Equal(IpcErrorCodes.SingleFileReadWriteUnsupported, fileRwEval.ErrorCode);
+
+        HostPathPolicyEvaluation fileRoEval = HostPathMappingPolicy.Evaluate(
+            safeFile,
+            isFile: true,
+            FileDeliveryMode.MapReadOnly,
+            dataRootPath: customDataRoot,
+            updatesStagingRootPath: customUpdatesRoot,
+            callerUserProfilePath: fakeUserProfile);
+        Assert.Equal(HostPathPolicyDecision.Allowed, fileRoEval.Decision);
+
+        // 3. User profile root blocked for RW, allowed for RO; non-system drive root requires explicit confirmation for RW.
+        HostPathPolicyEvaluation profileRwEval = HostPathMappingPolicy.Evaluate(
+            fakeUserProfile,
+            isFile: false,
+            FileDeliveryMode.MapReadWrite,
+            dataRootPath: customDataRoot,
+            updatesStagingRootPath: customUpdatesRoot,
+            callerUserProfilePath: fakeUserProfile);
+        Assert.Equal(HostPathPolicyDecision.BlockedReadWriteSensitivePath, profileRwEval.Decision);
+
+        HostPathPolicyEvaluation profileRoEval = HostPathMappingPolicy.Evaluate(
+            fakeUserProfile,
+            isFile: false,
+            FileDeliveryMode.MapReadOnly,
+            dataRootPath: customDataRoot,
+            updatesStagingRootPath: customUpdatesRoot,
+            callerUserProfilePath: fakeUserProfile);
+        Assert.Equal(HostPathPolicyDecision.Allowed, profileRoEval.Decision);
+
+        string nonSystemDriveRoot = string.Equals(systemDriveRoot, @"Z:\", StringComparison.OrdinalIgnoreCase)
+            ? @"Y:\"
+            : @"Z:\";
+        HostPathPolicyEvaluation driveRwEval = HostPathMappingPolicy.Evaluate(
+            nonSystemDriveRoot,
+            isFile: false,
+            FileDeliveryMode.MapReadWrite,
+            dataRootPath: customDataRoot,
+            updatesStagingRootPath: customUpdatesRoot,
+            callerUserProfilePath: fakeUserProfile);
+        Assert.Equal(HostPathPolicyDecision.RequiresDriveRootReadWriteConfirmation, driveRwEval.Decision);
+        Assert.True(driveRwEval.RequiresExplicitConfirmation);
+        Assert.False(driveRwEval.IsBlocked);
+
+        // 4. PathsFileHelper: round-trips & deletes-on-close inside isolated temp root, rejects outside paths.
+        string allowedPathsTemp = Path.Combine(_tempRoot, "paths-temp");
+        string writtenPathsFile = PathsFileHelper.WritePathsFile([safeFile, safeWorkDir], allowedPathsTemp);
+        Assert.True(File.Exists(writtenPathsFile));
+
+        IReadOnlyList<string> consumed = PathsFileHelper.ReadAndConsumePathsFile(writtenPathsFile, allowedPathsTemp);
+        Assert.Equal([safeFile, safeWorkDir], consumed);
+        Assert.False(File.Exists(writtenPathsFile));
+
+        string outsideFile = Path.Combine(_tempRoot, "outside-paths.txt");
+        File.WriteAllText(outsideFile, safeFile);
+        Assert.Throws<UnauthorizedAccessException>(
+            () => PathsFileHelper.ReadAndConsumePathsFile(outsideFile, allowedPathsTemp));
+
+        // 5. No-reparse caller handle pinning rejects NTFS junctions while opening valid local targets cleanly.
+        string junctionDir = Path.Combine(_tempRoot, "junction-escape");
+        CreateNtfsJunction(junctionDir, safeWorkDir);
+        _junctionsToCleanup.Add(junctionDir);
+
+        CallerIdentityInfo currentCaller = new(
+            ProcessId: Environment.ProcessId,
+            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            IsElevatedAdmin: false);
+
+        Assert.ThrowsAny<Exception>(
+            () => PipeSecurityHelper.OpenDirectoryHandleLockedNoReparseAsCaller(currentCaller, junctionDir, requireWriteAccess: false));
+
+        var (dirHandle, dirFinalPath) = PipeSecurityHelper.OpenDirectoryHandleLockedNoReparseAsCaller(
+            currentCaller,
+            safeWorkDir,
+            requireWriteAccess: false);
+        using (dirHandle)
+        {
+            Assert.False(dirHandle.IsInvalid);
+            Assert.False(string.IsNullOrWhiteSpace(dirFinalPath));
+        }
+
+        var pinnedFile = PipeSecurityHelper.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(currentCaller, safeFile);
+        using (pinnedFile.Handle)
+        {
+            Assert.False(pinnedFile.Handle.IsInvalid);
+            byte[] buf = new byte[14];
+            int n = RandomAccess.Read(pinnedFile.Handle, buf.AsSpan(), 0);
+            Assert.Equal("pinned-content", Encoding.UTF8.GetString(buf, 0, n));
         }
     }
 

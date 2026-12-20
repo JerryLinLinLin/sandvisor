@@ -9,6 +9,11 @@ using Sandvisor.Core.Protocols;
 
 namespace Sandvisor.Service.Orchestration;
 
+internal readonly record struct CopiedInBaselineFile(
+    string GuestPath,
+    long SizeBytes,
+    DateTime LastWriteTimeUtc);
+
 internal sealed partial class SandboxTelemetryDatabase : IDisposable
 {
     private sealed record LegacyProcessRow(
@@ -41,8 +46,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private const double QuotaTriggerRatio = 0.95;
     private const double QuotaPruneFraction = 0.15;
 
-    private const int CurrentSchemaVersionNumber = 2;
-    private const string CurrentSchemaVersion = "2";
+    private const int CurrentSchemaVersionNumber = 3;
+    private const string CurrentSchemaVersion = "3";
     private const string MetaKeySchemaVersion = "schema_version";
     private const string MetaKeySandboxName = "sandbox_name";
     private const string MetaKeyLastRuntimeVmId = "last_runtime_vm_id";
@@ -109,8 +114,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         try
         {
             ConfigurePragmasLocked();
-            ValidateExistingSchemaVersionLocked();
-            EnsureSchemaLocked();
+            int? priorSchemaVersion = ValidateExistingSchemaVersionLocked();
+            EnsureSchemaLocked(priorSchemaVersion);
             LoadOrInitializeMetaLocked();
         }
         catch
@@ -434,6 +439,89 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
     }
 
+    public void RecordCopiedInFiles(IReadOnlyList<CopiedInBaselineFile> files, string? ownerSid = null)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        if (files.Count == 0)
+        {
+            return;
+        }
+
+        lock (_syncLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            string nowUtc = FormatUtc(DateTimeOffset.UtcNow);
+            using SqliteTransaction tx = _connection.BeginTransaction();
+
+            if (!string.IsNullOrWhiteSpace(ownerSid)
+                && !string.Equals(_ownerSid, ownerSid.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                _ownerSid = ownerSid.Trim();
+                UpsertMetaLocked(tx, MetaKeyOwnerSid, _ownerSid);
+            }
+
+            using SqliteCommand cmd = _connection.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO copied_in_files (normalized_path, size_bytes, last_write_utc_ticks, recorded_at_utc)
+                VALUES (@path, @sizeBytes, @lastWriteTicks, @recordedAt)
+                ON CONFLICT(normalized_path) DO UPDATE SET
+                    size_bytes = excluded.size_bytes,
+                    last_write_utc_ticks = excluded.last_write_utc_ticks,
+                    recorded_at_utc = excluded.recorded_at_utc;
+                """;
+
+            SqliteParameter pPath = cmd.Parameters.Add("@path", SqliteType.Text);
+            SqliteParameter pSize = cmd.Parameters.Add("@sizeBytes", SqliteType.Integer);
+            SqliteParameter pLastWrite = cmd.Parameters.Add("@lastWriteTicks", SqliteType.Integer);
+            SqliteParameter pRecordedAt = cmd.Parameters.Add("@recordedAt", SqliteType.Text);
+            pRecordedAt.Value = nowUtc;
+
+            for (int i = 0; i < files.Count; i++)
+            {
+                CopiedInBaselineFile file = files[i];
+                if (!TryNormalizeConcreteDrivePath(file.GuestPath, out string normalizedPath))
+                {
+                    continue;
+                }
+
+                DateTime utc = file.LastWriteTimeUtc.Kind == DateTimeKind.Utc
+                    ? file.LastWriteTimeUtc
+                    : file.LastWriteTimeUtc.ToUniversalTime();
+                pPath.Value = normalizedPath;
+                pSize.Value = Math.Max(0L, file.SizeBytes);
+                pLastWrite.Value = utc.Ticks;
+                cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+        }
+    }
+
+    public Dictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)> GetCopiedInBaselineFiles()
+    {
+        lock (_syncLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            var map = new Dictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)>(StringComparer.OrdinalIgnoreCase);
+            using SqliteCommand cmd = _connection.CreateCommand();
+            cmd.CommandText = "SELECT normalized_path, size_bytes, last_write_utc_ticks FROM copied_in_files;";
+
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                string path = reader.GetString(0);
+                long sizeBytes = reader.GetInt64(1);
+                long ticks = Math.Clamp(reader.GetInt64(2), 0L, DateTime.MaxValue.Ticks);
+                map[path] = (sizeBytes, new DateTime(ticks, DateTimeKind.Utc));
+            }
+
+            return map;
+        }
+    }
+
     public void MergeGuestBatch(
         string? sandboxName,
         GuestTelemetryBatch batch,
@@ -694,9 +782,14 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         ExecuteNonQueryLocked("PRAGMA busy_timeout = 5000;");
     }
 
-    private void EnsureSchemaLocked()
+    private void EnsureSchemaLocked(int? priorSchemaVersion)
     {
         UpgradeProcessesTableIfLegacyLocked();
+
+        if (priorSchemaVersion is int v && v >= 2 && v < CurrentSchemaVersionNumber)
+        {
+            TryBackupLegacyDatabaseBestEffort(string.Create(CultureInfo.InvariantCulture, $".bak-v{v}"));
+        }
 
         ExecuteNonQueryLocked(
             """
@@ -799,10 +892,17 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             CREATE INDEX IF NOT EXISTS idx_network_events_timestamp ON network_events(timestamp_utc);
             CREATE INDEX IF NOT EXISTS idx_network_events_is_blocked ON network_events(is_blocked);
             CREATE INDEX IF NOT EXISTS idx_network_events_protocol ON network_events(protocol);
+
+            CREATE TABLE IF NOT EXISTS copied_in_files (
+                normalized_path TEXT PRIMARY KEY COLLATE NOCASE,
+                size_bytes INTEGER NOT NULL,
+                last_write_utc_ticks INTEGER NOT NULL,
+                recorded_at_utc TEXT NOT NULL
+            );
             """);
     }
 
-    private void ValidateExistingSchemaVersionLocked()
+    private int? ValidateExistingSchemaVersionLocked()
     {
         bool metaTableExists;
         using (SqliteCommand tableCmd = _connection.CreateCommand())
@@ -814,7 +914,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
         if (!metaTableExists)
         {
-            return;
+            return null;
         }
 
         string? rawSchemaVersion = null;
@@ -835,7 +935,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
         if (string.IsNullOrWhiteSpace(rawSchemaVersion))
         {
-            return;
+            return null;
         }
 
         if (!int.TryParse(rawSchemaVersion.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int storedVersion))
@@ -853,6 +953,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 $"Telemetry database '{DbPath}' has unsupported future schema version {storedVersion} (max supported {CurrentSchemaVersionNumber}).",
                 SQLitePCL.raw.SQLITE_SCHEMA);
         }
+
+        return storedVersion;
     }
 
     private void UpgradeProcessesTableIfLegacyLocked()

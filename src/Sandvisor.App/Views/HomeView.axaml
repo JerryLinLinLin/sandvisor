@@ -19,8 +19,8 @@
               IsEnabled="{Binding IsHomeComposerEnabled}"
               Opacity="{Binding HomeComposerOpacity}">
           <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="*" MinWidth="220" />
-            <ColumnDefinition Width="0.72*" MinWidth="332" MaxWidth="440" />
+            <ColumnDefinition Width="*" MinWidth="206" />
+            <ColumnDefinition Width="0.72*" MinWidth="346" MaxWidth="440" />
           </Grid.ColumnDefinitions>
           <!-- Left (57%): Recessed Drop Well with Matched Left Corners -->
           <Border x:Name="HeroDropZone"
@@ -45,6 +45,7 @@
                        FontWeight="SemiBold"
                        HorizontalAlignment="Center"
                        TextAlignment="Center"
+                       TextWrapping="Wrap"
                        Margin="0,0,0,20" />
 
             <StackPanel Orientation="Horizontal"
@@ -73,17 +74,17 @@
         <Border Grid.Column="1"
                 Background="{DynamicResource MainBgBrush}"
                 CornerRadius="0,11,11,0"
-                Padding="18,32">
-          <StackPanel VerticalAlignment="Top" Spacing="14">
+                Padding="16,20">
+          <StackPanel VerticalAlignment="Top" Spacing="11">
             <!-- Row 1: Target (New | Existing) -->
-            <Grid ColumnDefinitions="*,206" MinHeight="29">
+            <Grid ColumnDefinitions="*,202" MinHeight="29">
               <TextBlock Grid.Column="0"
                          Text="{Binding HomeTarget, Source={x:Static loc:Loc.Instance}}"
                          FontSize="12.5"
                          FontWeight="Medium"
                          Foreground="{DynamicResource InkSecondaryBrush}"
                          VerticalAlignment="Center"
-                         Margin="0,0,8,0"
+                         Margin="0,0,6,0"
                          TextTrimming="CharacterEllipsis" />
               <Border Grid.Column="1" Classes="SegTrack" VerticalAlignment="Center">
                 <Grid ColumnDefinitions="*,2,*">
@@ -102,11 +103,58 @@
               </Border>
             </Grid>
 
+            <!-- Row 1B: File Access Dropdown (Icon-Led SelectField — Visible in BOTH New & Existing Modes) -->
+            <Grid x:Name="HomeFileAccessRow" ColumnDefinitions="*,202" MinHeight="29">
+              <Grid Grid.Column="0" ColumnDefinitions="*,Auto" VerticalAlignment="Center" Margin="0,0,6,0" HorizontalAlignment="Left">
+                <TextBlock Grid.Column="0"
+                           Text="{Binding HomeFileAccess, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12.5"
+                           FontWeight="Medium"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <controls:InfoTip Grid.Column="1"
+                                  Margin="4,0,0,0"
+                                  Tip="{Binding TipHomeFileAccess, Source={x:Static loc:Loc.Instance}}" />
+              </Grid>
+              <ComboBox x:Name="HomeFileAccessComboBox"
+                        Grid.Column="1"
+                        Classes="SelectField"
+                        HorizontalAlignment="Stretch"
+                        VerticalAlignment="Center"
+                        ItemsSource="{Binding HomeFileDeliveryOptions}"
+                        SelectedItem="{Binding SelectedHomeFileDeliveryOption}">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:HomeFileDeliveryOptionItem">
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="7"
+                                VerticalAlignment="Center"
+                                Background="Transparent"
+                                ToolTip.Tip="{Binding Tooltip}">
+                      <controls:SvgIcon Kind="{Binding Icon}"
+                                        IconSize="13.5"
+                                        Foreground="{DynamicResource InkSecondaryBrush}"
+                                        IsVisible="{Binding IsNormal}"
+                                        VerticalAlignment="Center" />
+                      <controls:SvgIcon Kind="{Binding Icon}"
+                                        IconSize="13.5"
+                                        Foreground="{DynamicResource DotWarnBrush}"
+                                        IsVisible="{Binding IsWarning}"
+                                        VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding Label}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+            </Grid>
+
             <!-- Mode A: New Sandbox Options -->
-            <StackPanel IsVisible="{Binding IsTargetNew}" Spacing="14">
+            <StackPanel IsVisible="{Binding IsTargetNew}" Spacing="11">
               <!-- Row 2: After closing (Auto-clean | Keep data) -->
-              <Grid ColumnDefinitions="*,206" MinHeight="29">
-                <Grid Grid.Column="0" ColumnDefinitions="*,Auto" VerticalAlignment="Center" Margin="0,0,8,0" HorizontalAlignment="Left">
+              <Grid ColumnDefinitions="*,202" MinHeight="29">
+                <Grid Grid.Column="0" ColumnDefinitions="*,Auto" VerticalAlignment="Center" Margin="0,0,6,0" HorizontalAlignment="Left">
                   <TextBlock Grid.Column="0"
                              Text="{Binding HomePrefAfterClose, Source={x:Static loc:Loc.Instance}}"
                              FontSize="12.5"
@@ -137,8 +185,8 @@
               </Grid>
 
               <!-- Row 3: Network (Offline | Internet | Custom) -->
-              <Grid ColumnDefinitions="*,206" MinHeight="29">
-                <Grid Grid.Column="0" ColumnDefinitions="*,Auto" VerticalAlignment="Center" Margin="0,0,8,0" HorizontalAlignment="Left">
+              <Grid ColumnDefinitions="*,202" MinHeight="29">
+                <Grid Grid.Column="0" ColumnDefinitions="*,Auto" VerticalAlignment="Center" Margin="0,0,6,0" HorizontalAlignment="Left">
                   <TextBlock Grid.Column="0"
                              Text="{Binding HomePrefNetwork, Source={x:Static loc:Loc.Instance}}"
                              FontSize="12.5"
@@ -176,14 +224,14 @@
               </Grid>
 
               <!-- Row 4: Template Dropdown (Real Compatible Templates Only) -->
-              <Grid ColumnDefinitions="*,206" MinHeight="29">
+              <Grid ColumnDefinitions="*,202" MinHeight="29">
                 <TextBlock Grid.Column="0"
                            Text="{Binding HomePrefEnvironment, Source={x:Static loc:Loc.Instance}}"
                            FontSize="12.5"
                            FontWeight="Medium"
                            Foreground="{DynamicResource InkSecondaryBrush}"
                            VerticalAlignment="Center"
-                           Margin="0,0,8,0"
+                           Margin="0,0,6,0"
                            TextTrimming="CharacterEllipsis" />
                 <Panel Grid.Column="1" VerticalAlignment="Center">
                   <ComboBox Classes="SelectField"
@@ -209,13 +257,13 @@
                 </Panel>
               </Grid>
 
-              <!-- Hairline Divider Separating Core vs Quick Overrides (18px Breathing Room Each Side) -->
+              <!-- Hairline Divider Separating Core vs Quick Overrides -->
               <Border Height="1"
-                      Margin="0,4,0,4"
+                      Margin="0,2,0,2"
                       Background="{DynamicResource LineBrush}" />
 
               <!-- Row 5: Clipboard -->
-              <Grid ColumnDefinitions="*,206" MinHeight="29">
+              <Grid ColumnDefinitions="*,202" MinHeight="29">
                 <Grid Grid.Column="0" ColumnDefinitions="*,Auto" VerticalAlignment="Center" Margin="0,0,8,0" HorizontalAlignment="Left">
                   <TextBlock Grid.Column="0"
                              Text="{Binding SandboxesClipboard, Source={x:Static loc:Loc.Instance}}"
@@ -307,7 +355,7 @@
 
             <!-- Mode B: Existing Sandbox Picker (Top-Anchored + Quiet Summary) -->
             <StackPanel IsVisible="{Binding IsTargetExisting}" Spacing="12">
-              <Grid ColumnDefinitions="*,206" MinHeight="29">
+              <Grid ColumnDefinitions="*,202" MinHeight="29">
                 <TextBlock Grid.Column="0"
                            Text="{Binding HomePickSandbox, Source={x:Static loc:Loc.Instance}}"
                            FontSize="12.5"
@@ -460,70 +508,120 @@
           </Border>
         </Border>
 
-        <!-- ACTIVE LAUNCHING VIEW: Pure Minimal Checklist Only (✓ / Spinner + One Explanatory Line) -->
+        <!-- ACTIVE LAUNCHING VIEW: Checklist + Live Copy Progress Bar + Cancel / Continue in Background -->
         <Border x:Name="HomeLaunchStatusPanel"
                 CornerRadius="11"
                 Background="{DynamicResource SubtleBgBrush}"
-                Padding="36,32"
-                IsVisible="{Binding IsHomeLaunching}">
-          <ItemsControl ItemsSource="{Binding HomeLaunchSteps}"
-                        HorizontalAlignment="Center"
-                        VerticalAlignment="Center"
-                        MinWidth="260">
-            <ItemsControl.ItemsPanel>
-              <ItemsPanelTemplate>
-                <StackPanel Spacing="15" />
-              </ItemsPanelTemplate>
-            </ItemsControl.ItemsPanel>
-            <ItemsControl.ItemTemplate>
-              <DataTemplate x:DataType="vm:HomeLaunchStepItem">
-                <StackPanel Orientation="Horizontal"
-                            Spacing="12"
-                            VerticalAlignment="Center">
-                  <Panel Width="18" Height="18" VerticalAlignment="Center">
-                    <controls:SvgIcon Kind="Check"
-                                      IconSize="16"
-                                      StrokeThickness="2.4"
-                                      Foreground="{DynamicResource DotOnBrush}"
-                                      HorizontalAlignment="Center"
-                                      VerticalAlignment="Center"
-                                      IsVisible="{Binding IsCompleted}" />
-                    <Panel Width="15"
-                           Height="15"
-                           HorizontalAlignment="Center"
-                           VerticalAlignment="Center"
-                           IsVisible="{Binding IsActive}">
-                      <Ellipse Width="15"
-                               Height="15"
-                               Stroke="{DynamicResource LineStrongBrush}"
-                               StrokeThickness="2" />
-                      <Arc Classes="OnboardingSpinner"
-                           Width="15"
-                           Height="15"
-                           StartAngle="0"
-                           SweepAngle="100"
-                           Stroke="{DynamicResource AccentTextBrush}"
-                           StrokeThickness="2"
-                           StrokeLineCap="Round" />
+                Padding="36,28"
+                IsVisible="{Binding IsHomeLaunchingOverlayVisible}">
+          <StackPanel HorizontalAlignment="Center"
+                      VerticalAlignment="Center"
+                      Spacing="16"
+                      MinWidth="300"
+                      MaxWidth="440">
+            <ItemsControl ItemsSource="{Binding HomeLaunchSteps}"
+                          HorizontalAlignment="Left">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <StackPanel Spacing="14" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:HomeLaunchStepItem">
+                  <StackPanel Orientation="Horizontal"
+                              Spacing="12"
+                              VerticalAlignment="Center">
+                    <Panel Width="18" Height="18" VerticalAlignment="Center">
+                      <controls:SvgIcon Kind="Check"
+                                        IconSize="16"
+                                        StrokeThickness="2.4"
+                                        Foreground="{DynamicResource DotOnBrush}"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center"
+                                        IsVisible="{Binding IsCompleted}" />
+                      <Panel Width="15"
+                             Height="15"
+                             HorizontalAlignment="Center"
+                             VerticalAlignment="Center"
+                             IsVisible="{Binding IsActive}">
+                        <Ellipse Width="15"
+                                 Height="15"
+                                 Stroke="{DynamicResource LineStrongBrush}"
+                                 StrokeThickness="2" />
+                        <Arc Classes="OnboardingSpinner"
+                             Width="15"
+                             Height="15"
+                             StartAngle="0"
+                             SweepAngle="100"
+                             Stroke="{DynamicResource AccentTextBrush}"
+                             StrokeThickness="2"
+                             StrokeLineCap="Round" />
+                      </Panel>
                     </Panel>
-                  </Panel>
 
-                  <TextBlock Text="{Binding DisplayText}"
-                             FontSize="14"
-                             FontWeight="Normal"
-                             Foreground="{DynamicResource InkSecondaryBrush}"
-                             VerticalAlignment="Center"
-                             IsVisible="{Binding IsCompleted}" />
-                  <TextBlock Text="{Binding DisplayText}"
-                             FontSize="14"
-                             FontWeight="Medium"
-                             Foreground="{DynamicResource InkBrush}"
-                             VerticalAlignment="Center"
-                             IsVisible="{Binding IsActive}" />
-                </StackPanel>
-              </DataTemplate>
-            </ItemsControl.ItemTemplate>
-          </ItemsControl>
+                    <TextBlock Text="{Binding DisplayText}"
+                               FontSize="14"
+                               FontWeight="Normal"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               VerticalAlignment="Center"
+                               IsVisible="{Binding IsCompleted}" />
+                    <TextBlock Text="{Binding DisplayText}"
+                               FontSize="14"
+                               FontWeight="Medium"
+                               Foreground="{DynamicResource InkBrush}"
+                               VerticalAlignment="Center"
+                               IsVisible="{Binding IsActive}" />
+                  </StackPanel>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+
+            <!-- Live Directory / File Copy Progress Block -->
+            <StackPanel x:Name="HomeCopyProgressBlock"
+                        IsVisible="{Binding IsHomeCopyProgressActive}"
+                        Spacing="6">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Grid.Column="0"
+                           Text="{Binding HomeCopyProgressSummaryText}"
+                           ToolTip.Tip="{Binding HomeCopyProgressSummaryText}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           Margin="0,0,8,0"
+                           VerticalAlignment="Center" />
+                <TextBlock Grid.Column="1"
+                           Text="{Binding HomeCopyProgressPercentText}"
+                           FontFamily="{StaticResource MonoFontFamily}"
+                           FontSize="11.5"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           VerticalAlignment="Center"
+                           IsVisible="{Binding !IsHomeCopyIndeterminate}" />
+              </Grid>
+              <ProgressBar Classes="FlatProgress"
+                           Height="5"
+                           MinHeight="5"
+                           Minimum="0"
+                           Maximum="100"
+                           IsIndeterminate="{Binding IsHomeCopyIndeterminate}"
+                           Value="{Binding HomeCopyProgressPercent}" />
+            </StackPanel>
+
+            <!-- Subtle Actions While Copying (Continue in background | Cancel) -->
+            <StackPanel Orientation="Horizontal"
+                        HorizontalAlignment="Left"
+                        Spacing="8"
+                        IsVisible="{Binding CanCancelHomeLaunch}">
+              <Button x:Name="HomeContinueInBackgroundButton"
+                      Classes="BtnQuiet Compact"
+                      Command="{Binding ContinueLaunchInBackgroundCommand}"
+                      Content="{Binding HomeLaunchContinueInBackground, Source={x:Static loc:Loc.Instance}}" />
+              <Button x:Name="HomeCancelLaunchButton"
+                      Classes="BtnSecondary Compact"
+                      IsEnabled="{Binding !IsCancellingHomeLaunch}"
+                      Command="{Binding CancelHomeLaunchCommand}"
+                      Content="{Binding HomeCancelButtonText}" />
+            </StackPanel>
+          </StackPanel>
         </Border>
       </Panel>
     </Border>
@@ -660,6 +758,16 @@
                                           Foreground="{DynamicResource DotWarnBrush}" />
                       </Border>
 
+                      <!-- Active Read-Write Host Folder Indicator (Strictly Running + Not Outdated + Active RW Share) -->
+                      <Border Background="Transparent"
+                              Padding="2"
+                              IsVisible="{Binding ShowReadWriteShareIcon}"
+                              ToolTip.Tip="{Binding ReadWriteShareTooltip}">
+                        <controls:SvgIcon Kind="FolderPen"
+                                          IconSize="14"
+                                          Foreground="{DynamicResource DotWarnBrush}" />
+                      </Border>
+
                       <!-- Quiet Network Icon with Tooltip -->
                       <Border Background="Transparent"
                               Padding="2"
@@ -682,14 +790,16 @@
 
                       <!-- Row Action Icon Buttons -->
                       <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                        <Button Classes="IconBtn"
-                                Click="OnOpenFileInSandboxClick"
-                                Tag="{Binding}"
-                                IsEnabled="{Binding CanOpenFile}"
-                                ToolTip.Tip="{Binding OpenFileTooltip}"
-                                ToolTip.ShowOnDisabled="True">
-                          <controls:SvgIcon Kind="FilePlus" IconSize="16" />
-                        </Button>
+                        <Panel IsEnabled="{Binding !$parent[UserControl].((vm:MainViewModel)DataContext).IsHomeLaunching}">
+                          <Button Classes="IconBtn"
+                                  Click="OnOpenFileInSandboxClick"
+                                  Tag="{Binding}"
+                                  IsEnabled="{Binding CanOpenFile}"
+                                  ToolTip.Tip="{Binding OpenFileTooltip}"
+                                  ToolTip.ShowOnDisabled="True">
+                            <controls:SvgIcon Kind="FilePlus" IconSize="16" />
+                          </Button>
+                        </Panel>
 
                         <Button Classes="IconBtn"
                                 Classes.Danger="{Binding IsAgentUnresponsive}"

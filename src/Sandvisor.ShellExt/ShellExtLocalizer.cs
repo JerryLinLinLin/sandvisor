@@ -45,6 +45,24 @@ internal static partial class ShellExtLocalizer
     private static readonly FrozenDictionary<string, LocaleRule> s_rulesByCode =
         BuildRuleIndex(s_supportedRules);
 
+    public static string Format(string key, params object[] args)
+    {
+        string template = Get(key);
+        if (args.Length == 0)
+        {
+            return template;
+        }
+
+        try
+        {
+            return string.Format(CultureInfo.CurrentCulture, template, args);
+        }
+        catch (FormatException)
+        {
+            return template;
+        }
+    }
+
     public static string Get(string key)
     {
         if (string.IsNullOrEmpty(key))
