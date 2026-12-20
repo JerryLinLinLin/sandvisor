@@ -1161,6 +1161,65 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         }
     }
 
+    [Fact]
+    public void Win32TrayIconHoverDwellEnforcesOneSecondStationaryDelayAndRespectsSystemPolicy()
+    {
+        // Real Win32 SystemParametersInfoW query enforces the >= 1s floor and sane jitter bounds.
+        Win32TrayIcon.HoverDwellPolicy livePolicy = Win32TrayIcon.QuerySystemHoverDwellPolicy();
+        Assert.InRange(
+            livePolicy.ThresholdMs,
+            Win32TrayIcon.MinimumHoverDwellThresholdMs,
+            Win32TrayIcon.MaximumHoverDwellThresholdMs);
+        Assert.InRange(livePolicy.MaxDeltaX, 1, 12);
+        Assert.InRange(livePolicy.MaxDeltaY, 1, 12);
+
+        // Windows default 400ms / 4x4px is raised to the 1000ms floor with +/-2px stationary tolerance.
+        Win32TrayIcon.HoverDwellPolicy defaultPolicy = Win32TrayIcon.HoverDwellPolicy.FromSystemParameters(400u, 4u, 4u);
+        Assert.Equal(1000L, defaultPolicy.ThresholdMs);
+        Assert.Equal(2, defaultPolicy.MaxDeltaX);
+        Assert.Equal(2, defaultPolicy.MaxDeltaY);
+
+        // User-configured slower Windows hover times are preserved, while corrupt extreme values are clamped.
+        Win32TrayIcon.HoverDwellPolicy slowerPolicy = Win32TrayIcon.HoverDwellPolicy.FromSystemParameters(1600u, 8u, 6u);
+        Assert.Equal(1600L, slowerPolicy.ThresholdMs);
+        Assert.Equal(4, slowerPolicy.MaxDeltaX);
+        Assert.Equal(3, slowerPolicy.MaxDeltaY);
+
+        Win32TrayIcon.HoverDwellPolicy clampedZero = Win32TrayIcon.HoverDwellPolicy.FromSystemParameters(0u, 0u, 0u);
+        Assert.Equal(1000L, clampedZero.ThresholdMs);
+        Assert.Equal(2, clampedZero.MaxDeltaX);
+        Assert.Equal(2, clampedZero.MaxDeltaY);
+
+        Win32TrayIcon.HoverDwellPolicy clampedHuge = Win32TrayIcon.HoverDwellPolicy.FromSystemParameters(uint.MaxValue, 500u, 500u);
+        Assert.Equal(Win32TrayIcon.MaximumHoverDwellThresholdMs, clampedHuge.ThresholdMs);
+        Assert.Equal(12, clampedHuge.MaxDeltaX);
+        Assert.Equal(12, clampedHuge.MaxDeltaY);
+
+        // Stationary hover with minor micro-jitter (+/-2px) must not trigger before 1000ms and fires at 1000ms.
+        var tracker = new Win32TrayIcon.HoverDwellTracker();
+        tracker.Arm(1700, 1050, nowTickMs: 10_000, defaultPolicy);
+        Assert.True(tracker.IsArmed);
+
+        tracker.TrackPointer(1701, 1051, nowTickMs: 10_200);
+        Assert.False(tracker.EvaluateTick(1702, 1048, nowTickMs: 10_350));
+        tracker.TrackPointer(1698, 1052, nowTickMs: 10_500);
+        Assert.False(tracker.EvaluateTick(1700, 1050, nowTickMs: 10_999));
+        Assert.True(tracker.EvaluateTick(1701, 1049, nowTickMs: 11_000));
+
+        // Slow pointer creep beyond the fixed stationary box resets the 1000ms timer cleanly.
+        tracker.Reset();
+        Assert.False(tracker.IsArmed);
+        Assert.False(tracker.EvaluateTick(1700, 1050, nowTickMs: 25_000));
+
+        tracker.Arm(1700, 1050, nowTickMs: 20_000, defaultPolicy);
+        tracker.TrackPointer(1701, 1050, nowTickMs: 20_300);
+        tracker.TrackPointer(1702, 1050, nowTickMs: 20_600);
+        Assert.False(tracker.EvaluateTick(1703, 1050, nowTickMs: 20_800)); // >2px from anchor (1700) resets dwell start to 20_800
+        Assert.False(tracker.EvaluateTick(1703, 1050, nowTickMs: 21_200));
+        Assert.False(tracker.EvaluateTick(1704, 1050, nowTickMs: 21_799));
+        Assert.True(tracker.EvaluateTick(1704, 1050, nowTickMs: 21_800));
+    }
+
     public ValueTask DisposeAsync()
     {
         try
