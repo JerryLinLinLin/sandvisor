@@ -1860,6 +1860,330 @@ public sealed partial class BehaviorTelemetryEndToEndTests
         }
     }
 
+    [Fact]
+    public async Task IdleTelemetryPollingLazilyDefersSqliteCreationAndSkipsEmptyWalTransactionsWhilePreservingProcessLifecycle()
+    {
+        const string SandboxId = "eph-idle-sqlite-perf";
+        const string SandboxName = "Idle Telemetry Perf Lab";
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorIdleTelemetry_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        string dbPath = SandboxTelemetryDatabase.GetDatabasePath(workspace, SandboxId);
+        string walPath = dbPath + "-wal";
+
+        Process? liveChild = null;
+        try
+        {
+            using var configStore = new SandvisorConfigStore(workspace);
+            configStore.EnsureDirectoryStructure();
+
+            using var collector = new KernelTelemetryCollector(
+                sessionName: $"SandvisorIdlePerfTest_{Guid.NewGuid():N}",
+                enableEtwSession: false);
+            await using var mountManager = new Plan9MountManager(startWinFspDispatcher: false);
+            await using GuestControlServer guestServer = GuestControlServer.CreateForTcpLoopback(
+                listenPort: 0,
+                mountManager: mountManager,
+                ownsMountManager: false,
+                telemetryCollector: collector,
+                ownsTelemetryCollector: false);
+            guestServer.Start();
+            int tcpPort = guestServer.LocalListenPort!.Value;
+
+            var guestClient = new GuestControlClient(
+                logger: NullLogger.Instance,
+                customStreamConnector: async (_, token) =>
+                {
+                    var tcp = new TcpClient();
+                    await tcp.ConnectAsync(IPAddress.Loopback, tcpPort, token).ConfigureAwait(false);
+                    tcp.NoDelay = true;
+                    return tcp.GetStream();
+                });
+
+            var hcs = new HcsComputeManager();
+            using var hcn = new HcnNetworkManager();
+            var vhdx = new VhdxManager();
+            await using var standby = new WarmStandbyPool(configStore, hcs, hcn, vhdx);
+            var runtime = new SandboxRuntimeCoordinator(configStore, hcs, hcn, vhdx, standby, guestClient, NullLogger.Instance);
+            using var coordinator = new SandboxTelemetryCoordinator(configStore, guestClient, runtime);
+
+            Guid runtimeVmId = Guid.NewGuid();
+            string ownerSid = PipeSecurityHelper.GetCurrentUserSid();
+            await using var rdpTunnel = new LoopbackHvSocketTunnel(
+                static _ => Task.FromResult<Stream>(new MemoryStream()),
+                authorizedUserSid: ownerSid);
+            _ = rdpTunnel.Start();
+
+            using var sessionHandle = new SafeHcsSystemHandle();
+            var session = new ActiveSandboxSession(
+                sandboxId: SandboxId,
+                computeSystemId: runtimeVmId.ToString("D"),
+                runtimeVmId: runtimeVmId,
+                name: SandboxName,
+                templateId: "tpl-idle-perf",
+                lifecycleMode: LifecycleMode.Ephemeral,
+                vhdxPath: Path.Combine(workspace, "eph.vhdx"),
+                vmgsPath: Path.Combine(workspace, "eph.vmgs"),
+                systemHandle: sessionHandle,
+                rdpTunnel: rdpTunnel,
+                networkEndpoint: null,
+                effectiveNetwork: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                borderAccentHex: "#0071E3",
+                guestUsername: SandvisorConstants.DefaultGuestUsername,
+                protectedPasswordBase64: string.Empty,
+                ownerSid: ownerSid,
+                isTemplateMaintenance: false,
+                maintenanceTemplateId: null,
+                hasPlan9Device: false,
+                canSaveVmState: false,
+                initialProfileMounts: null,
+                initialExtraShares: null,
+                initialState: SandboxInstanceState.Running,
+                startedAtUtc: DateTimeOffset.UtcNow,
+                initialTelemetryEnabled: true);
+            session.LastKnownAgentInstanceId = guestServer.AgentInstanceId;
+            runtime.RegisterRunningSessionInternal(session);
+
+            static long GetLiveFileLength(string path)
+            {
+                if (!File.Exists(path))
+                {
+                    return 0L;
+                }
+
+                using var fs = new FileStream(
+                    path,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                return fs.Length;
+            }
+
+            var caller = new CallerIdentityInfo(Environment.ProcessId, ownerSid, IsElevatedAdmin: true);
+
+            // 1. Repeated idle polls before any tracked process or event must NOT create SQLite files on disk.
+            for (int i = 0; i < 3; i++)
+            {
+                await coordinator.PollRunningSessionAsync(session, ct);
+            }
+
+            Assert.False(File.Exists(dbPath));
+            Assert.False(File.Exists(walPath));
+            Assert.Equal(0, coordinator.OpenDatabaseCount);
+
+            // 2. Start a real OS child process and track it as a root process -> DB lazily created on next poll.
+            string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+            liveChild = Process.Start(new ProcessStartInfo
+            {
+                FileName = cmdPath,
+                Arguments = "/q /k",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            Assert.NotNull(liveChild);
+
+            collector.RegisterTrackedRootProcess(liveChild.Id, cmdPath, "\"cmd.exe\" /q /k");
+            await coordinator.PollRunningSessionAsync(session, ct);
+
+            Assert.True(File.Exists(dbPath));
+            Assert.Equal(1, coordinator.OpenDatabaseCount);
+
+            IpcResponse summaryAlive = await coordinator.HandleGetSandboxTelemetrySummaryAsync(
+                Guid.NewGuid().ToString("N"),
+                SandboxId,
+                caller,
+                ct);
+            Assert.True(summaryAlive.Success, summaryAlive.ErrorMessage);
+            Assert.NotNull(summaryAlive.TelemetrySummary);
+            Assert.Equal(1, summaryAlive.TelemetrySummary.ProcessCount);
+            TelemetryProcessRecord trackedProc = Assert.Single(summaryAlive.TelemetrySummary.GraphProcesses);
+            Assert.Equal(liveChild.Id, trackedProc.ProcessId);
+            Assert.True(trackedProc.IsAlive);
+
+            // Verify GuestControlServer omits unchanged processes when AfterProcessRevision matches current revision.
+            GuestTelemetryBatch? initialWithRev = await guestClient.GetTelemetryAsync(
+                runtimeVmId,
+                afterSequence: 0,
+                afterProcessRevision: null,
+                cancellationToken: ct);
+            Assert.NotNull(initialWithRev);
+            Assert.NotNull(initialWithRev.ProcessRevision);
+            Assert.Single(initialWithRev.Processes);
+
+            GuestTelemetryBatch? unchangedBatch = await guestClient.GetTelemetryAsync(
+                runtimeVmId,
+                afterSequence: initialWithRev.LastSequence,
+                afterProcessRevision: initialWithRev.ProcessRevision,
+                cancellationToken: ct);
+            Assert.NotNull(unchangedBatch);
+            Assert.Equal(initialWithRev.ProcessRevision, unchangedBatch.ProcessRevision);
+            Assert.Empty(unchangedBatch.Processes);
+            Assert.Null(unchangedBatch.ProcessIconsBase64);
+
+            // 3. Repeated idle polls must produce ZERO live WAL file growth / write transactions
+            //    even while LastSequence == 0 and a tracked process has a cached icon.
+            long walSizeBeforeIdle = GetLiveFileLength(walPath);
+            long seqBeforeIdle = summaryAlive.TelemetrySummary.LastSequence;
+            for (int i = 0; i < 5; i++)
+            {
+                await coordinator.PollRunningSessionAsync(session, ct);
+            }
+
+            long walSizeAfterIdle = GetLiveFileLength(walPath);
+            Assert.Equal(walSizeBeforeIdle, walSizeAfterIdle);
+
+            // 4. Exit the real child process with ZERO file/reg/net events -> ProcessRevision advances and IsAlive becomes false.
+            liveChild.StandardInput.Close();
+            Assert.True(liveChild.WaitForExit(10_000), "Child cmd.exe did not exit cleanly.");
+            liveChild.Dispose();
+            liveChild = null;
+
+            await coordinator.PollRunningSessionAsync(session, ct);
+
+            IpcResponse summaryExited = await coordinator.HandleGetSandboxTelemetrySummaryAsync(
+                Guid.NewGuid().ToString("N"),
+                SandboxId,
+                caller,
+                ct);
+            Assert.True(summaryExited.Success, summaryExited.ErrorMessage);
+            Assert.NotNull(summaryExited.TelemetrySummary);
+            TelemetryProcessRecord exitedProc = Assert.Single(summaryExited.TelemetrySummary.GraphProcesses);
+            Assert.False(exitedProc.IsAlive);
+            Assert.NotNull(exitedProc.ExitedAtUtc);
+            Assert.True(summaryExited.TelemetrySummary.LastSequence > seqBeforeIdle);
+
+            // 5. Tier-A backward compatibility: legacy GuestAgent batch (ProcessRevision = null, unchanged full process list)
+            //    must merge cleanly without bumping global sequence or writing redundant meta updates.
+            long seqAfterExit = summaryExited.TelemetrySummary.LastSequence;
+            long walSizeBeforeLegacyNoop = GetLiveFileLength(walPath);
+            var legacyUnchangedBatch = new GuestTelemetryBatch(
+                LastSequence: initialWithRev.LastSequence,
+                Processes: [exitedProc],
+                Files: [],
+                Registry: [],
+                Network: [],
+                ProcessIconsBase64: initialWithRev.ProcessIconsBase64,
+                AgentInstanceId: initialWithRev.AgentInstanceId,
+                ProcessRevision: null);
+            coordinator.MergeGuestBatch(SandboxId, SandboxName, legacyUnchangedBatch, runtimeVmId, ownerSid);
+
+            long walSizeAfterLegacyNoop = GetLiveFileLength(walPath);
+            Assert.Equal(walSizeBeforeLegacyNoop, walSizeAfterLegacyNoop);
+
+            IpcResponse summaryAfterLegacy = await coordinator.HandleGetSandboxTelemetrySummaryAsync(
+                Guid.NewGuid().ToString("N"),
+                SandboxId,
+                caller,
+                ct);
+            Assert.True(summaryAfterLegacy.Success, summaryAfterLegacy.ErrorMessage);
+            Assert.Equal(seqAfterExit, summaryAfterLegacy.TelemetrySummary!.LastSequence);
+
+            // 6. Regression: if GuestAgent restarts in-guest BEFORE the watcher updates session.LastKnownAgentInstanceId
+            //    (so session.LastKnownAgentInstanceId still holds the old agent ID) AND its new ProcessRevision collides
+            //    with the stale revision sent on poll #1, repeated polls must NOT revert SQLite back to the old agent ID
+            //    or mark live processes from the restarted agent exited, and must still capture the restarted agent's process.
+            using var restartedCollector = new KernelTelemetryCollector(
+                sessionName: $"SandvisorIdlePerfRestarted_{Guid.NewGuid():N}",
+                enableEtwSession: false);
+            await using var restartedMountManager = new Plan9MountManager(startWinFspDispatcher: false);
+            await using GuestControlServer restartedServer = GuestControlServer.CreateForTcpLoopback(
+                listenPort: 0,
+                mountManager: restartedMountManager,
+                ownsMountManager: false,
+                telemetryCollector: restartedCollector,
+                ownsTelemetryCollector: false);
+            restartedServer.Start();
+            tcpPort = restartedServer.LocalListenPort!.Value;
+
+            // Bump restartedCollector's ProcessRevision to 2 (exact collision with old agent) while keeping a live process.
+            using Process? probeExitChild = Process.Start(new ProcessStartInfo
+            {
+                FileName = cmdPath,
+                Arguments = "/c exit 0",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            });
+            Assert.NotNull(probeExitChild);
+            restartedCollector.RegisterTrackedRootProcess(probeExitChild.Id, cmdPath, "\"cmd.exe\" /c exit 0");
+            _ = restartedCollector.DrainOrGetSince(0, restartedServer.AgentInstanceId); // rev = 1
+            Assert.True(probeExitChild.WaitForExit(10_000));
+
+            liveChild = Process.Start(new ProcessStartInfo
+            {
+                FileName = cmdPath,
+                Arguments = "/q /k",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            Assert.NotNull(liveChild);
+            int restartedLivePid = liveChild.Id;
+            restartedCollector.RegisterTrackedRootProcess(restartedLivePid, cmdPath, "\"cmd.exe\" /q /k --restarted-live");
+            _ = restartedCollector.DrainOrGetSince(0, restartedServer.AgentInstanceId); // rev = 2 (exact collision!)
+
+            // Poll #1 detects restart + colliding revision while session.LastKnownAgentInstanceId is STILL the old agent!
+            await coordinator.PollRunningSessionAsync(session, ct);
+            // Poll #2 fetches the restarted agent's live process without reverting DB back to old agent!
+            await coordinator.PollRunningSessionAsync(session, ct);
+            // Poll #3 (still with stale session.LastKnownAgentInstanceId) must NOT revert DB or mark restartedLivePid exited!
+            await coordinator.PollRunningSessionAsync(session, ct);
+
+            IpcResponse summaryAfterRestart = await coordinator.HandleGetSandboxTelemetrySummaryAsync(
+                Guid.NewGuid().ToString("N"),
+                SandboxId,
+                caller,
+                ct);
+            Assert.True(summaryAfterRestart.Success, summaryAfterRestart.ErrorMessage);
+            TelemetryProcessRecord liveAfterRestart = Assert.Single(
+                summaryAfterRestart.TelemetrySummary!.GraphProcesses,
+                p => p.ProcessId == restartedLivePid
+                    && string.Equals(p.CommandLine, "\"cmd.exe\" /q /k --restarted-live", StringComparison.Ordinal));
+            Assert.True(liveAfterRestart.IsAlive);
+        }
+        finally
+        {
+            if (liveChild is not null)
+            {
+                try
+                {
+                    if (!liveChild.HasExited)
+                    {
+                        liveChild.Kill(entireProcessTree: true);
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                }
+                catch (System.ComponentModel.Win32Exception)
+                {
+                }
+
+                liveChild.Dispose();
+            }
+
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+    }
+
     private static async Task<GuestControlResponse> SendGuestControlAsync(
         Stream stream,
         GuestControlRequest request,

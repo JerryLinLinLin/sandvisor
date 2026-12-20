@@ -70,6 +70,7 @@ public sealed partial class GpuDriverCacheManager
 
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly SemaphoreSlim s_buildGate = new(1, 1);
+    private static readonly TimeSpan s_defaultClosureCacheTtl = TimeSpan.FromSeconds(30);
 
     private static readonly HashSet<string> s_excludedExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -84,6 +85,11 @@ public sealed partial class GpuDriverCacheManager
     private readonly string _cacheDirectory;
     private readonly VhdxManager _vhdxManager;
     private readonly IDiagnosticSink? _diagnosticSink;
+    private readonly Lock _closureCacheLock = new();
+    private string? _cachedClosureKey;
+    private string? _cachedDriverHash;
+    private string? _cachedVhdxPath;
+    private long _cachedClosureTimestamp;
 
     public GpuDriverCacheManager(
         string cacheDirectory,
@@ -99,6 +105,8 @@ public sealed partial class GpuDriverCacheManager
     }
 
     public string CacheDirectory => _cacheDirectory;
+
+    internal TimeSpan ClosureCacheTtl { get; set; } = s_defaultClosureCacheTtl;
 
     public static bool IsExcludedDriverStoreFile(string fileName)
     {
@@ -312,6 +320,13 @@ public sealed partial class GpuDriverCacheManager
             return null;
         }
 
+        string closureKey = BuildTargetGpuCacheKey(targetGpus);
+        TimeSpan cacheTtl = ClosureCacheTtl;
+        if (cacheTtl > TimeSpan.Zero && TryGetCachedReadyArtifact(closureKey, cacheTtl, out string cachedHash, out string cachedVhdxPath))
+        {
+            return new GpuDriverCacheArtifact(cachedHash, cachedVhdxPath, targetGpus);
+        }
+
         string? driverHash = ComputeDriverClosureHash(
             targetGpus,
             out List<string> packageFolders,
@@ -326,6 +341,7 @@ public sealed partial class GpuDriverCacheManager
         string finalVhdxPath = GetCacheVhdxPath(_cacheDirectory, driverHash);
         if (IsCacheVhdxReady(finalVhdxPath))
         {
+            StoreCachedReadyArtifact(closureKey, driverHash, finalVhdxPath, cacheTtl);
             if (_diagnosticSink?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
             {
                 _diagnosticSink.LogDebug(
@@ -343,6 +359,7 @@ public sealed partial class GpuDriverCacheManager
         {
             if (IsCacheVhdxReady(finalVhdxPath))
             {
+                StoreCachedReadyArtifact(closureKey, driverHash, finalVhdxPath, cacheTtl);
                 return new GpuDriverCacheArtifact(driverHash, finalVhdxPath, targetGpus);
             }
 
@@ -361,6 +378,7 @@ public sealed partial class GpuDriverCacheManager
                 totalPayloadBytes,
                 cancellationToken).ConfigureAwait(false);
 
+            StoreCachedReadyArtifact(closureKey, driverHash, finalVhdxPath, cacheTtl);
             _diagnosticSink?.LogInfo("GpuDriverCache", $"Built GPU driver cache VHDX hash={driverHash} at '{finalVhdxPath}'.");
             return new GpuDriverCacheArtifact(driverHash, finalVhdxPath, targetGpus);
         }
@@ -368,6 +386,88 @@ public sealed partial class GpuDriverCacheManager
         {
             s_buildGate.Release();
         }
+    }
+
+    private bool TryGetCachedReadyArtifact(
+        string closureKey,
+        TimeSpan cacheTtl,
+        out string driverHash,
+        out string vhdxPath)
+    {
+        string? candidateHash = null;
+        string? candidateVhdxPath = null;
+
+        lock (_closureCacheLock)
+        {
+            if (_cachedClosureTimestamp != 0
+                && string.Equals(_cachedClosureKey, closureKey, StringComparison.Ordinal)
+                && !string.IsNullOrWhiteSpace(_cachedDriverHash)
+                && !string.IsNullOrWhiteSpace(_cachedVhdxPath)
+                && Stopwatch.GetElapsedTime(_cachedClosureTimestamp) < cacheTtl)
+            {
+                candidateHash = _cachedDriverHash;
+                candidateVhdxPath = _cachedVhdxPath;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(candidateHash)
+            && !string.IsNullOrWhiteSpace(candidateVhdxPath)
+            && IsCacheVhdxReady(candidateVhdxPath))
+        {
+            driverHash = candidateHash;
+            vhdxPath = candidateVhdxPath;
+            return true;
+        }
+
+        driverHash = string.Empty;
+        vhdxPath = string.Empty;
+        return false;
+    }
+
+    private void StoreCachedReadyArtifact(
+        string closureKey,
+        string driverHash,
+        string vhdxPath,
+        TimeSpan cacheTtl)
+    {
+        if (cacheTtl <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        lock (_closureCacheLock)
+        {
+            _cachedClosureKey = closureKey;
+            _cachedDriverHash = driverHash;
+            _cachedVhdxPath = vhdxPath;
+            _cachedClosureTimestamp = Stopwatch.GetTimestamp();
+        }
+    }
+
+    private static string BuildTargetGpuCacheKey(IReadOnlyList<HostGpuDeviceInfo> targetGpus)
+    {
+        var sb = new StringBuilder(targetGpus.Count * 128);
+        for (int i = 0; i < targetGpus.Count; i++)
+        {
+            HostGpuDeviceInfo gpu = targetGpus[i];
+            sb.Append(gpu.DeviceInterfacePath?.ToUpperInvariant())
+                .Append('|')
+                .Append(gpu.DeviceInstanceId?.ToUpperInvariant())
+                .Append('|')
+                .Append(gpu.DriverStoreFolderPath?.ToUpperInvariant());
+
+            if (gpu.DriverStoreFolderPaths is { Count: > 0 } folders)
+            {
+                for (int f = 0; f < folders.Count; f++)
+                {
+                    sb.Append(';').Append(folders[f]?.ToUpperInvariant());
+                }
+            }
+
+            sb.Append('\n');
+        }
+
+        return sb.ToString();
     }
 
     public static int ParseBasicDataPartitionNumber(string diskpartOutput)

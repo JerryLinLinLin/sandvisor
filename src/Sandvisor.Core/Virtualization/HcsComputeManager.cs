@@ -59,6 +59,7 @@ public sealed class HcsComputeManager
     public const string SandvisorOwner = "Sandvisor";
     public const string Plan9SharesResourcePath = "VirtualMachine/Devices/Plan9/Shares";
     public const string GpuResourcePath = "VirtualMachine/ComputeTopology/Gpu";
+    public const string ReadOnlyCachedMode = "ReadOnlyCached";
 
     private const ushort GpuPvAutoPartitionId = 0xFFFF;
     private const ulong MinimumMemoryMb = 512;
@@ -140,12 +141,21 @@ public sealed class HcsComputeManager
             Count: processorCount,
             ExposeVirtualizationExtensions: false);
 
+        // Enable host OS page-cache sharing for immutable read-only parent VHDXs (BaseImage,
+        // Software Template, and GPU driver cache) while keeping writable differencing disks
+        // uncached for crash consistency. Omit CachingMode when restoring a hibernated .vmrs
+        // saved state so legacy states saved under default Uncached remain restorable.
+        string? attachmentCachingMode = string.IsNullOrWhiteSpace(restoreSaveStatePath)
+            ? ReadOnlyCachedMode
+            : null;
+
         var scsiAttachments = new Dictionary<string, HcsAttachment>(StringComparer.Ordinal)
         {
             ["0"] = new HcsAttachment(
                 Type: "VirtualDisk",
                 Path: vhdxPath,
-                ReadOnly: false),
+                ReadOnly: false,
+                CachingMode: attachmentCachingMode),
         };
 
         if (!string.IsNullOrWhiteSpace(gpuDriverCacheVhdxPath))
@@ -153,7 +163,8 @@ public sealed class HcsComputeManager
             scsiAttachments["1"] = new HcsAttachment(
                 Type: "VirtualDisk",
                 Path: gpuDriverCacheVhdxPath,
-                ReadOnly: true);
+                ReadOnly: true,
+                CachingMode: attachmentCachingMode);
         }
 
         var scsi = new Dictionary<string, HcsScsi>(StringComparer.Ordinal)

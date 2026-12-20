@@ -535,14 +535,25 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
+            bool metaChanged = false;
             if (!string.IsNullOrWhiteSpace(sandboxName))
             {
-                _sandboxName = sandboxName.Trim();
+                string trimmedName = sandboxName.Trim();
+                if (!string.Equals(_sandboxName, trimmedName, StringComparison.Ordinal))
+                {
+                    _sandboxName = trimmedName;
+                    metaChanged = true;
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(ownerSid))
             {
-                _ownerSid = ownerSid.Trim();
+                string trimmedOwnerSid = ownerSid.Trim();
+                if (!string.Equals(_ownerSid, trimmedOwnerSid, StringComparison.Ordinal))
+                {
+                    _ownerSid = trimmedOwnerSid;
+                    metaChanged = true;
+                }
             }
 
             string normalizedBatchAgentId = string.IsNullOrWhiteSpace(batch.AgentInstanceId)
@@ -556,6 +567,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 _lastGuestSequence = 0;
                 _lastAgentInstanceId = normalizedBatchAgentId;
                 shouldMarkProcessesExited = true;
+                metaChanged = true;
             }
             else if (!string.IsNullOrEmpty(normalizedBatchAgentId)
                 && !string.Equals(_lastAgentInstanceId, normalizedBatchAgentId, StringComparison.Ordinal))
@@ -567,6 +579,28 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     _lastGuestSequence = 0;
                     shouldMarkProcessesExited = true;
                 }
+
+                metaChanged = true;
+            }
+
+            bool hasProcesses = batch.Processes is { Count: > 0 };
+            bool hasIcons = batch.ProcessIconsBase64 is { Count: > 0 };
+            bool hasFiles = batch.Files is { Count: > 0 };
+            bool hasRegistry = batch.Registry is { Count: > 0 };
+            bool hasNetwork = batch.Network is { Count: > 0 };
+            bool sequenceAdvanced = batch.LastSequence > _lastGuestSequence;
+
+            // Avoid opening a SQLite write transaction when an idle poll carries zero changes.
+            if (!metaChanged
+                && !shouldMarkProcessesExited
+                && !hasProcesses
+                && !hasIcons
+                && !hasFiles
+                && !hasRegistry
+                && !hasNetwork
+                && !sequenceAdvanced)
+            {
+                return;
             }
 
             int insertedEvents = 0;
@@ -574,47 +608,48 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
             using (SqliteTransaction tx = _connection.BeginTransaction())
             {
+                int markedExited = 0;
                 if (shouldMarkProcessesExited)
                 {
-                    _ = MarkRunningProcessesExitedLocked(tx, DateTimeOffset.UtcNow);
+                    markedExited = MarkRunningProcessesExitedLocked(tx, DateTimeOffset.UtcNow);
                 }
 
-                if (batch.Processes is { Count: > 0 })
+                if (hasProcesses)
                 {
-                    processesChanged = MergeProcessesLocked(tx, batch.Processes);
+                    processesChanged = MergeProcessesLocked(tx, batch.Processes!);
                 }
 
-                if (batch.ProcessIconsBase64 is { Count: > 0 })
+                if (hasIcons)
                 {
-                    MergeProcessIconsLocked(tx, batch.ProcessIconsBase64);
+                    MergeProcessIconsLocked(tx, batch.ProcessIconsBase64!);
                 }
 
                 long previousGuestSequence = _lastGuestSequence;
                 long maxMergedSequence = previousGuestSequence;
 
-                if (batch.Files is { Count: > 0 })
+                if (hasFiles)
                 {
                     insertedEvents += MergeFileEventsLocked(
                         tx,
-                        batch.Files,
+                        batch.Files!,
                         previousGuestSequence,
                         ref maxMergedSequence);
                 }
 
-                if (batch.Registry is { Count: > 0 })
+                if (hasRegistry)
                 {
                     insertedEvents += MergeRegistryEventsLocked(
                         tx,
-                        batch.Registry,
+                        batch.Registry!,
                         previousGuestSequence,
                         ref maxMergedSequence);
                 }
 
-                if (batch.Network is { Count: > 0 })
+                if (hasNetwork)
                 {
                     insertedEvents += MergeNetworkEventsLocked(
                         tx,
-                        batch.Network,
+                        batch.Network!,
                         previousGuestSequence,
                         ref maxMergedSequence);
                 }
@@ -624,16 +659,27 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     _globalSequence++;
                 }
 
-                _lastGuestSequence = Math.Max(maxMergedSequence, batch.LastSequence);
+                long nextGuestSequence = Math.Max(maxMergedSequence, batch.LastSequence);
+                bool sequenceChanged = nextGuestSequence != previousGuestSequence;
+                _lastGuestSequence = nextGuestSequence;
 
-                UpsertMetaLocked(tx, MetaKeySandboxName, _sandboxName);
-                UpsertMetaLocked(tx, MetaKeyLastRuntimeVmId, _lastRuntimeVmId.ToString("D"));
-                UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, _lastAgentInstanceId);
-                UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
-                UpsertMetaLocked(tx, MetaKeyGlobalSequence, _globalSequence.ToString(CultureInfo.InvariantCulture));
-                if (!string.IsNullOrWhiteSpace(_ownerSid))
+                // Skip redundant meta row upserts (e.g., legacy GuestAgent re-sending unchanged process list)
+                // so SQLite commits zero dirty WAL pages when nothing actually changed.
+                if (metaChanged
+                    || markedExited > 0
+                    || processesChanged > 0
+                    || insertedEvents > 0
+                    || sequenceChanged)
                 {
-                    UpsertMetaLocked(tx, MetaKeyOwnerSid, _ownerSid);
+                    UpsertMetaLocked(tx, MetaKeySandboxName, _sandboxName);
+                    UpsertMetaLocked(tx, MetaKeyLastRuntimeVmId, _lastRuntimeVmId.ToString("D"));
+                    UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, _lastAgentInstanceId);
+                    UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
+                    UpsertMetaLocked(tx, MetaKeyGlobalSequence, _globalSequence.ToString(CultureInfo.InvariantCulture));
+                    if (!string.IsNullOrWhiteSpace(_ownerSid))
+                    {
+                        UpsertMetaLocked(tx, MetaKeyOwnerSid, _ownerSid);
+                    }
                 }
 
                 tx.Commit();
@@ -1541,7 +1587,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         cmd.CommandText = """
             INSERT INTO process_icons (image_path, icon_png)
             VALUES (@imagePath, @iconPng)
-            ON CONFLICT(image_path) DO UPDATE SET icon_png = excluded.icon_png;
+            ON CONFLICT(image_path) DO UPDATE SET icon_png = excluded.icon_png
+            WHERE process_icons.icon_png IS NOT excluded.icon_png;
             """;
 
         SqliteParameter pPath = cmd.Parameters.Add("@imagePath", SqliteType.Text);

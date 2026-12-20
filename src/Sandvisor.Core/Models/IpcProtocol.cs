@@ -306,7 +306,8 @@ public sealed record GuestControlRequest(
     long? LastWriteTimeUtcTicks = null,
     bool SkipFlush = false,
     bool SkipAclUpdate = false,
-    IReadOnlyList<string>? RelativeDirectories = null);
+    IReadOnlyList<string>? RelativeDirectories = null,
+    long? AfterProcessRevision = null);
 
 public sealed record GuestControlResponse(
     string RequestId,

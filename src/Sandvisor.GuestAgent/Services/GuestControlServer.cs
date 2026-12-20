@@ -2080,7 +2080,10 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
 
         long afterSequence = Math.Max(0L, request.AfterSequence ?? 0L);
-        GuestTelemetryBatch batch = _telemetryCollector.DrainOrGetSince(afterSequence, _agentInstanceId);
+        GuestTelemetryBatch batch = _telemetryCollector.DrainOrGetSince(
+            afterSequence,
+            _agentInstanceId,
+            request.AfterProcessRevision);
         return new GuestControlResponse(
             RequestId: request.RequestId,
             Success: true,
