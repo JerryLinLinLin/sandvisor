@@ -25,18 +25,36 @@
   <tr>
     <td width="50%" valign="top">
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-quick-launch-dark.png">
-        <img src="docs/images/feature-quick-launch-light.png" alt="Sandvisor drag-and-drop quick launch and native desktop window with colored isolation border">
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-context-menu-dark.png">
+        <img src="docs/images/feature-context-menu-light.png" alt="Windows 11 File Explorer multi-select Sandvisor context menu, per-item Launch Options dialog, and silent launch progress notification">
       </picture>
-      <p><strong>Full Windows OS &amp; Hardware Isolation</strong></p>
-      <p>Drop any app, installer, or folder to run inside a complete, hardware-isolated Windows 11 OS. Test both user-mode apps and kernel-mode drivers without installing anything on your PC. Sandboxes launch in seconds as native colored-border windows and clean up on close.</p>
+      <p><strong>Right-Click Multi-Select &amp; Silent Launch</strong></p>
+      <p>Right-click single or multiple files and folders in Windows 11 File Explorer to run them directly in Sandvisor. Pick auto-clean or keep-data sessions, or choose isolated copy, read-only sharing, or confirmation-gated read-write access per item in Launch Options. One-click menu launches run silently in the background with a cancellable Windows 11 progress notification.</p>
+    </td>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-native-windows-dark.png">
+        <img src="docs/images/feature-native-windows-light.png" alt="Sandboxed apps running side by side with a host desktop window on Windows 11 with color-coded isolation borders">
+      </picture>
+      <p><strong>Native Desktop Windows on Your Host PC</strong></p>
+      <p>Run sandboxed programs directly as native top-level windows alongside your regular apps on the host desktop. Move windows freely across monitors with crisp high-DPI scaling, Alt+Tab switching, and projected UAC prompts. Color-coded security borders and title badges mark each sandbox at a glance, even when completely offline.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-quick-launch-dark.png">
+        <img src="docs/images/feature-quick-launch-light.png" alt="Sandvisor Quick Launch home screen alongside an isolated Windows 11 PowerShell window running a kernel driver with GPU acceleration">
+      </picture>
+      <p><strong>Full Windows OS, Hardware Isolation &amp; GPU Acceleration</strong></p>
+      <p>Drop any app, installer, or folder to run inside a complete, hardware-isolated Windows 11 OS, including on Windows 11 Home PCs. Test both user-mode software and kernel-mode drivers without changing your host system. Background standby launches sandboxes in seconds, with auto-clean or persistent modes and opt-in isolated GPU acceleration.</p>
     </td>
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-behavior-monitor-dark.png">
-        <img src="docs/images/feature-behavior-monitor-light.png" alt="Sandvisor real-time behavior monitor showing process tree, activity tables, and relationship graph">
+        <img src="docs/images/feature-behavior-monitor-light.png" alt="Sandvisor real-time behavior monitor showing process tree, activity tables, and interactive relationship graph">
       </picture>
-      <p><strong>Real-Time Behavior Monitoring</strong></p>
+      <p><strong>Real-Time Behavior Monitoring &amp; Artifact Extraction</strong></p>
       <p>Watch what untrusted software does as it runs. Inspect live process hierarchies, file changes, registry edits, and network connections in searchable tables or an interactive relationship graph. After shutdown, review disk changes and safely extract generated artifacts back to your PC.</p>
     </td>
   </tr>
@@ -44,10 +62,10 @@
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-network-isolation-dark.png">
-        <img src="docs/images/feature-network-isolation-light.png" alt="Sandvisor per-sandbox network isolation modes and live settings controls">
+        <img src="docs/images/feature-network-isolation-light.png" alt="Sandvisor per-sandbox network isolation modes with VPN Tunnel connected to a host VPN adapter">
       </picture>
       <p><strong>Flexible Network, VPN &amp; Data Isolation</strong></p>
-      <p>Choose Offline, Internet Only, VPN Tunnel, Bridge, or Custom NAT per sandbox. Route all traffic through any host VPN adapter with real-time switching and automatic kill-switch blocking on disconnect. Files and folders support isolated copy, read-only mapping, or confirmation-gated read-write access with live unmounting, while clipboard and monitoring stay isolated per sandbox.</p>
+      <p>Choose Offline, Internet Only, VPN Tunnel, Local Network Bridge, or Custom NAT per sandbox. Route all traffic through any host VPN adapter with real-time switching and automatic kill-switch blocking on disconnect. Manage shared folders and temporary mounts live with instant unmounting while clipboard and monitoring rules stay isolated per sandbox.</p>
     </td>
     <td width="50%" valign="top">
       <picture>

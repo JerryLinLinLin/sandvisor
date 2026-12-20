@@ -25,11 +25,29 @@
   <tr>
     <td width="50%" valign="top">
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-quick-launch-dark.png">
-        <img src="docs/images/feature-quick-launch-light.png" alt="ドラッグ＆ドロップによるクイック起動とカラー隔離枠付きネイティブデスクトップウィンドウ">
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-context-menu-dark.png">
+        <img src="docs/images/feature-context-menu-light.png" alt="Windows 11 エクスプローラーの複数選択 Sandvisor 右クリックメニュー、項目別の起動オプション画面、サイレント起動の進捗通知">
       </picture>
-      <p><strong>フル Windows OS とハードウェア隔離</strong></p>
-      <p>アプリ、インストーラー、フォルダーをドロップするだけで、ハードウェア隔離された完全な Windows 11 環境で実行できます。お使いの PC を汚さずにユーザーモードアプリもカーネルモードドライバーも検証可能。数秒で起動してカラー枠付きのネイティブウィンドウとして表示され、終了時に自動消去されます。</p>
+      <p><strong>右クリック複数選択と多様な方式でのサイレント起動</strong></p>
+      <p>Windows 11 エクスプローラーで単一または複数のファイルやフォルダーを右クリックし、Sandvisor で直接実行できます。自動消去とデータ保持を選べるほか、起動オプション画面で項目ごとに分離コピー、読み取り専用共有、確認付きの読み書き共有を指定可能です。ワンクリック起動はバックグラウンドで静かに進行し、キャンセル可能な Windows 11 進捗通知で状況を確認できます。</p>
+    </td>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-native-windows-dark.png">
+        <img src="docs/images/feature-native-windows-light.png" alt="Windows 11 のホストデスクトップ上で通常アプリと並び、カラー隔離枠付きネイティブウィンドウとして動作するサンドボックスアプリ">
+      </picture>
+      <p><strong>ホスト PC 上でのネイティブウィンドウ実行</strong></p>
+      <p>サンドボックス内のアプリを、普段使うソフトと並べてホストデスクトップ上の独立したネイティブウィンドウとして実行できます。マルチモニター間の移動、高 DPI スケーリング、Alt+Tab 切り替え、UAC 昇格ダイアログの投影に対応。カラー隔離枠とタイトルバッジでホストと各サンドボックスを一目で区別でき、完全オフラインでも滑らかに表示されます。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-quick-launch-dark.png">
+        <img src="docs/images/feature-quick-launch-light.png" alt="Sandvisor クイック起動画面と、カーネルドライバーおよび隔離 GPU アクセラレーションを実行する Windows 11 サンドボックスウィンドウ">
+      </picture>
+      <p><strong>フル Windows OS・ハードウェア隔離・GPU アクセラレーション</strong></p>
+      <p>アプリ、インストーラー、フォルダーをドロップするだけで、ハードウェア隔離された完全な Windows 11 環境で実行でき、Windows 11 Home 搭載 PC にも対応します。ホスト環境を変えずにユーザーモードアプリとカーネルモードドライバーの両方を検証可能。バックグラウンド待機により数秒で起動し、自動消去・永続モードやオプトインの隔離 GPU アクセラレーションを利用できます。</p>
     </td>
     <td width="50%" valign="top">
       <picture>
@@ -44,10 +62,10 @@
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-network-isolation-dark.png">
-        <img src="docs/images/feature-network-isolation-light.png" alt="サンドボックスごとのネットワーク隔離モードとリアルタイム設定画面">
+        <img src="docs/images/feature-network-isolation-light.png" alt="ホストの VPN アダプターへ接続された VPN トンネルを含むサンドボックスごとの 5 つのネットワーク隔離モード">
       </picture>
       <p><strong>柔軟なネットワーク・VPN・データ隔離</strong></p>
-      <p>サンドボックスごとにオフライン、インターネットのみ、VPN トンネル、LAN ブリッジ、カスタム NAT を個別に選択できます。ローカル PC の任意の VPN アダプターへ全通信をルーティングし、実行中のリアルタイム切り替えや切断時の自動キルスイッチ遮断に対応。ファイルやフォルダーは分離コピー、読み取り専用共有、確認付きの読み書き共有および即時解除に対応し、クリップボードと監視設定もサンドボックスごとに独立して隔離されます。</p>
+      <p>サンドボックスごとにオフライン、インターネットのみ、VPN トンネル、LAN ブリッジ、カスタム NAT を個別に選択できます。ローカル PC の任意の VPN アダプターへ全通信をルーティングし、実行中のリアルタイム切り替えや切断時の自動キルスイッチ遮断に対応。共有フォルダーや一時マウントは実行中に即時解除でき、クリップボードと監視設定もサンドボックスごとに独立して機能します。</p>
     </td>
     <td width="50%" valign="top">
       <picture>

@@ -25,11 +25,29 @@
   <tr>
     <td width="50%" valign="top">
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-quick-launch-dark.png">
-        <img src="docs/images/feature-quick-launch-light.png" alt="Sandvisor 拖曳快速啟動與帶彩色隔離邊框的原生桌面視窗">
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-context-menu-dark.png">
+        <img src="docs/images/feature-context-menu-light.png" alt="Windows 11 檔案總管多選右鍵 Sandvisor 選單、逐項啟動選項視窗與靜默啟動進度通知">
       </picture>
-      <p><strong>完整 Windows 與硬體隔離</strong></p>
-      <p>拖曳任意程式、安裝檔或資料夾，即可在硬體隔離的完整 Windows 11 系統中執行。同時支援使用者模式應用與核心驅動測試，不污染本機；數秒啟動，以彩色邊框原生視窗呈現，關閉自動清除。</p>
+      <p><strong>右鍵多選與多方式靜默執行</strong></p>
+      <p>在 Windows 11 檔案總管中單選或多選檔案與資料夾，即可透過右鍵選單直接送入沙盒執行。可依需求選擇自動清除或保留資料，或在啟動選項中逐項指定隔離複製、唯讀共用或二次確認讀寫共用。一鍵啟動會在背景靜默執行，透過 Windows 11 原生進度通知即時顯示進度並支援隨時取消。</p>
+    </td>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-native-windows-dark.png">
+        <img src="docs/images/feature-native-windows-light.png" alt="沙盒應用程式以帶彩色隔離邊框的原生視窗直接執行於 Windows 11 主機桌面，與本機軟體並排共存">
+      </picture>
+      <p><strong>主機桌面原生視窗執行</strong></p>
+      <p>沙盒內的應用程式以獨立的 Windows 原生頂層視窗直接執行於主機桌面上，與本機軟體並排使用。支援跨多螢幕拖曳、高 DPI 清晰縮放、Alt+Tab 切換與 UAC 權限提升視窗投影；醒目的彩色隔離邊框與頂部沙盒標示讓你一眼區分不同沙盒與本機視窗，完全斷網時也能流暢顯示。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-quick-launch-dark.png">
+        <img src="docs/images/feature-quick-launch-light.png" alt="Sandvisor 快速啟動主介面與執行核心驅動程式及隔離顯示卡加速的獨立 Windows 11 沙盒視窗">
+      </picture>
+      <p><strong>完整 Windows、硬體隔離與顯示卡加速</strong></p>
+      <p>拖曳任意程式、安裝檔或資料夾，即可在硬體隔離的完整 Windows 11 系統中執行，同時支援 Windows 11 家用版電腦。支援使用者模式軟體與核心驅動程式測試而不影響本機；透過背景待命實現數秒啟動，並可依需求切換自動清除或保留資料，以及開啟隔離 GPU 硬體加速。</p>
     </td>
     <td width="50%" valign="top">
       <picture>
@@ -44,10 +62,10 @@
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-network-isolation-dark.png">
-        <img src="docs/images/feature-network-isolation-light.png" alt="Sandvisor 單一沙盒網路隔離模式與即時設定面板">
+        <img src="docs/images/feature-network-isolation-light.png" alt="Sandvisor 單一沙盒五種網路隔離模式與連線本機 VPN 網路卡的 VPN 隧道設定">
       </picture>
       <p><strong>彈性的網路、VPN 與資料隔離</strong></p>
-      <p>為每個沙盒獨立設定斷網、僅連外網、VPN 隧道、橋接或自訂 NAT。支援指定本機 VPN 虛擬網卡轉發全部流量，執行中即時切換，斷線自動封鎖；檔案與資料夾支援隔離複製、唯讀對應或二次確認讀寫對應與即時卸載，剪貼簿與監視原則皆獨立即時生效。</p>
+      <p>為每個沙盒獨立設定斷網、僅連外網、VPN 隧道、區域網路橋接或自訂 NAT。支援指定本機 VPN 虛擬網卡轉發全部流量，執行中即時切換，斷線自動封鎖；共用資料夾與臨時掛載支援執行中即時卸載，剪貼簿與監視原則皆依沙盒獨立生效。</p>
     </td>
     <td width="50%" valign="top">
       <picture>
