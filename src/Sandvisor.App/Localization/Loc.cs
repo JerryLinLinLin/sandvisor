@@ -436,6 +436,7 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string OnboardingStep1Eyebrow => GetApp("Onboarding.Step1Eyebrow");
     public string OnboardingStep1Title => GetApp("Onboarding.Step1Title");
     public string OnboardingStep1Subtitle => GetApp("Onboarding.Step1Subtitle");
+    public string OnboardingDownloadFromMicrosoft => GetApp("Onboarding.DownloadFromMicrosoft");
     public string OnboardingDropIsoTitle => GetApp("Onboarding.DropIsoTitle");
     public string OnboardingDropIsoSubtitle => GetApp("Onboarding.DropIsoSubtitle");
     public string OnboardingBrowseIsoButton => GetApp("Onboarding.BrowseIsoButton");

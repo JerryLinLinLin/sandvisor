@@ -359,6 +359,7 @@
   "Onboarding.Step1Eyebrow": "",
   "Onboarding.Step1Title": "選擇 Windows 11 ISO",
   "Onboarding.Step1Subtitle": "選擇官方 Windows 11 ISO 檔案。Sandvisor 會自動在本機建置一個乾淨的基礎映像，不會修改你的電腦系統。",
+  "Onboarding.DownloadFromMicrosoft": "從 Microsoft 下載",
   "Onboarding.DropIsoTitle": "將 Windows 11 .iso 檔案拖放至此，或按一下瀏覽",
   "Onboarding.DropIsoSubtitle": "支援 Windows 11 專業版 / 企業版 / 教育版（x64 / ARM64）",
   "Onboarding.BrowseIsoButton": "瀏覽 ISO 檔案",
