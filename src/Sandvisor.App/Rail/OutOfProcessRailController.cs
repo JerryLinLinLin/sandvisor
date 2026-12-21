@@ -50,22 +50,16 @@ public sealed class OutOfProcessRailController : IRailSessionController
         return $"{WorkerPipePrefix}{Guid.NewGuid():N}";
     }
 
-    public bool IsWorkerProcess(int processId)
+    public bool IsWorkerProcessForSandbox(string sandboxId, int processId)
     {
-        if (processId <= 0)
+        if (_disposed || processId <= 0 || string.IsNullOrWhiteSpace(sandboxId))
         {
             return false;
         }
 
-        foreach (KeyValuePair<string, WorkerSession> entry in _workers)
-        {
-            if (entry.Value.ProcessId == processId)
-            {
-                return true;
-            }
-        }
-
-        return false;
+        return _workers.TryGetValue(sandboxId, out WorkerSession? session)
+            && session.IsAlive
+            && session.ProcessId == processId;
     }
 
     public Task ConnectAndLaunchAsync(
@@ -289,19 +283,19 @@ public sealed class OutOfProcessRailController : IRailSessionController
         }
     }
 
-    public List<int> GetWorkerProcessIdsSnapshot()
+    public Dictionary<string, int> GetWorkerProcessIdsBySandboxSnapshot()
     {
-        var pids = new List<int>();
+        var pids = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         if (_disposed)
         {
             return pids;
         }
 
-        foreach (WorkerSession session in _workers.Values)
+        foreach (KeyValuePair<string, WorkerSession> entry in _workers)
         {
-            if (session.IsAlive && session.ProcessId > 0)
+            if (entry.Value.IsAlive && entry.Value.ProcessId > 0)
             {
-                pids.Add(session.ProcessId);
+                pids[entry.Key] = entry.Value.ProcessId;
             }
         }
 

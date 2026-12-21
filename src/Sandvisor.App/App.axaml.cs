@@ -221,8 +221,8 @@ public sealed partial class App : Application, IDisposable
                 _standaloneToastService = new WinRtToastNotificationService(
                     IsMainWindowCurrentlyFocused,
                     OnStandaloneNotificationActivated,
-                    isRailWindowFocusedProvider: () => IsRailWorkerWindowCurrentlyFocused(directTracker),
-                    onActionActivated: OnStandaloneActionActivated);
+                    onActionActivated: OnStandaloneActionActivated,
+                    isSandboxRailWindowFocusedProvider: sandboxId => IsRailWorkerWindowCurrentlyFocused(directTracker, sandboxId));
                 notificationService = _standaloneToastService;
             }
 
@@ -718,9 +718,9 @@ public sealed partial class App : Application, IDisposable
             : _isMainWindowFocused;
     }
 
-    private static bool IsRailWorkerWindowCurrentlyFocused(OutOfProcessRailController? railController)
+    private static bool IsRailWorkerWindowCurrentlyFocused(OutOfProcessRailController? railController, string sandboxId)
     {
-        if (railController is null)
+        if (railController is null || string.IsNullOrWhiteSpace(sandboxId))
         {
             return false;
         }
@@ -732,11 +732,16 @@ public sealed partial class App : Application, IDisposable
         }
 
         _ = WinRtNotificationInterop.GetWindowThreadProcessId(foregroundHwnd, out uint processId);
-        return processId > 0 && railController.IsWorkerProcess(unchecked((int)processId));
+        return processId > 0 && railController.IsWorkerProcessForSandbox(sandboxId, unchecked((int)processId));
     }
 
-    private static bool IsBridgeRailWorkerWindowCurrentlyFocused(TrayBridgeRailController bridgeRail)
+    private static bool IsBridgeRailWorkerWindowCurrentlyFocused(TrayBridgeRailController bridgeRail, string sandboxId)
     {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return false;
+        }
+
         nint foregroundHwnd = WinRtNotificationInterop.GetForegroundWindow();
         if (foregroundHwnd == nint.Zero)
         {
@@ -744,7 +749,7 @@ public sealed partial class App : Application, IDisposable
         }
 
         _ = WinRtNotificationInterop.GetWindowThreadProcessId(foregroundHwnd, out uint processId);
-        return processId > 0 && bridgeRail.IsWorkerProcess(unchecked((int)processId));
+        return processId > 0 && bridgeRail.IsWorkerProcessForSandbox(sandboxId, unchecked((int)processId));
     }
 
     private sealed class TrayBridgeNotificationService(
@@ -755,7 +760,8 @@ public sealed partial class App : Application, IDisposable
     {
         public bool IsMainWindowFocused => app.IsMainWindowCurrentlyFocused();
 
-        public bool IsRailWindowFocused => IsBridgeRailWorkerWindowCurrentlyFocused(bridgeRail);
+        public bool IsRailWindowFocusedForSandbox(string sandboxId) =>
+            IsBridgeRailWorkerWindowCurrentlyFocused(bridgeRail, sandboxId);
 
         public void Show(
             string title,

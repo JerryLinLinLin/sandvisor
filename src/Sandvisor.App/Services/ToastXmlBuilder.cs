@@ -172,7 +172,7 @@ public static class ToastXmlBuilder
         string launchArgs = EscapeXml(BuildLaunchArguments(sandboxIdToOpen));
 
         var xml = new StringBuilder(512);
-        xml.Append("<toast launch=\"").Append(launchArgs).Append("\">");
+        xml.Append("<toast duration=\"long\" launch=\"").Append(launchArgs).Append("\">");
         xml.Append("<visual><binding template=\"ToastGeneric\">");
         xml.Append("<text hint-maxLines=\"1\">").Append(safeTitle).Append("</text>");
         xml.Append("<progress title=\"{").Append(ProgressTitleKey).Append("}\" ");

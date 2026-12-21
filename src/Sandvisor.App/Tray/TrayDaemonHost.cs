@@ -69,7 +69,11 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private readonly Lock _watchdogLock = new();
     private readonly Lock _flyoutRefreshTimerLock = new();
     private readonly Lock _flyoutStateLock = new();
+    private readonly Lock _readinessTrackingLock = new();
+    private readonly Lock _workerPidSnapshotLock = new();
+    private readonly Dictionary<string, int> _activeBackgroundReadinessSandboxCounts = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, TraySandboxBusyKind> _flyoutBusyBySandboxId = new(StringComparer.OrdinalIgnoreCase);
+    private long _workerPidSnapshotVersion;
     private readonly Queue<(IReadOnlyList<string> Args, string? OpenSandboxId)> _pendingUiActivations = new();
     private readonly HashSet<string> _notifiedUnresponsiveSandboxIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _shutdownCts = new();
@@ -128,8 +132,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
         _toastNotifications = new WinRtToastNotificationService(
             isMainWindowFocusedProvider: static () => false,
             onNotificationActivated: OnToastNotificationActivated,
-            isRailWindowFocusedProvider: IsRailWorkerWindowCurrentlyFocused,
-            onActionActivated: OnToastActionActivated);
+            onActionActivated: OnToastActionActivated,
+            isSandboxRailWindowFocusedProvider: IsRailWorkerWindowCurrentlyFocused);
 
         _popupMenu = new Win32TrayPopupMenu();
         _popupMenu.UpdateRequested += OnMenuUpdateRequested;
@@ -1529,8 +1533,13 @@ internal sealed partial class TrayDaemonHost : IDisposable
         return formatted.StartsWith('v') || formatted.StartsWith('V') ? formatted[1..] : formatted;
     }
 
-    private bool IsRailWorkerWindowCurrentlyFocused()
+    private bool IsRailWorkerWindowCurrentlyFocused(string sandboxId)
     {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return false;
+        }
+
         nint foregroundHwnd = WinRtNotificationInterop.GetForegroundWindow();
         if (foregroundHwnd == nint.Zero)
         {
@@ -1538,7 +1547,51 @@ internal sealed partial class TrayDaemonHost : IDisposable
         }
 
         _ = WinRtNotificationInterop.GetWindowThreadProcessId(foregroundHwnd, out uint processId);
-        return processId > 0 && _railController.IsWorkerProcess(unchecked((int)processId));
+        return processId > 0 && _railController.IsWorkerProcessForSandbox(sandboxId, unchecked((int)processId));
+    }
+
+    private (Dictionary<string, int> PidsBySandbox, long Version) CaptureWorkerProcessIdsSnapshot()
+    {
+        lock (_workerPidSnapshotLock)
+        {
+            long version = ++_workerPidSnapshotVersion;
+            return (_railController.GetWorkerProcessIdsBySandboxSnapshot(), version);
+        }
+    }
+
+    private void BeginBackgroundReadinessOwnership(string sandboxId)
+    {
+        lock (_readinessTrackingLock)
+        {
+            _activeBackgroundReadinessSandboxCounts[sandboxId] =
+                _activeBackgroundReadinessSandboxCounts.TryGetValue(sandboxId, out int count) ? count + 1 : 1;
+        }
+    }
+
+    private void EndBackgroundReadinessOwnership(string sandboxId)
+    {
+        lock (_readinessTrackingLock)
+        {
+            if (_activeBackgroundReadinessSandboxCounts.TryGetValue(sandboxId, out int count))
+            {
+                if (count <= 1)
+                {
+                    _activeBackgroundReadinessSandboxCounts.Remove(sandboxId);
+                }
+                else
+                {
+                    _activeBackgroundReadinessSandboxCounts[sandboxId] = count - 1;
+                }
+            }
+        }
+    }
+
+    private bool HasBackgroundReadinessOwner(string sandboxId)
+    {
+        lock (_readinessTrackingLock)
+        {
+            return _activeBackgroundReadinessSandboxCounts.ContainsKey(sandboxId);
+        }
     }
 
     private void OnMenuOpenRequested()
@@ -1917,16 +1970,27 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     request.Arguments,
                     request.GracePeriodSeconds ?? Volatile.Read(ref _gracePeriodSeconds),
                     cancellationToken).ConfigureAwait(false);
+                (Dictionary<string, int> workerPidsBySandbox, long workerPidsVersion) = CaptureWorkerProcessIdsSnapshot();
                 PushWorkerProcessIdsToUi();
                 UpdateBackgroundWatchdogSchedule();
-                return new TrayBridgeResponse(request.RequestId, Success: true);
+                return new TrayBridgeResponse(
+                    request.RequestId,
+                    Success: true,
+                    WorkerProcessIdsBySandbox: workerPidsBySandbox,
+                    WorkerProcessIdsVersion: workerPidsVersion);
 
             case TrayBridgeCommands.DisconnectSandbox:
                 if (!string.IsNullOrWhiteSpace(request.SandboxId))
                 {
                     await _railController.DisconnectSandboxAsync(request.SandboxId).ConfigureAwait(false);
+                    (Dictionary<string, int> remainingPids, long remainingVersion) = CaptureWorkerProcessIdsSnapshot();
                     PushWorkerProcessIdsToUi();
                     UpdateBackgroundWatchdogSchedule();
+                    return new TrayBridgeResponse(
+                        request.RequestId,
+                        Success: true,
+                        WorkerProcessIdsBySandbox: remainingPids,
+                        WorkerProcessIdsVersion: remainingVersion);
                 }
 
                 return new TrayBridgeResponse(request.RequestId, Success: true);
@@ -1947,8 +2011,13 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 await _railController.ReconcileRunningSandboxesAsync(
                     activeSet,
                     includeMaintenance: request.IncludeMaintenanceInReconcile ?? false).ConfigureAwait(false);
+                (Dictionary<string, int> reconciledPids, long reconciledVersion) = CaptureWorkerProcessIdsSnapshot();
                 PushWorkerProcessIdsToUi();
-                return new TrayBridgeResponse(request.RequestId, Success: true);
+                return new TrayBridgeResponse(
+                    request.RequestId,
+                    Success: true,
+                    WorkerProcessIdsBySandbox: reconciledPids,
+                    WorkerProcessIdsVersion: reconciledVersion);
             }
 
             case TrayBridgeCommands.SetDebugLogging:
@@ -1961,11 +2030,15 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 return new TrayBridgeResponse(request.RequestId, Success: true);
 
             case TrayBridgeCommands.GetTrackedWindowCounts:
+            {
+                (Dictionary<string, int> snapshotPids, long snapshotVersion) = CaptureWorkerProcessIdsSnapshot();
                 return new TrayBridgeResponse(
                     request.RequestId,
                     Success: true,
                     TrackedWindowCounts: _railController.GetTrackedWindowCountsSnapshot(),
-                    WorkerProcessIds: _railController.GetWorkerProcessIdsSnapshot());
+                    WorkerProcessIdsBySandbox: snapshotPids,
+                    WorkerProcessIdsVersion: snapshotVersion);
+            }
 
             case TrayBridgeCommands.ShowNotification:
                 _toastNotifications.Show(
@@ -2165,7 +2238,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     ErrorMessage: message),
                 _shutdownCts.Token);
         }
-        else
+        else if (!HasBackgroundReadinessOwner(sandboxId))
         {
             ShowTrayNotification(
                 AppStrings.Get("Notify.FailedTitle"),
@@ -2203,10 +2276,12 @@ internal sealed partial class TrayDaemonHost : IDisposable
             return;
         }
 
+        (Dictionary<string, int> snapshotPids, long snapshotVersion) = CaptureWorkerProcessIdsSnapshot();
         _ = _bridgeServer.TryPushEventAsync(
             new TrayBridgeEvent(
                 Kind: TrayBridgeEvents.WorkerProcessIdsChanged,
-                WorkerProcessIds: _railController.GetWorkerProcessIdsSnapshot()),
+                WorkerProcessIdsBySandbox: snapshotPids,
+                WorkerProcessIdsVersion: snapshotVersion),
             _shutdownCts.Token);
     }
 
@@ -2575,8 +2650,10 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 DeliveryMode: deliveryMode,
                 OperationId: operationId);
 
+            DateTimeOffset launchStartedUtc = DateTimeOffset.UtcNow;
+            bool isVpnNetwork = networkMode == NetworkIsolationMode.VpnTunnel;
             IpcResponse launchResp;
-            if (mayCopy)
+            if (mayCopy || isVpnNetwork)
             {
                 using var copyPollCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 Task<uint> pollTask = MonitorBackgroundCopyProgressAsync(
@@ -2584,7 +2661,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     toastTag,
                     ToastGroup,
                     toastSequence,
-                    isVpnNetwork: networkMode == NetworkIsolationMode.VpnTunnel,
+                    isVpnNetwork: isVpnNetwork,
                     copyPollCts.Token);
                 try
                 {
@@ -2636,6 +2713,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
             RunningSandboxInfo launched = launchResp.LaunchedSandbox;
             Volatile.Write(ref _lastKnownRunningCount, Math.Max(1, Volatile.Read(ref _lastKnownRunningCount)));
 
+            RailLaunchReadinessResult readiness = new(RailLaunchReadinessKind.WindowlessReady);
             if (launched.LocalRdpTunnelPort > 0)
             {
                 toastSequence++;
@@ -2650,17 +2728,54 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 var redirection = new DeviceRedirectionSettings(Clipboard: state.Settings.DefaultClipboardMode);
                 GuestLaunchDescriptor? cmd = launched.LaunchCommand;
                 int graceSeconds = Math.Clamp(state.Settings.ProcessExitGracePeriodSeconds, 10, 300);
+                bool shouldWaitForReady = !launched.UseFullDesktopRdp && cmd is not null;
 
-                await _railController.ConnectAndLaunchAsync(
-                    launched,
-                    redirection,
-                    guestExecutablePath: cmd?.ExecutablePath,
-                    guestFilePath: cmd?.FilePath,
-                    guestWorkingDirectory: cmd?.WorkingDirectory,
-                    arguments: cmd?.Arguments,
-                    gracePeriodSeconds: graceSeconds,
-                    cancellationToken: ct).ConfigureAwait(false);
-                PushWorkerProcessIdsToUi();
+                BeginBackgroundReadinessOwnership(launched.SandboxId);
+                try
+                {
+                    using RailLaunchReadinessScope readinessScope = RailLaunchReadinessWaiter.Begin(
+                        _railController,
+                        launched.SandboxId,
+                        shouldWaitForReady);
+
+                    await _railController.ConnectAndLaunchAsync(
+                        launched,
+                        redirection,
+                        guestExecutablePath: cmd?.ExecutablePath,
+                        guestFilePath: cmd?.FilePath,
+                        guestWorkingDirectory: cmd?.WorkingDirectory,
+                        arguments: cmd?.Arguments,
+                        gracePeriodSeconds: graceSeconds,
+                        cancellationToken: ct).ConfigureAwait(false);
+                    PushWorkerProcessIdsToUi();
+
+                    readiness = await readinessScope.WaitAsync(
+                        _backend,
+                        launchStartedUtc,
+                        cancellationToken: ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    EndBackgroundReadinessOwnership(launched.SandboxId);
+                }
+
+                if (readiness.Kind == RailLaunchReadinessKind.SessionFailed)
+                {
+                    ShowTrayNotification(
+                        AppStrings.Get("Notify.FailedTitle"),
+                        readiness.ErrorMessage ?? SandvisorLocalizer.Get("Common.Error"),
+                        NativeNotificationSeverity.Error,
+                        sandboxIdToOpen: launched.SandboxId,
+                        tag: toastTag,
+                        group: ToastGroup);
+                    return;
+                }
+
+                if (readiness.Kind == RailLaunchReadinessKind.Disconnected)
+                {
+                    _toastNotifications.Remove(toastTag, ToastGroup);
+                    return;
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(launchResp.WarningMessage))
@@ -2673,19 +2788,28 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     tag: toastTag,
                     group: ToastGroup);
             }
-            else if (_toastNotifications.IsRailWindowFocused)
-            {
-                _toastNotifications.Remove(toastTag, ToastGroup);
-            }
             else
             {
-                ShowTrayNotification(
-                    AppStrings.Get("Notify.StartedTitle"),
-                    displayLabel,
-                    NativeNotificationSeverity.Info,
-                    sandboxIdToOpen: launched.SandboxId,
-                    tag: toastTag,
-                    group: ToastGroup);
+                bool isSandboxFocused = await RailLaunchReadinessWaiter.WaitForSandboxFocusSettleAsync(
+                    _toastNotifications,
+                    launched.SandboxId,
+                    allowSettleDelay: readiness.Kind == RailLaunchReadinessKind.WindowReady,
+                    cancellationToken: ct).ConfigureAwait(false);
+
+                if (isSandboxFocused)
+                {
+                    _toastNotifications.Remove(toastTag, ToastGroup);
+                }
+                else
+                {
+                    ShowTrayNotification(
+                        AppStrings.Get("Notify.StartedTitle"),
+                        displayLabel,
+                        NativeNotificationSeverity.Info,
+                        sandboxIdToOpen: launched.SandboxId,
+                        tag: toastTag,
+                        group: ToastGroup);
+                }
             }
         }
         catch (OperationCanceledException)

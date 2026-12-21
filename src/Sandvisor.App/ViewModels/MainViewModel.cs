@@ -43,6 +43,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private LifecycleMode? _pendingHostInstallLifecycleOverride;
     private FileDeliveryMode? _pendingHostInstallDeliveryOverride;
     private string? _activeLaunchOperationId;
+    private string? _homeLaunchCardOwnerOperationId;
+    private int _activeLaunchCount;
     private bool _allowHomeCopyProgressUpdates;
     private readonly object _activationBatchSync = new();
     private PendingActivationBatch? _pendingActivationBatch;
@@ -263,11 +265,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public int ActivationBatchDelayMs { get; set; } = 180;
 
-    internal TimeSpan LaunchReadinessTimeout { get; set; } = TimeSpan.FromSeconds(15);
+    internal TimeSpan LaunchReadinessTimeout { get; set; } = RailLaunchReadinessWaiter.DefaultReadinessTimeout;
 
-    internal TimeSpan WindowlessProcessGrace { get; set; } = TimeSpan.FromSeconds(3);
+    internal TimeSpan WindowlessProcessGrace { get; set; } = RailLaunchReadinessWaiter.DefaultWindowlessProcessGrace;
 
-    internal TimeSpan LaunchReadinessPollInterval { get; set; } = TimeSpan.FromMilliseconds(500);
+    internal TimeSpan LaunchReadinessPollInterval { get; set; } = RailLaunchReadinessWaiter.DefaultPollInterval;
+
+    internal TimeSpan RailFocusSettleTimeout { get; set; } = RailLaunchReadinessWaiter.DefaultFocusSettleTimeout;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsHomeLaunchingOverlayVisible))]
@@ -2658,13 +2662,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            bool attached = await AttachRailForLaunchedSandboxAsync(
+            RailLaunchReadinessResult attachResult = await AttachRailForLaunchedSandboxCoreAsync(
                 response.LaunchedSandbox,
                 ResolveRedirectionSettings(response.LaunchedSandbox),
                 launchStartedUtc,
                 CancellationToken.None);
 
-            if (attached)
+            if (attachResult.IsReady)
             {
                 ShowToast(response.LaunchedSandbox.Name, SandvisorLocalizer.Format("Home.LaunchedStatus", response.LaunchedSandbox.Name));
             }
@@ -2860,7 +2864,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 : effectiveNewNetworkMode == NetworkIsolationMode.VpnTunnel);
 
         string operationId = Guid.NewGuid().ToString("N");
-        _activeLaunchOperationId = operationId;
+        Interlocked.Increment(ref _activeLaunchCount);
+        bool ownsHomeLaunchCard = Interlocked.CompareExchange(
+            ref _homeLaunchCardOwnerOperationId,
+            operationId,
+            null) is null;
+        if (ownsHomeLaunchCard)
+        {
+            _activeLaunchOperationId = operationId;
+        }
 
         EnterBusy();
         if (hasTargetSandbox)
@@ -2868,7 +2880,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             Sandboxes.SetSandboxBusy(targetSandboxId!, SandboxBusyAction.Starting);
         }
 
-        BeginHomeLaunchProgress(hasFilesToCopy, isTargetAlreadyRunning, isCancellable: hasFilesToCopy);
+        if (ownsHomeLaunchCard)
+        {
+            BeginHomeLaunchProgress(hasFilesToCopy, isTargetAlreadyRunning, isCancellable: hasFilesToCopy);
+        }
         string targetDisplayLabel = FormatLaunchTargetDisplayLabel(normalizedPaths);
         string launchToastTag = $"launch-{Interlocked.Increment(ref _launchNotificationCounter)}";
         using var launchProgressToast = new NativeLaunchProgressSession(
@@ -2939,7 +2954,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             if (hasFilesToCopy || isVpnNetwork)
             {
                 using var phaseCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                Task phaseMonitorTask = MonitorLaunchPhaseAsync(operationId, launchProgressToast, phaseCts.Token);
+                Task phaseMonitorTask = MonitorLaunchPhaseAsync(
+                    operationId,
+                    hasFilesToCopy,
+                    isVpnNetwork,
+                    ownsHomeLaunchCard,
+                    launchProgressToast,
+                    phaseCts.Token);
                 try
                 {
                     response = await _backend.SendAsync(
@@ -3023,7 +3044,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             bool effectiveVpnNetwork = isVpnNetwork
                 || (!isTargetAlreadyRunning && response.LaunchedSandbox.NetworkMode == NetworkIsolationMode.VpnTunnel);
-            AdvanceHomeLaunchToAttaching(hasFilesToCopy, hasDirectoriesToShare, effectiveVpnNetwork);
+            if (ownsHomeLaunchCard)
+            {
+                AdvanceHomeLaunchToAttaching(hasFilesToCopy, hasDirectoriesToShare, effectiveVpnNetwork);
+            }
+
             launchProgressToast.AdvanceToLaunching();
 
             DeviceRedirectionSettings redirection = !hasTargetSandbox && clipboardOverride.HasValue
@@ -3031,25 +3056,77 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 : ResolveRedirectionSettings(response.LaunchedSandbox);
 
             bool wasMainWindowFocusedBeforeAttach = _nativeNotifications is { IsMainWindowFocused: true };
-            bool attached = await AttachRailForLaunchedSandboxAsync(
+            RailLaunchReadinessResult attachResult = await AttachRailForLaunchedSandboxCoreAsync(
                 response.LaunchedSandbox,
                 redirection,
                 launchStartedUtc,
                 cancellationToken,
                 launchProgressToast);
 
-            bool isMainWindowFocusedNow = _nativeNotifications is not { IsMainWindowFocused: false };
-            bool isFocusTakenByNewRailWindow = !launchProgressToast.HasShownProgressToast
-                && wasMainWindowFocusedBeforeAttach
-                && _nativeNotifications is { IsRailWindowFocused: true };
-            bool shouldUseNativeCompletion = _nativeNotifications is not null
-                && !isMainWindowFocusedNow
-                && !isFocusTakenByNewRailWindow;
-
-            if (attached)
+            if (attachResult.IsReady)
             {
-                CompleteHomeLaunchSteps();
-                if (HomeLaunchResetDelayMs > 0 && !cancellationToken.IsCancellationRequested)
+                if (ownsHomeLaunchCard)
+                {
+                    CompleteHomeLaunchSteps();
+                }
+
+                bool isMainWindowFocusedNow = _nativeNotifications is not { IsMainWindowFocused: false };
+                bool isThisSandboxFocused = false;
+                if (!isMainWindowFocusedNow)
+                {
+                    isThisSandboxFocused = await RailLaunchReadinessWaiter.WaitForSandboxFocusSettleAsync(
+                        _nativeNotifications,
+                        response.LaunchedSandbox.SandboxId,
+                        allowSettleDelay: attachResult.Kind == RailLaunchReadinessKind.WindowReady,
+                        settleTimeout: RailFocusSettleTimeout,
+                        cancellationToken: cancellationToken);
+                    isMainWindowFocusedNow = _nativeNotifications is not { IsMainWindowFocused: false };
+                    if (!isThisSandboxFocused && !isMainWindowFocusedNow)
+                    {
+                        isThisSandboxFocused = _nativeNotifications?.IsRailWindowFocusedForSandbox(
+                            response.LaunchedSandbox.SandboxId) == true;
+                    }
+                }
+                bool hasWarning = !string.IsNullOrWhiteSpace(response.WarningMessage);
+                bool isForegroundLaunchTakenByRail = !launchProgressToast.HasShownProgressToast
+                    && wasMainWindowFocusedBeforeAttach
+                    && isThisSandboxFocused;
+
+                if (isMainWindowFocusedNow || isForegroundLaunchTakenByRail)
+                {
+                    launchProgressToast.Cancel();
+                    ShowToast(
+                        response.LaunchedSandbox.Name,
+                        SandvisorLocalizer.Format("Home.LaunchedStatus", response.LaunchedSandbox.Name));
+                    if (hasWarning)
+                    {
+                        ShowToast(Loc.Instance.NetworkVpnWarningTitle, response.WarningMessage!, ToastSeverity.Warning);
+                    }
+                }
+                else if (isThisSandboxFocused)
+                {
+                    if (hasWarning)
+                    {
+                        launchProgressToast.Complete(
+                            response.LaunchedSandbox.SandboxId,
+                            response.WarningMessage);
+                    }
+                    else
+                    {
+                        launchProgressToast.Cancel();
+                    }
+                }
+                else
+                {
+                    launchProgressToast.Complete(
+                        response.LaunchedSandbox.SandboxId,
+                        response.WarningMessage);
+                }
+
+                if (ownsHomeLaunchCard
+                    && isMainWindowFocusedNow
+                    && HomeLaunchResetDelayMs > 0
+                    && !cancellationToken.IsCancellationRequested)
                 {
                     try
                     {
@@ -3059,25 +3136,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     {
                     }
                 }
-
-                if (shouldUseNativeCompletion)
-                {
-                    launchProgressToast.Complete(
-                        response.LaunchedSandbox.SandboxId,
-                        response.WarningMessage);
-                }
-                else
-                {
-                    launchProgressToast.Cancel();
-                    ShowToast(
-                        response.LaunchedSandbox.Name,
-                        SandvisorLocalizer.Format("Home.LaunchedStatus", response.LaunchedSandbox.Name));
-                }
-            }
-
-            if (!shouldUseNativeCompletion && !string.IsNullOrWhiteSpace(response.WarningMessage))
-            {
-                ShowToast(Loc.Instance.NetworkVpnWarningTitle, response.WarningMessage, ToastSeverity.Warning);
             }
 
             if (!cancellationToken.IsCancellationRequested)
@@ -3092,7 +3150,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 _activeLaunchOperationId = null;
             }
 
-            EndHomeLaunchProgress();
+            Interlocked.Decrement(ref _activeLaunchCount);
+
+            if (ownsHomeLaunchCard)
+            {
+                Interlocked.CompareExchange(ref _homeLaunchCardOwnerOperationId, null, operationId);
+                EndHomeLaunchProgress();
+            }
+
             if (hasTargetSandbox)
             {
                 Sandboxes.SetSandboxBusy(targetSandboxId!, SandboxBusyAction.None);
@@ -3330,6 +3395,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task MonitorLaunchPhaseAsync(
         string operationId,
+        bool hasFilesToCopy,
+        bool isVpnNetwork,
+        bool ownsHomeLaunchCard,
         NativeLaunchProgressSession launchProgressToast,
         CancellationToken cancellationToken)
     {
@@ -3354,7 +3422,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 }
 
                 CopyProgressInfo? matchedCopy = null;
-                if (status.ActiveCopyOperations is { Count: > 0 } ops)
+                if (hasFilesToCopy && status.ActiveCopyOperations is { Count: > 0 } ops)
                 {
                     for (int i = 0; i < ops.Count; i++)
                     {
@@ -3370,7 +3438,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
                 if (matchedCopy is not null)
                 {
-                    AdvanceHomeLaunchToCopying();
+                    if (ownsHomeLaunchCard)
+                    {
+                        AdvanceHomeLaunchToCopying();
+                    }
+
                     long now = Stopwatch.GetTimestamp();
                     if (!hasCopySample)
                     {
@@ -3400,21 +3472,24 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     string compactSummary = CopyProgressFormatter.FormatCompactSummary(matchedCopy);
 
                     hadActiveCopyProgress = true;
-                    RunOnUiThread(() =>
+                    if (ownsHomeLaunchCard)
                     {
-                        if (!IsHomeLaunching
-                            || !_allowHomeCopyProgressUpdates
-                            || cancellationToken.IsCancellationRequested)
+                        RunOnUiThread(() =>
                         {
-                            return;
-                        }
+                            if (!IsHomeLaunching
+                                || !_allowHomeCopyProgressUpdates
+                                || cancellationToken.IsCancellationRequested)
+                            {
+                                return;
+                            }
 
-                        IsHomeCopyProgressActive = true;
-                        IsHomeCopyIndeterminate = indeterminate;
-                        HomeCopyProgressPercent = percent;
-                        HomeCopyProgressSummaryText = summary;
-                        HomeCopyProgressCompactSummaryText = compactSummary;
-                    });
+                            IsHomeCopyProgressActive = true;
+                            IsHomeCopyIndeterminate = indeterminate;
+                            HomeCopyProgressPercent = percent;
+                            HomeCopyProgressSummaryText = summary;
+                            HomeCopyProgressCompactSummaryText = compactSummary;
+                        });
+                    }
 
                     launchProgressToast.UpdateCopyProgress(percent, summary, indeterminate);
                     continue;
@@ -3425,7 +3500,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     hadActiveCopyProgress = false;
                     hasCopySample = false;
                     lastSpeedBps = null;
-                    ClearHomeCopyProgress(clearCancellable: false, closeCopyPhase: false);
+                    if (ownsHomeLaunchCard)
+                    {
+                        ClearHomeCopyProgress(clearCancellable: false, closeCopyPhase: false);
+                    }
                 }
 
                 if (string.IsNullOrWhiteSpace(status.ActiveLaunchPhase))
@@ -3433,14 +3511,23 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     continue;
                 }
 
-                if (string.Equals(status.ActiveLaunchPhase, "Copying", StringComparison.OrdinalIgnoreCase))
+                if (hasFilesToCopy && string.Equals(status.ActiveLaunchPhase, "Copying", StringComparison.OrdinalIgnoreCase))
                 {
-                    AdvanceHomeLaunchToCopying();
+                    if (ownsHomeLaunchCard)
+                    {
+                        AdvanceHomeLaunchToCopying();
+                    }
+
                     launchProgressToast.AdvanceToCopying();
                 }
-                else if (string.Equals(status.ActiveLaunchPhase, "ConfiguringVpn", StringComparison.OrdinalIgnoreCase))
+                else if ((isVpnNetwork || Volatile.Read(ref _activeLaunchCount) <= 1)
+                    && string.Equals(status.ActiveLaunchPhase, "ConfiguringVpn", StringComparison.OrdinalIgnoreCase))
                 {
-                    AdvanceHomeLaunchToConfiguringVpn();
+                    if (ownsHomeLaunchCard)
+                    {
+                        AdvanceHomeLaunchToConfiguringVpn();
+                    }
+
                     launchProgressToast.AdvanceToConfiguringVpn();
                 }
             }
@@ -3535,15 +3622,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         return null;
     }
 
-    private Task<bool> AttachRailForLaunchedSandboxAsync(
+    private async Task<bool> AttachRailForLaunchedSandboxAsync(
         RunningSandboxInfo launched,
         DeviceRedirectionSettings redirection,
         CancellationToken cancellationToken)
     {
-        return AttachRailForLaunchedSandboxAsync(launched, redirection, DateTimeOffset.UtcNow, cancellationToken);
+        RailLaunchReadinessResult result = await AttachRailForLaunchedSandboxCoreAsync(
+            launched,
+            redirection,
+            DateTimeOffset.UtcNow,
+            cancellationToken);
+        return result.IsReady;
     }
 
-    private async Task<bool> AttachRailForLaunchedSandboxAsync(
+    private async Task<RailLaunchReadinessResult> AttachRailForLaunchedSandboxCoreAsync(
         RunningSandboxInfo launched,
         DeviceRedirectionSettings redirection,
         DateTimeOffset launchStartedUtc,
@@ -3552,7 +3644,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (launched.LocalRdpTunnelPort <= 0)
         {
-            return true;
+            return new RailLaunchReadinessResult(RailLaunchReadinessKind.WindowlessReady);
         }
 
         GuestLaunchDescriptor? cmd = launched.LaunchCommand;
@@ -3571,41 +3663,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         string sandboxId = launched.SandboxId;
         bool shouldWaitForReady = !launched.UseFullDesktopRdp && cmd is not null;
-        int baselineWindowCount = _railController.GetTrackedWindowCount(sandboxId);
-        var readyTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        bool earlySessionFailure = false;
 
-        void OnWindowCount(string id, int count)
-        {
-            if (shouldWaitForReady
-                && count > baselineWindowCount
-                && string.Equals(id, sandboxId, StringComparison.OrdinalIgnoreCase))
-            {
-                readyTcs.TrySetResult(true);
-            }
-        }
-
-        void OnDisconnected(string id, int disconnectReason, int extendedDisconnectReason)
-        {
-            if (string.Equals(id, sandboxId, StringComparison.OrdinalIgnoreCase))
-            {
-                earlySessionFailure = true;
-                readyTcs.TrySetResult(false);
-            }
-        }
-
-        void OnError(string id, string _)
-        {
-            if (string.Equals(id, sandboxId, StringComparison.OrdinalIgnoreCase))
-            {
-                earlySessionFailure = true;
-                readyTcs.TrySetResult(false);
-            }
-        }
-
-        _railController.WindowCountChanged += OnWindowCount;
-        _railController.SessionDisconnected += OnDisconnected;
-        _railController.SessionError += OnError;
+        using RailLaunchReadinessScope readinessScope = RailLaunchReadinessWaiter.Begin(
+            _railController,
+            sandboxId,
+            shouldWaitForReady);
 
         try
         {
@@ -3620,17 +3682,41 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 gracePeriodSeconds: graceSeconds,
                 cancellationToken: cancellationToken);
 
-            if (shouldWaitForReady)
+            RailLaunchReadinessResult result = await readinessScope.WaitAsync(
+                _backend,
+                launchStartedUtc,
+                LaunchReadinessTimeout,
+                WindowlessProcessGrace,
+                LaunchReadinessPollInterval,
+                cancellationToken);
+
+            if (result.Kind == RailLaunchReadinessKind.SessionFailed)
             {
-                return await WaitForRailApplicationReadyAsync(
-                    launched,
-                    baselineWindowCount,
-                    launchStartedUtc,
-                    readyTcs,
-                    cancellationToken);
+                if (_nativeNotifications is { IsMainWindowFocused: false })
+                {
+                    if (progressSession is not null)
+                    {
+                        progressSession.Fail(result.ErrorMessage ?? Loc.Instance.CommonError);
+                    }
+                    else
+                    {
+                        _nativeNotifications.Show(
+                            Loc.Instance.NotifyFailedTitle,
+                            result.ErrorMessage ?? Loc.Instance.CommonError,
+                            NativeNotificationSeverity.Error);
+                    }
+                }
+                else
+                {
+                    progressSession?.Cancel();
+                }
+            }
+            else if (result.Kind == RailLaunchReadinessKind.Disconnected)
+            {
+                progressSession?.Cancel();
             }
 
-            return !earlySessionFailure;
+            return result;
         }
         catch (Exception ex) when (ex is InvalidOperationException
             or OperationCanceledException
@@ -3670,191 +3756,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 ShowErrorDialog(ex.Message);
             }
 
-            return false;
+            return new RailLaunchReadinessResult(RailLaunchReadinessKind.SessionFailed, ex.Message);
         }
-        finally
-        {
-            _railController.WindowCountChanged -= OnWindowCount;
-            _railController.SessionDisconnected -= OnDisconnected;
-            _railController.SessionError -= OnError;
-        }
-    }
-
-    private async Task<bool> WaitForRailApplicationReadyAsync(
-        RunningSandboxInfo launched,
-        int baselineWindowCount,
-        DateTimeOffset launchStartedUtc,
-        TaskCompletionSource<bool> readyTcs,
-        CancellationToken cancellationToken)
-    {
-        if (readyTcs.Task.IsCompleted)
-        {
-            return await readyTcs.Task;
-        }
-
-        if (LaunchReadinessTimeout <= TimeSpan.Zero)
-        {
-            return true;
-        }
-
-        string sandboxId = launched.SandboxId;
-
-        // Close any gap if the tracked window count already rose above baseline.
-        if (_railController.GetTrackedWindowCount(sandboxId) > baselineWindowCount)
-        {
-            return true;
-        }
-
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(LaunchReadinessTimeout);
-        CancellationToken waitToken = timeoutCts.Token;
-
-        long processDetectedTimestamp = 0;
-        DateTimeOffset recentProcessCutoffUtc = launchStartedUtc - TimeSpan.FromSeconds(2);
-        TimeSpan pollInterval = LaunchReadinessPollInterval > TimeSpan.Zero
-            ? LaunchReadinessPollInterval
-            : TimeSpan.FromMilliseconds(500);
-
-        while (!readyTcs.Task.IsCompleted && !waitToken.IsCancellationRequested)
-        {
-            TimeSpan waitDelay = pollInterval;
-            if (processDetectedTimestamp != 0)
-            {
-                TimeSpan remainingGrace = WindowlessProcessGrace - Stopwatch.GetElapsedTime(processDetectedTimestamp);
-                if (remainingGrace <= TimeSpan.Zero)
-                {
-                    break;
-                }
-
-                if (remainingGrace < waitDelay)
-                {
-                    waitDelay = remainingGrace;
-                }
-            }
-
-            try
-            {
-                return await readyTcs.Task.WaitAsync(waitDelay, waitToken);
-            }
-            catch (TimeoutException)
-            {
-            }
-            catch (OperationCanceledException)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                break;
-            }
-
-            if (readyTcs.Task.IsCompleted || waitToken.IsCancellationRequested)
-            {
-                break;
-            }
-
-            bool? sandboxRunning = null;
-            bool hasObservedProcess = false;
-
-            try
-            {
-                IpcResponse statusResp = await _backend.SendAsync(
-                    new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
-                    waitToken);
-
-                if (statusResp.Success && statusResp.RunningSandboxes is not null)
-                {
-                    RunningSandboxInfo? match = null;
-                    for (int i = 0; i < statusResp.RunningSandboxes.Count; i++)
-                    {
-                        if (string.Equals(statusResp.RunningSandboxes[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
-                        {
-                            match = statusResp.RunningSandboxes[i];
-                            break;
-                        }
-                    }
-
-                    if (match is null)
-                    {
-                        // Silent CLI / short-lived process exited cleanly before any window appeared.
-                        break;
-                    }
-
-                    sandboxRunning = true;
-                    if (match.ActiveProcessCount > 0)
-                    {
-                        hasObservedProcess = true;
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                break;
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                AppDiagnostics.Debug("LaunchReadiness", $"Status poll error for sandbox='{sandboxId}': {ex.Message}");
-            }
-
-            if (readyTcs.Task.IsCompleted || waitToken.IsCancellationRequested)
-            {
-                break;
-            }
-
-            if (!hasObservedProcess)
-            {
-                try
-                {
-                    IpcResponse telemetryResp = await _backend.SendAsync(
-                        new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetSandboxTelemetrySummary, SandboxId: sandboxId),
-                        waitToken);
-
-                    if (telemetryResp.Success && telemetryResp.TelemetrySummary is TelemetrySummaryResponse summary)
-                    {
-                        if (sandboxRunning is null && !summary.IsRunning)
-                        {
-                            break;
-                        }
-
-                        if (summary.ProcessCount > 0)
-                        {
-                            for (int i = 0; i < summary.GraphProcesses.Count; i++)
-                            {
-                                TelemetryProcessRecord proc = summary.GraphProcesses[i];
-                                if (proc.IsAlive || proc.StartedAtUtc >= recentProcessCutoffUtc)
-                                {
-                                    hasObservedProcess = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    break;
-                }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
-                {
-                    AppDiagnostics.Debug("LaunchReadiness", $"Telemetry poll error for sandbox='{sandboxId}': {ex.Message}");
-                }
-            }
-
-            if (hasObservedProcess)
-            {
-                long nowTicks = Stopwatch.GetTimestamp();
-                if (processDetectedTimestamp == 0)
-                {
-                    processDetectedTimestamp = nowTicks;
-                }
-
-                if (Stopwatch.GetElapsedTime(processDetectedTimestamp, nowTicks) >= WindowlessProcessGrace)
-                {
-                    break;
-                }
-            }
-        }
-
-        return readyTcs.Task.IsCompleted ? await readyTcs.Task : true;
     }
 
     private void PrepareChooseTargetDialog(

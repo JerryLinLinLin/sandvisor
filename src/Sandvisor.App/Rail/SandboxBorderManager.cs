@@ -23,6 +23,8 @@ public sealed partial class SandboxBorderManager : IDisposable
     private const uint EventObjectHide = 0x8003;
     private const uint EventObjectLocationChange = 0x800B;
     private const uint EventObjectNameChange = 0x800C;
+    private const uint EventObjectCloaked = 0x8017;
+    private const uint EventObjectUncloaked = 0x8018;
     private const uint WineventOutOfContext = 0x0000;
     private const string RailWindowClassName = "RAIL_WINDOW";
 
@@ -96,6 +98,7 @@ public sealed partial class SandboxBorderManager : IDisposable
     private readonly ConcurrentDictionary<nint, string> _loggedEvaluationReasons = new();
     private nint _foregroundEventHook;
     private nint _objectEventHook;
+    private nint _cloakEventHook;
     private bool _disposed;
 
     public event Action<string, int>? VisibleWindowCountChanged;
@@ -125,6 +128,15 @@ public sealed partial class SandboxBorderManager : IDisposable
                 (uint)Environment.ProcessId,
                 0,
                 WineventOutOfContext);
+
+            _cloakEventHook = SetWinEventHook(
+                EventObjectCloaked,
+                EventObjectUncloaked,
+                nint.Zero,
+                &OnWinEventCallback,
+                (uint)Environment.ProcessId,
+                0,
+                WineventOutOfContext);
         }
 
         if (_foregroundEventHook == nint.Zero)
@@ -135,6 +147,11 @@ public sealed partial class SandboxBorderManager : IDisposable
         if (_objectEventHook == nint.Zero)
         {
             _diagnosticLogger?.Warning("RailBorder", "SetWinEventHook(EventObjectCreate..EventObjectNameChange) returned null; border event tracking may be degraded.");
+        }
+
+        if (_cloakEventHook == nint.Zero)
+        {
+            _diagnosticLogger?.Warning("RailBorder", "SetWinEventHook(EventObjectCloaked..EventObjectUncloaked) returned null; DWM uncloak tracking may be degraded.");
         }
     }
 
@@ -552,6 +569,12 @@ public sealed partial class SandboxBorderManager : IDisposable
         {
             UnhookWinEvent(_objectEventHook);
             _objectEventHook = nint.Zero;
+        }
+
+        if (_cloakEventHook != nint.Zero)
+        {
+            UnhookWinEvent(_cloakEventHook);
+            _cloakEventHook = nint.Zero;
         }
 
         foreach (nint hwnd in _ownedWindows.Keys.ToArray())
@@ -977,7 +1000,11 @@ public sealed partial class SandboxBorderManager : IDisposable
 
         if (!s_trackedWindows.TryGetValue(hwnd, out TrackedWindowState? state))
         {
-            if (eventType is EventObjectCreate or EventObjectShow or EventObjectLocationChange or EventObjectNameChange)
+            if (eventType is EventObjectCreate
+                or EventObjectShow
+                or EventObjectLocationChange
+                or EventObjectNameChange
+                or EventObjectUncloaked)
             {
                 AutoDiscoveryBinding? auto = Volatile.Read(ref s_processAutoDiscovery);
                 if (auto is not null
@@ -1008,7 +1035,12 @@ public sealed partial class SandboxBorderManager : IDisposable
             return;
         }
 
-        if (eventType is EventObjectLocationChange or EventObjectShow or EventObjectHide or EventObjectNameChange)
+        if (eventType is EventObjectLocationChange
+            or EventObjectShow
+            or EventObjectHide
+            or EventObjectNameChange
+            or EventObjectCloaked
+            or EventObjectUncloaked)
         {
             SyncOverlayGeometry(state);
         }
