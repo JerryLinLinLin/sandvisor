@@ -16351,9 +16351,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 allowSettleDelay: false);
             Assert.False(wrongSandboxFocused);
 
-            // 2. Background --ui launch where THIS sandbox's window appears and takes focus 35ms later:
-            //    progress toast is removed cleanly (NO redundant "Started in sandbox"), and completes
-            //    immediately without waiting for HomeLaunchResetDelayMs (1500ms).
+            // 2. Background --ui launch where a native progress toast WAS shown and THIS sandbox's window
+            //    (e.g., UAC consent prompt or foreground app) immediately takes focus:
+            //    progress toast MUST be replaced in-place with "Started in sandbox" (never removed/stuck at 90%),
+            //    and completes immediately without waiting for HomeLaunchResetDelayMs (1500ms).
             nativeNotifications.ClearAll();
             nativeNotifications.IsMainWindowFocused = false;
             nativeNotifications.FocusedRailSandboxId = string.Empty;
@@ -16378,28 +16379,85 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             string bgSandboxId = Assert.Single(rail.LaunchCalls).SandboxId;
             var swBg = System.Diagnostics.Stopwatch.StartNew();
+            nativeNotifications.FocusedRailSandboxId = bgSandboxId;
             rail.EmitWindowCount(bgSandboxId, 1);
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(35);
-                nativeNotifications.FocusedRailSandboxId = bgSandboxId;
-            });
             await singleBgLaunch.WaitAsync(TimeSpan.FromSeconds(3));
             swBg.Stop();
 
-            Assert.True(swBg.Elapsed < TimeSpan.FromMilliseconds(1000), $"Expected background focus completion without 1500ms UI hold, took {swBg.ElapsedMilliseconds}ms.");
-            Assert.Empty(nativeNotifications.Notifications);
-            Assert.Single(nativeNotifications.RemovedNotifications);
+            Assert.True(swBg.Elapsed < TimeSpan.FromMilliseconds(1000), $"Expected background completion without 1500ms UI hold, took {swBg.ElapsedMilliseconds}ms.");
+            Assert.NotEmpty(nativeNotifications.ProgressUpdates);
+            RecordedNativeNotification bgCompleted = Assert.Single(nativeNotifications.Notifications);
+            Assert.Equal(Loc.Instance.NotifyStartedTitle, bgCompleted.Title);
+            Assert.Equal("installer.exe", bgCompleted.Message);
+            Assert.Equal(bgSandboxId, bgCompleted.SandboxIdToOpen);
+            Assert.Equal(nativeNotifications.ProgressUpdates[0].Tag, bgCompleted.Tag);
+            Assert.Equal(nativeNotifications.ProgressUpdates[0].Group, bgCompleted.Group);
+            Assert.Empty(nativeNotifications.RemovedNotifications);
 
-            // 3. Concurrent multi-sandbox launches (Slow App A + Fast Folder B):
-            //    - Launch B finishes first, takes foreground focus (FocusedRailSandboxId = sandboxB),
-            //      removes ONLY Launch B's progress toast, and does NOT prematurely clear Launch A's Home progress!
+            // 3. Foreground Home launch (NO native progress toast shown):
+            //    - 3a: THIS sandbox takes foreground focus 35ms after WindowReady -> suppressed via focus settle (no native toast).
+            //    - 3b: A DIFFERENT sandbox holds focus when THIS sandbox finishes -> still emits "Started in sandbox".
+            nativeNotifications.ClearAll();
+            rail.LaunchCalls.Clear();
+            nativeNotifications.IsMainWindowFocused = true;
+            nativeNotifications.FocusedRailSandboxId = string.Empty;
+            viewModel.HomeLaunchResetDelayMs = 0;
+
+            Task fgLaunchFocused = viewModel.HandleDroppedPathsAsync([appFile]);
+            deadline = DateTime.UtcNow.AddSeconds(2);
+            while (rail.LaunchCalls.Count == 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            string fgSandboxId = Assert.Single(rail.LaunchCalls).SandboxId;
+            nativeNotifications.IsMainWindowFocused = false;
+            rail.EmitWindowCount(fgSandboxId, 1);
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(35);
+                nativeNotifications.FocusedRailSandboxId = fgSandboxId;
+            });
+            await fgLaunchFocused.WaitAsync(TimeSpan.FromSeconds(3));
+
+            Assert.Empty(nativeNotifications.ProgressUpdates);
+            Assert.Empty(nativeNotifications.Notifications);
+            Assert.Empty(nativeNotifications.RemovedNotifications);
+
+            nativeNotifications.ClearAll();
+            rail.LaunchCalls.Clear();
+            nativeNotifications.IsMainWindowFocused = true;
+            nativeNotifications.FocusedRailSandboxId = string.Empty;
+
+            Task fgLaunchOtherFocused = viewModel.HandleDroppedPathsAsync([appFile]);
+            deadline = DateTime.UtcNow.AddSeconds(2);
+            while (rail.LaunchCalls.Count == 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            string fgOtherSandboxId = Assert.Single(rail.LaunchCalls).SandboxId;
+            nativeNotifications.IsMainWindowFocused = false;
+            nativeNotifications.FocusedRailSandboxId = "sbx-other-running";
+            rail.EmitWindowCount(fgOtherSandboxId, 1);
+            await fgLaunchOtherFocused.WaitAsync(TimeSpan.FromSeconds(3));
+
+            Assert.Empty(nativeNotifications.ProgressUpdates);
+            RecordedNativeNotification fgOtherCompleted = Assert.Single(nativeNotifications.Notifications);
+            Assert.Equal(Loc.Instance.NotifyStartedTitle, fgOtherCompleted.Title);
+            Assert.Equal("installer.exe", fgOtherCompleted.Message);
+            Assert.Equal(fgOtherSandboxId, fgOtherCompleted.SandboxIdToOpen);
+
+            // 4. Concurrent multi-sandbox launches (Slow App A + Fast Folder B, both with progress toasts):
+            //    - Launch B finishes first while taking foreground focus (FocusedRailSandboxId = sandboxB):
+            //      replaces Launch B's progress toast in-place with "Started in sandbox" and does NOT clear Launch A's Home progress!
             //    - Launch A finishes later while Sandbox B is STILL focused:
-            //      IsRailWindowFocusedForSandbox(sandboxA) is FALSE, so Launch A still emits "Started in sandbox"!
+            //      replaces Launch A's progress toast in-place with "Started in sandbox" using Launch A's own tag!
             nativeNotifications.ClearAll();
             rail.LaunchCalls.Clear();
             nativeNotifications.IsMainWindowFocused = false;
             nativeNotifications.FocusedRailSandboxId = string.Empty;
+            viewModel.HomeLaunchResetDelayMs = 1500;
 
             var appLaunchGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var concurrentRunningLock = new Lock();
@@ -16506,10 +16564,14 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             rail.EmitWindowCount(sandboxBId, 1);
             await launchBTask.WaitAsync(TimeSpan.FromSeconds(2));
 
-            // Launch B finished while Launch A is still active: Home launching card must remain active for Launch A!
+            // Launch B finished while Launch A is still active: Home launching card must remain active for Launch A,
+            // and Launch B's progress toast transitions in-place to "Started in sandbox".
             Assert.True(viewModel.IsHomeLaunching);
-            Assert.Empty(nativeNotifications.Notifications);
-            Assert.Single(nativeNotifications.RemovedNotifications);
+            RecordedNativeNotification folderCompleted = Assert.Single(nativeNotifications.Notifications);
+            Assert.Equal(Loc.Instance.NotifyStartedTitle, folderCompleted.Title);
+            Assert.Equal("ProjectFolder", folderCompleted.Message);
+            Assert.Equal(sandboxBId, folderCompleted.SandboxIdToOpen);
+            Assert.Empty(nativeNotifications.RemovedNotifications);
 
             // Non-VPN Launch A must never have been tricked into ConfiguringVpn by global ActiveLaunchPhase.
             Assert.DoesNotContain(
@@ -16529,10 +16591,12 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             await launchATask.WaitAsync(TimeSpan.FromSeconds(2));
 
             Assert.False(viewModel.IsHomeLaunching);
-            RecordedNativeNotification appCompleted = Assert.Single(nativeNotifications.Notifications);
+            Assert.Equal(2, nativeNotifications.Notifications.Count);
+            RecordedNativeNotification appCompleted = nativeNotifications.Notifications[1];
             Assert.Equal(Loc.Instance.NotifyStartedTitle, appCompleted.Title);
             Assert.Equal("installer.exe", appCompleted.Message);
             Assert.Equal(sandboxAId, appCompleted.SandboxIdToOpen);
+            Assert.NotEqual(folderCompleted.Tag, appCompleted.Tag);
         }
         finally
         {

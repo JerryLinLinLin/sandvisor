@@ -1,6 +1,8 @@
 using System.Collections.Frozen;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.Marshalling;
 using System.Runtime.Loader;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -1039,6 +1041,51 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         Assert.Equal("0.55", ToastXmlBuilder.FormatProgressValue(0.55, isIndeterminate: false));
         Assert.Equal("1", ToastXmlBuilder.FormatProgressValue(1.5, isIndeterminate: false));
         Assert.Equal("indeterminate", ToastXmlBuilder.FormatProgressValue(0.5, isIndeterminate: true));
+
+        // Verify real Windows WinRT XmlDocument + ToastNotification activation, MTA keep-alive cookie,
+        // and IToastDismissedEventHandler COM ABI without calling IToastNotifier.Show or touching host HKCU.
+        Assert.Equal(WinRtNotificationInterop.SOk, WinRtNotificationInterop.CoIncrementMTAUsage(out nint mtaCookie));
+        Assert.NotEqual(nint.Zero, mtaCookie);
+        try
+        {
+            using var apartment = new ScopedWinRtApartment();
+            Assert.Equal(WinRtNotificationInterop.SOk, apartment.Initialize());
+
+            Assert.Equal(WinRtNotificationInterop.SOk, WinRtToastNotificationService.TryCreateXmlDocument(progressXml, out nint rawXmlDocPtr));
+            Assert.NotEqual(nint.Zero, rawXmlDocPtr);
+            using var xmlDocPtr = new ScopedComPtr(rawXmlDocPtr);
+
+            Assert.Equal(WinRtNotificationInterop.SOk, WinRtToastNotificationService.TryCreateToastNotification(xmlDocPtr.Pointer, out nint rawToastPtr));
+            Assert.NotEqual(nint.Zero, rawToastPtr);
+            using var toastPtr = new ScopedComPtr(rawToastPtr);
+
+            var comWrappers = new StrategyBasedComWrappers();
+            using var toast = new ScopedComWrapper<IToastNotification>(comWrappers, toastPtr.Pointer);
+            Assert.NotNull(toast.Instance);
+
+            var dismissedHandler = new WinRtToastNotificationService.ToastDismissedHandler(static () => { });
+            nint dismissedUnknown = comWrappers.GetOrCreateComInterfaceForObject(dismissedHandler, CreateComInterfaceFlags.None);
+            try
+            {
+                Guid dismissedIid = WinRtNotificationInterop.IidToastDismissedEventHandler;
+                int qiHr = Marshal.QueryInterface(dismissedUnknown, in dismissedIid, out nint rawDismissedPtr);
+                Assert.Equal(WinRtNotificationInterop.SOk, qiHr);
+                Assert.NotEqual(nint.Zero, rawDismissedPtr);
+
+                using var dismissedHandlerPtr = new ScopedComPtr(rawDismissedPtr);
+                Assert.Equal(WinRtNotificationInterop.SOk, toast.Instance.AddDismissed(dismissedHandlerPtr.Pointer, out long token));
+                Assert.NotEqual(0L, token);
+                Assert.Equal(WinRtNotificationInterop.SOk, toast.Instance.RemoveDismissed(token));
+            }
+            finally
+            {
+                Marshal.Release(dismissedUnknown);
+            }
+        }
+        finally
+        {
+            Assert.Equal(WinRtNotificationInterop.SOk, WinRtNotificationInterop.CoDecrementMTAUsage(mtaCookie));
+        }
     }
 
     [Fact]
