@@ -1946,7 +1946,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 LifecycleMode: profile.LifecycleMode,
                 SandboxId: profile.Id,
                 TemplateId: string.IsNullOrWhiteSpace(profile.TemplateId) ? null : profile.TemplateId,
-                NetworkOverride: profile.Network?.Mode);
+                NetworkOverride: null);
 
             AppDiagnostics.Debug("Sandboxes", $"Launching selected sandbox '{profile.Id}' ({profile.Name}).");
             IpcResponse response = await _backend.SendAsync(

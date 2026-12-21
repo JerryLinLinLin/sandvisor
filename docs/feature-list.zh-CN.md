@@ -68,6 +68,7 @@ Sandvisor 以日常任务意图作为界面起点。打开软件后的第一屏�
 | F-47 | 桌面壳、诊断与自动更新 | 应用内第三方开源许可查看器与紧凑关于链接 | 在“设置 -> 关于”中直接展示全部内嵌本机库与沙盒运行时组件的第三方开源许可声明及简洁项目入口 |
 | F-48 | 桌面壳、诊断与自动更新 | 双通道签名自动更新与精简 `--update` 升级模式 | 依托 SemVer[^semver] 2.0.0 与 ETag 检测稳定版与预览版通道，计费网络自动暂停后台下载，在独占句柄上核验 Authenticode、RFC 3161、发布者锚定与 PE 防降级并暂存至独立 `SandvisorUpdates` 目录，配合运行中沙盒与兼容安全闸门由精简进度窗完成更新 |
 | F-49 | 桌面壳、诊断与自动更新 | 可回滚原子升级与沙盒运行时自动更新 | 加固安装器动态库搜索路径与管理员独占锁，保留右键菜单与快捷方式偏好，升级前备份支持失败回滚，基础镜像保持不可变，沙盒代理与 VPN 运行时经认证 HvSocket 自动部署更新 |
+| F-50 | 命令行自动化与 AI 集成 | 完整 `sandvisor-cli`、结构化 JSON 输出与 AI Agent Skills 技能集成 | 提供 Native AOT 英文命令行工具，完整覆盖沙盒、快照、网络与 NAT 白名单、行为遥测与衍生物提取、模板、基础镜像、本机体检修复、设置、诊断、更新与右键菜单管理；具备版本化 `--json` 输出、规范退出码与按需进程绑定 UAC 提权租约，并内置 `agentskills.io` 开放标准技能直出（`sandvisor-cli skill show`）与一键安装器（`sandvisor-cli skill install`），适配 Claude Code、Antigravity、Gemini CLI、Codex、GitHub Copilot、Cursor、Windsurf 与 OpenCode |
 
 ## 3. 典型用户故事
 

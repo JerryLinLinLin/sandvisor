@@ -1,0 +1,214 @@
+using System.Globalization;
+using Sandvisor.Cli.Infrastructure;
+using Sandvisor.Core.Models;
+
+namespace Sandvisor.Cli.Commands;
+
+internal static class ActivityCommand
+{
+    private static readonly string[] s_subcommands = ["list", "clear"];
+
+    public static async Task<int> ExecuteAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        if (args.Length == 0 || ctx.Globals.HelpRequested)
+        {
+            return HelpCommand.PrintHelp(ctx.Output.Stdout, "activity");
+        }
+
+        string sub = args[0].Trim().ToLowerInvariant();
+        string[] rest = args[1..];
+
+        return sub switch
+        {
+            "list" => await HandleListAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            "clear" => await HandleClearAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            _ => throw UnknownSubcommand(sub),
+        };
+    }
+
+    private static async Task<int> HandleListAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        CliOptionSpec[] specs =
+        [
+            new("after", ExpectsValue: true),
+            new("limit", ExpectsValue: true),
+            new("category", ExpectsValue: true),
+            new("severity", ExpectsValue: true),
+        ];
+
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, "activity list");
+        if (parsed.Positionals.Count > 0)
+        {
+            throw CliException.Usage($"Unexpected positional argument '{parsed.Positionals[0]}'.", command: "activity list");
+        }
+
+        long? afterId = parsed.GetLong("after", 0, long.MaxValue, "activity list");
+        int? limit = parsed.GetInt("limit", 1, 10_000, "activity list");
+
+        ActivityCategory? categoryFilter = null;
+        string? rawCategory = parsed.GetValue("category");
+        if (!string.IsNullOrWhiteSpace(rawCategory))
+        {
+            if (!Enum.TryParse(rawCategory.Trim(), ignoreCase: true, out ActivityCategory cat) || !Enum.IsDefined(cat))
+            {
+                throw CliException.Usage(
+                    $"Invalid --category value '{rawCategory}'. Valid categories: system, sandbox, template, image, network, standby.",
+                    command: "activity list");
+            }
+
+            categoryFilter = cat;
+        }
+
+        ActivitySeverity? severityFilter = null;
+        string? rawSeverity = parsed.GetValue("severity");
+        if (!string.IsNullOrWhiteSpace(rawSeverity))
+        {
+            if (!Enum.TryParse(rawSeverity.Trim(), ignoreCase: true, out ActivitySeverity sev) || !Enum.IsDefined(sev))
+            {
+                throw CliException.Usage(
+                    $"Invalid --severity value '{rawSeverity}'. Valid severities: info, inprogress, success, warning, error.",
+                    command: "activity list");
+            }
+
+            severityFilter = sev;
+        }
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.GetActivityLog,
+                AfterActivityId: afterId),
+            "activity list",
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success)
+        {
+            throw CliException.FromIpcResponse(response, "Failed to query activity log.", "activity list");
+        }
+
+        IReadOnlyList<ActivityLogEntry> all = response.ActivityEntries ?? [];
+        var filtered = new List<ActivityLogEntry>(all.Count);
+        for (int i = 0; i < all.Count; i++)
+        {
+            ActivityLogEntry entry = all[i];
+            if (categoryFilter.HasValue && entry.Category != categoryFilter.Value)
+            {
+                continue;
+            }
+
+            if (severityFilter.HasValue && entry.Severity != severityFilter.Value)
+            {
+                continue;
+            }
+
+            filtered.Add(entry);
+        }
+
+        if (limit.HasValue && filtered.Count > limit.Value)
+        {
+            filtered = filtered.GetRange(filtered.Count - limit.Value, limit.Value);
+        }
+
+        var dto = new CliActivityListDto(filtered, filtered.Count);
+        if (ctx.Output.IsJson)
+        {
+            ctx.Output.WriteJsonSuccess("activity list", dto, CliJsonContext.Default.CliActivityListDto);
+            return CliExitCodes.Success;
+        }
+
+        if (ctx.Output.IsQuiet)
+        {
+            for (int i = 0; i < filtered.Count; i++)
+            {
+                ctx.Output.Stdout.WriteLine(filtered[i].Id.ToString(CultureInfo.InvariantCulture));
+            }
+
+            return CliExitCodes.Success;
+        }
+
+        if (filtered.Count == 0)
+        {
+            ctx.Output.Stdout.WriteLine("No activity log entries found.");
+            return CliExitCodes.Success;
+        }
+
+        var rows = new List<string[]>(filtered.Count);
+        for (int i = 0; i < filtered.Count; i++)
+        {
+            ActivityLogEntry e = filtered[i];
+            rows.Add(
+            [
+                e.Id.ToString(CultureInfo.InvariantCulture),
+                CliTextFormatter.FormatTimestamp(e.TimestampUtc),
+                e.Category.ToString(),
+                e.Severity.ToString(),
+                CliTextFormatter.Truncate(e.Title, 40),
+                CliTextFormatter.Truncate(e.Detail, 50),
+            ]);
+        }
+
+        CliTextFormatter.WriteTable(
+            ctx.Output.Stdout,
+            ["ID", "TIMESTAMP", "CATEGORY", "SEVERITY", "TITLE", "DETAIL"],
+            rows);
+        return CliExitCodes.Success;
+    }
+
+    private static async Task<int> HandleClearAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        CliOptionSpec[] specs = [new("yes", ShortName: "y")];
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, "activity clear");
+        if (parsed.Positionals.Count > 0)
+        {
+            throw CliException.Usage($"Unexpected positional argument '{parsed.Positionals[0]}'.", command: "activity clear");
+        }
+
+        ctx.Output.EnsureConfirmed(
+            parsed.HasFlag("yes"),
+            "clearing the Sandvisor activity log",
+            "activity clear");
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ClearActivityLog),
+            "activity clear",
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success)
+        {
+            throw CliException.FromIpcResponse(response, "Failed to clear activity log.", "activity clear");
+        }
+
+        int remaining = response.ActivityEntries?.Count ?? 0;
+        var dto = new CliActivityClearDto(Cleared: true, RemainingCount: remaining);
+        if (ctx.Output.IsJson)
+        {
+            ctx.Output.WriteJsonSuccess("activity clear", dto, CliJsonContext.Default.CliActivityClearDto);
+            return CliExitCodes.Success;
+        }
+
+        if (!ctx.Output.IsQuiet)
+        {
+            ctx.Output.Stdout.WriteLine("Activity log cleared.");
+        }
+
+        return CliExitCodes.Success;
+    }
+
+    private static CliException UnknownSubcommand(string sub)
+    {
+        string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
+        string hint = suggestion is not null
+            ? $"Did you mean 'sandvisor-cli activity {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
+            : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
+        return CliException.Usage($"Unknown 'activity' subcommand '{sub}'.", hint: hint, command: "activity");
+    }
+}

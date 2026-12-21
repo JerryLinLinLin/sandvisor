@@ -1534,6 +1534,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             {
                 HasAdminAccess = false;
                 HasOtherUsersResources = false;
+                _hasOtherUsersRunningSandboxes = false;
+                _hasActiveTemplateMaintenance = false;
                 Sandboxes.ShowAdminViewButton = ShowAdminViewButton;
             }
 
@@ -3480,22 +3482,57 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         await RefreshStateAsync(cancellationToken);
 
+        RunningSandboxInfo? target = FindRunningSandboxById(sandboxId);
+        if (target is null
+            && IsServiceConnected
+            && !HasAdminAccess
+            && ((sandboxId.StartsWith("maint-", StringComparison.OrdinalIgnoreCase) && _hasActiveTemplateMaintenance)
+                || _hasOtherUsersRunningSandboxes))
+        {
+            bool granted = await _backend.RequestAdminSessionAsync(cancellationToken);
+            if (!granted)
+            {
+                ShowToast(
+                    Loc.Instance.CommonError,
+                    SandvisorLocalizer.Get("ServiceErr.ElevationRequired"),
+                    ToastSeverity.Warning);
+                return;
+            }
+
+            await RefreshStateAsync(cancellationToken);
+            target = FindRunningSandboxById(sandboxId);
+        }
+
+        if (target is null)
+        {
+            ShowToast(
+                Loc.Instance.CommonError,
+                SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", sandboxId),
+                ToastSeverity.Warning);
+            return;
+        }
+
+        bool attached = await AttachRailForLaunchedSandboxAsync(
+            target,
+            ResolveRedirectionSettings(target),
+            cancellationToken);
+        if (attached)
+        {
+            ShowToast(target.Name, SandvisorLocalizer.Format("Home.LaunchedStatus", target.Name));
+        }
+    }
+
+    private RunningSandboxInfo? FindRunningSandboxById(string sandboxId)
+    {
         for (int i = 0; i < _lastRunning.Count; i++)
         {
             if (string.Equals(_lastRunning[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
             {
-                bool attached = await AttachRailForLaunchedSandboxAsync(
-                    _lastRunning[i],
-                    ResolveRedirectionSettings(_lastRunning[i]),
-                    cancellationToken);
-                if (attached)
-                {
-                    ShowToast(_lastRunning[i].Name, SandvisorLocalizer.Format("Home.LaunchedStatus", _lastRunning[i].Name));
-                }
-
-                return;
+                return _lastRunning[i];
             }
         }
+
+        return null;
     }
 
     private Task<bool> AttachRailForLaunchedSandboxAsync(

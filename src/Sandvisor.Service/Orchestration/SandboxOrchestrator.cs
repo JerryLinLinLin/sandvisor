@@ -748,7 +748,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             IsHostRebootPending: hostPrerequisites?.IsRebootPending ?? false,
             IsHostRemediationInProgress: _remediationService.IsRemediationInProgress,
             HostPrerequisites: hostPrerequisites,
-            HostRemediationProgress: remediationProgress);
+            HostRemediationProgress: remediationProgress,
+            ServiceVersion: HostDiagnosticsSnapshot.GetInformationalVersion(typeof(SandboxOrchestrator).Assembly));
     }
 
     private async Task<IpcResponse> HandleGetHostPrerequisitesAsync(

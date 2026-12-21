@@ -691,7 +691,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             return new IpcResponse(
                 requestId,
                 Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId),
+                ErrorCode: IpcErrorCodes.NotFound);
         }
 
         if (!hasDb)
@@ -801,7 +802,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             return new IpcResponse(
                 requestId,
                 Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId),
+                ErrorCode: IpcErrorCodes.NotFound);
         }
 
         if (!hasDb)
@@ -912,7 +914,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             return new IpcResponse(
                 requestId,
                 Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId),
+                ErrorCode: IpcErrorCodes.NotFound);
         }
 
         if (!hasDb)
@@ -975,7 +978,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxMustStopForOfflineScan", runningSession.Name));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxMustStopForOfflineScan", runningSession.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             SandvisorStateDocument stateDoc = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
@@ -985,7 +989,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId),
+                    ErrorCode: IpcErrorCodes.NotFound);
             }
 
             if (caller is not null && !IsAuthorizedForSandbox(caller, profile.OwnerSid))
@@ -1175,7 +1180,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     return new IpcResponse(
                         requestId,
                         Success: false,
-                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", runningSession.Name));
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", runningSession.Name),
+                        ErrorCode: IpcErrorCodes.PreconditionFailed);
                 }
             }
             else if (profile is not null)
@@ -1210,7 +1216,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId),
+                    ErrorCode: IpcErrorCodes.NotFound);
             }
 
             string sandboxName = knownName
@@ -1225,7 +1232,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoExtractableArtifacts"));
+                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoExtractableArtifacts"),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             string outputZipPath;
@@ -1504,7 +1512,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             return new IpcResponse(
                 requestId,
                 Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", trimmedId));
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", trimmedId),
+                ErrorCode: IpcErrorCodes.PreconditionFailed);
         }
 
         if (!IsAuthorizedForSession(caller, runningSession))
@@ -1517,7 +1526,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             return new IpcResponse(
                 requestId,
                 Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", runningSession.Name));
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", runningSession.Name),
+                ErrorCode: IpcErrorCodes.PreconditionFailed);
         }
 
         string outputPath;

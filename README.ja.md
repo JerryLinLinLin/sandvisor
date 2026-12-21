@@ -134,6 +134,22 @@
 2. インストーラー（`Sandvisor-Setup-<version>-win-x64.exe`）を実行します。
 3. Sandvisor を起動し、内蔵ガイドに従って Windows 仮想マシン プラットフォームの有効化（必要な場合）と Windows 11 ISO のインポートを行うと、すぐにサンドボックスを利用できます。
 
+## CLI と AI エージェントスキル
+
+`sandvisor-cli` はサンドボックス、スナップショット、ネットワーク分離、動作テレメトリ、テンプレート、ベースイメージ、設定、診断エクスポートを操作できる Native AOT CLI です。構造化 `--json` 出力、決定的な終了コード、Windows UAC 権限連携に対応しています：
+
+```powershell
+# サービス状態と実行中サンドボックスを確認
+sandvisor-cli status --json
+
+# インターネット専用の一時サンドボックスで動作監視付き実行
+sandvisor-cli run --mode ephemeral --network internet-only --monitoring C:\Downloads\sample.exe
+
+# 内蔵 AI エージェントスキルを表示、または Claude Code / Antigravity / Gemini CLI / Codex / Copilot 等へインストール
+sandvisor-cli skill show
+sandvisor-cli skill install --detected
+```
+
 ## ドキュメント
 
 - [アーキテクチャ仕様（英語）](docs/architecture.md)：システム設計、仮想化隔離、ストレージ階層化、画面ストリーミング、動作監視の内部構造。

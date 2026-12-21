@@ -1,0 +1,607 @@
+using System.Globalization;
+using Sandvisor.Cli.Infrastructure;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
+
+namespace Sandvisor.Cli.Commands;
+
+internal static class SettingsCommand
+{
+    private static readonly string[] s_subcommands = ["get", "set"];
+
+    private static readonly string[] s_allKeys =
+    [
+        "data-root",
+        "warm-standby",
+        "log-level",
+        "behavior-monitoring",
+        "max-telemetry-mb",
+        "template-cpu",
+        "template-memory-mb",
+        "template-network",
+        "template-vpn-adapter",
+        "template-bridge-adapter",
+        "template-clipboard",
+        "default-template",
+        "default-lifecycle",
+        "default-network",
+        "default-vpn-adapter",
+        "default-bridge-adapter",
+        "default-border-color",
+        "process-exit-grace-seconds",
+        "ui-language",
+        "ui-theme",
+        "default-cpu",
+        "default-memory-mb",
+        "default-gpu",
+        "default-clipboard",
+        "default-drop-location",
+        "toast-position",
+        "animations",
+        "sidebar-mica",
+        "home-file-delivery",
+        "context-menu-installed",
+    ];
+
+    public static async Task<int> ExecuteAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        if (args.Length == 0 || ctx.Globals.HelpRequested)
+        {
+            return HelpCommand.PrintHelp(ctx.Output.Stdout, "settings");
+        }
+
+        string sub = args[0].Trim().ToLowerInvariant();
+        string[] rest = args[1..];
+
+        return sub switch
+        {
+            "get" => await HandleGetAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            "set" => await HandleSetAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            _ => throw UnknownSubcommand(sub),
+        };
+    }
+
+    private static async Task<int> HandleGetAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], "settings get");
+        if (parsed.Positionals.Count > 1)
+        {
+            throw CliException.Usage("Usage: sandvisor-cli settings get [key]", command: "settings get");
+        }
+
+        IpcResponse status = await ResourceResolver.FetchStatusAsync(ctx.Ipc, "settings get", cancellationToken)
+            .ConfigureAwait(false);
+        SandvisorGlobalSettings settings = status.State?.Settings ?? new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot);
+
+        List<CliSettingEntryDto> allEntries = BuildEntries(settings);
+        List<CliSettingEntryDto> selected;
+
+        if (parsed.Positionals.Count == 1)
+        {
+            string requestedKey = parsed.Positionals[0].Trim().ToLowerInvariant();
+            CliSettingEntryDto? match = allEntries.Find(e => string.Equals(e.Key, requestedKey, StringComparison.OrdinalIgnoreCase));
+            if (match is null)
+            {
+                throw UnknownSettingKey(requestedKey, "settings get");
+            }
+
+            selected = [match];
+        }
+        else
+        {
+            selected = allEntries;
+        }
+
+        var dto = new CliSettingsListDto(selected, selected.Count);
+        if (ctx.Output.IsJson)
+        {
+            ctx.Output.WriteJsonSuccess("settings get", dto, CliJsonContext.Default.CliSettingsListDto);
+            return CliExitCodes.Success;
+        }
+
+        if (ctx.Output.IsQuiet)
+        {
+            for (int i = 0; i < selected.Count; i++)
+            {
+                ctx.Output.Stdout.WriteLine(selected.Count == 1 ? selected[i].Value : $"{selected[i].Key}={selected[i].Value}");
+            }
+
+            return CliExitCodes.Success;
+        }
+
+        var rows = new List<string[]>(selected.Count);
+        for (int i = 0; i < selected.Count; i++)
+        {
+            CliSettingEntryDto e = selected[i];
+            rows.Add([e.Key, e.Value, e.Scope]);
+        }
+
+        CliTextFormatter.WriteTable(ctx.Output.Stdout, ["KEY", "VALUE", "SCOPE"], rows);
+        return CliExitCodes.Success;
+    }
+
+    private static async Task<int> HandleSetAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        CliOptionSpec[] specs = [new("yes", ShortName: "y")];
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, "settings set");
+        if (parsed.Positionals.Count != 2)
+        {
+            throw CliException.Usage("Usage: sandvisor-cli settings set <key> <value> [--yes]", command: "settings set");
+        }
+
+        string key = parsed.Positionals[0].Trim().ToLowerInvariant();
+        string rawValue = parsed.Positionals[1];
+
+        if (string.Equals(key, "context-menu-installed", StringComparison.Ordinal))
+        {
+            throw CliException.Usage(
+                "Setting 'context-menu-installed' is read-only.",
+                hint: "Use 'sandvisor-cli menu install' or 'sandvisor-cli menu uninstall' to manage the Windows 11 Explorer context menu.",
+                command: "settings set");
+        }
+
+        IpcResponse status = await ResourceResolver.FetchStatusAsync(ctx.Ipc, "settings set", cancellationToken)
+            .ConfigureAwait(false);
+        SandvisorGlobalSettings current = status.State?.Settings ?? new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot);
+
+        List<string> warnings = [];
+        string scope;
+        string? normalizedUiLanguage = null;
+
+        SandvisorGlobalSettings updated = ApplySettingChange(
+            current,
+            status,
+            key,
+            rawValue,
+            parsed.HasFlag("yes"),
+            ctx,
+            warnings,
+            out scope,
+            out normalizedUiLanguage);
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: updated),
+            "settings set",
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success)
+        {
+            throw CliException.FromIpcResponse(response, $"Failed to update setting '{key}'.", "settings set");
+        }
+
+        if (normalizedUiLanguage is not null)
+        {
+            ctx.Env.WriteShellUiLanguage(normalizedUiLanguage);
+        }
+
+        SandvisorGlobalSettings effective = response.State?.Settings ?? updated;
+        string effectiveValue = BuildEntries(effective)
+            .Find(e => string.Equals(e.Key, key, StringComparison.OrdinalIgnoreCase))?.Value ?? rawValue;
+
+        var dto = new CliSettingUpdateDto(key, effectiveValue, scope);
+        if (ctx.Output.IsJson)
+        {
+            ctx.Output.WriteJsonSuccess("settings set", dto, CliJsonContext.Default.CliSettingUpdateDto, warnings);
+            return CliExitCodes.Success;
+        }
+
+        ctx.Output.WriteWarnings(warnings);
+        if (ctx.Output.IsQuiet)
+        {
+            ctx.Output.Stdout.WriteLine(effectiveValue);
+            return CliExitCodes.Success;
+        }
+
+        ctx.Output.Stdout.WriteLine($"Updated '{key}' = '{effectiveValue}' (scope: {scope}).");
+        return CliExitCodes.Success;
+    }
+
+    private static SandvisorGlobalSettings ApplySettingChange(
+        SandvisorGlobalSettings current,
+        IpcResponse status,
+        string key,
+        string rawValue,
+        bool hasYes,
+        CliContext ctx,
+        List<string> warnings,
+        out string scope,
+        out string? normalizedUiLanguage)
+    {
+        normalizedUiLanguage = null;
+
+        switch (key)
+        {
+            // ---------- Admin-only keys ----------
+            case "data-root":
+            {
+                scope = "admin";
+                string validatedPath = CliPathHelper.ValidateAbsoluteDataRootPath(rawValue, "settings set");
+                ctx.Output.EnsureConfirmed(
+                    hasYes,
+                    $"changing Sandvisor data-root to '{validatedPath}'",
+                    "settings set");
+                warnings.Add(
+                    "Changing 'data-root' updates state.json only; existing VHDX/telemetry files are not moved automatically, and the Windows Service SCM '--data-root' startup argument still governs the active storage root until reconfigured.");
+                return current with { DataRootPath = validatedPath };
+            }
+
+            case "warm-standby":
+                scope = "admin";
+                return current with { EnableWarmStandby = CliValueParsers.ParseBool(rawValue, key, "settings set") };
+
+            case "log-level":
+            {
+                scope = "admin";
+                string normalized = rawValue.Trim().ToLowerInvariant();
+                if (normalized is not ("standard" or "debug"))
+                {
+                    throw CliException.Usage("Invalid 'log-level' value. Valid values: standard, debug.", command: "settings set");
+                }
+
+                return current with { LogLevel = normalized };
+            }
+
+            case "behavior-monitoring":
+                scope = "admin";
+                return current with { EnableBehaviorMonitoring = CliValueParsers.ParseBool(rawValue, key, "settings set") };
+
+            case "max-telemetry-mb":
+                scope = "admin";
+                return current with { MaxTelemetryStorageMb = ParseIntRange(rawValue, 64, 16384, key) };
+
+            case "template-cpu":
+                scope = "admin";
+                return current with { TemplateProcessorCount = ParseIntRange(rawValue, 1, Environment.ProcessorCount, key) };
+
+            case "template-memory-mb":
+                scope = "admin";
+                return current with { TemplateMemoryLimitMb = ParseIntRange(rawValue, 2048, 65536, key) };
+
+            case "template-network":
+            {
+                scope = "admin";
+                NetworkIsolationMode mode = CliValueParsers.ParseNetworkMode(rawValue, "settings set", key);
+                NetworkProfileConfig? custom = current.TemplateCustomNetworkProfile is not null
+                    ? current.TemplateCustomNetworkProfile with { Mode = mode }
+                    : null;
+                return current with { TemplateNetworkMode = mode, TemplateCustomNetworkProfile = custom };
+            }
+
+            case "template-vpn-adapter":
+            {
+                scope = "admin";
+                if (IsClearToken(rawValue))
+                {
+                    NetworkProfileConfig? cleared = current.TemplateCustomNetworkProfile is not null
+                        ? current.TemplateCustomNetworkProfile with { VpnAdapterId = null, VpnAdapterName = null }
+                        : null;
+                    return current with { TemplateCustomNetworkProfile = cleared };
+                }
+
+                NetworkProfileConfig updatedProfile = BuildVpnCustomProfile(current.TemplateCustomNetworkProfile, rawValue);
+                return current with
+                {
+                    TemplateNetworkMode = NetworkIsolationMode.VpnTunnel,
+                    TemplateCustomNetworkProfile = updatedProfile,
+                };
+            }
+
+            case "template-bridge-adapter":
+            {
+                scope = "admin";
+                if (IsClearToken(rawValue))
+                {
+                    NetworkProfileConfig? cleared = current.TemplateCustomNetworkProfile is not null
+                        ? current.TemplateCustomNetworkProfile with { ExternalAdapterName = null }
+                        : null;
+                    return current with { TemplateCustomNetworkProfile = cleared };
+                }
+
+                NetworkProfileConfig updatedProfile = BuildBridgeCustomProfile(current.TemplateCustomNetworkProfile, rawValue);
+                return current with
+                {
+                    TemplateNetworkMode = NetworkIsolationMode.Transparent,
+                    TemplateCustomNetworkProfile = updatedProfile,
+                };
+            }
+
+            case "template-clipboard":
+                scope = "admin";
+                return current with { TemplateClipboardMode = CliValueParsers.ParseClipboardMode(rawValue, "settings set", key) };
+
+            // ---------- User-accessible keys ----------
+            case "default-template":
+            {
+                scope = "user";
+                if (IsClearToken(rawValue))
+                {
+                    return current with { DefaultTemplateId = null };
+                }
+
+                string templateId = ResourceResolver.ResolveTemplateIdFromStatus(rawValue, status, "settings set");
+                return current with { DefaultTemplateId = templateId };
+            }
+
+            case "default-lifecycle":
+                scope = "user";
+                return current with { DefaultLifecycleMode = CliValueParsers.ParseLifecycleMode(rawValue, "settings set") };
+
+            case "default-network":
+            {
+                scope = "user";
+                NetworkIsolationMode mode = CliValueParsers.ParseNetworkMode(rawValue, "settings set", key);
+                NetworkProfileConfig? custom = current.DefaultCustomNetworkProfile is not null
+                    ? current.DefaultCustomNetworkProfile with { Mode = mode }
+                    : null;
+                return current with { DefaultNetworkMode = mode, DefaultCustomNetworkProfile = custom };
+            }
+
+            case "default-vpn-adapter":
+            {
+                scope = "user";
+                if (IsClearToken(rawValue))
+                {
+                    NetworkProfileConfig? cleared = current.DefaultCustomNetworkProfile is not null
+                        ? current.DefaultCustomNetworkProfile with { VpnAdapterId = null, VpnAdapterName = null }
+                        : null;
+                    return current with { DefaultCustomNetworkProfile = cleared };
+                }
+
+                NetworkProfileConfig updatedProfile = BuildVpnCustomProfile(current.DefaultCustomNetworkProfile, rawValue);
+                return current with
+                {
+                    DefaultNetworkMode = NetworkIsolationMode.VpnTunnel,
+                    DefaultCustomNetworkProfile = updatedProfile,
+                };
+            }
+
+            case "default-bridge-adapter":
+            {
+                scope = "user";
+                if (IsClearToken(rawValue))
+                {
+                    NetworkProfileConfig? cleared = current.DefaultCustomNetworkProfile is not null
+                        ? current.DefaultCustomNetworkProfile with { ExternalAdapterName = null }
+                        : null;
+                    return current with { DefaultCustomNetworkProfile = cleared };
+                }
+
+                NetworkProfileConfig updatedProfile = BuildBridgeCustomProfile(current.DefaultCustomNetworkProfile, rawValue);
+                return current with
+                {
+                    DefaultNetworkMode = NetworkIsolationMode.Transparent,
+                    DefaultCustomNetworkProfile = updatedProfile,
+                };
+            }
+
+            case "default-border-color":
+                scope = "user";
+                return current with { DefaultBorderAccentHex = CliValueParsers.ValidateHexBorderColor(rawValue, "settings set", key) };
+
+            case "process-exit-grace-seconds":
+                scope = "user";
+                return current with { ProcessExitGracePeriodSeconds = ParseIntRange(rawValue, 10, 300, key) };
+
+            case "ui-language":
+            {
+                scope = "user";
+                string normalized = ValidateUiLanguage(rawValue);
+                normalizedUiLanguage = normalized;
+                return current with { UiLanguage = normalized };
+            }
+
+            case "ui-theme":
+            {
+                scope = "user";
+                string normalized = rawValue.Trim().ToLowerInvariant();
+                if (normalized is not ("system" or "light" or "dark"))
+                {
+                    throw CliException.Usage("Invalid 'ui-theme' value. Valid values: system, light, dark.", command: "settings set");
+                }
+
+                return current with { UiTheme = normalized };
+            }
+
+            case "default-cpu":
+                scope = "user";
+                return current with { DefaultProcessorCount = ParseIntRange(rawValue, 1, Environment.ProcessorCount, key) };
+
+            case "default-memory-mb":
+                scope = "user";
+                return current with { DefaultMemoryLimitMb = ParseIntRange(rawValue, 1024, 65536, key) };
+
+            case "default-gpu":
+                scope = "user";
+                return current with { DefaultGpuMode = CliValueParsers.ParseGpuMode(rawValue, "settings set", allowSpecific: false, key) };
+
+            case "default-clipboard":
+                scope = "user";
+                return current with { DefaultClipboardMode = CliValueParsers.ParseClipboardMode(rawValue, "settings set", key) };
+
+            case "default-drop-location":
+            {
+                scope = "user";
+                string normalized = rawValue.Trim().ToLowerInvariant();
+                if (normalized is not ("desktop" or "downloads"))
+                {
+                    throw CliException.Usage("Invalid 'default-drop-location' value. Valid values: desktop, downloads.", command: "settings set");
+                }
+
+                return current with { DefaultDropLocation = normalized };
+            }
+
+            case "toast-position":
+            {
+                scope = "user";
+                string normalized = rawValue.Trim().ToLowerInvariant();
+                if (normalized is not ("bottom-right" or "top-right" or "bottom-left" or "top-left"))
+                {
+                    throw CliException.Usage(
+                        "Invalid 'toast-position' value. Valid values: bottom-right, top-right, bottom-left, top-left.",
+                        command: "settings set");
+                }
+
+                return current with { ToastPosition = normalized };
+            }
+
+            case "animations":
+                scope = "user";
+                return current with { EnableAnimations = CliValueParsers.ParseBool(rawValue, key, "settings set") };
+
+            case "sidebar-mica":
+                scope = "user";
+                return current with { EnableSidebarMica = CliValueParsers.ParseBool(rawValue, key, "settings set") };
+
+            case "home-file-delivery":
+            {
+                scope = "user";
+                FileDeliveryMode mode = CliValueParsers.ParseDeliveryMode(rawValue, "settings set", key);
+                if (mode == FileDeliveryMode.MapReadWrite)
+                {
+                    throw CliException.Usage(
+                        "Setting 'home-file-delivery' does not permit 'map-rw' for safety reasons. Valid values: auto, copy, map-ro.",
+                        hint: "Use '--delivery map-rw' explicitly per launch when read-write folder mapping is required.",
+                        command: "settings set");
+                }
+
+                return current with { HomeFileDeliveryMode = mode };
+            }
+
+            default:
+                throw UnknownSettingKey(key, "settings set");
+        }
+    }
+
+    private static List<CliSettingEntryDto> BuildEntries(SandvisorGlobalSettings s) =>
+    [
+        new("data-root", s.DataRootPath, "admin", true),
+        new("warm-standby", s.EnableWarmStandby ? "true" : "false", "admin", true),
+        new("log-level", s.LogLevel, "admin", true),
+        new("behavior-monitoring", s.EnableBehaviorMonitoring ? "true" : "false", "admin", true),
+        new("max-telemetry-mb", s.MaxTelemetryStorageMb.ToString(CultureInfo.InvariantCulture), "admin", true),
+        new("template-cpu", s.TemplateProcessorCount.ToString(CultureInfo.InvariantCulture), "admin", true),
+        new("template-memory-mb", s.TemplateMemoryLimitMb.ToString(CultureInfo.InvariantCulture), "admin", true),
+        new("template-network", CliValueParsers.FormatNetworkModeCli(s.TemplateNetworkMode), "admin", true),
+        new("template-vpn-adapter", s.TemplateCustomNetworkProfile?.VpnAdapterName ?? s.TemplateCustomNetworkProfile?.VpnAdapterId ?? "", "admin", true),
+        new("template-bridge-adapter", s.TemplateCustomNetworkProfile?.ExternalAdapterName ?? "", "admin", true),
+        new("template-clipboard", CliValueParsers.FormatClipboardModeCli(s.TemplateClipboardMode), "admin", true),
+        new("default-template", s.DefaultTemplateId ?? "", "user", true),
+        new("default-lifecycle", s.DefaultLifecycleMode.ToString().ToLowerInvariant(), "user", true),
+        new("default-network", CliValueParsers.FormatNetworkModeCli(s.DefaultNetworkMode), "user", true),
+        new("default-vpn-adapter", s.DefaultCustomNetworkProfile?.VpnAdapterName ?? s.DefaultCustomNetworkProfile?.VpnAdapterId ?? "", "user", true),
+        new("default-bridge-adapter", s.DefaultCustomNetworkProfile?.ExternalAdapterName ?? "", "user", true),
+        new("default-border-color", s.DefaultBorderAccentHex, "user", true),
+        new("process-exit-grace-seconds", s.ProcessExitGracePeriodSeconds.ToString(CultureInfo.InvariantCulture), "user", true),
+        new("ui-language", s.UiLanguage, "user", true),
+        new("ui-theme", s.UiTheme, "user", true),
+        new("default-cpu", s.DefaultProcessorCount.ToString(CultureInfo.InvariantCulture), "user", true),
+        new("default-memory-mb", s.DefaultMemoryLimitMb.ToString(CultureInfo.InvariantCulture), "user", true),
+        new("default-gpu", CliValueParsers.FormatGpuModeCli(s.DefaultGpuMode), "user", true),
+        new("default-clipboard", CliValueParsers.FormatClipboardModeCli(s.DefaultClipboardMode), "user", true),
+        new("default-drop-location", s.DefaultDropLocation, "user", true),
+        new("toast-position", s.ToastPosition, "user", true),
+        new("animations", s.EnableAnimations ? "true" : "false", "user", true),
+        new("sidebar-mica", s.EnableSidebarMica ? "true" : "false", "user", true),
+        new("home-file-delivery", DesktopAppActivator.FormatDeliveryModeCliValue(s.HomeFileDeliveryMode), "user", true),
+        new("context-menu-installed", s.ModernContextMenuInstalled ? "true" : "false", "readonly", false),
+    ];
+
+    private static NetworkProfileConfig BuildVpnCustomProfile(NetworkProfileConfig? existing, string rawAdapter)
+    {
+        string trimmed = rawAdapter.Trim();
+        ResolvedHostVpnAdapter? resolved = HostVpnAdapterDiscovery.ResolveAdapterBinding(trimmed, trimmed);
+        return new NetworkProfileConfig(
+            Mode: NetworkIsolationMode.VpnTunnel,
+            ExternalAdapterName: existing?.ExternalAdapterName,
+            WhitelistRules: existing?.WhitelistRules,
+            PortMappings: existing?.PortMappings,
+            VpnAdapterId: resolved?.Id ?? trimmed,
+            VpnAdapterName: resolved?.Name ?? trimmed);
+    }
+
+    private static NetworkProfileConfig BuildBridgeCustomProfile(NetworkProfileConfig? existing, string rawAdapter)
+    {
+        return new NetworkProfileConfig(
+            Mode: NetworkIsolationMode.Transparent,
+            ExternalAdapterName: rawAdapter.Trim(),
+            WhitelistRules: existing?.WhitelistRules,
+            PortMappings: existing?.PortMappings,
+            VpnAdapterId: existing?.VpnAdapterId,
+            VpnAdapterName: existing?.VpnAdapterName);
+    }
+
+    private static string ValidateUiLanguage(string raw)
+    {
+        string trimmed = raw.Trim();
+        if (string.Equals(trimmed, "auto", StringComparison.OrdinalIgnoreCase))
+        {
+            return "auto";
+        }
+
+        for (int i = 0; i < SandvisorLocalizer.SupportedLanguageCodes.Count; i++)
+        {
+            string supported = SandvisorLocalizer.SupportedLanguageCodes[i];
+            if (string.Equals(supported, trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return supported;
+            }
+        }
+
+        throw CliException.Usage(
+            $"Invalid 'ui-language' value '{raw}'. Valid values: auto, {string.Join(", ", SandvisorLocalizer.SupportedLanguageCodes)}.",
+            command: "settings set");
+    }
+
+    private static int ParseIntRange(string raw, int min, int max, string key)
+    {
+        if (!int.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value)
+            || value < min
+            || value > max)
+        {
+            throw CliException.Usage(
+                $"Invalid value '{raw}' for '{key}'. Expected an integer between {min} and {max}.",
+                command: "settings set");
+        }
+
+        return value;
+    }
+
+    private static bool IsClearToken(string raw)
+    {
+        string trimmed = raw.Trim();
+        return string.IsNullOrEmpty(trimmed)
+            || string.Equals(trimmed, "none", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "clear", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static CliException UnknownSettingKey(string key, string commandContext)
+    {
+        string? suggestion = CliArgumentParser.SuggestClosest(key, s_allKeys);
+        string hint = suggestion is not null
+            ? $"Did you mean '{suggestion}'? Run 'sandvisor-cli settings get' to see all valid keys."
+            : "Run 'sandvisor-cli settings get' to see all valid keys.";
+        return CliException.Usage($"Unknown setting key '{key}'.", hint: hint, command: commandContext);
+    }
+
+    private static CliException UnknownSubcommand(string sub)
+    {
+        string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
+        string hint = suggestion is not null
+            ? $"Did you mean 'sandvisor-cli settings {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
+            : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
+        return CliException.Usage($"Unknown 'settings' subcommand '{sub}'.", hint: hint, command: "settings");
+    }
+}

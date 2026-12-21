@@ -115,6 +115,10 @@ public static class IpcErrorCodes
     public const string SingleFileReadWriteUnsupported = "SingleFileReadWriteUnsupported";
     public const string OperationCanceled = "OperationCanceled";
     public const string HostEnvironmentNotReady = "HostEnvironmentNotReady";
+    public const string NotFound = "NotFound";
+    public const string PreconditionFailed = "PreconditionFailed";
+    public const string InvalidArgument = "InvalidArgument";
+    public const string Conflict = "Conflict";
 }
 
 public static class GuestControlCommands
@@ -191,7 +195,8 @@ public sealed record LaunchSandboxRequest(
     FileDeliveryMode DeliveryMode = FileDeliveryMode.Auto,
     IReadOnlyList<TargetDeliveryEntry>? TargetEntries = null,
     bool RestartForPlan9IfNeeded = false,
-    string? OperationId = null);
+    string? OperationId = null,
+    string? GpuDeviceInterfacePathOverride = null);
 
 public sealed record BuildBaseImageRequest(
     string IsoPath,
@@ -250,7 +255,8 @@ public sealed record IpcResponse(
     bool IsHostRebootPending = false,
     bool IsHostRemediationInProgress = false,
     HostPrerequisiteReport? HostPrerequisites = null,
-    HostRemediationProgress? HostRemediationProgress = null);
+    HostRemediationProgress? HostRemediationProgress = null,
+    string? ServiceVersion = null);
 
 public sealed record BuildProgressInfo(
     string OperationId,
