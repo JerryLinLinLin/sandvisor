@@ -17,6 +17,13 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2E7D32" alt="License: Apache-2.0"></a>
 </p>
 
+<p>
+  <a href="https://github.com/JerryLinLinLin/sandvisor/releases/latest"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/download-github-en-us-light.svg">
+    <img src="docs/images/download-github-en-us-dark.svg" height="48" alt="Download from GitHub Releases">
+  </picture></a>
+</p>
+
 </div>
 
 ## Features
@@ -127,12 +134,6 @@
 | Memory | 8 GB RAM minimum (16 GB or more recommended) |
 | Storage | SSD with at least 20 GB of free space |
 | Windows 11 ISO | Official Windows 11 multi-edition ISO containing Pro, Enterprise, or Education (x64) for one-time initial setup, including on Windows 11 Home PCs (Home editions inside the ISO omit desktop window streaming components) |
-
-## Quick Start
-
-1. Download the latest installer from [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest).
-2. Run the installer (`Sandvisor-Setup-<version>-win-x64.exe`).
-3. Launch Sandvisor and follow the built-in onboarding guide to enable Windows Virtual Machine Platform (if needed), import a Windows 11 ISO, and start using sandboxes.
 
 ## CLI & AI Agent Skills
 
