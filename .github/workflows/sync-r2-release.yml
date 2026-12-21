@@ -1,0 +1,419 @@
+name: Sync Release to Cloudflare R2
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published stable GitHub Release tag to sync (e.g., v1.5.0)'
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Published stable GitHub Release tag to sync (e.g., v1.5.0)'
+        required: true
+        type: string
+      expected_sha256:
+        description: 'Optional expected lowercase SHA-256 of the signed installer'
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  sync-r2:
+    name: Upload Stable Release to Cloudflare R2
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-cdn
+    concurrency:
+      group: sync-r2-release
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Validate Tag and R2 Configuration
+        id: validate
+        shell: bash
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+          EXPECTED_SHA256_INPUT: ${{ inputs.expected_sha256 }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+
+          TAG="$(printf '%s' "$TAG_INPUT" | tr -d '[:space:]')"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid or non-stable release tag '$TAG_INPUT'. Only stable SemVer tags (e.g., v1.5.0) may be synced to Cloudflare R2."
+            exit 1
+          fi
+
+          EXPECTED_SHA256="$(printf '%s' "$EXPECTED_SHA256_INPUT" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          if [[ -n "$EXPECTED_SHA256" && ! "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::expected_sha256 must be a 64-character hex digest."
+            exit 1
+          fi
+
+          BUCKET="$(printf '%s' "$R2_BUCKET_NAME" | tr -d '[:space:]')"
+          if [[ -z "$BUCKET" ]]; then
+            echo "::notice::R2_BUCKET_NAME is not configured in environment 'release-cdn'; skipping Cloudflare R2 mirror sync."
+            echo "should_sync=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BASE_URL="$(printf '%s' "$R2_PUBLIC_BASE_URL" | tr -d '[:space:]')"
+          BASE_URL="${BASE_URL%/}"
+          if [[ ! "$BASE_URL" =~ ^https://[^[:space:]/]+(/[^[:space:]]*)?$ ]]; then
+            echo "::error::R2_PUBLIC_BASE_URL must be a valid https:// base URL in environment 'release-cdn'."
+            exit 1
+          fi
+
+          ACCOUNT_ID="$(printf '%s' "$R2_ACCOUNT_ID" | tr -d '[:space:]')"
+          if [[ -n "$ACCOUNT_ID" ]]; then
+            echo "::add-mask::$ACCOUNT_ID"
+          fi
+          if [[ ! "$ACCOUNT_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "::error::R2_ACCOUNT_ID secret is missing or malformed in environment 'release-cdn'."
+            exit 1
+          fi
+
+          if [[ -z "$R2_ACCESS_KEY_ID" || -z "$R2_SECRET_ACCESS_KEY" ]]; then
+            echo "::error::R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY secrets must both be configured in environment 'release-cdn'."
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          EXE_NAME="Sandvisor-Setup-${VERSION}-win-x64.exe"
+
+          {
+            echo "should_sync=true"
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "exe_name=$EXE_NAME"
+            echo "expected_sha256=$EXPECTED_SHA256"
+            echo "bucket=$BUCKET"
+            echo "public_base_url=$BASE_URL"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download Signed Release Assets and Verify SHA-256
+        id: download
+        if: steps.validate.outputs.should_sync == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.validate.outputs.tag }}
+          EXE_NAME: ${{ steps.validate.outputs.exe_name }}
+          EXPECTED_SHA256: ${{ steps.validate.outputs.expected_sha256 }}
+        run: |
+          set -euo pipefail
+
+          WORK_DIR="${RUNNER_TEMP}/r2-sync-${TAG}"
+          EXE_PATH="${WORK_DIR}/${EXE_NAME}"
+          SUMS_PATH="${WORK_DIR}/SHA256SUMS.txt"
+          rm -rf "$WORK_DIR"
+          mkdir -p "$WORK_DIR"
+
+          for attempt in 1 2 3; do
+            if RELEASE_META="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease)"; then
+              IS_DRAFT="$(jq -r '.isDraft' <<< "$RELEASE_META")"
+              IS_PRE="$(jq -r '.isPrerelease' <<< "$RELEASE_META")"
+              if [[ "$IS_DRAFT" != "false" || "$IS_PRE" != "false" ]]; then
+                echo "::error::Release '$TAG' is draft ($IS_DRAFT) or pre-release ($IS_PRE). Only published stable releases may be synced to R2."
+                exit 1
+              fi
+
+              if gh release download "$TAG" \
+                --repo "$GITHUB_REPOSITORY" \
+                --pattern "$EXE_NAME" \
+                --pattern "SHA256SUMS.txt" \
+                --dir "$WORK_DIR" \
+                --clobber; then
+                if [[ -f "$EXE_PATH" && ! -L "$EXE_PATH" && -s "$EXE_PATH" && -f "$SUMS_PATH" && ! -L "$SUMS_PATH" && -s "$SUMS_PATH" ]]; then
+                  break
+                fi
+                echo "Release '$TAG' returned partial assets on attempt $attempt/3; waiting for both '$EXE_NAME' and 'SHA256SUMS.txt'..."
+              fi
+            fi
+
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "::error::Failed to download both '$EXE_NAME' and 'SHA256SUMS.txt' from release '$TAG' after 3 attempts."
+              exit 1
+            fi
+
+            echo "Waiting for GitHub Release '$TAG' assets to become downloadable (attempt $attempt/3)..."
+            sleep 5
+          done
+
+          SUMS_LINE="$(tr -d '\r' < "$SUMS_PATH" | awk -v target="$EXE_NAME" '$2 == target || $2 == ("*" target) { print $1 }')"
+          SUMS_COUNT="$(printf '%s\n' "$SUMS_LINE" | awk 'NF { count++ } END { print count + 0 }')"
+          if [[ "$SUMS_COUNT" -ne 1 ]]; then
+            echo "::error::Expected exactly one SHA256SUMS.txt entry for '$EXE_NAME', found $SUMS_COUNT."
+            exit 1
+          fi
+
+          SUMS_HASH="$(printf '%s' "$SUMS_LINE" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          if [[ ! "$SUMS_HASH" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Malformed SHA-256 hash in SHA256SUMS.txt."
+            exit 1
+          fi
+
+          ACTUAL_SHA256="$(sha256sum "$EXE_PATH" | awk '{ print tolower($1) }')"
+          if [[ "$ACTUAL_SHA256" != "$SUMS_HASH" ]]; then
+            echo "::error::SHA-256 mismatch for '$EXE_NAME' (actual=$ACTUAL_SHA256, SHA256SUMS.txt=$SUMS_HASH)."
+            exit 1
+          fi
+
+          if [[ -n "$EXPECTED_SHA256" && "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
+            echo "::error::SHA-256 mismatch against build-and-release output (actual=$ACTUAL_SHA256, expected=$EXPECTED_SHA256)."
+            exit 1
+          fi
+
+          SUMS_SHA256="$(sha256sum "$SUMS_PATH" | awk '{ print tolower($1) }')"
+          EXE_SIZE="$(stat -c%s "$EXE_PATH")"
+          SUMS_SIZE="$(stat -c%s "$SUMS_PATH")"
+
+          echo "Verified '$EXE_NAME' (size=$EXE_SIZE bytes, sha256=$ACTUAL_SHA256)"
+
+          {
+            echo "work_dir=$WORK_DIR"
+            echo "exe_sha256=$ACTUAL_SHA256"
+            echo "exe_size=$EXE_SIZE"
+            echo "sums_sha256=$SUMS_SHA256"
+            echo "sums_size=$SUMS_SIZE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload Immutable Objects to Cloudflare R2
+        if: steps.validate.outputs.should_sync == 'true'
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ steps.validate.outputs.bucket }}
+          TAG: ${{ steps.validate.outputs.tag }}
+          EXE_NAME: ${{ steps.validate.outputs.exe_name }}
+          WORK_DIR: ${{ steps.download.outputs.work_dir }}
+          EXE_SHA256: ${{ steps.download.outputs.exe_sha256 }}
+          EXE_SIZE: ${{ steps.download.outputs.exe_size }}
+          SUMS_SHA256: ${{ steps.download.outputs.sums_sha256 }}
+          SUMS_SIZE: ${{ steps.download.outputs.sums_size }}
+        run: |
+          set -euo pipefail
+
+          ACCOUNT_ID="$(printf '%s' "$R2_ACCOUNT_ID" | tr -d '[:space:]')"
+          echo "::add-mask::$ACCOUNT_ID"
+          ENDPOINT="https://${ACCOUNT_ID}.r2.cloudflarestorage.com"
+
+          sync_immutable_object() {
+            local key="$1"
+            local file_path="$2"
+            local expected_sha256="$3"
+            local expected_size="$4"
+            local content_type="$5"
+            local content_disposition="${6:-}"
+
+            local head_json=""
+            local head_err_file="${RUNNER_TEMP}/r2-head-stderr.txt"
+            local head_rc=0
+            rm -f "$head_err_file"
+            head_json="$(aws s3api head-object \
+              --bucket "$R2_BUCKET" \
+              --key "$key" \
+              --endpoint-url "$ENDPOINT" 2>"$head_err_file")" || head_rc=$?
+
+            if [[ "$head_rc" -eq 0 ]]; then
+              local existing_size
+              local existing_sha256
+              existing_size="$(jq -r '.ContentLength // -1' <<< "$head_json")"
+              existing_sha256="$(jq -r '.Metadata.sha256 // ""' <<< "$head_json" | tr '[:upper:]' '[:lower:]')"
+
+              if [[ "$existing_size" != "$expected_size" ]]; then
+                echo "::error::Refusing to overwrite existing R2 object '$key' (size mismatch: existing=$existing_size, incoming=$expected_size)."
+                exit 1
+              fi
+
+              if [[ -n "$existing_sha256" ]]; then
+                if [[ "$existing_sha256" == "$expected_sha256" ]]; then
+                  echo "Skipping '$key': already present in R2 with identical SHA-256 ($expected_sha256)."
+                  return 0
+                fi
+                echo "::error::Refusing to overwrite existing R2 object '$key' (SHA-256 mismatch: existing=$existing_sha256, incoming=$expected_sha256)."
+                exit 1
+              fi
+
+              # Existing object was uploaded without sha256 metadata (e.g., manual dashboard upload); verify exact bytes.
+              local verify_tmp="${RUNNER_TEMP}/r2-existing-verify.bin"
+              rm -f "$verify_tmp"
+              aws s3api get-object \
+                --bucket "$R2_BUCKET" \
+                --key "$key" \
+                --endpoint-url "$ENDPOINT" \
+                "$verify_tmp" >/dev/null
+              local remote_sha256
+              remote_sha256="$(sha256sum "$verify_tmp" | awk '{ print tolower($1) }')"
+              rm -f "$verify_tmp"
+
+              if [[ "$remote_sha256" == "$expected_sha256" ]]; then
+                echo "Skipping '$key': already present in R2 with byte-identical content ($expected_sha256)."
+                return 0
+              fi
+              echo "::error::Refusing to overwrite existing R2 object '$key' (byte mismatch: remote=$remote_sha256, incoming=$expected_sha256)."
+              exit 1
+            fi
+
+            local head_err=""
+            head_err="$(cat "$head_err_file" 2>/dev/null || true)"
+            rm -f "$head_err_file"
+            if [[ "$head_err" != *"(404)"* && "$head_err" != *"Not Found"* && "$head_err" != *"NoSuchKey"* ]]; then
+              echo "::error::Failed to query R2 object '$key': $head_err"
+              exit 1
+            fi
+
+            local put_args=(
+              s3api put-object
+              --bucket "$R2_BUCKET"
+              --key "$key"
+              --body "$file_path"
+              --if-none-match "*"
+              --content-type "$content_type"
+              --cache-control "public, max-age=31536000, immutable, no-transform"
+              --metadata "sha256=${expected_sha256}"
+              --endpoint-url "$ENDPOINT"
+            )
+            if [[ -n "$content_disposition" ]]; then
+              put_args+=(--content-disposition "$content_disposition")
+            fi
+
+            aws "${put_args[@]}" >/dev/null
+            echo "Uploaded '$key' ($expected_size bytes, sha256=$expected_sha256)"
+          }
+
+          sync_immutable_object \
+            "${TAG}/${EXE_NAME}" \
+            "${WORK_DIR}/${EXE_NAME}" \
+            "$EXE_SHA256" \
+            "$EXE_SIZE" \
+            "application/octet-stream" \
+            "attachment; filename=\"${EXE_NAME}\""
+
+          sync_immutable_object \
+            "${TAG}/SHA256SUMS.txt" \
+            "${WORK_DIR}/SHA256SUMS.txt" \
+            "$SUMS_SHA256" \
+            "$SUMS_SIZE" \
+            "text/plain; charset=utf-8"
+
+      - name: Verify Public Direct 200 OK URL and Write Summary
+        if: steps.validate.outputs.should_sync == 'true'
+        shell: bash
+        env:
+          PUBLIC_BASE_URL: ${{ steps.validate.outputs.public_base_url }}
+          TAG: ${{ steps.validate.outputs.tag }}
+          EXE_NAME: ${{ steps.validate.outputs.exe_name }}
+          EXE_SHA256: ${{ steps.download.outputs.exe_sha256 }}
+          EXE_SIZE: ${{ steps.download.outputs.exe_size }}
+          SUMS_SHA256: ${{ steps.download.outputs.sums_sha256 }}
+          SUMS_SIZE: ${{ steps.download.outputs.sums_size }}
+        run: |
+          set -euo pipefail
+
+          verify_direct_head_url() {
+            local url="$1"
+            local expected_size="$2"
+            local headers_file="${RUNNER_TEMP}/r2-head-headers.txt"
+
+            for attempt in 1 2 3; do
+              rm -f "$headers_file"
+              local meta=""
+              if meta="$(curl -sS --head --max-redirs 0 --connect-timeout 15 --max-time 30 \
+                -D "$headers_file" -o /dev/null -w '%{http_code} %{redirect_url}' "$url")"; then
+                local http_code="${meta%% *}"
+                local redirect_url="${meta#* }"
+                [[ "$redirect_url" == "$meta" ]] && redirect_url=""
+
+                local content_length
+                content_length="$(tr -d '\r' < "$headers_file" | awk -F': *' 'tolower($1)=="content-length" { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit }')"
+                local cache_status
+                cache_status="$(tr -d '\r' < "$headers_file" | awk -F': *' 'tolower($1)=="cf-cache-status" { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit }')"
+
+                if [[ "$http_code" == "200" && -z "$redirect_url" && "$content_length" == "$expected_size" ]]; then
+                  echo "Verified direct 200 OK (HEAD): $url (Content-Length=$content_length, cf-cache-status=${cache_status:-n/a})"
+                  return 0
+                fi
+
+                echo "Attempt $attempt/3 failed for $url: http_code=$http_code, redirect_url='$redirect_url', content_length='$content_length' (expected $expected_size)"
+              fi
+
+              if [[ "$attempt" -eq 3 ]]; then
+                echo "::error::Public R2 URL HEAD verification failed for '$url' (must return direct HTTP 200 without redirect and Content-Length=$expected_size)."
+                exit 1
+              fi
+              sleep 3
+            done
+          }
+
+          verify_direct_get_checksum_url() {
+            local url="$1"
+            local expected_size="$2"
+            local expected_sha256="$3"
+            local headers_file="${RUNNER_TEMP}/r2-get-headers.txt"
+            local body_file="${RUNNER_TEMP}/r2-get-body.txt"
+
+            for attempt in 1 2 3; do
+              rm -f "$headers_file" "$body_file"
+              local meta=""
+              if meta="$(curl -sS --max-redirs 0 --connect-timeout 15 --max-time 30 \
+                -D "$headers_file" -o "$body_file" -w '%{http_code} %{redirect_url}' "$url")"; then
+                local http_code="${meta%% *}"
+                local redirect_url="${meta#* }"
+                [[ "$redirect_url" == "$meta" ]] && redirect_url=""
+
+                local actual_size=""
+                local actual_sha256=""
+                if [[ -f "$body_file" ]]; then
+                  actual_size="$(stat -c%s "$body_file")"
+                  actual_sha256="$(sha256sum "$body_file" | awk '{ print tolower($1) }')"
+                fi
+                local cache_status
+                cache_status="$(tr -d '\r' < "$headers_file" | awk -F': *' 'tolower($1)=="cf-cache-status" { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit }')"
+
+                if [[ "$http_code" == "200" && -z "$redirect_url" && "$actual_size" == "$expected_size" && "$actual_sha256" == "$expected_sha256" ]]; then
+                  echo "Verified direct 200 OK (GET): $url (size=$actual_size, sha256=$actual_sha256, cf-cache-status=${cache_status:-n/a})"
+                  rm -f "$headers_file" "$body_file"
+                  return 0
+                fi
+
+                echo "Attempt $attempt/3 failed for $url: http_code=$http_code, redirect_url='$redirect_url', size='$actual_size' (expected $expected_size), sha256='$actual_sha256'"
+              fi
+
+              if [[ "$attempt" -eq 3 ]]; then
+                rm -f "$headers_file" "$body_file"
+                echo "::error::Public R2 URL GET verification failed for '$url' (must return direct HTTP 200 without redirect and matching SHA-256)."
+                exit 1
+              fi
+              sleep 3
+            done
+          }
+
+          EXE_URL="${PUBLIC_BASE_URL}/${TAG}/${EXE_NAME}"
+          SUMS_URL="${PUBLIC_BASE_URL}/${TAG}/SHA256SUMS.txt"
+
+          verify_direct_head_url "$EXE_URL" "$EXE_SIZE"
+          verify_direct_get_checksum_url "$SUMS_URL" "$SUMS_SIZE" "$SUMS_SHA256"
+
+          {
+            echo "### Cloudflare R2 Release Mirror (\`${TAG}\`)"
+            echo ""
+            echo "- **Microsoft Store Package URL**: \`${EXE_URL}\`"
+            echo "- **SHA256SUMS URL**: \`${SUMS_URL}\`"
+            echo "- **Size**: \`${EXE_SIZE}\` bytes"
+            echo "- **SHA-256**: \`${EXE_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
