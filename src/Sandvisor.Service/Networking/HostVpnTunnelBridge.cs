@@ -357,6 +357,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
     private readonly ushort _dnsPortOverride;
     private readonly ILogger? _logger;
     private readonly Lock _cacheLock = new();
+    private readonly Lock _networkEventsLock = new();
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly ConcurrentDictionary<long, Socket> _activeSockets = new();
 
@@ -444,10 +445,14 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
             throw new InvalidOperationException("HostVpnTunnelBridge has already been started.");
         }
 
-        if (Interlocked.Exchange(ref _networkEventsSubscribed, 1) == 0)
+        lock (_networkEventsLock)
         {
-            NetworkChange.NetworkAddressChanged += OnNetworkEnvironmentChanged;
-            NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+            if (Volatile.Read(ref _disposed) == 0 && _networkEventsSubscribed == 0)
+            {
+                NetworkChange.NetworkAddressChanged += OnNetworkEnvironmentChanged;
+                NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+                _networkEventsSubscribed = 1;
+            }
         }
 
         _ = GetOrRefreshAdapterState();
@@ -505,10 +510,14 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
             return;
         }
 
-        if (Interlocked.Exchange(ref _networkEventsSubscribed, 0) != 0)
+        lock (_networkEventsLock)
         {
-            NetworkChange.NetworkAddressChanged -= OnNetworkEnvironmentChanged;
-            NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+            if (_networkEventsSubscribed != 0)
+            {
+                NetworkChange.NetworkAddressChanged -= OnNetworkEnvironmentChanged;
+                NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+                _networkEventsSubscribed = 0;
+            }
         }
 
         try

@@ -1,12 +1,16 @@
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Xunit;
 
@@ -435,6 +439,194 @@ public sealed class OsPrimitivesIntegrationTests
         catch (SocketException)
         {
             return true;
+        }
+    }
+
+    private sealed class RecordingDiagnosticSink : IDiagnosticSink
+    {
+        public ConcurrentQueue<string> WarningsAndErrors { get; } = new();
+
+        public bool IsEnabled(DiagnosticLogSeverity severity) => severity >= DiagnosticLogSeverity.Warning;
+
+        public void Write(
+            DiagnosticLogSeverity severity,
+            string category,
+            string message,
+            Exception? exception = null)
+        {
+            if (severity >= DiagnosticLogSeverity.Warning)
+            {
+                WarningsAndErrors.Enqueue($"{severity}|{category}|{message}|{exception?.GetType().Name}:{exception?.Message}");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task HcnNetworkManagerConcurrentAddressChangeCallbacksAndDisposeNeverThrowObjectDisposed()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var failures = new ConcurrentQueue<Exception>();
+        var diagnosticSink = new RecordingDiagnosticSink();
+
+        for (int round = 0; round < 12; round++)
+        {
+            var manager = new HcnNetworkManager(wfpSubLayerKey: Guid.NewGuid(), diagnosticSink: diagnosticSink);
+            manager.TrackManagedEndpointForTesting(Guid.NewGuid(), new NetworkProfileConfig(NetworkIsolationMode.InternetOnly));
+
+            using var startBarrier = new ManualResetEventSlim(initialState: false);
+            Task[] workers = new Task[16];
+            for (int w = 0; w < workers.Length; w++)
+            {
+                int workerIndex = w;
+                workers[w] = Task.Run(
+                    () =>
+                    {
+                        startBarrier.Wait(ct);
+                        try
+                        {
+                            for (int i = 0; i < 64; i++)
+                            {
+                                if (workerIndex == 0 && i == 32)
+                                {
+                                    manager.Dispose();
+                                }
+                                else
+                                {
+                                    manager.TriggerHostNetworkAddressChangedForTesting();
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            failures.Enqueue(ex);
+                        }
+                    },
+                    ct);
+            }
+
+            startBarrier.Set();
+            await Task.WhenAll(workers).WaitAsync(TimeSpan.FromSeconds(10), ct);
+            manager.Dispose();
+        }
+
+        Assert.Empty(failures);
+        Assert.Empty(diagnosticSink.WarningsAndErrors);
+    }
+
+    [Fact]
+    public async Task SystemPowerMonitorRegistersLiveWin32HooksAndCoalescesModernStandbyTransitions()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // Verify exact 76-byte Win32 SYSTEM_POWER_CAPABILITIES layout (winnt.h).
+        Assert.Equal(76, Marshal.SizeOf<SystemPowerMonitor.SystemPowerCapabilities>());
+        Assert.Equal(
+            20,
+            Marshal.OffsetOf<SystemPowerMonitor.SystemPowerCapabilities>(
+                nameof(SystemPowerMonitor.SystemPowerCapabilities.AoAc)).ToInt32());
+
+        // Exercise live PowrProf.dll registration and synchronous unregistration cleanly.
+        using (var liveMonitor = new SystemPowerMonitor())
+        {
+            liveMonitor.Start();
+            _ = liveMonitor.IsModernStandbyPlatform;
+            _ = liveMonitor.IsSystemSuspended;
+        }
+
+        // Non-AoAc (traditional S3/S4): console display off must NOT mark system suspended.
+        using (SystemPowerMonitor legacyMonitor = SystemPowerMonitor.CreateManualForTesting(
+            isModernStandbyPlatform: false))
+        {
+            Assert.False(legacyMonitor.IsSystemSuspended);
+            legacyMonitor.SimulateConsoleDisplayStateForTesting(0u);
+            Assert.False(legacyMonitor.IsSystemSuspended);
+
+            var legacyEvents = new ConcurrentQueue<bool>();
+            var resumedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            legacyMonitor.PowerStateChanged += suspended =>
+            {
+                legacyEvents.Enqueue(suspended);
+                if (!suspended)
+                {
+                    resumedTcs.TrySetResult();
+                }
+            };
+
+            legacyMonitor.SimulateApmSuspendForTesting();
+            Assert.True(legacyMonitor.IsSystemSuspended);
+            legacyMonitor.SimulateApmResumeForTesting();
+            Assert.False(legacyMonitor.IsSystemSuspended);
+
+            await resumedTcs.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+            Assert.False(legacyMonitor.IsSystemSuspended);
+            Assert.False(legacyEvents.Last());
+        }
+
+        // Modern Standby (AoAc): service starting while console display is already off must report
+        // IsSystemSuspended == true immediately without emitting a spurious transition event.
+        using (SystemPowerMonitor aoacMonitor = SystemPowerMonitor.CreateManualForTesting(
+            isModernStandbyPlatform: true,
+            initialConsoleDisplayOff: true))
+        {
+            Assert.True(aoacMonitor.IsSystemSuspended);
+
+            var received = new ConcurrentQueue<bool>();
+            var sawAwakeTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            aoacMonitor.PowerStateChanged += suspended =>
+            {
+                received.Enqueue(suspended);
+                if (!suspended)
+                {
+                    sawAwakeTcs.TrySetResult();
+                }
+            };
+
+            // Maintenance APM resume while display remains off keeps Modern Standby active.
+            aoacMonitor.SimulateApmResumeForTesting();
+            Assert.True(aoacMonitor.IsSystemSuspended);
+
+            // Physical display Off -> On clears suspend and notifies subscribers.
+            aoacMonitor.SimulateConsoleDisplayStateForTesting(1u);
+            await sawAwakeTcs.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+            Assert.False(aoacMonitor.IsSystemSuspended);
+
+            // On -> Dim (2) must NOT clear _apmSuspended (guards S4 hibernate race).
+            aoacMonitor.SimulateApmSuspendForTesting();
+            aoacMonitor.SimulateConsoleDisplayStateForTesting(2u);
+            Assert.True(aoacMonitor.IsSystemSuspended);
+
+            // Rapid flap storm must coalesce cleanly and converge to final awake state in order.
+            int flapCallbackCount = 0;
+            bool lastFlapValue = true;
+            aoacMonitor.PowerStateChanged += suspended =>
+            {
+                Volatile.Write(ref lastFlapValue, suspended);
+                Interlocked.Increment(ref flapCallbackCount);
+            };
+
+            for (int i = 0; i < 20; i++)
+            {
+                aoacMonitor.SimulateConsoleDisplayStateForTesting(0u);
+                aoacMonitor.SimulateConsoleDisplayStateForTesting(1u);
+            }
+
+            long deadline = Stopwatch.GetTimestamp() + (long)(3.0 * Stopwatch.Frequency);
+            while (Stopwatch.GetTimestamp() < deadline)
+            {
+                if (!aoacMonitor.HasPendingDispatchForTesting
+                    && Volatile.Read(ref flapCallbackCount) > 0
+                    && !Volatile.Read(ref lastFlapValue))
+                {
+                    break;
+                }
+
+                await Task.Delay(15, ct);
+            }
+
+            Assert.False(aoacMonitor.HasPendingDispatchForTesting);
+            Assert.False(aoacMonitor.IsSystemSuspended);
+            Assert.True(Volatile.Read(ref flapCallbackCount) > 0);
+            Assert.False(Volatile.Read(ref lastFlapValue));
         }
     }
 

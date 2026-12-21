@@ -8259,6 +8259,319 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.False(string.IsNullOrWhiteSpace(staged.Layout.GuestAgentExecutablePath));
     }
 
+    [Fact]
+    public async Task WarmStandbyPoolDefersDuringModernStandbyPreservesReadyVmAndRecoversAfterResume()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        _configStore.EnsureDirectoryStructure();
+
+        string baseVhdx = Path.Combine(_configStore.BaseImagesDirectory, "base-standby-power.vhdx");
+        string tplVhdx = Path.Combine(_configStore.TemplatesDirectory, "tpl-standby-power.vhdx");
+        await File.WriteAllBytesAsync(baseVhdx, [1, 2, 3, 4], ct);
+        await File.WriteAllBytesAsync(tplVhdx, [5, 6, 7, 8], ct);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var baseRecord = new BaseImageRecord(
+            Id: "base-standby-power",
+            Name: "Win11 Power Base",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: baseVhdx,
+            VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+            FileSizeBytes: 4,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: now,
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
+        var templateRecord = new SoftwareTemplateRecord(
+            Id: "tpl-standby-power",
+            Name: "Power Template",
+            Description: "Warm standby Modern Standby sleep/resume verification",
+            BaseImageId: baseRecord.Id,
+            VhdxPath: tplVhdx,
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+
+        await _configStore.UpsertBaseImageAsync(baseRecord, ct);
+        await _configStore.UpsertTemplateAsync(templateRecord, ct);
+        SandvisorGlobalSettings settings = await _configStore.GetSettingsAsync(ct);
+        await _configStore.UpdateSettingsAsync(
+            settings with
+            {
+                EnableWarmStandby = true,
+                DefaultTemplateId = templateRecord.Id,
+                DefaultNetworkMode = NetworkIsolationMode.AirGapped,
+                DefaultGpuMode = GpuMode.Default,
+                DefaultProcessorCount = 4,
+                DefaultMemoryLimitMb = 4096,
+            },
+            ct);
+
+        int bootCount = 0;
+        int teardownCount = 0;
+        int gpuHashCalls = 0;
+
+        ActiveVmHandle CreateHandle(WarmStandbyPool.ReplenishBootContext ctx, int seq)
+        {
+            string id = $"vm-pwr-{seq}-{Guid.NewGuid():N}";
+            string diffPath = Path.Combine(_configStore.EphemeralDirectory, $"standby-pwr-{seq}.vhdx");
+            return new ActiveVmHandle(
+                computeSystemId: id,
+                runtimeVmId: Guid.NewGuid(),
+                systemHandle: new SafeHcsSystemHandle(new nint(seq + 500), ownsHandle: false),
+                templateId: ctx.Template.Id,
+                templateName: ctx.Template.Name,
+                baseImageId: ctx.BaseImage.Id,
+                guestUsername: SandvisorConstants.DefaultGuestUsername,
+                protectedPasswordBase64: string.Empty,
+                ephemeralVhdxPath: diffPath,
+                vmgsPath: Path.ChangeExtension(diffPath, ".vmgs"),
+                networkEndpoint: null,
+                networkMode: ctx.NetworkMode,
+                seedPlan9Share: null,
+                bootedAtUtc: DateTimeOffset.UtcNow,
+                guestAgentReady: true,
+                templateVhdxPath: ctx.Template.VhdxPath,
+                gpuMode: ctx.GpuMode,
+                hasGpuPv: ctx.GpuMode != GpuMode.Disabled,
+                processorCount: ctx.ProcessorCount,
+                memoryLimitMb: ctx.MemoryLimitMb,
+                gpuDriverCacheHash: ctx.GpuMode != GpuMode.Disabled ? "hash-pwr" : null,
+                guestAgentInstanceId: $"agent-pwr-{seq}",
+                guestAgentUpToDate: true);
+        }
+
+        using SystemPowerMonitor powerMonitor = SystemPowerMonitor.CreateManualForTesting(
+            isModernStandbyPlatform: true,
+            initialConsoleDisplayOff: true);
+        using var hcn = new HcnNetworkManager(wfpSubLayerKey: Guid.NewGuid());
+        var vhdx = new VhdxManager();
+        var hcs = new HcsComputeManager();
+        var pool = new WarmStandbyPool(_configStore, hcs, hcn, vhdx)
+        {
+            PostClaimCooldown = TimeSpan.Zero,
+            PostResumeReconcileDelay = TimeSpan.FromMilliseconds(40),
+            RetryBackoffDelays = [TimeSpan.FromMilliseconds(20)],
+            CustomPauseVmAsync = (_, _) => Task.CompletedTask,
+            CustomResumeVmAsync = (_, _) => Task.CompletedTask,
+            CustomTeardownVmAsync = _ =>
+            {
+                Interlocked.Increment(ref teardownCount);
+                return Task.CompletedTask;
+            },
+            CustomGpuDriverHashResolver = _ =>
+            {
+                Interlocked.Increment(ref gpuHashCalls);
+                return "hash-pwr";
+            },
+            CustomReplenishBootAsync = (ctx, _) =>
+            {
+                int seq = Interlocked.Increment(ref bootCount);
+                return Task.FromResult(CreateHandle(ctx, seq));
+            },
+        };
+
+        await using var orchestrator = new SandboxOrchestrator(
+            _configStore,
+            hcs,
+            hcn,
+            vhdx,
+            new BaseImageBuilder(vhdx),
+            pool,
+            templateProvisioningHook: null,
+            ownsDependencies: false,
+            hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady(),
+            systemPowerMonitor: powerMonitor);
+
+        await orchestrator.InitializeAsync(ct);
+
+        // 1. Service started while already in Modern Standby: StartAsync populates Enabled=true
+        //    without launching any standby VM or burning GPU DriverStore scans.
+        await pool.StartAsync(ct);
+        WarmStandbyStatus whileAsleep = pool.GetStatus();
+        Assert.True(whileAsleep.Enabled);
+        Assert.False(whileAsleep.Ready);
+        Assert.False(whileAsleep.IsPreparing);
+        Assert.Null(whileAsleep.LastError);
+        Assert.False(pool.NeedsRecovery());
+        Assert.Equal(0, Volatile.Read(ref bootCount));
+        Assert.Equal(0, Volatile.Read(ref gpuHashCalls));
+
+        // 2. Host wakes up (display Off -> On): debounced reconcile automatically pre-boots standby #1
+        //    and computes the GPU driver hash only after wake.
+        powerMonitor.SimulateConsoleDisplayStateForTesting(1u);
+        await WaitForConditionAsync(
+            () => pool.GetStatus().Ready && Volatile.Read(ref bootCount) == 1,
+            TimeSpan.FromSeconds(5),
+            ct);
+        Assert.True(Volatile.Read(ref gpuHashCalls) >= 1);
+
+        // 3. Host re-enters Modern Standby while standby #1 is already paused & ready:
+        //    existing standby VM MUST be preserved untouched and remain claimable.
+        powerMonitor.SimulateConsoleDisplayStateForTesting(0u);
+        await Task.Delay(80, ct);
+        Assert.True(pool.GetStatus().Ready);
+        Assert.Equal(0, Volatile.Read(ref teardownCount));
+
+        ActiveVmHandle? claimedWhileDisplayOff = await pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Default,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            cancellationToken: ct);
+        Assert.NotNull(claimedWhileDisplayOff);
+        // Post-claim replenishment must stay deferred while still suspended.
+        await Task.Delay(80, ct);
+        Assert.Equal(1, Volatile.Read(ref bootCount));
+
+        // 4. Wake again, start replenish #2, and suspend mid-boot (non-adopted):
+        //    must cancel cleanly with Info DeferredForSystemSleep trace and ZERO Warning failures.
+        var boot2StartedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var boot2CanceledTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        pool.CustomReplenishBootAsync = async (ctx, token) =>
+        {
+            int seq = Interlocked.Increment(ref bootCount);
+            if (seq == 2)
+            {
+                boot2StartedTcs.TrySetResult();
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                }
+                catch (OperationCanceledException)
+                {
+                    boot2CanceledTcs.TrySetResult();
+                    throw;
+                }
+            }
+
+            return CreateHandle(ctx, seq);
+        };
+
+        powerMonitor.SimulateConsoleDisplayStateForTesting(1u);
+        await boot2StartedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        powerMonitor.SimulateConsoleDisplayStateForTesting(0u);
+        await boot2CanceledTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await WaitForConditionAsync(
+            () => orchestrator.ActivityLog.GetSnapshot().Any(entry =>
+                entry.Category == ActivityCategory.Standby
+                && entry.Severity == ActivitySeverity.Info
+                && entry.DiagnosticTrace is not null
+                && entry.DiagnosticTrace.Contains("status=DeferredForSystemSleep", StringComparison.Ordinal)),
+            TimeSpan.FromSeconds(3),
+            ct);
+        Assert.False(pool.GetStatus().IsPreparing);
+        Assert.Null(pool.GetStatus().LastError);
+
+        IReadOnlyList<ActivityLogEntry> entriesAfterSleepCancel = orchestrator.ActivityLog.GetSnapshot();
+        Assert.DoesNotContain(
+            entriesAfterSleepCancel,
+            entry => entry.Category == ActivityCategory.Standby && entry.Severity == ActivitySeverity.Warning);
+
+        // 5. Wake and start replenish #3 with an attached foreground adopter; suspending mid-boot
+        //    must NOT cancel while adopter is attached, and detaching adopter while suspended MUST cancel.
+        var boot3StartedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var boot3CanceledTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        pool.CustomReplenishBootAsync = async (ctx, token) =>
+        {
+            int seq = Interlocked.Increment(ref bootCount);
+            if (seq == 3)
+            {
+                boot3StartedTcs.TrySetResult();
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                }
+                catch (OperationCanceledException)
+                {
+                    boot3CanceledTcs.TrySetResult();
+                    throw;
+                }
+            }
+
+            return CreateHandle(ctx, seq);
+        };
+
+        powerMonitor.SimulateConsoleDisplayStateForTesting(1u);
+        await boot3StartedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        using var adopterCancelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task<ActiveVmHandle?> adopterTask = pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Default,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            cancellationToken: adopterCancelCts.Token);
+        await Task.Delay(40, ct);
+
+        powerMonitor.SimulateConsoleDisplayStateForTesting(0u);
+        await Task.Delay(80, ct);
+        Assert.False(boot3CanceledTcs.Task.IsCompleted);
+
+        // Foreground caller cancels while host is suspended -> orphaned background boot cancels cleanly.
+        await adopterCancelCts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => adopterTask);
+        await boot3CanceledTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await WaitForConditionAsync(() => !pool.GetStatus().IsPreparing, TimeSpan.FromSeconds(3), ct);
+
+        // 6. Exhaust retry budget while awake, then suspend & resume -> must reset failure count and recover.
+        int failAttempts = 0;
+        pool.CustomReplenishBootAsync = (ctx, _) =>
+        {
+            int seq = Interlocked.Increment(ref bootCount);
+            if (Interlocked.Increment(ref failAttempts) <= 2)
+            {
+                throw new InvalidOperationException("Simulated transient GuestAgent timeout.");
+            }
+
+            return Task.FromResult(CreateHandle(ctx, seq));
+        };
+
+        powerMonitor.SimulateConsoleDisplayStateForTesting(1u);
+        await WaitForConditionAsync(
+            () => Volatile.Read(ref failAttempts) == 2
+                && !pool.GetStatus().IsPreparing
+                && !string.IsNullOrWhiteSpace(pool.GetStatus().LastError),
+            TimeSpan.FromSeconds(5),
+            ct);
+        Assert.False(pool.GetStatus().Ready);
+
+        // Suspend and wake -> clears exhausted retry budget and boots cleanly to Ready=true.
+        powerMonitor.SimulateConsoleDisplayStateForTesting(0u);
+        await Task.Delay(50, ct);
+        powerMonitor.SimulateConsoleDisplayStateForTesting(1u);
+        await WaitForConditionAsync(
+            () => pool.GetStatus().Ready && pool.GetStatus().LastError is null,
+            TimeSpan.FromSeconds(5),
+            ct);
+
+        // 7. Disposing concurrently with power notifications must never throw ObjectDisposedException.
+        powerMonitor.SimulateConsoleDisplayStateForTesting(0u);
+        powerMonitor.SimulateConsoleDisplayStateForTesting(1u);
+        await orchestrator.DisposeAsync();
+
+        // 8. Regression: canceling WaitForGuestAgentReadyAsync while a linked vmExitTask is monitored
+        //    must throw OperationCanceledException (not return false and turn sleep deferral into a Warning).
+        var guestClient = new GuestControlClient(
+            logger: null,
+            customStreamConnector: (_, _) => Task.FromException<Stream>(new IOException("Simulated boot in progress.")));
+        using var sleepCancelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task linkedVmExitTask = Task.Delay(Timeout.InfiniteTimeSpan, sleepCancelCts.Token);
+        Task<bool> waitTask = guestClient.WaitForGuestAgentReadyAsync(
+            Guid.NewGuid(),
+            TimeSpan.FromSeconds(30),
+            linkedVmExitTask,
+            sleepCancelCts.Token);
+        await Task.Delay(40, ct);
+        await sleepCancelCts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waitTask.WaitAsync(TimeSpan.FromSeconds(3), ct));
+    }
+
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "StageTemplateGuestEnvironmentToRootAsync")]
     private static extern Task<StagedTemplateGuestEnvironment> InvokeStageTemplateGuestEnvironmentToRootAsync(
         BaseImageBuilder? target,
