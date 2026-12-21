@@ -976,6 +976,18 @@ jobs:
             }
           }
 
+  publish-r2-mirror:
+    name: Sync Stable Release to Cloudflare R2
+    needs: [verify-ci, build-and-release]
+    if: needs.verify-ci.outputs.should_publish == 'true' && needs.verify-ci.outputs.is_prerelease != 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/sync-r2-release.yml
+    with:
+      tag: v${{ needs.verify-ci.outputs.version }}
+      expected_sha256: ${{ needs.build-and-release.outputs.installer_sha256 }}
+    secrets: inherit
+
   build-unsigned:
     name: Build Unsigned Test Installer (Manual Dispatch)
     needs: verify-ci

@@ -38,13 +38,19 @@
 - **Store Listings**: Copy localized titles, descriptions, and feature bullets from `docs/store/store-listings/{en-US,zh-CN,zh-TW,ja-JP}.md`.
 - **Notes for Certification**: Paste `docs/store/certification-notes.md`.
 
-## 4. Package Download URL Strategy (Direct-First, Zero-Cost Default)
+## 4. Package Download URL Strategy (Cloudflare R2 Direct `200 OK`)
 
-1. **Test GitHub Releases URL directly first**:
-   `https://github.com/JerryLinLinLin/sandvisor/releases/download/v<version>/Sandvisor-Setup-<version>-win-x64.exe`
-   - If Partner Center accepts the GitHub Releases URL directly (following its `302 Found` redirect to `release-assets.githubusercontent.com`), keep GitHub Releases as the sole package URL with zero extra hosting infrastructure or maintenance cost.
-2. **Optional static `200 OK` fallback (only if Partner Center explicitly rejects `302 Found`)**:
-   - Provision a free-tier Cloudflare R2 bucket behind a custom domain (zero egress fees) and upload the signed `Sandvisor-Setup-<version>-win-x64.exe` directly from `.github/workflows/release.yml` as an additional step, serving a direct `200 OK` static URL to Partner Center.
+Microsoft Partner Center requires a direct `200 OK` HTTPS URL without HTTP `301`/`302` redirects (GitHub Releases' `302 Found` redirect is rejected by Partner Center).
+
+1. **Automated Stable Release Mirror (`.github/workflows/release.yml` → `.github/workflows/sync-r2-release.yml`)**:
+   - Every published stable release (`vX.Y.Z`, excluding pre-releases) automatically runs `publish-r2-mirror` inside the protected `release-cdn` GitHub Environment (`main` branch and `v*` tags only).
+   - The workflow downloads the signed `Sandvisor-Setup-<version>-win-x64.exe` and `SHA256SUMS.txt`, verifies SHA-256 integrity, enforces object immutability (`head-object` + atomic `--if-none-match "*"` refuses to overwrite an existing tag with different bytes), uploads both files to Cloudflare R2 with `Cache-Control: public, max-age=31536000, immutable, no-transform`, and verifies a direct HTTP `200 OK` response with zero redirects on:
+     `https://dl.sandvisor.app/v<version>/Sandvisor-Setup-<version>-win-x64.exe`
+2. **Manual Backfill (`workflow_dispatch`)**:
+   - To mirror an already-published stable GitHub Release (such as `v1.5.0`) without re-running code signing, run `.github/workflows/sync-r2-release.yml` manually on `main` with `tag: v<version>`.
+3. **Protected `release-cdn` GitHub Environment Configuration**:
+   - Secrets: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (scoped to `Object Read & Write` on `sandvisor-releases` only).
+   - Variables: `R2_BUCKET_NAME` (`sandvisor-releases`), `R2_PUBLIC_BASE_URL` (`https://dl.sandvisor.app`).
 
 ## 5. Post-First-Approval CI Automation Blueprint (`msstore` CLI)
 
