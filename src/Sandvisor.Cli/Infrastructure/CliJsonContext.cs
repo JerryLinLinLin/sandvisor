@@ -1,0 +1,63 @@
+using System.Text.Json.Serialization;
+using Sandvisor.Core.Diagnostics;
+using Sandvisor.Core.Models;
+
+namespace Sandvisor.Cli.Infrastructure;
+
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    WriteIndented = true,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    UseStringEnumConverter = true)]
+[JsonSerializable(typeof(CliErrorEnvelope))]
+[JsonSerializable(typeof(CliErrorPayload))]
+[JsonSerializable(typeof(CliVersionDto))]
+[JsonSerializable(typeof(CliRunningSandboxDto))]
+[JsonSerializable(typeof(CliBaseImageDto))]
+[JsonSerializable(typeof(CliTemplateDto))]
+[JsonSerializable(typeof(CliSnapshotDto))]
+[JsonSerializable(typeof(CliSandboxDto))]
+[JsonSerializable(typeof(CliStatusDto))]
+[JsonSerializable(typeof(CliLaunchResultDto))]
+[JsonSerializable(typeof(CliSandboxListDto))]
+[JsonSerializable(typeof(CliSandboxMutationDto))]
+[JsonSerializable(typeof(CliSandboxActionDto))]
+[JsonSerializable(typeof(CliShareListDto))]
+[JsonSerializable(typeof(CliSnapshotListDto))]
+[JsonSerializable(typeof(CliSnapshotActionDto))]
+[JsonSerializable(typeof(CliNetworkAdaptersDto))]
+[JsonSerializable(typeof(CliVpnAdaptersDto))]
+[JsonSerializable(typeof(CliNetworkConfigDto))]
+[JsonSerializable(typeof(CliTelemetrySummaryDto))]
+[JsonSerializable(typeof(TelemetryPageResponse))]
+[JsonSerializable(typeof(CliTelemetryEventsDto))]
+[JsonSerializable(typeof(CliArtifactExtractDto))]
+[JsonSerializable(typeof(CliMemoryDumpDto))]
+[JsonSerializable(typeof(CliTemplateListDto))]
+[JsonSerializable(typeof(CliTemplateBuildDto))]
+[JsonSerializable(typeof(CliTemplateActionDto))]
+[JsonSerializable(typeof(CliImageListDto))]
+[JsonSerializable(typeof(CliIsoInspectDto))]
+[JsonSerializable(typeof(CliImageBuildDto))]
+[JsonSerializable(typeof(CliImageActionDto))]
+[JsonSerializable(typeof(CliHostDoctorDto))]
+[JsonSerializable(typeof(HostPrerequisiteReport))]
+[JsonSerializable(typeof(CliHostGpusDto))]
+[JsonSerializable(typeof(CliHostRemediateDto))]
+[JsonSerializable(typeof(CliHostRestartDto))]
+[JsonSerializable(typeof(CliSettingsListDto))]
+[JsonSerializable(typeof(CliSettingUpdateDto))]
+[JsonSerializable(typeof(CliActivityListDto))]
+[JsonSerializable(typeof(CliActivityClearDto))]
+[JsonSerializable(typeof(CliDiagnosticsExportDto))]
+[JsonSerializable(typeof(CliUpdateStatusDto))]
+[JsonSerializable(typeof(CliUpdateCheckDto))]
+[JsonSerializable(typeof(CliMenuStatusDto))]
+[JsonSerializable(typeof(CliMenuActionDto))]
+[JsonSerializable(typeof(CliSimpleActionDto))]
+[JsonSerializable(typeof(CliSkillListDto))]
+[JsonSerializable(typeof(CliSkillShowDto))]
+[JsonSerializable(typeof(CliSkillStatusDto))]
+[JsonSerializable(typeof(CliSkillOperationDto))]
+[JsonSerializable(typeof(SkillInstallManifest))]
+internal sealed partial class CliJsonContext : JsonSerializerContext;

@@ -83,7 +83,8 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
                     requestId,
                     Success: false,
                     ErrorMessage: SandvisorLocalizer.Get("ServiceErr.IsoBuildAlreadyRunning"),
-                    BuildProgress: _latestBuildProgress);
+                    BuildProgress: _latestBuildProgress,
+                    ErrorCode: IpcErrorCodes.Conflict);
             }
         }
 
@@ -101,14 +102,16 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             return new IpcResponse(
                 requestId,
                 Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.IsoNotFound", isoPath));
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.IsoNotFound", isoPath),
+                ErrorCode: IpcErrorCodes.NotFound);
         }
         catch (DirectoryNotFoundException)
         {
             return new IpcResponse(
                 requestId,
                 Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.IsoNotFound", isoPath));
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.IsoNotFound", isoPath),
+                ErrorCode: IpcErrorCodes.NotFound);
         }
         catch (Exception ex) when (ex is ArgumentException or UnauthorizedAccessException)
         {
@@ -186,14 +189,16 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             return Task.FromResult(new IpcResponse(
                 requestId,
                 Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.IsoNotFound", buildRequest.IsoPath)));
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.IsoNotFound", buildRequest.IsoPath),
+                ErrorCode: IpcErrorCodes.NotFound));
         }
         catch (DirectoryNotFoundException)
         {
             return Task.FromResult(new IpcResponse(
                 requestId,
                 Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.IsoNotFound", buildRequest.IsoPath)));
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.IsoNotFound", buildRequest.IsoPath),
+                ErrorCode: IpcErrorCodes.NotFound));
         }
         catch (Exception ex) when (ex is ArgumentException or UnauthorizedAccessException)
         {
@@ -230,7 +235,8 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
                         requestId,
                         Success: false,
                         ErrorMessage: SandvisorLocalizer.Get("ServiceErr.IsoBuildAlreadyRunning"),
-                        BuildProgress: _latestBuildProgress));
+                        BuildProgress: _latestBuildProgress,
+                        ErrorCode: IpcErrorCodes.Conflict));
                 }
 
                 _activeBuildCts?.Dispose();

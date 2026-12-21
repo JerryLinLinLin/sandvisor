@@ -932,7 +932,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
             LifecycleMode: lifecycle,
             SandboxId: sandboxId,
             TemplateId: cachedRunning?.TemplateId,
-            NetworkOverride: cachedRunning?.EffectiveNetwork?.Mode ?? cachedRunning?.NetworkMode);
+            NetworkOverride: null);
 
         IpcResponse response = await _backend.SendAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.LaunchSandbox, Launch: launchReq),

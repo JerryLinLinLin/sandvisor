@@ -505,6 +505,41 @@ public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
         Assert.False(cmdGrantDenied.Success);
         Assert.Equal(IpcErrorCodes.UnauthorizedClient, cmdGrantDenied.ErrorCode);
 
+        // Verify sandvisor-cli.exe is an authorized PID-bound lease target (and cross-session CLI PID is rejected).
+        const int CliSameSessionPid = 42088;
+        const int CliCrossSessionPid = 42089;
+        inspectedProcesses[CliSameSessionPid] = new CallerIdentityInfo(
+            ProcessId: CliSameSessionPid,
+            Sid: UserASid,
+            IsElevatedAdmin: false,
+            SessionId: 1,
+            ProcessCreationTimeUtcTicks: UserACreationTicks + 50,
+            ProcessImagePath: @"C:\Program Files\Sandvisor\sandvisor-cli.exe");
+        inspectedProcesses[CliCrossSessionPid] = new CallerIdentityInfo(
+            ProcessId: CliCrossSessionPid,
+            Sid: UserBSid,
+            IsElevatedAdmin: false,
+            SessionId: 2,
+            ProcessCreationTimeUtcTicks: UserACreationTicks + 60,
+            ProcessImagePath: @"C:\Program Files\Sandvisor\sandvisor-cli.exe");
+
+        IpcResponse cliCrossSessionDenied = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GrantAdminSession, TargetProcessId: CliCrossSessionPid),
+            adminCaller,
+            ct);
+        Assert.False(cliCrossSessionDenied.Success);
+        Assert.Equal(IpcErrorCodes.AccessDenied, cliCrossSessionDenied.ErrorCode);
+
+        IpcResponse cliGrantResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GrantAdminSession, TargetProcessId: CliSameSessionPid),
+            adminCaller,
+            ct);
+        Assert.True(cliGrantResp.Success, cliGrantResp.ErrorMessage);
+        Assert.True(cliGrantResp.HasAdminAccess);
+        Assert.True(leaseManager.HasActiveAdminLease(inspectedProcesses[CliSameSessionPid], touchLease: false));
+        Assert.True(leaseManager.RevokeLease(inspectedProcesses[CliSameSessionPid]));
+        Assert.False(leaseManager.HasActiveAdminLease(inspectedProcesses[CliSameSessionPid], touchLease: false));
+
         IpcResponse grantResp = await harness.Orchestrator.HandleRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GrantAdminSession, TargetProcessId: UserAPid),
             adminCaller,

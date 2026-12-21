@@ -551,6 +551,13 @@ public static class PipeSecurityHelper
                 nameof(rawPath));
         }
 
+        if (trimmed.AsSpan(2).Contains(':'))
+        {
+            throw new ArgumentException(
+                $"Host path '{rawPath}' contains an invalid colon or NTFS alternate data stream syntax.",
+                nameof(rawPath));
+        }
+
         string fullPath = Path.GetFullPath(trimmed);
         if (fullPath.Length < 3
             || !char.IsAsciiLetter(fullPath[0])

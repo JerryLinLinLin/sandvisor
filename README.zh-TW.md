@@ -134,6 +134,22 @@
 2. 執行安裝程式（`Sandvisor-Setup-<version>-win-x64.exe`）。
 3. 啟動 Sandvisor，依照內建引導一鍵啟用 Windows 虛擬機器平台（若尚未開啟）並匯入 Windows 11 ISO，即可開始使用沙盒。
 
+## 命令列與 AI Agent Skills
+
+`sandvisor-cli` 提供 Native AOT 命令列工具，完整涵蓋沙盒、快照、網路隔離、行為遙測、範本、基礎映像檔、設定與診斷匯出，支援結構化 `--json` 輸出、標準結束代碼與 Windows UAC 權限對齊：
+
+```powershell
+# 檢視服務狀態與執行中的沙盒
+sandvisor-cli status --json
+
+# 在僅外網隔離的暫時沙盒中執行檔案並啟用行為監視
+sandvisor-cli run --mode ephemeral --network internet-only --monitoring C:\Downloads\sample.exe
+
+# 輸出內建 AI Agent 技能檔案，或安裝至 Claude Code / Antigravity / Gemini CLI / Codex / Copilot 等環境
+sandvisor-cli skill show
+sandvisor-cli skill install --detected
+```
+
 ## 相關文件
 
 - 系統架構規格：[簡體中文](docs/architecture.zh-CN.md) | [English](docs/architecture.md)，說明系統設計、虛擬化隔離、磁碟分層、視窗顯示與行為監視架構。

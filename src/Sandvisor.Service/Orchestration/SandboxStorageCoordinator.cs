@@ -94,7 +94,8 @@ internal sealed partial class SandboxStorageCoordinator
                 Success: false,
                 ErrorMessage: SandvisorLocalizer.Format(
                     "ServiceErr.BaseImageInUseByTemplateBuild",
-                    displayName));
+                    displayName),
+                ErrorCode: IpcErrorCodes.Conflict);
         }
 
         SandvisorStateDocument initialState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
@@ -104,7 +105,8 @@ internal sealed partial class SandboxStorageCoordinator
             return new IpcResponse(
                 requestId,
                 Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", trimmedBaseImageId));
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", trimmedBaseImageId),
+                ErrorCode: IpcErrorCodes.NotFound);
         }
 
         if (!GuestEnvironmentCompatibility.IsBaseImageOutdated(initialBaseImage))
@@ -125,7 +127,8 @@ internal sealed partial class SandboxStorageCoordinator
                     ErrorMessage: SandvisorLocalizer.Format(
                         "ServiceErr.BaseImageDeleteDependentTemplates",
                         initialBaseImage.Name,
-                        string.Join(", ", dependentNames)));
+                        string.Join(", ", dependentNames)),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             if (IsManagedPath(initialBaseImage.VhdxPath) && File.Exists(initialBaseImage.VhdxPath))
@@ -308,7 +311,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", trimmedSourceId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", trimmedSourceId),
+                    ErrorCode: IpcErrorCodes.NotFound);
             }
 
             if (GuestEnvironmentCompatibility.IsTemplateOutdated(state, sourceTemplate))
@@ -316,7 +320,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateOutdated", sourceTemplate.Name));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateOutdated", sourceTemplate.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             if (_runtime.IsTemplateInMaintenance(sourceTemplate.Id))
@@ -324,7 +329,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", sourceTemplate.Name));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", sourceTemplate.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             if (!sourceTemplate.IsSealedReadOnly)
@@ -332,7 +338,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFinalized", sourceTemplate.Name));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFinalized", sourceTemplate.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             if (!IsManagedPath(sourceTemplate.VhdxPath) || !File.Exists(sourceTemplate.VhdxPath))
@@ -458,7 +465,8 @@ internal sealed partial class SandboxStorageCoordinator
                     return new IpcResponse(
                         requestId,
                         Success: false,
-                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", trimmedTemplateId));
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", trimmedTemplateId),
+                        ErrorCode: IpcErrorCodes.NotFound);
                 }
 
                 if (GuestEnvironmentCompatibility.IsTemplateOutdated(currentState, template))
@@ -466,7 +474,8 @@ internal sealed partial class SandboxStorageCoordinator
                     return new IpcResponse(
                         requestId,
                         Success: false,
-                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateOutdated", template.Name));
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateOutdated", template.Name),
+                        ErrorCode: IpcErrorCodes.PreconditionFailed);
                 }
 
                 bool stoppedMaintenance = false;
@@ -582,7 +591,8 @@ internal sealed partial class SandboxStorageCoordinator
                     return new IpcResponse(
                         requestId,
                         Success: false,
-                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", trimmedTemplateId));
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", trimmedTemplateId),
+                        ErrorCode: IpcErrorCodes.NotFound);
                 }
 
                 if (GuestEnvironmentCompatibility.IsTemplateOutdated(state, template))
@@ -684,7 +694,8 @@ internal sealed partial class SandboxStorageCoordinator
                         ErrorMessage: SandvisorLocalizer.Format(
                             "ServiceErr.TemplateDeleteDependentSandboxes",
                             template.Name,
-                            string.Join(", ", dependents)));
+                            string.Join(", ", dependents)),
+                        ErrorCode: IpcErrorCodes.PreconditionFailed);
                 }
 
                 if (_runtime.IsRunning(maintenanceSandboxId))
@@ -928,19 +939,22 @@ internal sealed partial class SandboxStorageCoordinator
                         return new IpcResponse(
                             requestId,
                             Success: false,
-                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", existing.Name));
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", existing.Name),
+                            ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
                     SoftwareTemplateRecord? template = ResolveTemplate(state, incomingProfile.TemplateId);
                     if (template is null)
                     {
-                        string errorMessage = !string.IsNullOrWhiteSpace(incomingProfile.TemplateId)
-                            ? SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", incomingProfile.TemplateId)
+                        bool hasExplicitTemplate = !string.IsNullOrWhiteSpace(incomingProfile.TemplateId);
+                        string errorMessage = hasExplicitTemplate
+                            ? SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", incomingProfile.TemplateId!)
                             : SandvisorLocalizer.Get("ServiceErr.NoCompatibleTemplate");
                         return new IpcResponse(
                             requestId,
                             Success: false,
-                            ErrorMessage: errorMessage);
+                            ErrorMessage: errorMessage,
+                            ErrorCode: hasExplicitTemplate ? IpcErrorCodes.NotFound : IpcErrorCodes.PreconditionFailed);
                     }
 
                     if (!string.Equals(template.Id, lockedTemplateId, StringComparison.OrdinalIgnoreCase))
@@ -953,7 +967,8 @@ internal sealed partial class SandboxStorageCoordinator
                         return new IpcResponse(
                             requestId,
                             Success: false,
-                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateOutdated", template.Name));
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateOutdated", template.Name),
+                            ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
                     bool templateChanged = existing is not null
@@ -964,7 +979,8 @@ internal sealed partial class SandboxStorageCoordinator
                         return new IpcResponse(
                             requestId,
                             Success: false,
-                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRunningStopFirst", existing!.Name));
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRunningStopFirst", existing!.Name),
+                            ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
                     if ((existing is null || templateChanged) && _runtime.IsTemplateInMaintenance(template.Id))
@@ -972,7 +988,8 @@ internal sealed partial class SandboxStorageCoordinator
                         return new IpcResponse(
                             requestId,
                             Success: false,
-                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name));
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name),
+                            ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
                     if ((existing is null || templateChanged) && !template.IsSealedReadOnly)
@@ -980,7 +997,8 @@ internal sealed partial class SandboxStorageCoordinator
                         return new IpcResponse(
                             requestId,
                             Success: false,
-                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFinalized", template.Name));
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFinalized", template.Name),
+                            ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
                     DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -1218,7 +1236,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId),
+                    ErrorCode: IpcErrorCodes.NotFound);
             }
 
             await DeleteStoppedSandboxResourcesAsync(
@@ -1271,7 +1290,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRunningStopFirst", trimmedId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRunningStopFirst", trimmedId),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
@@ -1281,7 +1301,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId),
+                    ErrorCode: IpcErrorCodes.NotFound);
             }
 
             if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
@@ -1294,7 +1315,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", profile.Name));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", profile.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             if (profile.LifecycleMode != LifecycleMode.Persistent)
@@ -1302,7 +1324,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.SandboxPersistentOnly"));
+                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.SandboxPersistentOnly"),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             if (!IsManagedPath(profile.ActiveVhdxPath) || !File.Exists(profile.ActiveVhdxPath))
@@ -1415,7 +1438,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRunningStopFirst", trimmedSandboxId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRunningStopFirst", trimmedSandboxId),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
@@ -1425,7 +1449,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedSandboxId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedSandboxId),
+                    ErrorCode: IpcErrorCodes.NotFound);
             }
 
             if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
@@ -1438,7 +1463,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", profile.Name));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", profile.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             SnapshotRecord? snapshot = await _configStore
@@ -1450,7 +1476,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SnapshotNotFound", trimmedSnapshotId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SnapshotNotFound", trimmedSnapshotId),
+                    ErrorCode: IpcErrorCodes.NotFound);
             }
 
             if (!IsManagedPath(profile.ActiveVhdxPath) || !IsManagedPath(snapshot.FrozenVhdxPath))
@@ -1549,7 +1576,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRunningStopFirst", trimmedSandboxId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRunningStopFirst", trimmedSandboxId),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
@@ -1559,7 +1587,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedSandboxId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedSandboxId),
+                    ErrorCode: IpcErrorCodes.NotFound);
             }
 
             if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
@@ -1572,7 +1601,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", profile.Name));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", profile.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             SnapshotRecord? targetSnapshot = await _configStore
@@ -1584,7 +1614,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SnapshotNotFound", trimmedSnapshotId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SnapshotNotFound", trimmedSnapshotId),
+                    ErrorCode: IpcErrorCodes.NotFound);
             }
 
             string targetFullPath = Path.GetFullPath(targetSnapshot.FrozenVhdxPath);
@@ -1723,7 +1754,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRunningStopFirst", trimmedId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRunningStopFirst", trimmedId),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
@@ -1733,7 +1765,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId),
+                    ErrorCode: IpcErrorCodes.NotFound);
             }
 
             if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
@@ -1746,7 +1779,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", profile.Name));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", profile.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             if (!IsManagedPath(profile.ActiveVhdxPath) || !File.Exists(profile.ActiveVhdxPath))
@@ -1846,7 +1880,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", sandboxId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", sandboxId),
+                    ErrorCode: IpcErrorCodes.NotFound);
             }
 
             if (existingProfile is not null
@@ -1855,7 +1890,8 @@ internal sealed partial class SandboxStorageCoordinator
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", existingProfile.Name));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", existingProfile.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             if (existingProfile is null && runningSession is not null)
@@ -1869,7 +1905,8 @@ internal sealed partial class SandboxStorageCoordinator
                     return new IpcResponse(
                         requestId,
                         Success: false,
-                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", runningSession.Name));
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", runningSession.Name),
+                        ErrorCode: IpcErrorCodes.PreconditionFailed);
                 }
             }
 
@@ -1913,7 +1950,10 @@ internal sealed partial class SandboxStorageCoordinator
                         {
                             requiresRestart = true;
                             warningMessage = restartReason;
-                            runningSession.HasPendingHardwareRestart = true;
+                            if (existingProfile is not null)
+                            {
+                                runningSession.HasPendingHardwareRestart = true;
+                            }
                         },
                         cancellationToken).ConfigureAwait(false);
                 }
@@ -1923,6 +1963,20 @@ internal sealed partial class SandboxStorageCoordinator
                 }
 
                 warningMessage = SandboxRuntimeCoordinator.CombineWarningMessages(warningMessage, vpnWarning);
+
+                if (existingProfile is null
+                    && (requiresRestart || !AreNetworkConfigsEqual(runningSession.EffectiveNetwork, aclRequest.Network)))
+                {
+                    string reason = !string.IsNullOrWhiteSpace(warningMessage)
+                        ? warningMessage
+                        : $"Requested network configuration ('{aclRequest.Network.Mode}') cannot be applied live to running ephemeral sandbox '{runningSession.Name}'.";
+                    return new IpcResponse(
+                        RequestId: requestId,
+                        Success: false,
+                        ErrorMessage: reason,
+                        RequiresRestart: true,
+                        ErrorCode: IpcErrorCodes.PreconditionFailed);
+                }
             }
 
             SandboxProfile updatedProfile = persistedProfile
@@ -2008,6 +2062,22 @@ internal sealed partial class SandboxStorageCoordinator
                 $"sandboxId={runningSession.SandboxId}\nvmId={runningSession.ComputeSystemId}\ntemplateId={runningSession.TemplateId}\nmode={runningSession.LifecycleMode}\nliveApplied={(liveApplied.Count > 0 ? string.Join(",", liveApplied) : "none")}"),
             ownerSid: runningSession.OwnerSid);
 
+        if (ignoredRestartFields.Count > 0)
+        {
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: false,
+                ErrorMessage: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Cannot apply non-live setting change(s) ({string.Join(", ", ignoredRestartFields)}) to running ephemeral sandbox '{runningSession.Name}'. Ephemeral sandboxes cannot restart to apply hardware, topology, or non-Plan-9 folder share changes."),
+                State: state,
+                Sandbox: BuildTransientSandboxProfile(runningSession, incomingProfile),
+                RequiresRestart: true,
+                WarningMessage: vpnWarning,
+                LiveAppliedChanges: liveApplied.Count > 0 ? liveApplied : null,
+                ErrorCode: IpcErrorCodes.PreconditionFailed);
+        }
+
         return new IpcResponse(
             RequestId: requestId,
             Success: true,
@@ -2023,7 +2093,8 @@ internal sealed partial class SandboxStorageCoordinator
         SandboxProfile? incomingProfile)
     {
         IReadOnlyList<ActivePlan9Mount> mounts = session.GetProfilePlan9MountsSnapshot();
-        List<SharedFolderRule> activeSharedFolders = new(mounts.Count);
+        IReadOnlyList<ActiveVirtualPlan9Mount> virtualMounts = session.GetVirtualPlan9MountsSnapshot();
+        List<SharedFolderRule> activeSharedFolders = new(mounts.Count + virtualMounts.Count);
         for (int i = 0; i < mounts.Count; i++)
         {
             ActivePlan9Mount mount = mounts[i];
@@ -2033,6 +2104,21 @@ internal sealed partial class SandboxStorageCoordinator
                 GuestMountPath: mount.GuestMountPoint,
                 ReadOnly: mount.ReadOnly,
                 UseSingleCopy: false));
+        }
+
+        for (int i = 0; i < virtualMounts.Count; i++)
+        {
+            ActiveVirtualPlan9Mount vm = virtualMounts[i];
+            if (vm.IsProfileRule)
+            {
+                activeSharedFolders.Add(new SharedFolderRule(
+                    Id: vm.ShareId,
+                    HostPath: vm.ConfiguredHostPath ?? vm.HostPath,
+                    GuestMountPath: vm.GuestMountPoint,
+                    ReadOnly: true,
+                    UseSingleCopy: false,
+                    IsFile: true));
+            }
         }
 
         return new SandboxProfile(

@@ -11,4 +11,7 @@
     <ProjectReference Include="..\Sandvisor.Core\Sandvisor.Core.csproj" />
     <InternalsVisibleTo Include="Sandvisor.Tests" />
   </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Skills\EmbeddedSkills\**\*.md" />
+  </ItemGroup>
 </Project>

@@ -1,0 +1,1548 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.IO.Pipes;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.Cli.Infrastructure;
+using Sandvisor.Core.Diagnostics;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
+using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Storage;
+using Sandvisor.Core.Updates;
+using Sandvisor.Core.Virtualization;
+using Sandvisor.Service.Ipc;
+using Sandvisor.Service.Orchestration;
+using Sandvisor.Tests.Helpers;
+using Xunit;
+using CliProgram = Sandvisor.Cli.Program;
+
+namespace Sandvisor.Tests.Integration;
+
+public sealed class CliIntegrationTests : IAsyncDisposable
+{
+    private const ulong TestVhdxVirtualSizeBytes = 16UL * 1024 * 1024;
+    private const uint TestVhdxBlockSizeBytes = 1 * 1024 * 1024;
+
+    private readonly string _tempRoot;
+    private readonly string _originalLanguage;
+    private readonly List<string> _junctionsToCleanup = [];
+
+    public CliIntegrationTests()
+    {
+        _originalLanguage = SandvisorLocalizer.ConfiguredLanguage;
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorCliTests_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        SandvisorLocalizer.SetLanguage(_originalLanguage);
+
+        for (int i = _junctionsToCleanup.Count - 1; i >= 0; i--)
+        {
+            TryDeleteJunction(_junctionsToCleanup[i]);
+        }
+
+        try
+        {
+            if (Directory.Exists(_tempRoot))
+            {
+                Directory.Delete(_tempRoot, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    [Fact]
+    public async Task RealServiceEndToEndCrudSettingsNetworkTelemetryAndSecurityNoLeakAsync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string dataRoot = Path.Combine(_tempRoot, "e2e-data");
+        string pipeName = $"Sandvisor.CliE2E.{Guid.NewGuid():N}";
+        string shareDir = Path.Combine(_tempRoot, "my-share");
+        Directory.CreateDirectory(shareDir);
+
+        await using RealCliServiceFixture fixture = await CreateRealServiceFixtureAsync(dataRoot, pipeName, ct);
+
+        // Seed a BaseImage + Sealed Template with real DPAPI secrets to verify zero leakage.
+        const string BaseSecretMarker = "SUPER_SECRET_BASE_IMAGE_DPAPI_BLOB_DO_NOT_LEAK";
+        const string TemplateSecretMarker = "SUPER_SECRET_TEMPLATE_DPAPI_BLOB_DO_NOT_LEAK";
+        BaseImageRecord baseImage = await fixture.SeedBaseImageAsync("base-cli-01", "Win11 Base", BaseSecretMarker, ct);
+        SoftwareTemplateRecord template = await fixture.SeedSealedTemplateAsync(
+            "tpl-cli-01",
+            "Dev Template",
+            baseImage.Id,
+            TemplateSecretMarker,
+            ct);
+
+        string? capturedShellUiLanguage = null;
+        CliRuntimeEnvironment MakeEnv(StringWriter stdout, StringWriter stderr) => new(
+            pipeName: pipeName,
+            stdout: stdout,
+            stderr: stderr,
+            isInteractiveOverride: false,
+            isElevatedOverride: false,
+            sessionIdOverride: 1,
+            userProfileDirectory: Path.Combine(_tempRoot, "profile"),
+            currentDirectory: _tempRoot,
+            getEnvironmentVariable: static _ => null,
+            writeShellUiLanguage: lang => capturedShellUiLanguage = lang);
+
+        // 1. version --json and status --json
+        (int verExit, string verOut, string verErr) = await InvokeCliAsync(["version", "--check-service", "--json"], MakeEnv);
+        Assert.Equal(0, verExit);
+        Assert.True(string.IsNullOrWhiteSpace(verErr), verErr);
+        using (JsonDocument verDoc = JsonDocument.Parse(verOut))
+        {
+            Assert.True(verDoc.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal(1, verDoc.RootElement.GetProperty("schemaVersion").GetInt32());
+            Assert.True(verDoc.RootElement.GetProperty("data").GetProperty("serviceReachable").GetBoolean());
+            Assert.False(string.IsNullOrWhiteSpace(verDoc.RootElement.GetProperty("data").GetProperty("serviceVersion").GetString()));
+        }
+
+        // 2. settings get & set: user keys work, ui-language invokes shell callback while CLI stays English,
+        //    read-only/invalid/unsafe settings rejected cleanly.
+        (int langExit, string langOut, string langErr) = await InvokeCliAsync(
+            ["settings", "set", "ui-language", "zh-CN", "--json"],
+            MakeEnv);
+        Assert.Equal(0, langExit);
+        Assert.True(string.IsNullOrWhiteSpace(langErr), langErr);
+        Assert.Equal("zh-CN", capturedShellUiLanguage);
+
+        // Even after setting UiLanguage = zh-CN, CLI must still request English ("en-US") and get English errors!
+        (int nfExit, string nfOut, string nfErr) = await InvokeCliAsync(["sandbox", "get", "sbx-missing-999", "--json"], MakeEnv);
+        Assert.Equal(CliExitCodes.NotFound, nfExit);
+        Assert.True(string.IsNullOrWhiteSpace(nfOut));
+        using (JsonDocument errDoc = JsonDocument.Parse(nfErr))
+        {
+            Assert.False(errDoc.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal(IpcErrorCodes.NotFound, errDoc.RootElement.GetProperty("error").GetProperty("code").GetString());
+            Assert.Contains("was not found", errDoc.RootElement.GetProperty("error").GetProperty("message").GetString(), StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Read-only context-menu-installed rejected with UsageError (2).
+        (int roExit, _, string roErr) = await InvokeCliAsync(["settings", "set", "context-menu-installed", "false", "--json"], MakeEnv);
+        Assert.Equal(CliExitCodes.UsageError, roExit);
+        Assert.Contains("read-only", roErr, StringComparison.OrdinalIgnoreCase);
+
+        // home-file-delivery map-rw rejected with UsageError (2).
+        (int rwHomeExit, _, _) = await InvokeCliAsync(["settings", "set", "home-file-delivery", "map-rw"], MakeEnv);
+        Assert.Equal(CliExitCodes.UsageError, rwHomeExit);
+
+        // Unsafe data-root C:\Windows rejected with PreconditionFailed (6); ADS stream syntax rejected with UsageError (2).
+        (int unsafeRootExit, _, string unsafeRootErr) = await InvokeCliAsync(["settings", "set", "data-root", @"C:\Windows", "--yes", "--json"], MakeEnv);
+        Assert.Equal(CliExitCodes.PreconditionFailed, unsafeRootExit);
+        Assert.Contains(IpcErrorCodes.SensitivePathBlocked, unsafeRootErr, StringComparison.Ordinal);
+
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["settings", "set", "data-root", @"D:\SandvisorData:ads", "--yes"], MakeEnv)).ExitCode);
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["diagnostics", "export", "--offline", "-o", @"C:\Temp\out.txt:ads.zip"], MakeEnv)).ExitCode);
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["diagnostics", "export", "--offline", "-o", "C:relative.zip"], MakeEnv)).ExitCode);
+
+        // --version / -V MUST NOT silently execute another command; --args -h / --search -q preserve flag-like values!
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["sandbox", "delete", "sbx-missing-999", "--yes", "-V", "--json"], MakeEnv)).ExitCode);
+        (int verCheckExit, string verCheckOut, _) = await InvokeCliAsync(["--version", "--check-service", "--json"], MakeEnv);
+        Assert.Equal(0, verCheckExit);
+        Assert.Contains("\"serviceReachable\": true", verCheckOut, StringComparison.Ordinal);
+
+        // User default settings affect subsequent sandbox create defaults!
+        int expectedDefaultCpu = Math.Min(2, Environment.ProcessorCount);
+        (int cpuSetExit, _, _) = await InvokeCliAsync(["settings", "set", "default-cpu", expectedDefaultCpu.ToString(CultureInfo.InvariantCulture)], MakeEnv);
+        Assert.Equal(0, cpuSetExit);
+        (int netSetExit, _, _) = await InvokeCliAsync(["settings", "set", "default-network", "air-gapped"], MakeEnv);
+        Assert.Equal(0, netSetExit);
+
+        // Setting default-vpn-adapter synchronizes DefaultCustomNetworkProfile.Mode = VpnTunnel.
+        (int vpnSetExit, _, _) = await InvokeCliAsync(["settings", "set", "default-vpn-adapter", "WireGuard0"], MakeEnv);
+        Assert.Equal(0, vpnSetExit);
+        SandvisorGlobalSettings afterVpnSettings = await fixture.ConfigStore.GetSettingsAsync(ct);
+        Assert.Equal(NetworkIsolationMode.VpnTunnel, afterVpnSettings.DefaultNetworkMode);
+        Assert.Equal(NetworkIsolationMode.VpnTunnel, afterVpnSettings.DefaultCustomNetworkProfile?.Mode);
+        Assert.Equal("WireGuard0", afterVpnSettings.DefaultCustomNetworkProfile?.VpnAdapterName);
+
+        // Restore default-network to air-gapped before sandbox create test.
+        Assert.Equal(0, (await InvokeCliAsync(["settings", "set", "default-network", "air-gapped"], MakeEnv)).ExitCode);
+
+        // 3. sandbox create inherits state.Settings defaults (cpu, network=air-gapped) and supports name resolution.
+        (int createExit, string createOut, string createErr) = await InvokeCliAsync(
+            ["sandbox", "create", "--name", "Work", "--template", "Dev Template", "--json"],
+            MakeEnv);
+        Assert.Equal(0, createExit);
+        Assert.True(string.IsNullOrWhiteSpace(createErr), createErr);
+
+        string workSandboxId;
+        using (JsonDocument createDoc = JsonDocument.Parse(createOut))
+        {
+            JsonElement sb = createDoc.RootElement.GetProperty("data").GetProperty("sandbox");
+            workSandboxId = sb.GetProperty("id").GetString()!;
+            Assert.Equal("Work", sb.GetProperty("name").GetString());
+            Assert.Equal(expectedDefaultCpu, sb.GetProperty("resources").GetProperty("processorCount").GetInt32());
+            Assert.Equal("AirGapped", sb.GetProperty("network").GetProperty("mode").GetString());
+        }
+
+        // Single-word name lookup: 'stop Work' resolves to workSandboxId (NOT treated as a canonical ID no-op).
+        (int stopWorkExit, _, string stopWorkErr) = await InvokeCliAsync(["stop", "Work", "--json"], MakeEnv);
+        Assert.Equal(0, stopWorkExit);
+        Assert.True(string.IsNullOrWhiteSpace(stopWorkErr), stopWorkErr);
+
+        // Unknown single-word name returns NotFound (4) rather than succeeding as a no-op!
+        (int stopMissingExit, _, _) = await InvokeCliAsync(["stop", "NonExistentBox", "--json"], MakeEnv);
+        Assert.Equal(CliExitCodes.NotFound, stopMissingExit);
+
+        // sandbox share add / list / remove
+        (int shareAddExit, string shareAddOut, string shareAddErr) = await InvokeCliAsync(
+            ["sandbox", "share", "add", "Work", "--host", shareDir, "--mode", "ro", "--json"],
+            MakeEnv);
+        Assert.Equal(0, shareAddExit);
+        Assert.True(string.IsNullOrWhiteSpace(shareAddErr), shareAddErr);
+        Assert.Contains(shareDir.Replace("\\", "\\\\", StringComparison.Ordinal), shareAddOut, StringComparison.OrdinalIgnoreCase);
+
+        (int shareListExit, string shareListOut, _) = await InvokeCliAsync(["sandbox", "share", "list", "Work", "--json"], MakeEnv);
+        Assert.Equal(0, shareListExit);
+        Assert.Contains("profileShares", shareListOut, StringComparison.Ordinal);
+
+        (int shareRmExit, _, _) = await InvokeCliAsync(["sandbox", "share", "remove", "Work", shareDir], MakeEnv);
+        Assert.Equal(0, shareRmExit);
+
+        // 4. Snapshot CRUD with name resolution for both sandbox and snapshot.
+        (int snapCreateExit, string snapCreateOut, string snapCreateErr) = await InvokeCliAsync(
+            ["snapshot", "create", "Work", "--name", "CleanState", "--json"],
+            MakeEnv);
+        Assert.Equal(0, snapCreateExit);
+        Assert.True(string.IsNullOrWhiteSpace(snapCreateErr), snapCreateErr);
+        Assert.Contains("CleanState", snapCreateOut, StringComparison.Ordinal);
+
+        (int snapListExit, string snapListOut, _) = await InvokeCliAsync(["snapshot", "list", "Work", "--json"], MakeEnv);
+        Assert.Equal(0, snapListExit);
+        Assert.Contains("CleanState", snapListOut, StringComparison.Ordinal);
+
+        // Delete snapshot requires --yes in non-interactive mode (exit 2), succeeds with --yes.
+        (int snapNoYesExit, _, _) = await InvokeCliAsync(["snapshot", "delete", "Work", "CleanState"], MakeEnv);
+        Assert.Equal(CliExitCodes.UsageError, snapNoYesExit);
+
+        (int snapDelExit, _, _) = await InvokeCliAsync(["snapshot", "delete", "Work", "CleanState", "--yes", "--json"], MakeEnv);
+        Assert.Equal(0, snapDelExit);
+
+        // 5. Network commands: adapters, vpn-adapters, ACL validation, non-StandardNat warning.
+        Assert.Equal(0, (await InvokeCliAsync(["network", "adapters", "--json"], MakeEnv)).ExitCode);
+        Assert.Equal(0, (await InvokeCliAsync(["network", "vpn-adapters", "--up-only", "--json"], MakeEnv)).ExitCode);
+
+        // Invalid CIDR/port rejected upfront with exit 2.
+        (int badAclExit, _, _) = await InvokeCliAsync(
+            ["network", "acl", "add", "Work", "--address", "not-an-ip", "--protocol", "tcp", "--ports", "80"],
+            MakeEnv);
+        Assert.Equal(CliExitCodes.UsageError, badAclExit);
+
+        // Adding ACL while mode is air-gapped succeeds and emits a clear warning.
+        (int aclWarnExit, string aclWarnOut, _) = await InvokeCliAsync(
+            ["network", "acl", "add", "Work", "--address", "192.168.10.0/24", "--protocol", "tcp", "--ports", "8080", "--description", "Proxy", "--json"],
+            MakeEnv);
+        Assert.Equal(0, aclWarnExit);
+        Assert.Contains("standard-nat", aclWarnOut, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("warnings", aclWarnOut, StringComparison.Ordinal);
+
+        Assert.Equal(0, (await InvokeCliAsync(["network", "set", "Work", "--mode", "standard-nat", "--json"], MakeEnv)).ExitCode);
+
+        // 6. Telemetry summary + query with Split(':', 3) Windows path filter, ppid/key sort aliases, page-size cap, and stripped icons.
+        SeedTelemetryDatabase(dataRoot, workSandboxId, "Work");
+
+        (int sumExit, string sumOut, _) = await InvokeCliAsync(["telemetry", "summary", "Work", "--json"], MakeEnv);
+        Assert.Equal(0, sumExit);
+        using (JsonDocument sumDoc = JsonDocument.Parse(sumOut))
+        {
+            JsonElement data = sumDoc.RootElement.GetProperty("data");
+            Assert.Equal(2, data.GetProperty("processCount").GetInt32());
+            Assert.Equal(1, data.GetProperty("fileCount").GetInt32());
+            Assert.False(data.TryGetProperty("graphProcesses", out _), "Graph arrays must be omitted unless --include-graph.");
+            Assert.False(data.TryGetProperty("processIconsBase64", out _), "Icons must be omitted unless --include-icons.");
+        }
+
+        // Split(':', 3) preserves Windows drive colons in values, and sort aliases 'ppid' / 'key' work.
+        (int qProcExit, string qProcOut, string qProcErr) = await InvokeCliAsync(
+            ["telemetry", "query", "Work", "--tab", "processes", "--filter", @"path:contains:C:\Tools\sample.exe", "--sort", "ppid", "--json"],
+            MakeEnv);
+        Assert.Equal(0, qProcExit);
+        Assert.True(string.IsNullOrWhiteSpace(qProcErr), qProcErr);
+        using (JsonDocument qpDoc = JsonDocument.Parse(qProcOut))
+        {
+            Assert.Equal(1, qpDoc.RootElement.GetProperty("data").GetProperty("totalCount").GetInt32());
+            Assert.False(qpDoc.RootElement.GetProperty("data").TryGetProperty("processIconsBase64", out _));
+        }
+
+        (int qRegExit, _, _) = await InvokeCliAsync(
+            ["telemetry", "query", "Work", "--tab", "registry", "--sort", "key", "--json"],
+            MakeEnv);
+        Assert.Equal(0, qRegExit);
+
+        // Page-size cap > 200 on files rejected with UsageError (2), while <= 500 on processes allowed.
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["telemetry", "query", "Work", "--tab", "files", "--page-size", "201"], MakeEnv)).ExitCode);
+        Assert.Equal(0, (await InvokeCliAsync(["telemetry", "query", "Work", "--tab", "processes", "--page-size", "500", "--json"], MakeEnv)).ExitCode);
+
+        // Invalid filter field rejected with UsageError (2).
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["telemetry", "query", "Work", "--tab", "files", "--filter", "bogusfield:eq:1"], MakeEnv)).ExitCode);
+
+        // 7. Verify zero DPAPI/credential leakage across status, sandbox, template, and image commands.
+        (int stExit, string stOut, _) = await InvokeCliAsync(["status", "--json"], MakeEnv);
+        (int tplExit, string tplOut, _) = await InvokeCliAsync(["template", "list", "--json"], MakeEnv);
+        (int imgExit, string imgOut, _) = await InvokeCliAsync(["image", "list", "--json"], MakeEnv);
+        (int sbListExit, string sbListOut, _) = await InvokeCliAsync(["sandbox", "list", "--json"], MakeEnv);
+        Assert.Equal(0, stExit);
+        Assert.Equal(0, tplExit);
+        Assert.Equal(0, imgExit);
+        Assert.Equal(0, sbListExit);
+
+        string combinedJson = stOut + tplOut + imgOut + sbListOut;
+        Assert.DoesNotContain(BaseSecretMarker, combinedJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(TemplateSecretMarker, combinedJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("protectedPasswordBase64", combinedJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("diagnosticRedactionKey", combinedJson, StringComparison.OrdinalIgnoreCase);
+
+        // 8. Activity list & host doctor / prerequisites succeed cleanly.
+        Assert.Equal(0, (await InvokeCliAsync(["activity", "list", "--limit", "5", "--json"], MakeEnv)).ExitCode);
+        Assert.Equal(0, (await InvokeCliAsync(["host", "prerequisites", "--json"], MakeEnv)).ExitCode);
+        Assert.Equal(0, (await InvokeCliAsync(["host", "doctor", "--json"], MakeEnv)).ExitCode);
+
+        // 9. Delete sandbox with --yes succeeds.
+        Assert.Equal(0, (await InvokeCliAsync(["sandbox", "delete", "Work", "--yes", "--json"], MakeEnv)).ExitCode);
+    }
+
+    [Fact]
+    public async Task RunningEphemeralLiveUpdateGuardsAndLaunchValidationAsync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string dataRoot = Path.Combine(_tempRoot, "live-guard-data");
+        string pipeName = $"Sandvisor.CliLiveGuard.{Guid.NewGuid():N}";
+        await using RealCliServiceFixture fixture = await CreateRealServiceFixtureAsync(dataRoot, pipeName, ct);
+
+        BaseImageRecord baseImage = await fixture.SeedBaseImageAsync("base-live-01", "Win11 Base", "SECRET_BASE", ct);
+        SoftwareTemplateRecord template = await fixture.SeedSealedTemplateAsync("tpl-live-01", "Base Tpl", baseImage.Id, "SECRET_TPL", ct);
+
+        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        string ephVhdx = Path.Combine(dataRoot, "sandboxes", "eph-live-01.vhdx");
+        Directory.CreateDirectory(Path.GetDirectoryName(ephVhdx)!);
+        await File.WriteAllBytesAsync(ephVhdx, [0x01], ct);
+
+        var loopTunnel = new LoopbackHvSocketTunnel(static _ => Task.FromResult<Stream>(new MemoryStream()), authorizedUserSid: currentUserSid);
+        _ = loopTunnel.Start();
+        var runningEphemeral = new ActiveSandboxSession(
+            sandboxId: "eph-live-01",
+            computeSystemId: Guid.NewGuid().ToString("D"),
+            runtimeVmId: Guid.Empty,
+            name: "Quick Ephemeral",
+            templateId: template.Id,
+            lifecycleMode: LifecycleMode.Ephemeral,
+            vhdxPath: ephVhdx,
+            vmgsPath: Path.ChangeExtension(ephVhdx, ".vmgs"),
+            systemHandle: new SafeHcsSystemHandle(),
+            rdpTunnel: loopTunnel,
+            networkEndpoint: null,
+            effectiveNetwork: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            borderAccentHex: "#0066CC",
+            guestUsername: SandvisorConstants.DefaultGuestUsername,
+            protectedPasswordBase64: "RUNNING_EPH_RDP_SECRET_NO_LEAK",
+            ownerSid: currentUserSid,
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false,
+            canSaveVmState: false,
+            initialProfileMounts: null,
+            initialExtraShares: null,
+            initialState: SandboxInstanceState.Running,
+            startedAtUtc: DateTimeOffset.UtcNow);
+        fixture.Orchestrator.RegisterRunningSessionForTesting(runningEphemeral);
+
+        CliRuntimeEnvironment MakeEnv(StringWriter stdout, StringWriter stderr, bool interactive = false) => new(
+            pipeName: pipeName,
+            stdout: stdout,
+            stderr: stderr,
+            isInteractiveOverride: interactive,
+            isElevatedOverride: false,
+            sessionIdOverride: 1,
+            userProfileDirectory: Path.Combine(_tempRoot, "profile-live"),
+            currentDirectory: _tempRoot,
+            getEnvironmentVariable: static _ => null);
+
+        // 1. Running ephemeral sandbox status must NOT leak ProtectedPasswordBase64.
+        (int stExit, string stOut, _) = await InvokeCliAsync(["status", "--json"], (o, e) => MakeEnv(o, e));
+        Assert.Equal(0, stExit);
+        Assert.DoesNotContain("RUNNING_EPH_RDP_SECRET_NO_LEAK", stOut, StringComparison.Ordinal);
+
+        // 2. Updating restart-only fields (--cpu) on a running ephemeral sandbox fails with PreconditionFailed (6).
+        //    Use 1 vCPU so the argument stays within Environment.ProcessorCount on small CI runners (e.g. 4-vCPU windows-latest).
+        (int cpuUpdateExit, _, string cpuUpdateErr) = await InvokeCliAsync(
+            ["sandbox", "update", "eph-live-01", "--cpu", "1", "--json"],
+            (o, e) => MakeEnv(o, e));
+        Assert.Equal(CliExitCodes.PreconditionFailed, cpuUpdateExit);
+        Assert.Contains(IpcErrorCodes.PreconditionFailed, cpuUpdateErr, StringComparison.Ordinal);
+
+        // 3. Incompatible live network switch (air-gapped -> standard-nat) AND non-live ACL add on AirGapped running ephemeral fail with PreconditionFailed (6).
+        (int badNetExit, _, _) = await InvokeCliAsync(
+            ["network", "set", "eph-live-01", "--mode", "standard-nat", "--json"],
+            (o, e) => MakeEnv(o, e));
+        Assert.Equal(CliExitCodes.PreconditionFailed, badNetExit);
+
+        (int ephAclExit, _, string ephAclErr) = await InvokeCliAsync(
+            ["network", "acl", "add", "eph-live-01", "--address", "10.0.0.1", "--protocol", "tcp", "--json"],
+            (o, e) => MakeEnv(o, e));
+        Assert.Equal(CliExitCodes.PreconditionFailed, ephAclExit);
+        Assert.Contains(IpcErrorCodes.PreconditionFailed, ephAclErr, StringComparison.Ordinal);
+
+        // 4. run validation: --gpu specific requires --gpu-device; --sandbox rejects --mode/--template/--gpu/--clipboard/--monitoring.
+        string sampleFile = Path.Combine(_tempRoot, "demo.txt");
+        await File.WriteAllTextAsync(sampleFile, "hello", ct);
+
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["run", "--gpu", "specific", sampleFile], (o, e) => MakeEnv(o, e))).ExitCode);
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["run", "--sandbox", "eph-live-01", "--mode", "persistent"], (o, e) => MakeEnv(o, e))).ExitCode);
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["run", "--sandbox", "eph-live-01", "--template", "tpl-live-01"], (o, e) => MakeEnv(o, e))).ExitCode);
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["run", "--sandbox", "eph-live-01", "--gpu", "default"], (o, e) => MakeEnv(o, e))).ExitCode);
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["run", "--sandbox", "eph-live-01", "--clipboard", "bidirectional"], (o, e) => MakeEnv(o, e))).ExitCode);
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["run", "--sandbox", "eph-live-01", "--monitoring"], (o, e) => MakeEnv(o, e))).ExitCode);
+
+        // 5. host restart ALWAYS requires explicit --yes even in interactive terminal!
+        (int restartNoYesExit, _, string restartNoYesErr) = await InvokeCliAsync(
+            ["host", "restart", "--json"],
+            (o, e) => MakeEnv(o, e, interactive: true));
+        Assert.Equal(CliExitCodes.UsageError, restartNoYesExit);
+        Assert.Contains("ConfirmationRequired", restartNoYesErr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CliUacElevationLeaseRevocationAndConfirmationBoundariesAsync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string currentUserSidString = PipeSecurityHelper.GetCurrentUserSid();
+        var currentUserSid = new SecurityIdentifier(currentUserSidString);
+
+        // 1. Non-interactive mode fails immediately with exit 5 WITHOUT invoking ElevationRequester.
+        string pipeNonInteractive = $"Sandvisor.CliUac.NonInt.{Guid.NewGuid():N}";
+        int uacCallsNonInt = 0;
+        (int nonIntExit, _, string nonIntErr) = await InvokeCliWithScriptedPipeAsync(
+            pipeNonInteractive,
+            currentUserSid,
+            expectedRequests: 1,
+            (req, _) => new IpcResponse(req.RequestId, Success: false, ErrorMessage: "Admin required.", ErrorCode: IpcErrorCodes.ElevationRequired),
+            ["activity", "clear", "--yes", "--json"],
+            (o, e) => new CliRuntimeEnvironment(
+                pipeName: pipeNonInteractive,
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
+                elevationRequester: (_, _) =>
+                {
+                    Interlocked.Increment(ref uacCallsNonInt);
+                    return Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Granted));
+                }),
+            ct);
+        Assert.Equal(CliExitCodes.AccessDenied, nonIntExit);
+        Assert.Equal(0, uacCallsNonInt);
+        Assert.Contains(IpcErrorCodes.ElevationRequired, nonIntErr, StringComparison.Ordinal);
+
+        // 1b. Interactive terminal + --json (e.g., AI agent in ConPTY) MUST ALSO fail fast with exit 5 without popping UAC!
+        string pipeInteractiveJson = $"Sandvisor.CliUac.IntJson.{Guid.NewGuid():N}";
+        int uacCallsInteractiveJson = 0;
+        (int intJsonExit, _, string intJsonErr) = await InvokeCliWithScriptedPipeAsync(
+            pipeInteractiveJson,
+            currentUserSid,
+            expectedRequests: 1,
+            (req, _) => new IpcResponse(req.RequestId, Success: false, ErrorMessage: "Admin required.", ErrorCode: IpcErrorCodes.ElevationRequired),
+            ["activity", "clear", "--yes", "--json"],
+            (o, e) => new CliRuntimeEnvironment(
+                pipeName: pipeInteractiveJson,
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: true,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
+                elevationRequester: (_, _) =>
+                {
+                    Interlocked.Increment(ref uacCallsInteractiveJson);
+                    return Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Granted));
+                }),
+            ct);
+        Assert.Equal(CliExitCodes.AccessDenied, intJsonExit);
+        Assert.Equal(0, uacCallsInteractiveJson);
+        Assert.Contains(IpcErrorCodes.ElevationRequired, intJsonErr, StringComparison.Ordinal);
+
+        // 1c. Cross-user hidden sandbox 'network acl add' MUST elevate & re-fetch GetStatus BEFORE RMW so existing mode & rules are preserved!
+        string pipeHiddenAcl = $"Sandvisor.CliUac.HiddenAcl.{Guid.NewGuid():N}";
+        bool hiddenAclElevated = false;
+        NetworkProfileConfig? observedUpdatedNet = null;
+        var existingRule = new NetworkWhitelistRule("acl-keep", "Existing", "10.0.0.1/32", "TCP", "443");
+        var hiddenProfile = new SandboxProfile(
+            Id: "sbx-other-user",
+            Name: "Other User Box",
+            TemplateId: "tpl-1",
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: @"C:\fake\active.vhdx",
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(),
+            Gpu: new GpuSettings(GpuMode.Disabled),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped, WhitelistRules: [existingRule]),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#0066CC",
+            PinnedOnHome: false,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            LastUsedAtUtc: DateTimeOffset.UtcNow,
+            OwnerSid: "S-1-5-21-999-999-999-1002");
+
+        (int hiddenAclExit, _, _) = await InvokeCliWithScriptedPipeAsync(
+            pipeHiddenAcl,
+            currentUserSid,
+            expectedRequests: 4, // GetStatus (unprivileged) -> GetStatus (elevated) -> UpdateNetworkAcl -> RevokeAdminSession
+            (req, _) =>
+            {
+                if (req.Command == IpcCommandNames.GetStatus)
+                {
+                    return new IpcResponse(
+                        req.RequestId,
+                        Success: true,
+                        HasAdminAccess: hiddenAclElevated,
+                        HasOtherUsersResources: !hiddenAclElevated,
+                        State: new SandvisorStateDocument(
+                            4,
+                            new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot),
+                            [],
+                            [],
+                            hiddenAclElevated ? [hiddenProfile] : []));
+                }
+
+                if (req.Command == IpcCommandNames.UpdateNetworkAcl)
+                {
+                    observedUpdatedNet = req.UpdateNetworkAcl?.Network;
+                    return new IpcResponse(
+                        req.RequestId,
+                        Success: true,
+                        Sandbox: hiddenProfile with { Network = req.UpdateNetworkAcl!.Network });
+                }
+
+                return new IpcResponse(req.RequestId, Success: true);
+            },
+            ["network", "acl", "add", "sbx-other-user", "--address", "192.168.1.0/24", "--protocol", "tcp", "--ports", "80", "--elevate", "--json"],
+            (o, e) => new CliRuntimeEnvironment(
+                pipeName: pipeHiddenAcl,
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
+                elevationRequester: (_, _) =>
+                {
+                    hiddenAclElevated = true;
+                    return Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Granted));
+                }),
+            ct);
+        Assert.Equal(0, hiddenAclExit);
+        Assert.NotNull(observedUpdatedNet);
+        Assert.Equal(NetworkIsolationMode.AirGapped, observedUpdatedNet.Mode);
+        Assert.Equal(2, observedUpdatedNet.WhitelistRules?.Count);
+        Assert.Contains(observedUpdatedNet.WhitelistRules!, r => r.Id == "acl-keep");
+
+        // 1d. Direct commands ('stop "Other User Box" --elevate') elevate to resolve another user's sandbox by display name!
+        string pipeHiddenNameStop = $"Sandvisor.CliUac.HiddenNameStop.{Guid.NewGuid():N}";
+        bool hiddenStopElevated = false;
+        string? observedStoppedId = null;
+        (int hiddenStopExit, _, _) = await InvokeCliWithScriptedPipeAsync(
+            pipeHiddenNameStop,
+            currentUserSid,
+            expectedRequests: 4, // GetStatus (unprivileged) -> GetStatus (elevated) -> StopSandbox -> RevokeAdminSession
+            (req, _) =>
+            {
+                if (req.Command == IpcCommandNames.GetStatus)
+                {
+                    return new IpcResponse(
+                        req.RequestId,
+                        Success: true,
+                        HasAdminAccess: hiddenStopElevated,
+                        HasOtherUsersResources: !hiddenStopElevated,
+                        State: new SandvisorStateDocument(
+                            4,
+                            new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot),
+                            [],
+                            [],
+                            hiddenStopElevated ? [hiddenProfile] : []));
+                }
+
+                if (req.Command == IpcCommandNames.StopSandbox)
+                {
+                    observedStoppedId = req.SandboxId;
+                    return new IpcResponse(req.RequestId, Success: true);
+                }
+
+                return new IpcResponse(req.RequestId, Success: true);
+            },
+            ["stop", "Other User Box", "--elevate", "--json"],
+            (o, e) => new CliRuntimeEnvironment(
+                pipeName: pipeHiddenNameStop,
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
+                elevationRequester: (_, _) =>
+                {
+                    hiddenStopElevated = true;
+                    return Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Granted));
+                }),
+            ct);
+        Assert.Equal(0, hiddenStopExit);
+        Assert.Equal("sbx-other-user", observedStoppedId);
+
+        // 2. --elevate triggers UAC requester -> retries command -> ALWAYS sends RevokeAdminSession on exit!
+        string pipeElevate = $"Sandvisor.CliUac.Elevate.{Guid.NewGuid():N}";
+        var receivedCommands = new List<string>();
+        bool leaseGranted = false;
+        (int elevExit, string elevOut, string elevErr) = await InvokeCliWithScriptedPipeAsync(
+            pipeElevate,
+            currentUserSid,
+            expectedRequests: 3, // ClearActivityLog (denied) -> ClearActivityLog (succeeded) -> RevokeAdminSession
+            (req, _) =>
+            {
+                receivedCommands.Add(req.Command);
+                if (req.Command == IpcCommandNames.RevokeAdminSession)
+                {
+                    leaseGranted = false;
+                    return new IpcResponse(req.RequestId, Success: true);
+                }
+
+                if (!leaseGranted)
+                {
+                    return new IpcResponse(req.RequestId, Success: false, ErrorMessage: "Admin required.", ErrorCode: IpcErrorCodes.ElevationRequired);
+                }
+
+                return new IpcResponse(req.RequestId, Success: true, HasAdminAccess: true, ActivityEntries: []);
+            },
+            ["activity", "clear", "--yes", "--elevate", "--json"],
+            (o, e) => new CliRuntimeEnvironment(
+                pipeName: pipeElevate,
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
+                elevationRequester: (_, _) =>
+                {
+                    leaseGranted = true;
+                    return Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Granted));
+                }),
+            ct);
+        Assert.Equal(0, elevExit);
+        Assert.True(string.IsNullOrWhiteSpace(elevErr), elevErr);
+        Assert.Contains("\"cleared\": true", elevOut, StringComparison.Ordinal);
+        Assert.Equal([IpcCommandNames.ClearActivityLog, IpcCommandNames.ClearActivityLog, IpcCommandNames.RevokeAdminSession], receivedCommands);
+
+        // 3. template create --wait revokes CLI admin lease BEFORE entering the GetTemplateBuildProgress poll loop!
+        string pipeWait = $"Sandvisor.CliUac.Wait.{Guid.NewGuid():N}";
+        var waitCommands = new List<string>();
+        bool waitLeaseActive = false;
+        (int waitExit, string waitOut, _) = await InvokeCliWithScriptedPipeAsync(
+            pipeWait,
+            currentUserSid,
+            expectedRequests: 5, // CreateTemplate(denied) -> CreateTemplate(ok) -> RevokeAdminSession -> GetTemplateBuildProgress(completed) -> GetStatus
+            (req, _) =>
+            {
+                waitCommands.Add(req.Command);
+                if (req.Command == IpcCommandNames.CreateTemplate)
+                {
+                    if (!waitLeaseActive)
+                    {
+                        return new IpcResponse(req.RequestId, Success: false, ErrorCode: IpcErrorCodes.ElevationRequired);
+                    }
+
+                    return new IpcResponse(
+                        req.RequestId,
+                        Success: true,
+                        TemplateBuildProgress: new BuildProgressInfo("op-tpl-1", "Starting", 10, IsCompleted: false, TargetId: "tpl-new"));
+                }
+
+                if (req.Command == IpcCommandNames.RevokeAdminSession)
+                {
+                    waitLeaseActive = false;
+                    return new IpcResponse(req.RequestId, Success: true);
+                }
+
+                if (req.Command == IpcCommandNames.GetTemplateBuildProgress)
+                {
+                    // Lease MUST already have been revoked before polling started!
+                    Assert.False(waitLeaseActive);
+                    return new IpcResponse(
+                        req.RequestId,
+                        Success: true,
+                        TemplateBuildProgress: new BuildProgressInfo("op-tpl-1", "Done", 100, IsCompleted: true, TargetId: "tpl-new"));
+                }
+
+                return new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    State: new SandvisorStateDocument(
+                        4,
+                        new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot),
+                        [],
+                        [new SoftwareTemplateRecord("tpl-new", "MyTpl", "", "base-123", @"C:\tpl.vhdx", [], true, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow)],
+                        []));
+            },
+            ["template", "create", "--name", "MyTpl", "--base-image", "base-123", "--wait", "--elevate", "--json"],
+            (o, e) => new CliRuntimeEnvironment(
+                pipeName: pipeWait,
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
+                elevationRequester: (_, _) =>
+                {
+                    waitLeaseActive = true;
+                    return Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Granted));
+                }),
+            ct);
+        Assert.Equal(0, waitExit);
+        Assert.Contains("tpl-new", waitOut, StringComparison.Ordinal);
+        Assert.Equal(
+            [
+                IpcCommandNames.CreateTemplate,
+                IpcCommandNames.CreateTemplate,
+                IpcCommandNames.RevokeAdminSession,
+                IpcCommandNames.GetTemplateBuildProgress,
+                IpcCommandNames.GetStatus,
+            ],
+            waitCommands);
+
+        // 4. UAC cancellation returns exit 5 with ElevationCancelled.
+        string pipeCancel = $"Sandvisor.CliUac.Cancel.{Guid.NewGuid():N}";
+        (int cancelExit, _, string cancelErr) = await InvokeCliWithScriptedPipeAsync(
+            pipeCancel,
+            currentUserSid,
+            expectedRequests: 1,
+            (req, _) => new IpcResponse(req.RequestId, Success: false, ErrorCode: IpcErrorCodes.ElevationRequired),
+            ["activity", "clear", "--yes", "--elevate", "--json"],
+            (o, e) => new CliRuntimeEnvironment(
+                pipeName: pipeCancel,
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
+                elevationRequester: (_, _) => Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Cancelled))),
+            ct);
+        Assert.Equal(CliExitCodes.AccessDenied, cancelExit);
+        Assert.Contains("ElevationCancelled", cancelErr, StringComparison.Ordinal);
+
+        // 5. menu uninstall --all-users checks local process elevation upfront -> exits 5 without spawning PowerShell.
+        (int menuAllUsersExit, _, string menuAllUsersErr) = await InvokeCliAsync(
+            ["menu", "uninstall", "--all-users", "--json"],
+            (o, e) => new CliRuntimeEnvironment(
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null));
+        Assert.Equal(CliExitCodes.AccessDenied, menuAllUsersExit);
+        Assert.Contains("LocalElevationRequired", menuAllUsersErr, StringComparison.Ordinal);
+
+        // 6. Destructive commands reject missing --yes in non-interactive mode with exit 2 BEFORE triggering UAC.
+        (int delNoYesExit, _, string delNoYesErr) = await InvokeCliAsync(
+            ["template", "delete", "tpl-123", "--json"],
+            (o, e) => new CliRuntimeEnvironment(
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null));
+        Assert.Equal(CliExitCodes.UsageError, delNoYesExit);
+        Assert.Contains("ConfirmationRequired", delNoYesErr, StringComparison.Ordinal);
+
+        int aclClearUacCalls = 0;
+        (int aclClearNoYesExit, _, string aclClearNoYesErr) = await InvokeCliAsync(
+            ["network", "acl", "clear", "sbx-other-user", "--elevate", "--json"],
+            (o, e) => new CliRuntimeEnvironment(
+                pipeName: $"Sandvisor.NeverConnect.{Guid.NewGuid():N}",
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
+                elevationRequester: (_, _) =>
+                {
+                    Interlocked.Increment(ref aclClearUacCalls);
+                    return Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Granted));
+                }));
+        Assert.Equal(CliExitCodes.UsageError, aclClearNoYesExit);
+        Assert.Equal(0, aclClearUacCalls);
+        Assert.Contains("ConfirmationRequired", aclClearNoYesErr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DiagnosticsExportFallbackAndSecurityDenialBoundariesAsync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string currentUserSidString = PipeSecurityHelper.GetCurrentUserSid();
+        var currentUserSid = new SecurityIdentifier(currentUserSidString);
+
+        // 1. --offline succeeds without touching the pipe.
+        string offlineZip = Path.Combine(_tempRoot, "diag-explicit-offline.zip");
+        (int offExit, string offOut, string offErr) = await InvokeCliAsync(
+            ["diagnostics", "export", "--offline", "-o", offlineZip, "--json"],
+            (o, e) => new CliRuntimeEnvironment(
+                pipeName: $"Sandvisor.Unreachable.{Guid.NewGuid():N}",
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null));
+        Assert.Equal(0, offExit);
+        Assert.True(string.IsNullOrWhiteSpace(offErr), offErr);
+        Assert.Contains("\"mode\": \"offline\"", offOut, StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(_tempRoot, "diag-explicit-offline-Offline.zip")) || File.Exists(offlineZip));
+
+        // 2. Unreachable pipe + --no-fallback exits 3 (ServiceUnavailable) and does NOT create zip.
+        string noFallbackZip = Path.Combine(_tempRoot, "diag-no-fallback.zip");
+        (int nfExit, _, _) = await InvokeCliAsync(
+            ["diagnostics", "export", "--no-fallback", "-o", noFallbackZip, "--json"],
+            (o, e) => new CliRuntimeEnvironment(
+                pipeName: $"Sandvisor.Unreachable.{Guid.NewGuid():N}",
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null));
+        Assert.Equal(CliExitCodes.ServiceUnavailable, nfExit);
+        Assert.False(File.Exists(noFallbackZip));
+
+        // 3. AccessDenied from service MUST fail immediately with exit 5 (NO offline fallback!).
+        string deniedPipe = $"Sandvisor.CliDiag.Denied.{Guid.NewGuid():N}";
+        string deniedZip = Path.Combine(_tempRoot, "diag-denied.zip");
+        (int deniedExit, _, string deniedErr) = await InvokeCliWithScriptedPipeAsync(
+            deniedPipe,
+            currentUserSid,
+            expectedRequests: 1,
+            (req, _) => new IpcResponse(req.RequestId, Success: false, ErrorMessage: "Unsafe path", ErrorCode: IpcErrorCodes.AccessDenied),
+            ["diagnostics", "export", "-o", deniedZip, "--json"],
+            (o, e) => new CliRuntimeEnvironment(
+                pipeName: deniedPipe,
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null),
+            ct);
+        Assert.Equal(CliExitCodes.AccessDenied, deniedExit);
+        Assert.Contains(IpcErrorCodes.AccessDenied, deniedErr, StringComparison.Ordinal);
+        Assert.False(File.Exists(deniedZip));
+
+        // 4. Both positional path and -o/--output rejected with exit 2.
+        (int dupExit, _, _) = await InvokeCliAsync(
+            ["diagnostics", "export", deniedZip, "-o", offlineZip],
+            (o, e) => new CliRuntimeEnvironment(
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null));
+        Assert.Equal(CliExitCodes.UsageError, dupExit);
+    }
+
+    [Fact]
+    public async Task UpdateStatusAndCheckWithLocalLoopbackFeedAsync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string cacheDir = Path.Combine(_tempRoot, "updater-cache");
+        Directory.CreateDirectory(cacheDir);
+
+        // Seed updater-state.json with a fake staged path outside C:\ProgramData\SandvisorUpdates -> StagedReady must be false!
+        string fakeOutsideStaged = Path.Combine(_tempRoot, "outside-installer.exe");
+        await File.WriteAllBytesAsync(fakeOutsideStaged, [0x4D, 0x5A], ct);
+        var state = new UpdaterLocalState(
+            Channel: UpdateChannel.Stable,
+            AutoCheckEnabled: true,
+            AutoDownloadEnabled: false,
+            LastCheckedUtc: DateTimeOffset.UtcNow,
+            StagedVersion: "9.9.9",
+            StagedInstallerPath: fakeOutsideStaged);
+        await File.WriteAllTextAsync(
+            Path.Combine(cacheDir, "updater-state.json"),
+            JsonSerializer.Serialize(state, SandvisorUpdateJsonContext.Default.UpdaterLocalState),
+            ct);
+
+        (int stExit, string stOut, _) = await InvokeCliAsync(
+            ["update", "status", "--json"],
+            (o, e) => new CliRuntimeEnvironment(
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
+                updaterLocalCacheDirectory: cacheDir,
+                isSignedBuildOverride: false));
+        Assert.Equal(0, stExit);
+        using (JsonDocument stDoc = JsonDocument.Parse(stOut))
+        {
+            Assert.False(stDoc.RootElement.GetProperty("data").GetProperty("stagedReady").GetBoolean());
+            Assert.Equal("Stable", stDoc.RootElement.GetProperty("data").GetProperty("channel").GetString());
+        }
+
+        // Start a real local loopback HTTP server hosting a valid stable.json manifest for v99.0.0.
+        int port = GetFreeLoopbackPort();
+        string feedBase = string.Create(CultureInfo.InvariantCulture, $"http://127.0.0.1:{port}/updates/");
+        var manifest = new UpdateManifest(
+            SchemaVersion: 1,
+            Channel: "stable",
+            Version: "99.0.0",
+            PublishedAtUtc: DateTimeOffset.UtcNow,
+            MinWindowsBuild: 22000,
+            MinimumSupportedBaseImageFormatVersion: 2,
+            MinimumSupportedTemplateEnvironmentVersion: 2,
+            Asset: new UpdateAssetInfo(
+                FileName: "Sandvisor-Setup-99.0.0-win-x64.exe",
+                SizeBytes: 1024 * 1024,
+                Sha256: new string('a', 64)));
+        byte[] manifestBytes = JsonSerializer.SerializeToUtf8Bytes(manifest, SandvisorUpdateJsonContext.Default.UpdateManifest);
+
+        using var listener = new HttpListener();
+        listener.Prefixes.Add(feedBase);
+        listener.Start();
+
+        bool sawIfNoneMatchHeader = false;
+        using var httpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        httpCts.CancelAfter(TimeSpan.FromSeconds(15));
+        Task serverTask = Task.Run(async () =>
+        {
+            HttpListenerContext ctx = await listener.GetContextAsync().WaitAsync(httpCts.Token);
+            sawIfNoneMatchHeader = !string.IsNullOrEmpty(ctx.Request.Headers["If-None-Match"]);
+            ctx.Response.StatusCode = 200;
+            ctx.Response.ContentType = "application/json";
+            ctx.Response.ContentLength64 = manifestBytes.Length;
+            await ctx.Response.OutputStream.WriteAsync(manifestBytes, httpCts.Token);
+            ctx.Response.Close();
+        }, httpCts.Token);
+
+        int checkExit;
+        string checkOut;
+        string checkErr;
+        try
+        {
+            (checkExit, checkOut, checkErr) = await InvokeCliAsync(
+                ["update", "check", "--channel", "stable", "--json"],
+                (o, e) => new CliRuntimeEnvironment(
+                    stdout: o,
+                    stderr: e,
+                    isInteractiveOverride: false,
+                    isElevatedOverride: false,
+                    sessionIdOverride: 1,
+                    updaterLocalCacheDirectory: cacheDir,
+                    isSignedBuildOverride: false,
+                    getEnvironmentVariable: name => name switch
+                    {
+                        UpdateCoordinator.DevAllowUnsignedEnvVar => "1",
+                        UpdateCoordinator.DevFeedBaseUrlEnvVar => feedBase,
+                        _ => null,
+                    }));
+        }
+        finally
+        {
+            if (!serverTask.IsCompleted)
+            {
+                httpCts.CancelAfter(TimeSpan.FromSeconds(5));
+            }
+        }
+
+        await serverTask;
+
+        Assert.Equal(0, checkExit);
+        Assert.True(string.IsNullOrWhiteSpace(checkErr), checkErr);
+        Assert.False(sawIfNoneMatchHeader, "CLI update check must pass previousETag=null so 304 NotModified never drops manifest data.");
+        using (JsonDocument chkDoc = JsonDocument.Parse(checkOut))
+        {
+            JsonElement data = chkDoc.RootElement.GetProperty("data");
+            Assert.Equal("available", data.GetProperty("status").GetString());
+            Assert.Equal("99.0.0", data.GetProperty("latestVersion").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task AiSkillsInstallStatusDriftUninstallAndReparseSecurityAsync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string userProfile = Path.Combine(_tempRoot, "skill-profile");
+        string projectDir = Path.Combine(_tempRoot, "skill-project");
+        string customExportDir = Path.Combine(_tempRoot, "skill-export");
+        string outsideSecretDir = Path.Combine(_tempRoot, "outside-secret");
+        Directory.CreateDirectory(userProfile);
+        Directory.CreateDirectory(projectDir);
+        Directory.CreateDirectory(outsideSecretDir);
+        string outsideFile = Path.Combine(outsideSecretDir, "keep-me.txt");
+        await File.WriteAllTextAsync(outsideFile, "DO_NOT_TOUCH", ct);
+
+        CliRuntimeEnvironment MakeEnv(StringWriter stdout, StringWriter stderr, string? cwd = null) => new(
+            stdout: stdout,
+            stderr: stderr,
+            isInteractiveOverride: false,
+            isElevatedOverride: false,
+            sessionIdOverride: 1,
+            userProfileDirectory: userProfile,
+            currentDirectory: cwd ?? projectDir,
+            getEnvironmentVariable: static _ => null);
+
+        // 1. skill list & skill show (raw Markdown + stamped version + valid agentskills.io frontmatter)
+        (int listExit, string listOut, _) = await InvokeCliAsync(["skill", "list", "--json"], (o, e) => MakeEnv(o, e));
+        Assert.Equal(0, listExit);
+        Assert.Contains("\"name\": \"sandvisor\"", listOut, StringComparison.Ordinal);
+
+        (int showExit, string showOut, string showErr) = await InvokeCliAsync(["skill", "show"], (o, e) => MakeEnv(o, e));
+        Assert.Equal(0, showExit);
+        Assert.True(string.IsNullOrWhiteSpace(showErr), showErr);
+        Assert.StartsWith("---\nname: sandvisor\n", showOut, StringComparison.Ordinal);
+        Assert.DoesNotContain("{{CLI_VERSION}}", showOut, StringComparison.Ordinal);
+
+        (int refExit, string refOut, _) = await InvokeCliAsync(["skill", "show", "--ref", "commands"], (o, e) => MakeEnv(o, e));
+        Assert.Equal(0, refExit);
+        Assert.Contains("sandvisor-cli", refOut, StringComparison.Ordinal);
+
+        (int bundleExit, string bundleOut, _) = await InvokeCliAsync(["skill", "show", "--bundle"], (o, e) => MakeEnv(o, e));
+        Assert.Equal(0, bundleExit);
+        Assert.Contains("references/commands.md", bundleOut, StringComparison.Ordinal);
+        Assert.Contains("references/telemetry-and-forensics.md", bundleOut, StringComparison.Ordinal);
+        Assert.Contains("references/security-and-isolation.md", bundleOut, StringComparison.Ordinal);
+
+        // 2. Global install into Antigravity & Claude Code.
+        (int instExit, string instOut, string instErr) = await InvokeCliAsync(
+            ["skill", "install", "--agent", "antigravity", "--agent", "claude", "--scope", "global", "--json"],
+            (o, e) => MakeEnv(o, e));
+        Assert.Equal(0, instExit);
+        Assert.True(string.IsNullOrWhiteSpace(instErr), instErr);
+
+        string agySkillDir = Path.Combine(userProfile, ".gemini", "config", "skills", "sandvisor");
+        string claudeSkillDir = Path.Combine(userProfile, ".claude", "skills", "sandvisor");
+        Assert.True(File.Exists(Path.Combine(agySkillDir, "SKILL.md")));
+        Assert.True(File.Exists(Path.Combine(agySkillDir, ".sandvisor-skill.json")));
+        Assert.True(File.Exists(Path.Combine(claudeSkillDir, "SKILL.md")));
+
+        // 3. Canonical deduplication in project scope: universal + antigravity + codex -> ONE single write!
+        (int projExit, string projOut, _) = await InvokeCliAsync(
+            ["skill", "install", "--agent", "universal", "--agent", "antigravity", "--agent", "codex", "--scope", "project", "--json"],
+            (o, e) => MakeEnv(o, e));
+        Assert.Equal(0, projExit);
+        using (JsonDocument projDoc = JsonDocument.Parse(projOut))
+        {
+            Assert.Equal(1, projDoc.RootElement.GetProperty("data").GetProperty("count").GetInt32());
+        }
+
+        // 4. --dir does not double-nest when ending in 'sandvisor', and skill export omits .sandvisor-skill.json.
+        string explicitSkillDir = Path.Combine(customExportDir, "sandvisor");
+        (int expExit, _, _) = await InvokeCliAsync(["skill", "export", "--dir", explicitSkillDir, "--json"], (o, e) => MakeEnv(o, e));
+        Assert.Equal(0, expExit);
+        Assert.True(File.Exists(Path.Combine(explicitSkillDir, "SKILL.md")));
+        Assert.False(File.Exists(Path.Combine(explicitSkillDir, ".sandvisor-skill.json")));
+        Assert.False(Directory.Exists(Path.Combine(explicitSkillDir, "sandvisor")));
+
+        // 5. Project-scope CWD safety guards reject C:\Windows, C:\, and userProfile root!
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["skill", "install", "--scope", "project"], (o, e) => MakeEnv(o, e, @"C:\Windows"))).ExitCode);
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["skill", "install", "--scope", "project"], (o, e) => MakeEnv(o, e, @"C:\"))).ExitCode);
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["skill", "install", "--scope", "project"], (o, e) => MakeEnv(o, e, userProfile))).ExitCode);
+
+        // 6. LF/CRLF hash normalization: converting SKILL.md to CRLF still reports 'installed'!
+        string agySkillMdPath = Path.Combine(agySkillDir, "SKILL.md");
+        string lfContent = await File.ReadAllTextAsync(agySkillMdPath, Encoding.UTF8, ct);
+        await File.WriteAllTextAsync(agySkillMdPath, lfContent.Replace("\n", "\r\n", StringComparison.Ordinal), Encoding.UTF8, ct);
+
+        (int crlfStatusExit, string crlfStatusOut, _) = await InvokeCliAsync(
+            ["skill", "status", "--scope", "global", "--json"],
+            (o, e) => MakeEnv(o, e));
+        Assert.Equal(0, crlfStatusExit);
+        Assert.Contains("\"harnessId\": \"antigravity\"", crlfStatusOut, StringComparison.Ordinal);
+        using (JsonDocument stDoc = JsonDocument.Parse(crlfStatusOut))
+        {
+            JsonElement agyTarget = stDoc.RootElement.GetProperty("data").GetProperty("targets")
+                .EnumerateArray()
+                .Single(e => e.GetProperty("harnessId").GetString() == "antigravity");
+            Assert.Equal("installed", agyTarget.GetProperty("status").GetString());
+        }
+
+        // 7. Modifying SKILL.md reports 'modified' and refuses overwrite without --force.
+        await File.AppendAllTextAsync(agySkillMdPath, "\n# user customization\n", Encoding.UTF8, ct);
+        (int modConflictExit, _, _) = await InvokeCliAsync(
+            ["skill", "install", "--agent", "antigravity", "--scope", "global"],
+            (o, e) => MakeEnv(o, e));
+        Assert.Equal(CliExitCodes.PreconditionFailed, modConflictExit);
+
+        // --force overwrites cleanly.
+        Assert.Equal(0, (await InvokeCliAsync(["skill", "install", "--agent", "antigravity", "--scope", "global", "--force"], (o, e) => MakeEnv(o, e))).ExitCode);
+
+        // 8. Non-destructive uninstall preserves user's extra note file inside skill directory.
+        string userNote = Path.Combine(claudeSkillDir, "my-custom-note.md");
+        await File.WriteAllTextAsync(userNote, "keep my note", Encoding.UTF8, ct);
+        (int uninstExit, _, _) = await InvokeCliAsync(
+            ["skill", "uninstall", "--agent", "claude", "--scope", "global", "--json"],
+            (o, e) => MakeEnv(o, e));
+        Assert.Equal(0, uninstExit);
+        Assert.False(File.Exists(Path.Combine(claudeSkillDir, "SKILL.md")));
+        Assert.True(File.Exists(userNote), "Non-destructive skill uninstall must never delete unrelated user files.");
+
+        // 9. Malicious .sandvisor-skill.json containing path traversal is rejected and never deletes outside files!
+        string poisonDir = Path.Combine(_tempRoot, "poison-skill", "sandvisor");
+        Directory.CreateDirectory(poisonDir);
+        string poisonManifest = """
+            {
+              "schemaVersion": 1,
+              "skillName": "sandvisor",
+              "cliVersion": "1.0.0",
+              "installedAtUtc": "2026-01-01T00:00:00Z",
+              "files": {
+                "../../outside-secret/keep-me.txt": "deadbeef"
+              }
+            }
+            """;
+        await File.WriteAllTextAsync(Path.Combine(poisonDir, ".sandvisor-skill.json"), poisonManifest, Encoding.UTF8, ct);
+
+        (int poisonExit, _, _) = await InvokeCliAsync(
+            ["skill", "uninstall", "--dir", Path.Combine(_tempRoot, "poison-skill")],
+            (o, e) => MakeEnv(o, e));
+        Assert.Equal(CliExitCodes.PreconditionFailed, poisonExit);
+        Assert.True(File.Exists(outsideFile), "Malicious manifest must NEVER delete files outside the skill directory.");
+
+        // 10. Real NTFS junction inside target path is refused (exit 6, SensitivePathBlocked) and target outside junction is untouched!
+        string junctionParent = Path.Combine(_tempRoot, "junction-parent");
+        Directory.CreateDirectory(junctionParent);
+        string junctionSkillDir = Path.Combine(junctionParent, "sandvisor");
+        CreateNtfsJunction(junctionSkillDir, outsideSecretDir);
+        _junctionsToCleanup.Add(junctionSkillDir);
+
+        (int juncExit, _, string juncErr) = await InvokeCliAsync(
+            ["skill", "install", "--dir", junctionParent, "--force", "--json"],
+            (o, e) => MakeEnv(o, e));
+        Assert.Equal(CliExitCodes.PreconditionFailed, juncExit);
+        Assert.Contains(IpcErrorCodes.SensitivePathBlocked, juncErr, StringComparison.Ordinal);
+        Assert.False(File.Exists(Path.Combine(outsideSecretDir, "SKILL.md")));
+        Assert.True(File.Exists(outsideFile));
+
+        // 11. Intermediate NTFS junction (references/ -> external dir) is detected by InspectTargetStatus (never reports 'installed') and refused on install!
+        string subJuncParent = Path.Combine(_tempRoot, "sub-junc-parent");
+        Assert.Equal(0, (await InvokeCliAsync(["skill", "install", "--dir", subJuncParent], (o, e) => MakeEnv(o, e))).ExitCode);
+        string subJuncRefs = Path.Combine(subJuncParent, "sandvisor", "references");
+        Directory.Delete(subJuncRefs, recursive: true);
+        CreateNtfsJunction(subJuncRefs, outsideSecretDir);
+        _junctionsToCleanup.Add(subJuncRefs);
+
+        (int subJuncExit, _, string subJuncErr) = await InvokeCliAsync(
+            ["skill", "install", "--dir", subJuncParent, "--force", "--json"],
+            (o, e) => MakeEnv(o, e));
+        Assert.Equal(CliExitCodes.PreconditionFailed, subJuncExit);
+        Assert.Contains(IpcErrorCodes.SensitivePathBlocked, subJuncErr, StringComparison.Ordinal);
+
+        // 12. Foreign skillName manifest is rejected by uninstall without --force, and backslash/trailing-dot keys never cause self-deletion!
+        string foreignParent = Path.Combine(_tempRoot, "foreign-skill-parent");
+        string foreignSkillDir = Path.Combine(foreignParent, "sandvisor");
+        Directory.CreateDirectory(foreignSkillDir);
+        string foreignOwnedFile = Path.Combine(foreignSkillDir, "foreign-notes.md");
+        await File.WriteAllTextAsync(foreignOwnedFile, "keep foreign skill file", Encoding.UTF8, ct);
+        string foreignManifest = """
+            {
+              "schemaVersion": 1,
+              "skillName": "other-tool",
+              "cliVersion": "1.0.0",
+              "installedAtUtc": "2026-01-01T00:00:00Z",
+              "files": {
+                "foreign-notes.md": "deadbeef"
+              }
+            }
+            """;
+        await File.WriteAllTextAsync(Path.Combine(foreignSkillDir, ".sandvisor-skill.json"), foreignManifest, Encoding.UTF8, ct);
+
+        Assert.Equal(CliExitCodes.PreconditionFailed, (await InvokeCliAsync(["skill", "uninstall", "--dir", foreignParent], (o, e) => MakeEnv(o, e))).ExitCode);
+        Assert.True(File.Exists(foreignOwnedFile), "Uninstall must reject manifests owned by a different skillName.");
+
+        // Trailing-dot / backslash keys in a crafted manifest are rejected as unmanaged; --force reinstall keeps SKILL.md intact.
+        string dotParent = Path.Combine(_tempRoot, "dot-manifest-parent");
+        string dotSkillDir = Path.Combine(dotParent, "sandvisor");
+        Directory.CreateDirectory(dotSkillDir);
+        string dotManifest = """
+            {
+              "schemaVersion": 1,
+              "skillName": "sandvisor",
+              "cliVersion": "0.1.0",
+              "installedAtUtc": "2026-01-01T00:00:00Z",
+              "files": {
+                "SKILL.md.": "deadbeef",
+                "references\\commands.md": "deadbeef"
+              }
+            }
+            """;
+        await File.WriteAllTextAsync(Path.Combine(dotSkillDir, ".sandvisor-skill.json"), dotManifest, Encoding.UTF8, ct);
+
+        Assert.Equal(0, (await InvokeCliAsync(["skill", "install", "--dir", dotParent, "--force"], (o, e) => MakeEnv(o, e))).ExitCode);
+        Assert.True(File.Exists(Path.Combine(dotSkillDir, "SKILL.md")), "Newly installed SKILL.md must never be self-deleted by stale manifest cleanup.");
+        Assert.True(File.Exists(Path.Combine(dotSkillDir, "references", "commands.md")), "Newly installed references/commands.md must remain intact.");
+    }
+
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> InvokeCliAsync(
+        string[] args,
+        Func<StringWriter, StringWriter, CliRuntimeEnvironment> envFactory)
+    {
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        CliRuntimeEnvironment env = envFactory(stdout, stderr);
+        int exitCode = await CliProgram.RunAsync(args, env, TestContext.Current.CancellationToken);
+        return (exitCode, stdout.ToString(), stderr.ToString());
+    }
+
+    private static void SeedTelemetryDatabase(string dataRoot, string sandboxId, string sandboxName)
+    {
+        string dbPath = SandboxTelemetryDatabase.GetDatabasePath(dataRoot, sandboxId);
+        Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
+        DateTimeOffset t0 = DateTimeOffset.UtcNow.AddMinutes(-2);
+
+        var batch = new GuestTelemetryBatch(
+            LastSequence: 10,
+            Processes:
+            [
+                new TelemetryProcessRecord(
+                    ProcessId: 1000,
+                    ParentProcessId: 4,
+                    ImageName: "launcher.exe",
+                    ImagePath: @"C:\Tools\launcher.exe",
+                    CommandLine: "launcher.exe",
+                    StartedAtUtc: t0,
+                    IsAlive: true,
+                    ProcessStartKey: 10001),
+                new TelemetryProcessRecord(
+                    ProcessId: 1200,
+                    ParentProcessId: 1000,
+                    ImageName: "sample.exe",
+                    ImagePath: @"C:\Tools\sample.exe",
+                    CommandLine: @"C:\Tools\sample.exe --test",
+                    StartedAtUtc: t0.AddSeconds(2),
+                    IsAlive: true,
+                    ProcessStartKey: 10002,
+                    ParentProcessStartKey: 10001),
+            ],
+            Files:
+            [
+                new TelemetryFileEvent(
+                    Sequence: 5,
+                    TimestampUtc: t0.AddSeconds(3),
+                    Action: "Created",
+                    Path: @"C:\Users\admin\Desktop\dropped.bin",
+                    ProcessName: "sample.exe",
+                    ProcessId: 1200,
+                    SizeBytes: 4096,
+                    CanExtract: true),
+            ],
+            Registry:
+            [
+                new TelemetryRegistryEvent(
+                    Sequence: 6,
+                    TimestampUtc: t0.AddSeconds(4),
+                    Action: "SetValue",
+                    KeyPath: @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    ValueName: "Demo",
+                    ValueData: @"C:\Tools\sample.exe",
+                    ProcessName: "sample.exe",
+                    ProcessId: 1200,
+                    IsPersistence: true),
+            ],
+            Network:
+            [
+                new TelemetryNetworkEvent(
+                    Sequence: 7,
+                    TimestampUtc: t0.AddSeconds(5),
+                    Protocol: "TCP",
+                    RemoteEndpoint: "93.184.216.34",
+                    DomainName: "example.com",
+                    RemotePort: 443,
+                    ProcessName: "sample.exe",
+                    ProcessId: 1200,
+                    IsBlocked: false),
+            ],
+            ProcessIconsBase64: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                [@"C:\Tools\sample.exe"] = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+            });
+
+        using var db = new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath);
+        db.MergeGuestBatch(sandboxName, batch);
+    }
+
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> InvokeCliWithScriptedPipeAsync(
+        string pipeName,
+        SecurityIdentifier allowedUserSid,
+        int expectedRequests,
+        Func<IpcRequest, int, IpcResponse> handler,
+        string[] args,
+        Func<StringWriter, StringWriter, CliRuntimeEnvironment> envFactory,
+        CancellationToken cancellationToken)
+    {
+        using var serverCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        serverCts.CancelAfter(TimeSpan.FromSeconds(15));
+
+        int receivedRequests = 0;
+        Task serverTask = RunScriptedPipeServerAsync(
+            pipeName,
+            allowedUserSid,
+            expectedRequests,
+            (req, index) =>
+            {
+                Interlocked.Increment(ref receivedRequests);
+                return handler(req, index);
+            },
+            serverCts.Token);
+
+        (int ExitCode, string Stdout, string Stderr) result;
+        try
+        {
+            result = await InvokeCliAsync(args, envFactory);
+        }
+        catch
+        {
+            await serverCts.CancelAsync();
+            try
+            {
+                await serverTask;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            throw;
+        }
+
+        if (!serverTask.IsCompleted)
+        {
+            serverCts.CancelAfter(TimeSpan.FromSeconds(5));
+        }
+
+        try
+        {
+            await serverTask;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Scripted pipe server '{pipeName}' timed out after receiving {Volatile.Read(ref receivedRequests)}/{expectedRequests} request(s) (CLI exit={result.ExitCode}, stderr='{result.Stderr.Trim()}')."));
+        }
+
+        return result;
+    }
+
+    private static async Task RunScriptedPipeServerAsync(
+        string pipeName,
+        SecurityIdentifier allowedUserSid,
+        int expectedRequests,
+        Func<IpcRequest, int, IpcResponse> handler,
+        CancellationToken cancellationToken)
+    {
+        for (int i = 0; i < expectedRequests; i++)
+        {
+            var pipeSecurity = new PipeSecurity();
+            pipeSecurity.AddAccessRule(new PipeAccessRule(
+                allowedUserSid,
+                PipeAccessRights.ReadWrite,
+                AccessControlType.Allow));
+
+            await using NamedPipeServerStream server = NamedPipeServerStreamAcl.Create(
+                pipeName,
+                PipeDirection.InOut,
+                NamedPipeServerStream.MaxAllowedServerInstances,
+                PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous,
+                inBufferSize: 4096,
+                outBufferSize: 4096,
+                pipeSecurity);
+
+            await server.WaitForConnectionAsync(cancellationToken);
+            IpcRequest? request = await IpcFraming.ReceiveAsync(
+                server,
+                SandvisorIpcJsonContext.Default.IpcRequest,
+                cancellationToken);
+            Assert.NotNull(request);
+
+            IpcResponse response = handler(request, i);
+            await IpcFraming.SendAsync(server, response, SandvisorIpcJsonContext.Default.IpcResponse, cancellationToken);
+            await server.FlushAsync(cancellationToken);
+            server.WaitForPipeDrain();
+        }
+    }
+
+    private static int GetFreeLoopbackPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    private static void CreateNtfsJunction(string junctionPath, string targetDirectory)
+    {
+        using Process? process = Process.Start(new ProcessStartInfo
+        {
+            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            Arguments = $"/c mklink /J \"{junctionPath}\" \"{targetDirectory}\"",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        });
+        Assert.NotNull(process);
+        process.WaitForExit(10_000);
+        Assert.Equal(0, process.ExitCode);
+    }
+
+    private static void TryDeleteJunction(string junctionPath)
+    {
+        try
+        {
+            if (Directory.Exists(junctionPath))
+            {
+                Directory.Delete(junctionPath, recursive: false);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static async Task<RealCliServiceFixture> CreateRealServiceFixtureAsync(
+        string dataRoot,
+        string pipeName,
+        CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(dataRoot);
+        var configStore = new SandvisorConfigStore(dataRoot);
+        var vhdxManager = new VhdxManager();
+        var baseImageBuilder = new BaseImageBuilder(vhdxManager);
+        var hcsComputeManager = new HcsComputeManager();
+        var hcnNetworkManager = new HcnNetworkManager();
+        var warmStandbyPool = new WarmStandbyPool(configStore, hcsComputeManager, hcnNetworkManager, vhdxManager);
+
+        var orchestrator = new SandboxOrchestrator(
+            configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            vhdxManager,
+            baseImageBuilder,
+            warmStandbyPool,
+            templateProvisioningHook: null,
+            logger: NullLogger<SandboxOrchestrator>.Instance,
+            ownsDependencies: true,
+            hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady());
+
+        await orchestrator.InitializeAsync(cancellationToken);
+
+        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var ipcServer = new NamedPipeIpcServer(orchestrator, pipeName, allowedUserSid: currentUserSid);
+        ipcServer.Start();
+
+        return new RealCliServiceFixture(configStore, vhdxManager, orchestrator, ipcServer);
+    }
+
+    private sealed class RealCliServiceFixture(
+        SandvisorConfigStore configStore,
+        VhdxManager vhdxManager,
+        SandboxOrchestrator orchestrator,
+        NamedPipeIpcServer ipcServer) : IAsyncDisposable
+    {
+        public SandvisorConfigStore ConfigStore => configStore;
+
+        public SandboxOrchestrator Orchestrator => orchestrator;
+
+        public async Task<BaseImageRecord> SeedBaseImageAsync(
+            string id,
+            string name,
+            string protectedPasswordBase64,
+            CancellationToken cancellationToken)
+        {
+            Directory.CreateDirectory(configStore.BaseImagesDirectory);
+            string vhdxPath = Path.Combine(configStore.BaseImagesDirectory, $"{id}.vhdx");
+            vhdxManager.CreateDynamicBaseVhdx(vhdxPath, TestVhdxVirtualSizeBytes, TestVhdxBlockSizeBytes);
+            File.SetAttributes(vhdxPath, FileAttributes.ReadOnly);
+
+            var record = new BaseImageRecord(
+                Id: id,
+                Name: name,
+                EditionName: "Windows 11 Pro",
+                VhdxPath: vhdxPath,
+                VirtualSizeBytes: (long)TestVhdxVirtualSizeBytes,
+                FileSizeBytes: new FileInfo(vhdxPath).Length,
+                GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                ProtectedPasswordBase64: protectedPasswordBase64,
+                CreatedAtUtc: DateTimeOffset.UtcNow,
+                GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
+
+            await configStore.UpsertBaseImageAsync(record, cancellationToken);
+            return record;
+        }
+
+        public async Task<SoftwareTemplateRecord> SeedSealedTemplateAsync(
+            string id,
+            string name,
+            string baseImageId,
+            string protectedPasswordBase64,
+            CancellationToken cancellationToken)
+        {
+            SandvisorStateDocument state = await configStore.GetStateAsync(cancellationToken);
+            BaseImageRecord parent = state.BaseImages.Single(b => b.Id == baseImageId);
+
+            Directory.CreateDirectory(configStore.TemplatesDirectory);
+            string vhdxPath = Path.Combine(configStore.TemplatesDirectory, $"{id}.vhdx");
+            vhdxManager.CreateDifferencingVhdx(vhdxPath, parent.VhdxPath);
+            File.SetAttributes(vhdxPath, FileAttributes.ReadOnly);
+
+            var record = new SoftwareTemplateRecord(
+                Id: id,
+                Name: name,
+                Description: "Test template",
+                BaseImageId: baseImageId,
+                VhdxPath: vhdxPath,
+                InstalledSoftware: [],
+                IsSealedReadOnly: true,
+                CreatedAtUtc: DateTimeOffset.UtcNow,
+                UpdatedAtUtc: DateTimeOffset.UtcNow,
+                TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion,
+                GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                ProtectedPasswordBase64: protectedPasswordBase64);
+
+            await configStore.UpsertTemplateAsync(record, cancellationToken);
+            return record;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await ipcServer.DisposeAsync();
+            await orchestrator.DisposeAsync();
+        }
+    }
+}

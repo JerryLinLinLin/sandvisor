@@ -134,6 +134,22 @@
 2. Run the installer (`Sandvisor-Setup-<version>-win-x64.exe`).
 3. Launch Sandvisor and follow the built-in onboarding guide to enable Windows Virtual Machine Platform (if needed), import a Windows 11 ISO, and start using sandboxes.
 
+## CLI & AI Agent Skills
+
+`sandvisor-cli` provides scriptable, Native AOT control over sandboxes, snapshots, networking, behavior telemetry, templates, base images, settings, and diagnostics with structured `--json` output, deterministic exit codes, and Windows UAC privilege alignment:
+
+```powershell
+# Inspect service health and running sandboxes
+sandvisor-cli status --json
+
+# Run an untrusted file in an isolated ephemeral sandbox with monitoring
+sandvisor-cli run --mode ephemeral --network internet-only --monitoring C:\Downloads\sample.exe
+
+# Query behavior telemetry or install the built-in AI agent skill into Claude Code, Antigravity, Gemini CLI, Codex, Copilot, etc.
+sandvisor-cli skill show
+sandvisor-cli skill install --detected
+```
+
 ## Documentation
 
 - [Architecture Specification](docs/architecture.md): System design, virtualization isolation, storage layering, display streaming, and behavior monitoring internals.

@@ -1185,6 +1185,75 @@ public sealed partial class WfpIsolationManager : IDisposable
         return ranges;
     }
 
+    public static bool TryValidateWhitelistRule(
+        string? remoteAddressPrefix,
+        string? protocol,
+        string? remotePorts,
+        out string? errorMessage)
+    {
+        errorMessage = null;
+        if (string.IsNullOrWhiteSpace(remoteAddressPrefix))
+        {
+            errorMessage = "Whitelist remote address prefix is required (IPv4 address or CIDR, e.g., 192.168.1.10 or 10.0.0.0/24).";
+            return false;
+        }
+
+        string[] addressTokens = remoteAddressPrefix.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (addressTokens.Length == 0)
+        {
+            errorMessage = "Whitelist remote address prefix is required (IPv4 address or CIDR).";
+            return false;
+        }
+
+        for (int i = 0; i < addressTokens.Length; i++)
+        {
+            if (!TryParseIpv4Cidr(addressTokens[i], out _))
+            {
+                errorMessage = $"Invalid IPv4 address or CIDR '{addressTokens[i]}'. Only IPv4 addresses/CIDRs are supported in NAT allowlist rules.";
+                return false;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(protocol))
+        {
+            string normalizedProto = protocol.Trim().ToUpperInvariant();
+            if (normalizedProto is not ("ANY" or "ALL" or "*" or "BOTH"))
+            {
+                string[] protoTokens = normalizedProto.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (protoTokens.Length == 0)
+                {
+                    errorMessage = $"Invalid protocol '{protocol}'. Valid values: tcp, udp, both, icmp, any.";
+                    return false;
+                }
+
+                for (int i = 0; i < protoTokens.Length; i++)
+                {
+                    string token = protoTokens[i];
+                    if (token is not ("TCP" or "UDP" or "ICMP" or "ICMPV4"))
+                    {
+                        errorMessage = $"Invalid protocol '{token}'. Valid values: tcp, udp, both, icmp, any.";
+                        return false;
+                    }
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(remotePorts))
+        {
+            try
+            {
+                _ = ParsePortRanges(remotePorts);
+            }
+            catch (ArgumentException ex)
+            {
+                errorMessage = ex.Message;
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     internal static bool TryParseIpv4Cidr(string rawValue, out Ipv4Cidr cidr)
     {
         cidr = default;

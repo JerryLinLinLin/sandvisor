@@ -1,0 +1,155 @@
+using System.Diagnostics;
+using Sandvisor.Core.Diagnostics;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Shell;
+
+namespace Sandvisor.Cli.Infrastructure;
+
+internal enum ElevationRequestStatus
+{
+    Granted = 0,
+    Cancelled = 1,
+    Failed = 2,
+}
+
+internal readonly record struct ElevationRequestResult(
+    ElevationRequestStatus Status,
+    string? ErrorMessage = null);
+
+internal delegate Task<ElevationRequestResult> CliElevationRequester(
+    string pipeName,
+    CancellationToken cancellationToken);
+
+internal delegate Task<(bool Success, string? ErrorMessage)> CliDesktopActivator(
+    string[] arguments,
+    CancellationToken cancellationToken);
+
+internal sealed class CliRuntimeEnvironment
+{
+    public CliRuntimeEnvironment(
+        string pipeName = SandvisorConstants.PipeName,
+        TextWriter? stdout = null,
+        TextWriter? stderr = null,
+        TextReader? stdin = null,
+        bool? isInteractiveOverride = null,
+        bool? isElevatedOverride = null,
+        int? sessionIdOverride = null,
+        string? userProfileDirectory = null,
+        string? currentDirectory = null,
+        Func<string, string?>? getEnvironmentVariable = null,
+        CliElevationRequester? elevationRequester = null,
+        CliDesktopActivator? desktopActivator = null,
+        Action<string>? writeShellUiLanguage = null,
+        string? updaterLocalCacheDirectory = null,
+        bool? isSignedBuildOverride = null)
+    {
+        bool hasInjectedWriters = stdout is not null || stderr is not null || stdin is not null;
+
+        PipeName = string.IsNullOrWhiteSpace(pipeName) ? SandvisorConstants.PipeName : pipeName.Trim();
+        Stdout = stdout ?? Console.Out;
+        Stderr = stderr ?? Console.Error;
+        Stdin = stdin ?? Console.In;
+        GetEnvironmentVariable = getEnvironmentVariable ?? Environment.GetEnvironmentVariable;
+        UserProfileDirectory = string.IsNullOrWhiteSpace(userProfileDirectory)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            : Path.GetFullPath(userProfileDirectory);
+        CurrentDirectory = string.IsNullOrWhiteSpace(currentDirectory)
+            ? Environment.CurrentDirectory
+            : Path.GetFullPath(currentDirectory);
+        IsInteractiveTerminal = isInteractiveOverride ?? (!hasInjectedWriters && DetectInteractiveTerminal());
+        IsElevatedAdmin = isElevatedOverride ?? PipeSecurityHelper.IsCurrentProcessElevatedAdmin();
+        SessionId = sessionIdOverride ?? DetectCurrentSessionId();
+        ElevationRequester = elevationRequester;
+        DesktopActivator = desktopActivator;
+        WriteShellUiLanguage = writeShellUiLanguage ?? (static lang => ShellLanguageRegistryHelper.WriteConfiguredLanguage(lang));
+        UpdaterLocalCacheDirectory = updaterLocalCacheDirectory;
+        IsSignedBuildOverride = isSignedBuildOverride;
+    }
+
+    public string PipeName { get; }
+
+    public TextWriter Stdout { get; }
+
+    public TextWriter Stderr { get; }
+
+    public TextReader Stdin { get; }
+
+    public bool IsInteractiveTerminal { get; }
+
+    public bool IsElevatedAdmin { get; }
+
+    public int SessionId { get; }
+
+    public string UserProfileDirectory { get; }
+
+    public string CurrentDirectory { get; }
+
+    public Func<string, string?> GetEnvironmentVariable { get; }
+
+    public CliElevationRequester? ElevationRequester { get; }
+
+    public CliDesktopActivator? DesktopActivator { get; }
+
+    public Action<string> WriteShellUiLanguage { get; }
+
+    public string? UpdaterLocalCacheDirectory { get; }
+
+    public bool? IsSignedBuildOverride { get; }
+
+    public bool IsCiEnvironment()
+    {
+        string? ci = GetEnvironmentVariable("CI");
+        return !string.IsNullOrWhiteSpace(ci)
+            && !string.Equals(ci.Trim(), "0", StringComparison.Ordinal)
+            && !string.Equals(ci.Trim(), "false", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public bool HasNoColorEnv() => !string.IsNullOrEmpty(GetEnvironmentVariable("NO_COLOR"));
+
+    public bool HasNoElevateEnv()
+    {
+        string? value = GetEnvironmentVariable("SANDVISOR_NO_ELEVATE");
+        return string.Equals(value?.Trim(), "1", StringComparison.Ordinal)
+            || string.Equals(value?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public bool IsSignedProductionBuild()
+    {
+        if (IsSignedBuildOverride.HasValue)
+        {
+            return IsSignedBuildOverride.Value;
+        }
+
+        string? exePath = Environment.ProcessPath;
+        return !string.IsNullOrWhiteSpace(exePath)
+            && AuthenticodeVerifier.TryGetSignerThumbprint(exePath) is not null;
+    }
+
+    public string GetCliVersion() => HostDiagnosticsSnapshot.GetInformationalVersion(typeof(Program).Assembly);
+
+    private static bool DetectInteractiveTerminal()
+    {
+        try
+        {
+            return !Console.IsInputRedirected && !Console.IsOutputRedirected;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    private static int DetectCurrentSessionId()
+    {
+        try
+        {
+            using Process current = Process.GetCurrentProcess();
+            return current.SessionId;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            return -1;
+        }
+    }
+}

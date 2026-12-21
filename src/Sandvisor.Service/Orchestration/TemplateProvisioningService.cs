@@ -398,7 +398,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                     requestId,
                     Success: false,
                     ErrorMessage: SandvisorLocalizer.Get("ServiceErr.TemplateBuildAlreadyRunning"),
-                    TemplateBuildProgress: _latestBuildProgress);
+                    TemplateBuildProgress: _latestBuildProgress,
+                    ErrorCode: IpcErrorCodes.Conflict);
             }
 
             if (_deletingBaseImageIds.Contains(trimmedBaseImageId))
@@ -406,7 +407,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", trimmedBaseImageId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", trimmedBaseImageId),
+                    ErrorCode: IpcErrorCodes.NotFound);
             }
 
             _startingManualBuild = true;
@@ -425,7 +427,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", trimmedBaseImageId));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", trimmedBaseImageId),
+                    ErrorCode: IpcErrorCodes.NotFound);
             }
 
             if (GuestEnvironmentCompatibility.IsBaseImageOutdated(baseImage))
@@ -433,7 +436,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageOutdated", baseImage.Name));
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageOutdated", baseImage.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             if (string.IsNullOrWhiteSpace(baseImage.VhdxPath) || !File.Exists(baseImage.VhdxPath))
