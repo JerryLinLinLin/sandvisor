@@ -40,6 +40,7 @@ internal static partial class WinRtNotificationInterop
     public static readonly Guid IidNotificationData = new("9FFD2312-9D6A-4AAF-B6AC-FF17F0C1F280");
     public static readonly Guid IidToastActivatedEventArgs = new("E3BF92F3-C197-436F-8265-0625824F8DAC");
     public static readonly Guid IidToastActivatedEventHandler = new("AB54DE2D-97D9-5528-B6AD-105AFE156530");
+    public static readonly Guid IidToastDismissedEventHandler = new("61C2402F-0ED0-5A18-AB69-59F4AA99A368");
     public static readonly Guid IidToastFailedEventHandler = new("95E3E803-C969-5E3A-9753-EA2AD22A9A33");
 
     [LibraryImport("combase.dll")]
@@ -49,6 +50,14 @@ internal static partial class WinRtNotificationInterop
     [LibraryImport("combase.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static partial void RoUninitialize();
+
+    [LibraryImport("combase.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    public static partial int CoIncrementMTAUsage(out nint pCookie);
+
+    [LibraryImport("combase.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    public static partial int CoDecrementMTAUsage(nint cookie);
 
     [LibraryImport("combase.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -497,6 +506,14 @@ internal partial interface IToastFailedEventArgs : IInspectable
 [GeneratedComInterface]
 [Guid("AB54DE2D-97D9-5528-B6AD-105AFE156530")]
 internal partial interface IToastActivatedEventHandler
+{
+    [PreserveSig]
+    int Invoke(nint sender, nint args);
+}
+
+[GeneratedComInterface]
+[Guid("61C2402F-0ED0-5A18-AB69-59F4AA99A368")]
+internal partial interface IToastDismissedEventHandler
 {
     [PreserveSig]
     int Invoke(nint sender, nint args);

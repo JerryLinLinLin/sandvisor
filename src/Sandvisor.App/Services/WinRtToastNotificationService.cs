@@ -17,6 +17,7 @@ namespace Sandvisor.App.Services;
 public sealed partial class WinRtToastNotificationService : INativeNotificationService, IDisposable
 {
     private const int MaxTagOrGroupLength = 64;
+    private const int MaxTrackedActiveToasts = 64;
     private const string EmbeddedToastIconResourceName = "Sandvisor.App.ToastIcon.png";
 
     private static readonly StrategyBasedComWrappers s_comWrappers = new();
@@ -27,14 +28,20 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
     private readonly Action<Sandvisor.Core.Models.ToastActivationPayload>? _onActionActivated;
     private readonly string _appUserModelId;
     private readonly Lock _registrationSync = new();
+    private readonly Lock _activeToastsLock = new();
+    private readonly Dictionary<ToastKey, ActiveToastEntry> _activeToasts = new();
 
     private ToastNotificationClassFactory? _classFactory;
     private uint _comRegistrationCookie;
+    private nint _mtaUsageCookie;
+    private long _nextActiveToastOrder;
     private bool _comActivatorRegistered;
     private bool _registryIdentityInitialized;
     private bool _loggedElevatedLimitation;
     private bool _loggedDisabledSetting;
-    private bool _disposed;
+    private int _disposed;
+
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     public WinRtToastNotificationService(
         Func<bool> isMainWindowFocusedProvider,
@@ -57,11 +64,11 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
         EnsureIdentityRegistered();
     }
 
-    public bool IsMainWindowFocused => !_disposed && _isMainWindowFocusedProvider();
+    public bool IsMainWindowFocused => !IsDisposed && _isMainWindowFocusedProvider();
 
     public bool IsRailWindowFocusedForSandbox(string sandboxId)
     {
-        if (_disposed || string.IsNullOrWhiteSpace(sandboxId))
+        if (IsDisposed || string.IsNullOrWhiteSpace(sandboxId))
         {
             return false;
         }
@@ -77,7 +84,7 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
         string? tag = null,
         string? group = null)
     {
-        if (_disposed)
+        if (IsDisposed)
         {
             return;
         }
@@ -101,7 +108,7 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
         string? tag = null,
         string? group = null)
     {
-        if (_disposed)
+        if (IsDisposed)
         {
             return;
         }
@@ -130,7 +137,7 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
         string? cancelActionLabel = null,
         string? cancelOperationId = null)
     {
-        if (_disposed || string.IsNullOrWhiteSpace(tag) || string.IsNullOrWhiteSpace(group))
+        if (IsDisposed || string.IsNullOrWhiteSpace(tag) || string.IsNullOrWhiteSpace(group))
         {
             return;
         }
@@ -156,7 +163,7 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
         string? valueStringOverride = null,
         bool isIndeterminate = false)
     {
-        if (_disposed || string.IsNullOrWhiteSpace(tag) || string.IsNullOrWhiteSpace(group))
+        if (IsDisposed || string.IsNullOrWhiteSpace(tag) || string.IsNullOrWhiteSpace(group))
         {
             return;
         }
@@ -244,18 +251,10 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
 
     public void Remove(string tag, string group)
     {
-        if (_disposed || string.IsNullOrWhiteSpace(tag) || string.IsNullOrWhiteSpace(group))
+        if (IsDisposed || string.IsNullOrWhiteSpace(tag) || string.IsNullOrWhiteSpace(group))
         {
             return;
         }
-
-        if (!EnsureIdentityRegistered())
-        {
-            return;
-        }
-
-        string normalizedTag = NormalizeIdentifier(tag);
-        string normalizedGroup = NormalizeIdentifier(group);
 
         using var apartment = new ScopedWinRtApartment();
         int initHr = apartment.Initialize();
@@ -264,83 +263,84 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
             return;
         }
 
+        string normalizedTag = NormalizeIdentifier(tag);
+        string normalizedGroup = NormalizeIdentifier(group);
+        ActiveToastEntry? activeEntry = TryTakeActiveToast(new ToastKey(normalizedGroup, normalizedTag));
+
         try
         {
-            using var managerClassId = new ScopedHString(WinRtNotificationInterop.RuntimeClassToastNotificationManager);
-            Guid statics2Iid = WinRtNotificationInterop.IidToastNotificationManagerStatics2;
-            int factoryHr = WinRtNotificationInterop.RoGetActivationFactory(
-                managerClassId.Handle,
-                in statics2Iid,
-                out nint rawStatics2Ptr);
-            if (factoryHr < 0 || rawStatics2Ptr == nint.Zero)
+            if (!EnsureIdentityRegistered())
             {
                 return;
             }
 
-            using var statics2Ptr = new ScopedComPtr(rawStatics2Ptr);
-            using var statics2 = new ScopedComWrapper<IToastNotificationManagerStatics2>(s_comWrappers, statics2Ptr.Pointer);
-            if (statics2.Instance is null)
+            if (activeEntry is not null)
             {
-                return;
+                TryHideActiveToast(activeEntry, normalizedTag);
             }
 
-            int historyHr = statics2.Instance.GetHistory(out nint rawHistoryPtr);
-            if (historyHr < 0 || rawHistoryPtr == nint.Zero)
-            {
-                return;
-            }
-
-            using var historyPtr = new ScopedComPtr(rawHistoryPtr);
-            using var history = new ScopedComWrapper<IToastNotificationHistory>(s_comWrappers, historyPtr.Pointer);
-            if (history.Instance is null)
-            {
-                return;
-            }
-
-            using var tagHString = new ScopedHString(normalizedTag);
-            using var groupHString = new ScopedHString(normalizedGroup);
-            using var appIdHString = new ScopedHString(_appUserModelId);
-
-            int removeHr = history.Instance.RemoveGroupedTagWithId(
-                tagHString.Handle,
-                groupHString.Handle,
-                appIdHString.Handle);
-            if (removeHr < 0)
-            {
-                AppDiagnostics.Debug("Notifications", $"RemoveGroupedTagWithId returned hr=0x{removeHr:X8} for tag='{normalizedTag}'.");
-            }
+            TryRemoveFromHistory(normalizedTag, normalizedGroup);
         }
-        catch (COMException ex)
+        finally
         {
-            AppDiagnostics.Debug("Notifications", $"COM failure removing toast '{normalizedTag}': 0x{ex.HResult:X8}.");
+            activeEntry?.Release();
         }
     }
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
+        List<ActiveToastEntry>? entriesToRelease = null;
+        lock (_activeToastsLock)
+        {
+            if (_activeToasts.Count > 0)
+            {
+                entriesToRelease = [.. _activeToasts.Values];
+                _activeToasts.Clear();
+            }
+        }
 
+        if (entriesToRelease is not null)
+        {
+            using var apartment = new ScopedWinRtApartment();
+            _ = apartment.Initialize();
+            for (int i = 0; i < entriesToRelease.Count; i++)
+            {
+                entriesToRelease[i].Release();
+            }
+        }
+
+        uint comCookie;
+        nint mtaCookie;
         lock (_registrationSync)
         {
-            if (_comRegistrationCookie != 0)
-            {
-                _ = WinRtNotificationInterop.CoRevokeClassObject(_comRegistrationCookie);
-                _comRegistrationCookie = 0;
-            }
-
+            comCookie = _comRegistrationCookie;
+            _comRegistrationCookie = 0;
             _comActivatorRegistered = false;
             _classFactory = null;
+
+            mtaCookie = _mtaUsageCookie;
+            _mtaUsageCookie = nint.Zero;
+        }
+
+        if (comCookie != 0)
+        {
+            _ = WinRtNotificationInterop.CoRevokeClassObject(comCookie);
+        }
+
+        if (mtaCookie != nint.Zero)
+        {
+            _ = WinRtNotificationInterop.CoDecrementMTAUsage(mtaCookie);
         }
     }
 
     private bool EnsureIdentityRegistered()
     {
-        if (_disposed)
+        if (IsDisposed)
         {
             return false;
         }
@@ -360,6 +360,24 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
 
         lock (_registrationSync)
         {
+            if (IsDisposed)
+            {
+                return false;
+            }
+
+            if (_mtaUsageCookie == nint.Zero)
+            {
+                int mtaHr = WinRtNotificationInterop.CoIncrementMTAUsage(out nint cookie);
+                if (mtaHr >= 0 && cookie != nint.Zero)
+                {
+                    _mtaUsageCookie = cookie;
+                }
+                else
+                {
+                    AppDiagnostics.Warning("Notifications", $"CoIncrementMTAUsage failed (hr=0x{mtaHr:X8}).");
+                }
+            }
+
             if (!_registryIdentityInitialized)
             {
                 try
@@ -462,6 +480,16 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
             return;
         }
 
+        bool tracked = false;
+        bool showSucceeded = false;
+        string? normalizedTag = string.IsNullOrWhiteSpace(tag) ? null : NormalizeIdentifier(tag);
+        string? normalizedGroup = string.IsNullOrWhiteSpace(group) ? null : NormalizeIdentifier(group);
+        bool trackForHide = normalizedTag is not null;
+        ToastKey trackedKey = trackForHide
+            ? new ToastKey(normalizedGroup ?? string.Empty, normalizedTag!)
+            : default;
+        long trackedOrder = trackForHide ? Interlocked.Increment(ref _nextActiveToastOrder) : 0;
+
         try
         {
             int xmlHr = TryCreateXmlDocument(xml, out nint rawXmlDocPtr);
@@ -482,9 +510,9 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
 
             using var toastPtr = new ScopedComPtr(rawToastPtr);
 
-            if (!string.IsNullOrWhiteSpace(tag) || !string.IsNullOrWhiteSpace(group))
+            if (trackForHide || normalizedGroup is not null)
             {
-                ApplyTagAndGroup(toastPtr.Pointer, tag, group);
+                ApplyTagAndGroup(toastPtr.Pointer, normalizedTag, normalizedGroup);
             }
 
             if (dataValues is { Count: > 0 })
@@ -501,7 +529,7 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
                 }
             }
 
-            AttachEventHandlers(toastPtr.Pointer);
+            AttachEventHandlers(toastPtr.Pointer, trackForHide ? trackedKey : null, trackedOrder);
 
             int notifierHr = TryCreateToastNotifier(out nint rawNotifierPtr);
             if (notifierHr < 0 || rawNotifierPtr == nint.Zero)
@@ -525,8 +553,17 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
                 AppDiagnostics.Warning("Notifications", $"Windows notification platform reported NotificationSetting={setting} for AUMID '{_appUserModelId}'.");
             }
 
+            if (trackForHide)
+            {
+                tracked = TrackActiveToast(trackedKey, trackedOrder, toastPtr.Pointer, notifierPtr.Pointer);
+            }
+
             int showHr = notifier.Instance.Show(toastPtr.Pointer);
-            if (showHr < 0)
+            if (showHr >= 0)
+            {
+                showSucceeded = true;
+            }
+            else
             {
                 AppDiagnostics.Warning("Notifications", $"IToastNotifier.Show failed (hr=0x{showHr:X8}).");
             }
@@ -535,6 +572,178 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
         {
             AppDiagnostics.Warning("Notifications", $"COM failure showing toast notification (hr=0x{ex.HResult:X8}).", ex);
         }
+        finally
+        {
+            if (tracked && !showSucceeded)
+            {
+                UntrackAndReleaseActiveToast(trackedKey, trackedOrder);
+            }
+        }
+    }
+
+    private void TryHideActiveToast(ActiveToastEntry entry, string normalizedTag)
+    {
+        nint notifierPtr = entry.NotifierPtr;
+        nint toastPtr = entry.ToastPtr;
+        if (notifierPtr == nint.Zero || toastPtr == nint.Zero)
+        {
+            return;
+        }
+
+        try
+        {
+            using var notifier = new ScopedComWrapper<IToastNotifier>(s_comWrappers, notifierPtr);
+            if (notifier.Instance is null)
+            {
+                return;
+            }
+
+            int hideHr = notifier.Instance.Hide(toastPtr);
+            if (hideHr < 0)
+            {
+                AppDiagnostics.Debug("Notifications", $"IToastNotifier.Hide returned hr=0x{hideHr:X8} for tag='{normalizedTag}'.");
+            }
+        }
+        catch (COMException ex)
+        {
+            AppDiagnostics.Debug("Notifications", $"COM failure hiding active toast '{normalizedTag}': 0x{ex.HResult:X8}.");
+        }
+    }
+
+    private void TryRemoveFromHistory(string normalizedTag, string normalizedGroup)
+    {
+        try
+        {
+            using var managerClassId = new ScopedHString(WinRtNotificationInterop.RuntimeClassToastNotificationManager);
+            Guid statics2Iid = WinRtNotificationInterop.IidToastNotificationManagerStatics2;
+            int factoryHr = WinRtNotificationInterop.RoGetActivationFactory(
+                managerClassId.Handle,
+                in statics2Iid,
+                out nint rawStatics2Ptr);
+            if (factoryHr < 0 || rawStatics2Ptr == nint.Zero)
+            {
+                return;
+            }
+
+            using var statics2Ptr = new ScopedComPtr(rawStatics2Ptr);
+            using var statics2 = new ScopedComWrapper<IToastNotificationManagerStatics2>(s_comWrappers, statics2Ptr.Pointer);
+            if (statics2.Instance is null)
+            {
+                return;
+            }
+
+            int historyHr = statics2.Instance.GetHistory(out nint rawHistoryPtr);
+            if (historyHr < 0 || rawHistoryPtr == nint.Zero)
+            {
+                return;
+            }
+
+            using var historyPtr = new ScopedComPtr(rawHistoryPtr);
+            using var history = new ScopedComWrapper<IToastNotificationHistory>(s_comWrappers, historyPtr.Pointer);
+            if (history.Instance is null)
+            {
+                return;
+            }
+
+            using var tagHString = new ScopedHString(normalizedTag);
+            using var groupHString = new ScopedHString(normalizedGroup);
+            using var appIdHString = new ScopedHString(_appUserModelId);
+
+            int removeHr = history.Instance.RemoveGroupedTagWithId(
+                tagHString.Handle,
+                groupHString.Handle,
+                appIdHString.Handle);
+            if (removeHr < 0)
+            {
+                AppDiagnostics.Debug("Notifications", $"RemoveGroupedTagWithId returned hr=0x{removeHr:X8} for tag='{normalizedTag}'.");
+            }
+        }
+        catch (COMException ex)
+        {
+            AppDiagnostics.Debug("Notifications", $"COM failure removing toast '{normalizedTag}': 0x{ex.HResult:X8}.");
+        }
+    }
+
+    private bool TrackActiveToast(ToastKey key, long order, nint toastPtr, nint notifierPtr)
+    {
+        Marshal.AddRef(toastPtr);
+        Marshal.AddRef(notifierPtr);
+        var entry = new ActiveToastEntry(order, toastPtr, notifierPtr);
+
+        ActiveToastEntry? replaced = null;
+        ActiveToastEntry? evicted = null;
+        bool stored = false;
+
+        try
+        {
+            lock (_activeToastsLock)
+            {
+                if (!IsDisposed)
+                {
+                    if (_activeToasts.TryGetValue(key, out ActiveToastEntry? existing))
+                    {
+                        replaced = existing;
+                    }
+
+                    _activeToasts[key] = entry;
+                    stored = true;
+
+                    if (_activeToasts.Count > MaxTrackedActiveToasts)
+                    {
+                        ToastKey oldestKey = default;
+                        ActiveToastEntry? oldestEntry = null;
+                        foreach (KeyValuePair<ToastKey, ActiveToastEntry> pair in _activeToasts)
+                        {
+                            if (oldestEntry is null || pair.Value.Order < oldestEntry.Order)
+                            {
+                                oldestKey = pair.Key;
+                                oldestEntry = pair.Value;
+                            }
+                        }
+
+                        if (oldestEntry is not null)
+                        {
+                            _activeToasts.Remove(oldestKey);
+                            evicted = oldestEntry;
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (!stored)
+            {
+                entry.Release();
+            }
+        }
+
+        replaced?.Release();
+        evicted?.Release();
+        return stored;
+    }
+
+    private ActiveToastEntry? TryTakeActiveToast(ToastKey key)
+    {
+        lock (_activeToastsLock)
+        {
+            return _activeToasts.Remove(key, out ActiveToastEntry? existing) ? existing : null;
+        }
+    }
+
+    private void UntrackAndReleaseActiveToast(ToastKey key, long order)
+    {
+        ActiveToastEntry? removed = null;
+        lock (_activeToastsLock)
+        {
+            if (_activeToasts.TryGetValue(key, out ActiveToastEntry? current) && current.Order == order)
+            {
+                _activeToasts.Remove(key);
+                removed = current;
+            }
+        }
+
+        removed?.Release();
     }
 
     private int TryCreateToastNotifier(out nint notifierPtr)
@@ -559,7 +768,7 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
         return statics.Instance.CreateToastNotifierWithId(appIdHString.Handle, out notifierPtr);
     }
 
-    private static int TryCreateXmlDocument(string xml, out nint xmlDocPtr)
+    internal static int TryCreateXmlDocument(string xml, out nint xmlDocPtr)
     {
         xmlDocPtr = nint.Zero;
         using var classId = new ScopedHString(WinRtNotificationInterop.RuntimeClassXmlDocument);
@@ -596,7 +805,7 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
         return Marshal.QueryInterface(inspectablePtr.Pointer, in xmlDocIid, out xmlDocPtr);
     }
 
-    private static int TryCreateToastNotification(nint xmlDocPtr, out nint toastPtr)
+    internal static int TryCreateToastNotification(nint xmlDocPtr, out nint toastPtr)
     {
         toastPtr = nint.Zero;
         using var classId = new ScopedHString(WinRtNotificationInterop.RuntimeClassToastNotification);
@@ -734,12 +943,34 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
         }
     }
 
-    private void AttachEventHandlers(nint toastPtr)
+    private void AttachEventHandlers(nint toastPtr, ToastKey? trackedKey, long trackedOrder)
     {
         using var toast = new ScopedComWrapper<IToastNotification>(s_comWrappers, toastPtr);
         if (toast.Instance is null)
         {
             return;
+        }
+
+        if (trackedKey is { } key)
+        {
+            var dismissedHandler = new ToastDismissedHandler(() => UntrackAndReleaseActiveToast(key, trackedOrder));
+            nint dismissedUnknown = s_comWrappers.GetOrCreateComInterfaceForObject(
+                dismissedHandler,
+                CreateComInterfaceFlags.None);
+            try
+            {
+                Guid dismissedIid = WinRtNotificationInterop.IidToastDismissedEventHandler;
+                if (Marshal.QueryInterface(dismissedUnknown, in dismissedIid, out nint rawDismissedPtr) >= 0
+                    && rawDismissedPtr != nint.Zero)
+                {
+                    using var dismissedHandlerPtr = new ScopedComPtr(rawDismissedPtr);
+                    _ = toast.Instance.AddDismissed(dismissedHandlerPtr.Pointer, out _);
+                }
+            }
+            finally
+            {
+                Marshal.Release(dismissedUnknown);
+            }
         }
 
         var failedHandler = new ToastFailedHandler();
@@ -786,7 +1017,7 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
 
     private void HandleActivationArguments(string? arguments)
     {
-        if (_disposed)
+        if (IsDisposed)
         {
             return;
         }
@@ -952,6 +1183,53 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 AppDiagnostics.Warning("Notifications", "In-process toast activation handler failed.", ex);
+            }
+
+            return WinRtNotificationInterop.SOk;
+        }
+    }
+
+    private readonly record struct ToastKey(string Group, string Tag);
+
+    private sealed class ActiveToastEntry(long order, nint toastPtr, nint notifierPtr)
+    {
+        private nint _toastPtr = toastPtr;
+        private nint _notifierPtr = notifierPtr;
+
+        public long Order { get; } = order;
+
+        public nint ToastPtr => Volatile.Read(ref _toastPtr);
+
+        public nint NotifierPtr => Volatile.Read(ref _notifierPtr);
+
+        public void Release()
+        {
+            nint toast = Interlocked.Exchange(ref _toastPtr, nint.Zero);
+            if (toast != nint.Zero)
+            {
+                Marshal.Release(toast);
+            }
+
+            nint notifier = Interlocked.Exchange(ref _notifierPtr, nint.Zero);
+            if (notifier != nint.Zero)
+            {
+                Marshal.Release(notifier);
+            }
+        }
+    }
+
+    [GeneratedComClass]
+    internal sealed partial class ToastDismissedHandler(Action onDismissed) : IToastDismissedEventHandler, IAgileObject
+    {
+        public int Invoke(nint sender, nint args)
+        {
+            try
+            {
+                onDismissed();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                AppDiagnostics.Debug("Notifications", $"Toast dismissed event handler failed: {ex.Message}");
             }
 
             return WinRtNotificationInterop.SOk;
