@@ -52,6 +52,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         bool RedirectDynamicDrives,
         bool EnableLocationRedirection,
         uint DesktopScaleFactor,
+        uint DeviceScaleFactor,
         int ContainerHandledFullScreen,
         int KeyboardHookMode,
         bool UseMultimon,
@@ -59,6 +60,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
 
     private const uint DwmwaCloak = 13u;
     private const uint DwmwaCloaked = 14u;
+    private const uint MonitorDefaultToNull = 0u;
     private const uint WsPopup = 0x80000000u;
     private const uint WsVisible = 0x10000000u;
     private const uint WsExToolWindow = 0x00000080u;
@@ -83,6 +85,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
 
         Exception? staException = null;
         nint observedHwnd = nint.Zero;
+        nint observedMonitor = nint.Zero;
         bool wasVisible = true;
         int cloakedValue = 0;
         int containerHandledFullScreenBefore = -1;
@@ -106,6 +109,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
                 wasVisible = IsWindowVisible(observedHwnd);
                 int dwmHr = DwmGetWindowAttribute(observedHwnd, DwmwaCloaked, out cloakedValue, sizeof(int));
                 Assert.Equal(0, dwmHr);
+                observedMonitor = MonitorFromWindow(observedHwnd, MonitorDefaultToNull);
 
                 IMsRdpClient10? client = host.Client;
                 Assert.NotNull(client);
@@ -149,6 +153,9 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
 
         Assert.False(wasVisible, "NativeHiddenRailHost HWND must never be WS_VISIBLE.");
         Assert.NotEqual(0, cloakedValue);
+        Assert.NotEqual(
+            nint.Zero,
+            observedMonitor);
         Assert.Equal(0, containerHandledFullScreenBefore);
         Assert.Equal(0xFFFF, containerHandledFullScreenAfter);
         Assert.False(displayConnectionBar);
@@ -160,6 +167,19 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.NotEmpty(topology.Monitors);
         Assert.True(topology.VirtualWidth > 0 && topology.VirtualHeight > 0);
         Assert.Contains("VirtualDesktop=", topology.FormatSummary(), StringComparison.Ordinal);
+
+        HostMonitorDescriptor primaryMonitor = topology.Monitors[0];
+        for (int i = 0; i < topology.Monitors.Count; i++)
+        {
+            if (topology.Monitors[i].IsPrimary)
+            {
+                primaryMonitor = topology.Monitors[i];
+                break;
+            }
+        }
+
+        uint expectedPrimaryScale = RailSessionManager.NormalizeDesktopScaleFactorPercent(primaryMonitor.ScalePercent);
+        Assert.Equal(expectedPrimaryScale, RailSessionManager.QueryDesktopScaleFactorPercent());
 
         string logContent = ReadSharedText(logger.ActiveLogPath);
         Assert.Contains("Created hidden host HWND=", logContent, StringComparison.Ordinal);
@@ -236,6 +256,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.False(railSnapshot.RedirectDynamicDrives);
         Assert.False(railSnapshot.EnableLocationRedirection);
         Assert.Equal(150u, railSnapshot.DesktopScaleFactor);
+        Assert.Equal(140u, railSnapshot.DeviceScaleFactor);
         Assert.Equal(0xFFFF, railSnapshot.ContainerHandledFullScreen);
         Assert.Equal(0, railSnapshot.KeyboardHookMode);
         Assert.True(railSnapshot.UseMultimon);
@@ -266,9 +287,46 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.False(desktopSnapshot.RedirectDynamicDrives);
         Assert.False(desktopSnapshot.EnableLocationRedirection);
         Assert.Equal(100u, desktopSnapshot.DesktopScaleFactor);
+        Assert.Equal(100u, desktopSnapshot.DeviceScaleFactor);
         Assert.Equal(0, desktopSnapshot.ContainerHandledFullScreen);
         Assert.False(desktopSnapshot.UseMultimon);
         Assert.False(desktopSnapshot.RemoteProgramMode);
+
+        // Verify high-DPI discrete DeviceScaleFactor tier (180) and clamping behavior against live mstscax.dll.
+        ClientSettingsSnapshot highDpiSnapshot = await CaptureConfiguredClientSettingsAsync(
+            defaultRailSandbox,
+            defaultRedirection,
+            new VirtualDesktopSize(3840, 2160),
+            scalePercent: 200u);
+        Assert.Equal(200u, highDpiSnapshot.DesktopScaleFactor);
+        Assert.Equal(180u, highDpiSnapshot.DeviceScaleFactor);
+
+        ClientSettingsSnapshot clampedLowSnapshot = await CaptureConfiguredClientSettingsAsync(
+            defaultRailSandbox,
+            defaultRedirection,
+            new VirtualDesktopSize(1920, 1080),
+            scalePercent: 50u);
+        Assert.Equal(100u, clampedLowSnapshot.DesktopScaleFactor);
+        Assert.Equal(100u, clampedLowSnapshot.DeviceScaleFactor);
+
+        ClientSettingsSnapshot clampedHighSnapshot = await CaptureConfiguredClientSettingsAsync(
+            defaultRailSandbox,
+            defaultRedirection,
+            new VirtualDesktopSize(3840, 2160),
+            scalePercent: 600u);
+        Assert.Equal(500u, clampedHighSnapshot.DesktopScaleFactor);
+        Assert.Equal(180u, clampedHighSnapshot.DeviceScaleFactor);
+
+        Assert.Equal(100u, RailSessionManager.ResolveDeviceScaleFactorPercent(125u));
+        Assert.Equal(100u, RailSessionManager.ResolveDeviceScaleFactorPercent(129u));
+        Assert.Equal(140u, RailSessionManager.ResolveDeviceScaleFactorPercent(130u));
+        Assert.Equal(140u, RailSessionManager.ResolveDeviceScaleFactorPercent(169u));
+        Assert.Equal(180u, RailSessionManager.ResolveDeviceScaleFactorPercent(170u));
+        Assert.Equal(180u, RailSessionManager.ResolveDeviceScaleFactorPercent(175u));
+
+        Assert.Equal(339u, RailSessionManager.ComputePhysicalDimensionMillimeters(1920, 150u));
+        Assert.InRange(RailSessionManager.ComputePhysicalDimensionMillimeters(640, 500u), 10u, 10000u);
+        Assert.InRange(RailSessionManager.ComputePhysicalDimensionMillimeters(8192, 100u), 10u, 10000u);
     }
 
     [Fact]
@@ -1282,6 +1340,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
 
                 object? locationProp = extended.GetProperty(new BinaryString("EnableLocationRedirection"));
                 object? scaleProp = extended.GetProperty(new BinaryString("DesktopScaleFactor"));
+                object? deviceScaleProp = extended.GetProperty(new BinaryString("DeviceScaleFactor"));
 
                 snapshot = new ClientSettingsSnapshot(
                     Server: client.Server.ToString(),
@@ -1304,6 +1363,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
                     RedirectDynamicDrives: nonScriptable5.RedirectDynamicDrives,
                     EnableLocationRedirection: Convert.ToBoolean(locationProp, CultureInfo.InvariantCulture),
                     DesktopScaleFactor: Convert.ToUInt32(scaleProp, CultureInfo.InvariantCulture),
+                    DeviceScaleFactor: Convert.ToUInt32(deviceScaleProp, CultureInfo.InvariantCulture),
                     ContainerHandledFullScreen: adv.ContainerHandledFullScreen & 0xFFFF,
                     KeyboardHookMode: client.SecuredSettings3.KeyboardHookMode,
                     UseMultimon: nonScriptable5.UseMultimon,
@@ -1754,6 +1814,10 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool IsWindowVisible(nint hWnd);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint MonitorFromWindow(nint hwnd, uint dwFlags);
 
     [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
