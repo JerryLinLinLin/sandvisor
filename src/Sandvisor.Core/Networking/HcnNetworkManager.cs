@@ -79,7 +79,9 @@ public sealed class HcnNetworkManager : IDisposable
     private CancellationTokenSource? _addressRefreshCts;
     private string? _lastHostIpFingerprint;
     private int _networkChangeSubscribed;
-    private bool _disposed;
+    private int _disposed;
+
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     public HcnNetworkManager(
         string ownerName = SandvisorOwner,
@@ -142,7 +144,7 @@ public sealed class HcnNetworkManager : IDisposable
         NetworkProfileConfig networkConfig,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
         ArgumentNullException.ThrowIfNull(networkConfig);
 
@@ -197,7 +199,7 @@ public sealed class HcnNetworkManager : IDisposable
         NetworkProfileConfig networkConfig,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         ArgumentNullException.ThrowIfNull(networkConfig);
 
         if (endpointId == Guid.Empty)
@@ -292,7 +294,7 @@ public sealed class HcnNetworkManager : IDisposable
         Guid endpointId,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
 
         if (endpointId == Guid.Empty)
         {
@@ -311,20 +313,20 @@ public sealed class HcnNetworkManager : IDisposable
 
     public IReadOnlyList<ulong> GetActiveWfpFilterIds(Guid endpointId)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         return _wfpIsolation.GetActiveFilterIds(endpointId);
     }
 
     public bool IsWfpFilterActiveInKernel(ulong filterId)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         return _wfpIsolation.IsFilterActiveInKernel(filterId);
     }
 
     public async Task<IReadOnlyList<HcnNetworkProperties>> EnumerateSandvisorNetworksAsync(
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
 
         return await Task.Run(
             EnumerateSandvisorNetworksCore,
@@ -333,7 +335,7 @@ public sealed class HcnNetworkManager : IDisposable
 
     public async Task CleanupAllSandvisorNetworksAsync(CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
 
         await _networkLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -676,96 +678,134 @@ public sealed class HcnNetworkManager : IDisposable
 
     public int CleanupOrphanedWfpFilters()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         return _wfpIsolation.CleanupOrphanedFilters();
     }
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
-        }
-
-        _disposed = true;
-        if (Interlocked.Exchange(ref _networkChangeSubscribed, 0) != 0)
-        {
-            NetworkChange.NetworkAddressChanged -= OnHostNetworkAddressChanged;
         }
 
         CancellationTokenSource? pendingRefresh;
         lock (_addressRefreshLock)
         {
+            if (_networkChangeSubscribed != 0)
+            {
+                _networkChangeSubscribed = 0;
+                NetworkChange.NetworkAddressChanged -= OnHostNetworkAddressChanged;
+            }
+
             pendingRefresh = _addressRefreshCts;
             _addressRefreshCts = null;
         }
 
-        if (pendingRefresh is not null)
-        {
-            try
-            {
-                pendingRefresh.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Already disposed.
-            }
-
-            pendingRefresh.Dispose();
-        }
+        DisposeCancellationSourceBestEffort(pendingRefresh);
 
         _wfpIsolation.Dispose();
         _managedEndpoints.Clear();
         _networkLock.Dispose();
     }
 
-    private void EnsureHostAddressChangeSubscribed()
+    internal void TrackManagedEndpointForTesting(Guid endpointId, NetworkProfileConfig networkConfig)
     {
-        if (_disposed || Interlocked.CompareExchange(ref _networkChangeSubscribed, 1, 0) != 0)
-        {
-            return;
-        }
-
-        _lastHostIpFingerprint = ComputeHostIpFingerprint();
-        NetworkChange.NetworkAddressChanged += OnHostNetworkAddressChanged;
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        ArgumentNullException.ThrowIfNull(networkConfig);
+        _managedEndpoints[endpointId] = new ManagedEndpointState(
+            Guid.Empty,
+            NatSubnetPrefix,
+            NatGatewayAddress,
+            IsPerSandboxNetwork: false,
+            networkConfig);
     }
 
-    private void OnHostNetworkAddressChanged(object? sender, EventArgs e)
+    internal void TriggerHostNetworkAddressChangedForTesting() =>
+        OnHostNetworkAddressChanged(null, EventArgs.Empty);
+
+    private void EnsureHostAddressChangeSubscribed()
     {
-        if (_disposed || _managedEndpoints.IsEmpty)
+        if (IsDisposed || Volatile.Read(ref _networkChangeSubscribed) != 0)
         {
             return;
         }
 
-        CancellationTokenSource? previous;
-        CancellationTokenSource next;
+        string initialFingerprint = ComputeHostIpFingerprint();
         lock (_addressRefreshLock)
         {
-            if (_disposed)
+            if (IsDisposed || _networkChangeSubscribed != 0)
             {
                 return;
             }
 
-            previous = _addressRefreshCts;
-            next = new CancellationTokenSource();
-            _addressRefreshCts = next;
+            _lastHostIpFingerprint = initialFingerprint;
+            NetworkChange.NetworkAddressChanged += OnHostNetworkAddressChanged;
+            Volatile.Write(ref _networkChangeSubscribed, 1);
         }
+    }
 
-        if (previous is not null)
+    private void OnHostNetworkAddressChanged(object? sender, EventArgs e)
+    {
+        try
         {
-            try
+            if (IsDisposed || _managedEndpoints.IsEmpty)
             {
-                previous.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Already disposed.
+                return;
             }
 
-            previous.Dispose();
+            CancellationTokenSource? previous;
+            CancellationToken nextToken;
+            lock (_addressRefreshLock)
+            {
+                if (IsDisposed)
+                {
+                    return;
+                }
+
+                previous = _addressRefreshCts;
+                var next = new CancellationTokenSource();
+                _addressRefreshCts = next;
+                nextToken = next.Token;
+            }
+
+            DisposeCancellationSourceBestEffort(previous);
+
+            if (nextToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            _ = RefreshManagedEndpointsAfterHostAddressChangeAsync(nextToken);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _diagnosticSink?.LogWarning(
+                "HcnNetworkManager",
+                "Unhandled error while scheduling host IP address refresh.",
+                ex);
+        }
+    }
+
+    private static void DisposeCancellationSourceBestEffort(CancellationTokenSource? cts)
+    {
+        if (cts is null)
+        {
+            return;
         }
 
-        _ = RefreshManagedEndpointsAfterHostAddressChangeAsync(next.Token);
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed concurrently.
+        }
+        finally
+        {
+            cts.Dispose();
+        }
     }
 
     private async Task RefreshManagedEndpointsAfterHostAddressChangeAsync(CancellationToken cancellationToken)
@@ -773,7 +813,7 @@ public sealed class HcnNetworkManager : IDisposable
         try
         {
             await Task.Delay(s_hostAddressRefreshDebounce, cancellationToken).ConfigureAwait(false);
-            if (_disposed || cancellationToken.IsCancellationRequested)
+            if (IsDisposed || cancellationToken.IsCancellationRequested)
             {
                 return;
             }
@@ -790,7 +830,7 @@ public sealed class HcnNetworkManager : IDisposable
             bool allRefreshed = true;
             foreach (KeyValuePair<Guid, ManagedEndpointState> entry in _managedEndpoints)
             {
-                if (_disposed || cancellationToken.IsCancellationRequested)
+                if (IsDisposed || cancellationToken.IsCancellationRequested)
                 {
                     return;
                 }
@@ -822,7 +862,7 @@ public sealed class HcnNetworkManager : IDisposable
                 }
             }
 
-            if (allRefreshed && !_disposed && !cancellationToken.IsCancellationRequested)
+            if (allRefreshed && !IsDisposed && !cancellationToken.IsCancellationRequested)
             {
                 lock (_addressRefreshLock)
                 {
@@ -833,6 +873,17 @@ public sealed class HcnNetworkManager : IDisposable
         catch (OperationCanceledException)
         {
             // Debounced by newer network change or manager disposal.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Manager disposed concurrently.
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _diagnosticSink?.LogWarning(
+                "HcnNetworkManager",
+                "Host network address refresh failed unexpectedly.",
+                ex);
         }
     }
 

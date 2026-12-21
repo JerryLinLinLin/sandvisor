@@ -235,6 +235,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         private static readonly object s_closedAdopter = new();
 
         private object? _adopter;
+        private int _deferredForSystemSleep;
 
         public InFlightReplenish(
             long generation,
@@ -280,6 +281,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
         public bool HasAdopter => Volatile.Read(ref _adopter) is AdoptionRequest;
 
+        public bool IsDeferredForSystemSleep => Volatile.Read(ref _deferredForSystemSleep) != 0;
+
+        public void MarkDeferredForSystemSleep() => Volatile.Write(ref _deferredForSystemSleep, 1);
+
         public bool TryAttachAdopter(AdoptionRequest request) =>
             Interlocked.CompareExchange(ref _adopter, request, null) is null;
 
@@ -316,6 +321,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private static readonly TimeSpan s_liveMemoryQueryTtl = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan s_shutdownTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan s_defaultPostClaimCooldown = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_defaultPostResumeReconcileDelay = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_defaultGpuDriverHashCacheTtl = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan[] s_defaultRetryBackoffDelays =
     [
@@ -336,6 +342,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private readonly Lock _gpuHashCacheLock = new();
     private readonly CancellationTokenSource _poolCts = new();
     private Func<bool> _isHostEnvironmentReady;
+    private Func<bool> _isSystemSuspended;
     private ActivityLogStore? _activityLog;
 
     private StandbyEntry? _standby;
@@ -381,11 +388,14 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         _logger = logger ?? NullLogger<WarmStandbyPool>.Instance;
         _guestControlClient = new GuestControlClient(_logger);
         _isHostEnvironmentReady = isHostEnvironmentReady ?? (static () => true);
+        _isSystemSuspended = static () => false;
     }
 
     internal TimeSpan[] RetryBackoffDelays { get; set; } = s_defaultRetryBackoffDelays;
 
     internal TimeSpan PostClaimCooldown { get; set; } = s_defaultPostClaimCooldown;
+
+    internal TimeSpan PostResumeReconcileDelay { get; set; } = s_defaultPostResumeReconcileDelay;
 
     internal TimeSpan GpuDriverHashCacheTtl { get; set; } = s_defaultGpuDriverHashCacheTtl;
 
@@ -416,15 +426,46 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         Volatile.Write(ref _isHostEnvironmentReady, isHostEnvironmentReady);
     }
 
+    public void AttachSystemPowerGuard(Func<bool> isSystemSuspended)
+    {
+        ArgumentNullException.ThrowIfNull(isSystemSuspended);
+        Volatile.Write(ref _isSystemSuspended, isSystemSuspended);
+    }
+
+    public void NotifySystemPowerStateChanged(bool isSuspended)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        if (isSuspended)
+        {
+            CancelPendingRetry();
+            CancelPendingDeferredReconcile();
+            ScheduleSleepCancelForInFlightReplenish();
+            return;
+        }
+
+        CancelPendingRetry();
+        ScheduleDeferredReconcile(PostResumeReconcileDelay, requireLastKnownEnabled: false);
+    }
+
     private bool IsHostEnvironmentReady()
     {
         return Volatile.Read(ref _isHostEnvironmentReady)();
+    }
+
+    private bool IsSystemSuspended()
+    {
+        return Volatile.Read(ref _isSystemSuspended)();
     }
 
     public bool NeedsRecovery()
     {
         return Volatile.Read(ref _disposed) == 0
             && IsHostEnvironmentReady()
+            && !IsSystemSuspended()
             && _lastKnownEnabled
             && Volatile.Read(ref _standby) is null
             && Volatile.Read(ref _isPreparing) == 0
@@ -458,9 +499,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
         // Pre-warm the GPU DriverStore closure hash cache BEFORE acquiring _gate so
         // concurrent TryClaimStandbyAsync / InvalidateTemplateAsync callers never stall on disk walks.
+        // Skip the disk walk when the host is suspended and there is no live standby VM to validate.
         GpuMode? preComputedGpuMode = null;
         string? preComputedGpuHash = null;
-        if (IsHostEnvironmentReady())
+        if (IsHostEnvironmentReady() && (!IsSystemSuspended() || Volatile.Read(ref _standby) is not null))
         {
             SandvisorStateDocument preState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
             if (preState.Settings.EnableWarmStandby && preState.Settings.DefaultGpuMode != GpuMode.Disabled)
@@ -496,12 +538,18 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 Interlocked.Exchange(ref _consecutiveFailures, 0);
             }
 
+            bool isSystemSuspended = IsSystemSuspended();
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
             _lastKnownEnabled = state.Settings.EnableWarmStandby;
             (SoftwareTemplateRecord? template, BaseImageRecord? baseImage) = ResolveDefaultStandbyTarget(state);
             NetworkIsolationMode desiredNetwork = state.Settings.DefaultNetworkMode;
             GpuMode desiredGpuMode = state.Settings.DefaultGpuMode;
-            string? desiredGpuDriverCacheHash = !state.Settings.EnableWarmStandby || desiredGpuMode == GpuMode.Disabled
+            bool skipGpuHashWhileSuspended = isSystemSuspended
+                && _standby is null
+                && _inFlightReplenish is not { Task: { IsCompleted: false } };
+            string? desiredGpuDriverCacheHash = !state.Settings.EnableWarmStandby
+                || desiredGpuMode == GpuMode.Disabled
+                || skipGpuHashWhileSuspended
                 ? null
                 : preComputedGpuMode == desiredGpuMode
                     ? preComputedGpuHash
@@ -522,29 +570,43 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 return;
             }
 
-            // Cancel any in-flight replenish whose template, disk path, network, GPU, driver hash, CPU, or memory config became stale mid-boot.
+            // Cancel any in-flight replenish whose template, disk path, network, GPU, driver hash, CPU, or memory config became stale mid-boot,
+            // or any non-adopted background replenish if the host has entered sleep/Modern Standby.
             if (_inFlightReplenish is { Task: { IsCompleted: false } } inFlight)
             {
-                bool replenishMatchesTarget = string.Equals(
-                        inFlight.TemplateId,
-                        template.Id,
-                        StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(
-                        inFlight.TemplateVhdxPath,
-                        template.VhdxPath,
-                        StringComparison.OrdinalIgnoreCase)
-                    && inFlight.NetworkMode == desiredNetwork
-                    && inFlight.GpuMode == desiredGpuMode
-                    && string.Equals(
-                        inFlight.GpuDriverCacheHash,
-                        desiredGpuDriverCacheHash,
-                        StringComparison.OrdinalIgnoreCase)
-                    && inFlight.ProcessorCount == desiredProcessorCount
-                    && inFlight.MemoryLimitMb == desiredMemoryLimitMb;
-
-                if (!replenishMatchesTarget)
+                if (inFlight.IsDeferredForSystemSleep)
                 {
                     await CancelReplenishUnlockedAsync().ConfigureAwait(false);
+                }
+                else if (isSystemSuspended && !inFlight.HasAdopter)
+                {
+                    inFlight.MarkDeferredForSystemSleep();
+                    LogStandbyDeferredForSleep(_logger, inFlight.TemplateId);
+                    await CancelReplenishUnlockedAsync().ConfigureAwait(false);
+                }
+                else
+                {
+                    bool replenishMatchesTarget = string.Equals(
+                            inFlight.TemplateId,
+                            template.Id,
+                            StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(
+                            inFlight.TemplateVhdxPath,
+                            template.VhdxPath,
+                            StringComparison.OrdinalIgnoreCase)
+                        && inFlight.NetworkMode == desiredNetwork
+                        && inFlight.GpuMode == desiredGpuMode
+                        && string.Equals(
+                            inFlight.GpuDriverCacheHash,
+                            desiredGpuDriverCacheHash,
+                            StringComparison.OrdinalIgnoreCase)
+                        && inFlight.ProcessorCount == desiredProcessorCount
+                        && inFlight.MemoryLimitMb == desiredMemoryLimitMb;
+
+                    if (!replenishMatchesTarget)
+                    {
+                        await CancelReplenishUnlockedAsync().ConfigureAwait(false);
+                    }
                 }
             }
 
@@ -600,7 +662,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
             if (_inFlightReplenish is not { Task: { IsCompleted: false } })
             {
-                if (Volatile.Read(ref _activeForegroundColdBoots) > 0)
+                if (isSystemSuspended || IsSystemSuspended() || Volatile.Read(ref _activeForegroundColdBoots) > 0)
                 {
                     return;
                 }
@@ -611,6 +673,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     return;
                 }
 
+                CancelPendingDeferredReconcile();
                 ScheduleReplenishUnlocked(
                     template,
                     baseImage,
@@ -870,7 +933,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                // Detach without canceling the in-flight replenish so the almost-ready VM still parks in _standby.
+                // Detach without canceling the in-flight replenish so the almost-ready VM still parks in _standby
+                // (unless the host is now suspended, in which case defer the orphaned background boot cleanly).
                 if (!inFlight.TryDetachAdopter(request))
                 {
                     // Replenish already closed/claimed the adopter slot right as the caller canceled: never leak the VM.
@@ -880,6 +944,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                         await TeardownClaimedHandleAsync(orphanedHandle).ConfigureAwait(false);
                         ScheduleDeferredReconcileForPostClaim();
                     }
+                }
+                else if (IsSystemSuspended())
+                {
+                    ScheduleSleepCancelForInFlightReplenish();
                 }
 
                 throw;
@@ -1269,7 +1337,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
         if (remaining == 0
             && Volatile.Read(ref _disposed) == 0
-            && !_poolCts.IsCancellationRequested
+            && !IsSystemSuspended()
             && _lastKnownEnabled
             && Volatile.Read(ref _standby) is null
             && Volatile.Read(ref _isPreparing) == 0)
@@ -1323,7 +1391,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private void ScheduleDeferredReconcileForPostClaim()
     {
         if (Volatile.Read(ref _disposed) != 0
-            || _poolCts.IsCancellationRequested
+            || IsSystemSuspended()
             || !_lastKnownEnabled)
         {
             return;
@@ -1335,33 +1403,37 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         ScheduleDeferredReconcile(delay);
     }
 
-    private void ScheduleDeferredReconcile(TimeSpan delay)
+    private void ScheduleDeferredReconcile(TimeSpan delay, bool requireLastKnownEnabled = true)
     {
         if (Volatile.Read(ref _disposed) != 0
-            || _poolCts.IsCancellationRequested
-            || !_lastKnownEnabled)
+            || IsSystemSuspended()
+            || (requireLastKnownEnabled && !_lastKnownEnabled))
         {
             return;
         }
 
         if (delay <= TimeSpan.Zero)
         {
-            ScheduleBackgroundReconcile();
+            ScheduleBackgroundReconcile(requireLastKnownEnabled);
             return;
         }
 
         CancellationTokenSource? previousCts = null;
         CancellationToken deferredToken;
+        CancellationToken poolToken;
 
         lock (_retryLock)
         {
-            if (Volatile.Read(ref _disposed) != 0 || _poolCts.IsCancellationRequested)
+            if (Volatile.Read(ref _disposed) != 0
+                || _poolCts.IsCancellationRequested
+                || IsSystemSuspended())
             {
                 return;
             }
 
+            poolToken = _poolCts.Token;
             previousCts = _deferredReconcileCts;
-            var nextCts = CancellationTokenSource.CreateLinkedTokenSource(_poolCts.Token);
+            var nextCts = CancellationTokenSource.CreateLinkedTokenSource(poolToken);
             _deferredReconcileCts = nextCts;
             deferredToken = nextCts.Token;
         }
@@ -1374,16 +1446,18 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 try
                 {
                     await Task.Delay(delay, deferredToken).ConfigureAwait(false);
-                    if (Volatile.Read(ref _disposed) != 0 || deferredToken.IsCancellationRequested)
+                    if (Volatile.Read(ref _disposed) != 0
+                        || deferredToken.IsCancellationRequested
+                        || IsSystemSuspended())
                     {
                         return;
                     }
 
-                    await ReconcileAsync(_poolCts.Token).ConfigureAwait(false);
+                    await ReconcileAsync(poolToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
-                    // Expected when superseded by a newer reconcile, disable, or pool disposal.
+                    // Expected when superseded by a newer reconcile, sleep, disable, or pool disposal.
                 }
                 catch (ObjectDisposedException)
                 {
@@ -1409,6 +1483,69 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         DisposeCancellationSourceBestEffort(deferredCts);
     }
 
+    private bool TryGetPoolToken(out CancellationToken poolToken)
+    {
+        lock (_retryLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || _poolCts.IsCancellationRequested)
+            {
+                poolToken = default;
+                return false;
+            }
+
+            poolToken = _poolCts.Token;
+            return true;
+        }
+    }
+
+    private void ScheduleSleepCancelForInFlightReplenish()
+    {
+        if (!TryGetPoolToken(out CancellationToken poolToken))
+        {
+            return;
+        }
+
+        _ = Task.Run(
+            async () =>
+            {
+                try
+                {
+                    await _gate.WaitAsync(poolToken).ConfigureAwait(false);
+                    try
+                    {
+                        if (Volatile.Read(ref _disposed) != 0 || !IsSystemSuspended())
+                        {
+                            return;
+                        }
+
+                        if (_inFlightReplenish is { Task: { IsCompleted: false } } inFlight && !inFlight.HasAdopter)
+                        {
+                            inFlight.MarkDeferredForSystemSleep();
+                            LogStandbyDeferredForSleep(_logger, inFlight.TemplateId);
+                            await CancelReplenishUnlockedAsync().ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        _gate.Release();
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected during pool shutdown.
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Pool disposed concurrently.
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    LogReplenishFailed(_logger, ex);
+                }
+            },
+            CancellationToken.None);
+    }
+
     private static void DisposeCancellationSourceBestEffort(CancellationTokenSource? cts)
     {
         if (cts is null)
@@ -1430,9 +1567,12 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
     }
 
-    private void ScheduleBackgroundReconcile()
+    private void ScheduleBackgroundReconcile(bool requireLastKnownEnabled = true)
     {
-        if (Volatile.Read(ref _disposed) != 0 || _poolCts.IsCancellationRequested)
+        if (Volatile.Read(ref _disposed) != 0
+            || IsSystemSuspended()
+            || (requireLastKnownEnabled && !_lastKnownEnabled)
+            || !TryGetPoolToken(out CancellationToken poolToken))
         {
             return;
         }
@@ -1442,7 +1582,12 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             {
                 try
                 {
-                    await ReconcileAsync(_poolCts.Token).ConfigureAwait(false);
+                    if (Volatile.Read(ref _disposed) != 0 || IsSystemSuspended())
+                    {
+                        return;
+                    }
+
+                    await ReconcileAsync(poolToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -1533,6 +1678,12 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (IsSystemSuspended() && !inFlight.HasAdopter)
+            {
+                inFlight.MarkDeferredForSystemSleep();
+                return;
+            }
+
             if (ShouldYieldToForegroundColdBoot(inFlight))
             {
                 yieldedToForeground = true;
@@ -1732,6 +1883,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     }
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
                 if (!guestReady)
                 {
                     throw new InvalidOperationException(
@@ -2036,15 +2188,21 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
-            _activityLog?.CompleteOperation(
-                standbyOpId,
-                ActivitySeverity.Info,
-                SandvisorLocalizer.Format("Activity.StandbyCanceled", template.Name),
-                titleKey: "Activity.StandbyCanceled",
-                titleArgs: [template.Name],
-                diagnosticTrace: string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"vmId={computeSystemId}\ntemplateId={template.Id}\nmode=WarmStandby\nnetwork={networkMode}\nstatus=Canceled"));
+            if (standbyOpId != 0)
+            {
+                string cancelStatus = inFlight.IsDeferredForSystemSleep
+                    ? "DeferredForSystemSleep"
+                    : "Canceled";
+                _activityLog?.CompleteOperation(
+                    standbyOpId,
+                    ActivitySeverity.Info,
+                    SandvisorLocalizer.Format("Activity.StandbyCanceled", template.Name),
+                    titleKey: "Activity.StandbyCanceled",
+                    titleArgs: [template.Name],
+                    diagnosticTrace: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"vmId={computeSystemId}\ntemplateId={template.Id}\nmode=WarmStandby\nnetwork={networkMode}\nstatus={cancelStatus}"));
+            }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -2136,6 +2294,15 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                         && Volatile.Read(ref _standby) is null)
                     {
                         ScheduleDeferredReconcileForPostClaim();
+                    }
+                    else if (inFlight.IsDeferredForSystemSleep
+                        && !IsSystemSuspended()
+                        && Volatile.Read(ref _standby) is null)
+                    {
+                        // Dekker handoff: if this replenish self-deferred during a brief sleep flap that
+                        // already resumed before _inFlightReplenish cleared, re-arm reconciliation now so
+                        // the pool never wedges empty while awake.
+                        ScheduleDeferredReconcile(PostResumeReconcileDelay, requireLastKnownEnabled: false);
                     }
                 }
             }
@@ -2453,7 +2620,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private void ScheduleBoundedRetryIfEligible(long failedGeneration, int failureCount)
     {
         if (Volatile.Read(ref _disposed) != 0
-            || _poolCts.IsCancellationRequested
+            || IsSystemSuspended()
             || !_lastKnownEnabled)
         {
             return;
@@ -2468,37 +2635,26 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         TimeSpan delay = delays[failureCount - 1];
         CancellationTokenSource? previousCts = null;
         CancellationToken retryToken;
+        CancellationToken poolToken;
 
         lock (_retryLock)
         {
             if (Volatile.Read(ref _disposed) != 0
                 || _poolCts.IsCancellationRequested
+                || IsSystemSuspended()
                 || Volatile.Read(ref _replenishGeneration) != failedGeneration)
             {
                 return;
             }
 
+            poolToken = _poolCts.Token;
             previousCts = _retryCts;
-            var nextCts = CancellationTokenSource.CreateLinkedTokenSource(_poolCts.Token);
+            var nextCts = CancellationTokenSource.CreateLinkedTokenSource(poolToken);
             _retryCts = nextCts;
             retryToken = nextCts.Token;
         }
 
-        if (previousCts is not null)
-        {
-            try
-            {
-                previousCts.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Already disposed concurrently.
-            }
-            finally
-            {
-                previousCts.Dispose();
-            }
-        }
+        DisposeCancellationSourceBestEffort(previousCts);
 
         _ = Task.Run(
             async () =>
@@ -2512,16 +2668,17 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
                     if (Volatile.Read(ref _disposed) != 0
                         || retryToken.IsCancellationRequested
+                        || IsSystemSuspended()
                         || Volatile.Read(ref _replenishGeneration) != failedGeneration)
                     {
                         return;
                     }
 
-                    await ReconcileCoreAsync(fromAutomaticRetry: true, _poolCts.Token).ConfigureAwait(false);
+                    await ReconcileCoreAsync(fromAutomaticRetry: true, poolToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
-                    // Expected when canceled by newer reconcile, disable, or pool disposal.
+                    // Expected when canceled by newer reconcile, sleep, disable, or pool disposal.
                 }
                 catch (ObjectDisposedException)
                 {
@@ -3045,4 +3202,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         string computeSystemId,
         string templateId,
         Exception exception);
+
+    [LoggerMessage(
+        EventId = 1017,
+        Level = LogLevel.Information,
+        Message = "Deferring in-flight warm standby pre-boot for template {TemplateId} because the host entered sleep or Modern Standby.")]
+    private static partial void LogStandbyDeferredForSleep(ILogger logger, string templateId);
 }

@@ -313,6 +313,7 @@ internal sealed partial class GuestControlClient
 
         while (!deadlineCts.IsCancellationRequested)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (vmExitTask is not null && vmExitTask.IsCompleted)
             {
                 LogGuestAgentWaitVmExited(
@@ -388,6 +389,7 @@ internal sealed partial class GuestControlClient
                 if (vmExitTask is not null)
                 {
                     Task completed = await Task.WhenAny(delayTask, vmExitTask).ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (completed == vmExitTask)
                     {
                         LogGuestAgentWaitVmExited(
@@ -414,6 +416,7 @@ internal sealed partial class GuestControlClient
             }
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         LogGuestAgentWaitTimedOut(
             _logger,
             runtimeVmId,

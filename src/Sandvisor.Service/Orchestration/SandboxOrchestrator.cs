@@ -58,6 +58,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly SandboxTelemetryCoordinator _telemetryCoordinator;
     private readonly UpdateStagingCoordinator _updateStagingCoordinator;
     private readonly IHostPrerequisiteProbe? _prerequisiteProbe;
+    private readonly SystemPowerMonitor? _injectedPowerMonitor;
     private readonly HostPrerequisiteRemediationService _remediationService;
     private readonly ILogger<SandboxOrchestrator> _logger;
     private readonly Action<bool>? _onDebugLogLevelChanged;
@@ -70,6 +71,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         new(StringComparer.OrdinalIgnoreCase);
 
     private HostPrerequisiteReport? _hostPrerequisites;
+    private SystemPowerMonitor? _powerMonitor;
     private IReadOnlyList<HostGpuDeviceInfo>? _cachedHostGpus;
     private long _gpuCacheExpiresAtMs;
     private long _vhdxSizeCacheEpoch;
@@ -101,7 +103,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             templateProvisioningHook: null,
             adminSessionLeaseManager: null,
             hostPrerequisiteProbe: null,
-            hostRemediationExecutor: null)
+            hostRemediationExecutor: null,
+            systemPowerMonitor: null)
     {
     }
 
@@ -119,7 +122,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         AdminSessionLeaseManager? adminSessionLeaseManager = null,
         Action? onBeforeDiagnosticsExport = null,
         IHostPrerequisiteProbe? hostPrerequisiteProbe = null,
-        IHostRemediationExecutor? hostRemediationExecutor = null)
+        IHostRemediationExecutor? hostRemediationExecutor = null,
+        SystemPowerMonitor? systemPowerMonitor = null)
         : this(
             configStore,
             hcsComputeManager,
@@ -134,7 +138,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             templateProvisioningHook,
             adminSessionLeaseManager,
             hostPrerequisiteProbe,
-            hostRemediationExecutor)
+            hostRemediationExecutor,
+            systemPowerMonitor)
     {
     }
 
@@ -152,7 +157,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         TemplateProvisioningHook? templateProvisioningHook,
         AdminSessionLeaseManager? adminSessionLeaseManager,
         IHostPrerequisiteProbe? hostPrerequisiteProbe,
-        IHostRemediationExecutor? hostRemediationExecutor)
+        IHostRemediationExecutor? hostRemediationExecutor,
+        SystemPowerMonitor? systemPowerMonitor)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(hcsComputeManager);
@@ -167,6 +173,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _vhdxManager = vhdxManager;
         _warmStandbyPool = warmStandbyPool;
         _prerequisiteProbe = hostPrerequisiteProbe;
+        _injectedPowerMonitor = systemPowerMonitor;
         _logger = logger ?? NullLogger<SandboxOrchestrator>.Instance;
         _onDebugLogLevelChanged = onDebugLogLevelChanged;
         _onBeforeDiagnosticsExport = onBeforeDiagnosticsExport;
@@ -301,7 +308,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             HostEnvironmentService.EnsureHostVirtualizationPrerequisites(_logger);
             Volatile.Write(ref _hostVirtualizationInitialized, 1);
 
-            // Crash-recovery orphan reconciliation BEFORE launching warm standby VMs.
+            // Crash-recovery orphan reconciliation BEFORE enabling power-resume reconciliation or launching warm standby VMs.
             await HostEnvironmentService.CleanupOrphanedResourcesAsync(
                 _hcsComputeManager,
                 _hcnNetworkManager,
@@ -310,22 +317,32 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 _logger,
                 cancellationToken).ConfigureAwait(false);
 
+            InitializeSystemPowerMonitor();
+
             if (state.Settings.EnableWarmStandby)
             {
                 await _warmStandbyPool.StartAsync(cancellationToken).ConfigureAwait(false);
             }
         }
-        else if (!prerequisiteReport.IsRuntimeReady)
-        {
-            LogDegradedModeStartup(
-                _logger,
-                prerequisiteReport.FailedRuntimeRequiredCount,
-                prerequisiteReport.IsRebootPending,
-                prerequisiteReport.IsOsSupported);
-        }
         else
         {
-            LogNonElevatedStartup(_logger);
+            if (isElevated || _injectedPowerMonitor is not null)
+            {
+                InitializeSystemPowerMonitor();
+            }
+
+            if (!prerequisiteReport.IsRuntimeReady)
+            {
+                LogDegradedModeStartup(
+                    _logger,
+                    prerequisiteReport.FailedRuntimeRequiredCount,
+                    prerequisiteReport.IsRebootPending,
+                    prerequisiteReport.IsOsSupported);
+            }
+            else
+            {
+                LogNonElevatedStartup(_logger);
+            }
         }
 
         LogOrchestratorInitialized(_logger, _configStore.DataRootPath, state.Sandboxes.Count, state.Templates.Count);
@@ -562,6 +579,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         }
 
         await _orchestratorCts.CancelAsync().ConfigureAwait(false);
+        DisposeSystemPowerMonitor();
         await _remediationService.DisposeAsync().ConfigureAwait(false);
         await _provisioningService.DisposeAsync().ConfigureAwait(false);
         await _templateProvisioningService.DisposeAsync().ConfigureAwait(false);
@@ -582,6 +600,82 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     internal void RegisterRunningSessionForTesting(ActiveSandboxSession session)
     {
         _runtimeCoordinator.RegisterRunningSessionInternal(session);
+    }
+
+    private void InitializeSystemPowerMonitor()
+    {
+        if (_powerMonitor is not null)
+        {
+            return;
+        }
+
+        bool createdLocally = false;
+        SystemPowerMonitor? monitor = _injectedPowerMonitor;
+        if (monitor is null && _prerequisiteProbe is null)
+        {
+            monitor = new SystemPowerMonitor(new LoggerDiagnosticSinkAdapter(_logger));
+            createdLocally = true;
+        }
+
+        if (monitor is null)
+        {
+            return;
+        }
+
+        // Subscribe BEFORE Start() enables event dispatch so no transition between Start() and
+        // handler registration can be dropped. Start() suppresses spurious initial notifications.
+        _powerMonitor = monitor;
+        _warmStandbyPool.AttachSystemPowerGuard(() => monitor.IsSystemSuspended);
+        monitor.PowerStateChanged += OnHostPowerStateChanged;
+
+        if (createdLocally)
+        {
+            try
+            {
+                monitor.Start();
+            }
+            catch
+            {
+                DisposeSystemPowerMonitor();
+                throw;
+            }
+        }
+
+        LogSystemPowerMonitorReady(_logger, monitor.IsModernStandbyPlatform, monitor.IsSystemSuspended);
+    }
+
+    private void DisposeSystemPowerMonitor()
+    {
+        SystemPowerMonitor? monitor = Interlocked.Exchange(ref _powerMonitor, null);
+        if (monitor is null)
+        {
+            return;
+        }
+
+        monitor.PowerStateChanged -= OnHostPowerStateChanged;
+        if (!ReferenceEquals(monitor, _injectedPowerMonitor))
+        {
+            monitor.Dispose();
+        }
+    }
+
+    private void OnHostPowerStateChanged(bool isSuspended)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        if (isSuspended)
+        {
+            LogHostEnteredPowerSuspend(_logger);
+        }
+        else
+        {
+            LogHostResumedFromPowerSuspend(_logger);
+        }
+
+        _warmStandbyPool.NotifySystemPowerStateChanged(isSuspended);
     }
 
     private void OnManualTemplateSealed(SoftwareTemplateRecord template)
@@ -2208,4 +2302,25 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         Level = LogLevel.Warning,
         Message = "Warm standby reconciliation after host environment hot recovery failed.")]
     private static partial void LogHotRecoveryReconcileWarning(ILogger logger, Exception exception);
+
+    [LoggerMessage(
+        EventId = 2049,
+        Level = LogLevel.Information,
+        Message = "Host power monitor initialized (modernStandby={ModernStandby}, initiallySuspended={InitiallySuspended}).")]
+    private static partial void LogSystemPowerMonitorReady(
+        ILogger logger,
+        bool modernStandby,
+        bool initiallySuspended);
+
+    [LoggerMessage(
+        EventId = 2050,
+        Level = LogLevel.Information,
+        Message = "Host entered sleep or Modern Standby; pausing warm standby replenishment until resume.")]
+    private static partial void LogHostEnteredPowerSuspend(ILogger logger);
+
+    [LoggerMessage(
+        EventId = 2051,
+        Level = LogLevel.Information,
+        Message = "Host resumed from sleep or Modern Standby; scheduling warm standby reconciliation.")]
+    private static partial void LogHostResumedFromPowerSuspend(ILogger logger);
 }
