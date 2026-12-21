@@ -94,7 +94,7 @@ internal sealed class InstallerEngine
     }
 
     public const string ProductName = "Sandvisor";
-    public const string PublisherName = "Sandvisor";
+    public const string PublisherName = "JerryLinLinLin";
     public const string ProjectUrl = "https://github.com/JerryLinLinLin/sandvisor";
     public const string HelpUrl = "https://github.com/JerryLinLinLin/sandvisor/issues";
     public const int ExitCodeRebootRequired = 3010;
