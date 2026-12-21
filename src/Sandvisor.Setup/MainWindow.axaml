@@ -11,6 +11,9 @@
         CanResize="False"
         WindowStartupLocation="CenterScreen"
         WindowDecorations="BorderOnly"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaTitleBarHeightHint="44"
+        Win32Properties.WindowCornerPreference="Round"
         Background="{DynamicResource SurfaceBackground}">
 
   <Window.Resources>
@@ -88,9 +91,7 @@
     </DataTemplate>
   </Window.Resources>
 
-  <Border BorderBrush="{DynamicResource BorderHairline}"
-          BorderThickness="1"
-          Background="{DynamicResource SurfaceBackground}">
+  <Border Background="{DynamicResource SurfaceBackground}">
     <Panel>
       <Grid RowDefinitions="44,*">
 

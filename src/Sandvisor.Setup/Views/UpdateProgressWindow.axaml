@@ -13,6 +13,7 @@
         WindowDecorations="BorderOnly"
         ExtendClientAreaToDecorationsHint="True"
         ExtendClientAreaTitleBarHeightHint="40"
+        Win32Properties.WindowCornerPreference="Round"
         Background="{DynamicResource SurfaceBackground}">
 
   <Border Padding="22,20,22,20"

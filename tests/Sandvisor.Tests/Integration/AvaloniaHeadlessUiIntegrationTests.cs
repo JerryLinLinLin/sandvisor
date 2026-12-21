@@ -13698,6 +13698,143 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         }
     }
 
+    [AvaloniaFact]
+    public void SetupInstallUninstallAndUpdateWindowsUseWin11RoundedCornersWithoutInnerSquareBorder()
+    {
+        Assembly setupAssembly = SetupAndCliSecurityIntegrationTests.LoadSetupAssembly();
+        Type optionsType = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
+        Type setupVmType = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupViewModel", throwOnError: true)!;
+        Type screenEnum = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupScreen", throwOnError: true)!;
+        Type opModeEnum = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupOperationMode", throwOnError: true)!;
+        Type setupWindowType = setupAssembly.GetType("Sandvisor.Setup.MainWindow", throwOnError: true)!;
+        Type updateVmType = setupAssembly.GetType("Sandvisor.Setup.ViewModels.UpdateProgressViewModel", throwOnError: true)!;
+        Type updateWindowType = setupAssembly.GetType("Sandvisor.Setup.Views.UpdateProgressWindow", throwOnError: true)!;
+
+        string[] setupArgs = ["--lang", "zh-CN", "--theme", "light"];
+        object setupOptions = optionsType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!
+            .Invoke(null, [setupArgs])!;
+        object setupVm = Activator.CreateInstance(
+            setupVmType,
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+            binder: null,
+            args: [setupOptions],
+            culture: null)!;
+
+        Window setupWindow = (Window)Activator.CreateInstance(
+            setupWindowType,
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+            binder: null,
+            args: [setupVm],
+            culture: null)!;
+        setupWindow.Styles.Add(new global::Avalonia.Markup.Xaml.Styling.StyleInclude(new Uri("avares://Sandvisor.Setup/App.axaml"))
+        {
+            Source = new Uri("avares://Sandvisor.Setup/Styles/SetupTheme.axaml"),
+        });
+
+        string[] updateArgs = ["--update", "--lang", "zh-CN", "--theme", "light"];
+        object updateOptions = optionsType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!
+            .Invoke(null, [updateArgs])!;
+        object updateVm = Activator.CreateInstance(
+            updateVmType,
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+            binder: null,
+            args: [updateOptions],
+            culture: null)!;
+
+        // Prevent UpdateProgressWindow.OnWindowOpened from running a real upgrade workflow during headless rendering.
+        FieldInfo startedField = updateVmType.GetField("_started", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        startedField.SetValue(updateVm, true);
+        updateVmType.GetProperty("ProgressPercent")!.SetValue(updateVm, 62);
+
+        Window updateWindow = (Window)Activator.CreateInstance(
+            updateWindowType,
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+            binder: null,
+            args: [updateVm],
+            culture: null)!;
+        updateWindow.Styles.Add(new global::Avalonia.Markup.Xaml.Styling.StyleInclude(new Uri("avares://Sandvisor.Setup/App.axaml"))
+        {
+            Source = new Uri("avares://Sandvisor.Setup/Styles/SetupTheme.axaml"),
+        });
+
+        setupWindow.Show();
+        updateWindow.Show();
+        try
+        {
+            // Fixed-size BorderOnly windows lose both WS_CAPTION and WS_THICKFRAME on Win32,
+            // so both Setup windows must explicitly request DWMWCP_ROUND and extended DWM chrome
+            // without a 1px inner square Border fighting the native Windows 11 rounded border.
+            Assert.False(setupWindow.CanResize);
+            Assert.Equal(WindowDecorations.BorderOnly, setupWindow.WindowDecorations);
+            Assert.True(setupWindow.ExtendClientAreaToDecorationsHint);
+            Assert.Equal(44d, setupWindow.ExtendClientAreaTitleBarHeightHint);
+            Assert.Equal(
+                Win32Properties.WindowCornerPreference.Round,
+                Win32Properties.GetWindowCornerPreference(setupWindow));
+            Border setupRootBorder = Assert.IsType<Border>(setupWindow.Content);
+            Assert.Equal(default, setupRootBorder.BorderThickness);
+
+            Assert.False(updateWindow.CanResize);
+            Assert.Equal(WindowDecorations.BorderOnly, updateWindow.WindowDecorations);
+            Assert.True(updateWindow.ExtendClientAreaToDecorationsHint);
+            Assert.Equal(40d, updateWindow.ExtendClientAreaTitleBarHeightHint);
+            Assert.Equal(
+                Win32Properties.WindowCornerPreference.Round,
+                Win32Properties.GetWindowCornerPreference(updateWindow));
+            Border updateRootBorder = Assert.IsType<Border>(updateWindow.Content);
+            Assert.Equal(default, updateRootBorder.BorderThickness);
+
+            PropertyInfo currentScreenProp = setupVmType.GetProperty("CurrentScreen")!;
+            PropertyInfo opModeProp = setupVmType.GetProperty("OperationMode")!;
+            object readyScreen = Enum.Parse(screenEnum, "Ready");
+            object uninstallConfirmScreen = Enum.Parse(screenEnum, "UninstallConfirm");
+            object installMode = Enum.Parse(opModeEnum, "Install");
+            object uninstallMode = Enum.Parse(opModeEnum, "Uninstall");
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                // Install Ready (Light & Dark)
+                opModeProp.SetValue(setupVm, installMode);
+                currentScreenProp.SetValue(setupVm, readyScreen);
+                setupWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Light;
+                PumpUi(setupWindow);
+                CaptureIfRequested(setupWindow, captureDir, "ui-setup-install-ready-light.png", minWidth: 500, minHeight: 400);
+
+                setupWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Dark;
+                PumpUi(setupWindow);
+                CaptureIfRequested(setupWindow, captureDir, "ui-setup-install-ready-dark.png", minWidth: 500, minHeight: 400);
+
+                // Uninstall Confirm (Light & Dark)
+                opModeProp.SetValue(setupVm, uninstallMode);
+                currentScreenProp.SetValue(setupVm, uninstallConfirmScreen);
+                setupWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Light;
+                PumpUi(setupWindow);
+                CaptureIfRequested(setupWindow, captureDir, "ui-setup-uninstall-confirm-light.png", minWidth: 500, minHeight: 400);
+
+                setupWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Dark;
+                PumpUi(setupWindow);
+                CaptureIfRequested(setupWindow, captureDir, "ui-setup-uninstall-confirm-dark.png", minWidth: 500, minHeight: 400);
+
+                // Update Progress (Light & Dark)
+                updateWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Light;
+                PumpUi(updateWindow);
+                CaptureIfRequested(updateWindow, captureDir, "ui-setup-update-progress-light.png", minWidth: 400, minHeight: 100);
+
+                updateWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Dark;
+                PumpUi(updateWindow);
+                CaptureIfRequested(updateWindow, captureDir, "ui-setup-update-progress-dark.png", minWidth: 400, minHeight: 100);
+            }
+        }
+        finally
+        {
+            updateVmType.GetProperty("IsCompleted")!.SetValue(updateVm, true);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            updateWindow.Close();
+            setupWindow.Close();
+        }
+    }
+
     [Fact]
     public void EmbeddedAppAndCoreLocaleCatalogsHaveCompleteKeyParityBetweenEnglishAndChinese()
     {

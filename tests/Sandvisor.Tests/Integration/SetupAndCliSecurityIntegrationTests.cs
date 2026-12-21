@@ -1817,6 +1817,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         [
             Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Program.cs"),
             Path.Combine(repoRoot, "src", "Sandvisor.Setup", "MainWindow.axaml"),
+            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Views", "UpdateProgressWindow.axaml"),
             Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Styles", "SetupTheme.axaml"),
             Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "RuntimeBootstrap.cs"),
             Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "InstallerEngine.cs"),
