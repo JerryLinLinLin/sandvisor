@@ -106,7 +106,8 @@ internal sealed record TrayBridgeResponse(
     bool Success,
     string? ErrorMessage = null,
     Dictionary<string, int>? TrackedWindowCounts = null,
-    IReadOnlyList<int>? WorkerProcessIds = null,
+    Dictionary<string, int>? WorkerProcessIdsBySandbox = null,
+    long? WorkerProcessIdsVersion = null,
     TrayUiWindowState? WindowState = null,
     UpdateStateSnapshot? UpdateState = null,
     int? UpdateApplyStatus = null);
@@ -120,7 +121,8 @@ internal sealed record TrayBridgeEvent(
     int? ExtendedDisconnectReason = null,
     IReadOnlyList<string>? ActivationArguments = null,
     string? OpenSandboxId = null,
-    IReadOnlyList<int>? WorkerProcessIds = null,
+    Dictionary<string, int>? WorkerProcessIdsBySandbox = null,
+    long? WorkerProcessIdsVersion = null,
     UpdateStateSnapshot? UpdateState = null);
 
 internal sealed record TrayBridgeEnvelope(
@@ -591,9 +593,11 @@ internal sealed class TrayHostBridgeClient : IDisposable
     private int _readLoopExited;
     private volatile bool _disposed;
 
+    private static readonly Dictionary<string, int> s_emptyWorkerPids = new(StringComparer.OrdinalIgnoreCase);
+
     public event Action<string, int>? WindowCountChanged;
 
-    public event Action<IReadOnlyList<int>>? WorkerProcessIdsChanged;
+    public event Action<IReadOnlyDictionary<string, int>, long?>? WorkerProcessIdsChanged;
 
     public event Action<string, string>? SessionError;
 
@@ -847,7 +851,9 @@ internal sealed class TrayHostBridgeClient : IDisposable
                 break;
 
             case TrayBridgeEvents.WorkerProcessIdsChanged:
-                WorkerProcessIdsChanged?.Invoke(evt.WorkerProcessIds ?? []);
+                WorkerProcessIdsChanged?.Invoke(
+                    evt.WorkerProcessIdsBySandbox ?? s_emptyWorkerPids,
+                    evt.WorkerProcessIdsVersion);
                 break;
 
             case TrayBridgeEvents.SessionError when !string.IsNullOrWhiteSpace(evt.SandboxId):
@@ -884,7 +890,8 @@ internal sealed class TrayBridgeRailController : IRailSessionController
     private readonly ConcurrentDictionary<string, int> _trackedWindowCounts = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _liveUpdatedSandboxIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _workerPidsLock = new();
-    private HashSet<int> _workerProcessIds = [];
+    private Dictionary<string, int> _workerProcessIdsBySandbox = new(StringComparer.OrdinalIgnoreCase);
+    private long _lastWorkerPidsVersion;
     private bool _disposed;
 
     public event Action<string, int>? WindowCountChanged;
@@ -903,16 +910,17 @@ internal sealed class TrayBridgeRailController : IRailSessionController
         _bridge.SessionDisconnected += OnBridgeSessionDisconnected;
     }
 
-    public bool IsWorkerProcess(int processId)
+    public bool IsWorkerProcessForSandbox(string sandboxId, int processId)
     {
-        if (_disposed || processId <= 0)
+        if (_disposed || processId <= 0 || string.IsNullOrWhiteSpace(sandboxId))
         {
             return false;
         }
 
         lock (_workerPidsLock)
         {
-            return _workerProcessIds.Contains(processId);
+            return _workerProcessIdsBySandbox.TryGetValue(sandboxId, out int workerPid)
+                && workerPid == processId;
         }
     }
 
@@ -941,9 +949,9 @@ internal sealed class TrayBridgeRailController : IRailSessionController
                 }
             }
 
-            if (resp.WorkerProcessIds is not null)
+            if (resp.WorkerProcessIdsBySandbox is not null)
             {
-                ReplaceWorkerProcessIds(resp.WorkerProcessIds);
+                ReplaceWorkerProcessIds(resp.WorkerProcessIdsBySandbox, resp.WorkerProcessIdsVersion);
             }
         }
     }
@@ -997,6 +1005,11 @@ internal sealed class TrayBridgeRailController : IRailSessionController
             throw new InvalidOperationException(
                 response.ErrorMessage ?? "Failed to connect RAIL display session via tray host.");
         }
+
+        if (response.WorkerProcessIdsBySandbox is not null)
+        {
+            ReplaceWorkerProcessIds(response.WorkerProcessIdsBySandbox, response.WorkerProcessIdsVersion);
+        }
     }
 
     public async Task DisconnectSandboxAsync(string sandboxId)
@@ -1007,11 +1020,16 @@ internal sealed class TrayBridgeRailController : IRailSessionController
         }
 
         _trackedWindowCounts.TryRemove(sandboxId, out _);
-        _ = await _bridge.SendRequestAsync(
+        RemoveWorkerProcessId(sandboxId);
+        TrayBridgeResponse response = await _bridge.SendRequestAsync(
             new TrayBridgeRequest(
                 RequestId: Guid.NewGuid().ToString("N"),
                 Command: TrayBridgeCommands.DisconnectSandbox,
                 SandboxId: sandboxId)).ConfigureAwait(false);
+        if (response.Success && response.WorkerProcessIdsBySandbox is not null)
+        {
+            ReplaceWorkerProcessIds(response.WorkerProcessIdsBySandbox, response.WorkerProcessIdsVersion);
+        }
     }
 
     public void UpdateBorderColor(string sandboxId, string accentColorHex, string? sandboxLabel = null)
@@ -1077,11 +1095,15 @@ internal sealed class TrayBridgeRailController : IRailSessionController
             }
         }
 
-        _ = await _bridge.SendRequestAsync(new TrayBridgeRequest(
+        TrayBridgeResponse response = await _bridge.SendRequestAsync(new TrayBridgeRequest(
             RequestId: Guid.NewGuid().ToString("N"),
             Command: TrayBridgeCommands.ReconcileRunningSandboxes,
             ActiveSandboxIds: [.. activeSandboxIds],
             IncludeMaintenanceInReconcile: includeMaintenance)).ConfigureAwait(false);
+        if (response.Success && response.WorkerProcessIdsBySandbox is not null)
+        {
+            ReplaceWorkerProcessIds(response.WorkerProcessIdsBySandbox, response.WorkerProcessIdsVersion);
+        }
     }
 
     public void Dispose()
@@ -1100,21 +1122,54 @@ internal sealed class TrayBridgeRailController : IRailSessionController
         _liveUpdatedSandboxIds.Clear();
         lock (_workerPidsLock)
         {
-            _workerProcessIds.Clear();
+            _workerProcessIdsBySandbox.Clear();
+            _lastWorkerPidsVersion = 0;
         }
     }
 
-    private void ReplaceWorkerProcessIds(IReadOnlyList<int> pids)
+    private void ReplaceWorkerProcessIds(IReadOnlyDictionary<string, int> pidsBySandbox, long? version)
     {
         lock (_workerPidsLock)
         {
-            _workerProcessIds = new HashSet<int>(pids);
+            if (version is long snapshotVersion)
+            {
+                if (snapshotVersion < _lastWorkerPidsVersion)
+                {
+                    return;
+                }
+
+                _lastWorkerPidsVersion = snapshotVersion;
+            }
+
+            var updatedMap = new Dictionary<string, int>(pidsBySandbox.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, int> entry in pidsBySandbox)
+            {
+                if (!string.IsNullOrWhiteSpace(entry.Key) && entry.Value > 0)
+                {
+                    updatedMap[entry.Key] = entry.Value;
+                }
+            }
+
+            _workerProcessIdsBySandbox = updatedMap;
         }
     }
 
-    private void OnBridgeWorkerProcessIdsChanged(IReadOnlyList<int> pids)
+    private void RemoveWorkerProcessId(string sandboxId)
     {
-        ReplaceWorkerProcessIds(pids);
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return;
+        }
+
+        lock (_workerPidsLock)
+        {
+            _workerProcessIdsBySandbox.Remove(sandboxId);
+        }
+    }
+
+    private void OnBridgeWorkerProcessIdsChanged(IReadOnlyDictionary<string, int> pidsBySandbox, long? version)
+    {
+        ReplaceWorkerProcessIds(pidsBySandbox, version);
     }
 
     private void OnBridgeWindowCountChanged(string sandboxId, int count)
@@ -1133,6 +1188,7 @@ internal sealed class TrayBridgeRailController : IRailSessionController
     {
         _liveUpdatedSandboxIds[sandboxId] = 1;
         _trackedWindowCounts.TryRemove(sandboxId, out _);
+        RemoveWorkerProcessId(sandboxId);
         SessionDisconnected?.Invoke(sandboxId, reason, extendedReason);
     }
 }

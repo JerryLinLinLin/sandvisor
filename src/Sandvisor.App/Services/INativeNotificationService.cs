@@ -11,7 +11,7 @@ public interface INativeNotificationService
 {
     bool IsMainWindowFocused { get; }
 
-    bool IsRailWindowFocused { get; }
+    bool IsRailWindowFocusedForSandbox(string sandboxId);
 
     void Show(
         string title,

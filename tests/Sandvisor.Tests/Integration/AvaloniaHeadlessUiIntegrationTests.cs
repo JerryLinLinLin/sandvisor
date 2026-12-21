@@ -2231,7 +2231,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
     {
         public bool IsMainWindowFocused { get; set; }
 
-        public bool IsRailWindowFocused { get; set; }
+        public string? FocusedRailSandboxId { get; set; }
+
+        public bool IsRailWindowFocusedForSandbox(string sandboxId) =>
+            !string.IsNullOrWhiteSpace(FocusedRailSandboxId)
+            && string.Equals(FocusedRailSandboxId, sandboxId, StringComparison.OrdinalIgnoreCase);
 
         public List<RecordedNativeNotification> Notifications { get; } = [];
 
@@ -11323,15 +11327,15 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             nativeNotifications.ClearAll();
             viewModel.Notifications.Clear();
             nativeNotifications.IsMainWindowFocused = true;
-            nativeNotifications.IsRailWindowFocused = false;
+            nativeNotifications.FocusedRailSandboxId = null;
             backend.LaunchWarningMessage = "VPN adapter offline; isolated in Air-Gapped mode.";
 
-            void OnRailWindowCreated(string _, int count)
+            void OnRailWindowCreated(string sandboxId, int count)
             {
                 if (count > 0)
                 {
                     nativeNotifications.IsMainWindowFocused = false;
-                    nativeNotifications.IsRailWindowFocused = true;
+                    nativeNotifications.FocusedRailSandboxId = sandboxId;
                 }
             }
 
@@ -11344,7 +11348,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             {
                 rail.WindowCountChanged -= OnRailWindowCreated;
                 backend.LaunchWarningMessage = null;
-                nativeNotifications.IsRailWindowFocused = false;
+                nativeNotifications.FocusedRailSandboxId = null;
             }
 
             Assert.Empty(nativeNotifications.ProgressUpdates);
@@ -16284,6 +16288,258 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         {
             SandvisorLocalizer.SetLanguage(originalLanguage);
             Registry.CurrentUser.DeleteSubKeyTree(testRegRoot, throwOnMissingSubKey: false);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task LaunchNotificationReadinessFocusSettlePerSandboxIsolationAndConcurrentLaunchesWorkCleanly()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorLaunchTiming_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        string appFile = Path.Combine(tempRoot, "installer.exe");
+        string folderDir = Path.Combine(tempRoot, "ProjectFolder");
+        Directory.CreateDirectory(folderDir);
+        await File.WriteAllTextAsync(appFile, "installer-stub");
+
+        try
+        {
+            var backend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.EnglishLanguageCode));
+            using var rail = new RecordingRailSessionController
+            {
+                AutoEmitWindowReadyOnLaunch = false,
+            };
+            var nativeNotifications = new RecordingNativeNotificationService
+            {
+                IsMainWindowFocused = false,
+            };
+
+            // 1. Direct shared RailLaunchReadinessWaiter: WindowReady vs WindowlessReady vs SessionFailed vs FocusSettle.
+            using (RailLaunchReadinessScope scope = RailLaunchReadinessWaiter.Begin(rail, "sbx-waiter-1", shouldWaitForReady: true))
+            {
+                rail.EmitSessionError("sbx-waiter-1", "Simulated early RAIL error");
+                RailLaunchReadinessResult failedResult = await scope.WaitAsync(
+                    backend,
+                    DateTimeOffset.UtcNow,
+                    readinessTimeout: TimeSpan.FromSeconds(5),
+                    windowlessProcessGrace: TimeSpan.FromSeconds(2),
+                    pollInterval: TimeSpan.FromMilliseconds(20));
+                Assert.Equal(RailLaunchReadinessKind.SessionFailed, failedResult.Kind);
+                Assert.Equal("Simulated early RAIL error", failedResult.ErrorMessage);
+                Assert.False(failedResult.IsReady);
+            }
+
+            nativeNotifications.FocusedRailSandboxId = string.Empty;
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(35);
+                nativeNotifications.FocusedRailSandboxId = "sbx-settle";
+            });
+            bool settledFocused = await RailLaunchReadinessWaiter.WaitForSandboxFocusSettleAsync(
+                nativeNotifications,
+                "sbx-settle",
+                allowSettleDelay: true,
+                settleTimeout: TimeSpan.FromMilliseconds(1000),
+                pollInterval: TimeSpan.FromMilliseconds(15));
+            Assert.True(settledFocused);
+
+            nativeNotifications.FocusedRailSandboxId = "sbx-other";
+            bool wrongSandboxFocused = await RailLaunchReadinessWaiter.WaitForSandboxFocusSettleAsync(
+                nativeNotifications,
+                "sbx-settle",
+                allowSettleDelay: false);
+            Assert.False(wrongSandboxFocused);
+
+            // 2. Background --ui launch where THIS sandbox's window appears and takes focus 35ms later:
+            //    progress toast is removed cleanly (NO redundant "Started in sandbox"), and completes
+            //    immediately without waiting for HomeLaunchResetDelayMs (1500ms).
+            nativeNotifications.ClearAll();
+            nativeNotifications.IsMainWindowFocused = false;
+            nativeNotifications.FocusedRailSandboxId = string.Empty;
+
+            using var viewModel = new MainViewModel(backend, rail, nativeNotifications)
+            {
+                HomeLaunchResetDelayMs = 1500,
+                ActivationBatchDelayMs = 0,
+                LaunchReadinessTimeout = TimeSpan.FromSeconds(5),
+                WindowlessProcessGrace = TimeSpan.FromSeconds(2),
+                LaunchReadinessPollInterval = TimeSpan.FromMilliseconds(25),
+                RailFocusSettleTimeout = TimeSpan.FromMilliseconds(800),
+            };
+            await viewModel.RefreshStateAsync();
+
+            Task singleBgLaunch = viewModel.HandleStartupArgumentsAsync(["--run-ephemeral", appFile]);
+            DateTime deadline = DateTime.UtcNow.AddSeconds(2);
+            while (rail.LaunchCalls.Count == 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            string bgSandboxId = Assert.Single(rail.LaunchCalls).SandboxId;
+            var swBg = System.Diagnostics.Stopwatch.StartNew();
+            rail.EmitWindowCount(bgSandboxId, 1);
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(35);
+                nativeNotifications.FocusedRailSandboxId = bgSandboxId;
+            });
+            await singleBgLaunch.WaitAsync(TimeSpan.FromSeconds(3));
+            swBg.Stop();
+
+            Assert.True(swBg.Elapsed < TimeSpan.FromMilliseconds(1000), $"Expected background focus completion without 1500ms UI hold, took {swBg.ElapsedMilliseconds}ms.");
+            Assert.Empty(nativeNotifications.Notifications);
+            Assert.Single(nativeNotifications.RemovedNotifications);
+
+            // 3. Concurrent multi-sandbox launches (Slow App A + Fast Folder B):
+            //    - Launch B finishes first, takes foreground focus (FocusedRailSandboxId = sandboxB),
+            //      removes ONLY Launch B's progress toast, and does NOT prematurely clear Launch A's Home progress!
+            //    - Launch A finishes later while Sandbox B is STILL focused:
+            //      IsRailWindowFocusedForSandbox(sandboxA) is FALSE, so Launch A still emits "Started in sandbox"!
+            nativeNotifications.ClearAll();
+            rail.LaunchCalls.Clear();
+            nativeNotifications.IsMainWindowFocused = false;
+            nativeNotifications.FocusedRailSandboxId = string.Empty;
+
+            var appLaunchGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var concurrentRunningLock = new Lock();
+            List<RunningSandboxInfo> concurrentRunningSandboxes = [];
+            string? sandboxAId = null;
+            string? sandboxBId = null;
+            int launchCounter = 0;
+            int simulateConcurrentVpnPhase = 0;
+
+            backend.CustomHandler = async (req, ct) =>
+            {
+                if (req.Command == IpcCommands.LaunchSandbox && req.Launch is not null)
+                {
+                    bool isAppLaunch = string.Equals(req.Launch.TargetPath, appFile, StringComparison.OrdinalIgnoreCase);
+                    if (isAppLaunch)
+                    {
+                        await appLaunchGate.Task.WaitAsync(ct);
+                    }
+                    else
+                    {
+                        Volatile.Write(ref simulateConcurrentVpnPhase, 1);
+                        await Task.Delay(350, ct);
+                        Volatile.Write(ref simulateConcurrentVpnPhase, 0);
+                    }
+
+                    int seq = Interlocked.Increment(ref launchCounter);
+                    string sbxId = isAppLaunch ? $"eph-app-{seq}" : $"eph-folder-{seq}";
+                    if (isAppLaunch)
+                    {
+                        sandboxAId = sbxId;
+                    }
+                    else
+                    {
+                        sandboxBId = sbxId;
+                    }
+
+                    var launchedInfo = new RunningSandboxInfo(
+                        sbxId,
+                        $"vm-{sbxId}",
+                        isAppLaunch ? "installer.exe" : "ProjectFolder",
+                        LifecycleMode.Ephemeral,
+                        SandboxInstanceState.Running,
+                        ActiveWindowCount: 0,
+                        ActiveProcessCount: 1,
+                        LocalRdpTunnelPort: 56000 + seq,
+                        BorderAccentHex: "#0066CC",
+                        GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                        ProtectedPasswordBase64: null,
+                        StartedAtUtc: DateTimeOffset.UtcNow,
+                        LaunchCommand: new GuestLaunchDescriptor(
+                            ExecutablePath: null,
+                            FilePath: isAppLaunch ? @"C:\Sandbox\Files\installer.exe" : @"C:\Sandbox\Shared\ProjectFolder",
+                            WorkingDirectory: null,
+                            Arguments: null));
+
+                    lock (concurrentRunningLock)
+                    {
+                        concurrentRunningSandboxes.Add(launchedInfo);
+                    }
+
+                    return new IpcResponse(req.RequestId, Success: true, LaunchedSandbox: launchedInfo);
+                }
+
+                if (req.Command == IpcCommands.GetStatus)
+                {
+                    List<RunningSandboxInfo> runningSnapshot;
+                    lock (concurrentRunningLock)
+                    {
+                        runningSnapshot = [.. concurrentRunningSandboxes];
+                    }
+
+                    // Simulate global ActiveLaunchPhase == ConfiguringVpn while a sibling launch is concurrently running.
+                    return new IpcResponse(
+                        req.RequestId,
+                        Success: true,
+                        State: CreateSeedState(SandvisorLocalizer.EnglishLanguageCode),
+                        RunningSandboxes: runningSnapshot,
+                        ActiveLaunchPhase: Volatile.Read(ref simulateConcurrentVpnPhase) != 0 ? "ConfiguringVpn" : null);
+                }
+
+                return null;
+            };
+
+            Task launchATask = viewModel.HandleStartupArgumentsAsync(["--run-ephemeral", appFile]);
+            deadline = DateTime.UtcNow.AddSeconds(2);
+            while (!viewModel.IsHomeLaunching && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.True(viewModel.IsHomeLaunching);
+
+            // Start concurrent Folder B while App A is still gated inside LaunchSandbox.
+            Task launchBTask = viewModel.HandleStartupArgumentsAsync(["--map-ro", folderDir]);
+            deadline = DateTime.UtcNow.AddSeconds(2);
+            while (sandboxBId is null || rail.LaunchCalls.Count == 0)
+            {
+                Assert.True(DateTime.UtcNow < deadline, "Timed out waiting for concurrent Folder B to reach RAIL attach.");
+                await Task.Delay(10);
+            }
+
+            // Folder B opens its Explorer window and takes foreground focus.
+            nativeNotifications.FocusedRailSandboxId = sandboxBId;
+            rail.EmitWindowCount(sandboxBId, 1);
+            await launchBTask.WaitAsync(TimeSpan.FromSeconds(2));
+
+            // Launch B finished while Launch A is still active: Home launching card must remain active for Launch A!
+            Assert.True(viewModel.IsHomeLaunching);
+            Assert.Empty(nativeNotifications.Notifications);
+            Assert.Single(nativeNotifications.RemovedNotifications);
+
+            // Non-VPN Launch A must never have been tricked into ConfiguringVpn by global ActiveLaunchPhase.
+            Assert.DoesNotContain(
+                nativeNotifications.ProgressUpdates,
+                p => string.Equals(p.StatusText, Loc.Instance.HomeLaunchStepVpn, StringComparison.Ordinal));
+
+            // Now let App A complete while Sandbox B STILL holds foreground focus.
+            appLaunchGate.TrySetResult();
+            deadline = DateTime.UtcNow.AddSeconds(2);
+            while (sandboxAId is null || rail.LaunchCalls.Count < 2)
+            {
+                Assert.True(DateTime.UtcNow < deadline, "Timed out waiting for App A to reach RAIL attach.");
+                await Task.Delay(10);
+            }
+
+            rail.EmitWindowCount(sandboxAId, 1);
+            await launchATask.WaitAsync(TimeSpan.FromSeconds(2));
+
+            Assert.False(viewModel.IsHomeLaunching);
+            RecordedNativeNotification appCompleted = Assert.Single(nativeNotifications.Notifications);
+            Assert.Equal(Loc.Instance.NotifyStartedTitle, appCompleted.Title);
+            Assert.Equal("installer.exe", appCompleted.Message);
+            Assert.Equal(sandboxAId, appCompleted.SandboxIdToOpen);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
         }
     }
 

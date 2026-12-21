@@ -22,7 +22,7 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
     private static readonly StrategyBasedComWrappers s_comWrappers = new();
 
     private readonly Func<bool> _isMainWindowFocusedProvider;
-    private readonly Func<bool>? _isRailWindowFocusedProvider;
+    private readonly Func<string, bool>? _isSandboxRailWindowFocusedProvider;
     private readonly Action<string?> _onNotificationActivated;
     private readonly Action<Sandvisor.Core.Models.ToastActivationPayload>? _onActionActivated;
     private readonly string _appUserModelId;
@@ -39,15 +39,15 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
     public WinRtToastNotificationService(
         Func<bool> isMainWindowFocusedProvider,
         Action<string?> onNotificationActivated,
-        Func<bool>? isRailWindowFocusedProvider = null,
         string? appUserModelId = null,
-        Action<Sandvisor.Core.Models.ToastActivationPayload>? onActionActivated = null)
+        Action<Sandvisor.Core.Models.ToastActivationPayload>? onActionActivated = null,
+        Func<string, bool>? isSandboxRailWindowFocusedProvider = null)
     {
         ArgumentNullException.ThrowIfNull(isMainWindowFocusedProvider);
         ArgumentNullException.ThrowIfNull(onNotificationActivated);
 
         _isMainWindowFocusedProvider = isMainWindowFocusedProvider;
-        _isRailWindowFocusedProvider = isRailWindowFocusedProvider;
+        _isSandboxRailWindowFocusedProvider = isSandboxRailWindowFocusedProvider;
         _onNotificationActivated = onNotificationActivated;
         _onActionActivated = onActionActivated;
         _appUserModelId = string.IsNullOrWhiteSpace(appUserModelId)
@@ -59,7 +59,15 @@ public sealed partial class WinRtToastNotificationService : INativeNotificationS
 
     public bool IsMainWindowFocused => !_disposed && _isMainWindowFocusedProvider();
 
-    public bool IsRailWindowFocused => !_disposed && (_isRailWindowFocusedProvider?.Invoke() == true);
+    public bool IsRailWindowFocusedForSandbox(string sandboxId)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return false;
+        }
+
+        return _isSandboxRailWindowFocusedProvider?.Invoke(sandboxId) == true;
+    }
 
     public void Show(
         string title,

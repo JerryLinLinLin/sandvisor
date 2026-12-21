@@ -57,7 +57,15 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         bool UseMultimon,
         bool RemoteProgramMode);
 
+    private const uint DwmwaCloak = 13u;
     private const uint DwmwaCloaked = 14u;
+    private const uint WsPopup = 0x80000000u;
+    private const uint WsVisible = 0x10000000u;
+    private const uint WsExToolWindow = 0x00000080u;
+    private const uint WsExNoActivate = 0x08000000u;
+    private const uint PmRemove = 0x0001u;
+    private const int ErrorClassAlreadyExists = 1410;
+    private const string CloakTestWindowClassName = "SandvisorCloakWinEventTestClass";
 
     private readonly string _tempRoot;
 
@@ -1457,6 +1465,286 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         return crc;
     }
 
+    [Fact]
+    public async Task SandboxBorderManagerDetectsDwmCloakTransitionsAndTrayBridgeTracksWorkerPidsPerSandbox()
+    {
+        // 1. Real Win32 + DWM test: toggle DWMWA_CLOAK on a tracked window and verify
+        //    SandboxBorderManager's EVENT_OBJECT_CLOAKED/UNCLOAKED hook updates VisibleWindowCountChanged
+        //    without any manual RefreshWindow or ShowWindow call.
+        Exception? staException = null;
+        int initialCount = -1;
+        int countAfterUncloak = -1;
+        int countAfterRecloak = -1;
+        bool observedUncloakEvent = false;
+        bool observedRecloakEvent = false;
+
+        var staThread = new Thread(() =>
+        {
+            nint hwnd = nint.Zero;
+            try
+            {
+                EnsureCloakTestWindowClassRegistered();
+
+                hwnd = CreateWindowExW(
+                    WsExToolWindow | WsExNoActivate,
+                    CloakTestWindowClassName,
+                    "Sandvisor Cloak Test Window",
+                    WsPopup | WsVisible,
+                    120,
+                    120,
+                    420,
+                    260,
+                    nint.Zero,
+                    nint.Zero,
+                    GetModuleHandleW(null),
+                    nint.Zero);
+                Assert.NotEqual(nint.Zero, hwnd);
+
+                int cloakOn = 1;
+                Assert.Equal(0, DwmSetWindowAttribute(hwnd, DwmwaCloak, ref cloakOn, sizeof(int)));
+
+                using var borderManager = new SandboxBorderManager();
+                borderManager.VisibleWindowCountChanged += (sandboxId, count) =>
+                {
+                    if (!string.Equals(sandboxId, "sbx-cloak", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+
+                    if (count == 1)
+                    {
+                        observedUncloakEvent = true;
+                    }
+                    else if (count == 0 && observedUncloakEvent)
+                    {
+                        observedRecloakEvent = true;
+                    }
+                };
+
+                borderManager.AttachBorder(hwnd, "sbx-cloak", "Cloak Test", "#0066CC");
+                PumpWin32Messages(TimeSpan.FromMilliseconds(80));
+                initialCount = borderManager.GetVisibleWindowCount("sbx-cloak");
+
+                int cloakOff = 0;
+                Assert.Equal(0, DwmSetWindowAttribute(hwnd, DwmwaCloak, ref cloakOff, sizeof(int)));
+                WaitForWin32Condition(() => observedUncloakEvent, TimeSpan.FromSeconds(2));
+                countAfterUncloak = borderManager.GetVisibleWindowCount("sbx-cloak");
+
+                Assert.Equal(0, DwmSetWindowAttribute(hwnd, DwmwaCloak, ref cloakOn, sizeof(int)));
+                WaitForWin32Condition(() => observedRecloakEvent, TimeSpan.FromSeconds(2));
+                countAfterRecloak = borderManager.GetVisibleWindowCount("sbx-cloak");
+            }
+            catch (Exception ex)
+            {
+                staException = ex;
+            }
+            finally
+            {
+                if (hwnd != nint.Zero && IsWindow(hwnd))
+                {
+                    _ = DestroyWindow(hwnd);
+                }
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Sandvisor.CloakWinEventTest",
+        };
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+
+        bool joined = await Task.Run(() => staThread.Join(TimeSpan.FromSeconds(10)), TestContext.Current.CancellationToken);
+        Assert.True(joined, "STA cloak test thread timed out.");
+        Assert.Null(staException);
+        Assert.Equal(0, initialCount);
+        Assert.True(observedUncloakEvent, "Expected EVENT_OBJECT_UNCLOAKED to mark tracked window visible.");
+        Assert.Equal(1, countAfterUncloak);
+        Assert.True(observedRecloakEvent, "Expected EVENT_OBJECT_CLOAKED to hide overlay and drop visible count to 0.");
+        Assert.Equal(0, countAfterRecloak);
+
+        // 2. Real Named Pipe TrayHostBridge test: ConnectAndLaunch synchronously returns WorkerProcessIdsBySandbox
+        //    so per-sandbox focus isolation works immediately with zero push-event race.
+        var userSid = new System.Security.Principal.SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        string pipeName = TrayHostBridgeServer.BuildRandomPipeName();
+        Dictionary<string, int> serverWorkers = new(StringComparer.OrdinalIgnoreCase);
+        long serverPidVersion = 0;
+
+        using var bridgeServer = new TrayHostBridgeServer(
+            pipeName,
+            userSid,
+            (request, _) =>
+            {
+                if (string.Equals(request.Command, TrayBridgeCommands.ConnectAndLaunch, StringComparison.OrdinalIgnoreCase)
+                    && request.Sandbox is not null)
+                {
+                    int fakePid = string.Equals(request.Sandbox.SandboxId, "sbx-alpha", StringComparison.OrdinalIgnoreCase)
+                        ? 41001
+                        : 41002;
+                    serverWorkers[request.Sandbox.SandboxId] = fakePid;
+                    long version = Interlocked.Increment(ref serverPidVersion);
+                    return Task.FromResult(new TrayBridgeResponse(
+                        request.RequestId,
+                        Success: true,
+                        WorkerProcessIdsBySandbox: new Dictionary<string, int>(serverWorkers, StringComparer.OrdinalIgnoreCase),
+                        WorkerProcessIdsVersion: version));
+                }
+
+                if (string.Equals(request.Command, TrayBridgeCommands.DisconnectSandbox, StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrWhiteSpace(request.SandboxId))
+                {
+                    serverWorkers.Remove(request.SandboxId);
+                    long version = Interlocked.Increment(ref serverPidVersion);
+                    return Task.FromResult(new TrayBridgeResponse(
+                        request.RequestId,
+                        Success: true,
+                        WorkerProcessIdsBySandbox: new Dictionary<string, int>(serverWorkers, StringComparer.OrdinalIgnoreCase),
+                        WorkerProcessIdsVersion: version));
+                }
+
+                if (string.Equals(request.Command, TrayBridgeCommands.GetTrackedWindowCounts, StringComparison.OrdinalIgnoreCase))
+                {
+                    long version = Interlocked.Increment(ref serverPidVersion);
+                    return Task.FromResult(new TrayBridgeResponse(
+                        request.RequestId,
+                        Success: true,
+                        TrackedWindowCounts: new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
+                        WorkerProcessIdsBySandbox: new Dictionary<string, int>(serverWorkers, StringComparer.OrdinalIgnoreCase),
+                        WorkerProcessIdsVersion: version));
+                }
+
+                return Task.FromResult(new TrayBridgeResponse(request.RequestId, Success: true));
+            });
+
+        using var bridgeClient = new TrayHostBridgeClient(pipeName);
+        Assert.True(bridgeClient.TryConnect());
+        using var bridgeRail = new TrayBridgeRailController(bridgeClient);
+
+        var sandboxAlpha = new RunningSandboxInfo(
+            "sbx-alpha", "vm-alpha", "Alpha", LifecycleMode.Ephemeral, SandboxInstanceState.Running,
+            0, 1, 55101, "#0066CC", SandvisorConstants.DefaultGuestUsername, null, DateTimeOffset.UtcNow);
+        var sandboxBeta = new RunningSandboxInfo(
+            "sbx-beta", "vm-beta", "Beta", LifecycleMode.Ephemeral, SandboxInstanceState.Running,
+            0, 1, 55102, "#0F766E", SandvisorConstants.DefaultGuestUsername, null, DateTimeOffset.UtcNow);
+
+        await bridgeRail.ConnectAndLaunchAsync(sandboxAlpha, new DeviceRedirectionSettings(), null, null, null, null, TestContext.Current.CancellationToken);
+        Assert.True(bridgeRail.IsWorkerProcessForSandbox("sbx-alpha", 41001));
+        Assert.False(bridgeRail.IsWorkerProcessForSandbox("sbx-beta", 41001));
+
+        await bridgeRail.ConnectAndLaunchAsync(sandboxBeta, new DeviceRedirectionSettings(), null, null, null, null, TestContext.Current.CancellationToken);
+        Assert.True(bridgeRail.IsWorkerProcessForSandbox("sbx-alpha", 41001));
+        Assert.True(bridgeRail.IsWorkerProcessForSandbox("sbx-beta", 41002));
+        Assert.False(bridgeRail.IsWorkerProcessForSandbox("sbx-alpha", 41002));
+
+        // Stale lower-version WorkerProcessIdsChanged event arriving out of order must NOT erase sbx-beta.
+        await bridgeServer.TryPushEventAsync(
+            new TrayBridgeEvent(
+                Kind: TrayBridgeEvents.WorkerProcessIdsChanged,
+                WorkerProcessIdsBySandbox: new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["sbx-alpha"] = 41001,
+                },
+                WorkerProcessIdsVersion: 1),
+            TestContext.Current.CancellationToken);
+        await Task.Delay(80, TestContext.Current.CancellationToken);
+        Assert.True(bridgeRail.IsWorkerProcessForSandbox("sbx-alpha", 41001));
+        Assert.True(bridgeRail.IsWorkerProcessForSandbox("sbx-beta", 41002));
+
+        await bridgeRail.DisconnectSandboxAsync("sbx-alpha");
+        Assert.False(bridgeRail.IsWorkerProcessForSandbox("sbx-alpha", 41001));
+        Assert.True(bridgeRail.IsWorkerProcessForSandbox("sbx-beta", 41002));
+    }
+
+    private static void EnsureCloakTestWindowClassRegistered()
+    {
+        unsafe
+        {
+            fixed (char* classNamePtr = CloakTestWindowClassName)
+            {
+                var wc = new CloakTestWndClassExW
+                {
+                    Size = (uint)sizeof(CloakTestWndClassExW),
+                    WndProc = &CloakTestWndProc,
+                    Instance = GetModuleHandleW(null),
+                    ClassName = classNamePtr,
+                };
+                ushort atom = RegisterClassExW(in wc);
+                if (atom == 0)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    Assert.Equal(ErrorClassAlreadyExists, err);
+                }
+            }
+        }
+    }
+
+    [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    private static nint CloakTestWndProc(nint hwnd, uint msg, nuint wParam, nint lParam)
+    {
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    private static void PumpWin32Messages(TimeSpan duration)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.Elapsed < duration)
+        {
+            while (PeekMessageW(out Win32TestMsg msg, nint.Zero, 0, 0, PmRemove))
+            {
+                _ = TranslateMessage(in msg);
+                _ = DispatchMessageW(in msg);
+            }
+
+            Thread.Sleep(5);
+        }
+    }
+
+    private static void WaitForWin32Condition(Func<bool> predicate, TimeSpan timeout)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (!predicate() && sw.Elapsed < timeout)
+        {
+            while (PeekMessageW(out Win32TestMsg msg, nint.Zero, 0, 0, PmRemove))
+            {
+                _ = TranslateMessage(in msg);
+                _ = DispatchMessageW(in msg);
+            }
+
+            if (!predicate())
+            {
+                Thread.Sleep(5);
+            }
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct CloakTestWndClassExW
+    {
+        public uint Size;
+        public uint Style;
+        public delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nint> WndProc;
+        public int ClassExtra;
+        public int WindowExtra;
+        public nint Instance;
+        public nint Icon;
+        public nint Cursor;
+        public nint Background;
+        public char* MenuName;
+        public char* ClassName;
+        public nint IconSmall;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Win32TestMsg
+    {
+        public nint Hwnd;
+        public uint Message;
+        public nuint WParam;
+        public nint LParam;
+        public uint Time;
+        public int PtX;
+        public int PtY;
+    }
+
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -1466,6 +1754,61 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool IsWindowVisible(nint hWnd);
+
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint CreateWindowExW(
+        uint dwExStyle,
+        string lpClassName,
+        string lpWindowName,
+        uint dwStyle,
+        int x,
+        int y,
+        int nWidth,
+        int nHeight,
+        nint hWndParent,
+        nint hMenu,
+        nint hInstance,
+        nint lpParam);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial ushort RegisterClassExW(in CloakTestWndClassExW lpwcx);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint DefWindowProcW(nint hWnd, uint msg, nuint wParam, nint lParam);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool DestroyWindow(nint hWnd);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool PeekMessageW(out Win32TestMsg lpMsg, nint hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool TranslateMessage(in Win32TestMsg lpMsg);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint DispatchMessageW(in Win32TestMsg lpMsg);
+
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint GetModuleHandleW(string? lpModuleName);
+
+    [LibraryImport("dwmapi.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int DwmSetWindowAttribute(
+        nint hwnd,
+        uint dwAttribute,
+        ref int pvAttribute,
+        int cbAttribute);
 
     [LibraryImport("dwmapi.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

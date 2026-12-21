@@ -1012,6 +1012,8 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         string? launchAttr = toastElement.Attribute("launch")?.Value;
         Assert.True(ToastXmlBuilder.TryParseSandboxIdFromArguments(launchAttr, out string? parsedSandboxId));
         Assert.Equal("sbx-alpha/1&2", parsedSandboxId);
+        Assert.Null(toastElement.Attribute("duration"));
+        Assert.Null(toastElement.Attribute("scenario"));
         Assert.NotNull(toastElement.Element("audio"));
         Assert.Equal("true", toastElement.Element("audio")!.Attribute("silent")?.Value);
 
@@ -1020,10 +1022,13 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
             message: "Service unreachable",
             severity: NativeNotificationSeverity.Error);
         XDocument errorDoc = XDocument.Parse(errorXml);
+        Assert.Null(errorDoc.Root!.Attribute("duration"));
         Assert.Null(errorDoc.Root!.Element("audio"));
 
         string progressXml = ToastXmlBuilder.BuildProgressToastXml("Starting in sandbox");
         XDocument progressDoc = XDocument.Parse(progressXml);
+        Assert.Equal("long", progressDoc.Root!.Attribute("duration")?.Value);
+        Assert.Null(progressDoc.Root!.Attribute("scenario"));
         XElement progressElement = Assert.Single(progressDoc.Descendants("progress"));
         Assert.Equal("{progressTitle}", progressElement.Attribute("title")?.Value);
         Assert.Equal("{progressValue}", progressElement.Attribute("value")?.Value);
