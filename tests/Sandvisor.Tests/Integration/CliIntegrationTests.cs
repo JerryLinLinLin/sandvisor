@@ -97,8 +97,10 @@ public sealed class CliIntegrationTests : IAsyncDisposable
             stderr: stderr,
             isInteractiveOverride: false,
             isElevatedOverride: false,
+            sessionIdOverride: 1,
             userProfileDirectory: Path.Combine(_tempRoot, "profile"),
             currentDirectory: _tempRoot,
+            getEnvironmentVariable: static _ => null,
             writeShellUiLanguage: lang => capturedShellUiLanguage = lang);
 
         // 1. version --json and status --json
@@ -158,7 +160,8 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         Assert.Contains("\"serviceReachable\": true", verCheckOut, StringComparison.Ordinal);
 
         // User default settings affect subsequent sandbox create defaults!
-        (int cpuSetExit, _, _) = await InvokeCliAsync(["settings", "set", "default-cpu", "2"], MakeEnv);
+        int expectedDefaultCpu = Math.Min(2, Environment.ProcessorCount);
+        (int cpuSetExit, _, _) = await InvokeCliAsync(["settings", "set", "default-cpu", expectedDefaultCpu.ToString(CultureInfo.InvariantCulture)], MakeEnv);
         Assert.Equal(0, cpuSetExit);
         (int netSetExit, _, _) = await InvokeCliAsync(["settings", "set", "default-network", "air-gapped"], MakeEnv);
         Assert.Equal(0, netSetExit);
@@ -174,7 +177,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         // Restore default-network to air-gapped before sandbox create test.
         Assert.Equal(0, (await InvokeCliAsync(["settings", "set", "default-network", "air-gapped"], MakeEnv)).ExitCode);
 
-        // 3. sandbox create inherits state.Settings defaults (cpu=2, network=air-gapped) and supports name resolution.
+        // 3. sandbox create inherits state.Settings defaults (cpu, network=air-gapped) and supports name resolution.
         (int createExit, string createOut, string createErr) = await InvokeCliAsync(
             ["sandbox", "create", "--name", "Work", "--template", "Dev Template", "--json"],
             MakeEnv);
@@ -187,7 +190,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
             JsonElement sb = createDoc.RootElement.GetProperty("data").GetProperty("sandbox");
             workSandboxId = sb.GetProperty("id").GetString()!;
             Assert.Equal("Work", sb.GetProperty("name").GetString());
-            Assert.Equal(2, sb.GetProperty("resources").GetProperty("processorCount").GetInt32());
+            Assert.Equal(expectedDefaultCpu, sb.GetProperty("resources").GetProperty("processorCount").GetInt32());
             Assert.Equal("AirGapped", sb.GetProperty("network").GetProperty("mode").GetString());
         }
 
@@ -368,8 +371,10 @@ public sealed class CliIntegrationTests : IAsyncDisposable
             stderr: stderr,
             isInteractiveOverride: interactive,
             isElevatedOverride: false,
+            sessionIdOverride: 1,
             userProfileDirectory: Path.Combine(_tempRoot, "profile-live"),
-            currentDirectory: _tempRoot);
+            currentDirectory: _tempRoot,
+            getEnvironmentVariable: static _ => null);
 
         // 1. Running ephemeral sandbox status must NOT leak ProtectedPasswordBase64.
         (int stExit, string stOut, _) = await InvokeCliAsync(["status", "--json"], (o, e) => MakeEnv(o, e));
@@ -377,8 +382,9 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         Assert.DoesNotContain("RUNNING_EPH_RDP_SECRET_NO_LEAK", stOut, StringComparison.Ordinal);
 
         // 2. Updating restart-only fields (--cpu) on a running ephemeral sandbox fails with PreconditionFailed (6).
+        //    Use 1 vCPU so the argument stays within Environment.ProcessorCount on small CI runners (e.g. 4-vCPU windows-latest).
         (int cpuUpdateExit, _, string cpuUpdateErr) = await InvokeCliAsync(
-            ["sandbox", "update", "eph-live-01", "--cpu", "6", "--json"],
+            ["sandbox", "update", "eph-live-01", "--cpu", "1", "--json"],
             (o, e) => MakeEnv(o, e));
         Assert.Equal(CliExitCodes.PreconditionFailed, cpuUpdateExit);
         Assert.Contains(IpcErrorCodes.PreconditionFailed, cpuUpdateErr, StringComparison.Ordinal);
@@ -424,26 +430,26 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         // 1. Non-interactive mode fails immediately with exit 5 WITHOUT invoking ElevationRequester.
         string pipeNonInteractive = $"Sandvisor.CliUac.NonInt.{Guid.NewGuid():N}";
         int uacCallsNonInt = 0;
-        Task nonIntServer = RunScriptedPipeServerAsync(
+        (int nonIntExit, _, string nonIntErr) = await InvokeCliWithScriptedPipeAsync(
             pipeNonInteractive,
             currentUserSid,
             expectedRequests: 1,
             (req, _) => new IpcResponse(req.RequestId, Success: false, ErrorMessage: "Admin required.", ErrorCode: IpcErrorCodes.ElevationRequired),
-            ct);
-
-        (int nonIntExit, _, string nonIntErr) = await InvokeCliAsync(
             ["activity", "clear", "--yes", "--json"],
             (o, e) => new CliRuntimeEnvironment(
                 pipeName: pipeNonInteractive,
                 stdout: o,
                 stderr: e,
                 isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
                 elevationRequester: (_, _) =>
                 {
                     Interlocked.Increment(ref uacCallsNonInt);
                     return Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Granted));
-                }));
-        await nonIntServer;
+                }),
+            ct);
         Assert.Equal(CliExitCodes.AccessDenied, nonIntExit);
         Assert.Equal(0, uacCallsNonInt);
         Assert.Contains(IpcErrorCodes.ElevationRequired, nonIntErr, StringComparison.Ordinal);
@@ -451,26 +457,26 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         // 1b. Interactive terminal + --json (e.g., AI agent in ConPTY) MUST ALSO fail fast with exit 5 without popping UAC!
         string pipeInteractiveJson = $"Sandvisor.CliUac.IntJson.{Guid.NewGuid():N}";
         int uacCallsInteractiveJson = 0;
-        Task intJsonServer = RunScriptedPipeServerAsync(
+        (int intJsonExit, _, string intJsonErr) = await InvokeCliWithScriptedPipeAsync(
             pipeInteractiveJson,
             currentUserSid,
             expectedRequests: 1,
             (req, _) => new IpcResponse(req.RequestId, Success: false, ErrorMessage: "Admin required.", ErrorCode: IpcErrorCodes.ElevationRequired),
-            ct);
-
-        (int intJsonExit, _, string intJsonErr) = await InvokeCliAsync(
             ["activity", "clear", "--yes", "--json"],
             (o, e) => new CliRuntimeEnvironment(
                 pipeName: pipeInteractiveJson,
                 stdout: o,
                 stderr: e,
                 isInteractiveOverride: true,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
                 elevationRequester: (_, _) =>
                 {
                     Interlocked.Increment(ref uacCallsInteractiveJson);
                     return Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Granted));
-                }));
-        await intJsonServer;
+                }),
+            ct);
         Assert.Equal(CliExitCodes.AccessDenied, intJsonExit);
         Assert.Equal(0, uacCallsInteractiveJson);
         Assert.Contains(IpcErrorCodes.ElevationRequired, intJsonErr, StringComparison.Ordinal);
@@ -499,7 +505,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
             LastUsedAtUtc: DateTimeOffset.UtcNow,
             OwnerSid: "S-1-5-21-999-999-999-1002");
 
-        Task hiddenAclServer = RunScriptedPipeServerAsync(
+        (int hiddenAclExit, _, _) = await InvokeCliWithScriptedPipeAsync(
             pipeHiddenAcl,
             currentUserSid,
             expectedRequests: 4, // GetStatus (unprivileged) -> GetStatus (elevated) -> UpdateNetworkAcl -> RevokeAdminSession
@@ -531,21 +537,21 @@ public sealed class CliIntegrationTests : IAsyncDisposable
 
                 return new IpcResponse(req.RequestId, Success: true);
             },
-            ct);
-
-        (int hiddenAclExit, _, _) = await InvokeCliAsync(
             ["network", "acl", "add", "sbx-other-user", "--address", "192.168.1.0/24", "--protocol", "tcp", "--ports", "80", "--elevate", "--json"],
             (o, e) => new CliRuntimeEnvironment(
                 pipeName: pipeHiddenAcl,
                 stdout: o,
                 stderr: e,
                 isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
                 elevationRequester: (_, _) =>
                 {
                     hiddenAclElevated = true;
                     return Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Granted));
-                }));
-        await hiddenAclServer;
+                }),
+            ct);
         Assert.Equal(0, hiddenAclExit);
         Assert.NotNull(observedUpdatedNet);
         Assert.Equal(NetworkIsolationMode.AirGapped, observedUpdatedNet.Mode);
@@ -556,7 +562,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         string pipeHiddenNameStop = $"Sandvisor.CliUac.HiddenNameStop.{Guid.NewGuid():N}";
         bool hiddenStopElevated = false;
         string? observedStoppedId = null;
-        Task hiddenStopServer = RunScriptedPipeServerAsync(
+        (int hiddenStopExit, _, _) = await InvokeCliWithScriptedPipeAsync(
             pipeHiddenNameStop,
             currentUserSid,
             expectedRequests: 4, // GetStatus (unprivileged) -> GetStatus (elevated) -> StopSandbox -> RevokeAdminSession
@@ -585,21 +591,21 @@ public sealed class CliIntegrationTests : IAsyncDisposable
 
                 return new IpcResponse(req.RequestId, Success: true);
             },
-            ct);
-
-        (int hiddenStopExit, _, _) = await InvokeCliAsync(
             ["stop", "Other User Box", "--elevate", "--json"],
             (o, e) => new CliRuntimeEnvironment(
                 pipeName: pipeHiddenNameStop,
                 stdout: o,
                 stderr: e,
                 isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
                 elevationRequester: (_, _) =>
                 {
                     hiddenStopElevated = true;
                     return Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Granted));
-                }));
-        await hiddenStopServer;
+                }),
+            ct);
         Assert.Equal(0, hiddenStopExit);
         Assert.Equal("sbx-other-user", observedStoppedId);
 
@@ -607,7 +613,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         string pipeElevate = $"Sandvisor.CliUac.Elevate.{Guid.NewGuid():N}";
         var receivedCommands = new List<string>();
         bool leaseGranted = false;
-        Task elevateServer = RunScriptedPipeServerAsync(
+        (int elevExit, string elevOut, string elevErr) = await InvokeCliWithScriptedPipeAsync(
             pipeElevate,
             currentUserSid,
             expectedRequests: 3, // ClearActivityLog (denied) -> ClearActivityLog (succeeded) -> RevokeAdminSession
@@ -627,21 +633,21 @@ public sealed class CliIntegrationTests : IAsyncDisposable
 
                 return new IpcResponse(req.RequestId, Success: true, HasAdminAccess: true, ActivityEntries: []);
             },
-            ct);
-
-        (int elevExit, string elevOut, string elevErr) = await InvokeCliAsync(
             ["activity", "clear", "--yes", "--elevate", "--json"],
             (o, e) => new CliRuntimeEnvironment(
                 pipeName: pipeElevate,
                 stdout: o,
                 stderr: e,
                 isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
                 elevationRequester: (_, _) =>
                 {
                     leaseGranted = true;
                     return Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Granted));
-                }));
-        await elevateServer;
+                }),
+            ct);
         Assert.Equal(0, elevExit);
         Assert.True(string.IsNullOrWhiteSpace(elevErr), elevErr);
         Assert.Contains("\"cleared\": true", elevOut, StringComparison.Ordinal);
@@ -651,7 +657,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         string pipeWait = $"Sandvisor.CliUac.Wait.{Guid.NewGuid():N}";
         var waitCommands = new List<string>();
         bool waitLeaseActive = false;
-        Task waitServer = RunScriptedPipeServerAsync(
+        (int waitExit, string waitOut, _) = await InvokeCliWithScriptedPipeAsync(
             pipeWait,
             currentUserSid,
             expectedRequests: 5, // CreateTemplate(denied) -> CreateTemplate(ok) -> RevokeAdminSession -> GetTemplateBuildProgress(completed) -> GetStatus
@@ -697,21 +703,21 @@ public sealed class CliIntegrationTests : IAsyncDisposable
                         [new SoftwareTemplateRecord("tpl-new", "MyTpl", "", "base-123", @"C:\tpl.vhdx", [], true, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow)],
                         []));
             },
-            ct);
-
-        (int waitExit, string waitOut, _) = await InvokeCliAsync(
             ["template", "create", "--name", "MyTpl", "--base-image", "base-123", "--wait", "--elevate", "--json"],
             (o, e) => new CliRuntimeEnvironment(
                 pipeName: pipeWait,
                 stdout: o,
                 stderr: e,
                 isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
                 elevationRequester: (_, _) =>
                 {
                     waitLeaseActive = true;
                     return Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Granted));
-                }));
-        await waitServer;
+                }),
+            ct);
         Assert.Equal(0, waitExit);
         Assert.Contains("tpl-new", waitOut, StringComparison.Ordinal);
         Assert.Equal(
@@ -726,22 +732,22 @@ public sealed class CliIntegrationTests : IAsyncDisposable
 
         // 4. UAC cancellation returns exit 5 with ElevationCancelled.
         string pipeCancel = $"Sandvisor.CliUac.Cancel.{Guid.NewGuid():N}";
-        Task cancelServer = RunScriptedPipeServerAsync(
+        (int cancelExit, _, string cancelErr) = await InvokeCliWithScriptedPipeAsync(
             pipeCancel,
             currentUserSid,
             expectedRequests: 1,
             (req, _) => new IpcResponse(req.RequestId, Success: false, ErrorCode: IpcErrorCodes.ElevationRequired),
-            ct);
-
-        (int cancelExit, _, string cancelErr) = await InvokeCliAsync(
             ["activity", "clear", "--yes", "--elevate", "--json"],
             (o, e) => new CliRuntimeEnvironment(
                 pipeName: pipeCancel,
                 stdout: o,
                 stderr: e,
                 isInteractiveOverride: false,
-                elevationRequester: (_, _) => Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Cancelled))));
-        await cancelServer;
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
+                elevationRequester: (_, _) => Task.FromResult(new ElevationRequestResult(ElevationRequestStatus.Cancelled))),
+            ct);
         Assert.Equal(CliExitCodes.AccessDenied, cancelExit);
         Assert.Contains("ElevationCancelled", cancelErr, StringComparison.Ordinal);
 
@@ -752,14 +758,22 @@ public sealed class CliIntegrationTests : IAsyncDisposable
                 stdout: o,
                 stderr: e,
                 isInteractiveOverride: false,
-                isElevatedOverride: false));
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null));
         Assert.Equal(CliExitCodes.AccessDenied, menuAllUsersExit);
         Assert.Contains("LocalElevationRequired", menuAllUsersErr, StringComparison.Ordinal);
 
         // 6. Destructive commands reject missing --yes in non-interactive mode with exit 2 BEFORE triggering UAC.
         (int delNoYesExit, _, string delNoYesErr) = await InvokeCliAsync(
             ["template", "delete", "tpl-123", "--json"],
-            (o, e) => new CliRuntimeEnvironment(stdout: o, stderr: e, isInteractiveOverride: false));
+            (o, e) => new CliRuntimeEnvironment(
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null));
         Assert.Equal(CliExitCodes.UsageError, delNoYesExit);
         Assert.Contains("ConfirmationRequired", delNoYesErr, StringComparison.Ordinal);
 
@@ -771,6 +785,9 @@ public sealed class CliIntegrationTests : IAsyncDisposable
                 stdout: o,
                 stderr: e,
                 isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
                 elevationRequester: (_, _) =>
                 {
                     Interlocked.Increment(ref aclClearUacCalls);
@@ -796,7 +813,10 @@ public sealed class CliIntegrationTests : IAsyncDisposable
                 pipeName: $"Sandvisor.Unreachable.{Guid.NewGuid():N}",
                 stdout: o,
                 stderr: e,
-                isInteractiveOverride: false));
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null));
         Assert.Equal(0, offExit);
         Assert.True(string.IsNullOrWhiteSpace(offErr), offErr);
         Assert.Contains("\"mode\": \"offline\"", offOut, StringComparison.Ordinal);
@@ -811,24 +831,30 @@ public sealed class CliIntegrationTests : IAsyncDisposable
                 stdout: o,
                 stderr: e,
                 isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
                 getEnvironmentVariable: static _ => null));
         Assert.Equal(CliExitCodes.ServiceUnavailable, nfExit);
         Assert.False(File.Exists(noFallbackZip));
 
         // 3. AccessDenied from service MUST fail immediately with exit 5 (NO offline fallback!).
         string deniedPipe = $"Sandvisor.CliDiag.Denied.{Guid.NewGuid():N}";
-        Task deniedServer = RunScriptedPipeServerAsync(
+        string deniedZip = Path.Combine(_tempRoot, "diag-denied.zip");
+        (int deniedExit, _, string deniedErr) = await InvokeCliWithScriptedPipeAsync(
             deniedPipe,
             currentUserSid,
             expectedRequests: 1,
             (req, _) => new IpcResponse(req.RequestId, Success: false, ErrorMessage: "Unsafe path", ErrorCode: IpcErrorCodes.AccessDenied),
-            ct);
-
-        string deniedZip = Path.Combine(_tempRoot, "diag-denied.zip");
-        (int deniedExit, _, string deniedErr) = await InvokeCliAsync(
             ["diagnostics", "export", "-o", deniedZip, "--json"],
-            (o, e) => new CliRuntimeEnvironment(pipeName: deniedPipe, stdout: o, stderr: e, isInteractiveOverride: false));
-        await deniedServer;
+            (o, e) => new CliRuntimeEnvironment(
+                pipeName: deniedPipe,
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null),
+            ct);
         Assert.Equal(CliExitCodes.AccessDenied, deniedExit);
         Assert.Contains(IpcErrorCodes.AccessDenied, deniedErr, StringComparison.Ordinal);
         Assert.False(File.Exists(deniedZip));
@@ -836,7 +862,13 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         // 4. Both positional path and -o/--output rejected with exit 2.
         (int dupExit, _, _) = await InvokeCliAsync(
             ["diagnostics", "export", deniedZip, "-o", offlineZip],
-            (o, e) => new CliRuntimeEnvironment(stdout: o, stderr: e, isInteractiveOverride: false));
+            (o, e) => new CliRuntimeEnvironment(
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null));
         Assert.Equal(CliExitCodes.UsageError, dupExit);
     }
 
@@ -868,6 +900,9 @@ public sealed class CliIntegrationTests : IAsyncDisposable
                 stdout: o,
                 stderr: e,
                 isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
                 updaterLocalCacheDirectory: cacheDir,
                 isSignedBuildOverride: false));
         Assert.Equal(0, stExit);
@@ -899,31 +934,49 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         listener.Start();
 
         bool sawIfNoneMatchHeader = false;
+        using var httpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        httpCts.CancelAfter(TimeSpan.FromSeconds(15));
         Task serverTask = Task.Run(async () =>
         {
-            HttpListenerContext ctx = await listener.GetContextAsync().WaitAsync(ct);
+            HttpListenerContext ctx = await listener.GetContextAsync().WaitAsync(httpCts.Token);
             sawIfNoneMatchHeader = !string.IsNullOrEmpty(ctx.Request.Headers["If-None-Match"]);
             ctx.Response.StatusCode = 200;
             ctx.Response.ContentType = "application/json";
             ctx.Response.ContentLength64 = manifestBytes.Length;
-            await ctx.Response.OutputStream.WriteAsync(manifestBytes, ct);
+            await ctx.Response.OutputStream.WriteAsync(manifestBytes, httpCts.Token);
             ctx.Response.Close();
-        }, ct);
+        }, httpCts.Token);
 
-        (int checkExit, string checkOut, string checkErr) = await InvokeCliAsync(
-            ["update", "check", "--channel", "stable", "--json"],
-            (o, e) => new CliRuntimeEnvironment(
-                stdout: o,
-                stderr: e,
-                isInteractiveOverride: false,
-                updaterLocalCacheDirectory: cacheDir,
-                isSignedBuildOverride: false,
-                getEnvironmentVariable: name => name switch
-                {
-                    UpdateCoordinator.DevAllowUnsignedEnvVar => "1",
-                    UpdateCoordinator.DevFeedBaseUrlEnvVar => feedBase,
-                    _ => null,
-                }));
+        int checkExit;
+        string checkOut;
+        string checkErr;
+        try
+        {
+            (checkExit, checkOut, checkErr) = await InvokeCliAsync(
+                ["update", "check", "--channel", "stable", "--json"],
+                (o, e) => new CliRuntimeEnvironment(
+                    stdout: o,
+                    stderr: e,
+                    isInteractiveOverride: false,
+                    isElevatedOverride: false,
+                    sessionIdOverride: 1,
+                    updaterLocalCacheDirectory: cacheDir,
+                    isSignedBuildOverride: false,
+                    getEnvironmentVariable: name => name switch
+                    {
+                        UpdateCoordinator.DevAllowUnsignedEnvVar => "1",
+                        UpdateCoordinator.DevFeedBaseUrlEnvVar => feedBase,
+                        _ => null,
+                    }));
+        }
+        finally
+        {
+            if (!serverTask.IsCompleted)
+            {
+                httpCts.CancelAfter(TimeSpan.FromSeconds(5));
+            }
+        }
+
         await serverTask;
 
         Assert.Equal(0, checkExit);
@@ -955,6 +1008,8 @@ public sealed class CliIntegrationTests : IAsyncDisposable
             stdout: stdout,
             stderr: stderr,
             isInteractiveOverride: false,
+            isElevatedOverride: false,
+            sessionIdOverride: 1,
             userProfileDirectory: userProfile,
             currentDirectory: cwd ?? projectDir,
             getEnvironmentVariable: static _ => null);
@@ -1236,6 +1291,69 @@ public sealed class CliIntegrationTests : IAsyncDisposable
 
         using var db = new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath);
         db.MergeGuestBatch(sandboxName, batch);
+    }
+
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> InvokeCliWithScriptedPipeAsync(
+        string pipeName,
+        SecurityIdentifier allowedUserSid,
+        int expectedRequests,
+        Func<IpcRequest, int, IpcResponse> handler,
+        string[] args,
+        Func<StringWriter, StringWriter, CliRuntimeEnvironment> envFactory,
+        CancellationToken cancellationToken)
+    {
+        using var serverCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        serverCts.CancelAfter(TimeSpan.FromSeconds(15));
+
+        int receivedRequests = 0;
+        Task serverTask = RunScriptedPipeServerAsync(
+            pipeName,
+            allowedUserSid,
+            expectedRequests,
+            (req, index) =>
+            {
+                Interlocked.Increment(ref receivedRequests);
+                return handler(req, index);
+            },
+            serverCts.Token);
+
+        (int ExitCode, string Stdout, string Stderr) result;
+        try
+        {
+            result = await InvokeCliAsync(args, envFactory);
+        }
+        catch
+        {
+            await serverCts.CancelAsync();
+            try
+            {
+                await serverTask;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            throw;
+        }
+
+        if (!serverTask.IsCompleted)
+        {
+            serverCts.CancelAfter(TimeSpan.FromSeconds(5));
+        }
+
+        try
+        {
+            await serverTask;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Scripted pipe server '{pipeName}' timed out after receiving {Volatile.Read(ref receivedRequests)}/{expectedRequests} request(s) (CLI exit={result.ExitCode}, stderr='{result.Stderr.Trim()}')."));
+        }
+
+        return result;
     }
 
     private static async Task RunScriptedPipeServerAsync(
