@@ -1,11 +1,12 @@
 ---
 name: sandvisor-upgrade-lifecycle
 description: |
-  Defines release versioning, non-destructive state.json and SQLite telemetry
-  migrations, VHDX parent immutability, GuestAgent hot-update, hibernated .vmrs
-  compatibility, and Setup installer upgrade hardening rules for Sandvisor. Use
-  whenever changing versioning, persisted schemas, VHDX storage chains,
-  GuestAgent deployment, hibernation restore, or installer upgrade flows.
+  Defines release versioning, GitHub Release notes formatting, non-destructive
+  state.json and SQLite telemetry migrations, VHDX parent immutability,
+  GuestAgent hot-update, hibernated .vmrs compatibility, and Setup installer
+  upgrade hardening rules for Sandvisor. Use whenever changing versioning,
+  curating GitHub Release changelogs, modifying persisted schemas, VHDX storage
+  chains, GuestAgent deployment, hibernation restore, or installer upgrade flows.
 ---
 
 # Sandvisor Upgrade Lifecycle & Release Compatibility
@@ -76,3 +77,31 @@ Every change to `Sandvisor.Setup` MUST preserve these guarantees:
 5. **De-elevated `HKCU` shell actions**: Run `sandvisor-cli.exe install-menu` / `uninstall-menu` via the interactive desktop shell user's de-elevated token (falling back to direct execution only if no desktop shell token is available) to prevent UAC Over-The-Shoulder `HKCU` hive mismatches.
 6. **Clean directory migration**: When upgrading into a different `InstallDirectory` than the prior `InstallLocation`, stop `sandvisor-cli` instances in BOTH old and new directories and remove the old directory from Machine `PATH`.
 7. **Recursive payload-matched rollback**: Back up every existing file in `InstallDirectory` matching the staged payload's relative paths recursively (plus `Sandvisor-Setup.exe`) into `.rollback-<guid>`, and restore all files and service registration atomically on failure.
+
+## 7. GitHub Release Notes Standard
+
+Every published GitHub Release (stable and pre-release) MUST follow this concise user-first changelog format:
+
+- **Title**: Strictly `v<version>` (e.g., `v1.5.0`, `v1.5.0-rc.1`; never `"Sandvisor vX.Y.Z"`).
+- **Section layout**: Preserve the canonical section order — `### Added`, `### Changed`, `### Performance`, `### Fixed`, `### Security` — omitting any section that has no items for the release, and end with `**Full Changelog**: https://github.com/JerryLinLinLin/sandvisor/compare/<previous-tag>...v<version>` (use the previous stable tag for stable releases so all RC changes are rolled up, and the immediately preceding tag for pre-releases).
+- **Single-sentence plain-language items**:
+  - Write each bullet as **one concise user-facing sentence** (typically ~15–28 words). Start directly with a past-tense action verb (`Added`, `Upgraded`, `Updated`, `Reduced`, `Fixed`, `Applied`, `Required`, `Enforced`, etc.).
+  - **No leading bold highlight + colon** (never `- **Title**: Explanation...`) and no component-prefix tags (no `` `cli`: `` or `[CLI]`).
+  - Focus on user-visible behavior and outcomes in plain English; omit internal class names, method names, Win32 API symbols, and implementation walkthroughs unless directly user-visible (such as CLI commands/flags like `sandvisor-cli` or `--json`, installer names like `Sandvisor-Setup`, or user-facing paths like `ShellExt\`).
+- **Mandatory PR attribution**:
+  - Every bullet MUST end with its relevant PR reference(s) immediately before the trailing period, e.g., `(#55).` or `(#59, #61).`.
+  - Group closely related PRs into one concise bullet when they deliver one cohesive user-facing change (such as consecutive notification fixes or README refreshes). Split distinct user-facing changes from a multi-part PR into separate bullets and repeat the `(#PR)` on each bullet.
+  - Cross-check every commit in `git log <previous-tag>..v<version> --oneline` so every PR number is verified and no user-facing change is omitted.
+- **Format example**:
+  ```markdown
+  ### Added
+
+  - Upgraded `sandvisor-cli` into a full scriptable CLI covering sandbox lifecycle, networking, telemetry, templates, diagnostics, and updates, with `--json` output and deterministic exit codes (#55).
+
+  ### Fixed
+
+  - Fixed sandboxed apps and template editor windows rendering at 100% scale on High-DPI displays (#60).
+  - Improved Windows 11 launch notifications so progress toasts stay visible longer, transition cleanly once the app window appears, and dismiss active banners properly (#59, #61).
+
+  **Full Changelog**: https://github.com/JerryLinLinLin/sandvisor/compare/v1.4.0...v1.5.0
+  ```
