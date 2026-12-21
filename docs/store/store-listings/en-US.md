@@ -1,37 +1,57 @@
 # Microsoft Store Listing — English (en-US)
 
-## App Name
+## Product Name
 Sandvisor
 
 ## Short Description
-Hardware-isolated Windows desktop sandbox for safely running untrusted apps, installers, and files.
+A hardware-isolated Windows 11 desktop sandbox that launches in seconds, runs apps as native windows, and monitors behavior in real time.
 
 ## Description
-Sandvisor lets you run suspicious files, installers, and desktop applications inside hardware-isolated Windows 11 sandboxes without risking your PC.
+Sandvisor lets you run untrusted files, installers, scripts, and desktop applications inside hardware-isolated Windows 11 sandboxes without risking your PC.
 
-Built directly on Windows Hyper-V virtualization and seamless window integration, sandboxed apps appear right alongside your regular Windows desktop windows with a customizable color border so you always know what is isolated.
+Built on Windows built-in Hyper-V virtualization and seamless desktop window streaming, sandboxed programs run right alongside your regular Windows apps as native top-level windows with crisp high-DPI scaling, multi-monitor support, and customizable color-coded isolation borders. Sandvisor also works on Windows 11 Home PCs and guides you through enabling Windows Virtual Machine Platform automatically after installation.
 
 Key capabilities:
-- **Drop-to-run simplicity**: Drag and drop an installer, portable app, script, or folder into Sandvisor—or right-click in Windows 11 File Explorer—to launch it inside an isolated desktop environment.
-- **Hardware-level isolation**: Every sandbox runs in its own Hyper-V virtual machine with dedicated virtual storage and strict network isolation. No custom host kernel drivers are installed.
-- **Flexible lifecycle modes**: Choose **Auto-clean** for disposable one-time runs that discard all changes on close, or **Keep data** for persistent workspaces with instant snapshots, rollback, and save/resume state.
-- **Granular network isolation**: Run sandboxes completely **Offline**, **Internet only** (blocking your PC and local network), **Custom NAT** with whitelist and port rules, **Bridged**, or routed through an existing host **VPN tunnel**.
-- **Built-in Behavior Inspector**: Review processes, file changes, registry edits, network connections, and newly created artifacts inside any sandbox, and safely export artifacts back to your PC.
-- **Fast background quick launch & reusable templates**: Create reusable software templates with your favorite tools pre-installed and keep a ready standby sandbox for near-instant launches.
-- **Private by design**: Open source (Apache-2.0) with zero usage telemetry and zero data collection.
 
-## Key Features (Store Bullet Points)
-- Hardware-isolated Windows 11 sandboxes powered by built-in Hyper-V virtualization
-- Seamless desktop windows with customizable color borders
-- Auto-clean temporary sandboxes and persistent sandboxes with snapshots & rollback
-- Offline, Internet-only, Custom NAT, Bridged, and VPN Tunnel network modes
-- Real-time Behavior Inspector for process, file, registry, network, and artifact review
-- Reusable software templates and background quick launch
-- Optional GPU acceleration and controlled shared folders / clipboard policies
-- 100% open source (Apache-2.0) with zero telemetry
+- Right-Click Multi-Select & Launch Options: Right-click single or multiple files and folders in Windows 11 File Explorer to run them in Sandvisor, or pick isolated copy, read-only sharing, or confirmation-gated read-write access per item.
+- Native Desktop Windows: Run sandboxed programs side by side with regular host apps with Alt+Tab switching, projected UAC prompts, and color-coded security borders—even when completely offline.
+- Full Windows 11 OS & Hardware Isolation: Test user-mode applications and kernel-mode drivers inside a complete virtualized Windows 11 environment with background standby for launches in seconds, plus optional isolated GPU acceleration. Zero custom host kernel drivers are installed.
+- Real-Time Behavior Inspector & Artifact Extraction: Inspect live process trees, file edits, registry changes, and network connections in searchable tables or an interactive relationship graph. After shutdown, verify disk changes and safely extract generated artifacts back to your PC.
+- Flexible Network & VPN Isolation: Choose Offline, Internet Only (blocking your PC and local network), VPN Tunnel (routing all traffic through any host VPN adapter with automatic kill-switch protection), Local Network Bridge, or Custom NAT per sandbox.
+- Reusable Templates & Snapshots: Import an official Windows 11 ISO once to build pre-installed software templates sharing one base disk, and save snapshots or hibernation states anytime to roll back or resume.
+- Scriptable CLI & AI Agent Skills: Automate sandboxes, snapshots, networking, and behavior inspection from the command line with structured JSON output and built-in AI agent skills.
+- Private by Design: 100% open source under Apache License 2.0 with zero usage telemetry and zero personal data collection.
 
-## System Requirements
-- **Minimum**: Windows 11 (64-bit x64, Build 22000 or later), CPU with Intel VT-x or AMD-V + SLAT, Windows Virtual Machine Platform enabled, 8 GB RAM (16 GB recommended), Windows 11 ISO for initial base image setup.
+## Product Features
+- Hardware-isolated Windows 11 sandboxes powered by built-in Hyper-V, including Windows 11 Home
+- Native desktop windows with high-DPI scaling, multi-monitor support, and color-coded isolation borders
+- Windows 11 File Explorer right-click multi-select launch with per-item copy or share options
+- Auto-clean disposable sessions and persistent workspaces with snapshots, rollback, and hibernation
+- Offline, Internet Only, VPN Tunnel with kill switch, Local Network Bridge, and Custom NAT modes
+- Real-time Behavior Inspector with interactive graph and safe post-shutdown artifact extraction
+- Reusable software templates, background quick launch, and optional isolated GPU acceleration
+- Full command-line interface with JSON output, 100% open source (Apache-2.0), and zero telemetry
+
+## Additional System Requirements
+- Windows 11 64-bit (x64, Build 22000 or later; Home, Pro, Enterprise, or Education)
+- 64-bit x64 CPU with hardware virtualization (Intel VT-x or AMD-V) enabled in BIOS/UEFI
+- 8 GB RAM minimum (16 GB or more recommended)
+- SSD with at least 20 GB of free disk space
+- Official Microsoft Windows 11 x64 multi-edition ISO (containing Pro, Enterprise, or Education) for one-time initial setup
+
+## Keywords
+- sandbox
+- virtual machine
+- security isolation
+- hyper-v
+- malware analysis
+- safe app runner
+- privacy
+
+## Metadata & License
+- **Developed by**: JerryLinLinLin
+- **Copyright and trademark info**: Copyright © 2026 Hai Lin
+- **Applicable license terms**: Apache License, Version 2.0. Sandvisor is free and open-source software licensed under the Apache License 2.0. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 or inside the Sandvisor repository LICENSE file.
 
 ## URLs
 - **Website**: https://github.com/JerryLinLinLin/sandvisor
