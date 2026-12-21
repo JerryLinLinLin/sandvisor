@@ -1587,6 +1587,61 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         ShellLanguageRegistryHelper.Remove(Registry.CurrentUser, fakeShellLangKeyPath);
         Assert.False((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, junctionStateDir, fakeShellLangKeyPath])!);
         Assert.Null(ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, fakeShellLangKeyPath));
+
+        // 7. Upgrade from legacy v1.5.0 root ShellExt layout cleanly removes stale root files and rolls back atomically.
+        MethodInfo backupMethod = installerEngineType.GetMethod(
+            "BackupExistingBinaries",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        MethodInfo deployMethod = installerEngineType.GetMethod(
+            "DeployStagedFiles",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        MethodInfo rollbackFilesMethod = installerEngineType.GetMethod(
+            "RollbackFiles",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.NotNull(backupMethod);
+        Assert.NotNull(deployMethod);
+        Assert.NotNull(rollbackFilesMethod);
+
+        string legacyInstallDir = Path.Combine(_tempRoot, "upgrade-legacy-install");
+        string stagingDir = Path.Combine(_tempRoot, "upgrade-staging");
+        string rollbackDir = Path.Combine(_tempRoot, "upgrade-rollback");
+        Directory.CreateDirectory(legacyInstallDir);
+        Directory.CreateDirectory(Path.Combine(stagingDir, ModernContextMenuRegistrar.ShellExtDirectoryName));
+        Directory.CreateDirectory(rollbackDir);
+
+        string oldRootApp = Path.Combine(legacyInstallDir, "Sandvisor.App.exe");
+        string oldRootDll = Path.Combine(legacyInstallDir, ModernContextMenuRegistrar.ShellExtDllFileName);
+        string oldRootMsix = Path.Combine(legacyInstallDir, ModernContextMenuRegistrar.MsixFileName);
+        File.WriteAllText(oldRootApp, "app-v1.5.0");
+        File.WriteAllText(oldRootDll, "dll-v1.5.0");
+        File.WriteAllText(oldRootMsix, "msix-v1.5.0");
+
+        string newRelApp = "Sandvisor.App.exe";
+        string newRelDll = Path.Combine(ModernContextMenuRegistrar.ShellExtDirectoryName, ModernContextMenuRegistrar.ShellExtDllFileName);
+        string newRelMsix = Path.Combine(ModernContextMenuRegistrar.ShellExtDirectoryName, ModernContextMenuRegistrar.MsixFileName);
+        File.WriteAllText(Path.Combine(stagingDir, newRelApp), "app-v1.5.1");
+        File.WriteAllText(Path.Combine(stagingDir, newRelDll), "dll-v1.5.1");
+        File.WriteAllText(Path.Combine(stagingDir, newRelMsix), "msix-v1.5.1");
+
+        IReadOnlyList<string> stagedRelPaths = [newRelApp, newRelDll, newRelMsix];
+        var backedUpPaths = new List<string>();
+        var deployedPaths = new List<string>();
+
+        _ = InvokeUnwrapping(backupMethod, [legacyInstallDir, rollbackDir, stagedRelPaths, backedUpPaths]);
+        _ = InvokeUnwrapping(deployMethod, [stagingDir, legacyInstallDir, stagedRelPaths, deployedPaths]);
+
+        Assert.False(File.Exists(oldRootDll));
+        Assert.False(File.Exists(oldRootMsix));
+        Assert.Equal("app-v1.5.1", File.ReadAllText(oldRootApp));
+        Assert.Equal("dll-v1.5.1", File.ReadAllText(Path.Combine(legacyInstallDir, newRelDll)));
+        Assert.Equal("msix-v1.5.1", File.ReadAllText(Path.Combine(legacyInstallDir, newRelMsix)));
+
+        bool rolledBack = (bool)InvokeUnwrapping(rollbackFilesMethod, [legacyInstallDir, rollbackDir, deployedPaths, backedUpPaths])!;
+        Assert.True(rolledBack);
+        Assert.Equal("app-v1.5.0", File.ReadAllText(oldRootApp));
+        Assert.Equal("dll-v1.5.0", File.ReadAllText(oldRootDll));
+        Assert.Equal("msix-v1.5.0", File.ReadAllText(oldRootMsix));
+        Assert.False(Directory.Exists(Path.Combine(legacyInstallDir, ModernContextMenuRegistrar.ShellExtDirectoryName)));
     }
 
     public void Dispose()

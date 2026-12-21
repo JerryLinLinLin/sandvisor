@@ -2318,7 +2318,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         try
         {
-            return _contextMenuService.IsInstalled();
+            return _contextMenuService.IsInstalled(_installDirectory);
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
         {

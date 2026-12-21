@@ -9,11 +9,13 @@ namespace Sandvisor.Core.Shell;
 public sealed class ModernContextMenuRegistrar
 {
     public const string PackageName = "Sandvisor.ShellExt";
+    public const string ShellExtDirectoryName = "ShellExt";
     public const string MsixFileName = "Sandvisor.ShellExt.msix";
     public const string ShellExtDllFileName = "Sandvisor.ShellExt.dll";
     public const string LegacyClassesBasePath = @"Software\Classes";
     public const string DefaultPackagesRegistryPath =
         @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    public const string PackageRootFolderValueName = "PackageRootFolder";
     public const string UnsupportedOsError = "UnsupportedOs";
 
     private const string PackageNamePrefix = PackageName + "_";
@@ -90,6 +92,41 @@ public sealed class ModernContextMenuRegistrar
         return CanRegisterInDirectoryCore(installDirectory, IsSupportedOnCurrentOs);
     }
 
+    public static string GetShellExtDirectoryPath(string installDirectory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(installDirectory);
+        string normalizedInstallDir = Path.TrimEndingDirectorySeparator(
+            Path.GetFullPath(installDirectory.Trim().Trim('"')));
+        return Path.Combine(normalizedInstallDir, ShellExtDirectoryName);
+    }
+
+    internal static bool TryResolveRegistrationPaths(
+        string? installDirectory,
+        out string externalLocation,
+        out string msixPath,
+        out string dllPath)
+    {
+        externalLocation = string.Empty;
+        msixPath = string.Empty;
+        dllPath = string.Empty;
+
+        if (!TryNormalizeInstallDirectory(installDirectory, out string normalizedDir))
+        {
+            return false;
+        }
+
+        string shellExtDir = Path.Combine(normalizedDir, ShellExtDirectoryName);
+        if (!Directory.Exists(shellExtDir))
+        {
+            return false;
+        }
+
+        externalLocation = shellExtDir;
+        msixPath = Path.Combine(shellExtDir, MsixFileName);
+        dllPath = Path.Combine(shellExtDir, ShellExtDllFileName);
+        return true;
+    }
+
     internal static bool CanRegisterInDirectoryCore(string installDirectory, bool isSupportedOs)
     {
         if (!isSupportedOs)
@@ -97,8 +134,8 @@ public sealed class ModernContextMenuRegistrar
             return false;
         }
 
-        return TryNormalizeInstallDirectory(installDirectory, out string normalizedDir)
-            && CanRegisterInNormalizedDirectory(normalizedDir);
+        return TryResolveRegistrationPaths(installDirectory, out _, out string msixPath, out string dllPath)
+            && CanRegisterResolvedFiles(dllPath, msixPath);
     }
 
     public static void RemoveLegacyClassicContextMenuKeys(
@@ -142,6 +179,43 @@ public sealed class ModernContextMenuRegistrar
         return false;
     }
 
+    public bool IsInstalledForDirectory(string installDirectory)
+    {
+        if (!_isSupportedOs || !TryNormalizePathForComparison(installDirectory, out string normalizedInstallDir))
+        {
+            return false;
+        }
+
+        string expectedExternalLocation = Path.Combine(normalizedInstallDir, ShellExtDirectoryName);
+
+        using RegistryKey? packagesKey = _rootHive.OpenSubKey(_packagesKeyPath, writable: false);
+        if (packagesKey is null)
+        {
+            return false;
+        }
+
+        bool matchedAny = false;
+        string[] subKeyNames = packagesKey.GetSubKeyNames();
+        for (int i = 0; i < subKeyNames.Length; i++)
+        {
+            if (!subKeyNames[i].StartsWith(PackageNamePrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            matchedAny = true;
+            using RegistryKey? packageKey = packagesKey.OpenSubKey(subKeyNames[i], writable: false);
+            string? registeredRoot = packageKey?.GetValue(PackageRootFolderValueName) as string;
+            if (!TryNormalizePathForComparison(registeredRoot, out string normalizedRegisteredRoot)
+                || !string.Equals(normalizedRegisteredRoot, expectedExternalLocation, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return matchedAny;
+    }
+
     public (bool Success, string? ErrorMessage) Install(string installDirectory)
     {
         RemoveLegacyClassicContextMenuKeys(_rootHive, _legacyClassesBasePath);
@@ -151,14 +225,13 @@ public sealed class ModernContextMenuRegistrar
             return (false, UnsupportedOsError);
         }
 
-        if (!TryNormalizeInstallDirectory(installDirectory, out string normalizedDir)
-            || !CanRegisterInNormalizedDirectory(normalizedDir))
+        if (!TryResolveRegistrationPaths(installDirectory, out string externalLocation, out string msixPath, out string dllPath)
+            || !CanRegisterResolvedFiles(dllPath, msixPath))
         {
             return (false, UnsignedLocalBuildError);
         }
 
-        string msixPath = Path.Combine(normalizedDir, MsixFileName);
-        return RunPowerShellScript(InstallScript, msixPath, normalizedDir);
+        return RunPowerShellScript(InstallScript, msixPath, externalLocation);
     }
 
     public (bool Success, string? ErrorMessage) Uninstall(bool allUsers = false)
@@ -174,16 +247,57 @@ public sealed class ModernContextMenuRegistrar
         return RunPowerShellScript(script, msixPath: null, externalLocation: null);
     }
 
-    private static bool CanRegisterInNormalizedDirectory(string normalizedDirectory)
+    private static bool CanRegisterResolvedFiles(string dllPath, string msixPath)
     {
-        string dllPath = Path.Combine(normalizedDirectory, ShellExtDllFileName);
-        string msixPath = Path.Combine(normalizedDirectory, MsixFileName);
         if (!File.Exists(dllPath) || !File.Exists(msixPath))
         {
             return false;
         }
 
         return !string.IsNullOrEmpty(AuthenticodeVerifier.TryGetSignerThumbprint(msixPath));
+    }
+
+    private static bool TryNormalizePathForComparison(string? rawPath, out string normalizedPath)
+    {
+        normalizedPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return false;
+        }
+
+        string candidate = rawPath.Trim().Trim('"');
+        if (candidate.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            candidate = @"\\" + candidate[8..];
+        }
+        else if (candidate.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            candidate = candidate[4..];
+        }
+
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            return false;
+        }
+
+        try
+        {
+            string fullPath = Path.GetFullPath(candidate);
+            normalizedPath = Path.TrimEndingDirectorySeparator(fullPath);
+            return !string.IsNullOrEmpty(normalizedPath);
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+        catch (NotSupportedException)
+        {
+            return false;
+        }
+        catch (PathTooLongException)
+        {
+            return false;
+        }
     }
 
     private static bool TryNormalizeInstallDirectory(string? installDirectory, out string normalizedDirectory)

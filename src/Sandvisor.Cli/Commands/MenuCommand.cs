@@ -39,7 +39,7 @@ internal static class MenuCommand
         bool supported = ModernContextMenuRegistrar.IsSupportedOnCurrentOs;
         bool canRegister = ModernContextMenuRegistrar.CanRegisterInDirectory(installDir);
         var registrar = new ModernContextMenuRegistrar();
-        bool installed = registrar.IsInstalled();
+        bool installed = registrar.IsInstalledForDirectory(installDir);
 
         var dto = new CliMenuStatusDto(
             SupportedOnCurrentOs: supported,

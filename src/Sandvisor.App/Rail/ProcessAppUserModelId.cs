@@ -14,6 +14,44 @@ public static partial class ProcessAppUserModelId
     public const string RailWorkerIdPrefix = "Sandvisor.RailWorker.";
 
     private const int MaxAppUserModelIdLength = 128;
+    private const int ErrorInsufficientBuffer = 122;
+    private const int AppModelErrorNoPackage = 15700;
+
+    public static string? TryGetCurrentPackageFullName()
+    {
+        uint length = 0;
+        int probeResult = GetCurrentPackageFullName(ref length, 0);
+        if (probeResult == AppModelErrorNoPackage || length == 0)
+        {
+            return null;
+        }
+
+        if (probeResult != ErrorInsufficientBuffer)
+        {
+            return null;
+        }
+
+        char[] buffer = new char[length];
+        unsafe
+        {
+            fixed (char* bufferPtr = buffer)
+            {
+                int readResult = GetCurrentPackageFullName(ref length, (nint)bufferPtr);
+                if (readResult != 0 || length == 0)
+                {
+                    return null;
+                }
+            }
+        }
+
+        int stringLength = (int)Math.Min(length, (uint)buffer.Length);
+        if (stringLength > 0 && buffer[stringLength - 1] == '\0')
+        {
+            stringLength--;
+        }
+
+        return stringLength > 0 ? new string(buffer, 0, stringLength) : null;
+    }
 
     public static string BuildWorkerAppUserModelId(string? sandboxId)
     {
@@ -57,4 +95,8 @@ public static partial class ProcessAppUserModelId
     [LibraryImport("shell32.dll", StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int SetCurrentProcessExplicitAppUserModelID(string appId);
+
+    [LibraryImport("kernel32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int GetCurrentPackageFullName(ref uint packageFullNameLength, nint packageFullName);
 }

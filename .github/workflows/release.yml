@@ -343,7 +343,7 @@ jobs:
             'Sandvisor.App.exe',
             'Sandvisor.Service.exe',
             'sandvisor-cli.exe',
-            'Sandvisor.ShellExt.dll',
+            'ShellExt\Sandvisor.ShellExt.dll',
             'e_sqlite3.dll'
           )
           $guestNeutralSignAllowlist = @(
@@ -379,18 +379,27 @@ jobs:
           }
 
           # Verify every remaining signable payload binary already carries a valid 3rd-party signature
+          $plannedSignPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($plannedPath in $hostFilesToSign) {
+            [void]$plannedSignPaths.Add($plannedPath)
+          }
+          foreach ($plannedPath in $guestFilesToSign) {
+            [void]$plannedSignPaths.Add($plannedPath)
+          }
+
           $preservedThirdParty = @{}
           Get-ChildItem -LiteralPath $payloadDir -File -Recurse | ForEach-Object {
             if ($signableExtensions -notcontains $_.Extension.ToLowerInvariant()) {
               return
             }
-            if (($hostSignAllowlist -contains $_.Name) -or ($guestNeutralSignAllowlist -contains $_.Name)) {
+            if ($plannedSignPaths.Contains($_.FullName)) {
               return
             }
 
             $sig = Get-AuthenticodeSignature -FilePath $_.FullName
+            $relPath = [System.IO.Path]::GetRelativePath($payloadDir, $_.FullName)
             if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate) {
-              throw "Unclassified unsigned payload binary '$($_.Name)' (status=$($sig.Status)). Add it explicitly to hostSignAllowlist or guestNeutralSignAllowlist."
+              throw "Unclassified unsigned payload binary '$relPath' (status=$($sig.Status)). Add it explicitly to hostSignAllowlist or guestNeutralSignAllowlist."
             }
             $preservedThirdParty[$_.FullName] = $sig.SignerCertificate.Thumbprint
           }
@@ -441,14 +450,14 @@ jobs:
           # Post-sign audit: verify all host and guest-runtime binaries are Valid + timestamped
           foreach ($path in (@() + $hostFilesToSign.ToArray() + $guestFilesToSign.ToArray())) {
             $sig = Get-AuthenticodeSignature -FilePath $path
-            $leaf = Split-Path -Path $path -Leaf
+            $relPath = [System.IO.Path]::GetRelativePath($payloadDir, $path)
             if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate) {
-              throw "Authenticode verification failed for '$leaf': Status=$($sig.Status), Message=$($sig.StatusMessage)"
+              throw "Authenticode verification failed for '$relPath': Status=$($sig.Status), Message=$($sig.StatusMessage)"
             }
             if ($null -eq $sig.TimeStamperCertificate) {
-              throw "Missing RFC 3161 timestamp counter-signature on '$leaf'."
+              throw "Missing RFC 3161 timestamp counter-signature on '$relPath'."
             }
-            Write-Host "  [SIGNED]   $leaf | Signer=$($sig.SignerCertificate.Subject) | TSA=$($sig.TimeStamperCertificate.Subject)"
+            Write-Host "  [SIGNED]   $relPath | Signer=$($sig.SignerCertificate.Subject) | TSA=$($sig.TimeStamperCertificate.Subject)"
           }
 
           # Confirm 3rd-party signatures were untouched
@@ -560,7 +569,9 @@ jobs:
           $msixVersion = "$([int]$Matches['major']).$([int]$Matches['minor']).$([int]$Matches['patch']).$msixRevision"
 
           $msixStage = Join-Path -Path $env:RUNNER_TEMP -ChildPath ("sandvisor-msix-" + [Guid]::NewGuid().ToString('N'))
-          $msixPath = Join-Path -Path $payloadDir -ChildPath 'Sandvisor.ShellExt.msix'
+          $shellExtPayloadDir = Join-Path -Path $payloadDir -ChildPath 'ShellExt'
+          New-Item -ItemType Directory -Path $shellExtPayloadDir -Force | Out-Null
+          $msixPath = Join-Path -Path $shellExtPayloadDir -ChildPath 'Sandvisor.ShellExt.msix'
           New-Item -ItemType Directory -Path $msixStage -Force | Out-Null
           try {
             $manifestSrc = (Resolve-Path -LiteralPath 'src\Sandvisor.ShellExt\Package\AppxManifest.xml').Path
@@ -663,7 +674,7 @@ jobs:
           if ($null -eq $msixSig.TimeStamperCertificate) {
             throw "Missing RFC 3161 timestamp counter-signature on 'Sandvisor.ShellExt.msix'."
           }
-          Write-Host "  [SIGNED]   Sandvisor.ShellExt.msix | Version=$msixVersion | Signer=$($msixSig.SignerCertificate.Subject) | TSA=$($msixSig.TimeStamperCertificate.Subject)"
+          Write-Host "  [SIGNED]   ShellExt\Sandvisor.ShellExt.msix | Version=$msixVersion | Signer=$($msixSig.SignerCertificate.Subject) | TSA=$($msixSig.TimeStamperCertificate.Subject)"
 
       - name: Pack Signed Payload & Build Setup Installer
         shell: pwsh
