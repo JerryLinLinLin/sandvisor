@@ -132,8 +132,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
         _toastNotifications = new WinRtToastNotificationService(
             isMainWindowFocusedProvider: static () => false,
             onNotificationActivated: OnToastNotificationActivated,
-            onActionActivated: OnToastActionActivated,
-            isSandboxRailWindowFocusedProvider: IsRailWorkerWindowCurrentlyFocused);
+            onActionActivated: OnToastActionActivated);
 
         _popupMenu = new Win32TrayPopupMenu();
         _popupMenu.UpdateRequested += OnMenuUpdateRequested;
@@ -1533,23 +1532,6 @@ internal sealed partial class TrayDaemonHost : IDisposable
         return formatted.StartsWith('v') || formatted.StartsWith('V') ? formatted[1..] : formatted;
     }
 
-    private bool IsRailWorkerWindowCurrentlyFocused(string sandboxId)
-    {
-        if (string.IsNullOrWhiteSpace(sandboxId))
-        {
-            return false;
-        }
-
-        nint foregroundHwnd = WinRtNotificationInterop.GetForegroundWindow();
-        if (foregroundHwnd == nint.Zero)
-        {
-            return false;
-        }
-
-        _ = WinRtNotificationInterop.GetWindowThreadProcessId(foregroundHwnd, out uint processId);
-        return processId > 0 && _railController.IsWorkerProcessForSandbox(sandboxId, unchecked((int)processId));
-    }
-
     private (Dictionary<string, int> PidsBySandbox, long Version) CaptureWorkerProcessIdsSnapshot()
     {
         lock (_workerPidSnapshotLock)
@@ -2790,26 +2772,16 @@ internal sealed partial class TrayDaemonHost : IDisposable
             }
             else
             {
-                bool isSandboxFocused = await RailLaunchReadinessWaiter.WaitForSandboxFocusSettleAsync(
-                    _toastNotifications,
-                    launched.SandboxId,
-                    allowSettleDelay: readiness.Kind == RailLaunchReadinessKind.WindowReady,
-                    cancellationToken: ct).ConfigureAwait(false);
-
-                if (isSandboxFocused)
-                {
-                    _toastNotifications.Remove(toastTag, ToastGroup);
-                }
-                else
-                {
-                    ShowTrayNotification(
-                        AppStrings.Get("Notify.StartedTitle"),
-                        displayLabel,
-                        NativeNotificationSeverity.Info,
-                        sandboxIdToOpen: launched.SandboxId,
-                        tag: toastTag,
-                        group: ToastGroup);
-                }
+                // Replace the active progress toast in-place with a standard short completion toast so
+                // background launches consistently transition out of "90% Launching" regardless of whether
+                // a UAC prompt or RAIL window immediately claimed foreground focus.
+                ShowTrayNotification(
+                    AppStrings.Get("Notify.StartedTitle"),
+                    displayLabel,
+                    NativeNotificationSeverity.Info,
+                    sandboxIdToOpen: launched.SandboxId,
+                    tag: toastTag,
+                    group: ToastGroup);
             }
         }
         catch (OperationCanceledException)

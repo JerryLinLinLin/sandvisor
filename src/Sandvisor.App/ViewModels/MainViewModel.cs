@@ -3071,8 +3071,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 }
 
                 bool isMainWindowFocusedNow = _nativeNotifications is not { IsMainWindowFocused: false };
+                bool hasShownProgressToast = launchProgressToast.HasShownProgressToast;
                 bool isThisSandboxFocused = false;
-                if (!isMainWindowFocusedNow)
+                if (!isMainWindowFocusedNow && !hasShownProgressToast && wasMainWindowFocusedBeforeAttach)
                 {
                     isThisSandboxFocused = await RailLaunchReadinessWaiter.WaitForSandboxFocusSettleAsync(
                         _nativeNotifications,
@@ -3088,7 +3089,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     }
                 }
                 bool hasWarning = !string.IsNullOrWhiteSpace(response.WarningMessage);
-                bool isForegroundLaunchTakenByRail = !launchProgressToast.HasShownProgressToast
+                bool isForegroundLaunchTakenByRail = !hasShownProgressToast
                     && wasMainWindowFocusedBeforeAttach
                     && isThisSandboxFocused;
 
@@ -3103,21 +3104,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                         ShowToast(Loc.Instance.NetworkVpnWarningTitle, response.WarningMessage!, ToastSeverity.Warning);
                     }
                 }
-                else if (isThisSandboxFocused)
-                {
-                    if (hasWarning)
-                    {
-                        launchProgressToast.Complete(
-                            response.LaunchedSandbox.SandboxId,
-                            response.WarningMessage);
-                    }
-                    else
-                    {
-                        launchProgressToast.Cancel();
-                    }
-                }
                 else
                 {
+                    // Whenever a native progress toast was shown (or a foreground launch lost focus to another
+                    // app/sandbox), transition it in-place to the standard short "Started in sandbox" toast.
                     launchProgressToast.Complete(
                         response.LaunchedSandbox.SandboxId,
                         response.WarningMessage);
