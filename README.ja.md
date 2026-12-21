@@ -17,6 +17,13 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2E7D32" alt="License: Apache-2.0"></a>
 </p>
 
+<p>
+  <a href="https://github.com/JerryLinLinLin/sandvisor/releases/latest"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/download-github-ja-light.svg">
+    <img src="docs/images/download-github-ja-dark.svg" height="48" alt="GitHub Releases からダウンロード">
+  </picture></a>
+</p>
+
 </div>
 
 ## 主な機能
@@ -127,12 +134,6 @@
 | メモリ | 最小 8 GB RAM（16 GB 以上を推奨） |
 | ストレージ | 20 GB 以上の空き容量がある SSD |
 | Windows 11 ISO | 初回セットアップ用の公式 Windows 11 マルチエディション x64 ISO（Pro / Enterprise / Education を含む）。現在の PC が Windows 11 Home の場合も公式マルチエディション ISO を使用してください（Home のみの ISO にはデスクトップウィンドウのストリーミングに必要なコンポーネントが含まれていません） |
-
-## クイックスタート
-
-1. [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest) から最新のインストーラーをダウンロードします。
-2. インストーラー（`Sandvisor-Setup-<version>-win-x64.exe`）を実行します。
-3. Sandvisor を起動し、内蔵ガイドに従って Windows 仮想マシン プラットフォームの有効化（必要な場合）と Windows 11 ISO のインポートを行うと、すぐにサンドボックスを利用できます。
 
 ## CLI と AI エージェントスキル
 

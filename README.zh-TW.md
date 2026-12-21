@@ -17,6 +17,13 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2E7D32" alt="License: Apache-2.0"></a>
 </p>
 
+<p>
+  <a href="https://github.com/JerryLinLinLin/sandvisor/releases/latest"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/download-github-zh-tw-light.svg">
+    <img src="docs/images/download-github-zh-tw-dark.svg" height="48" alt="下載自 GitHub Releases">
+  </picture></a>
+</p>
+
 </div>
 
 ## 核心功能
@@ -127,12 +134,6 @@
 | 記憶體 | 最低 8 GB（建議 16 GB 以上） |
 | 儲存空間 | 固態硬碟，至少保留 20 GB 可用空間 |
 | Windows 11 ISO | 微軟官方 Windows 11 多版本 x64 ISO（內含專業版、企業版或教育版），僅初次設定需要。即使目前電腦為 Windows 11 家用版，也請使用含專業版的官方多版本 ISO（家用版映像檔缺少桌面視窗串流所需元件） |
-
-## 快速開始
-
-1. 前往 [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest) 下載最新版安裝程式。
-2. 執行安裝程式（`Sandvisor-Setup-<version>-win-x64.exe`）。
-3. 啟動 Sandvisor，依照內建引導一鍵啟用 Windows 虛擬機器平台（若尚未開啟）並匯入 Windows 11 ISO，即可開始使用沙盒。
 
 ## 命令列與 AI Agent Skills
 
