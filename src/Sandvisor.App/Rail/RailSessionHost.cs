@@ -33,6 +33,16 @@ public sealed partial class RailSessionManager : IDisposable
     private const int SmCyVirtualScreen = 79;
     private const int MinDesktopDimension = 1024;
     private const int MaxDesktopDimension = 8192;
+    private const uint MinDesktopScalePercent = 100u;
+    private const uint MaxDesktopScalePercent = 500u;
+    private const uint DeviceScale100Percent = 100u;
+    private const uint DeviceScale140Percent = 140u;
+    private const uint DeviceScale180Percent = 180u;
+    private const uint MinPhysicalDimensionMm = 10u;
+    private const uint MaxPhysicalDimensionMm = 10000u;
+    private const uint MonitorDefaultToPrimary = 1u;
+    private const uint MonitorDefaultToNearest = 2u;
+    private const int MdtEffectiveDpi = 0;
 
     private readonly RollingDiagnosticLogger? _diagnosticLogger;
     private readonly SandboxBorderManager _borderManager;
@@ -303,14 +313,50 @@ public sealed partial class RailSessionManager : IDisposable
 
     internal static uint QueryDesktopScaleFactorPercent()
     {
+        nint primaryMonitor = MonitorFromPoint(default, MonitorDefaultToPrimary);
+        if (TryQueryMonitorScaleFactorPercent(primaryMonitor, out uint monitorScale))
+        {
+            return monitorScale;
+        }
+
         uint dpi = GetDpiForSystem();
         if (dpi == 0)
         {
-            return 100u;
+            return MinDesktopScalePercent;
         }
 
-        uint percent = (uint)Math.Round(dpi * 100.0 / 96.0);
-        return Math.Clamp(percent, 100u, 500u);
+        return NormalizeDesktopScaleFactorPercent((uint)Math.Round(dpi * 100.0 / 96.0));
+    }
+
+    internal static uint NormalizeDesktopScaleFactorPercent(uint scalePercent)
+    {
+        return Math.Clamp(scalePercent, MinDesktopScalePercent, MaxDesktopScalePercent);
+    }
+
+    internal static uint ResolveDeviceScaleFactorPercent(uint desktopScalePercent)
+    {
+        // Matches MS-RDPBCGR 2.2.1.3.2 (valid discrete values: 100, 140, 180) and
+        // Windows 11 mstscax.dll GetMonitorDimensions thresholds (<=129 -> 100, <=169 -> 140, >=170 -> 180).
+        uint normalizedDesktopScale = NormalizeDesktopScaleFactorPercent(desktopScalePercent);
+        if (normalizedDesktopScale <= 129u)
+        {
+            return DeviceScale100Percent;
+        }
+
+        if (normalizedDesktopScale <= 169u)
+        {
+            return DeviceScale140Percent;
+        }
+
+        return DeviceScale180Percent;
+    }
+
+    internal static uint ComputePhysicalDimensionMillimeters(int pixelDimension, uint desktopScalePercent)
+    {
+        uint normalizedScale = NormalizeDesktopScaleFactorPercent(desktopScalePercent);
+        double effectiveDpi = 96.0 * normalizedScale / 100.0;
+        uint millimeters = (uint)Math.Round(Math.Max(1, pixelDimension) * 25.4 / effectiveDpi);
+        return Math.Clamp(millimeters, MinPhysicalDimensionMm, MaxPhysicalDimensionMm);
     }
 
     internal static void ConfigureClientSettings(
@@ -327,6 +373,8 @@ public sealed partial class RailSessionManager : IDisposable
         ArgumentNullException.ThrowIfNull(password);
 
         bool isFullDesktopMode = sandbox.UseFullDesktopRdp;
+        uint normalizedDesktopScale = NormalizeDesktopScaleFactorPercent(scalePercent);
+        uint deviceScalePercent = ResolveDeviceScaleFactorPercent(normalizedDesktopScale);
 
         client.Server = new BinaryString("127.0.0.1");
         client.UserName = new BinaryString(string.IsNullOrWhiteSpace(sandbox.GuestUsername)
@@ -388,13 +436,30 @@ public sealed partial class RailSessionManager : IDisposable
 
         if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpExtendedSettings? extended) && extended is not null)
         {
-            extended.SetProperty(new BinaryString("DesktopScaleFactor"), scalePercent);
+            // Per MS-RDPBCGR 2.2.1.3.2 (TS_UD_CS_CORE), the server ignores DesktopScaleFactor
+            // unless DeviceScaleFactor is also set to a valid discrete value (100, 140, or 180).
+            extended.SetProperty(new BinaryString("DesktopScaleFactor"), normalizedDesktopScale);
+            extended.SetProperty(new BinaryString("DeviceScaleFactor"), deviceScalePercent);
             extended.SetProperty(new BinaryString("EnableHardwareMode"), true);
             extended.SetProperty(new BinaryString("EnableLocationRedirection"), false);
         }
 
         ITSRemoteProgram3 remoteProgram = client.RemoteProgram3;
         remoteProgram.RemoteProgramMode = !isFullDesktopMode;
+    }
+
+    private static bool TryQueryMonitorScaleFactorPercent(nint hMonitor, out uint scalePercent)
+    {
+        if (hMonitor != nint.Zero
+            && GetDpiForMonitor(hMonitor, MdtEffectiveDpi, out uint dpiX, out _) == 0
+            && dpiX > 0)
+        {
+            scalePercent = NormalizeDesktopScaleFactorPercent((uint)Math.Round(dpiX * 100.0 / 96.0));
+            return true;
+        }
+
+        scalePercent = MinDesktopScalePercent;
+        return false;
     }
 
     private static string QuoteWindowsArgument(string value)
@@ -448,6 +513,13 @@ public sealed partial class RailSessionManager : IDisposable
         return Dispatcher.UIThread.InvokeAsync(session.Dispose).GetTask();
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial uint GetDpiForSystem();
@@ -455,6 +527,18 @@ public sealed partial class RailSessionManager : IDisposable
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int GetSystemMetrics(int nIndex);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint MonitorFromPoint(NativePoint pt, uint dwFlags);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint MonitorFromWindow(nint hwnd, uint dwFlags);
+
+    [LibraryImport("shcore.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int GetDpiForMonitor(nint hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
     private sealed class RailSessionInstance : IDisposable
     {
@@ -475,7 +559,7 @@ public sealed partial class RailSessionManager : IDisposable
         private IMsRdpClient10? _client;
         private RdpClientEventSubscription? _subscription;
         private HostToGuestClipboardGuard? _clipboardGuard;
-        private CancellationTokenSource? _desktopResizeDebounceCts;
+        private DispatcherTimer? _desktopResizeDebounceTimer;
         private int _disconnectNotified;
         private bool _isConnected;
         private bool _disposed;
@@ -596,13 +680,12 @@ public sealed partial class RailSessionManager : IDisposable
 
             _disposed = true;
             _isConnected = false;
-            _desktopResizeDebounceCts?.Cancel();
-            _desktopResizeDebounceCts?.Dispose();
-            _desktopResizeDebounceCts = null;
+            StopDesktopDisplayDebounceTimer();
 
             if (_desktopHostWindow is not null)
             {
                 _desktopHostWindow.Resized -= OnDesktopWindowResized;
+                _desktopHostWindow.ScalingChanged -= OnDesktopWindowScalingChanged;
                 _desktopHostWindow.Closed -= OnDesktopWindowClosed;
             }
 
@@ -690,6 +773,7 @@ public sealed partial class RailSessionManager : IDisposable
             }
 
             _desktopHostWindow.Resized += OnDesktopWindowResized;
+            _desktopHostWindow.ScalingChanged += OnDesktopWindowScalingChanged;
             _desktopHostWindow.Closed += OnDesktopWindowClosed;
             _desktopHostWindow.Show();
             _diagnosticLogger?.Info("RailSession", $"Opened full-desktop template editor window for sandbox='{_sandbox.SandboxId}'.");
@@ -709,6 +793,7 @@ public sealed partial class RailSessionManager : IDisposable
 
                 VirtualDesktopSize desktopSize = QueryVirtualDesktopSize();
                 uint scalePercent = QueryDesktopScaleFactorPercent();
+                uint deviceScalePercent = ResolveDeviceScaleFactorPercent(scalePercent);
                 ConfigureClientSettings(_client, _sandbox, _redirection, _password, desktopSize, scalePercent);
                 SubscribeToClientEvents(_client, subscribeLoginCompleted: true);
 
@@ -716,7 +801,7 @@ public sealed partial class RailSessionManager : IDisposable
                     "RailSession",
                     string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Connecting native headless RAIL session sandbox='{_sandbox.SandboxId}' port={_sandbox.LocalRdpTunnelPort} desktop={desktopSize.Width}x{desktopSize.Height} scale={scalePercent}% hostHwnd=0x{_nativeHost.HostWindowHandle:X}."));
+                        $"Connecting native headless RAIL session sandbox='{_sandbox.SandboxId}' port={_sandbox.LocalRdpTunnelPort} desktop={desktopSize.Width}x{desktopSize.Height} scale={scalePercent}% deviceScale={deviceScalePercent}% hostHwnd=0x{_nativeHost.HostWindowHandle:X}."));
 
                 _client.Connect();
             }
@@ -741,7 +826,8 @@ public sealed partial class RailSessionManager : IDisposable
             try
             {
                 VirtualDesktopSize desktopSize = QueryDesktopWindowSize();
-                uint scalePercent = QueryDesktopScaleFactorPercent();
+                uint scalePercent = QueryFullDesktopWindowScalePercent();
+                uint deviceScalePercent = ResolveDeviceScaleFactorPercent(scalePercent);
 
                 _client = _rdpView.GetClient<IMsRdpClient10>();
                 ConfigureClientSettings(_client, _sandbox, _redirection, _password, desktopSize, scalePercent);
@@ -751,7 +837,7 @@ public sealed partial class RailSessionManager : IDisposable
                     "RailSession",
                     string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Connecting full-desktop RDP session sandbox='{_sandbox.SandboxId}' port={_sandbox.LocalRdpTunnelPort} desktop={desktopSize.Width}x{desktopSize.Height} scale={scalePercent}%."));
+                        $"Connecting full-desktop RDP session sandbox='{_sandbox.SandboxId}' port={_sandbox.LocalRdpTunnelPort} desktop={desktopSize.Width}x{desktopSize.Height} scale={scalePercent}% deviceScale={deviceScalePercent}%."));
 
                 _rdpView.ConnectConfigured(false);
             }
@@ -885,15 +971,7 @@ public sealed partial class RailSessionManager : IDisposable
             {
                 try
                 {
-                    VirtualDesktopSize desktopSize = QueryDesktopWindowSize();
-                    _ = _rdpView.TryUpdateSessionDisplaySettings(
-                        (uint)desktopSize.Width,
-                        (uint)desktopSize.Height,
-                        (uint)desktopSize.Width,
-                        (uint)desktopSize.Height,
-                        0u,
-                        QueryDesktopScaleFactorPercent(),
-                        100u);
+                    ApplyFullDesktopDisplaySettings();
                 }
                 catch (Exception ex) when (ex is COMException or InvalidOperationException)
                 {
@@ -930,56 +1008,114 @@ public sealed partial class RailSessionManager : IDisposable
             }
 
             return new VirtualDesktopSize(
-                Math.Clamp(pxWidth, 640, MaxDesktopDimension),
-                Math.Clamp(pxHeight, 480, MaxDesktopDimension));
+                Math.Clamp(pxWidth, 640, MaxDesktopDimension) & ~1,
+                Math.Clamp(pxHeight, 480, MaxDesktopDimension) & ~1);
+        }
+
+        private uint QueryFullDesktopWindowScalePercent()
+        {
+            if (_desktopHostWindow is not null)
+            {
+                nint hwnd = _desktopHostWindow.TryGetPlatformHandle()?.Handle ?? nint.Zero;
+                if (hwnd != nint.Zero)
+                {
+                    nint monitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
+                    if (TryQueryMonitorScaleFactorPercent(monitor, out uint monitorScale))
+                    {
+                        return monitorScale;
+                    }
+                }
+
+                if (_desktopHostWindow.RenderScaling > 0)
+                {
+                    return NormalizeDesktopScaleFactorPercent((uint)Math.Round(_desktopHostWindow.RenderScaling * 100.0));
+                }
+            }
+
+            return QueryDesktopScaleFactorPercent();
+        }
+
+        private void ApplyFullDesktopDisplaySettings()
+        {
+            if (_rdpView is null)
+            {
+                return;
+            }
+
+            VirtualDesktopSize desktopSize = QueryDesktopWindowSize();
+            uint scalePercent = QueryFullDesktopWindowScalePercent();
+            uint deviceScalePercent = ResolveDeviceScaleFactorPercent(scalePercent);
+            uint physicalWidthMm = ComputePhysicalDimensionMillimeters(desktopSize.Width, scalePercent);
+            uint physicalHeightMm = ComputePhysicalDimensionMillimeters(desktopSize.Height, scalePercent);
+
+            _ = _rdpView.TryUpdateSessionDisplaySettings(
+                (uint)desktopSize.Width,
+                (uint)desktopSize.Height,
+                physicalWidthMm,
+                physicalHeightMm,
+                0u,
+                scalePercent,
+                deviceScalePercent);
         }
 
         private void OnDesktopWindowResized(object? sender, WindowResizedEventArgs e)
+        {
+            ScheduleDesktopDisplaySettingsUpdate();
+        }
+
+        private void OnDesktopWindowScalingChanged(object? sender, EventArgs e)
+        {
+            ScheduleDesktopDisplaySettingsUpdate();
+        }
+
+        private void ScheduleDesktopDisplaySettingsUpdate()
         {
             if (!IsFullDesktopMode || !_isConnected || _disposed || _rdpView is null)
             {
                 return;
             }
 
-            _desktopResizeDebounceCts?.Cancel();
-            _desktopResizeDebounceCts?.Dispose();
-            var cts = new CancellationTokenSource();
-            _desktopResizeDebounceCts = cts;
-
-            _ = Task.Run(async () =>
+            if (_desktopResizeDebounceTimer is null)
             {
-                try
+                _desktopResizeDebounceTimer = new DispatcherTimer
                 {
-                    await Task.Delay(250, cts.Token).ConfigureAwait(false);
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        if (_disposed || !_isConnected || _rdpView is null)
-                        {
-                            return;
-                        }
+                    Interval = TimeSpan.FromMilliseconds(250),
+                };
+                _desktopResizeDebounceTimer.Tick += OnDesktopDisplayDebounceTick;
+            }
 
-                        try
-                        {
-                            VirtualDesktopSize size = QueryDesktopWindowSize();
-                            _ = _rdpView.TryUpdateSessionDisplaySettings(
-                                (uint)size.Width,
-                                (uint)size.Height,
-                                (uint)size.Width,
-                                (uint)size.Height,
-                                0u,
-                                QueryDesktopScaleFactorPercent(),
-                                100u);
-                        }
-                        catch (Exception ex) when (ex is COMException or InvalidOperationException)
-                        {
-                            _diagnosticLogger?.Debug("RailSession", $"Debounced TryUpdateSessionDisplaySettings skipped: {ex.Message}");
-                        }
-                    });
-                }
-                catch (OperationCanceledException)
-                {
-                }
-            });
+            _desktopResizeDebounceTimer.Stop();
+            _desktopResizeDebounceTimer.Start();
+        }
+
+        private void OnDesktopDisplayDebounceTick(object? sender, EventArgs e)
+        {
+            _desktopResizeDebounceTimer?.Stop();
+            if (_disposed || !_isConnected || _rdpView is null)
+            {
+                return;
+            }
+
+            try
+            {
+                ApplyFullDesktopDisplaySettings();
+            }
+            catch (Exception ex) when (ex is COMException or InvalidOperationException)
+            {
+                _diagnosticLogger?.Debug("RailSession", $"Debounced TryUpdateSessionDisplaySettings skipped: {ex.Message}");
+            }
+        }
+
+        private void StopDesktopDisplayDebounceTimer()
+        {
+            if (_desktopResizeDebounceTimer is null)
+            {
+                return;
+            }
+
+            _desktopResizeDebounceTimer.Stop();
+            _desktopResizeDebounceTimer.Tick -= OnDesktopDisplayDebounceTick;
+            _desktopResizeDebounceTimer = null;
         }
 
         private void OnDesktopWindowClosed(object? sender, EventArgs e)
@@ -990,9 +1126,11 @@ public sealed partial class RailSessionManager : IDisposable
             }
 
             _diagnosticLogger?.Info("RailSession", $"Full-desktop editor window closed by user for sandbox='{_sandbox.SandboxId}'.");
+            StopDesktopDisplayDebounceTimer();
             if (_desktopHostWindow is not null)
             {
                 _desktopHostWindow.Resized -= OnDesktopWindowResized;
+                _desktopHostWindow.ScalingChanged -= OnDesktopWindowScalingChanged;
                 _desktopHostWindow.Closed -= OnDesktopWindowClosed;
                 _desktopHostWindow = null;
             }

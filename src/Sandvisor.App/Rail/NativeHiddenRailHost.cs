@@ -11,9 +11,11 @@ namespace Sandvisor.App.Rail;
 /// <summary>
 /// Pure native Win32 hidden ActiveX host for headless Multi-Monitor RAIL sessions.
 /// Hosts <c>mstscax.dll</c> (via <c>MsRdpEx.dll</c> <c>RdpOleHost</c>) inside an unshown,
-/// DWM-cloaked offscreen <c>WS_POPUP</c> container HWND without any Avalonia <c>Window</c>
-/// or <c>SetUiActive</c> activation so <c>mstscax.dll</c> cannot pop visible host chrome or
-/// escape to monitor #1 when paired with <c>ContainerHandledFullScreen = 1</c>.
+/// DWM-cloaked <c>WS_POPUP</c> container HWND anchored at the primary monitor origin (0, 0)
+/// without any Avalonia <c>Window</c> or <c>SetUiActive</c> activation so <c>mstscax.dll</c>
+/// cannot pop visible host chrome or escape to monitor #1 when paired with
+/// <c>ContainerHandledFullScreen = 1</c>, while <c>MonitorFromWindow(..., MONITOR_DEFAULTTONULL)</c>
+/// resolves the active primary monitor for DPI scaling and dynamic display sync.
 /// </summary>
 public sealed partial class NativeHiddenRailHost : IDisposable
 {
@@ -21,8 +23,11 @@ public sealed partial class NativeHiddenRailHost : IDisposable
     private const string AxNameEnvironmentVariable = "MSRDPEX_AXNAME";
     private const string DefaultAxName = "mstsc";
 
-    private const int HostWindowX = -32000;
-    private const int HostWindowY = -32000;
+    // Anchor the unshown, DWM-cloaked container at the Win32 primary monitor origin (0, 0)
+    // so mstscax.dll's MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) resolves the active
+    // primary display for DPI scaling, physical dimensions, and single-monitor display sync.
+    private const int HostWindowX = 0;
+    private const int HostWindowY = 0;
     private const int HostWindowWidth = 200;
     private const int HostWindowHeight = 200;
 
