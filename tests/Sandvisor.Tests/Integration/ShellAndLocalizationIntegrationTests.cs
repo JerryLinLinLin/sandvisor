@@ -90,14 +90,49 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
             Assert.False(registrar.IsInstalled());
 
             const string TestPackageFullName = "Sandvisor.ShellExt_1.3.0.0_neutral__8wekyb3d8bbwe";
-            using (packagesKey.CreateSubKey(TestPackageFullName, writable: true))
+            string fakeInstallDir = Path.Combine(_tempRoot, "registered-install");
+            string fakeShellExtDir = ModernContextMenuRegistrar.GetShellExtDirectoryPath(fakeInstallDir);
+
+            using (RegistryKey packageKey = packagesKey.CreateSubKey(TestPackageFullName, writable: true)!)
             {
+                // Missing PackageRootFolder -> IsInstalled() is true, IsInstalledForDirectory() is false (triggers self-heal).
+                Assert.True(registrar.IsInstalled());
+                Assert.False(registrar.IsInstalledForDirectory(fakeInstallDir));
+
+                // Stale <= v1.5.0 root ExternalLocation -> IsInstalledForDirectory() is false so startup self-check migrates it.
+                packageKey.SetValue(ModernContextMenuRegistrar.PackageRootFolderValueName, fakeInstallDir, RegistryValueKind.String);
+                Assert.False(registrar.IsInstalledForDirectory(fakeInstallDir));
+
+                // Isolated ShellExt\ ExternalLocation (including trailing slash / extended path prefix) -> true.
+                packageKey.SetValue(ModernContextMenuRegistrar.PackageRootFolderValueName, fakeShellExtDir, RegistryValueKind.String);
+                Assert.True(registrar.IsInstalledForDirectory(fakeInstallDir));
+                Assert.True(registrar.IsInstalledForDirectory(fakeInstallDir + Path.DirectorySeparatorChar));
+
+                packageKey.SetValue(ModernContextMenuRegistrar.PackageRootFolderValueName, @"\\?\" + fakeShellExtDir + @"\", RegistryValueKind.String);
+                Assert.True(registrar.IsInstalledForDirectory(fakeInstallDir));
+
+                // Extended-length UNC PackageRootFolder matches standard UNC install directory.
+                packageKey.SetValue(ModernContextMenuRegistrar.PackageRootFolderValueName, @"\\?\UNC\fileserver\share\Sandvisor\ShellExt\", RegistryValueKind.String);
+                Assert.True(registrar.IsInstalledForDirectory(@"\\fileserver\share\Sandvisor"));
+                Assert.False(registrar.IsInstalledForDirectory(fakeInstallDir));
+
+                packageKey.SetValue(ModernContextMenuRegistrar.PackageRootFolderValueName, fakeShellExtDir, RegistryValueKind.String);
             }
 
-            Assert.True(registrar.IsInstalled());
+            // Duplicate stale package alongside valid isolated package must still report false to force cleanup.
+            const string StaleDuplicatePackage = "Sandvisor.ShellExt_1.5.0.0_neutral__ej2fbs2et48a0";
+            using (RegistryKey staleKey = packagesKey.CreateSubKey(StaleDuplicatePackage, writable: true)!)
+            {
+                staleKey.SetValue(ModernContextMenuRegistrar.PackageRootFolderValueName, fakeInstallDir, RegistryValueKind.String);
+            }
+
+            Assert.False(registrar.IsInstalledForDirectory(fakeInstallDir));
+            packagesKey.DeleteSubKeyTree(StaleDuplicatePackage, throwOnMissingSubKey: false);
+            Assert.True(registrar.IsInstalledForDirectory(fakeInstallDir));
 
             packagesKey.DeleteSubKeyTree(TestPackageFullName, throwOnMissingSubKey: false);
             Assert.False(registrar.IsInstalled());
+            Assert.False(registrar.IsInstalledForDirectory(fakeInstallDir));
         }
 
         // 2. RemoveLegacyClassicContextMenuKeys deletes only the 5 legacy Sandvisor keys and preserves unrelated siblings.
@@ -150,19 +185,41 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
             Assert.Equal("yes", preserved.GetValue("PreserveMe") as string);
         }
 
-        // 3. CanRegisterInDirectory rejects missing, incomplete, and unsigned local build directories.
+        // 3. CanRegisterInDirectory enforces the isolated ShellExt\ subfolder and rejects missing, root-only, or unsigned directories.
         Assert.False(ModernContextMenuRegistrar.CanRegisterInDirectory(string.Empty));
         Assert.False(ModernContextMenuRegistrar.CanRegisterInDirectory(Path.Combine(_tempRoot, "does-not-exist")));
 
         string unsignedInstallDir = Path.Combine(_tempRoot, "unsigned-install");
         Directory.CreateDirectory(unsignedInstallDir);
         Assert.False(ModernContextMenuRegistrar.CanRegisterInDirectory(unsignedInstallDir));
+        Assert.False(ModernContextMenuRegistrar.TryResolveRegistrationPaths(unsignedInstallDir, out _, out _, out _));
 
+        // Legacy root-level files must NOT qualify as a valid ExternalLocation.
         File.WriteAllBytes(Path.Combine(unsignedInstallDir, ModernContextMenuRegistrar.ShellExtDllFileName), [0x4D, 0x5A]);
+        File.WriteAllBytes(Path.Combine(unsignedInstallDir, ModernContextMenuRegistrar.MsixFileName), [0x50, 0x4B, 0x03, 0x04]);
+        Assert.False(ModernContextMenuRegistrar.TryResolveRegistrationPaths(unsignedInstallDir, out _, out _, out _));
         Assert.False(ModernContextMenuRegistrar.CanRegisterInDirectory(unsignedInstallDir));
 
-        File.WriteAllBytes(Path.Combine(unsignedInstallDir, ModernContextMenuRegistrar.MsixFileName), [0x50, 0x4B, 0x03, 0x04]);
+        string isolatedShellExtDir = ModernContextMenuRegistrar.GetShellExtDirectoryPath(unsignedInstallDir);
+        Directory.CreateDirectory(isolatedShellExtDir);
+        Assert.True(ModernContextMenuRegistrar.TryResolveRegistrationPaths(
+            unsignedInstallDir,
+            out string resolvedExternalLocation,
+            out string resolvedMsixPath,
+            out string resolvedDllPath));
+        Assert.Equal(isolatedShellExtDir, resolvedExternalLocation);
+        Assert.NotEqual(unsignedInstallDir, resolvedExternalLocation, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(Path.Combine(isolatedShellExtDir, ModernContextMenuRegistrar.MsixFileName), resolvedMsixPath);
+        Assert.Equal(Path.Combine(isolatedShellExtDir, ModernContextMenuRegistrar.ShellExtDllFileName), resolvedDllPath);
+
+        File.WriteAllBytes(resolvedDllPath, [0x4D, 0x5A]);
         Assert.False(ModernContextMenuRegistrar.CanRegisterInDirectory(unsignedInstallDir));
+
+        File.WriteAllBytes(resolvedMsixPath, [0x50, 0x4B, 0x03, 0x04]);
+        Assert.False(ModernContextMenuRegistrar.CanRegisterInDirectory(unsignedInstallDir));
+
+        // 4. Unpackaged host process must report no package identity via GetCurrentPackageFullName.
+        Assert.Null(Sandvisor.App.Rail.ProcessAppUserModelId.TryGetCurrentPackageFullName());
     }
 
     [Fact]
@@ -205,6 +262,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         XNamespace uap10 = "http://schemas.microsoft.com/appx/manifest/uap/windows10/10";
         XNamespace com = "http://schemas.microsoft.com/appx/manifest/com/windows10";
         XNamespace desktop5 = "http://schemas.microsoft.com/appx/manifest/desktop/windows10/5";
+        XNamespace desktop6 = "http://schemas.microsoft.com/appx/manifest/desktop/windows10/6";
 
         XElement identity = Assert.Single(manifestDoc.Descendants(foundation + "Identity"));
         Assert.Equal(ModernContextMenuRegistrar.PackageName, identity.Attribute("Name")?.Value);
@@ -213,6 +271,12 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
 
         XElement allowExternalContent = Assert.Single(manifestDoc.Descendants(uap10 + "AllowExternalContent"));
         Assert.Equal("true", allowExternalContent.Value.Trim(), ignoreCase: true);
+
+        XElement registryWriteVirt = Assert.Single(manifestDoc.Descendants(desktop6 + "RegistryWriteVirtualization"));
+        Assert.Equal("disabled", registryWriteVirt.Value.Trim(), ignoreCase: true);
+
+        XElement fsWriteVirt = Assert.Single(manifestDoc.Descendants(desktop6 + "FileSystemWriteVirtualization"));
+        Assert.Equal("disabled", fsWriteVirt.Value.Trim(), ignoreCase: true);
 
         string[] manifestLocales = manifestDoc.Descendants(foundation + "Resource")
             .Select(static e => e.Attribute("Language")?.Value ?? string.Empty)
@@ -270,6 +334,57 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
             outputWriter: badDeliveryOut,
             errorWriter: badDeliveryErr);
         Assert.Equal(2, badDeliveryExit);
+
+        // 5. LauncherHelper resolves Sandvisor.App.exe, sandvisor-cli.exe, and icon strictly from the parent of ShellExt\.
+        VerifyShellExtIsolatedInstallResolution();
+    }
+
+    private void VerifyShellExtIsolatedInstallResolution()
+    {
+        string mockInstallDir = Path.Combine(_tempRoot, "isolated-install");
+        string mockShellExtDir = Path.Combine(mockInstallDir, ModernContextMenuRegistrar.ShellExtDirectoryName);
+        Directory.CreateDirectory(mockShellExtDir);
+
+        string expectedAppPath = Path.Combine(mockInstallDir, "Sandvisor.App.exe");
+        string expectedCliPath = Path.Combine(mockInstallDir, "sandvisor-cli.exe");
+
+        string shellExtAssemblyPath = ResolveManagedShellExtAssemblyPath();
+        byte[] assemblyBytes = File.ReadAllBytes(shellExtAssemblyPath);
+        var loadContext = new AssemblyLoadContext("SandvisorShellExtPathResolutionTest", isCollectible: true);
+        try
+        {
+            using var assemblyStream = new MemoryStream(assemblyBytes, writable: false);
+            Assembly shellExtAssembly = loadContext.LoadFromStream(assemblyStream);
+            Type launcherType = shellExtAssembly.GetType("Sandvisor.ShellExt.LauncherHelper", throwOnError: true)!;
+
+            MethodInfo resolveInstallDir = launcherType.GetMethod("ResolveInstallDirectory", BindingFlags.Public | BindingFlags.Static, [typeof(string)])!;
+            MethodInfo resolveAppPath = launcherType.GetMethod("ResolveAppPath", BindingFlags.Public | BindingFlags.Static, [typeof(string)])!;
+            MethodInfo resolveCliPath = launcherType.GetMethod("ResolveCliPath", BindingFlags.Public | BindingFlags.Static, [typeof(string)])!;
+            MethodInfo resolveIconLocation = launcherType.GetMethod("ResolveIconLocation", BindingFlags.Public | BindingFlags.Static, [typeof(string)])!;
+
+            // Isolated ShellExt\ subfolder resolves parent install directory (with or without trailing separator).
+            Assert.Equal(mockInstallDir, resolveInstallDir.Invoke(null, [mockShellExtDir]) as string);
+            Assert.Equal(mockInstallDir, resolveInstallDir.Invoke(null, [mockShellExtDir + Path.DirectorySeparatorChar]) as string);
+            Assert.Equal(expectedAppPath, resolveAppPath.Invoke(null, [mockShellExtDir]) as string);
+            Assert.Equal(expectedCliPath, resolveCliPath.Invoke(null, [mockShellExtDir]) as string);
+
+            // Non-ShellExt directory (e.g., legacy flat root) is rejected to prevent package identity leakage.
+            Assert.Null(resolveInstallDir.Invoke(null, [mockInstallDir]));
+            Assert.Null(resolveAppPath.Invoke(null, [mockInstallDir]));
+            Assert.Null(resolveCliPath.Invoke(null, [mockInstallDir]));
+            Assert.Null(resolveIconLocation.Invoke(null, [mockInstallDir]));
+
+            // Icon falls back to sandvisor-cli.exe when only CLI exists, and prefers Sandvisor.App.exe when present.
+            File.WriteAllBytes(expectedCliPath, [0x4D, 0x5A]);
+            Assert.Equal($"{expectedCliPath},0", resolveIconLocation.Invoke(null, [mockShellExtDir]) as string);
+
+            File.WriteAllBytes(expectedAppPath, [0x4D, 0x5A]);
+            Assert.Equal($"{expectedAppPath},0", resolveIconLocation.Invoke(null, [mockShellExtDir]) as string);
+        }
+        finally
+        {
+            loadContext.Unload();
+        }
     }
 
     [Fact]
@@ -723,13 +838,14 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         Assert.Contains("M12,2 A10,10 0 1,1 12,22 A10,10 0 1,1 12,2 Z", completePathData);
         Assert.Contains("M9,12 L11,14 L15,10", completePathData);
 
-        // 2. Installer build script stages Sandvisor.ShellExt.dll and sparse MSIX assets alongside core binaries.
+        // 2. Installer build script stages ShellExt\Sandvisor.ShellExt.dll in an isolated subfolder
+        //    while keeping Assets\ at install root for unpackaged toast notifications.
         string buildInstallerPath = Path.Combine(repoRoot, "scripts", "Build-Installer.ps1");
         Assert.True(File.Exists(buildInstallerPath), $"Build-Installer.ps1 not found: '{buildInstallerPath}'.");
 
         string installerScript = File.ReadAllText(buildInstallerPath);
         Assert.Contains("Sandvisor.ShellExt.csproj", installerScript, StringComparison.Ordinal);
-        Assert.Contains("Sandvisor.ShellExt.dll", installerScript, StringComparison.Ordinal);
+        Assert.Contains(@"ShellExt\Sandvisor.ShellExt.dll", installerScript, StringComparison.Ordinal);
         Assert.Contains(@"Assets\StoreLogo.png", installerScript, StringComparison.Ordinal);
         Assert.Contains(@"Assets\Square150x150Logo.png", installerScript, StringComparison.Ordinal);
         Assert.Contains(@"Assets\Square44x44Logo.png", installerScript, StringComparison.Ordinal);
@@ -738,6 +854,14 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         Assert.Contains("Sandvisor.Service.exe", installerScript, StringComparison.Ordinal);
         Assert.Contains("Sandvisor.GuestAgent.exe", installerScript, StringComparison.Ordinal);
         Assert.Contains("sandvisor-cli.exe", installerScript, StringComparison.Ordinal);
+
+        // 3. Release signing workflow signs ShellExt\Sandvisor.ShellExt.dll and packs ShellExt\Sandvisor.ShellExt.msix.
+        string releaseWorkflowPath = Path.Combine(repoRoot, ".github", "workflows", "release.yml");
+        Assert.True(File.Exists(releaseWorkflowPath), $"release.yml not found: '{releaseWorkflowPath}'.");
+
+        string releaseWorkflow = File.ReadAllText(releaseWorkflowPath);
+        Assert.Contains(@"ShellExt\Sandvisor.ShellExt.dll", releaseWorkflow, StringComparison.Ordinal);
+        Assert.Contains(@"ShellExt\Sandvisor.ShellExt.msix", releaseWorkflow, StringComparison.Ordinal);
     }
 
     [Fact]

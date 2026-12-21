@@ -133,6 +133,15 @@ internal sealed class InstallerEngine
 
     private static readonly TimeSpan s_serviceStopTimeout = TimeSpan.FromSeconds(45);
 
+    // Legacy v1.5.0 and earlier deployed Sandvisor.ShellExt.{dll,msix} directly in the install root,
+    // placing Sandvisor.App.exe inside the sparse package's ExternalLocation. Moving them into the
+    // rollback backup during upgrade ensures clean removal on success and atomic restoration on rollback.
+    private static readonly string[] s_obsoleteRootRelativePaths =
+    [
+        ModernContextMenuRegistrar.ShellExtDllFileName,
+        ModernContextMenuRegistrar.MsixFileName,
+    ];
+
     private static string ResolveCurrentVersion()
     {
         Assembly assembly = typeof(InstallerEngine).Assembly;
@@ -994,6 +1003,13 @@ internal sealed class InstallerEngine
                     SetupDiagnosticLog.Info("Skipping Windows 11 sparse-MSIX context menu registration on unsupported OS without altering saved preference.");
                 }
             }
+            else if (existingInstall.IsInstalled && ModernContextMenuRegistrar.IsSupportedOnCurrentOs)
+            {
+                // Ensure opting out during upgrade does not leave a stale pre-upgrade sparse package
+                // registered against the old root ExternalLocation (including headless/SYSTEM or multi-user upgrades).
+                await RemoveModernContextMenuAllUsersBestEffortAsync(installDir, cancellationToken)
+                    .ConfigureAwait(false);
+            }
 
             // Clean staging & rollback folders only after all installation steps have succeeded
             TryDeleteDirectory(rollbackDir);
@@ -1065,15 +1081,8 @@ internal sealed class InstallerEngine
             Report(progress, 42, SetupStep.RemovingContextMenu);
             if (ModernContextMenuRegistrar.IsSupportedOnCurrentOs)
             {
-                await RunContextMenuCommandAsync(installDir, install: false, cancellationToken).ConfigureAwait(false);
-                (bool allUsersRemoved, string? allUsersError) = await Task.Run(
-                    static () => new ModernContextMenuRegistrar().Uninstall(allUsers: true),
-                    cancellationToken).ConfigureAwait(false);
-                if (!allUsersRemoved)
-                {
-                    SetupDiagnosticLog.Warning(
-                        $"Machine-wide removal of {ModernContextMenuRegistrar.PackageName} sparse package reported an error: {allUsersError ?? "unknown error"}.");
-                }
+                await RemoveModernContextMenuAllUsersBestEffortAsync(installDir, cancellationToken)
+                    .ConfigureAwait(false);
             }
 
             ModernContextMenuRegistrar.RemoveLegacyClassicContextMenuKeys();
@@ -2678,7 +2687,7 @@ internal sealed class InstallerEngine
         }
     }
 
-    private static void BackupExistingBinaries(
+    internal static void BackupExistingBinaries(
         string installDir,
         string rollbackDir,
         IReadOnlyList<string> stagedRelativePaths,
@@ -2690,6 +2699,11 @@ internal sealed class InstallerEngine
         for (int i = 0; i < stagedRelativePaths.Count; i++)
         {
             candidateRelativePaths.Add(stagedRelativePaths[i]);
+        }
+
+        for (int i = 0; i < s_obsoleteRootRelativePaths.Length; i++)
+        {
+            candidateRelativePaths.Add(s_obsoleteRootRelativePaths[i]);
         }
 
         candidateRelativePaths.Add(InstalledSetupFileName);
@@ -2720,7 +2734,7 @@ internal sealed class InstallerEngine
         }
     }
 
-    private static void DeployStagedFiles(
+    internal static void DeployStagedFiles(
         string stagingDir,
         string installDir,
         IReadOnlyList<string> stagedRelativePaths,
@@ -2793,9 +2807,60 @@ internal sealed class InstallerEngine
             succeeded = false;
         }
 
+        ReleaseShellExtensionLocks(installDir, previousInstallDir: null);
+
+        if (!RollbackFiles(installDir, rollbackDir, deployedRelativePaths, backedUpRelativePaths))
+        {
+            succeeded = false;
+        }
+
+        if (serviceExistedBefore)
+        {
+            string serviceExe = File.Exists(previousServiceExePath)
+                ? previousServiceExePath
+                : Path.Combine(installDir, "Sandvisor.Service.exe");
+            try
+            {
+                if (File.Exists(serviceExe))
+                {
+                    await ServiceControlManager.InstallOrUpdateServiceAsync(serviceExe).ConfigureAwait(false);
+                }
+
+                if (serviceWasRunningBefore)
+                {
+                    await ServiceControlManager.StartServiceAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (ex is Win32Exception or TimeoutException or InvalidOperationException)
+            {
+                SetupDiagnosticLog.Warning($"Rollback: failed to restore SandvisorService using '{serviceExe}'.", ex);
+                succeeded = false;
+            }
+        }
+
+        return succeeded;
+    }
+
+    internal static bool RollbackFiles(
+        string installDir,
+        string rollbackDir,
+        IReadOnlyList<string> deployedRelativePaths,
+        IReadOnlyList<string> backedUpRelativePaths)
+    {
+        bool succeeded = true;
+        string normalizedInstallDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installDir));
+        string installDirWithSeparator = EnsureTrailingSeparator(normalizedInstallDir);
+        var candidateCleanupDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         for (int i = 0; i < deployedRelativePaths.Count; i++)
         {
             string deployedPath = Path.Combine(installDir, deployedRelativePaths[i]);
+            string? deployedParent = Path.GetDirectoryName(Path.GetFullPath(deployedPath));
+            if (!string.IsNullOrWhiteSpace(deployedParent))
+            {
+                candidateCleanupDirs.Add(Path.TrimEndingDirectorySeparator(deployedParent));
+            }
+
             try
             {
                 if (File.Exists(deployedPath))
@@ -2835,27 +2900,36 @@ internal sealed class InstallerEngine
             }
         }
 
-        if (serviceExistedBefore)
+        // Remove newly created subdirectories (e.g., ShellExt\) left empty after restoring prior files.
+        List<string> orderedCleanupDirs = [.. candidateCleanupDirs];
+        orderedCleanupDirs.Sort(static (a, b) => b.Length.CompareTo(a.Length));
+        for (int i = 0; i < orderedCleanupDirs.Count; i++)
         {
-            string serviceExe = File.Exists(previousServiceExePath)
-                ? previousServiceExePath
-                : Path.Combine(installDir, "Sandvisor.Service.exe");
-            try
+            string current = orderedCleanupDirs[i];
+            while (current.StartsWith(installDirWithSeparator, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(current, normalizedInstallDir, StringComparison.OrdinalIgnoreCase))
             {
-                if (File.Exists(serviceExe))
+                if (!Directory.Exists(current) || DirectoryAclHelper.IsDirectoryReparsePoint(current))
                 {
-                    await ServiceControlManager.InstallOrUpdateServiceAsync(serviceExe).ConfigureAwait(false);
+                    break;
                 }
 
-                if (serviceWasRunningBefore)
+                try
                 {
-                    await ServiceControlManager.StartServiceAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+                    Directory.Delete(current, recursive: false);
                 }
-            }
-            catch (Exception ex) when (ex is Win32Exception or TimeoutException or InvalidOperationException)
-            {
-                SetupDiagnosticLog.Warning($"Rollback: failed to restore SandvisorService using '{serviceExe}'.", ex);
-                succeeded = false;
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    break;
+                }
+
+                string? parent = Path.GetDirectoryName(current);
+                if (string.IsNullOrWhiteSpace(parent))
+                {
+                    break;
+                }
+
+                current = Path.TrimEndingDirectorySeparator(parent);
             }
         }
 
@@ -3151,6 +3225,21 @@ internal sealed class InstallerEngine
             out _);
     }
 
+    private static async Task RemoveModernContextMenuAllUsersBestEffortAsync(
+        string installDir,
+        CancellationToken cancellationToken)
+    {
+        await RunContextMenuCommandAsync(installDir, install: false, cancellationToken).ConfigureAwait(false);
+        (bool allUsersRemoved, string? allUsersError) = await Task.Run(
+            static () => new ModernContextMenuRegistrar().Uninstall(allUsers: true),
+            cancellationToken).ConfigureAwait(false);
+        if (!allUsersRemoved)
+        {
+            SetupDiagnosticLog.Warning(
+                $"Machine-wide removal of {ModernContextMenuRegistrar.PackageName} sparse package reported an error: {allUsersError ?? "unknown error"}.");
+        }
+    }
+
     private static async Task RunContextMenuCommandAsync(
         string installDir,
         bool install,
@@ -3252,15 +3341,25 @@ internal sealed class InstallerEngine
 
     private static void ReleaseShellExtensionLocks(string installDir, string? previousInstallDir)
     {
-        ShellExtensionLockReleaser.ReleaseDllHostLocksBestEffort(
-            Path.Combine(installDir, ModernContextMenuRegistrar.ShellExtDllFileName));
+        ReleaseShellExtensionLocksInDirectory(installDir);
 
         if (!string.IsNullOrWhiteSpace(previousInstallDir)
             && !string.Equals(previousInstallDir, installDir, StringComparison.OrdinalIgnoreCase))
         {
-            ShellExtensionLockReleaser.ReleaseDllHostLocksBestEffort(
-                Path.Combine(previousInstallDir, ModernContextMenuRegistrar.ShellExtDllFileName));
+            ReleaseShellExtensionLocksInDirectory(previousInstallDir);
         }
+    }
+
+    private static void ReleaseShellExtensionLocksInDirectory(string installDirectory)
+    {
+        // Release locks on both the isolated ShellExt\ path (current) and the legacy install-root path (<= v1.5.0).
+        ShellExtensionLockReleaser.ReleaseDllHostLocksBestEffort(
+            Path.Combine(
+                installDirectory,
+                ModernContextMenuRegistrar.ShellExtDirectoryName,
+                ModernContextMenuRegistrar.ShellExtDllFileName));
+        ShellExtensionLockReleaser.ReleaseDllHostLocksBestEffort(
+            Path.Combine(installDirectory, ModernContextMenuRegistrar.ShellExtDllFileName));
     }
 
     internal static async Task<bool> DeleteDirectoryWithRetryAsync(

@@ -12221,7 +12221,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             }
         }
 
-        public bool IsInstalled()
+        public bool IsInstalled(string installDirectory)
         {
             lock (_sync)
             {

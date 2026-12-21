@@ -51,7 +51,7 @@ dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj -c Release --filter "Ca
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version 1.0.0
 ```
 
-`Build-Installer.ps1` 会发布全部本机 Native AOT 二进制文件（包含 `Sandvisor.ShellExt.dll` 与 `Assets/`）及沙盒代理，并自动获取、进行 SHA-256 校验与缓存（`artifacts/vendor-cache/`）内置的 WinFsp MSI 和 VPN 隧道运行时组件（`wintun.dll`、`hev-socks5-tunnel.exe`）。本地构建始终保持完全未签名。如需使用本地自签名开发证书测试 Windows 11 资源管理器右键菜单，请运行 `src/Sandvisor.ShellExt/Package/Register-SandvisorShellExt.ps1`。
+`Build-Installer.ps1` 会发布全部本机 Native AOT 二进制文件（包含位于独立稀疏包子目录的 `ShellExt/Sandvisor.ShellExt.dll` 与 `Assets/`）及沙盒代理，并自动获取、进行 SHA-256 校验与缓存（`artifacts/vendor-cache/`）内置的 WinFsp MSI 和 VPN 隧道运行时组件（`wintun.dll`、`hev-socks5-tunnel.exe`）。本地构建始终保持完全未签名。如需使用本地自签名开发证书测试 Windows 11 资源管理器右键菜单，请运行 `src/Sandvisor.ShellExt/Package/Register-SandvisorShellExt.ps1`。
 
 产物输出至 `artifacts/installer/`：
 

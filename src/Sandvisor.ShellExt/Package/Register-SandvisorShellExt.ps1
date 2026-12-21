@@ -11,8 +11,8 @@
     Packs and signs Sandvisor.ShellExt.msix using a local self-signed dev certificate (CN=Sandvisor Dev).
 
 .EXAMPLE
-    .\Register-SandvisorShellExt.ps1 -Register -BinDir ".\artifacts\win-x64"
-    Builds, signs, and registers the sparse package pointing to the external binaries directory.
+    .\Register-SandvisorShellExt.ps1 -Register -BinDir ".\artifacts\installer-work\payload"
+    Builds, signs, and registers the sparse package with ExternalLocation isolated to "<BinDir>\ShellExt".
 
 .EXAMPLE
     .\Register-SandvisorShellExt.ps1 -Unregister
@@ -247,8 +247,9 @@ function Invoke-BuildAndSignMsix {
         New-Item -ItemType Directory -Path $stagedAssetsDir -Force | Out-Null
         Copy-Item -Path (Join-Path -Path $assetsSourceDir -ChildPath '*.png') -Destination $stagedAssetsDir -Force
 
-        # Sparse identity packages declare uap10:AllowExternalContent=true and intentionally leave
-        # Sandvisor.App.exe and Sandvisor.ShellExt.dll in ExternalLocation rather than inside the MSIX.
+        # Sparse identity packages declare uap10:AllowExternalContent=true and isolate
+        # Sandvisor.ShellExt.dll inside a dedicated ShellExt\ ExternalLocation subfolder so
+        # Sandvisor.App.exe in the parent install directory never inherits sparse package identity.
         Write-Host "Packing sparse MSIX (Publisher=$resolvedPublisher) with makeappx.exe -> $fullOutputPath"
         & $makeAppx pack /o /nv /d $stagingDir /p $fullOutputPath
         if ($LASTEXITCODE -ne 0) {
@@ -309,7 +310,7 @@ function Invoke-UnregisterPackage {
     }
 }
 
-function Resolve-ExternalBinDir {
+function Resolve-ExternalShellExtDir {
     param(
         [string]$RequestedBinDir
     )
@@ -319,22 +320,35 @@ function Resolve-ExternalBinDir {
             throw "BinDir '$RequestedBinDir' does not exist."
         }
 
-        return (Resolve-Path -LiteralPath $RequestedBinDir).Path
+        $resolved = (Resolve-Path -LiteralPath $RequestedBinDir).Path.TrimEnd('\', '/')
+        $nestedShellExt = Join-Path -Path $resolved -ChildPath 'ShellExt'
+        if (Test-Path -LiteralPath (Join-Path -Path $nestedShellExt -ChildPath 'Sandvisor.ShellExt.dll') -PathType Leaf) {
+            $resolved = (Resolve-Path -LiteralPath $nestedShellExt).Path.TrimEnd('\', '/')
+        }
+
+        if (-not [System.IO.Path]::GetFileName($resolved).Equals('ShellExt', [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "ExternalLocation must be an isolated 'ShellExt' subfolder (e.g., '<InstallDir>\ShellExt') separate from Sandvisor.App.exe, got '$resolved'."
+        }
+
+        if (Test-Path -LiteralPath (Join-Path -Path $resolved -ChildPath 'Sandvisor.App.exe') -PathType Leaf) {
+            throw "Refusing to register '$resolved' as ExternalLocation because Sandvisor.App.exe resides in the same folder. Place Sandvisor.ShellExt.dll in '<InstallDir>\ShellExt' while keeping Sandvisor.App.exe in '<InstallDir>'."
+        }
+
+        return $resolved
     }
 
-    $projectRoot = Split-Path -Path $PSScriptRoot -Parent
+    $repoRoot = Split-Path -Path (Split-Path -Path (Split-Path -Path $PSScriptRoot -Parent) -Parent) -Parent
     $defaultCandidates = @(
-        (Join-Path -Path $projectRoot -ChildPath 'bin\Release\net10.0-windows\win-x64\publish'),
-        (Join-Path -Path $projectRoot -ChildPath 'bin\Debug\net10.0-windows\win-x64\publish')
+        (Join-Path -Path $repoRoot -ChildPath 'artifacts\installer-work\payload\ShellExt')
     )
 
     foreach ($candidate in $defaultCandidates) {
-        if (Test-Path -LiteralPath (Join-Path -Path $candidate -ChildPath 'Sandvisor.ShellExt.dll')) {
-            return (Resolve-Path -LiteralPath $candidate).Path
+        if (Test-Path -LiteralPath (Join-Path -Path $candidate -ChildPath 'Sandvisor.ShellExt.dll') -PathType Leaf) {
+            return (Resolve-Path -LiteralPath $candidate).Path.TrimEnd('\', '/')
         }
     }
 
-    throw "Specify -BinDir pointing to the directory containing Native AOT Sandvisor.ShellExt.dll (build with: dotnet publish src\Sandvisor.ShellExt\Sandvisor.ShellExt.csproj -c Release -r win-x64 -p:NativeLib=Shared)."
+    throw "Specify -BinDir pointing to a staged install root (containing 'ShellExt\Sandvisor.ShellExt.dll') or directly to its 'ShellExt' subfolder. Stage a local layout with: pwsh -File scripts\Build-Installer.ps1 -StageOnly"
 }
 
 switch ($PSCmdlet.ParameterSetName) {
@@ -344,23 +358,18 @@ switch ($PSCmdlet.ParameterSetName) {
     }
 
     'Register' {
-        $resolvedBinDir = Resolve-ExternalBinDir -RequestedBinDir $BinDir
-        $shellExtDll = Join-Path -Path $resolvedBinDir -ChildPath 'Sandvisor.ShellExt.dll'
-        if (-not (Test-Path -LiteralPath $shellExtDll)) {
-            throw "Sandvisor.ShellExt.dll not found in '$resolvedBinDir'. Publish the Native AOT DLL first with: dotnet publish src\Sandvisor.ShellExt\Sandvisor.ShellExt.csproj -c Release -r win-x64 -p:NativeLib=Shared."
+        $resolvedShellExtDir = Resolve-ExternalShellExtDir -RequestedBinDir $BinDir
+        $shellExtDll = Join-Path -Path $resolvedShellExtDir -ChildPath 'Sandvisor.ShellExt.dll'
+        if (-not (Test-Path -LiteralPath $shellExtDll -PathType Leaf)) {
+            throw "Sandvisor.ShellExt.dll not found in '$resolvedShellExtDir'. Stage a local layout with: pwsh -File scripts\Build-Installer.ps1 -StageOnly"
         }
 
         $msixPath = Invoke-BuildAndSignMsix -TargetMsixPath $OutputMsixPath -PfxPath $CertPath -PfxPassword $CertPassword
 
-        $assetsSourceDir = Join-Path -Path $PSScriptRoot -ChildPath 'Assets'
-        $externalAssetsDir = Join-Path -Path $resolvedBinDir -ChildPath 'Assets'
-        New-Item -ItemType Directory -Path $externalAssetsDir -Force | Out-Null
-        Copy-Item -Path (Join-Path -Path $assetsSourceDir -ChildPath '*.png') -Destination $externalAssetsDir -Force
-
         Invoke-UnregisterPackage
 
-        Write-Host "Registering sparse package '$msixPath' with ExternalLocation '$resolvedBinDir'..."
-        Add-AppxPackage -Path $msixPath -ExternalLocation $resolvedBinDir
+        Write-Host "Registering sparse package '$msixPath' with ExternalLocation '$resolvedShellExtDir'..."
+        Add-AppxPackage -Path $msixPath -ExternalLocation $resolvedShellExtDir
 
         Write-Host "Successfully registered '$PackageName'."
         if ($RestartExplorer) {

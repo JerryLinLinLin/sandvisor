@@ -6,7 +6,7 @@ public interface IModernContextMenuService
 {
     bool CanRegisterInDirectory(string installDirectory);
 
-    bool IsInstalled();
+    bool IsInstalled(string installDirectory);
 
     ContextMenuOperationResult Install(string installDirectory);
 

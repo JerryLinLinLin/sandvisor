@@ -51,7 +51,7 @@ Build all Native AOT binaries and bundle them into a standalone Windows x64 inst
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version 1.0.0
 ```
 
-`Build-Installer.ps1` publishes all host Native AOT binaries (including `Sandvisor.ShellExt.dll` and `Assets/`) alongside the guest agent, and automatically fetches, SHA-256 verifies, and caches (`artifacts/vendor-cache/`) the bundled WinFsp MSI and VPN tunnel runtimes (`wintun.dll`, `hev-socks5-tunnel.exe`). Local builds stay completely unsigned. To test the Windows 11 File Explorer context menu locally with a self-signed development certificate, run `src/Sandvisor.ShellExt/Package/Register-SandvisorShellExt.ps1`.
+`Build-Installer.ps1` publishes all host Native AOT binaries (including `ShellExt/Sandvisor.ShellExt.dll` in an isolated sparse-package subfolder and `Assets/`) alongside the guest agent, and automatically fetches, SHA-256 verifies, and caches (`artifacts/vendor-cache/`) the bundled WinFsp MSI and VPN tunnel runtimes (`wintun.dll`, `hev-socks5-tunnel.exe`). Local builds stay completely unsigned. To test the Windows 11 File Explorer context menu locally with a self-signed development certificate, run `src/Sandvisor.ShellExt/Package/Register-SandvisorShellExt.ps1`.
 
 Outputs are written to `artifacts/installer/`:
 

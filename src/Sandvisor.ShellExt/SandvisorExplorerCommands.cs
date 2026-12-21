@@ -549,21 +549,43 @@ public static unsafe class LauncherHelper
         return null;
     }
 
-    public static string? ResolveIconLocation()
+    internal const string ShellExtDirectoryName = "ShellExt";
+
+    public static string? ResolveInstallDirectory(string? moduleDirectory)
     {
-        string? moduleDirectory = GetModuleDirectory();
-        if (string.IsNullOrEmpty(moduleDirectory))
+        if (string.IsNullOrWhiteSpace(moduleDirectory))
         {
             return null;
         }
 
-        string appPath = Path.Combine(moduleDirectory, AppExecutableName);
+        string trimmed = Path.TrimEndingDirectorySeparator(moduleDirectory.Trim());
+        if (string.IsNullOrEmpty(trimmed)
+            || !string.Equals(Path.GetFileName(trimmed), ShellExtDirectoryName, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        string? parentDirectory = Path.GetDirectoryName(trimmed);
+        return string.IsNullOrWhiteSpace(parentDirectory) ? null : parentDirectory;
+    }
+
+    public static string? ResolveIconLocation() => ResolveIconLocation(GetModuleDirectory());
+
+    public static string? ResolveIconLocation(string? moduleDirectory)
+    {
+        string? installDirectory = ResolveInstallDirectory(moduleDirectory);
+        if (string.IsNullOrEmpty(installDirectory))
+        {
+            return null;
+        }
+
+        string appPath = Path.Combine(installDirectory, AppExecutableName);
         if (File.Exists(appPath))
         {
             return $"{appPath},0";
         }
 
-        string cliPath = Path.Combine(moduleDirectory, CliExecutableName);
+        string cliPath = Path.Combine(installDirectory, CliExecutableName);
         if (File.Exists(cliPath))
         {
             return $"{cliPath},0";
@@ -572,26 +594,24 @@ public static unsafe class LauncherHelper
         return $"{appPath},0";
     }
 
-    public static string? ResolveAppPath()
-    {
-        string? moduleDirectory = GetModuleDirectory();
-        if (string.IsNullOrEmpty(moduleDirectory))
-        {
-            return null;
-        }
+    public static string? ResolveAppPath() => ResolveAppPath(GetModuleDirectory());
 
-        return Path.Combine(moduleDirectory, AppExecutableName);
+    public static string? ResolveAppPath(string? moduleDirectory)
+    {
+        string? installDirectory = ResolveInstallDirectory(moduleDirectory);
+        return string.IsNullOrEmpty(installDirectory)
+            ? null
+            : Path.Combine(installDirectory, AppExecutableName);
     }
 
-    public static string? ResolveCliPath()
-    {
-        string? moduleDirectory = GetModuleDirectory();
-        if (string.IsNullOrEmpty(moduleDirectory))
-        {
-            return null;
-        }
+    public static string? ResolveCliPath() => ResolveCliPath(GetModuleDirectory());
 
-        return Path.Combine(moduleDirectory, CliExecutableName);
+    public static string? ResolveCliPath(string? moduleDirectory)
+    {
+        string? installDirectory = ResolveInstallDirectory(moduleDirectory);
+        return string.IsNullOrEmpty(installDirectory)
+            ? null
+            : Path.Combine(installDirectory, CliExecutableName);
     }
 
     public static EXPCMDSTATE ResolveCommandState(
@@ -1071,7 +1091,10 @@ public static unsafe class LauncherHelper
         string? cliPath = ResolveCliPath();
         if (string.IsNullOrEmpty(cliPath) || !File.Exists(cliPath))
         {
-            ShellExtFailureLog.RecordInvokeFailure(commandPrefix, $"Neither Sandvisor.App.exe nor sandvisor-cli.exe found (cliPath='{cliPath ?? "null"}').", HResult.FileNotFound);
+            ShellExtFailureLog.RecordInvokeFailure(
+                commandPrefix,
+                $"Neither Sandvisor.App.exe nor sandvisor-cli.exe found (cliPath='{cliPath ?? "null"}', moduleDir='{GetModuleDirectory() ?? "null"}').",
+                HResult.FileNotFound);
             return HResult.FileNotFound;
         }
 

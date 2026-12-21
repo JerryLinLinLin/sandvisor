@@ -49,6 +49,13 @@ public static partial class Program
             // Keep Sandvisor's Split Cube taskbar identity consistent across tray host and UI windows.
             _ = ProcessAppUserModelId.TrySet(ProcessAppUserModelId.DesktopAppId);
 
+            if (ProcessAppUserModelId.TryGetCurrentPackageFullName() is { } unexpectedPackageFullName)
+            {
+                AppDiagnostics.Warning(
+                    "Startup",
+                    $"Sandvisor tray host unexpectedly inherited package identity '{unexpectedPackageFullName}'. Re-enable the Windows 11 context menu in Settings to refresh ExternalLocation isolation.");
+            }
+
             string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
             string pipeName = SingleInstanceActivationServer.BuildPerUserPipeName(currentUserSid);
 

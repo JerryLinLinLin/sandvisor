@@ -20,7 +20,7 @@ public sealed class ModernContextMenuService : IModernContextMenuService
     public bool CanRegisterInDirectory(string installDirectory) =>
         ModernContextMenuRegistrar.CanRegisterInDirectory(installDirectory);
 
-    public bool IsInstalled() => _registrar.IsInstalled();
+    public bool IsInstalled(string installDirectory) => _registrar.IsInstalledForDirectory(installDirectory);
 
     public ContextMenuOperationResult Install(string installDirectory)
     {

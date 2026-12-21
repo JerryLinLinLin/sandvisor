@@ -410,11 +410,11 @@ function Invoke-DotNetPublish {
 
 if (-not $PackOnly) {
     $payloadProjects = @(
-        @{ Name = 'App';        Path = 'src\Sandvisor.App\Sandvisor.App.csproj';               Extra = @() },
-        @{ Name = 'Service';    Path = 'src\Sandvisor.Service\Sandvisor.Service.csproj';       Extra = @() },
-        @{ Name = 'GuestAgent'; Path = 'src\Sandvisor.GuestAgent\Sandvisor.GuestAgent.csproj'; Extra = @() },
-        @{ Name = 'Cli';        Path = 'src\Sandvisor.Cli\Sandvisor.Cli.csproj';               Extra = @() },
-        @{ Name = 'ShellExt';   Path = 'src\Sandvisor.ShellExt\Sandvisor.ShellExt.csproj';     Extra = @('-p:NativeLib=Shared') }
+        @{ Name = 'App';        Path = 'src\Sandvisor.App\Sandvisor.App.csproj';               Extra = @();                     DestSubDir = '' },
+        @{ Name = 'Service';    Path = 'src\Sandvisor.Service\Sandvisor.Service.csproj';       Extra = @();                     DestSubDir = '' },
+        @{ Name = 'GuestAgent'; Path = 'src\Sandvisor.GuestAgent\Sandvisor.GuestAgent.csproj'; Extra = @();                     DestSubDir = '' },
+        @{ Name = 'Cli';        Path = 'src\Sandvisor.Cli\Sandvisor.Cli.csproj';               Extra = @();                     DestSubDir = '' },
+        @{ Name = 'ShellExt';   Path = 'src\Sandvisor.ShellExt\Sandvisor.ShellExt.csproj';     Extra = @('-p:NativeLib=Shared'); DestSubDir = 'ShellExt' }
     )
 
     $excludedExtensions = @('.pdb', '.lib', '.exp', '.xml', '.obj', '.map')
@@ -423,18 +423,26 @@ if (-not $PackOnly) {
         $stageDir = Join-Path -Path $publishRoot -ChildPath $proj.Name
         Invoke-DotNetPublish -ProjectRelativePath $proj.Path -DestinationDir $stageDir -ExtraArgs $proj.Extra
 
+        $destDir = if ([string]::IsNullOrWhiteSpace($proj.DestSubDir)) {
+            $payloadDir
+        }
+        else {
+            Join-Path -Path $payloadDir -ChildPath $proj.DestSubDir
+        }
+        New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+
         Get-ChildItem -LiteralPath $stageDir -File | ForEach-Object {
             $ext = $_.Extension.ToLowerInvariant()
             if ($excludedExtensions -contains $ext) {
                 return
             }
 
-            $destFile = Join-Path -Path $payloadDir -ChildPath $_.Name
+            $destFile = Join-Path -Path $destDir -ChildPath $_.Name
             Copy-Item -LiteralPath $_.FullName -Destination $destFile -Force
         }
     }
 
-    # Stage Windows 11 sparse MSIX visual assets alongside Sandvisor.ShellExt.dll
+    # Stage visual assets for Windows 11 unpackaged toast notifications (Assets\Square44x44Logo.png)
     $shellExtAssetsSourceDir = Join-Path -Path $repoRoot -ChildPath 'src\Sandvisor.ShellExt\Package\Assets'
     $shellExtAssetsDestDir = Join-Path -Path $payloadDir -ChildPath 'Assets'
     New-Item -ItemType Directory -Path $shellExtAssetsDestDir -Force | Out-Null
@@ -449,13 +457,13 @@ if (-not $PackOnly) {
     }
 }
 
-# Verify all Sandvisor Native AOT binaries, SQLite native engine, sparse MSIX assets, and bundled vendor runtimes are present in the staged payload
+# Verify all Sandvisor Native AOT binaries, SQLite native engine, visual assets, and bundled vendor runtimes are present in the staged payload
 $requiredBinaries = @(
     'Sandvisor.App.exe',
     'Sandvisor.Service.exe',
     'Sandvisor.GuestAgent.exe',
     'sandvisor-cli.exe',
-    'Sandvisor.ShellExt.dll',
+    'ShellExt\Sandvisor.ShellExt.dll',
     'Assets\StoreLogo.png',
     'Assets\Square150x150Logo.png',
     'Assets\Square44x44Logo.png',
