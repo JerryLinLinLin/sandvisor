@@ -287,12 +287,25 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    public void RegisterTrackedRootProcess(int pid, string? imagePath = null, string? commandLine = null)
+    public void RegisterTrackedRootProcess(
+        int pid,
+        string? imagePath = null,
+        string? commandLine = null,
+        bool isHeadlessExec = false)
     {
-        PromotePidToTracked(pid, imagePath, commandLine, isTrackedRoot: true);
+        PromotePidToTracked(
+            pid,
+            imagePath,
+            commandLine,
+            isTrackedRoot: true,
+            overrideParentPid: 0,
+            creatorProcessId: 0,
+            creationMethod: null,
+            packageFullName: null,
+            isHeadlessExec: isHeadlessExec);
     }
 
-    public void RegisterJobTrackedProcess(int pid)
+    public void RegisterJobTrackedProcess(int pid, bool isHeadlessExec = false)
     {
         if (pid <= 4
             || IsExcludedProcessId(pid)
@@ -327,7 +340,51 @@ public sealed partial class KernelTelemetryCollector
             }
         }
 
-        PromotePidToTracked(pid, isTrackedRoot: false);
+        PromotePidToTracked(
+            pid,
+            imagePath: null,
+            commandLine: null,
+            isTrackedRoot: false,
+            overrideParentPid: 0,
+            creatorProcessId: 0,
+            creationMethod: null,
+            packageFullName: null,
+            isHeadlessExec: isHeadlessExec);
+    }
+
+    internal void MarkHeadlessExecProcessExited(int processId, int? exitCode)
+    {
+        if (processId <= 0 || IsExcludedProcessId(processId))
+        {
+            return;
+        }
+
+        if (IsTelemetryEnabled)
+        {
+            RecordProcessStop(processId, exitCode);
+            return;
+        }
+
+        bool signaledZero = false;
+        lock (_stateLock)
+        {
+            _ = _headlessExecTrackedPids.Remove(processId);
+            _ = _recentlyExitedHeadlessExecPids.Remove(processId);
+            _ = _aliveTrackedPids.Remove(processId);
+            _ = _trackedPids.Remove(processId);
+            _ = _trackedPidSet.TryRemove(processId, out _);
+            _ = _activeInstanceKeyByPid.Remove(processId);
+            _ = _activeStartKeyByPid.Remove(processId);
+            if (_aliveTrackedPids.Count == 0 || CountNonExecAliveTrackedPidsLocked() == 0)
+            {
+                signaledZero = true;
+            }
+        }
+
+        if (signaledZero)
+        {
+            SignalActiveTrackedZero();
+        }
     }
 
     public void ReconcileJobTrackedProcesses(IReadOnlyList<int>? activeProcessIds)
@@ -375,7 +432,8 @@ public sealed partial class KernelTelemetryCollector
         int overrideParentPid,
         int creatorProcessId,
         string? creationMethod,
-        string? packageFullName = null)
+        string? packageFullName = null,
+        bool isHeadlessExec = false)
     {
         if (processId <= 0 || IsExcludedProcessId(processId) || Volatile.Read(ref _disposed) != 0)
         {
@@ -588,21 +646,47 @@ public sealed partial class KernelTelemetryCollector
 
             if (alive)
             {
+                bool effectiveHeadlessExec = isHeadlessExec
+                    || (!isTrackedRoot && _headlessExecTrackedPids.Contains(processId))
+                    || (knownParentPid > 4 && (_headlessExecTrackedPids.Contains(knownParentPid) || _recentlyExitedHeadlessExecPids.Contains(knownParentPid)))
+                    || (effectiveCreatorPid > 4 && (_headlessExecTrackedPids.Contains(effectiveCreatorPid) || _recentlyExitedHeadlessExecPids.Contains(effectiveCreatorPid)));
+
                 _trackedPids.Add(processId);
                 _trackedPidSet[processId] = 0;
                 _aliveTrackedPids.Add(processId);
+                if (effectiveHeadlessExec)
+                {
+                    _headlessExecTrackedPids.Add(processId);
+                }
+                else
+                {
+                    _headlessExecTrackedPids.Remove(processId);
+                }
+
                 _activeInstanceKeyByPid[processId] = targetKey;
                 _activeStartKeyByPid[processId] = effectiveStartKey;
                 _ = _recentlyExitedTrackedPids.Remove(processId);
+                _ = _recentlyExitedHeadlessExecPids.Remove(processId);
             }
             else
             {
+                bool effectiveHeadlessExec = isHeadlessExec
+                    || (!isTrackedRoot && (_headlessExecTrackedPids.Contains(processId) || _recentlyExitedHeadlessExecPids.Contains(processId)))
+                    || (knownParentPid > 4 && (_headlessExecTrackedPids.Contains(knownParentPid) || _recentlyExitedHeadlessExecPids.Contains(knownParentPid)))
+                    || (effectiveCreatorPid > 4 && (_headlessExecTrackedPids.Contains(effectiveCreatorPid) || _recentlyExitedHeadlessExecPids.Contains(effectiveCreatorPid)));
+
                 _aliveTrackedPids.Remove(processId);
+                _headlessExecTrackedPids.Remove(processId);
                 _trackedPids.Remove(processId);
                 _trackedPidSet.TryRemove(processId, out _);
                 _activeInstanceKeyByPid.Remove(processId);
                 _activeStartKeyByPid.Remove(processId);
                 RecordRecentlyExitedTrackedParentLocked(processId, effectiveStartKey);
+                if (effectiveHeadlessExec)
+                {
+                    _recentlyExitedHeadlessExecPids.Add(processId);
+                }
+
                 MarkStoppedPidLocked(processId);
             }
 
@@ -749,6 +833,7 @@ public sealed partial class KernelTelemetryCollector
             {
                 _ = _processNameCache.TryRemove(processId, out _);
                 _ = _aliveTrackedPids.Remove(processId);
+                bool wasHeadlessExec = _headlessExecTrackedPids.Remove(processId);
                 bool wasTracked = _trackedPids.Remove(processId);
                 _ = _trackedPidSet.TryRemove(processId, out _);
                 _ = _explorerPids.Remove(processId);
@@ -759,9 +844,13 @@ public sealed partial class KernelTelemetryCollector
                 {
                     ulong recordedStartKey = processStartKey != 0 ? processStartKey : activeStartKey;
                     RecordRecentlyExitedTrackedParentLocked(processId, recordedStartKey);
+                    if (wasHeadlessExec)
+                    {
+                        _recentlyExitedHeadlessExecPids.Add(processId);
+                    }
                 }
 
-                if (_aliveTrackedPids.Count == 0)
+                if (_aliveTrackedPids.Count == 0 || CountNonExecAliveTrackedPidsLocked() == 0)
                 {
                     signaledZero = true;
                 }
@@ -973,6 +1062,7 @@ public sealed partial class KernelTelemetryCollector
                     }
 
                     _ = _aliveTrackedPids.Remove(processId);
+                    _ = _headlessExecTrackedPids.Remove(processId);
                     _ = _trackedPidSet.TryRemove(processId, out _);
                     _ = _activeInstanceKeyByPid.Remove(processId);
                     _ = _activeStartKeyByPid.Remove(processId);
@@ -984,6 +1074,7 @@ public sealed partial class KernelTelemetryCollector
                 // - Always drop stale PID-keyed recentlyExited and child-link state when PID is reused
                 //   so unrelated new incarnations don't borrow the old PID's parent status or children.
                 bool hadExitedParent = _recentlyExitedTrackedPids.Remove(processId);
+                _ = _recentlyExitedHeadlessExecPids.Remove(processId);
                 bool wasStopped = _stoppedPids.Remove(processId);
                 bool hadUntrackedExit = _knownUntrackedMetadata.Remove(processId, out UntrackedProcessSnapshot? priorSnapshot)
                     && priorSnapshot.ExitedAtUtc is not null;
@@ -1134,6 +1225,12 @@ public sealed partial class KernelTelemetryCollector
             _trackedPids.Add(processId);
             _trackedPidSet[processId] = 0;
             _aliveTrackedPids.Add(processId);
+            if ((parentProcessId > 4 && (_headlessExecTrackedPids.Contains(parentProcessId) || _recentlyExitedHeadlessExecPids.Contains(parentProcessId)))
+                || (effectiveCreatorPid > 4 && (_headlessExecTrackedPids.Contains(effectiveCreatorPid) || _recentlyExitedHeadlessExecPids.Contains(effectiveCreatorPid))))
+            {
+                _headlessExecTrackedPids.Add(processId);
+            }
+
             _activeInstanceKeyByPid[processId] = instanceKey;
             _activeStartKeyByPid[processId] = processStartKey;
             _ = _knownUntrackedMetadata.Remove(processId);
@@ -1932,12 +2029,22 @@ public sealed partial class KernelTelemetryCollector
                     _trackedPids.Add(childPid);
                     _trackedPidSet[childPid] = 0;
                     _aliveTrackedPids.Add(childPid);
+                    if (_headlessExecTrackedPids.Contains(parentPid) || _recentlyExitedHeadlessExecPids.Contains(parentPid))
+                    {
+                        _headlessExecTrackedPids.Add(childPid);
+                    }
+
                     _activeInstanceKeyByPid[childPid] = childInstKey;
                     _activeStartKeyByPid[childPid] = childStartKey;
                 }
                 else
                 {
                     RecordRecentlyExitedTrackedParentLocked(childPid, childStartKey);
+                    if (_headlessExecTrackedPids.Contains(parentPid) || _recentlyExitedHeadlessExecPids.Contains(parentPid))
+                    {
+                        _recentlyExitedHeadlessExecPids.Add(childPid);
+                    }
+
                     MarkStoppedPidLocked(childPid);
                 }
 
@@ -1977,6 +2084,7 @@ public sealed partial class KernelTelemetryCollector
                 {
                     int expiredPid = expiredExitedPids[i];
                     _ = _recentlyExitedTrackedPids.Remove(expiredPid);
+                    _ = _recentlyExitedHeadlessExecPids.Remove(expiredPid);
                     if (!_aliveTrackedPids.Contains(expiredPid))
                     {
                         RemoveParentLinkIndexEntryLocked(expiredPid);
@@ -2033,6 +2141,7 @@ public sealed partial class KernelTelemetryCollector
         {
             int pid = exited[i];
             _ = _aliveTrackedPids.Remove(pid);
+            bool wasHeadless = _headlessExecTrackedPids.Remove(pid);
             _ = _trackedPids.Remove(pid);
             _ = _trackedPidSet.TryRemove(pid, out _);
             _ = _explorerPids.Remove(pid);
@@ -2047,6 +2156,11 @@ public sealed partial class KernelTelemetryCollector
                 : 0ul;
 
             RecordRecentlyExitedTrackedParentLocked(pid, startKey);
+            if (wasHeadless)
+            {
+                _recentlyExitedHeadlessExecPids.Add(pid);
+            }
+
             MarkStoppedPidLocked(pid);
 
             if (_processesByInstanceKey.TryGetValue(instKey, out TelemetryProcessRecord? existing) && existing.IsAlive)
@@ -2060,7 +2174,7 @@ public sealed partial class KernelTelemetryCollector
             }
         }
 
-        if (_aliveTrackedPids.Count == 0)
+        if (_aliveTrackedPids.Count == 0 || CountNonExecAliveTrackedPidsLocked() == 0)
         {
             SignalActiveTrackedZero();
         }
@@ -2308,6 +2422,7 @@ public sealed partial class KernelTelemetryCollector
         if (_recentlyExitedTrackedPids.Count >= MaxTrackedProcesses)
         {
             _recentlyExitedTrackedPids.Clear();
+            _recentlyExitedHeadlessExecPids.Clear();
         }
 
         _recentlyExitedTrackedPids[processId] = new ExitedTrackedParent(processId, processStartKey, nowStamp);
@@ -2362,7 +2477,9 @@ public sealed partial class KernelTelemetryCollector
         _ = _trackedPids.Remove(pid);
         _ = _trackedPidSet.TryRemove(pid, out _);
         _ = _aliveTrackedPids.Remove(pid);
+        _ = _headlessExecTrackedPids.Remove(pid);
         _ = _recentlyExitedTrackedPids.Remove(pid);
+        _ = _recentlyExitedHeadlessExecPids.Remove(pid);
         _ = _stoppedPids.Remove(pid);
         _ = _explorerPids.Remove(pid);
         _ = _processNameCache.TryRemove(pid, out _);

@@ -8,6 +8,7 @@ All commands support global flags anywhere before `--`:
 - `sandvisor-cli version [--check-service]` `[Standard User]`
 - `sandvisor-cli status` `[Standard User | Admin sees all users]`
 - `sandvisor-cli run [options] [path...]` `[Owner or Admin]`
+  - Target paths may be omitted when `--no-attach` is passed (boots a clean headless sandbox and returns `guestUserProfilePath`, `copiedGuestPaths`, and `activeExecCount`).
   - `--mode ephemeral|persistent` (default `ephemeral`; incompatible with `--sandbox`)
   - `--delivery auto|copy|map-ro|map-rw` (default `auto`)
   - `--target <auto|copy|map-ro|map-rw>:<host-path>` (repeatable; merged with positional paths and `--paths-file`)
@@ -19,6 +20,28 @@ All commands support global flags anywhere before `--`:
   - `--monitoring` / `--no-monitoring`
   - `--gpu disabled|default|specific`, `--gpu-device <device-interface-path>` (required iff `--gpu specific`)
   - `--args <string>`, `--force`, `--confirm-drive-root-rw`, `--restart-for-plan9`, `--paths-file <file>`, `--operation-id <id>`, `--no-attach`, `--open-ui-on-warning`
+- `sandvisor-cli exec [options] <sandbox-id-or-name> -- <command> [args...]` *(alias: `sandbox exec`)* `[Owner or Admin | maint-* Admin]`
+- `sandvisor-cli exec --ephemeral [launch & exec options] -- <command> [args...]` `[Owner or Admin]`
+  - Headless command execution over authenticated HvSocket (no GUI/RDP required; works in `air-gapped` and `vpn-tunnel`). Always place `--` before the guest command so guest flags are not parsed by `sandvisor-cli`.
+  - Execution options:
+    - `--shell|-s cmd|powershell|pwsh` (wrap single command string in `cmd.exe`, Windows PowerShell 5.1, or PowerShell 7; omit for direct process argv execution)
+    - `--workdir|-w <guest-path>` (guest working directory; defaults to guest user profile)
+    - `--env|-e <KEY=VALUE>` (repeatable; overrides guest environment variables)
+    - `--elevated` (run with guest High-Integrity linked token strictly inside the sandbox; never triggers host UAC)
+    - `--stdin` / `--no-stdin` (stream host stdin to the guest process; auto-enabled when stdin is redirected, immediate EOF on interactive TTY)
+    - `--timeout <seconds>` (command timeout; default `120`s foreground, none for `--detach`; separate from `--start`/`--ephemeral` VM boot timeout)
+    - `--max-output-kb <1..8192>` (per-stream output capture cap in `--json`/`--detach` modes; default `1024` foreground / `512` detached)
+    - `--output-encoding utf8|base64` (`--json`-only; default `utf8`)
+    - `--start` (headlessly start a stopped or saved persistent sandbox before running; incompatible with `--ephemeral`)
+    - `--detach` (start as an in-memory background job and return `executionId` immediately; incompatible with `--ephemeral` without `--keep`, `--stdin`, `--output-encoding`)
+  - One-shot `--ephemeral` launch options: `--template <id-or-name>`, `--network <mode>`, `--target <auto|copy|map-ro|map-rw>:<host-path>` (repeatable), `--monitoring` / `--no-monitoring`, `--keep` (keep the ephemeral sandbox running after command completion instead of auto-stopping). For advanced launch options (GPU, VPN adapter, clipboard), use `run --mode ephemeral --no-attach ...` followed by `exec <id> -- <command>`.
+  - Exit behavior: With `--json`, exits `0` on completion (`data.exitCode` carries the guest exit code) or `7` on timeout (with `ok: true`, `status: "timed-out"`, `timedOut: true`, and partial `stdout`/`stderr` on `stdout`). Without `--json`, streams live `stdout`/`stderr` and passes through the guest exit code (`7` on timeout).
+- `sandvisor-cli cp [options] <host-path> <sandbox-id-or-name>:<guest-path>` *(alias: `sandbox cp`)* `[Owner or Admin | maint-* Admin]`
+- `sandvisor-cli cp [options] <sandbox-id-or-name>:<guest-path> <host-path>` *(alias: `sandbox cp`)* `[Owner or Admin | maint-* Admin]`
+  - Bidirectional host <-> sandbox single-file or recursive directory copy over authenticated HvSocket without GUI/Plan 9.
+  - `--overwrite` (overwrite existing destination files; refused by default with Exit Code `6` `Conflict`)
+  - `--max-mb <1..2048>` (total transfer limit in MiB; default `256`)
+  - `--start` (headlessly start a stopped or saved persistent sandbox before copying)
 - `sandvisor-cli choose [--mode ...] [--delivery ...] [--paths-file <file>] [path...]` `[Standard User]`
 - `sandvisor-cli launch cancel <operation-id>` `[Owner or Admin]`
 
@@ -41,6 +64,12 @@ All commands support global flags anywhere before `--`:
 - `sandvisor-cli sandbox share add <id-or-name> --host <path> --mode ro|rw|copy [--guest <guest-path>] [--confirm-drive-root-rw]` `[Owner or Admin]`
 - `sandvisor-cli sandbox share remove <id-or-name> <share-id-or-host-path>` `[Owner or Admin]`
 - `sandvisor-cli sandbox share unmount <id-or-name> <share-id>` `[Owner or Admin]`
+- `sandvisor-cli sandbox exec ...` *(alias for `sandvisor-cli exec ...`)* `[Owner or Admin | maint-* Admin]`
+- `sandvisor-cli sandbox cp ...` *(alias for `sandvisor-cli cp ...`)* `[Owner or Admin | maint-* Admin]`
+- `sandvisor-cli sandbox job list <sandbox-id-or-name>` `[Owner or Admin | maint-* Admin]`
+- `sandvisor-cli sandbox job status <sandbox-id-or-name> <execution-id> [--output-encoding utf8|base64]` `[Owner or Admin | maint-* Admin]`
+- `sandvisor-cli sandbox job wait <sandbox-id-or-name> <execution-id> [--timeout <1..900>] [--output-encoding utf8|base64]` `[Owner or Admin | maint-* Admin]`
+- `sandvisor-cli sandbox job kill <sandbox-id-or-name> <execution-id>` `[Owner or Admin | maint-* Admin]`
 
 ## Snapshots (`snapshot`)
 

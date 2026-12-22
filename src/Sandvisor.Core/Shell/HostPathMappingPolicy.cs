@@ -161,6 +161,85 @@ public static class HostPathMappingPolicy
         return new HostPathPolicyEvaluation(HostPathPolicyDecision.Allowed, normalizedPath);
     }
 
+    public static HostPathPolicyEvaluation EvaluateHostWriteDestination(
+        string rawPath,
+        string? dataRootPath = null,
+        string? updatesStagingRootPath = null,
+        string? callerUserProfilePath = null)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return new HostPathPolicyEvaluation(
+                HostPathPolicyDecision.BlockedInvalidOrRemotePath,
+                string.Empty,
+                IpcErrorCodes.SensitivePathBlocked,
+                SandvisorLocalizer.Format("ServiceErr.PathBlockedInvalid", string.Empty));
+        }
+
+        string trimmed = rawPath.Trim().Trim('"').Trim();
+        if ((trimmed.Length > 2 && trimmed.AsSpan(2).Contains(':'))
+            || !TryNormalizeLocalDrivePath(trimmed, out string normalizedPath))
+        {
+            return new HostPathPolicyEvaluation(
+                HostPathPolicyDecision.BlockedInvalidOrRemotePath,
+                trimmed,
+                IpcErrorCodes.SensitivePathBlocked,
+                SandvisorLocalizer.Format("ServiceErr.PathBlockedInvalid", trimmed));
+        }
+
+        string windowsDir = NormalizeSafe(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+        string systemDriveRoot = GetVolumeRootSafe(windowsDir);
+        string programDataRoot = NormalizeSafe(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData));
+        string programFilesRoot = NormalizeSafe(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
+        string programFilesX86Root = NormalizeSafe(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86));
+        string programW6432Root = NormalizeSafe(Environment.GetEnvironmentVariable("ProgramW6432"));
+        string processUserProfile = NormalizeSafe(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        string effectiveUserProfile = !string.IsNullOrWhiteSpace(callerUserProfilePath)
+            ? NormalizeSafe(callerUserProfilePath)
+            : processUserProfile;
+        string usersRoot = GetParentDirectorySafe(effectiveUserProfile);
+        if (string.IsNullOrEmpty(usersRoot))
+        {
+            usersRoot = GetParentDirectorySafe(processUserProfile);
+        }
+
+        string defaultUsersRoot = !string.IsNullOrEmpty(systemDriveRoot)
+            ? NormalizeSafe(Path.Combine(systemDriveRoot, "Users"))
+            : string.Empty;
+
+        string configuredDataRoot = NormalizeSafe(
+            string.IsNullOrWhiteSpace(dataRootPath) ? SandvisorConstants.DefaultDataRoot : dataRootPath);
+        string defaultDataRoot = NormalizeSafe(SandvisorConstants.DefaultDataRoot);
+        string updatesRoot = NormalizeSafe(
+            string.IsNullOrWhiteSpace(updatesStagingRootPath)
+                ? SandvisorConstants.DefaultUpdatesStagingRoot
+                : updatesStagingRootPath);
+
+        if (IsDriveRoot(normalizedPath)
+            || (!string.IsNullOrEmpty(systemDriveRoot) && PathsEqual(normalizedPath, systemDriveRoot))
+            || (!string.IsNullOrEmpty(windowsDir) && IsSameOrDescendant(normalizedPath, windowsDir))
+            || (!string.IsNullOrEmpty(programDataRoot) && IsSameOrDescendant(normalizedPath, programDataRoot))
+            || (!string.IsNullOrEmpty(programFilesRoot) && IsSameOrDescendant(normalizedPath, programFilesRoot))
+            || (!string.IsNullOrEmpty(programFilesX86Root) && IsSameOrDescendant(normalizedPath, programFilesX86Root))
+            || (!string.IsNullOrEmpty(programW6432Root) && IsSameOrDescendant(normalizedPath, programW6432Root))
+            || (!string.IsNullOrEmpty(usersRoot) && PathsEqual(normalizedPath, usersRoot))
+            || (!string.IsNullOrEmpty(defaultUsersRoot) && PathsEqual(normalizedPath, defaultUsersRoot))
+            || (!string.IsNullOrEmpty(effectiveUserProfile) && PathsEqual(normalizedPath, effectiveUserProfile))
+            || (!string.IsNullOrEmpty(processUserProfile) && PathsEqual(normalizedPath, processUserProfile))
+            || IsSameOrAncestorOrDescendant(normalizedPath, configuredDataRoot)
+            || IsSameOrAncestorOrDescendant(normalizedPath, defaultDataRoot)
+            || IsSameOrAncestorOrDescendant(normalizedPath, updatesRoot))
+        {
+            return new HostPathPolicyEvaluation(
+                HostPathPolicyDecision.BlockedSystemOrDataPath,
+                normalizedPath,
+                IpcErrorCodes.SensitivePathBlocked,
+                SandvisorLocalizer.Format("ServiceErr.PathBlockedHostWrite", normalizedPath));
+        }
+
+        return new HostPathPolicyEvaluation(HostPathPolicyDecision.Allowed, normalizedPath);
+    }
+
     public static bool IsDriveRoot(string normalizedPath)
     {
         if (string.IsNullOrWhiteSpace(normalizedPath))

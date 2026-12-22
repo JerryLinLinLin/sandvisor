@@ -354,7 +354,10 @@ public sealed record RunningSandboxInfo(
     GuestAgentHealth AgentHealth = GuestAgentHealth.Healthy,
     bool HasGpuPv = false,
     bool HasPendingHardwareRestart = false,
-    IReadOnlyList<SessionMountInfo>? ActiveSessionMounts = null);
+    IReadOnlyList<SessionMountInfo>? ActiveSessionMounts = null,
+    string? GuestUserProfilePath = null,
+    IReadOnlyList<string>? CopiedGuestPaths = null,
+    int ActiveExecCount = 0);
 
 public sealed record WarmStandbyStatus(
     bool Enabled,

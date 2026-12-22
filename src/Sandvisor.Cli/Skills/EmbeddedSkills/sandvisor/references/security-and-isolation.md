@@ -22,10 +22,21 @@
 - **Drive-root `map-rw` confirmation:** Mapping a non-system drive root (e.g., `D:\`) read-write requires `--confirm-drive-root-rw`.
 - **Plan 9 Restart Rules:** Mapping a folder into a running persistent sandbox without a Plan 9 device (`Plan9RestartRequired`) or into a saved-state sandbox (`SavedStateBlocksPlan9`) exits `6`; pass `--restart-for-plan9` (with user consent) or use `--delivery copy`.
 
+## Headless Command Execution (`exec`) & Bidirectional File Copy (`cp`)
+
+- **Authenticated HvSocket Only (`SVA1`):** Both `exec` / `sandbox job` and `cp` require an active per-boot HvSocket session key (`K_vm`) and fail closed if the guest agent has not completed authenticated bootstrap or does not support headless execution streams.
+- **Guest User Integrity & Zero `LocalSystem` Fallback:** Headless commands execute under the sandbox's interactive user account with a loaded user profile (`LoadUserProfileW`) on an isolated non-interactive desktop (`lpDesktop = ""`). By default, commands run at Medium Integrity. Passing `--elevated` launches using the guest user's linked High-Integrity token strictly inside the VM (never elevates the host or triggers host UAC). Guest logon failures fail closed—commands never fall back to guest `LocalSystem`.
+- **Process-Tree Containment & Zero GUI Interference:** Each `exec` runs inside its own Windows Job Object (`KILL_ON_JOB_CLOSE`) and terminates its entire process tree on timeout, cancellation, or client disconnect. Headless `exec` processes are excluded from GUI `activeProcessCount` (surfaced separately as `activeExecCount`), do not break RAIL exit detection, and pause ephemeral auto-shutdown while active. Background jobs (`--detach`) are bounded in memory (up to 8 concurrent active executions and 16 completed retained per sandbox).
+- **Bidirectional `cp` Path & Reparse Hardening:**
+  - Host reads and writes execute under caller Windows impersonation (`PipeSecurityHelper`), rejecting symlinks, NTFS junctions, mount points, UNC/device paths, and alternate data streams (`:`) segment-by-segment.
+  - Host write destinations (`from-sandbox`) block drive roots (`C:\`, `D:\`), `%SystemRoot%`, `Program Files*`, `ProgramData*`, `Users` root, `%USERPROFILE%` root, and Sandvisor data/updates roots (`SensitivePathBlocked`, Exit Code `6`).
+  - Guest reads and writes reject UNC/device/ADS/reparse paths and block Sandvisor's internal guest runtime directories (`GuestAgent`, VPN tunnel).
+  - Existing destination files fail closed (`Conflict`, Exit Code `6`) unless `--overwrite` is explicitly passed. Total transfer size is bounded by `--max-mb` (default `256` MiB, max `2048` MiB) plus host/guest free-space reserves.
+
 ## Privilege Boundaries & UAC Elevation
 
 - **Standard User:** `status`, `sandbox list`, `template list|get`, `image list|get`, `host doctor|prerequisites|gpus`, `network adapters|vpn-adapters`, `settings get`, `activity list`, `update status|check`, `menu status|install|uninstall`, `skill *`, `diagnostics export --offline`.
-- **Owner or Admin:** Launching, stopping, saving state, restarting, editing, snapshotting, compacting, sharing, networking, and inspecting telemetry for the caller's own sandboxes. Accessing another user's sandbox or `maint-*` returns `ElevationRequired` (Exit Code `5`).
+- **Owner or Admin:** Launching, stopping, saving state, restarting, editing, snapshotting, compacting, sharing, networking, headless `exec`, `sandbox job *`, `cp`, and inspecting telemetry for the caller's own sandboxes. Accessing another user's sandbox or `maint-*` returns `ElevationRequired` (Exit Code `5`).
 - **Admin / UAC (Service IPC Lease):** `image inspect-iso|build|delete`, `template create|build-cancel|clone|maintain|seal|delete`, `host remediate|restart`, `activity clear`, online `diagnostics export`, and machine-wide `settings set` keys (`data-root`, `warm-standby`, `log-level`, `behavior-monitoring`, `max-telemetry-mb`, `template-*`).
   - Interactive TTY: auto-requests UAC via signed `sandvisor-cli.exe --grant-admin-session <pid>` and revokes immediately after completion (or before `--wait` polling).
   - Non-interactive / piped / `--json`: fails fast with Exit Code `5`; re-run with `--elevate` only after user approval.

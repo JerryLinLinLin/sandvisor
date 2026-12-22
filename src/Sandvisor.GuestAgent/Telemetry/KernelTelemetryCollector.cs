@@ -175,6 +175,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly Dictionary<int, ulong> _activeStartKeyByPid = [];
     private readonly HashSet<int> _trackedPids = [];
     private readonly HashSet<int> _aliveTrackedPids = [];
+    private readonly HashSet<int> _headlessExecTrackedPids = [];
+    private readonly HashSet<int> _recentlyExitedHeadlessExecPids = [];
     private readonly Dictionary<int, ExitedTrackedParent> _recentlyExitedTrackedPids = [];
     private readonly Dictionary<ulong, long> _recentlyExitedStartKeys = [];
     private readonly HashSet<int> _stoppedPids = [];
@@ -272,6 +274,18 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             {
                 PruneExitedTrackedProcessesLocked();
                 return _aliveTrackedPids.Count;
+            }
+        }
+    }
+
+    public int ActiveNonExecTrackedProcessCount
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                PruneExitedTrackedProcessesLocked();
+                return CountNonExecAliveTrackedPidsLocked();
             }
         }
     }
@@ -570,6 +584,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         lock (_stateLock)
         {
             _ = _aliveTrackedPids.Remove(processId);
+            _ = _headlessExecTrackedPids.Remove(processId);
+            _ = _recentlyExitedHeadlessExecPids.Remove(processId);
             _ = _trackedPids.Remove(processId);
             _ = _trackedPidSet.TryRemove(processId, out _);
             _ = _explorerPids.Remove(processId);
@@ -656,6 +672,43 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
 
         _ = await _activeZeroWakeup.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task WaitForActiveNonExecTrackedZeroAsync(
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        while (_activeZeroWakeup.Wait(0, CancellationToken.None))
+        {
+        }
+
+        if (ActiveNonExecTrackedProcessCount == 0)
+        {
+            return;
+        }
+
+        _ = await _activeZeroWakeup.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+    }
+
+    private int CountNonExecAliveTrackedPidsLocked()
+    {
+        if (_headlessExecTrackedPids.Count == 0)
+        {
+            return _aliveTrackedPids.Count;
+        }
+
+        int count = 0;
+        foreach (int pid in _aliveTrackedPids)
+        {
+            if (!_headlessExecTrackedPids.Contains(pid))
+            {
+                count++;
+            }
+        }
+
+        return count;
     }
 
     internal void RecordFileEvent(

@@ -8,6 +8,128 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Sandvisor.Core.Interop;
 
+public sealed class HostWriteDestinationExistsException : IOException
+{
+    public HostWriteDestinationExistsException(string path)
+        : base($"Host destination path '{path}' already exists.")
+    {
+        DestinationPath = path;
+    }
+
+    public string DestinationPath { get; }
+}
+
+public sealed class SafeCallerWriteFileSession : IAsyncDisposable, IDisposable
+{
+    private readonly CallerIdentityInfo _caller;
+    private readonly SafeKernelHandle? _callerPrimaryToken;
+    private readonly SafeFileHandle _tempHandle;
+    private readonly FileStream _stream;
+    private readonly bool _overwrite;
+    private bool _committed;
+    private bool _disposed;
+
+    internal SafeCallerWriteFileSession(
+        CallerIdentityInfo caller,
+        SafeKernelHandle? callerPrimaryToken,
+        SafeFileHandle tempHandle,
+        FileStream stream,
+        string finalDestinationPath,
+        int directoriesCreated,
+        bool overwrite)
+    {
+        _caller = caller;
+        _callerPrimaryToken = callerPrimaryToken;
+        _tempHandle = tempHandle;
+        _stream = stream;
+        FinalDestinationPath = finalDestinationPath;
+        DirectoriesCreated = directoriesCreated;
+        _overwrite = overwrite;
+    }
+
+    public FileStream Stream => _stream;
+
+    public string FinalDestinationPath { get; }
+
+    public int DirectoriesCreated { get; }
+
+    public async ValueTask CommitAsync(DateTime? lastWriteTimeUtc = null, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_committed)
+        {
+            return;
+        }
+
+        await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+        if (lastWriteTimeUtc is DateTime timestamp && timestamp > DateTime.UnixEpoch)
+        {
+            try
+            {
+                File.SetLastWriteTimeUtc(_tempHandle, timestamp);
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+
+        PipeSecurityHelper.CommitTempWriteFileAsCaller(
+            _caller,
+            _callerPrimaryToken,
+            _tempHandle,
+            FinalDestinationPath,
+            _overwrite);
+
+        _committed = true;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        try
+        {
+            if (!_committed && !_tempHandle.IsInvalid && !_tempHandle.IsClosed)
+            {
+                PipeSecurityHelper.TryMarkHandleDeleteOnClose(_tempHandle);
+            }
+        }
+        finally
+        {
+            _stream.Dispose();
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        try
+        {
+            if (!_committed && !_tempHandle.IsInvalid && !_tempHandle.IsClosed)
+            {
+                PipeSecurityHelper.TryMarkHandleDeleteOnClose(_tempHandle);
+            }
+        }
+        finally
+        {
+            await _stream.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+}
+
 public sealed record CallerIdentityInfo(
     int ProcessId,
     string Sid,
@@ -1088,6 +1210,502 @@ public static class PipeSecurityHelper
         }
     }
 
+    public static bool TryInspectLocalPathNoReparseAsCaller(
+        CallerIdentityInfo caller,
+        string hostPath,
+        out bool exists,
+        out bool isDirectory,
+        out bool isReparsePoint,
+        out string? canonicalFinalPath,
+        out int win32Error,
+        SafeKernelHandle? callerPrimaryToken = null)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+
+        string fullPath = ValidateCallerHostPathSyntax(hostPath);
+        bool localExists = false;
+        bool localIsDirectory = false;
+        bool localIsReparsePoint = false;
+        string? localFinalPath = null;
+        int localWin32Error = 0;
+
+        bool result = RunWithCallerToken(caller, callerPrimaryToken, () =>
+            TryInspectLocalPathNoReparse(
+                fullPath,
+                out localExists,
+                out localIsDirectory,
+                out localIsReparsePoint,
+                out localFinalPath,
+                out localWin32Error));
+
+        exists = localExists;
+        isDirectory = localIsDirectory;
+        isReparsePoint = localIsReparsePoint;
+        canonicalFinalPath = localFinalPath;
+        win32Error = localWin32Error;
+        return result;
+    }
+
+    public static string EnsureDirectoryPathNoReparseAsCaller(
+        CallerIdentityInfo caller,
+        string hostDirectoryPath,
+        out int directoriesCreated,
+        SafeKernelHandle? callerPrimaryToken = null,
+        Action<string>? validateCanonicalTarget = null)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+
+        string fullPath = ValidateCallerHostPathSyntax(hostDirectoryPath);
+        int createdCount = 0;
+
+        string finalDirectory = RunWithCallerToken(caller, callerPrimaryToken, () =>
+            EnsureDirectoryChainNoReparseCore(fullPath, out createdCount, validateCanonicalTarget));
+
+        directoriesCreated = createdCount;
+        return finalDirectory;
+    }
+
+    public static SafeCallerWriteFileSession OpenFileForWriteNoReparseAsCaller(
+        CallerIdentityInfo caller,
+        string hostFilePath,
+        bool overwrite,
+        Action<string> validateCanonicalDestination,
+        SafeKernelHandle? callerPrimaryToken = null)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+        ArgumentNullException.ThrowIfNull(validateCanonicalDestination);
+
+        string fullPath = ValidateCallerHostPathSyntax(hostFilePath);
+        string? parentPath = Path.GetDirectoryName(fullPath);
+        string fileName = Path.GetFileName(fullPath);
+        if (string.IsNullOrWhiteSpace(parentPath) || string.IsNullOrWhiteSpace(fileName))
+        {
+            throw new ArgumentException(
+                $"Host destination path '{hostFilePath}' must include both a directory and a file name.",
+                nameof(hostFilePath));
+        }
+
+        int directoriesCreated = 0;
+        string canonicalDestPath = string.Empty;
+
+        SafeFileHandle tempHandle = RunWithCallerToken(caller, callerPrimaryToken, () =>
+        {
+            (string finalParentDir, List<SafeFileHandle> pinnedParents) = EnsureDirectoryChainNoReparsePinnedCore(
+                parentPath,
+                out directoriesCreated,
+                projectedParent => validateCanonicalDestination(Path.Combine(projectedParent, fileName)));
+
+            try
+            {
+                canonicalDestPath = Path.Combine(finalParentDir, fileName);
+                validateCanonicalDestination(canonicalDestPath);
+                ValidateExistingDestinationForWrite(canonicalDestPath, overwrite);
+
+                string tempFileName = $".sandvisor-cp-{Guid.NewGuid():N}.tmp";
+                string tempFilePath = Path.Combine(finalParentDir, tempFileName);
+                SafeFileHandle handle = PipeSecurityNative.CreateFileW(
+                    ToWin32Path(tempFilePath),
+                    PipeSecurityNative.GenericWrite | PipeSecurityNative.DeleteAccess,
+                    dwShareMode: 0u,
+                    nint.Zero,
+                    PipeSecurityNative.CreateNew,
+                    PipeSecurityNative.FileAttributeNormal
+                        | PipeSecurityNative.FileFlagOpenReparsePoint
+                        | PipeSecurityNative.FileFlagOverlapped,
+                    nint.Zero);
+
+                if (handle.IsInvalid)
+                {
+                    int error = Marshal.GetLastPInvokeError();
+                    handle.Dispose();
+                    throw CreateOpenPathException(tempFilePath, isDirectory: false, error);
+                }
+
+                try
+                {
+                    uint fileType = PipeSecurityNative.GetFileType(handle);
+                    if (fileType != PipeSecurityNative.FileTypeDisk)
+                    {
+                        throw new UnauthorizedAccessException(
+                            $"Temporary host path '{tempFilePath}' does not refer to a regular disk file.");
+                    }
+
+                    EnsureNoForbiddenReparseTag(handle, tempFilePath);
+                    string resolvedTempPath = ResolveFinalPathByHandle(handle);
+                    string? resolvedTempParent = Path.GetDirectoryName(resolvedTempPath);
+                    if (string.IsNullOrEmpty(resolvedTempParent)
+                        || !string.Equals(
+                            resolvedTempParent.TrimEnd('\\'),
+                            finalParentDir.TrimEnd('\\'),
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new UnauthorizedAccessException(
+                            $"Temporary host path '{tempFilePath}' resolved outside '{finalParentDir}'.");
+                    }
+
+                    return handle;
+                }
+                catch
+                {
+                    TryMarkHandleDeleteOnClose(handle);
+                    handle.Dispose();
+                    throw;
+                }
+            }
+            finally
+            {
+                for (int i = pinnedParents.Count - 1; i >= 0; i--)
+                {
+                    pinnedParents[i].Dispose();
+                }
+            }
+        });
+
+        try
+        {
+            var stream = new FileStream(tempHandle, FileAccess.Write, DefaultBufferSize, isAsync: true);
+            return new SafeCallerWriteFileSession(
+                caller,
+                callerPrimaryToken,
+                tempHandle,
+                stream,
+                canonicalDestPath,
+                directoriesCreated,
+                overwrite);
+        }
+        catch
+        {
+            TryMarkHandleDeleteOnClose(tempHandle);
+            tempHandle.Dispose();
+            throw;
+        }
+    }
+
+    internal static unsafe void CommitTempWriteFileAsCaller(
+        CallerIdentityInfo caller,
+        SafeKernelHandle? callerPrimaryToken,
+        SafeFileHandle tempHandle,
+        string canonicalDestinationPath,
+        bool overwrite)
+    {
+        RunWithCallerToken(caller, callerPrimaryToken, () =>
+        {
+            string? parentDir = Path.GetDirectoryName(canonicalDestinationPath);
+            if (string.IsNullOrWhiteSpace(parentDir))
+            {
+                throw new UnauthorizedAccessException($"Invalid host destination '{canonicalDestinationPath}'.");
+            }
+
+            // Re-verify and pin the entire parent directory chain (without FILE_SHARE_DELETE) across atomic rename commit.
+            (string verifiedParent, List<SafeFileHandle> pinnedParents) = EnsureDirectoryChainNoReparsePinnedCore(
+                parentDir,
+                out _,
+                validateCanonicalTarget: null);
+
+            try
+            {
+                if (!string.Equals(
+                        verifiedParent.TrimEnd('\\'),
+                        parentDir.TrimEnd('\\'),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Host destination parent '{parentDir}' changed before commit.");
+                }
+
+                ValidateExistingDestinationForWrite(canonicalDestinationPath, overwrite);
+
+                string win32Target = ToWin32Path(canonicalDestinationPath);
+                int nameByteLength = checked(win32Target.Length * sizeof(char));
+                int headerSize = Marshal.OffsetOf<FILE_RENAME_INFO_LAYOUT>(nameof(FILE_RENAME_INFO_LAYOUT.FirstChar)).ToInt32();
+                int totalBytes = checked(headerSize + nameByteLength + sizeof(char));
+                byte[] buffer = new byte[totalBytes];
+
+                fixed (byte* bufferPtr = buffer)
+                {
+                    FILE_RENAME_INFO_LAYOUT* info = (FILE_RENAME_INFO_LAYOUT*)bufferPtr;
+                    info->ReplaceIfExists = overwrite ? 1u : 0u;
+                    info->RootDirectory = nint.Zero;
+                    info->FileNameLength = (uint)nameByteLength;
+                    char* destChars = (char*)(bufferPtr + headerSize);
+                    win32Target.AsSpan().CopyTo(new Span<char>(destChars, win32Target.Length));
+                    destChars[win32Target.Length] = '\0';
+
+                    if (!PipeSecurityNative.SetFileInformationByHandle(
+                            tempHandle,
+                            PipeSecurityNative.FileRenameInfoClass,
+                            bufferPtr,
+                            (uint)totalBytes))
+                    {
+                        int error = Marshal.GetLastPInvokeError();
+                        if (error is PipeSecurityNative.ErrorFileExists or PipeSecurityNative.ErrorAlreadyExists)
+                        {
+                            throw new HostWriteDestinationExistsException(canonicalDestinationPath);
+                        }
+
+                        throw new Win32Exception(
+                            error,
+                            $"Failed to finalize host file '{canonicalDestinationPath}' (Win32 error {error}).");
+                    }
+                }
+            }
+            finally
+            {
+                for (int i = pinnedParents.Count - 1; i >= 0; i--)
+                {
+                    pinnedParents[i].Dispose();
+                }
+            }
+
+            return true;
+        });
+    }
+
+    internal static unsafe void TryMarkHandleDeleteOnClose(SafeFileHandle handle)
+    {
+        if (handle.IsInvalid || handle.IsClosed)
+        {
+            return;
+        }
+
+        byte deleteFlag = 1;
+        _ = PipeSecurityNative.SetFileInformationByHandle(
+            handle,
+            PipeSecurityNative.FileDispositionInfoClass,
+            &deleteFlag,
+            sizeof(byte));
+    }
+
+    private static string EnsureDirectoryChainNoReparseCore(
+        string fullPath,
+        out int directoriesCreated,
+        Action<string>? validateCanonicalTarget = null)
+    {
+        (string finalPath, List<SafeFileHandle> pinnedHandles) = EnsureDirectoryChainNoReparsePinnedCore(
+            fullPath,
+            out directoriesCreated,
+            validateCanonicalTarget);
+
+        for (int i = pinnedHandles.Count - 1; i >= 0; i--)
+        {
+            pinnedHandles[i].Dispose();
+        }
+
+        return finalPath;
+    }
+
+    private static (string CanonicalPath, List<SafeFileHandle> PinnedHandles) EnsureDirectoryChainNoReparsePinnedCore(
+        string fullPath,
+        out int directoriesCreated,
+        Action<string>? validateCanonicalTarget)
+    {
+        directoriesCreated = 0;
+        string? root = Path.GetPathRoot(fullPath);
+        if (string.IsNullOrEmpty(root))
+        {
+            throw new ArgumentException($"Host directory path '{fullPath}' has no drive root.", nameof(fullPath));
+        }
+
+        string normalizedRoot = root.EndsWith('\\') ? root : root + @"\";
+        string trimmed = fullPath.TrimEnd('\\');
+
+        var pinnedHandles = new List<SafeFileHandle>();
+        try
+        {
+            // Verify and resolve drive root first (catches subst drive redirections before any directory creation).
+            SafeFileHandle rootHandle = PipeSecurityNative.CreateFileW(
+                normalizedRoot,
+                PipeSecurityNative.FileReadAttributes,
+                PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite,
+                nint.Zero,
+                PipeSecurityNative.OpenExisting,
+                PipeSecurityNative.FileFlagBackupSemantics | PipeSecurityNative.FileFlagOpenReparsePoint,
+                nint.Zero);
+            if (rootHandle.IsInvalid)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                rootHandle.Dispose();
+                throw CreateOpenPathException(normalizedRoot, isDirectory: true, error);
+            }
+
+            pinnedHandles.Add(rootHandle);
+            string resolvedRoot = ResolveFinalPathByHandle(rootHandle);
+            string resolvedRootTrimmed = resolvedRoot.Length > 3 ? resolvedRoot.TrimEnd('\\') : resolvedRoot;
+
+            if (trimmed.Length <= normalizedRoot.Length)
+            {
+                validateCanonicalTarget?.Invoke(resolvedRootTrimmed);
+                return (resolvedRootTrimmed, pinnedHandles);
+            }
+
+            string relative = trimmed[normalizedRoot.Length..];
+            string projectedTarget = Path.Combine(resolvedRootTrimmed, relative);
+            validateCanonicalTarget?.Invoke(projectedTarget);
+
+            string[] segments = relative.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+            string current = normalizedRoot.TrimEnd('\\');
+            string previousFinalPath = resolvedRootTrimmed;
+
+            foreach (string segment in segments)
+            {
+                current = current + @"\" + segment;
+                string win32Current = ToWin32Path(current);
+                bool openedExisting = TryOpenDirectorySegmentNoReparse(win32Current, current, out SafeFileHandle? segHandle, out int openError);
+                if (!openedExisting)
+                {
+                    if (openError is PipeSecurityNative.ErrorFileNotFound or PipeSecurityNative.ErrorPathNotFound)
+                    {
+                        validateCanonicalTarget?.Invoke(Path.Combine(previousFinalPath, segment));
+                        if (PipeSecurityNative.CreateDirectoryW(win32Current, nint.Zero))
+                        {
+                            directoriesCreated++;
+                        }
+                        else
+                        {
+                            int createError = Marshal.GetLastPInvokeError();
+                            if (createError != PipeSecurityNative.ErrorAlreadyExists)
+                            {
+                                throw CreateOpenPathException(current, isDirectory: true, createError);
+                            }
+                        }
+
+                        if (!TryOpenDirectorySegmentNoReparse(win32Current, current, out segHandle, out openError))
+                        {
+                            throw CreateOpenPathException(current, isDirectory: true, openError);
+                        }
+                    }
+                    else
+                    {
+                        throw CreateOpenPathException(current, isDirectory: true, openError);
+                    }
+                }
+
+                pinnedHandles.Add(segHandle!);
+                EnsureNoForbiddenReparseTag(segHandle!, current);
+                if (!PipeSecurityNative.GetFileInformationByHandle(segHandle!, out BY_HANDLE_FILE_INFORMATION info))
+                {
+                    int infoError = Marshal.GetLastPInvokeError();
+                    throw new Win32Exception(
+                        infoError,
+                        $"GetFileInformationByHandle failed for '{current}' with Win32 error {infoError}.");
+                }
+
+                if ((info.dwFileAttributes & PipeSecurityNative.FileAttributeDirectory) == 0)
+                {
+                    throw new IOException($"Host path '{current}' already exists as a file, not a directory.");
+                }
+
+                string segFinal = ResolveFinalPathByHandle(segHandle!).TrimEnd('\\');
+                string? segParent = Path.GetDirectoryName(segFinal);
+                if (string.IsNullOrEmpty(segParent)
+                    || !string.Equals(
+                        segParent.TrimEnd('\\'),
+                        previousFinalPath.TrimEnd('\\'),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Host path '{current}' resolved outside its verified parent directory '{previousFinalPath}'.");
+                }
+
+                previousFinalPath = segFinal;
+            }
+
+            validateCanonicalTarget?.Invoke(previousFinalPath);
+            return (previousFinalPath.TrimEnd('\\'), pinnedHandles);
+        }
+        catch
+        {
+            for (int i = pinnedHandles.Count - 1; i >= 0; i--)
+            {
+                pinnedHandles[i].Dispose();
+            }
+
+            throw;
+        }
+    }
+
+    private static bool TryOpenDirectorySegmentNoReparse(
+        string win32Path,
+        string displayPath,
+        out SafeFileHandle? handle,
+        out int win32Error)
+    {
+        // Omit FILE_SHARE_DELETE so verified parent segments cannot be unlinked/replaced with a junction while pinned.
+        SafeFileHandle candidate = PipeSecurityNative.CreateFileW(
+            win32Path,
+            PipeSecurityNative.FileReadAttributes,
+            PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite,
+            nint.Zero,
+            PipeSecurityNative.OpenExisting,
+            PipeSecurityNative.FileFlagBackupSemantics | PipeSecurityNative.FileFlagOpenReparsePoint,
+            nint.Zero);
+
+        if (candidate.IsInvalid)
+        {
+            win32Error = Marshal.GetLastPInvokeError();
+            candidate.Dispose();
+            handle = null;
+            return false;
+        }
+
+        _ = displayPath;
+        win32Error = 0;
+        handle = candidate;
+        return true;
+    }
+
+    private static void ValidateExistingDestinationForWrite(string canonicalDestPath, bool overwrite)
+    {
+        using SafeFileHandle existing = PipeSecurityNative.CreateFileW(
+            ToWin32Path(canonicalDestPath),
+            PipeSecurityNative.FileReadAttributes,
+            PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite | PipeSecurityNative.FileShareDelete,
+            nint.Zero,
+            PipeSecurityNative.OpenExisting,
+            PipeSecurityNative.FileFlagBackupSemantics | PipeSecurityNative.FileFlagOpenReparsePoint,
+            nint.Zero);
+
+        if (existing.IsInvalid)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            if (error is PipeSecurityNative.ErrorFileNotFound or PipeSecurityNative.ErrorPathNotFound)
+            {
+                return;
+            }
+
+            throw CreateOpenPathException(canonicalDestPath, isDirectory: false, error);
+        }
+
+        EnsureNoForbiddenReparseTag(existing, canonicalDestPath);
+        if (!PipeSecurityNative.GetFileInformationByHandle(existing, out BY_HANDLE_FILE_INFORMATION info))
+        {
+            int error = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(
+                error,
+                $"GetFileInformationByHandle failed for '{canonicalDestPath}' with Win32 error {error}.");
+        }
+
+        if ((info.dwFileAttributes & PipeSecurityNative.FileAttributeDirectory) != 0)
+        {
+            throw new IOException($"Host destination path '{canonicalDestPath}' is an existing directory, not a file.");
+        }
+
+        if (!overwrite)
+        {
+            throw new HostWriteDestinationExistsException(canonicalDestPath);
+        }
+    }
+
+    private static string ToWin32Path(string fullPath)
+    {
+        if (fullPath.Length >= 248 && !fullPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            return @"\\?\" + fullPath;
+        }
+
+        return fullPath;
+    }
+
     public static bool TryInspectLocalPathNoReparse(
         string fullPath,
         out bool exists,
@@ -1134,13 +1752,41 @@ public static class PipeSecurityHelper
         }
 
         isDirectory = (info.dwFileAttributes & PipeSecurityNative.FileAttributeDirectory) != 0;
-        isReparsePoint = (info.dwFileAttributes & PipeSecurityNative.FileAttributeReparsePoint) != 0;
+        if ((info.dwFileAttributes & PipeSecurityNative.FileAttributeReparsePoint) != 0)
+        {
+            isReparsePoint = IsForbiddenReparseTagHandle(handle);
+        }
+        else
+        {
+            isReparsePoint = false;
+        }
+
         if (!isReparsePoint)
         {
             canonicalFinalPath = ResolveFinalPathByHandle(handle).TrimEnd('\\');
         }
 
         return true;
+    }
+
+    private static unsafe bool IsForbiddenReparseTagHandle(SafeFileHandle handle)
+    {
+        FILE_ATTRIBUTE_TAG_INFO tagInfo = default;
+        if (!PipeSecurityNative.GetFileInformationByHandleEx(
+                handle,
+                PipeSecurityNative.FileAttributeTagInfoClass,
+                &tagInfo,
+                (uint)sizeof(FILE_ATTRIBUTE_TAG_INFO)))
+        {
+            return true;
+        }
+
+        if ((tagInfo.FileAttributes & PipeSecurityNative.FileAttributeReparsePoint) == 0)
+        {
+            return false;
+        }
+
+        return !IsSafeNonRedirectingFilterReparseTag(tagInfo.ReparseTag);
     }
 
     private static bool HasSameFileIdentity(
@@ -1725,6 +2371,15 @@ internal struct FILE_ATTRIBUTE_TAG_INFO
     public uint ReparseTag;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal struct FILE_RENAME_INFO_LAYOUT
+{
+    public uint ReplaceIfExists;
+    public nint RootDirectory;
+    public uint FileNameLength;
+    public char FirstChar;
+}
+
 internal static partial class PipeSecurityNative
 {
     internal const uint ProcessQueryLimitedInformation = 0x1000u;
@@ -1737,6 +2392,7 @@ internal static partial class PipeSecurityNative
     internal const uint SeGroupUseForDenyOnly = 0x00000010u;
 
     internal const uint GenericRead = 0x80000000u;
+    internal const uint GenericWrite = 0x40000000u;
     internal const uint DeleteAccess = 0x00010000u;
     internal const uint Synchronize = 0x00100000u;
     internal const uint FileListDirectory = 0x00000001u;
@@ -1746,6 +2402,7 @@ internal static partial class PipeSecurityNative
     internal const uint FileShareRead = 0x00000001u;
     internal const uint FileShareWrite = 0x00000002u;
     internal const uint FileShareDelete = 0x00000004u;
+    internal const uint CreateNew = 1u;
     internal const uint OpenExisting = 3u;
     internal const uint FileAttributeDirectory = 0x00000010u;
     internal const uint FileAttributeNormal = 0x00000080u;
@@ -1753,8 +2410,11 @@ internal static partial class PipeSecurityNative
     internal const uint FileFlagOpenReparsePoint = 0x00200000u;
     internal const uint FileFlagBackupSemantics = 0x02000000u;
     internal const uint FileFlagDeleteOnClose = 0x04000000u;
+    internal const uint FileFlagOverlapped = 0x40000000u;
     internal const uint FileTypeDisk = 0x0001u;
     internal const uint VolumeNameDos = 0x00000000u;
+    internal const int FileRenameInfoClass = 3;
+    internal const int FileDispositionInfoClass = 4;
     internal const int FileAttributeTagInfoClass = 9;
     internal const uint ReparseTagNameSurrogateBit = 0x20000000u;
     internal const uint IoReparseTagDedup = 0x80000013u;
@@ -1767,7 +2427,9 @@ internal static partial class PipeSecurityNative
     internal const int ErrorFileNotFound = 2;
     internal const int ErrorPathNotFound = 3;
     internal const int ErrorAccessDenied = 5;
+    internal const int ErrorFileExists = 80;
     internal const int ErrorInsufficientBuffer = 122;
+    internal const int ErrorAlreadyExists = 183;
 
     private const string Kernel32Dll = "kernel32.dll";
     private const string Advapi32Dll = "advapi32.dll";
@@ -1828,6 +2490,13 @@ internal static partial class PipeSecurityNative
         uint dwCreationDisposition,
         uint dwFlagsAndAttributes,
         nint hTemplateFile);
+
+    [LibraryImport(Kernel32Dll, EntryPoint = "CreateDirectoryW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CreateDirectoryW(
+        string lpPathName,
+        nint lpSecurityAttributes);
 
     [LibraryImport(Kernel32Dll, EntryPoint = "GetFileType", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

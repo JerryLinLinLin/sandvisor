@@ -124,6 +124,8 @@ internal static class CliArgumentParser
         "--actions", "--after", "--limit", "--category", "--severity",
         "--channel", "--ref", "--scope", "--project-dir", "--agent", "--dir",
         "--lifecycle",
+        "--shell", "-s", "--workdir", "-w", "--env", "-e",
+        "--max-output-kb", "--output-encoding", "--max-mb",
     };
 
     public static (CliGlobalOptions Globals, string[] RemainingArgs) ExtractGlobalOptions(

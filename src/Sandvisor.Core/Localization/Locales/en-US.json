@@ -356,5 +356,15 @@
   "RemediationErr.DismFailed": "Could not enable Windows Virtual Machine Platform (DISM exit code {0}).",
   "RemediationErr.DismTimedOut": "Enabling Windows Virtual Machine Platform timed out. Check Windows Update or restart your computer and try again.",
   "RemediationErr.BcdeditFailed": "Could not configure Windows hypervisor auto-launch (bcdedit exit code {0}).",
-  "RemediationErr.ServiceConfigFailed": "Could not update startup settings for Windows service '{0}' ({1})."
+  "RemediationErr.ServiceConfigFailed": "Could not update startup settings for Windows service '{0}' ({1}).",
+  "ServiceErr.PathBlockedHostWrite": "Path '{0}' is a protected system, program, profile root, or Sandvisor storage location and cannot be written to.",
+  "ServiceErr.GuestExecUnsupported": "Sandbox '{0}' is running an older guest helper that does not support headless command execution. Restart the sandbox to update it automatically.",
+  "ServiceErr.GuestSessionKeyRequired": "Could not establish an authenticated control channel with sandbox '{0}'. Restart the sandbox and try again.",
+  "ServiceErr.ExecConcurrencyLimit": "Sandbox '{0}' already has the maximum number of concurrent commands running ({1}). Wait for a command to finish or stop one with 'sandvisor-cli sandbox job kill'.",
+  "ServiceErr.ExecJobNotFound": "Execution job '{0}' was not found in sandbox '{1}'.",
+  "ServiceErr.CopyDestinationExists": "Destination '{0}' already exists. Re-run with --overwrite to replace it.",
+  "ServiceErr.CopyLimitExceeded": "Transfer size for '{0}' exceeds the maximum allowed limit of {1} MB. Pass a higher --max-mb value if needed.",
+  "ServiceErr.CopyInsufficientHostSpace": "Not enough free disk space on the host drive to copy '{0}' ({1} needed, {2} available).",
+  "ServiceErr.CopyTypeMismatch": "Cannot overwrite '{0}' because the source and destination types do not match (file vs directory).",
+  "ServiceErr.CopyGuestPathBlocked": "Sandbox path '{0}' is invalid or points to a protected sandbox component location."
 }

@@ -356,5 +356,15 @@
   "RemediationErr.DismFailed": "無法啟用 Windows 虛擬機器平台（DISM 結束碼 {0}）。",
   "RemediationErr.DismTimedOut": "啟用 Windows 虛擬機器平台逾時，請檢查 Windows Update 狀態或重新啟動電腦後再試。",
   "RemediationErr.BcdeditFailed": "無法設定 Windows Hypervisor 自動啟動（bcdedit 結束碼 {0}）。",
-  "RemediationErr.ServiceConfigFailed": "無法更新 Windows 服務「{0}」的啟動設定（{1}）。"
+  "RemediationErr.ServiceConfigFailed": "無法更新 Windows 服務「{0}」的啟動設定（{1}）。",
+  "ServiceErr.PathBlockedHostWrite": "路徑「{0}」屬於受保護的系統、程式、使用者根目錄或 Sandvisor 資料目錄，禁止寫入。",
+  "ServiceErr.GuestExecUnsupported": "沙盒「{0}」中的沙盒元件版本較舊，不支援無頭命令執行。請重新啟動該沙盒以自動更新元件。",
+  "ServiceErr.GuestSessionKeyRequired": "無法與沙盒「{0}」建立受驗證的控制通道，請重新啟動沙盒後重試。",
+  "ServiceErr.ExecConcurrencyLimit": "沙盒「{0}」同時執行的命令數量已達上限（{1}）。請等待現有命令完成，或使用「sandvisor-cli sandbox job kill」終止工作。",
+  "ServiceErr.ExecJobNotFound": "在沙盒「{1}」中找不到執行工作「{0}」。",
+  "ServiceErr.CopyDestinationExists": "目標路徑「{0}」已存在。如需覆寫，請加上 --overwrite 參數重試。",
+  "ServiceErr.CopyLimitExceeded": "傳輸「{0}」的大小超過允許的上限（{1} MB）。如確需傳輸，請調高 --max-mb 參數。",
+  "ServiceErr.CopyInsufficientHostSpace": "本機磁碟空間不足，無法複製「{0}」（需要 {1}，可用 {2}）。",
+  "ServiceErr.CopyTypeMismatch": "無法覆寫「{0}」，來源路徑與目標路徑的類型不符（檔案與資料夾衝突）。",
+  "ServiceErr.CopyGuestPathBlocked": "沙盒路徑「{0}」無效，或指向受保護的沙盒系統元件目錄。"
 }

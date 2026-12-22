@@ -140,14 +140,131 @@ internal static unsafe partial class GuestSystemNative
         public int InheritHandle;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ProfileInfoW
+    {
+        public uint Size;
+        public uint Flags;
+        public char* UserName;
+        public char* ProfilePath;
+        public char* DefaultPath;
+        public char* ServerName;
+        public char* PolicyPath;
+        public nint ProfileHandle;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct TokenElevation
+    {
+        public uint TokenIsElevated;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct TokenLinkedToken
+    {
+        public nint LinkedToken;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ByHandleFileInformation
+    {
+        public uint FileAttributes;
+        public NativeFileTime CreationTime;
+        public NativeFileTime LastAccessTime;
+        public NativeFileTime LastWriteTime;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FileAttributeTagInfo
+    {
+        public uint FileAttributes;
+        public uint ReparseTag;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FileRenameInfoLayout
+    {
+        public uint ReplaceIfExists;
+        public nint RootDirectory;
+        public uint FileNameLength;
+        public char FirstChar;
+    }
+
     internal const uint CreateSuspended = 0x00000004u;
     internal const uint CreateNewConsole = 0x00000010u;
+    internal const uint CreateUnicodeEnvironment = 0x00000400u;
     internal const uint ExtendedStartupInfoPresent = 0x00080000u;
     internal const uint CreateBreakawayFromJob = 0x01000000u;
     internal const uint CreateNoWindow = 0x08000000u;
     internal const uint StartfUseShowWindow = 0x00000001u;
+    internal const uint StartfUseStdHandles = 0x00000100u;
     internal const ushort SwHide = 0;
     internal const nuint ProcThreadAttributeParentProcess = 0x00020000u;
+    internal const nuint ProcThreadAttributeHandleList = 0x00020002u;
+
+    internal const uint Logon32LogonInteractive = 2u;
+    internal const uint Logon32ProviderDefault = 0u;
+    internal const uint PiNoUi = 0x00000001u;
+    internal const int TokenElevationTypeClass = 18;
+    internal const int TokenLinkedTokenClass = 19;
+    internal const int TokenElevationClass = 20;
+    internal const uint TokenElevationTypeDefault = 1u;
+    internal const uint TokenElevationTypeFull = 2u;
+    internal const uint TokenElevationTypeLimited = 3u;
+    internal const uint MaximumAllowed = 0x02000000u;
+    internal const int SecurityImpersonation = 2;
+    internal const int TokenPrimary = 1;
+
+    internal const uint PipeAccessInbound = 0x00000001u;
+    internal const uint PipeAccessOutbound = 0x00000002u;
+    internal const uint FileFlagFirstPipeInstance = 0x00080000u;
+    internal const uint FileFlagOverlapped = 0x40000000u;
+    internal const uint PipeTypeByte = 0x00000000u;
+    internal const uint PipeReadmodeByte = 0x00000000u;
+    internal const uint PipeWait = 0x00000000u;
+    internal const uint PipeRejectRemoteClients = 0x00000008u;
+    internal const uint HandleFlagInherit = 0x00000001u;
+
+    internal const uint GenericRead = 0x80000000u;
+    internal const uint FileReadAttributes = 0x00000080u;
+    internal const uint CreateNew = 1u;
+    internal const uint CreateAlways = 2u;
+    internal const uint FileAttributeDirectory = 0x00000010u;
+    internal const uint FileAttributeNormal = 0x00000080u;
+    internal const uint FileAttributeReparsePoint = 0x00000400u;
+    internal const uint FileFlagOpenReparsePoint = 0x00200000u;
+    internal const uint FileTypeDisk = 0x0001u;
+    internal const uint VolumeNameDos = 0x00000000u;
+    internal const int FileRenameInfoClass = 3;
+    internal const int FileDispositionInfoClass = 4;
+    internal const int FileAttributeTagInfoClass = 9;
+    internal const uint DeleteAccess = 0x00010000u;
+    internal const uint ReadControl = 0x00020000u;
+    internal const uint WriteDac = 0x00040000u;
+    internal const uint SeFileObject = 1u;
+    internal const uint DaclSecurityInformation = 0x00000004u;
+    internal const uint ReparseTagNameSurrogateBit = 0x20000000u;
+    internal const uint IoReparseTagDedup = 0x80000013u;
+    internal const uint IoReparseTagWof = 0x80000017u;
+    internal const uint IoReparseTagCloudMask = 0xFFFF0FFFu;
+    internal const uint IoReparseTagCloudBase = 0x9000001Au;
+
+    internal const int ErrorFileNotFound = 2;
+    internal const int ErrorPathNotFound = 3;
+    internal const int ErrorAccessDenied = 5;
+    internal const int ErrorFileExists = 80;
+    internal const int ErrorCantAccessFile = 1920;
+    internal const int ErrorAlreadyExists = 183;
+    internal const int ErrorLogonFailure = 1326;
+    internal const int ErrorAccountRestriction = 1327;
+    internal const uint WaitObject0 = 0x00000000u;
+    internal const uint WaitTimeout = 0x00000102u;
 
     internal const uint ProcessVmRead = 0x0010u;
     internal const uint ProcessDupHandle = 0x0040u;
@@ -211,6 +328,11 @@ internal static unsafe partial class GuestSystemNative
         if (sizeof(nint) == 8 && sizeof(SecurityAttributes) != 24)
         {
             throw new InvalidOperationException($"SecurityAttributes size mismatch: {sizeof(SecurityAttributes)} != 24.");
+        }
+
+        if (sizeof(nint) == 8 && sizeof(ProfileInfoW) != 56)
+        {
+            throw new InvalidOperationException($"ProfileInfoW size mismatch: {sizeof(ProfileInfoW)} != 56.");
         }
     }
 
@@ -357,6 +479,185 @@ internal static unsafe partial class GuestSystemNative
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool TerminateProcess(SafeKernelHandle processHandle, uint exitCode);
 
+    [LibraryImport("kernel32.dll", EntryPoint = "WaitForSingleObject", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial uint WaitForSingleObject(SafeKernelHandle handle, uint milliseconds);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "CloseHandle", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CloseHandle(nint handle);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "SetHandleInformation", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool SetHandleInformation(
+        SafeFileHandle objectHandle,
+        uint mask,
+        uint flags);
+
+    [LibraryImport(
+        "kernel32.dll",
+        EntryPoint = "CreateNamedPipeW",
+        StringMarshalling = StringMarshalling.Utf16,
+        SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial SafePipeHandle CreateNamedPipeW(
+        string name,
+        uint openMode,
+        uint pipeMode,
+        uint maxInstances,
+        uint outBufferSize,
+        uint inBufferSize,
+        uint defaultTimeOut,
+        SecurityAttributes* securityAttributes);
+
+    [LibraryImport(
+        "kernel32.dll",
+        EntryPoint = "CreateFileW",
+        StringMarshalling = StringMarshalling.Utf16,
+        SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial SafeFileHandle CreateFileSafeHandleW(
+        string fileName,
+        uint desiredAccess,
+        uint shareMode,
+        SecurityAttributes* securityAttributes,
+        uint creationDisposition,
+        uint flagsAndAttributes,
+        nint templateFile);
+
+    [LibraryImport(
+        "kernel32.dll",
+        EntryPoint = "CreateDirectoryW",
+        StringMarshalling = StringMarshalling.Utf16,
+        SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CreateDirectoryW(
+        string pathName,
+        nint securityAttributes);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetFileType", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial uint GetFileType(SafeFileHandle fileHandle);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetFileInformationByHandle", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetFileInformationByHandle(
+        SafeFileHandle fileHandle,
+        out ByHandleFileInformation fileInformation);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetFileInformationByHandleEx(
+        SafeFileHandle fileHandle,
+        int fileInformationClass,
+        void* fileInformation,
+        uint bufferSize);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "SetFileInformationByHandle", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool SetFileInformationByHandle(
+        SafeFileHandle fileHandle,
+        int fileInformationClass,
+        void* fileInformation,
+        uint bufferSize);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial uint GetFinalPathNameByHandleW(
+        SafeFileHandle fileHandle,
+        char* filePath,
+        uint filePathLength,
+        uint flags);
+
+    [LibraryImport(
+        "advapi32.dll",
+        EntryPoint = "LogonUserW",
+        StringMarshalling = StringMarshalling.Utf16,
+        SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool LogonUserW(
+        string username,
+        string? domain,
+        string password,
+        uint logonType,
+        uint logonProvider,
+        out SafeKernelHandle tokenHandle);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "GetTokenInformation", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetTokenInformation(
+        SafeKernelHandle tokenHandle,
+        int tokenInformationClass,
+        void* tokenInformation,
+        uint tokenInformationLength,
+        out uint returnLength);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "DuplicateTokenEx", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool DuplicateTokenEx(
+        SafeKernelHandle existingToken,
+        uint desiredAccess,
+        nint tokenAttributes,
+        int impersonationLevel,
+        int tokenType,
+        out SafeKernelHandle newToken);
+
+    [LibraryImport(
+        "advapi32.dll",
+        EntryPoint = "CreateProcessAsUserW",
+        StringMarshalling = StringMarshalling.Utf16,
+        SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CreateProcessAsUserExW(
+        SafeKernelHandle tokenHandle,
+        string? applicationName,
+        char* commandLine,
+        nint processAttributes,
+        nint threadAttributes,
+        [MarshalAs(UnmanagedType.Bool)] bool inheritHandles,
+        uint creationFlags,
+        nint environment,
+        string? currentDirectory,
+        ref StartupInfoExW startupInfo,
+        out ProcessInformation processInformation);
+
+    [LibraryImport("userenv.dll", EntryPoint = "LoadUserProfileW", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool LoadUserProfileW(
+        SafeKernelHandle tokenHandle,
+        ref ProfileInfoW profileInfo);
+
+    [LibraryImport("userenv.dll", EntryPoint = "UnloadUserProfile", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool UnloadUserProfile(
+        SafeKernelHandle tokenHandle,
+        nint profileHandle);
+
+    [LibraryImport("userenv.dll", EntryPoint = "CreateEnvironmentBlock", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CreateEnvironmentBlock(
+        out nint environment,
+        SafeKernelHandle tokenHandle,
+        [MarshalAs(UnmanagedType.Bool)] bool inherit);
+
+    [LibraryImport("userenv.dll", EntryPoint = "DestroyEnvironmentBlock", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool DestroyEnvironmentBlock(nint environment);
+
     [LibraryImport(
         "kernel32.dll",
         EntryPoint = "CreateFileW",
@@ -399,6 +700,33 @@ internal static unsafe partial class GuestSystemNative
         string? deviceName,
         char* targetPath,
         uint maxChars);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "GetSecurityInfo")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial uint GetSecurityInfo(
+        SafeFileHandle handle,
+        uint objectType,
+        uint securityInfo,
+        nint ppsidOwner,
+        nint ppsidGroup,
+        nint ppDacl,
+        nint ppSacl,
+        out nint ppSecurityDescriptor);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "GetSecurityDescriptorLength")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial uint GetSecurityDescriptorLength(nint securityDescriptor);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "SetSecurityInfo")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial uint SetSecurityInfo(
+        SafeFileHandle handle,
+        uint objectType,
+        uint securityInfo,
+        nint psidOwner,
+        nint psidGroup,
+        void* pDacl,
+        nint pSacl);
 
     [LibraryImport("kernel32.dll", EntryPoint = "LocalFree", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

@@ -75,6 +75,11 @@ internal static class SandboxCommand
         new("confirm-drive-root-rw"),
     ];
 
+    private static readonly CliOptionSpec[] s_jobOutputOptions =
+    [
+        new("output-encoding", ExpectsValue: true),
+    ];
+
     public static async Task<int> ExecuteAsync(
         string[] args,
         CliContext ctx,
@@ -102,6 +107,9 @@ internal static class SandboxCommand
             "compact" => await HandleCompactAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
             "attach" => await HandleAttachAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
             "share" or "shares" => await HandleShareGroupAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
+            "exec" => await ExecCommand.ExecuteAsync(rest, ctx, cancellationToken, commandName: "sandbox exec").ConfigureAwait(false),
+            "cp" => await CpCommand.ExecuteAsync(rest, ctx, cancellationToken, commandName: "sandbox cp").ConfigureAwait(false),
+            "job" or "jobs" => await HandleJobGroupAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
             _ => throw CliException.Usage(
                 $"Unknown subcommand 'sandbox {args[0]}'.",
                 hint: "Run 'sandvisor-cli sandbox --help' to see available subcommands.",
@@ -1487,6 +1495,344 @@ internal static class SandboxCommand
         }
 
         return mode;
+    }
+
+    private static async Task<int> HandleJobGroupAsync(
+        string[] args,
+        CliContext ctx,
+        CancellationToken cancellationToken)
+    {
+        if (args.Length == 0)
+        {
+            throw CliException.Usage(
+                "Usage: sandvisor-cli sandbox job <list|status|wait|kill> <sandbox-id-or-name> [execution-id]",
+                command: "sandbox job");
+        }
+
+        string sub = args[0].ToLowerInvariant();
+        string[] rest = args[1..];
+
+        return sub switch
+        {
+            "list" or "ls" => await HandleJobListAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
+            "status" or "get" or "show" => await HandleJobStatusOrWaitAsync(rest, ctx, ExecJobActions.Status, cancellationToken).ConfigureAwait(false),
+            "wait" => await HandleJobStatusOrWaitAsync(rest, ctx, ExecJobActions.Wait, cancellationToken).ConfigureAwait(false),
+            "kill" or "stop" => await HandleJobKillAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
+            _ => throw CliException.Usage(
+                $"Unknown subcommand 'sandbox job {args[0]}'. Valid subcommands: list, status, wait, kill.",
+                command: "sandbox job"),
+        };
+    }
+
+    private static async Task<int> HandleJobListAsync(
+        string[] args,
+        CliContext ctx,
+        CancellationToken cancellationToken)
+    {
+        const string Cmd = "sandbox job list";
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], Cmd);
+        if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
+        {
+            throw CliException.Usage("Usage: sandvisor-cli sandbox job list <sandbox-id-or-name>", command: Cmd);
+        }
+
+        string sandboxId = await ResourceResolver
+            .ResolveSandboxIdForDirectCommandAsync(parsed.Positionals[0], ctx.Ipc, Cmd, cancellationToken)
+            .ConfigureAwait(false);
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.ExecJobControl,
+                ExecJobControl: new ExecJobControlRequest(sandboxId, ExecJobActions.List)),
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success || response.ExecJobControl is null)
+        {
+            throw CliException.FromIpcResponse(response, "Failed to list sandbox jobs.", Cmd);
+        }
+
+        ExecJobControlResponse data = response.ExecJobControl;
+        IReadOnlyList<ExecJobInfo> rawJobs = data.Jobs ?? [];
+        var summaries = new List<CliExecJobSummaryDto>(rawJobs.Count);
+        for (int i = 0; i < rawJobs.Count; i++)
+        {
+            ExecJobInfo j = rawJobs[i];
+            summaries.Add(new CliExecJobSummaryDto(
+                ExecutionId: j.ExecutionId,
+                GuestPid: j.GuestPid,
+                Status: j.Status,
+                ExitCode: j.ExitCode,
+                DurationMs: j.DurationMs,
+                UserContext: j.UserContext,
+                WorkingDirectory: j.WorkingDirectory,
+                Command: j.CommandDisplay,
+                StartedAtUtc: j.StartedAtUtc,
+                CompletedAtUtc: j.CompletedAtUtc));
+        }
+
+        var dto = new CliExecJobListDto(data.SandboxId, data.SandboxName, summaries, summaries.Count);
+        if (ctx.Output.IsJson)
+        {
+            ctx.Output.WriteJsonSuccess(Cmd, dto, CliJsonContext.Default.CliExecJobListDto);
+            return CliExitCodes.Success;
+        }
+
+        if (ctx.Output.IsQuiet)
+        {
+            for (int i = 0; i < summaries.Count; i++)
+            {
+                ctx.Output.Stdout.WriteLine(summaries[i].ExecutionId);
+            }
+
+            return CliExitCodes.Success;
+        }
+
+        if (summaries.Count == 0)
+        {
+            ctx.Output.Stdout.WriteLine("No active or recent execution jobs in this sandbox.");
+            return CliExitCodes.Success;
+        }
+
+        var rows = new List<string[]>(summaries.Count);
+        for (int i = 0; i < summaries.Count; i++)
+        {
+            CliExecJobSummaryDto s = summaries[i];
+            rows.Add(
+            [
+                s.ExecutionId,
+                s.GuestPid.ToString(CultureInfo.InvariantCulture),
+                s.Status,
+                s.ExitCode.HasValue ? s.ExitCode.Value.ToString(CultureInfo.InvariantCulture) : "-",
+                string.Create(CultureInfo.InvariantCulture, $"{s.DurationMs} ms"),
+                s.UserContext,
+                CliTextFormatter.Truncate(s.Command, 60),
+            ]);
+        }
+
+        CliTextFormatter.WriteTable(
+            ctx.Output.Stdout,
+            ["EXECUTION ID", "PID", "STATUS", "EXIT", "DURATION", "USER", "COMMAND"],
+            rows);
+        return CliExitCodes.Success;
+    }
+
+    private static async Task<int> HandleJobStatusOrWaitAsync(
+        string[] args,
+        CliContext ctx,
+        string action,
+        CancellationToken cancellationToken)
+    {
+        string cmd = $"sandbox job {action}";
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_jobOutputOptions, cmd);
+        if (parsed.Positionals.Count != 2
+            || string.IsNullOrWhiteSpace(parsed.Positionals[0])
+            || string.IsNullOrWhiteSpace(parsed.Positionals[1]))
+        {
+            throw CliException.Usage($"Usage: sandvisor-cli {cmd} <sandbox-id-or-name> <execution-id>", command: cmd);
+        }
+
+        bool hasEncoding = parsed.HasOption("output-encoding");
+        string encoding = hasEncoding
+            ? parsed.GetValue("output-encoding")!.Trim().ToLowerInvariant()
+            : "utf8";
+        if (encoding is not ("utf8" or "base64"))
+        {
+            throw CliException.Usage("Option '--output-encoding' must be 'utf8' or 'base64'.", command: cmd);
+        }
+
+        if (hasEncoding && !ctx.Output.IsJson)
+        {
+            throw CliException.Usage("Option '--output-encoding' is only valid together with '--json'.", command: cmd);
+        }
+
+        string sandboxId = await ResourceResolver
+            .ResolveSandboxIdForDirectCommandAsync(parsed.Positionals[0], ctx.Ipc, cmd, cancellationToken)
+            .ConfigureAwait(false);
+        string executionId = parsed.Positionals[1].Trim();
+
+        const int MaxJobWaitSeconds = 900;
+        int? waitTimeoutSeconds = null;
+        if (action == ExecJobActions.Wait)
+        {
+            if (ctx.Globals.TimeoutOverride.HasValue)
+            {
+                int requestedSeconds = (int)Math.Ceiling(ctx.Globals.TimeoutOverride.Value.TotalSeconds);
+                if (requestedSeconds < 1 || requestedSeconds > MaxJobWaitSeconds)
+                {
+                    throw CliException.Usage(
+                        string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Option '--timeout' for 'sandbox job wait' must be between 1 and {MaxJobWaitSeconds} seconds (got {requestedSeconds})."),
+                        command: cmd);
+                }
+
+                waitTimeoutSeconds = requestedSeconds;
+            }
+            else
+            {
+                waitTimeoutSeconds = MaxJobWaitSeconds;
+            }
+        }
+
+        TimeSpan ipcTimeout = action == ExecJobActions.Wait
+            ? TimeSpan.FromSeconds((long)waitTimeoutSeconds!.Value + 60L)
+            : TimeSpan.FromSeconds(30);
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.ExecJobControl,
+                ExecJobControl: new ExecJobControlRequest(sandboxId, action, executionId, waitTimeoutSeconds)),
+            cmd,
+            cancellationToken,
+            defaultTimeout: ipcTimeout,
+            ignoreGlobalTimeoutOverride: action == ExecJobActions.Wait).ConfigureAwait(false);
+
+        if (!response.Success || response.ExecJobControl?.Job is null)
+        {
+            throw CliException.FromIpcResponse(response, $"Failed to query job '{executionId}'.", cmd);
+        }
+
+        ExecJobControlResponse data = response.ExecJobControl;
+        ExecJobInfo job = data.Job;
+        bool isWaitAction = action == ExecJobActions.Wait;
+        bool effectiveTimedOut = isWaitAction ? (data.TimedOut || job.TimedOut) : job.TimedOut;
+        int exitCode = isWaitAction && effectiveTimedOut ? CliExitCodes.Timeout : CliExitCodes.Success;
+
+        byte[] stdoutBytesRaw = string.IsNullOrEmpty(job.StdoutBase64) ? [] : Convert.FromBase64String(job.StdoutBase64);
+        byte[] stderrBytesRaw = string.IsNullOrEmpty(job.StderrBase64) ? [] : Convert.FromBase64String(job.StderrBase64);
+
+        var dto = new CliExecResultDto(
+            SandboxId: data.SandboxId,
+            SandboxName: data.SandboxName,
+            SandboxStarted: false,
+            SandboxKept: null,
+            ExecutionId: job.ExecutionId,
+            Status: job.Status,
+            GuestPid: job.GuestPid,
+            ExitCode: job.ExitCode,
+            TimedOut: effectiveTimedOut,
+            Canceled: job.Canceled,
+            StartedAtUtc: job.StartedAtUtc,
+            CompletedAtUtc: job.CompletedAtUtc,
+            DurationMs: job.DurationMs,
+            WorkingDirectory: job.WorkingDirectory,
+            UserContext: job.UserContext,
+            OutputEncoding: encoding,
+            Stdout: ExecCommand.EncodeCapturedBytes(stdoutBytesRaw, encoding),
+            Stderr: ExecCommand.EncodeCapturedBytes(stderrBytesRaw, encoding),
+            StdoutBytes: job.StdoutBytes,
+            StderrBytes: job.StderrBytes,
+            StdoutTruncated: job.StdoutTruncated,
+            StderrTruncated: job.StderrTruncated);
+
+        if (ctx.Output.IsJson)
+        {
+            ctx.Output.WriteJsonSuccess(cmd, dto, CliJsonContext.Default.CliExecResultDto, job.Warnings);
+            return exitCode;
+        }
+
+        ctx.Output.WriteWarnings(job.Warnings);
+        if (ctx.Output.IsQuiet)
+        {
+            ctx.Output.Stdout.WriteLine(job.Status);
+            return exitCode;
+        }
+
+        CliTextFormatter.WriteKeyValues(ctx.Output.Stdout,
+        [
+            ("Execution ID", dto.ExecutionId),
+            ("Sandbox ID", dto.SandboxId),
+            ("Guest PID", dto.GuestPid.ToString(CultureInfo.InvariantCulture)),
+            ("Status", dto.Status),
+            ("Exit Code", dto.ExitCode.HasValue ? dto.ExitCode.Value.ToString(CultureInfo.InvariantCulture) : "-"),
+            ("Duration", string.Create(CultureInfo.InvariantCulture, $"{dto.DurationMs} ms")),
+            ("Working Directory", dto.WorkingDirectory),
+            ("User Context", dto.UserContext),
+            ("Stdout Bytes", string.Create(CultureInfo.InvariantCulture, $"{dto.StdoutBytes}{(dto.StdoutTruncated ? " (truncated)" : string.Empty)}")),
+            ("Stderr Bytes", string.Create(CultureInfo.InvariantCulture, $"{dto.StderrBytes}{(dto.StderrTruncated ? " (truncated)" : string.Empty)}")),
+        ]);
+
+        if (!string.IsNullOrEmpty(dto.Stdout))
+        {
+            ctx.Output.Stdout.WriteLine();
+            ctx.Output.Stdout.WriteLine("--- stdout ---");
+            ctx.Output.Stdout.Write(dto.Stdout);
+            if (!dto.Stdout.EndsWith('\n'))
+            {
+                ctx.Output.Stdout.WriteLine();
+            }
+        }
+
+        if (!string.IsNullOrEmpty(dto.Stderr))
+        {
+            ctx.Output.Stdout.WriteLine();
+            ctx.Output.Stdout.WriteLine("--- stderr ---");
+            ctx.Output.Stdout.Write(dto.Stderr);
+            if (!dto.Stderr.EndsWith('\n'))
+            {
+                ctx.Output.Stdout.WriteLine();
+            }
+        }
+
+        return exitCode;
+    }
+
+    private static async Task<int> HandleJobKillAsync(
+        string[] args,
+        CliContext ctx,
+        CancellationToken cancellationToken)
+    {
+        const string Cmd = "sandbox job kill";
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], Cmd);
+        if (parsed.Positionals.Count != 2
+            || string.IsNullOrWhiteSpace(parsed.Positionals[0])
+            || string.IsNullOrWhiteSpace(parsed.Positionals[1]))
+        {
+            throw CliException.Usage("Usage: sandvisor-cli sandbox job kill <sandbox-id-or-name> <execution-id>", command: Cmd);
+        }
+
+        string sandboxId = await ResourceResolver
+            .ResolveSandboxIdForDirectCommandAsync(parsed.Positionals[0], ctx.Ipc, Cmd, cancellationToken)
+            .ConfigureAwait(false);
+        string executionId = parsed.Positionals[1].Trim();
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.ExecJobControl,
+                ExecJobControl: new ExecJobControlRequest(sandboxId, ExecJobActions.Kill, executionId)),
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success || response.ExecJobControl is null)
+        {
+            throw CliException.FromIpcResponse(response, $"Failed to kill job '{executionId}'.", Cmd);
+        }
+
+        ExecJobControlResponse data = response.ExecJobControl;
+        bool killed = data.Killed == true;
+        string status = data.Job?.Status ?? (killed ? ExecJobStatuses.Canceled : ExecJobStatuses.Completed);
+        var dto = new CliExecJobActionDto(data.SandboxId, data.SandboxName, executionId, "kill", killed, status);
+
+        if (ctx.Output.IsJson)
+        {
+            ctx.Output.WriteJsonSuccess(Cmd, dto, CliJsonContext.Default.CliExecJobActionDto);
+            return CliExitCodes.Success;
+        }
+
+        if (ctx.Output.IsQuiet)
+        {
+            ctx.Output.Stdout.WriteLine(executionId);
+            return CliExitCodes.Success;
+        }
+
+        ctx.Output.Stdout.WriteLine(killed
+            ? $"Terminated execution job '{executionId}' in sandbox {data.SandboxId} (status={status})."
+            : $"Execution job '{executionId}' in sandbox {data.SandboxId} had already finished (status={status}).");
+        return CliExitCodes.Success;
     }
 
     private static List<string> CollectWarnings(string? warning)

@@ -356,5 +356,15 @@
   "RemediationErr.DismFailed": "Windows 仮想マシン プラットフォームを有効化できませんでした（DISM 終了コード {0}）。",
   "RemediationErr.DismTimedOut": "Windows 仮想マシン プラットフォームの有効化がタイムアウトしました。Windows Update を確認するか PC を再起動して再試行してください。",
   "RemediationErr.BcdeditFailed": "Windows ハイパーバイザーの自動起動を構成できませんでした（bcdedit 終了コード {0}）。",
-  "RemediationErr.ServiceConfigFailed": "Windows サービス「{0}」の起動設定を変更できませんでした（{1}）。"
+  "RemediationErr.ServiceConfigFailed": "Windows サービス「{0}」の起動設定を変更できませんでした（{1}）。",
+  "ServiceErr.PathBlockedHostWrite": "パス「{0}」は保護されたシステム、プログラム、プロファイルルート、または Sandvisor データ領域のため書き込めません。",
+  "ServiceErr.GuestExecUnsupported": "サンドボックス「{0}」のゲストヘルパーが古いため、ヘッドレスコマンド実行に対応していません。サンドボックスを再起動して自動更新してください。",
+  "ServiceErr.GuestSessionKeyRequired": "サンドボックス「{0}」との認証済み制御チャネルを確立できませんでした。サンドボックスを再起動して再試行してください。",
+  "ServiceErr.ExecConcurrencyLimit": "サンドボックス「{0}」で同時実行中のコマンド数が上限（{1}）に達しています。完了を待つか、「sandvisor-cli sandbox job kill」で停止してください。",
+  "ServiceErr.ExecJobNotFound": "サンドボックス「{1}」に実行ジョブ「{0}」が見つかりません。",
+  "ServiceErr.CopyDestinationExists": "コピー先「{0}」はすでに存在します。上書きするには --overwrite を指定して再実行してください。",
+  "ServiceErr.CopyLimitExceeded": "「{0}」の転送サイズが上限（{1} MB）を超えています。必要に応じて --max-mb の値を増やしてください。",
+  "ServiceErr.CopyInsufficientHostSpace": "ホストドライブの空き容量が不足しているため、「{0}」をコピーできません（必要: {1}、空き: {2}）。",
+  "ServiceErr.CopyTypeMismatch": "コピー元とコピー先の種類（ファイルとフォルダー）が一致しないため、「{0}」を上書きできません。",
+  "ServiceErr.CopyGuestPathBlocked": "サンドボックスパス「{0}」が無効であるか、保護されたサンドボックスコンポーネント領域を指しています。"
 }

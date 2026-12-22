@@ -42,14 +42,25 @@ internal sealed class CliRuntimeEnvironment
         CliDesktopActivator? desktopActivator = null,
         Action<string>? writeShellUiLanguage = null,
         string? updaterLocalCacheDirectory = null,
-        bool? isSignedBuildOverride = null)
+        bool? isSignedBuildOverride = null,
+        Stream? rawStdin = null,
+        Stream? rawStdout = null,
+        Stream? rawStderr = null,
+        bool? isInputRedirectedOverride = null)
     {
-        bool hasInjectedWriters = stdout is not null || stderr is not null || stdin is not null;
+        bool hasInjectedWriters = stdout is not null || stderr is not null || stdin is not null
+            || rawStdout is not null || rawStderr is not null || rawStdin is not null;
 
         PipeName = string.IsNullOrWhiteSpace(pipeName) ? SandvisorConstants.PipeName : pipeName.Trim();
         Stdout = stdout ?? Console.Out;
         Stderr = stderr ?? Console.Error;
         Stdin = stdin ?? Console.In;
+        RawStdin = rawStdin;
+        RawStdout = rawStdout;
+        RawStderr = rawStderr;
+        HasInjectedTextStdout = stdout is not null;
+        HasInjectedTextStderr = stderr is not null;
+        HasInjectedTextStdin = stdin is not null;
         GetEnvironmentVariable = getEnvironmentVariable ?? Environment.GetEnvironmentVariable;
         UserProfileDirectory = string.IsNullOrWhiteSpace(userProfileDirectory)
             ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
@@ -58,6 +69,8 @@ internal sealed class CliRuntimeEnvironment
             ? Environment.CurrentDirectory
             : Path.GetFullPath(currentDirectory);
         IsInteractiveTerminal = isInteractiveOverride ?? (!hasInjectedWriters && DetectInteractiveTerminal());
+        IsInputRedirected = isInputRedirectedOverride
+            ?? (rawStdin is not null || stdin is not null || DetectInputRedirected());
         IsElevatedAdmin = isElevatedOverride ?? PipeSecurityHelper.IsCurrentProcessElevatedAdmin();
         SessionId = sessionIdOverride ?? DetectCurrentSessionId();
         ElevationRequester = elevationRequester;
@@ -74,6 +87,20 @@ internal sealed class CliRuntimeEnvironment
     public TextWriter Stderr { get; }
 
     public TextReader Stdin { get; }
+
+    public Stream? RawStdin { get; }
+
+    public Stream? RawStdout { get; }
+
+    public Stream? RawStderr { get; }
+
+    public bool HasInjectedTextStdout { get; }
+
+    public bool HasInjectedTextStderr { get; }
+
+    public bool HasInjectedTextStdin { get; }
+
+    public bool IsInputRedirected { get; }
 
     public bool IsInteractiveTerminal { get; }
 
@@ -133,6 +160,18 @@ internal sealed class CliRuntimeEnvironment
         try
         {
             return !Console.IsInputRedirected && !Console.IsOutputRedirected;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    private static bool DetectInputRedirected()
+    {
+        try
+        {
+            return Console.IsInputRedirected;
         }
         catch (IOException)
         {

@@ -22,6 +22,7 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         StringComparer.OrdinalIgnoreCase);
 
     private readonly Func<IpcRequest, CallerIdentityInfo, CancellationToken, Task<IpcResponse>> _requestHandler;
+    private readonly Func<IpcRequest, Stream, CallerIdentityInfo, CancellationToken, Task>? _streamingRequestHandler;
     private readonly SecurityIdentifier? _allowedUserSid;
     private readonly ILogger<NamedPipeIpcServer> _logger;
     private readonly string? _serviceImagePath;
@@ -48,7 +49,13 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                 : orchestrator.HandleRequestAsync,
             pipeName,
             allowedUserSid,
-            logger)
+            logger,
+            serviceImagePath: null,
+            serviceSignerThumbprint: null,
+            useExplicitSignerThumbprint: false,
+            signerResolver: null,
+            allowedClientExecutables: null,
+            streamingRequestHandler: orchestrator.HandleStreamingRequestAsync)
     {
     }
 
@@ -56,7 +63,8 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         Func<IpcRequest, CallerIdentityInfo, CancellationToken, Task<IpcResponse>> requestHandler,
         string pipeName = SandvisorConstants.PipeName,
         SecurityIdentifier? allowedUserSid = null,
-        ILogger<NamedPipeIpcServer>? logger = null)
+        ILogger<NamedPipeIpcServer>? logger = null,
+        Func<IpcRequest, Stream, CallerIdentityInfo, CancellationToken, Task>? streamingRequestHandler = null)
         : this(
             requestHandler,
             pipeName,
@@ -66,7 +74,8 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
             serviceSignerThumbprint: null,
             useExplicitSignerThumbprint: false,
             signerResolver: null,
-            allowedClientExecutables: null)
+            allowedClientExecutables: null,
+            streamingRequestHandler: streamingRequestHandler)
     {
     }
 
@@ -79,12 +88,14 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         string? serviceSignerThumbprint,
         bool useExplicitSignerThumbprint = true,
         Func<string, string?>? signerResolver = null,
-        IReadOnlySet<string>? allowedClientExecutables = null)
+        IReadOnlySet<string>? allowedClientExecutables = null,
+        Func<IpcRequest, Stream, CallerIdentityInfo, CancellationToken, Task>? streamingRequestHandler = null)
     {
         ArgumentNullException.ThrowIfNull(requestHandler);
         ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
 
         _requestHandler = requestHandler;
+        _streamingRequestHandler = streamingRequestHandler;
         PipeName = pipeName.Trim();
         _allowedUserSid = allowedUserSid;
         _logger = logger ?? NullLogger<NamedPipeIpcServer>.Instance;
@@ -341,6 +352,26 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                     long dispatchStart = Stopwatch.GetTimestamp();
                     string commandName = string.IsNullOrWhiteSpace(request.Command) ? "(empty)" : request.Command.Trim();
                     string requestId = string.IsNullOrWhiteSpace(request.RequestId) ? "(none)" : request.RequestId.Trim();
+
+                    if (_streamingRequestHandler is not null
+                        && string.Equals(commandName, IpcCommandNames.ExecCommand, StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            await _streamingRequestHandler(request, pipe, caller, cancellationToken).ConfigureAwait(false);
+                            double streamElapsedMs = Stopwatch.GetElapsedTime(dispatchStart).TotalMilliseconds;
+                            LogCommandCompleted(_logger, commandName, requestId, caller.ProcessId, streamElapsedMs);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                        }
+                        catch (Exception ex) when (ex is not OutOfMemoryException)
+                        {
+                            LogDispatchError(_logger, commandName, caller.ProcessId, ex);
+                        }
+
+                        break;
+                    }
 
                     IpcResponse response;
                     try

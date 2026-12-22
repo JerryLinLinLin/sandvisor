@@ -102,6 +102,9 @@ public static class IpcCommandNames
     public const string RemediateHostPrerequisites = "RemediateHostPrerequisites";
     public const string GetHostRemediationProgress = "GetHostRemediationProgress";
     public const string RequestSystemRestart = "RequestSystemRestart";
+    public const string ExecCommand = "ExecCommand";
+    public const string ExecJobControl = "ExecJobControl";
+    public const string CopySandboxFiles = "CopySandboxFiles";
 }
 
 public static class IpcErrorCodes
@@ -119,6 +122,7 @@ public static class IpcErrorCodes
     public const string PreconditionFailed = "PreconditionFailed";
     public const string InvalidArgument = "InvalidArgument";
     public const string Conflict = "Conflict";
+    public const string Timeout = "Timeout";
 }
 
 public static class GuestControlCommands
@@ -147,6 +151,51 @@ public static class GuestControlCommands
     public const string BootstrapSessionKey = "BootstrapSessionKey";
     public const string ConfigureClipboardPolicy = "ConfigureClipboardPolicy";
     public const string ShutdownGuest = "ShutdownGuest";
+    public const string ExecCommandStream = "ExecCommandStream";
+    public const string ExecJobControl = "ExecJobControl";
+    public const string InspectPath = "InspectPath";
+}
+
+public static class ExecStreamFrameTypes
+{
+    public const string Started = "Started";
+    public const string Stdout = "Stdout";
+    public const string Stderr = "Stderr";
+    public const string Stdin = "Stdin";
+    public const string StdinEof = "StdinEof";
+    public const string Cancel = "Cancel";
+    public const string Exited = "Exited";
+    public const string Error = "Error";
+}
+
+public static class ExecJobActions
+{
+    public const string List = "list";
+    public const string Status = "status";
+    public const string Wait = "wait";
+    public const string Kill = "kill";
+}
+
+public static class ExecShellModes
+{
+    public const string Cmd = "cmd";
+    public const string PowerShell = "powershell";
+    public const string Pwsh = "pwsh";
+}
+
+public static class ExecJobStatuses
+{
+    public const string Running = "running";
+    public const string Completed = "completed";
+    public const string TimedOut = "timed-out";
+    public const string Canceled = "canceled";
+    public const string Failed = "failed";
+}
+
+public static class CopyDirections
+{
+    public const string ToSandbox = "to-sandbox";
+    public const string FromSandbox = "from-sandbox";
 }
 
 // ---------- Host <-> Service Named Pipe IPC Protocol ----------
@@ -177,7 +226,134 @@ public sealed record IpcRequest(
     StageUpdatePackageRequest? StageUpdatePackage = null,
     string? OperationId = null,
     string? ShareId = null,
-    HostRemediationActions? RemediationActions = null);
+    HostRemediationActions? RemediationActions = null,
+    ExecCommandRequest? ExecCommand = null,
+    ExecJobControlRequest? ExecJobControl = null,
+    CopySandboxFilesRequest? CopySandboxFiles = null);
+
+public sealed record ExecCommandRequest(
+    string SandboxId,
+    IReadOnlyList<string> CommandArgs,
+    string? Shell = null,
+    string? WorkingDirectory = null,
+    IReadOnlyList<string>? EnvironmentVariables = null,
+    bool Elevated = false,
+    bool StdinEnabled = false,
+    int? TimeoutSeconds = null,
+    int MaxOutputKb = 1024,
+    bool Detach = false);
+
+public sealed record ExecJobControlRequest(
+    string SandboxId,
+    string Action,
+    string? ExecutionId = null,
+    int? TimeoutSeconds = null);
+
+public sealed record ExecJobInfo(
+    string ExecutionId,
+    int GuestPid,
+    string Status,
+    string CommandDisplay,
+    string WorkingDirectory,
+    string UserContext,
+    DateTimeOffset StartedAtUtc,
+    DateTimeOffset? CompletedAtUtc = null,
+    long DurationMs = 0,
+    int? ExitCode = null,
+    bool TimedOut = false,
+    bool Canceled = false,
+    string? StdoutBase64 = null,
+    string? StderrBase64 = null,
+    long StdoutBytes = 0,
+    long StderrBytes = 0,
+    bool StdoutTruncated = false,
+    bool StderrTruncated = false,
+    IReadOnlyList<string>? Warnings = null);
+
+public sealed record ExecJobControlResponse(
+    string SandboxId,
+    string SandboxName,
+    string Action,
+    IReadOnlyList<ExecJobInfo>? Jobs = null,
+    ExecJobInfo? Job = null,
+    bool? Killed = null,
+    bool TimedOut = false);
+
+public sealed record CopySandboxFilesRequest(
+    string SandboxId,
+    string Direction,
+    string SourcePath,
+    string DestinationPath,
+    bool Overwrite = false,
+    int MaxTotalMb = 256);
+
+public sealed record CopySandboxFilesResponse(
+    string SandboxId,
+    string SandboxName,
+    string Direction,
+    string SourcePath,
+    string DestinationPath,
+    bool IsDirectory,
+    int FilesCopied,
+    int DirectoriesCreated,
+    long BytesTransferred,
+    int SkippedReparsePoints = 0,
+    string? Sha256 = null,
+    long DurationMs = 0,
+    IReadOnlyList<string>? Warnings = null);
+
+public sealed record ExecStreamFrame(
+    string Type,
+    string? ExecutionId = null,
+    int? GuestPid = null,
+    string? WorkingDirectory = null,
+    string? UserContext = null,
+    string? DataBase64 = null,
+    int? ExitCode = null,
+    bool TimedOut = false,
+    bool Canceled = false,
+    string? Status = null,
+    DateTimeOffset? StartedAtUtc = null,
+    DateTimeOffset? CompletedAtUtc = null,
+    long? DurationMs = null,
+    long? StdoutBytes = null,
+    long? StderrBytes = null,
+    bool StdoutTruncated = false,
+    bool StderrTruncated = false,
+    string? ErrorCode = null,
+    string? ErrorMessage = null,
+    IReadOnlyList<string>? Warnings = null);
+
+public sealed record GuestExecStartRequest(
+    string ExecutionId,
+    IReadOnlyList<string> CommandArgs,
+    string? Shell = null,
+    string? WorkingDirectory = null,
+    IReadOnlyList<string>? EnvironmentVariables = null,
+    bool Elevated = false,
+    bool StdinEnabled = false,
+    int? TimeoutSeconds = null,
+    int MaxOutputKb = 1024,
+    bool Detach = false,
+    string? GuestUsername = null,
+    string? GuestPassword = null,
+    IReadOnlyList<string>? ExcludedGuestPrefixes = null);
+
+public sealed record GuestPathInspectEntry(
+    string RelativePath,
+    bool IsDirectory,
+    long SizeBytes,
+    long LastWriteTimeUtcTicks = 0);
+
+public sealed record GuestPathInspectResult(
+    bool Exists,
+    bool IsDirectory,
+    bool IsReparsePoint,
+    string ResolvedPath,
+    long FileSizeBytes = 0,
+    int SkippedReparsePoints = 0,
+    bool Truncated = false,
+    IReadOnlyList<GuestPathInspectEntry>? Entries = null);
 
 public sealed record LaunchSandboxRequest(
     string? TargetPath,
@@ -256,7 +432,9 @@ public sealed record IpcResponse(
     bool IsHostRemediationInProgress = false,
     HostPrerequisiteReport? HostPrerequisites = null,
     HostRemediationProgress? HostRemediationProgress = null,
-    string? ServiceVersion = null);
+    string? ServiceVersion = null,
+    ExecJobControlResponse? ExecJobControl = null,
+    CopySandboxFilesResponse? CopySandboxFiles = null);
 
 public sealed record BuildProgressInfo(
     string OperationId,
@@ -313,7 +491,15 @@ public sealed record GuestControlRequest(
     bool SkipFlush = false,
     bool SkipAclUpdate = false,
     IReadOnlyList<string>? RelativeDirectories = null,
-    long? AfterProcessRevision = null);
+    long? AfterProcessRevision = null,
+    bool RejectReparsePoints = false,
+    bool FailIfExists = false,
+    IReadOnlyList<string>? ExcludedGuestPrefixes = null,
+    GuestExecStartRequest? ExecStart = null,
+    ExecJobControlRequest? ExecJobControl = null,
+    bool EnumerateChildren = false,
+    int MaxInspectDepth = 64,
+    int MaxInspectEntries = 10000);
 
 public sealed record GuestControlResponse(
     string RequestId,
@@ -340,7 +526,12 @@ public sealed record GuestControlResponse(
     bool? SupportsAuthenticatedVirtualPlan9 = null,
     bool? SupportsStreamingDirectoryCopy = null,
     long? FreeBytes = null,
-    string? GuestUserProfilePath = null);
+    string? GuestUserProfilePath = null,
+    bool? SupportsExecStream = null,
+    int? ActiveExecCount = null,
+    ExecJobControlResponse? ExecJobResult = null,
+    GuestPathInspectResult? PathInspect = null,
+    string? ErrorCode = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
@@ -390,4 +581,16 @@ public sealed record GuestControlResponse(
 [JsonSerializable(typeof(HostPrerequisiteReport))]
 [JsonSerializable(typeof(HostRemediationProgress))]
 [JsonSerializable(typeof(HostRebootPendingMarker))]
+[JsonSerializable(typeof(ExecCommandRequest))]
+[JsonSerializable(typeof(ExecJobControlRequest))]
+[JsonSerializable(typeof(ExecJobInfo))]
+[JsonSerializable(typeof(IReadOnlyList<ExecJobInfo>))]
+[JsonSerializable(typeof(ExecJobControlResponse))]
+[JsonSerializable(typeof(CopySandboxFilesRequest))]
+[JsonSerializable(typeof(CopySandboxFilesResponse))]
+[JsonSerializable(typeof(ExecStreamFrame))]
+[JsonSerializable(typeof(GuestExecStartRequest))]
+[JsonSerializable(typeof(GuestPathInspectEntry))]
+[JsonSerializable(typeof(IReadOnlyList<GuestPathInspectEntry>))]
+[JsonSerializable(typeof(GuestPathInspectResult))]
 public sealed partial class SandvisorIpcJsonContext : JsonSerializerContext;

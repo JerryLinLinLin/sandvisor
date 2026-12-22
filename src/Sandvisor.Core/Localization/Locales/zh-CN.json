@@ -356,5 +356,15 @@
   "RemediationErr.DismFailed": "未能启用 Windows 虚拟机平台（DISM 退出码 {0}）。",
   "RemediationErr.DismTimedOut": "启用 Windows 虚拟机平台超时，请检查 Windows 更新状态或重启电脑后重试。",
   "RemediationErr.BcdeditFailed": "未能配置 Windows 虚拟化引擎自启动（bcdedit 退出码 {0}）。",
-  "RemediationErr.ServiceConfigFailed": "未能修改 Windows 服务“{0}”的启动方式（{1}）。"
+  "RemediationErr.ServiceConfigFailed": "未能修改 Windows 服务“{0}”的启动方式（{1}）。",
+  "ServiceErr.PathBlockedHostWrite": "路径“{0}”属于受保护的系统、程序、用户根目录或 Sandvisor 数据目录，禁止写入。",
+  "ServiceErr.GuestExecUnsupported": "沙盒“{0}”中的沙盒组件版本较旧，不支持无头命令执行。请重启该沙盒以自动更新组件。",
+  "ServiceErr.GuestSessionKeyRequired": "无法与沙盒“{0}”建立受认证的控制通道，请重启沙盒后重试。",
+  "ServiceErr.ExecConcurrencyLimit": "沙盒“{0}”同时运行的命令数量已达上限（{1}）。请等待现有命令结束，或使用“sandvisor-cli sandbox job kill”终止任务。",
+  "ServiceErr.ExecJobNotFound": "在沙盒“{1}”中未找到执行任务“{0}”。",
+  "ServiceErr.CopyDestinationExists": "目标路径“{0}”已存在。如需覆盖，请添加 --overwrite 参数重试。",
+  "ServiceErr.CopyLimitExceeded": "传输“{0}”的大小超过了允许的上限（{1} MB）。如确需传输，请调高 --max-mb 参数。",
+  "ServiceErr.CopyInsufficientHostSpace": "本机磁盘空间不足，无法复制“{0}”（需要 {1}，可用 {2}）。",
+  "ServiceErr.CopyTypeMismatch": "无法覆盖“{0}”，源路径与目标路径的类型不匹配（文件与文件夹冲突）。",
+  "ServiceErr.CopyGuestPathBlocked": "沙盒路径“{0}”无效，或指向受保护的沙盒系统组件目录。"
 }
