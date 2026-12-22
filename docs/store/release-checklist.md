@@ -44,7 +44,7 @@ Microsoft Partner Center requires a direct `200 OK` HTTPS URL without HTTP `301`
 
 1. **Automated Stable Release Mirror (`.github/workflows/release.yml` → `.github/workflows/sync-r2-release.yml`)**:
    - Every published stable release (`vX.Y.Z`, excluding pre-releases) automatically runs `publish-r2-mirror` inside the protected `release-cdn` GitHub Environment (`main` branch and `v*` tags only).
-   - The workflow downloads the signed `Sandvisor-Setup-<version>-win-x64.exe` and `SHA256SUMS.txt`, verifies SHA-256 integrity, enforces object immutability (`head-object` + atomic `--if-none-match "*"` refuses to overwrite an existing tag with different bytes), uploads both files to Cloudflare R2 with `Cache-Control: public, max-age=31536000, immutable, no-transform`, and verifies a direct HTTP `200 OK` response with zero redirects on:
+   - The workflow downloads the signed `Sandvisor-Setup-<version>-win-x64.exe` and `SHA256SUMS.txt` locally to verify SHA-256 integrity, enforces object immutability (`head-object` + atomic `--if-none-match "*"` refuses to overwrite an existing tag with different bytes), uploads only `v<version>/Sandvisor-Setup-<version>-win-x64.exe` to Cloudflare R2 with `Cache-Control: public, max-age=31536000, immutable, no-transform` (leaving `SHA256SUMS.txt` on GitHub Releases), and verifies a direct HTTP `200 OK` response with zero redirects on:
      `https://dl.sandvisor.app/v<version>/Sandvisor-Setup-<version>-win-x64.exe`
 2. **Manual Backfill (`workflow_dispatch`)**:
    - To mirror an already-published stable GitHub Release (such as `v1.5.0`) without re-running code signing, run `.github/workflows/sync-r2-release.yml` manually on `main` with `tag: v<version>`.
