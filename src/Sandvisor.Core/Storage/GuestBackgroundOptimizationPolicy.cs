@@ -15,7 +15,7 @@ public readonly record struct GuestRegistryDwordPolicy(
 /// </summary>
 public static class GuestBackgroundOptimizationPolicy
 {
-    public const int CurrentBaselineRevision = 1;
+    public const int CurrentBaselineRevision = 2;
     public const string BaselineRevisionValueName = "BaselineRevision";
     public const string EdgeUpdateFirewallRuleNamePrefix = "Block Browser Auto-Update";
 
@@ -41,6 +41,7 @@ public static class GuestBackgroundOptimizationPolicy
     private const string AppCompatPoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Windows\AppCompat";
     private const string WerPoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting";
     private const string PcHealthErrorReportingPoliciesSubKey = @"SOFTWARE\Policies\Microsoft\PCHealth\ErrorReporting";
+    private const string OobePoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Windows\OOBE";
     private const string CloudContentPoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Windows\CloudContent";
     private const string DshPoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Dsh";
     private const string EdgePoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Edge";
@@ -48,6 +49,8 @@ public static class GuestBackgroundOptimizationPolicy
 
     private const string UserCloudContentPoliciesSubKey = @"Software\Policies\Microsoft\Windows\CloudContent";
     private const string UserContentDeliveryManagerSubKey = @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager";
+    private const string UserPersonalDataExportSubKey =
+        @"Software\Microsoft\Windows\CurrentVersion\CloudExperienceHost\Intent\PersonalDataExport";
     private const string UserProfileEngagementSubKey = @"Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement";
 
     private static readonly GuestRegistryDwordPolicy[] s_machinePolicyDwords =
@@ -57,6 +60,7 @@ public static class GuestBackgroundOptimizationPolicy
         new(SystemPoliciesSubKey, "EnableFirstLogonAnimation", 0),
         new(SystemPoliciesSubKey, "DisableAutomaticRestartSignOn", 1),
         new(TerminalServicesPoliciesSubKey, "fEnableTimeZoneRedirection", 0),
+        new(OobePoliciesSubKey, "DisablePrivacyExperience", 1),
 
         // Windows Update, Delivery Optimization (Simple mode = 99), Store auto-updates & OneDrive
         new(WindowsUpdateAuPoliciesSubKey, "NoAutoUpdate", 1),
@@ -80,6 +84,7 @@ public static class GuestBackgroundOptimizationPolicy
         new(CloudContentPoliciesSubKey, "DisableWindowsConsumerFeatures", 1),
         new(CloudContentPoliciesSubKey, "DisableSoftLanding", 1),
         new(CloudContentPoliciesSubKey, "DisableCloudOptimizedContent", 1),
+        new(CloudContentPoliciesSubKey, "DisableGetStarted", 1),
         new(DshPoliciesSubKey, "AllowNewsAndInterests", 0),
 
         // Microsoft Edge browser policies (honored on Workgroup Windows 11 Pro/Enterprise)
@@ -129,7 +134,9 @@ public static class GuestBackgroundOptimizationPolicy
         new(UserContentDeliveryManagerSubKey, "SubscribedContent-353694Enabled", 0),
         new(UserContentDeliveryManagerSubKey, "SubscribedContent-353696Enabled", 0),
 
-        // Suppress post-logon SCOOBE engagement prompts
+        // Suppress China PIPL personal-data-export OOBE prompt (ms-cxh://NTHPDE checks PDEShown < 2
+        // and resets values > 2 back to 0) and post-logon SCOOBE engagement prompts.
+        new(UserPersonalDataExportSubKey, "PDEShown", 2),
         new(UserProfileEngagementSubKey, "ScoobeSystemSettingEnabled", 0),
     ];
 

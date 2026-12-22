@@ -98,12 +98,16 @@ public sealed partial class BaseImageBuilder
         "专业",
         "企业",
         "教育",
+        "工作站",
+        "專業",
+        "企業",
     ];
 
     private static readonly string[] s_excludedNameTokens =
     [
         "Home",
         "家庭",
+        "家用",
         "Core",
     ];
 
@@ -263,13 +267,23 @@ public sealed partial class BaseImageBuilder
             string vhdxPhysicalPath = VirtDisk.GetPhysicalPath(vhdxHandle, fullOutputVhdxPath);
             int diskNumber = ParsePhysicalDriveNumber(vhdxPhysicalPath);
 
-            mountPointsAssigned = true;
-            int efiPartitionNumber = await PartitionVhdxWithDiskpartAsync(
+            await PartitionVhdxWithDiskpartAsync(
                 diskNumber,
-                efiMountDir,
-                windowsMountDir,
                 partitionScriptPath,
                 cancellationToken).ConfigureAwait(false);
+
+            (DiskVolumeInfo efiVolume, DiskVolumeInfo windowsVolume) = await DiskVolumeDiscovery
+                .WaitForBaseImageVolumesAsync(
+                    diskNumber,
+                    VolumeMountPollMaxAttempts,
+                    VolumeMountPollDelayMs,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            mountPointsAssigned = true;
+            DiskVolumeDiscovery.MountVolumeToDirectory(efiMountDir, efiVolume.VolumeGuidPath);
+            DiskVolumeDiscovery.MountVolumeToDirectory(windowsMountDir, windowsVolume.VolumeGuidPath);
+            int efiPartitionNumber = efiVolume.PartitionNumber;
 
             await WaitForVolumesReadyAsync(efiMountDir, windowsMountDir, cancellationToken).ConfigureAwait(false);
 
@@ -522,19 +536,19 @@ public sealed partial class BaseImageBuilder
             return false;
         }
 
-        for (int i = 0; i < s_supportedNameTokens.Length; i++)
-        {
-            if (editionName.Contains(s_supportedNameTokens[i], StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
         for (int i = 0; i < s_excludedNameTokens.Length; i++)
         {
             if (editionName.Contains(s_excludedNameTokens[i], StringComparison.OrdinalIgnoreCase))
             {
                 return false;
+            }
+        }
+
+        for (int i = 0; i < s_supportedNameTokens.Length; i++)
+        {
+            if (editionName.Contains(s_supportedNameTokens[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
             }
         }
 
@@ -707,30 +721,6 @@ public sealed partial class BaseImageBuilder
 
         return SandvisorConstants.GuestVpnAdapterName;
     }
-
-    [GeneratedRegex(@"^Index\s*:\s*(\d+)\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex WimIndexRegex();
-
-    [GeneratedRegex(@"^Name\s*:\s*(.+?)\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex WimNameRegex();
-
-    [GeneratedRegex(@"^Size\s*:\s*([\d,.\s]+)\s*bytes\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex WimSizeRegex();
-
-    [GeneratedRegex(@"^Edition\s*:\s*(.+?)\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex WimEditionRegex();
-
-    [GeneratedRegex(@"^Architecture\s*:\s*(.+?)\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex WimArchitectureRegex();
-
-    [GeneratedRegex(@"^Languages\s*:\s*(.*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex WimLanguagesRegex();
-
-    [GeneratedRegex(@"^([a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})+)(?:\s*\((Default)\))?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex WimLanguageTagRegex();
-
-    [GeneratedRegex(@"^\s*(?:\*\s+)?\S+\s+(\d+)\s+.+?\s+(\d+)\s*([A-Za-z\p{L}]+)\s+\d+\s*[A-Za-z\p{L}]+\s*$", RegexOptions.CultureInvariant)]
-    private static partial Regex DiskpartPartitionRowRegex();
 
     [GeneratedRegex(@"PhysicalDrive(\d+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PhysicalDriveRegex();
@@ -905,231 +895,51 @@ public sealed partial class BaseImageBuilder
         int imageIndex,
         CancellationToken cancellationToken)
     {
-        string indexDetailsOutput = await RunSystemToolAsync(
-            "dism.exe",
-            [
-                "/English",
-                "/Get-WimInfo",
-                $"/WimFile:{installImagePath}",
-                $"/Index:{imageIndex.ToString(CultureInfo.InvariantCulture)}",
-            ],
+        IReadOnlyList<WimImageMetadata> images = await InspectInstallImageAsync(
+            installImagePath,
             cancellationToken).ConfigureAwait(false);
 
-        List<(int Index, string Name, long SizeBytes)> summaryEntries = ParseWimSummary(indexDetailsOutput);
-        if (summaryEntries.Count == 0)
+        for (int i = 0; i < images.Count; i++)
         {
-            throw new ArgumentOutOfRangeException(
-                nameof(imageIndex),
-                imageIndex,
-                $"Image index {imageIndex} was not found in '{installImagePath}'.");
+            if (images[i].Edition.ImageIndex == imageIndex)
+            {
+                return images[i];
+            }
         }
 
-        (int index, string name, long sizeBytes) = summaryEntries[0];
-        (string? editionId, string architecture, string language) = ParseWimIndexDetails(indexDetailsOutput);
-        bool isSupportedForRail = IsEditionSupportedForRail(editionId, name);
-
-        return new WimImageMetadata(
-            new IsoEditionInfo(index, name, sizeBytes, isSupportedForRail),
-            editionId,
-            architecture,
-            language);
+        throw new ArgumentOutOfRangeException(
+            nameof(imageIndex),
+            imageIndex,
+            $"Image index {imageIndex} was not found in '{installImagePath}'.");
     }
 
     private static async Task<IReadOnlyList<WimImageMetadata>> InspectInstallImageAsync(
         string installImagePath,
         CancellationToken cancellationToken)
     {
-        string summaryOutput = await RunSystemToolAsync(
-            "dism.exe",
-            ["/English", "/Get-WimInfo", $"/WimFile:{installImagePath}"],
+        IReadOnlyList<DismInspectedImage> nativeImages = await Task.Run(
+            () => DismImageInspector.InspectImages(installImagePath, DefaultGuestLanguage),
             cancellationToken).ConfigureAwait(false);
 
-        List<(int Index, string Name, long SizeBytes)> summaryEntries = ParseWimSummary(summaryOutput);
-        if (summaryEntries.Count == 0)
+        if (nativeImages.Count == 0)
         {
             throw new InvalidDataException(
                 $"No Windows images were detected in '{installImagePath}'.");
         }
 
-        List<WimImageMetadata> results = new(summaryEntries.Count);
-        for (int i = 0; i < summaryEntries.Count; i++)
+        var results = new List<WimImageMetadata>(nativeImages.Count);
+        for (int i = 0; i < nativeImages.Count; i++)
         {
-            (int index, string name, long sizeBytes) = summaryEntries[i];
-            string indexDetailsOutput = await RunSystemToolAsync(
-                "dism.exe",
-                [
-                    "/English",
-                    "/Get-WimInfo",
-                    $"/WimFile:{installImagePath}",
-                    $"/Index:{index.ToString(CultureInfo.InvariantCulture)}",
-                ],
-                cancellationToken).ConfigureAwait(false);
-
-            (string? editionId, string architecture, string language) = ParseWimIndexDetails(indexDetailsOutput);
-            bool isSupportedForRail = IsEditionSupportedForRail(editionId, name);
-
+            DismInspectedImage image = nativeImages[i];
+            bool isSupportedForRail = IsEditionSupportedForRail(image.EditionId, image.ImageName);
             results.Add(new WimImageMetadata(
-                new IsoEditionInfo(index, name, sizeBytes, isSupportedForRail),
-                editionId,
-                architecture,
-                language));
+                new IsoEditionInfo(image.ImageIndex, image.ImageName, image.ImageSizeBytes, isSupportedForRail),
+                image.EditionId,
+                image.Architecture,
+                image.Language));
         }
 
         return results;
-    }
-
-    private static List<(int Index, string Name, long SizeBytes)> ParseWimSummary(string dismOutput)
-    {
-        List<(int Index, string Name, long SizeBytes)> entries = [];
-
-        int? currentIndex = null;
-        string? currentName = null;
-        long currentSize = 0;
-
-        void FlushCurrent()
-        {
-            if (currentIndex.HasValue && !string.IsNullOrWhiteSpace(currentName))
-            {
-                entries.Add((currentIndex.Value, currentName, currentSize));
-            }
-        }
-
-        using var reader = new StringReader(dismOutput);
-        while (reader.ReadLine() is string rawLine)
-        {
-            string line = rawLine.Trim();
-            if (line.Length == 0)
-            {
-                continue;
-            }
-
-            Match indexMatch = WimIndexRegex().Match(line);
-            if (indexMatch.Success
-                && int.TryParse(indexMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedIndex))
-            {
-                FlushCurrent();
-                currentIndex = parsedIndex;
-                currentName = null;
-                currentSize = 0;
-                continue;
-            }
-
-            Match nameMatch = WimNameRegex().Match(line);
-            if (nameMatch.Success)
-            {
-                currentName = nameMatch.Groups[1].Value.Trim();
-                continue;
-            }
-
-            Match sizeMatch = WimSizeRegex().Match(line);
-            if (sizeMatch.Success)
-            {
-                string digitsOnly = ExtractAsciiDigits(sizeMatch.Groups[1].Value);
-                if (long.TryParse(digitsOnly, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedSize))
-                {
-                    currentSize = parsedSize;
-                }
-            }
-        }
-
-        FlushCurrent();
-        return entries;
-    }
-
-    private static (string? EditionId, string Architecture, string Language) ParseWimIndexDetails(string dismOutput)
-    {
-        string? editionId = null;
-        string architecture = "amd64";
-        string? defaultLanguage = null;
-        string? firstLanguage = null;
-        bool inLanguagesSection = false;
-
-        void ConsiderLanguageLine(string candidate)
-        {
-            string trimmed = candidate.Trim();
-            if (trimmed.Length == 0)
-            {
-                return;
-            }
-
-            Match langMatch = WimLanguageTagRegex().Match(trimmed);
-            if (!langMatch.Success)
-            {
-                return;
-            }
-
-            string tag = langMatch.Groups[1].Value;
-            if (langMatch.Groups[2].Success)
-            {
-                defaultLanguage ??= tag;
-            }
-            else
-            {
-                firstLanguage ??= tag;
-            }
-        }
-
-        using var reader = new StringReader(dismOutput);
-        while (reader.ReadLine() is string rawLine)
-        {
-            string line = rawLine.Trim();
-            if (line.Length == 0)
-            {
-                inLanguagesSection = false;
-                continue;
-            }
-
-            if (inLanguagesSection)
-            {
-                if (!line.Contains(':', StringComparison.Ordinal))
-                {
-                    ConsiderLanguageLine(line);
-                    continue;
-                }
-
-                inLanguagesSection = false;
-            }
-
-            Match editionMatch = WimEditionRegex().Match(line);
-            if (editionMatch.Success)
-            {
-                editionId = editionMatch.Groups[1].Value.Trim();
-                continue;
-            }
-
-            Match archMatch = WimArchitectureRegex().Match(line);
-            if (archMatch.Success)
-            {
-                string rawArch = archMatch.Groups[1].Value.Trim();
-                architecture = rawArch.Equals("arm64", StringComparison.OrdinalIgnoreCase) ? "arm64" : "amd64";
-                continue;
-            }
-
-            Match languagesMatch = WimLanguagesRegex().Match(line);
-            if (languagesMatch.Success)
-            {
-                inLanguagesSection = true;
-                ConsiderLanguageLine(languagesMatch.Groups[1].Value);
-            }
-        }
-
-        string resolvedLanguage = defaultLanguage ?? firstLanguage ?? DefaultGuestLanguage;
-        return (editionId, architecture, resolvedLanguage);
-    }
-
-    private static string ExtractAsciiDigits(string text)
-    {
-        var builder = new StringBuilder(text.Length);
-        for (int i = 0; i < text.Length; i++)
-        {
-            char c = text[i];
-            if (c is >= '0' and <= '9')
-            {
-                builder.Append(c);
-            }
-        }
-
-        return builder.ToString();
     }
 
     private static int ParsePhysicalDriveNumber(string physicalPath)
@@ -1145,21 +955,17 @@ public sealed partial class BaseImageBuilder
         return diskNumber;
     }
 
-    private static async Task<int> PartitionVhdxWithDiskpartAsync(
+    private static async Task PartitionVhdxWithDiskpartAsync(
         int diskNumber,
-        string efiMountDir,
-        string windowsMountDir,
         string scriptPath,
         CancellationToken cancellationToken)
     {
         string diskIndex = diskNumber.ToString(CultureInfo.InvariantCulture);
-        string normalizedEfiMount = Path.TrimEndingDirectorySeparator(efiMountDir);
-        string normalizedWindowsMount = Path.TrimEndingDirectorySeparator(windowsMountDir);
 
         // Windows 11 diskpart `convert gpt` automatically creates Partition 1 as a 16 MB MSR
-        // and refuses `assign mount=` on an `efi` partition type. Create the 260 MB FAT32 System
-        // partition as `primary` so it mounts cleanly to an NTFS directory with zero drive letters,
-        // then convert it to the official ESP GUID after staging boot files and removing mount points.
+        // and refuses mounting an `efi` partition type. Create the 260 MB FAT32 System partition
+        // as `primary`, keep the diskpart script 100% pure ASCII (no mount paths), then bind
+        // volumes via UTF-16 SetVolumeMountPointW and convert the ESP GUID after staging boot files.
         string scriptContent = string.Join(
             "\r\n",
             $"select disk {diskIndex}",
@@ -1169,77 +975,18 @@ public sealed partial class BaseImageBuilder
             "convert gpt",
             "create partition primary size=260",
             "format quick fs=fat32 label=\"System\"",
-            $"assign mount=\"{normalizedEfiMount}\"",
+            "remove all noerr",
             "create partition primary",
             "format quick fs=ntfs label=\"Windows\"",
-            $"assign mount=\"{normalizedWindowsMount}\"",
-            "list partition",
+            "remove all noerr",
             "exit",
             string.Empty);
 
-        await File.WriteAllTextAsync(scriptPath, scriptContent, s_utf8NoBom, cancellationToken)
+        await File.WriteAllTextAsync(scriptPath, scriptContent, Encoding.ASCII, cancellationToken)
             .ConfigureAwait(false);
 
-        string output = await RunSystemToolAsync("diskpart.exe", ["/s", scriptPath], cancellationToken)
+        _ = await RunSystemToolAsync("diskpart.exe", ["/s", scriptPath], cancellationToken)
             .ConfigureAwait(false);
-
-        return ParseEfiPartitionNumber(output);
-    }
-
-    internal static int ParseEfiPartitionNumber(string diskpartOutput)
-    {
-        List<(int PartitionNumber, int SizeValue, string SizeUnit)> rows = [];
-        bool pastTableSeparator = false;
-
-        using var reader = new StringReader(diskpartOutput);
-        while (reader.ReadLine() is string rawLine)
-        {
-            string trimmed = rawLine.Trim();
-            if (trimmed.Length == 0)
-            {
-                continue;
-            }
-
-            if (trimmed.StartsWith("---", StringComparison.Ordinal))
-            {
-                pastTableSeparator = true;
-                rows.Clear();
-                continue;
-            }
-
-            if (!pastTableSeparator)
-            {
-                continue;
-            }
-
-            Match rowMatch = DiskpartPartitionRowRegex().Match(rawLine);
-            if (rowMatch.Success
-                && int.TryParse(rowMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int partNum)
-                && int.TryParse(rowMatch.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int sizeVal))
-            {
-                rows.Add((partNum, sizeVal, rowMatch.Groups[3].Value));
-            }
-        }
-
-        for (int i = 0; i < rows.Count; i++)
-        {
-            (int partNum, int sizeVal, string sizeUnit) = rows[i];
-            if (sizeVal is >= 250 and <= 270
-                && sizeUnit.Length > 0
-                && sizeUnit[0] is 'M' or 'm' or 'М' or 'м')
-            {
-                return partNum;
-            }
-        }
-
-        if (rows.Count >= 2)
-        {
-            // The Windows NTFS partition is always created immediately after the 260 MB FAT32 partition.
-            return rows[^2].PartitionNumber;
-        }
-
-        throw new InvalidOperationException(
-            $"Unable to determine the 260 MB System partition index from diskpart output: {TrimDiagnosticOutput(diskpartOutput, string.Empty)}");
     }
 
     private static async Task FinalizeEfiSystemPartitionAsync(

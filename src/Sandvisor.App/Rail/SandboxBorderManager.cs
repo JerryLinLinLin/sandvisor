@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Sandvisor.Core.Diagnostics;
+using Sandvisor.Core.Localization;
 
 namespace Sandvisor.App.Rail;
 
@@ -61,19 +62,31 @@ public sealed partial class SandboxBorderManager : IDisposable
     private const int BaseBorderWidth = 3;
     private const int BaseBadgeHeight = 20;
     private const uint TransparentKeyColorRef = 0x00FF00FF; // Magenta chroma key
+    private const uint DtBadgeFlags = 0x00000825u; // DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX
+    private const uint LoadLibraryAsDatafile = 0x00000002u;
+    private const uint LoadLibraryAsImageResource = 0x00000020u;
+    private const uint LoadLibrarySearchSystem32 = 0x00000800u;
+    private const uint MstscaxRemoteWindowTitleResourceId = 13550u;
+
+    internal readonly record struct RemoteTitlePattern(
+        string Prefix,
+        string Suffix,
+        string UntitledMarker);
+
+    private static readonly RemoteTitlePattern s_englishRemoteTitlePattern = new(
+        Prefix: string.Empty,
+        Suffix: " (Remote)",
+        UntitledMarker: "(Remote)");
+
+    private static readonly RemoteTitlePattern[] s_remoteTitlePatterns = LoadRemoteTitlePatterns();
 
     private static readonly string[] s_ignoredWindowTitles =
     [
         "Rdptray",
-        "Rdptray (Remote)",
         "Program Manager",
-        "Program Manager (Remote)",
         "RAIL_TRAYICON",
-        "RAIL_TRAYICON (Remote)",
         "Default IME",
-        "Default IME (Remote)",
         "MSCTFIME UI",
-        "MSCTFIME UI (Remote)",
     ];
 
     private static readonly string[] s_ignoredLogonHelperPaths =
@@ -312,6 +325,7 @@ public sealed partial class SandboxBorderManager : IDisposable
             virtualTop,
             virtualRight,
             virtualBottom,
+            s_remoteTitlePatterns,
             out rejectionReason);
     }
 
@@ -338,6 +352,35 @@ public sealed partial class SandboxBorderManager : IDisposable
             virtualTop,
             virtualRight,
             virtualBottom,
+            s_remoteTitlePatterns,
+            out _);
+    }
+
+    internal static bool EvaluateTrackableAppWindow(
+        string? title,
+        uint exStyle,
+        int left,
+        int top,
+        int right,
+        int bottom,
+        ReadOnlySpan<RemoteTitlePattern> remoteTitlePatterns,
+        int virtualLeft = 0,
+        int virtualTop = 0,
+        int virtualRight = int.MaxValue,
+        int virtualBottom = int.MaxValue)
+    {
+        return EvaluateTrackableAppWindowWithReason(
+            title,
+            exStyle,
+            left,
+            top,
+            right,
+            bottom,
+            virtualLeft,
+            virtualTop,
+            virtualRight,
+            virtualBottom,
+            remoteTitlePatterns,
             out _);
     }
 
@@ -352,9 +395,10 @@ public sealed partial class SandboxBorderManager : IDisposable
         int virtualTop,
         int virtualRight,
         int virtualBottom,
+        ReadOnlySpan<RemoteTitlePattern> remoteTitlePatterns,
         out string rejectionReason)
     {
-        if (IsIgnoredHelperWindowTitle(title))
+        if (IsIgnoredHelperWindowTitle(title, remoteTitlePatterns))
         {
             rejectionReason = "IgnoredHelperTitle";
             return false;
@@ -382,7 +426,7 @@ public sealed partial class SandboxBorderManager : IDisposable
 
         string trimmedTitle = title?.Trim() ?? string.Empty;
         bool hasMeaningfulTitle = trimmedTitle.Length > 0
-            && !string.Equals(trimmedTitle, "(Remote)", StringComparison.OrdinalIgnoreCase);
+            && !IsUntitledRemoteTitle(trimmedTitle, remoteTitlePatterns);
 
         if ((exStyle & WsExToolWindow) != 0)
         {
@@ -669,29 +713,30 @@ public sealed partial class SandboxBorderManager : IDisposable
         return length > 0 ? new string(buffer, 0, length) : string.Empty;
     }
 
-    internal static bool IsIgnoredHelperWindowTitle(string? title)
+    internal static bool IsIgnoredHelperWindowTitle(string? title) =>
+        IsIgnoredHelperWindowTitle(title, s_remoteTitlePatterns);
+
+    internal static bool IsIgnoredHelperWindowTitle(
+        string? title,
+        ReadOnlySpan<RemoteTitlePattern> remoteTitlePatterns)
     {
         if (string.IsNullOrWhiteSpace(title))
         {
             return false;
         }
 
-        ReadOnlySpan<char> trimmed = title.AsSpan().Trim();
+        // Strip only the host-localized mstscax.dll ID 13550 ("%s (Remote)") wrapper before matching
+        // exact shell/logon helper titles so arbitrary guest windows cannot suppress security borders
+        // by embedding helper substrings or truncated "..." suffixes inside their title.
+        ReadOnlySpan<char> baseTitle = StripRemoteTitleWrapper(title.AsSpan().Trim(), remoteTitlePatterns);
+
         for (int i = 0; i < s_ignoredWindowTitles.Length; i++)
         {
-            if (trimmed.Equals(s_ignoredWindowTitles[i], StringComparison.OrdinalIgnoreCase))
+            if (baseTitle.Equals(s_ignoredWindowTitles[i], StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
         }
-
-        // Strip trailing RDP RemoteApp " (Remote)" suffix before matching exact Windows logon
-        // helper console paths so arbitrary guest windows cannot suppress security borders by
-        // placing helper substrings or prefixes inside their title.
-        const string RemoteSuffix = " (Remote)";
-        ReadOnlySpan<char> baseTitle = trimmed.EndsWith(RemoteSuffix, StringComparison.OrdinalIgnoreCase)
-            ? trimmed[..^RemoteSuffix.Length].TrimEnd()
-            : trimmed;
 
         for (int i = 0; i < s_ignoredLogonHelperPaths.Length; i++)
         {
@@ -702,6 +747,129 @@ public sealed partial class SandboxBorderManager : IDisposable
         }
 
         return false;
+    }
+
+    internal static bool TryParseRemoteTitleTemplate(string? template, out RemoteTitlePattern pattern)
+    {
+        pattern = default;
+        if (string.IsNullOrWhiteSpace(template))
+        {
+            return false;
+        }
+
+        int placeholderIndex = template.IndexOf("%s", StringComparison.Ordinal);
+        if (placeholderIndex < 0)
+        {
+            return false;
+        }
+
+        string prefix = template[..placeholderIndex];
+        string suffix = template[(placeholderIndex + 2)..];
+        string untitledMarker = string.Concat(prefix, suffix).Trim();
+        if (string.IsNullOrEmpty(untitledMarker))
+        {
+            return false;
+        }
+
+        pattern = new RemoteTitlePattern(prefix, suffix, untitledMarker);
+        return true;
+    }
+
+    private static ReadOnlySpan<char> StripRemoteTitleWrapper(
+        ReadOnlySpan<char> trimmed,
+        ReadOnlySpan<RemoteTitlePattern> patterns)
+    {
+        for (int i = 0; i < patterns.Length; i++)
+        {
+            RemoteTitlePattern pattern = patterns[i];
+            int wrapperLength = pattern.Prefix.Length + pattern.Suffix.Length;
+            if (wrapperLength == 0 || trimmed.Length <= wrapperLength)
+            {
+                continue;
+            }
+
+            if ((pattern.Prefix.Length == 0 || trimmed.StartsWith(pattern.Prefix, StringComparison.OrdinalIgnoreCase))
+                && (pattern.Suffix.Length == 0 || trimmed.EndsWith(pattern.Suffix, StringComparison.OrdinalIgnoreCase)))
+            {
+                return trimmed[pattern.Prefix.Length..^pattern.Suffix.Length].Trim();
+            }
+        }
+
+        return trimmed;
+    }
+
+    private static bool IsUntitledRemoteTitle(
+        ReadOnlySpan<char> trimmedTitle,
+        ReadOnlySpan<RemoteTitlePattern> patterns)
+    {
+        for (int i = 0; i < patterns.Length; i++)
+        {
+            if (trimmedTitle.Equals(patterns[i].UntitledMarker, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static unsafe RemoteTitlePattern[] LoadRemoteTitlePatterns()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return [s_englishRemoteTitlePattern];
+        }
+
+        nint moduleHandle = LoadLibraryExW(
+            "mstscax.dll",
+            nint.Zero,
+            LoadLibraryAsDatafile | LoadLibraryAsImageResource | LoadLibrarySearchSystem32);
+
+        if (moduleHandle == nint.Zero)
+        {
+            return [s_englishRemoteTitlePattern];
+        }
+
+        try
+        {
+            char* buffer = stackalloc char[128];
+            int length = LoadStringW(moduleHandle, MstscaxRemoteWindowTitleResourceId, buffer, 128);
+            if (length > 0)
+            {
+                string template = new(buffer, 0, length);
+                if (TryParseRemoteTitleTemplate(template, out RemoteTitlePattern localizedPattern)
+                    && !localizedPattern.Equals(s_englishRemoteTitlePattern))
+                {
+                    return [localizedPattern, s_englishRemoteTitlePattern];
+                }
+            }
+        }
+        finally
+        {
+            _ = FreeLibrary(moduleHandle);
+        }
+
+        return [s_englishRemoteTitlePattern];
+    }
+
+    internal static string ResolveFontFaceForLocale(string? languageCode)
+    {
+        if (string.Equals(languageCode, SandvisorLocalizer.TraditionalChineseLanguageCode, StringComparison.OrdinalIgnoreCase))
+        {
+            return "Microsoft JhengHei UI";
+        }
+
+        if (string.Equals(languageCode, SandvisorLocalizer.JapaneseLanguageCode, StringComparison.OrdinalIgnoreCase))
+        {
+            return "Yu Gothic UI";
+        }
+
+        if (string.Equals(languageCode, SandvisorLocalizer.SimplifiedChineseLanguageCode, StringComparison.OrdinalIgnoreCase))
+        {
+            return "Microsoft YaHei UI";
+        }
+
+        return "Segoe UI";
     }
 
     private static bool TryGetVisibleWindowBounds(nint targetHwnd, out Rect rect)
@@ -1097,6 +1265,7 @@ public sealed partial class SandboxBorderManager : IDisposable
             int badgePaddingX = Math.Max(10, (int)Math.Round(12.0 * scale));
 
             nint accentBrush = CreateSolidBrush(state.AccentColorRef);
+            string fontFace = ResolveFontFaceForLocale(SandvisorLocalizer.EffectiveLanguage);
             nint font = CreateFontW(
                 fontHeight,
                 0,
@@ -1111,7 +1280,7 @@ public sealed partial class SandboxBorderManager : IDisposable
                 0,
                 5, // CLEARTYPE_QUALITY
                 0,
-                "Segoe UI");
+                fontFace);
             nint previousFont = font != nint.Zero ? SelectObject(hdc, font) : nint.Zero;
 
             try
@@ -1145,7 +1314,7 @@ public sealed partial class SandboxBorderManager : IDisposable
 
                     _ = SetBkMode(hdc, 1); // TRANSPARENT
                     _ = SetTextColor(hdc, 0x00FFFFFF);
-                    _ = DrawTextW(hdc, badgeText, badgeText.Length, ref badgeRect, 0x00000025); // DT_SINGLELINE | DT_VCENTER | DT_CENTER
+                    _ = DrawTextW(hdc, badgeText, badgeText.Length, ref badgeRect, DtBadgeFlags);
                 }
 
                 state.LastPaintedWidth = client.Right;
@@ -1451,4 +1620,21 @@ public sealed partial class SandboxBorderManager : IDisposable
     [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial nint GetModuleHandleW(string? lpModuleName);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "LoadLibraryExW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint LoadLibraryExW(string lpLibFileName, nint hFile, uint dwFlags);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "FreeLibrary", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool FreeLibrary(nint hLibModule);
+
+    [LibraryImport("user32.dll", EntryPoint = "LoadStringW")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static unsafe partial int LoadStringW(
+        nint hInstance,
+        uint uID,
+        char* lpBuffer,
+        int cchBufferMax);
 }

@@ -620,6 +620,226 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.DoesNotContain("a\\\"b", escapedQuoteJson, StringComparison.Ordinal);
         Assert.DoesNotContain("c\\\"d", escapedQuoteJson, StringComparison.Ordinal);
 
+        // Verify \uXXXX-escaped non-ASCII usernames/hosts in single-serialized JSON, real double-serialized
+        // System.Text.Json nested strings, and unquoted JSON-embedded key=value pairs all redact cleanly,
+        // keep valid JSON, and produce the exact same HMAC tokens as plain UTF-8 logs.
+        string plainUnicode = redactor.RedactText("C:\\Users\\张三\\Downloads\\Win11.iso UserName=张三 UserName=CORP\\张三 ComputerName=主机-01");
+        string innerDoubleSerializedJson = JsonSerializer.Serialize(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["IsoPath"] = @"C:\Users\张三\Downloads\Win11.iso",
+                ["IsoRoot"] = @"C:\Users\张三",
+                ["UserName"] = "张三",
+                ["TargetUserName"] = @"CORP\张三",
+                ["ComputerName"] = "主机-01",
+            });
+        string realDoubleSerializedEnvelope = JsonSerializer.Serialize(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["nested"] = innerDoubleSerializedJson,
+                ["unquotedError"] = @"UserName=张三 UserName=CORP\张三 ComputerName=主机-01",
+            });
+
+        string escapedUnicodeJson = redactor.RedactText(
+            "{\"isoPath\":\"C:\\\\Users\\\\\\u5F20\\u4E09\\\\Downloads\\\\Win11.iso\","
+            + "\"isoRoot\":\"C:\\\\Users\\\\\\u5F20\\u4E09\","
+            + "\"UserName\":\"\\u5F20\\u4E09\","
+            + "\"domainUser\":\"UserName=\\\"CORP\\\\\\u5F20\\u4E09\\\"\","
+            + "\"nestedDomainUser\":\"{\\\"UserName\\\":\\\"CORP\\\\\\\\\\u5F20\\u4E09\\\"}\","
+            + "\"machineQual\":\"WORKSTATION-99\\\\\\u5F20\\u4E09\","
+            + "\"ComputerName\":\"\\u4E3B\\u673A-01\"}");
+        string redactedDoubleEnvelope = redactor.RedactText(realDoubleSerializedEnvelope);
+
+        using JsonDocument escapedUnicodeDoc = JsonDocument.Parse(escapedUnicodeJson);
+        JsonElement escapedUnicodeRoot = escapedUnicodeDoc.RootElement;
+        using JsonDocument doubleEnvelopeDoc = JsonDocument.Parse(redactedDoubleEnvelope);
+        string nestedInnerAfterRedaction = doubleEnvelopeDoc.RootElement.GetProperty("nested").GetString()!;
+        using JsonDocument nestedInnerDoc = JsonDocument.Parse(nestedInnerAfterRedaction);
+        JsonElement nestedInnerRoot = nestedInnerDoc.RootElement;
+        string unquotedErrorAfterRedaction = doubleEnvelopeDoc.RootElement.GetProperty("unquotedError").GetString()!;
+
+        Assert.DoesNotContain("\\u5F20", escapedUnicodeJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("\\u4E09", escapedUnicodeJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("\\u4E3B", escapedUnicodeJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("张三", escapedUnicodeJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("\\u5F20", redactedDoubleEnvelope, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("\\u4E09", redactedDoubleEnvelope, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("\\u4E3B", redactedDoubleEnvelope, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("张三", redactedDoubleEnvelope, StringComparison.Ordinal);
+
+        Match plainUserToken = Regex.Match(plainUnicode, @"<USER-[0-9a-f]{6}>");
+        Match plainHostToken = Regex.Match(plainUnicode, @"ComputerName=(<HOST-[0-9a-f]{6}>)");
+        Match plainCorpHostToken = Regex.Match(plainUnicode, @"UserName=(<HOST-[0-9a-f]{6}>)\\<USER-");
+        Assert.True(plainUserToken.Success);
+        Assert.True(plainHostToken.Success);
+        Assert.True(plainCorpHostToken.Success);
+        Assert.Equal($@"C:\Users\{plainUserToken.Value}\Downloads\Win11.iso", escapedUnicodeRoot.GetProperty("isoPath").GetString());
+        Assert.Equal($@"C:\Users\{plainUserToken.Value}", escapedUnicodeRoot.GetProperty("isoRoot").GetString());
+        Assert.Equal(plainUserToken.Value, escapedUnicodeRoot.GetProperty("UserName").GetString());
+        Assert.Contains(plainUserToken.Value, escapedUnicodeRoot.GetProperty("domainUser").GetString(), StringComparison.Ordinal);
+        Assert.Contains(plainUserToken.Value, escapedUnicodeRoot.GetProperty("nestedDomainUser").GetString(), StringComparison.Ordinal);
+        Assert.EndsWith($@"\{plainUserToken.Value}", escapedUnicodeRoot.GetProperty("machineQual").GetString(), StringComparison.Ordinal);
+        Assert.Equal(plainHostToken.Groups[1].Value, escapedUnicodeRoot.GetProperty("ComputerName").GetString());
+
+        Assert.Equal($@"C:\Users\{plainUserToken.Value}\Downloads\Win11.iso", nestedInnerRoot.GetProperty("IsoPath").GetString());
+        Assert.Equal($@"C:\Users\{plainUserToken.Value}", nestedInnerRoot.GetProperty("IsoRoot").GetString());
+        Assert.Equal(plainUserToken.Value, nestedInnerRoot.GetProperty("UserName").GetString());
+        Assert.Equal($@"{plainCorpHostToken.Groups[1].Value}\{plainUserToken.Value}", nestedInnerRoot.GetProperty("TargetUserName").GetString());
+        Assert.Equal(plainHostToken.Groups[1].Value, nestedInnerRoot.GetProperty("ComputerName").GetString());
+        Assert.Equal(
+            $@"UserName={plainUserToken.Value} UserName={plainCorpHostToken.Groups[1].Value}\{plainUserToken.Value} ComputerName={plainHostToken.Groups[1].Value}",
+            unquotedErrorAfterRedaction);
+
+        // Plain Windows paths with \Uxxxx or \uxxxx subfolder names must never be misparsed as JSON escapes.
+        string plainSubfolderRedacted = redactor.RedactText(
+            @"C:\Users\Public\U2024_exports\report.txt C:\Users\Public\u2024\report.txt C:\Users\Alice\U1234\app.exe C:\Users\Alice\u1234\app.exe C:\Users\Alice\other.txt");
+        Assert.Contains(@"C:\Users\Public\U2024_exports\report.txt", plainSubfolderRedacted, StringComparison.Ordinal);
+        Assert.Contains(@"C:\Users\Public\u2024\report.txt", plainSubfolderRedacted, StringComparison.Ordinal);
+        Match aliceOtherToken = Regex.Match(plainSubfolderRedacted, @"C:\\Users\\(<USER-[0-9a-f]{6}>)\\other\.txt");
+        Assert.True(aliceOtherToken.Success);
+        Assert.Contains($@"C:\Users\{aliceOtherToken.Groups[1].Value}\U1234\app.exe", plainSubfolderRedacted, StringComparison.Ordinal);
+        Assert.Contains($@"C:\Users\{aliceOtherToken.Groups[1].Value}\u1234\app.exe", plainSubfolderRedacted, StringComparison.Ordinal);
+
+        // System.Text.Json \u0027 single quotes, \u000A/\u002F/\u005C boundaries, NT AUTHORITY\<non-ASCII>,
+        // double-serialized machine names after \u0022, forward-slash nested paths, and double-serialized unquoted KV.
+        string singleQuotedJson = JsonSerializer.Serialize(
+            @"Opened 'C:\Users\Public' and 'C:\Users\Alice' UserName='SYSTEM' UserName='Alice' ComputerName='localhost' ComputerName='MY-HOST'");
+        string singleQuotedRedacted = redactor.RedactText(singleQuotedJson);
+        string singleQuotedDecoded = JsonSerializer.Deserialize<string>(singleQuotedRedacted)!;
+        string myHostBaseline = redactor.RedactText("ComputerName=MY-HOST");
+        Match myHostToken = Regex.Match(myHostBaseline, @"<HOST-[0-9a-f]{6}>");
+        Assert.True(myHostToken.Success);
+        Assert.Equal(
+            $@"Opened 'C:\Users\Public' and 'C:\Users\{aliceOtherToken.Groups[1].Value}' UserName='SYSTEM' UserName='{aliceOtherToken.Groups[1].Value}' ComputerName='localhost' ComputerName='{myHostToken.Value}'",
+            singleQuotedDecoded);
+
+        string boundaryAndNtAuthRedacted = redactor.RedactText(
+            "{\"msg\":\"UserName=Alice\\u000AOtherKey=keepme UserName=Bob\\u002Fpath UserName=Carol\\u005Csub UserName=Alice\\\\u0022,other=1 UserName=NT AUTHORITY\\\\\\u5F20\\u4E09\"}");
+        Assert.Contains($"UserName={aliceOtherToken.Groups[1].Value}\\u000AOtherKey=keepme", boundaryAndNtAuthRedacted, StringComparison.Ordinal);
+        Assert.Contains("\\u002Fpath", boundaryAndNtAuthRedacted, StringComparison.Ordinal);
+        Assert.Contains("\\u005Csub", boundaryAndNtAuthRedacted, StringComparison.Ordinal);
+        Assert.Contains($"UserName={aliceOtherToken.Groups[1].Value}\\\\u0022,other=1", boundaryAndNtAuthRedacted, StringComparison.Ordinal);
+        Assert.Contains($"UserName=NT AUTHORITY\\\\{plainUserToken.Value}", boundaryAndNtAuthRedacted, StringComparison.Ordinal);
+
+        string doubleSerializedMachineAndSlash = JsonSerializer.Serialize(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["payload"] = JsonSerializer.Serialize(
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["node"] = "WORKSTATION-99",
+                        ["owner"] = @"WORKSTATION-99\张三",
+                        ["slash"] = "C:/Users/张三/Downloads",
+                        ["msg"] = @"UserName=张三 UserName=CORP\张三 ComputerName=主机-01",
+                    }),
+            });
+        string doubleSerializedMachineRedacted = redactor.RedactText(doubleSerializedMachineAndSlash);
+        Assert.DoesNotContain("WORKSTATION-99", doubleSerializedMachineRedacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("\\u5F20", doubleSerializedMachineRedacted, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("\\u4E3B", doubleSerializedMachineRedacted, StringComparison.OrdinalIgnoreCase);
+        using JsonDocument doubleMachineOuter = JsonDocument.Parse(doubleSerializedMachineRedacted);
+        using JsonDocument doubleMachineInner = JsonDocument.Parse(doubleMachineOuter.RootElement.GetProperty("payload").GetString()!);
+        Assert.StartsWith("<HOST-", doubleMachineInner.RootElement.GetProperty("node").GetString(), StringComparison.Ordinal);
+        Assert.EndsWith($@"\{plainUserToken.Value}", doubleMachineInner.RootElement.GetProperty("owner").GetString(), StringComparison.Ordinal);
+        Assert.Equal($"C:/Users/{plainUserToken.Value}/Downloads", doubleMachineInner.RootElement.GetProperty("slash").GetString());
+        Assert.Equal(
+            $@"UserName={plainUserToken.Value} UserName={plainCorpHostToken.Groups[1].Value}\{plainUserToken.Value} ComputerName={plainHostToken.Groups[1].Value}",
+            doubleMachineInner.RootElement.GetProperty("msg").GetString());
+
+        // Adversarial JSON edge cases: benign CJK double-serialized text (must NOT be misparsed as UNC),
+        // double-serialized & unquoted O'Brien/R&D/dev+ops, \u002F/\u005C/\u000A/\n/\r\n/\t boundaries,
+        // \u003E machine names, and double-serialized quoted key=value pairs.
+        string obrienBaseline = redactor.RedactText("UserName=O'Brien");
+        Match obrienToken = Regex.Match(obrienBaseline, @"<USER-[0-9a-f]{6}>");
+        Assert.True(obrienToken.Success);
+
+        Assert.Equal(
+            $@"Loaded C:\Users\{obrienToken.Value} ok",
+            redactor.RedactText(@"Loaded C:\Users\O'Brien ok"));
+        Assert.Contains(
+            $@"\{obrienToken.Value} done",
+            redactor.RedactText(@"owner=WORKSTATION-99\O'Brien done"),
+            StringComparison.Ordinal);
+
+        string adversarialDoubleJson = JsonSerializer.Serialize(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["payload"] = JsonSerializer.Serialize(
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["greeting"] = "Hello 你",
+                        ["obrienRoot"] = @"C:\Users\O'Brien",
+                        ["obrienSlash"] = "C:/Users/O'Brien/Docs",
+                        ["obrienKv"] = "UserName=O'Brien ok",
+                        ["rdKv"] = "UserName=R&D UserName=dev+ops",
+                        ["multilineKv"] = "UserName=张三\nNextKey=val",
+                        ["multilineHost"] = "WORKSTATION-99\nNext",
+                        ["quotedNested"] = "UserName=\"张三\" ComputerName=\"主机-01\"",
+                    }),
+                ["singleMultiline"] = "UserName=张三\nNextKey=val WORKSTATION-99\nNext Path C:\\Users\\Alice\nEnd",
+                ["singleNtAuthObrien"] = @"UserName=NT AUTHORITY\O'Brien ok",
+                ["xmlHost"] = "<Computer>WORKSTATION-99</Computer>",
+            });
+        string adversarialRedacted = redactor.RedactText(adversarialDoubleJson);
+        Assert.DoesNotContain("WORKSTATION-99", adversarialRedacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("O'Brien", adversarialRedacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("Brien", adversarialRedacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("\\u5F20", adversarialRedacted, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("\\u4E3B", adversarialRedacted, StringComparison.OrdinalIgnoreCase);
+        using JsonDocument advOuter = JsonDocument.Parse(adversarialRedacted);
+        using JsonDocument advInner = JsonDocument.Parse(advOuter.RootElement.GetProperty("payload").GetString()!);
+        Assert.Equal("Hello 你", advInner.RootElement.GetProperty("greeting").GetString());
+        Assert.Equal($@"C:\Users\{obrienToken.Value}", advInner.RootElement.GetProperty("obrienRoot").GetString());
+        Assert.Equal($"C:/Users/{obrienToken.Value}/Docs", advInner.RootElement.GetProperty("obrienSlash").GetString());
+        Assert.Equal($"UserName={obrienToken.Value} ok", advInner.RootElement.GetProperty("obrienKv").GetString());
+        Assert.DoesNotContain("R&D", advInner.RootElement.GetProperty("rdKv").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("dev+ops", advInner.RootElement.GetProperty("rdKv").GetString(), StringComparison.Ordinal);
+        Assert.Equal($"UserName={plainUserToken.Value}\nNextKey=val", advInner.RootElement.GetProperty("multilineKv").GetString());
+        Assert.EndsWith("\nNext", advInner.RootElement.GetProperty("multilineHost").GetString(), StringComparison.Ordinal);
+        Assert.Equal(
+            $"UserName=\"{plainUserToken.Value}\" ComputerName=\"{plainHostToken.Groups[1].Value}\"",
+            advInner.RootElement.GetProperty("quotedNested").GetString());
+        Assert.Equal(
+            $@"UserName=NT AUTHORITY\{obrienToken.Value} ok",
+            advOuter.RootElement.GetProperty("singleNtAuthObrien").GetString());
+        Assert.DoesNotContain("WORKSTATION-99", advOuter.RootElement.GetProperty("xmlHost").GetString(), StringComparison.Ordinal);
+        Assert.Contains($"UserName={plainUserToken.Value}\nNextKey=val", advOuter.RootElement.GetProperty("singleMultiline").GetString(), StringComparison.Ordinal);
+        Assert.Contains($@"C:\Users\{aliceOtherToken.Groups[1].Value}" + "\nEnd", advOuter.RootElement.GetProperty("singleMultiline").GetString(), StringComparison.Ordinal);
+
+        string escapedBoundaryPaths = redactor.RedactText(
+            "{\"p\":\"C:\\\\Users\\\\Alice\\u002FDocs\",\"q\":\"C:\\\\Users\\\\Alice\\u005CDocs\",\"r\":\"C:\\\\Users\\\\Alice\\u000ANext\"}");
+        Assert.DoesNotContain("Alice", escapedBoundaryPaths, StringComparison.Ordinal);
+        using JsonDocument escapedBoundaryDoc = JsonDocument.Parse(escapedBoundaryPaths);
+        Assert.Equal($"C:\\Users\\{aliceOtherToken.Groups[1].Value}/Docs", escapedBoundaryDoc.RootElement.GetProperty("p").GetString());
+        Assert.Equal($"C:\\Users\\{aliceOtherToken.Groups[1].Value}\\Docs", escapedBoundaryDoc.RootElement.GetProperty("q").GetString());
+        Assert.Equal($"C:\\Users\\{aliceOtherToken.Groups[1].Value}\nNext", escapedBoundaryDoc.RootElement.GetProperty("r").GetString());
+
+        // Plain-text UNC shares starting with n/r/t and multi-line JSON entries following \n must all redact cleanly.
+        string uncSharesRedacted = redactor.RedactText(@"\\fileserver01\notes\a.txt \\fileserver01\temp\a.txt \\fileserver01\reports\a.txt");
+        Assert.DoesNotContain("fileserver01", uncSharesRedacted, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(@"\notes\a.txt", uncSharesRedacted, StringComparison.Ordinal);
+        Assert.Contains(@"\temp\a.txt", uncSharesRedacted, StringComparison.Ordinal);
+        Assert.Contains(@"\reports\a.txt", uncSharesRedacted, StringComparison.Ordinal);
+
+        string multiLineJsonPayload = JsonSerializer.Serialize(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["a"] = "UserName=Alice\nUserName=Bob",
+                ["b"] = "UserName=SYSTEM\nUserName=Bob",
+                ["c"] = "WORKSTATION-99\nWORKSTATION-99\\Alice",
+                ["d"] = "line1\nUserName=Bob\nComputerName=HOST1\nWORKSTATION-99",
+            });
+        string multiLineJsonRedacted = redactor.RedactText(multiLineJsonPayload);
+        Assert.DoesNotContain("Alice", multiLineJsonRedacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("Bob", multiLineJsonRedacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("HOST1", multiLineJsonRedacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("WORKSTATION-99", multiLineJsonRedacted, StringComparison.Ordinal);
+        using JsonDocument multiLineDoc = JsonDocument.Parse(multiLineJsonRedacted);
+        Assert.Contains("UserName=SYSTEM\nUserName=<USER-", multiLineDoc.RootElement.GetProperty("b").GetString(), StringComparison.Ordinal);
+        Assert.Contains("\n<HOST-", multiLineDoc.RootElement.GetProperty("c").GetString(), StringComparison.Ordinal);
+        Assert.Contains("\nUserName=<USER-", multiLineDoc.RootElement.GetProperty("d").GetString(), StringComparison.Ordinal);
+        Assert.Contains("\nComputerName=<HOST-", multiLineDoc.RootElement.GetProperty("d").GetString(), StringComparison.Ordinal);
+
         // Verify empty unquoted key-value does not consume the next line across newline, and unquoted apostrophe usernames redact cleanly.
         string multiLineKv = redactor.RedactText("UserName=\nOtherKey=keepme\nUserName=O'Brien");
         Assert.Contains("OtherKey=keepme", multiLineKv, StringComparison.Ordinal);

@@ -29,6 +29,8 @@ internal static class GuestBackgroundHardening
     private const string SeBackupPrivilegeName = "SeBackupPrivilege";
     private const string SeRestorePrivilegeName = "SeRestorePrivilege";
 
+    private static readonly Lock s_offlineHiveLock = new();
+
     internal static bool ApplyFastSynchronousHardeningBestEffort(
         string? serviceName,
         string? guestUsername)
@@ -70,7 +72,7 @@ internal static class GuestBackgroundHardening
         StopAndDisableStandardServicesBestEffort();
 
         string? guestProfileRoot = ResolveProfilePath(hklm, guestUserSid);
-        MigrateOfflineUserHivesBestEffort(hklm, hku, guestProfileRoot, guestHiveWasLoaded);
+        MigrateOfflineUserHivesBestEffort(hklm, hku, guestUserSid, guestProfileRoot, guestHiveWasLoaded);
 
         return true;
     }
@@ -854,6 +856,7 @@ internal static class GuestBackgroundHardening
     private static void MigrateOfflineUserHivesBestEffort(
         RegistryKey hklm,
         RegistryKey hku,
+        string? guestUserSid,
         string? guestProfileRoot,
         bool guestHiveAlreadyLoaded)
     {
@@ -872,47 +875,63 @@ internal static class GuestBackgroundHardening
 
         if (!guestHiveAlreadyLoaded && !string.IsNullOrWhiteSpace(guestProfileRoot))
         {
-            HardenOfflineNtUserDatBestEffort(hku, Path.Combine(guestProfileRoot, "NTUSER.DAT"));
+            HardenOfflineNtUserDatBestEffort(
+                hku,
+                Path.Combine(guestProfileRoot, "NTUSER.DAT"),
+                fallbackLoadedUserSid: guestUserSid);
         }
     }
 
-    private static void HardenOfflineNtUserDatBestEffort(RegistryKey hku, string ntUserDatPath)
+    private static void HardenOfflineNtUserDatBestEffort(
+        RegistryKey hku,
+        string ntUserDatPath,
+        string? fallbackLoadedUserSid = null)
     {
         if (string.IsNullOrWhiteSpace(ntUserDatPath) || !File.Exists(ntUserDatPath))
         {
             return;
         }
 
-        string tempHiveName = $"UserCfg_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(6))}";
-        int loadStatus = GuestSystemNative.RegLoadKeyW(GuestSystemNative.s_hkeyUsers, tempHiveName, ntUserDatPath);
-        if (loadStatus != 0)
+        lock (s_offlineHiveLock)
         {
-            return;
-        }
-
-        try
-        {
-            using RegistryKey? loadedHive = hku.OpenSubKey(tempHiveName, writable: true);
-            if (loadedHive is not null && ApplyUserHiveHardening(loadedHive))
+            string tempHiveName = $"UserCfg_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(6))}";
+            int loadStatus = GuestSystemNative.RegLoadKeyW(GuestSystemNative.s_hkeyUsers, tempHiveName, ntUserDatPath);
+            if (loadStatus != 0)
             {
-                loadedHive.Flush();
+                if (loadStatus == GuestSystemNative.ErrorSharingViolation
+                    && !string.IsNullOrWhiteSpace(fallbackLoadedUserSid))
+                {
+                    // Profile hive was loaded concurrently by an interactive logon; apply directly in-place.
+                    _ = TryApplyLoadedUserHiveHardening(hku, fallbackLoadedUserSid);
+                }
+
+                return;
             }
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // Best-effort offline user hive hardening.
-        }
-        catch (SecurityException)
-        {
-            // Best-effort offline user hive hardening.
-        }
-        catch (IOException)
-        {
-            // Best-effort offline user hive hardening.
-        }
-        finally
-        {
-            _ = GuestSystemNative.RegUnLoadKeyW(GuestSystemNative.s_hkeyUsers, tempHiveName);
+
+            try
+            {
+                using RegistryKey? loadedHive = hku.OpenSubKey(tempHiveName, writable: true);
+                if (loadedHive is not null && ApplyUserHiveHardening(loadedHive))
+                {
+                    loadedHive.Flush();
+                }
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Best-effort offline user hive hardening.
+            }
+            catch (SecurityException)
+            {
+                // Best-effort offline user hive hardening.
+            }
+            catch (IOException)
+            {
+                // Best-effort offline user hive hardening.
+            }
+            finally
+            {
+                _ = GuestSystemNative.RegUnLoadKeyW(GuestSystemNative.s_hkeyUsers, tempHiveName);
+            }
         }
     }
 

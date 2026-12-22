@@ -1804,6 +1804,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             }
 
             GuestControlServer.ApplyGuestSessionHardeningToHive(testHive);
+            Assert.True(GuestBackgroundHardening.ApplyUserHiveHardening(testHive));
 
             using (RegistryKey sysPol = testHive.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System")!)
             {
@@ -1813,6 +1814,29 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             using (RegistryKey tsPol = testHive.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services")!)
             {
                 Assert.Equal(0, tsPol.GetValue("fEnableTimeZoneRedirection"));
+            }
+
+            using (RegistryKey oobePol = testHive.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\OOBE")!)
+            {
+                Assert.Equal(1, oobePol.GetValue("DisablePrivacyExperience"));
+            }
+
+            using (RegistryKey cloudPol = testHive.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\CloudContent")!)
+            {
+                Assert.Equal(1, cloudPol.GetValue("DisableWindowsConsumerFeatures"));
+                Assert.Equal(1, cloudPol.GetValue("DisableSoftLanding"));
+                Assert.Equal(1, cloudPol.GetValue("DisableCloudOptimizedContent"));
+                Assert.Equal(1, cloudPol.GetValue("DisableGetStarted"));
+            }
+
+            using (RegistryKey pdeIntent = testHive.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\CloudExperienceHost\Intent\PersonalDataExport")!)
+            {
+                Assert.Equal(2, pdeIntent.GetValue("PDEShown"));
+            }
+
+            using (RegistryKey scoobeKey = testHive.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement")!)
+            {
+                Assert.Equal(0, scoobeKey.GetValue("ScoobeSystemSettingEnabled"));
             }
 
             using (RegistryKey runOnce = testHive.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce")!)
@@ -2003,6 +2027,16 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             using (RegistryKey userCloudKey = userHive.OpenSubKey(@"Software\Policies\Microsoft\Windows\CloudContent")!)
             {
                 Assert.Equal(1, userCloudKey.GetValue("DisableWindowsSpotlightFeatures"));
+            }
+
+            using (RegistryKey pdeKey = userHive.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\CloudExperienceHost\Intent\PersonalDataExport")!)
+            {
+                Assert.Equal(2, pdeKey.GetValue("PDEShown"));
+            }
+
+            using (RegistryKey scoobeKey = userHive.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement")!)
+            {
+                Assert.Equal(0, scoobeKey.GetValue("ScoobeSystemSettingEnabled"));
             }
 
             using (RegistryKey userRun = userHive.OpenSubKey(GuestBackgroundOptimizationPolicy.UserRunSubKey)!)
@@ -3518,6 +3552,11 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         Assert.Contains($"--vpn-exe \\\"{layoutA.GuestVpnTunnelExecutablePath}\\\"", provisionText, StringComparison.Ordinal);
         Assert.Contains($"--vpn-adapter {layoutA.GuestVpnAdapterName}", provisionText, StringComparison.Ordinal);
         Assert.Contains($"DisplayName= \"{layoutA.GuestAgentDisplayName}\"", provisionText, StringComparison.Ordinal);
+        Assert.Contains("DisablePrivacyExperience /t REG_DWORD /d 1", provisionText, StringComparison.Ordinal);
+        Assert.Contains("DisableWindowsConsumerFeatures /t REG_DWORD /d 1", provisionText, StringComparison.Ordinal);
+        Assert.Contains("DisableGetStarted /t REG_DWORD /d 1", provisionText, StringComparison.Ordinal);
+        Assert.Contains(@"CloudExperienceHost\Intent\PersonalDataExport"" /v PDEShown /t REG_DWORD /d 2", provisionText, StringComparison.Ordinal);
+        Assert.Contains(@"UserProfileEngagement"" /v ScoobeSystemSettingEnabled /t REG_DWORD /d 0", provisionText, StringComparison.Ordinal);
         foreach (string forbidden in forbiddenSubstrings)
         {
             Assert.DoesNotContain(forbidden, provisionText, StringComparison.OrdinalIgnoreCase);

@@ -4122,13 +4122,14 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.True(GpuDriverCacheManager.IsExcludedDriverStoreFile("dxg_on_android.cab"));
         Assert.True(GpuDriverCacheManager.IsExcludedDriverStoreFile("atikmdag_dce.log"));
         Assert.False(GpuDriverCacheManager.IsExcludedDriverStoreFile("igd12umd64.dll"));
-        const string SampleDiskpartList = """
-              Partition ###  Type              Size     Offset
-              -------------  ----------------  -------  -------
-              Partition 1    Reserved            16 MB    17 KB
-              Partition 2    Primary           4078 MB    16 MB
-            """;
-        Assert.Equal(2, GpuDriverCacheManager.ParseBasicDataPartitionNumber(SampleDiskpartList));
+        Assert.Equal(nint.Size == 8 ? 140 : 96, DismImageInspector.NativeImageInfoSize);
+        Assert.Equal(12, DiskVolumeDiscovery.NativeStorageDeviceNumberSize);
+        Assert.True(BaseImageBuilder.IsEditionSupportedForRail(null, "Windows 11 专业版"));
+        Assert.True(BaseImageBuilder.IsEditionSupportedForRail(null, "Windows 11 專業版"));
+        Assert.True(BaseImageBuilder.IsEditionSupportedForRail(null, "Windows 11 专业工作站版"));
+        Assert.True(BaseImageBuilder.IsEditionSupportedForRail(null, "Windows 11 專業工作站版"));
+        Assert.False(BaseImageBuilder.IsEditionSupportedForRail(null, "Windows 11 家庭版"));
+        Assert.False(BaseImageBuilder.IsEditionSupportedForRail(null, "Windows 11 家用版"));
 
         // 5. Running GPU-OFF persistent sandbox edited to GPU-ON latches HasPendingHardwareRestart and blocks Hibernate
         //    with distinct localized errors (preventing orphaned .vmrs files).

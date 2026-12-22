@@ -5350,8 +5350,35 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Sign In - OOBEFodSetup.exe (Remote)"));
         Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Program Manager - Microsoft Login"));
         Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Rdptray - Evil"));
+        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Rdptray... (Remote)"));
+        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("tzsync.exe... (Remote)"));
         Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle(string.Empty));
         Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle(null));
+
+        // Verify host-localized mstscax.dll ID 13550 ("%s (Remote)") patterns for zh-CN, zh-TW, and ja-JP hosts.
+        Assert.True(SandboxBorderManager.TryParseRemoteTitleTemplate("%s (远程)", out SandboxBorderManager.RemoteTitlePattern zhCnPattern));
+        Assert.True(SandboxBorderManager.TryParseRemoteTitleTemplate("%s (遠端)", out SandboxBorderManager.RemoteTitlePattern zhTwPattern));
+        Assert.True(SandboxBorderManager.TryParseRemoteTitleTemplate("%s (リモート)", out SandboxBorderManager.RemoteTitlePattern jaJpPattern));
+        SandboxBorderManager.RemoteTitlePattern[] localizedPatterns = [zhCnPattern, zhTwPattern, jaJpPattern];
+
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("Rdptray (远程)", localizedPatterns));
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("Program Manager (遠端)", localizedPatterns));
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("Default IME (リモート)", localizedPatterns));
+        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle(@"C:\Windows\System32\OOBEFodSetup.exe (远程)", localizedPatterns));
+        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("记事本 (远程)", localizedPatterns));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(
+            "(远程)",
+            exStyle: 0,
+            left: 0,
+            top: 0,
+            right: 140,
+            bottom: 80,
+            remoteTitlePatterns: localizedPatterns));
+
+        Assert.Equal("Microsoft YaHei UI", SandboxBorderManager.ResolveFontFaceForLocale("zh-CN"));
+        Assert.Equal("Microsoft JhengHei UI", SandboxBorderManager.ResolveFontFaceForLocale("zh-TW"));
+        Assert.Equal("Yu Gothic UI", SandboxBorderManager.ResolveFontFaceForLocale("ja-JP"));
+        Assert.Equal("Segoe UI", SandboxBorderManager.ResolveFontFaceForLocale("en-US"));
 
         Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(
             @"C:\Windows\System32\tzsync.exe",
