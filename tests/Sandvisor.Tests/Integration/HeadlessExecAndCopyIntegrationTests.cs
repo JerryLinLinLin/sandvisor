@@ -289,14 +289,45 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
             ["exec", fixture.SandboxId, "--json", "--", batPath, "a\"&calc"]);
         Assert.NotEqual(0, batQuoteMetaExit);
 
-        // 11. Stopped cross-user sandbox returns ElevationRequired (5) without disclosing another user's sandbox name.
+        // 11. Stopped cross-user sandbox returns ElevationRequired without disclosing another user's sandbox name
+        //     (uses an explicit non-admin CallerIdentityInfo so the assertion stays deterministic on elevated CI runners).
         const string OtherUserSecretName = "OtherUserPrivateBoxName_DO_NOT_DISCLOSE";
         await fixture.SeedStoppedSandboxAsync("sbx-other-stopped", OtherUserSecretName, "S-1-5-21-999-999-999-1002", ct);
-        (int crossExit, _, string crossErr) = await fixture.InvokeCliAsync(
-            ["exec", "sbx-other-stopped", "--json", "--", "whoami"]);
-        Assert.Equal(CliExitCodes.AccessDenied, crossExit);
-        Assert.Contains(IpcErrorCodes.ElevationRequired, crossErr, StringComparison.Ordinal);
-        Assert.DoesNotContain(OtherUserSecretName, crossErr, StringComparison.Ordinal);
+        var nonAdminCaller = new CallerIdentityInfo(
+            ProcessId: 0,
+            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            IsElevatedAdmin: false);
+        IpcResponse crossJobResp = await fixture.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                "cross-job-1",
+                IpcCommandNames.ExecJobControl,
+                ExecJobControl: new ExecJobControlRequest("sbx-other-stopped", ExecJobActions.List)),
+            nonAdminCaller,
+            ct);
+        Assert.False(crossJobResp.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, crossJobResp.ErrorCode);
+        Assert.DoesNotContain(OtherUserSecretName, crossJobResp.ErrorMessage ?? string.Empty, StringComparison.Ordinal);
+
+        using (var crossStreamPipe = new MemoryStream())
+        {
+            await fixture.Orchestrator.HandleStreamingRequestAsync(
+                new IpcRequest(
+                    "cross-exec-1",
+                    IpcCommandNames.ExecCommand,
+                    ExecCommand: new ExecCommandRequest("sbx-other-stopped", ["whoami"])),
+                crossStreamPipe,
+                nonAdminCaller,
+                ct);
+            crossStreamPipe.Position = 0;
+            IpcResponse? crossExecResp = await IpcFraming.ReceiveAsync(
+                crossStreamPipe,
+                SandvisorIpcJsonContext.Default.IpcResponse,
+                ct);
+            Assert.NotNull(crossExecResp);
+            Assert.False(crossExecResp.Success);
+            Assert.Equal(IpcErrorCodes.ElevationRequired, crossExecResp.ErrorCode);
+            Assert.DoesNotContain(OtherUserSecretName, crossExecResp.ErrorMessage ?? string.Empty, StringComparison.Ordinal);
+        }
 
         // 12. Pre-bootstrap unauthenticated GuestControlServer with RequireAuthenticatedChannelsForVpnAndRdp rejects ExecCommandStream.
         var strictKeyStore = new GuestSessionKeyStore(enableVolatileRegistryPersistence: false, requireAuthenticatedChannelsForVpnAndRdp: true);
@@ -1276,6 +1307,8 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
         public KernelTelemetryCollector TelemetryCollector => telemetryCollector;
 
         public GuestControlClient GuestControlClient => guestControlClient;
+
+        public SandboxOrchestrator Orchestrator => orchestrator;
 
         public Task<SandboxProfile> SeedStoppedSandboxAsync(string id, string name, string ownerSid, CancellationToken ct)
         {
