@@ -46,9 +46,3 @@ To help triage and fix the issue quickly, please include:
 - **Acknowledgement**: Reports are acknowledged on a best-effort basis within 72 hours.
 - **Triage and Fix**: Investigation, severity assessment, and remediation are coordinated privately in the GitHub Security Advisory.
 - **Coordinated Disclosure**: Advisories are published once a fixed release is available (typically within 90 days, or earlier for critical host-impacting flaws). With your permission, we will credit you in the advisory and release notes, and request a CVE identifier through GitHub when warranted.
-
-## Verifying Official Releases
-
-Official Sandvisor installers are published exclusively on [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases).
-
-Starting with signed releases (`v1.2.3-rc.1` and later), official releases carry Authenticode digital signatures (`Open Source Developer Hai Lin`) with RFC 3161 timestamps across every shipped PE payload binary (`Sandvisor.App.exe`, `Sandvisor.Service.exe`, `sandvisor-cli.exe`, `Sandvisor.ShellExt.dll`, `e_sqlite3.dll`, `Sandvisor.GuestAgent.exe`, and `hev-socks5-tunnel.exe`) and the standalone installer (`Sandvisor-Setup-<version>-win-x64.exe`), alongside a matching `SHA256SUMS.txt` file; releases that include the Windows 11 sparse-package shell extension also sign `Sandvisor.ShellExt.msix`. Third-party vendor binaries (`wintun.dll`, `winfsp-*.msi`) retain their original vendor signatures. Before injecting `Sandvisor.GuestAgent.exe` or `hev-socks5-tunnel.exe` into an isolated guest VM, the host verifies their Authenticode signature and strips the Authenticode certificate table in memory so host signer metadata is not exposed inside untrusted sandboxes. Verify both the digital signature and the SHA-256 checksum before running a downloaded installer.
