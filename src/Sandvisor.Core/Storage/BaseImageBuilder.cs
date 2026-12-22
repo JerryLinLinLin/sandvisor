@@ -1875,8 +1875,8 @@ public sealed partial class BaseImageBuilder
             $"--vpn-exe \\\"{guestLayout.GuestVpnTunnelExecutablePath}\\\"",
             $"--vpn-adapter {guestLayout.GuestVpnAdapterName}");
 
-        string provisionContent = string.Join(
-            "\r\n",
+        List<string> provisionLines =
+        [
             "@echo off",
             "setlocal",
             "reg.exe add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\" /v fDenyTSConnections /t REG_DWORD /d 0 /f >nul 2>&1",
@@ -1885,70 +1885,40 @@ public sealed partial class BaseImageBuilder
             "reg.exe add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services\" /v bEnumerateHWBeforeSW /t REG_DWORD /d 1 /f >nul 2>&1",
             "reg.exe add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services\" /v AVC444ModePreferred /t REG_DWORD /d 1 /f >nul 2>&1",
             "reg.exe add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services\" /v AVCHardwareEncodePreferred /t REG_DWORD /d 1 /f >nul 2>&1",
-            "reg.exe add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services\" /v fEnableTimeZoneRedirection /t REG_DWORD /d 0 /f >nul 2>&1",
-            "sc.exe config tzautoupdate start= disabled >nul 2>&1",
-            "schtasks.exe /Change /TN \"\\Microsoft\\Windows\\Time Zone\\SynchronizeTimeZone\" /DISABLE >nul 2>&1",
-            "schtasks.exe /Change /TN \"\\Microsoft\\Windows\\Time Synchronization\\SynchronizeTime\" /DISABLE >nul 2>&1",
-            "schtasks.exe /Change /TN \"\\Microsoft\\Windows\\Time Synchronization\\ForceSynchronizeTime\" /DISABLE >nul 2>&1",
-            "schtasks.exe /Change /TN \"\\Microsoft\\Windows\\Device Information\\Device User\" /DISABLE >nul 2>&1",
+            "reg.exe add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\PasswordLess\\Device\" /v DevicePasswordLessBuildVersion /t REG_DWORD /d 0 /f >nul 2>&1",
             "reg.exe delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce\" /v tzsync /f >nul 2>&1",
             "reg.exe delete \"HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce\" /v tzsync /f >nul 2>&1",
-            "reg.exe add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v PromptOnSecureDesktop /t REG_DWORD /d 0 /f >nul 2>&1",
-            "reg.exe add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v EnableFirstLogonAnimation /t REG_DWORD /d 0 /f >nul 2>&1",
-            "reg.exe add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\PasswordLess\\Device\" /v DevicePasswordLessBuildVersion /t REG_DWORD /d 0 /f >nul 2>&1",
-            "reg.exe add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU\" /v NoAutoUpdate /t REG_DWORD /d 1 /f >nul 2>&1",
-            "reg.exe add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DeliveryOptimization\" /v DODownloadMode /t REG_DWORD /d 0 /f >nul 2>&1",
-            "reg.exe add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\OneDrive\" /v DisableFileSyncNGSC /t REG_DWORD /d 1 /f >nul 2>&1",
-            "reg.exe add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge\" /v HideFirstRunExperience /t REG_DWORD /d 1 /f >nul 2>&1",
-            "reg.exe add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge\" /v StartupBoostEnabled /t REG_DWORD /d 0 /f >nul 2>&1",
-            "reg.exe add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge\" /v BackgroundModeEnabled /t REG_DWORD /d 0 /f >nul 2>&1",
-            "sc.exe config wuauserv start= disabled >nul 2>&1",
-            "sc.exe config UsoSvc start= disabled >nul 2>&1",
-            "sc.exe config DoSvc start= disabled >nul 2>&1",
-            "sc.exe config edgeupdate start= disabled >nul 2>&1",
-            "sc.exe config edgeupdatem start= disabled >nul 2>&1",
-            "sc.exe config SysMain start= disabled >nul 2>&1",
-            "sc.exe config WSearch start= disabled >nul 2>&1",
-            "sc.exe config DiagTrack start= disabled >nul 2>&1",
-            "sc.exe config WerSvc start= disabled >nul 2>&1",
-            "schtasks.exe /Change /TN \"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag\" /DISABLE >nul 2>&1",
-            "schtasks.exe /Change /TN \"\\Microsoft\\Windows\\Application Experience\\Microsoft Compatibility Appraiser\" /DISABLE >nul 2>&1",
-            "schtasks.exe /Change /TN \"\\Microsoft\\Windows\\Application Experience\\ProgramDataUpdater\" /DISABLE >nul 2>&1",
-            "schtasks.exe /Change /TN \"\\Microsoft\\Windows\\DiskCleanup\\SilentCleanup\" /DISABLE >nul 2>&1",
-            "schtasks.exe /Change /TN \"\\Microsoft\\Windows\\Servicing\\StartComponentCleanup\" /DISABLE >nul 2>&1",
-            "fsutil.exe behavior set disablelastaccess 1 >nul 2>&1",
-            "powercfg.exe /h off >nul 2>&1",
-            "reg.exe add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\" /v PagingFiles /t REG_MULTI_SZ /d \"C:\\pagefile.sys 2048 6144\" /f >nul 2>&1",
-            "for /f \"tokens=1\" %%V in ('reg.exe query \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\" 2^>nul ^| findstr /i \"OneDrive Edge tzsync\"') do reg.exe delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"%%V\" /f >nul 2>&1",
-            "for /f \"tokens=1\" %%V in ('reg.exe query \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce\" 2^>nul ^| findstr /i \"OneDrive Edge tzsync\"') do reg.exe delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce\" /v \"%%V\" /f >nul 2>&1",
-            "for /f \"tokens=1\" %%V in ('reg.exe query \"HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run\" 2^>nul ^| findstr /i \"OneDrive Edge tzsync\"') do reg.exe delete \"HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"%%V\" /f >nul 2>&1",
-            "for /f \"tokens=1\" %%V in ('reg.exe query \"HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce\" 2^>nul ^| findstr /i \"OneDrive Edge tzsync\"') do reg.exe delete \"HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce\" /v \"%%V\" /f >nul 2>&1",
-            "if exist \"C:\\Users\\Default\\NTUSER.DAT\" call :CleanDefaultUserHive",
-            $"sc.exe query {guestLayout.GuestAgentServiceName} >nul 2>&1 || sc.exe create {guestLayout.GuestAgentServiceName} binPath= \"{serviceBinPath}\" start= demand DisplayName= \"{guestLayout.GuestAgentDisplayName}\" >nul 2>&1",
-            $"sc.exe description {guestLayout.GuestAgentServiceName} \"{guestLayout.GuestAgentDescription}\" >nul 2>&1",
-            $"sc.exe config {guestLayout.GuestAgentServiceName} start= demand >nul 2>&1",
-            $"sc.exe failure {guestLayout.GuestAgentServiceName} reset= 60 actions= restart/1000/restart/2000/restart/5000 >nul 2>&1",
-            $"sc.exe failureflag {guestLayout.GuestAgentServiceName} 1 >nul 2>&1",
-            "sc.exe config TermService start= auto >nul 2>&1",
-            "netsh.exe advfirewall firewall delete rule name=\"Remote Desktop Service\" >nul 2>&1",
-            "netsh.exe advfirewall firewall add rule name=\"Remote Desktop Service\" dir=in action=allow protocol=TCP localport=3389 >nul 2>&1",
-            $"if not exist \"{winFspDir}\\bin\\winfsp-x64.dll\" if exist \"{msiGuestPath}\" (",
-            $"    msiexec.exe /i \"{msiGuestPath}\" /qn /norestart INSTALLLEVEL=1000 INSTALLDIR=\"{winFspDir}\\\\\" >nul 2>&1",
-            ")",
-            "endlocal",
-            "exit /b 0",
-            ":CleanDefaultUserHive",
-            "reg.exe load HKU\\DefaultUserTmp \"C:\\Users\\Default\\NTUSER.DAT\" >nul 2>&1",
-            "if errorlevel 1 exit /b 0",
-            "reg.exe delete \"HKU\\DefaultUserTmp\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v OneDriveSetup /f >nul 2>&1",
-            "for /f \"tokens=1\" %%V in ('reg.exe query \"HKU\\DefaultUserTmp\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" 2^>nul ^| findstr /i \"OneDrive Edge tzsync\"') do reg.exe delete \"HKU\\DefaultUserTmp\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"%%V\" /f >nul 2>&1",
-            "reg.exe delete \"HKU\\DefaultUserTmp\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce\" /va /f >nul 2>&1",
-            "reg.exe add \"HKU\\DefaultUserTmp\\Software\\Policies\\Microsoft\\Edge\" /v HideFirstRunExperience /t REG_DWORD /d 1 /f >nul 2>&1",
-            "reg.exe add \"HKU\\DefaultUserTmp\\Software\\Policies\\Microsoft\\Edge\" /v StartupBoostEnabled /t REG_DWORD /d 0 /f >nul 2>&1",
-            "reg.exe add \"HKU\\DefaultUserTmp\\Software\\Policies\\Microsoft\\Edge\" /v BackgroundModeEnabled /t REG_DWORD /d 0 /f >nul 2>&1",
-            "reg.exe unload HKU\\DefaultUserTmp >nul 2>&1",
-            "exit /b 0",
-            string.Empty);
+        ];
+
+        GuestBackgroundOptimizationPolicy.AppendProvisioningCommands(provisionLines);
+
+        provisionLines.Add("fsutil.exe behavior set disablelastaccess 1 >nul 2>&1");
+        provisionLines.Add("powercfg.exe /h off >nul 2>&1");
+        provisionLines.Add("reg.exe add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\" /v PagingFiles /t REG_MULTI_SZ /d \"C:\\pagefile.sys 2048 6144\" /f >nul 2>&1");
+        provisionLines.Add("if exist \"C:\\Users\\Default\\NTUSER.DAT\" call :CleanDefaultUserHive");
+        provisionLines.Add($"sc.exe query {guestLayout.GuestAgentServiceName} >nul 2>&1 || sc.exe create {guestLayout.GuestAgentServiceName} binPath= \"{serviceBinPath}\" start= demand DisplayName= \"{guestLayout.GuestAgentDisplayName}\" >nul 2>&1");
+        provisionLines.Add($"sc.exe description {guestLayout.GuestAgentServiceName} \"{guestLayout.GuestAgentDescription}\" >nul 2>&1");
+        provisionLines.Add($"sc.exe config {guestLayout.GuestAgentServiceName} start= demand >nul 2>&1");
+        provisionLines.Add($"sc.exe failure {guestLayout.GuestAgentServiceName} reset= 60 actions= restart/1000/restart/2000/restart/5000 >nul 2>&1");
+        provisionLines.Add($"sc.exe failureflag {guestLayout.GuestAgentServiceName} 1 >nul 2>&1");
+        provisionLines.Add($"\"{guestLayout.GuestAgentExecutablePath}\" --init-policy --service-name {guestLayout.GuestAgentServiceName} >nul 2>&1");
+        provisionLines.Add("sc.exe config TermService start= auto >nul 2>&1");
+        provisionLines.Add("netsh.exe advfirewall firewall delete rule name=\"Remote Desktop Service\" >nul 2>&1");
+        provisionLines.Add("netsh.exe advfirewall firewall add rule name=\"Remote Desktop Service\" dir=in action=allow protocol=TCP localport=3389 >nul 2>&1");
+        provisionLines.Add($"if not exist \"{winFspDir}\\bin\\winfsp-x64.dll\" if exist \"{msiGuestPath}\" (");
+        provisionLines.Add($"    msiexec.exe /i \"{msiGuestPath}\" /qn /norestart INSTALLLEVEL=1000 INSTALLDIR=\"{winFspDir}\\\\\" >nul 2>&1");
+        provisionLines.Add(")");
+        provisionLines.Add("endlocal");
+        provisionLines.Add("exit /b 0");
+        provisionLines.Add(":CleanDefaultUserHive");
+        provisionLines.Add("reg.exe load HKU\\DefaultUserTmp \"C:\\Users\\Default\\NTUSER.DAT\" >nul 2>&1");
+        provisionLines.Add("if errorlevel 1 exit /b 0");
+        GuestBackgroundOptimizationPolicy.AppendDefaultUserHiveCommands(provisionLines, @"HKU\DefaultUserTmp");
+        provisionLines.Add("reg.exe unload HKU\\DefaultUserTmp >nul 2>&1");
+        provisionLines.Add("exit /b 0");
+        provisionLines.Add(string.Empty);
+
+        string provisionContent = string.Join("\r\n", provisionLines);
 
         string setupCompleteContent = string.Join(
             "\r\n",

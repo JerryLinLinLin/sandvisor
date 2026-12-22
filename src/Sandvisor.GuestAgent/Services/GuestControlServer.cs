@@ -18,6 +18,7 @@ using Microsoft.Win32;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Storage;
 using Sandvisor.GuestAgent.WinFsp;
 
 namespace Sandvisor.GuestAgent.Services;
@@ -121,11 +122,7 @@ public sealed class GuestControlServer : IAsyncDisposable
     private const int ErrorNotAllAssigned = 1300;
     private const string SeShutdownPrivilegeName = "SeShutdownPrivilege";
     private const string SeDebugPrivilegeName = "SeDebugPrivilege";
-    private const string SystemPoliciesSubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
-    private const string TerminalServicesPoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services";
-    private const string RunOnceSubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce";
-    private const string RunSubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
-    private const string SynchronizeTimeZoneTaskName = @"\Microsoft\Windows\Time Zone\SynchronizeTimeZone";
+    private const string TerminalServicesPoliciesSubKey = GuestBackgroundOptimizationPolicy.TerminalServicesPoliciesSubKey;
 
     private static readonly TimeSpan s_telemetryExitSafetyTimeout = TimeSpan.FromSeconds(2);
     private static readonly SecurityIdentifier s_builtinUsersSid = new(
@@ -143,6 +140,7 @@ public sealed class GuestControlServer : IAsyncDisposable
     private readonly GuestSessionKeyStore? _sessionKeyStore;
     private readonly bool _enforceRailCallerImagePath;
     private readonly string? _vpnExecutablePathForAcl;
+    private readonly string? _serviceName;
     private readonly string? _allowedUpgradeDirectory;
     private readonly Func<CancellationToken, Task> _shutdownAction;
     private readonly Action<string> _scheduleServiceRestartAction;
@@ -171,6 +169,7 @@ public sealed class GuestControlServer : IAsyncDisposable
     private bool _ownsTcpListener;
     private Task? _acceptLoopTask;
     private Task? _railTrackerAcceptLoopTask;
+    private Task? _backgroundHardeningTask;
     private ProcessTreeJobTracker? _jobTracker;
     private ProcessTreeJobTracker? _monitoredJobTracker;
     private TimeSpan _latestJobGracePeriod = TimeSpan.FromSeconds(30);
@@ -204,7 +203,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         bool enforceRailCallerImagePath = false,
         string? vpnExecutablePathForAcl = null,
         string? allowedUpgradeDirectory = null,
-        bool launchProcessesWithoutWindow = false)
+        bool launchProcessesWithoutWindow = false,
+        string? serviceName = null)
         : this(
             mountManager,
             ownsMountManager,
@@ -225,7 +225,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             allowedUpgradeDirectory,
             launchProcessesWithoutWindow,
             ensureUserProfileForPathOverride: null,
-            resolveGuestUserProfilePathOverride: null)
+            resolveGuestUserProfilePathOverride: null,
+            serviceName: serviceName)
     {
     }
 
@@ -287,7 +288,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         string? allowedUpgradeDirectory,
         bool launchProcessesWithoutWindow,
         Func<string, GuestProfileEnsureResult>? ensureUserProfileForPathOverride,
-        Func<string?>? resolveGuestUserProfilePathOverride)
+        Func<string?>? resolveGuestUserProfilePathOverride,
+        string? serviceName = null)
     {
         _mountManager = mountManager ?? new Plan9MountManager();
         _ownsMountManager = mountManager is null || ownsMountManager;
@@ -298,6 +300,9 @@ public sealed class GuestControlServer : IAsyncDisposable
         _sessionKeyStore = sessionKeyStore;
         _enforceRailCallerImagePath = enforceRailCallerImagePath;
         _vpnExecutablePathForAcl = vpnExecutablePathForAcl;
+        _serviceName = string.IsNullOrWhiteSpace(serviceName)
+            ? SandvisorConstants.GuestAgentServiceName
+            : serviceName.Trim();
         _allowedUpgradeDirectory = string.IsNullOrWhiteSpace(allowedUpgradeDirectory)
             ? null
             : Path.GetFullPath(allowedUpgradeDirectory);
@@ -480,15 +485,17 @@ public sealed class GuestControlServer : IAsyncDisposable
             launchProcessesWithoutWindow: launchProcessesWithoutWindow);
     }
 
-    internal static void ApplyGuestSessionHardeningBestEffort(
+    internal static bool ApplyGuestSessionHardeningBestEffort(
         ILogger? logger = null,
-        string? vpnExecutablePath = null)
+        string? vpnExecutablePath = null,
+        string? serviceName = null)
     {
         if (!OperatingSystem.IsWindows() || !WindowsServiceHelpers.IsWindowsService())
         {
-            return;
+            return false;
         }
 
+        bool needsDeferredBaseline = false;
         try
         {
             string setupCompletePath = Path.Combine(
@@ -498,8 +505,9 @@ public sealed class GuestControlServer : IAsyncDisposable
                 "SetupComplete.cmd");
             TryDeleteFileBestEffort(setupCompletePath);
 
-            using RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-            ApplyGuestSessionHardeningToHive(hklm, disableTimeZoneScheduledTask: true);
+            needsDeferredBaseline = GuestBackgroundHardening.ApplyFastSynchronousHardeningBestEffort(
+                serviceName,
+                SandvisorConstants.DefaultGuestUsername);
             HardenGuestBinaryDirectoriesBestEffort(Environment.ProcessPath, vpnExecutablePath);
             if (logger is not null)
             {
@@ -518,6 +526,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         {
             // Best-effort guest policy hardening.
         }
+
+        return needsDeferredBaseline;
     }
 
     internal static void HardenGuestBinaryDirectoriesBestEffort(
@@ -556,7 +566,11 @@ public sealed class GuestControlServer : IAsyncDisposable
         {
             // Windows 11 22H2+ native RDS policy: SCClipLevel = 0 disables server (guest) -> client (host)
             // clipboard transfer while keeping host -> guest copy/paste active.
-            EnsureRegistryDwordBestEffort(rootHive, TerminalServicesPoliciesSubKey, "SCClipLevel", 0);
+            _ = GuestBackgroundHardening.EnsureRegistryDwordBestEffort(
+                rootHive,
+                TerminalServicesPoliciesSubKey,
+                "SCClipLevel",
+                0);
         }
         else
         {
@@ -621,26 +635,10 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
     }
 
-    internal static void ApplyGuestSessionHardeningToHive(
-        RegistryKey rootHive,
-        bool disableTimeZoneScheduledTask)
+    internal static void ApplyGuestSessionHardeningToHive(RegistryKey rootHive)
     {
         ArgumentNullException.ThrowIfNull(rootHive);
-
-        // Keep UAC consent.exe on the interactive desktop so RAIL captures prompts cleanly.
-        EnsureRegistryDwordBestEffort(rootHive, SystemPoliciesSubKey, "PromptOnSecureDesktop", 0);
-
-        // Suppress RDP timezone redirection so tzsync.exe does not flash a console window on logon.
-        EnsureRegistryDwordBestEffort(rootHive, TerminalServicesPoliciesSubKey, "fEnableTimeZoneRedirection", 0);
-
-        // Remove legacy tzsync autorun entries left on existing base images.
-        RemoveMatchingRegistryValuesBestEffort(rootHive, RunOnceSubKey, "tzsync");
-        RemoveMatchingRegistryValuesBestEffort(rootHive, RunSubKey, "tzsync");
-
-        if (disableTimeZoneScheduledTask)
-        {
-            ScheduleDisableTimeZoneSyncTaskBestEffort();
-        }
+        _ = GuestBackgroundHardening.ApplyMachineHiveHardening(rootHive);
     }
 
     internal static void TryDeletePreviousBinaryLeftover(string? currentExecutablePath = null)
@@ -772,6 +770,15 @@ public sealed class GuestControlServer : IAsyncDisposable
         NamedPipeServerStream? initialRailPipe = null;
         try
         {
+            bool needsDeferredBaseline = false;
+            if (IsGuestServiceRuntime)
+            {
+                needsDeferredBaseline = ApplyGuestSessionHardeningBestEffort(_logger, _vpnExecutablePathForAcl, _serviceName);
+                _ = GuestProfileInitializer.EnsureUserProfileInitialized(
+                    SandvisorConstants.DefaultGuestUsername,
+                    _logger);
+            }
+
             if (_tcpListener is not null)
             {
                 _tcpListener.Start();
@@ -816,16 +823,19 @@ public sealed class GuestControlServer : IAsyncDisposable
                     CancellationToken.None);
             }
 
-            if (IsGuestServiceRuntime)
-            {
-                ApplyGuestSessionHardeningBestEffort(_logger, _vpnExecutablePathForAcl);
-                _ = GuestProfileInitializer.EnsureUserProfileInitialized(
-                    SandvisorConstants.DefaultGuestUsername,
-                    _logger);
-            }
-
             _telemetryCollector.Start();
             _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_shutdownCts.Token), CancellationToken.None);
+
+            if (needsDeferredBaseline)
+            {
+                _backgroundHardeningTask = Task.Run(
+                    () => GuestBackgroundHardening.RunDeferredBaselinePassBestEffort(
+                        _serviceName,
+                        SandvisorConstants.DefaultGuestUsername,
+                        _telemetryCollector,
+                        _shutdownCts.Token),
+                    CancellationToken.None);
+            }
         }
         catch
         {
@@ -1106,6 +1116,7 @@ public sealed class GuestControlServer : IAsyncDisposable
 
         await AwaitTaskIgnoreShutdownErrorsAsync(_acceptLoopTask).ConfigureAwait(false);
         await AwaitTaskIgnoreShutdownErrorsAsync(_railTrackerAcceptLoopTask).ConfigureAwait(false);
+        await AwaitTaskIgnoreShutdownErrorsAsync(_backgroundHardeningTask).ConfigureAwait(false);
 
         Task[] pendingClients = [.. _activeClients.Values, .. _activeRailPipeClients.Values];
         if (pendingClients.Length > 0)
@@ -4288,7 +4299,7 @@ public sealed class GuestControlServer : IAsyncDisposable
         return Task.CompletedTask;
     }
 
-    private static bool TryEnablePrivilege(string privilegeName)
+    internal static bool TryEnablePrivilege(string privilegeName)
     {
         try
         {
@@ -4458,138 +4469,6 @@ public sealed class GuestControlServer : IAsyncDisposable
         finally
         {
             _activeClients.TryRemove(clientId, out _);
-        }
-    }
-
-    private static void EnsureRegistryDwordBestEffort(
-        RegistryKey rootHive,
-        string subKeyPath,
-        string valueName,
-        int desiredValue)
-    {
-        try
-        {
-            using RegistryKey? key = rootHive.CreateSubKey(subKeyPath, writable: true);
-            if (key is null)
-            {
-                return;
-            }
-
-            if (key.GetValue(valueName) is not int current || current != desiredValue)
-            {
-                key.SetValue(valueName, desiredValue, RegistryValueKind.DWord);
-            }
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // Best-effort guest policy hardening.
-        }
-        catch (SecurityException)
-        {
-            // Best-effort guest policy hardening.
-        }
-        catch (IOException)
-        {
-            // Best-effort guest policy hardening.
-        }
-    }
-
-    private static void RemoveMatchingRegistryValuesBestEffort(
-        RegistryKey rootHive,
-        string subKeyPath,
-        string needle)
-    {
-        try
-        {
-            using RegistryKey? key = rootHive.OpenSubKey(subKeyPath, writable: true);
-            if (key is null)
-            {
-                return;
-            }
-
-            string[] valueNames = key.GetValueNames();
-            for (int i = 0; i < valueNames.Length; i++)
-            {
-                string valueName = valueNames[i];
-                bool matches = valueName.Contains(needle, StringComparison.OrdinalIgnoreCase);
-                if (!matches)
-                {
-                    object? rawValue = key.GetValue(
-                        valueName,
-                        defaultValue: null,
-                        RegistryValueOptions.DoNotExpandEnvironmentNames);
-
-                    if (rawValue is string stringValue)
-                    {
-                        matches = stringValue.Contains(needle, StringComparison.OrdinalIgnoreCase);
-                    }
-                    else if (rawValue is string[] multiStringValue)
-                    {
-                        for (int j = 0; j < multiStringValue.Length; j++)
-                        {
-                            if (multiStringValue[j].Contains(needle, StringComparison.OrdinalIgnoreCase))
-                            {
-                                matches = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if (matches)
-                {
-                    key.DeleteValue(valueName, throwOnMissingValue: false);
-                }
-            }
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // Best-effort guest policy hardening.
-        }
-        catch (SecurityException)
-        {
-            // Best-effort guest policy hardening.
-        }
-        catch (IOException)
-        {
-            // Best-effort guest policy hardening.
-        }
-    }
-
-    private static unsafe void ScheduleDisableTimeZoneSyncTaskBestEffort()
-    {
-        string schtasksPath = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
-        if (!File.Exists(schtasksPath))
-        {
-            return;
-        }
-
-        string commandLine = $"\"{schtasksPath}\" /Change /TN \"{SynchronizeTimeZoneTaskName}\" /DISABLE";
-        char[] commandLineBuffer = new char[commandLine.Length + 1];
-        commandLine.CopyTo(commandLineBuffer);
-
-        GuestSystemNative.StartupInfoW startupInfo = default;
-        startupInfo.Cb = (uint)sizeof(GuestSystemNative.StartupInfoW);
-
-        fixed (char* commandLinePtr = commandLineBuffer)
-        {
-            if (!GuestSystemNative.CreateProcessW(
-                    applicationName: schtasksPath,
-                    commandLine: commandLinePtr,
-                    processAttributes: nint.Zero,
-                    threadAttributes: nint.Zero,
-                    inheritHandles: false,
-                    creationFlags: GuestSystemNative.CreateNoWindow,
-                    environment: nint.Zero,
-                    currentDirectory: Environment.SystemDirectory,
-                    ref startupInfo,
-                    out GuestSystemNative.ProcessInformation processInfo))
-            {
-                return;
-            }
-
-            using var processHandle = new SafeKernelHandle(processInfo.ProcessHandle, ownsHandle: true);
-            using var threadHandle = new SafeKernelHandle(processInfo.ThreadHandle, ownsHandle: true);
         }
     }
 
@@ -4900,6 +4779,6 @@ internal static partial class GuestControlServerLog
     [LoggerMessage(
         EventId = 3017,
         Level = LogLevel.Information,
-        Message = "Applied legacy guest session policy hardening (UAC non-secure desktop and tzsync suppression).")]
+        Message = "Applied guest session and background optimization policy hardening.")]
     internal static partial void GuestSessionHardeningApplied(ILogger logger);
 }
