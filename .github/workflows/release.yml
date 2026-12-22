@@ -988,6 +988,18 @@ jobs:
       expected_sha256: ${{ needs.build-and-release.outputs.installer_sha256 }}
     secrets: inherit
 
+  publish-winget:
+    name: Submit Stable Release to WinGet
+    needs: [verify-ci, build-and-release]
+    if: needs.verify-ci.outputs.should_publish == 'true' && needs.verify-ci.outputs.is_prerelease != 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/publish-winget.yml
+    with:
+      tag: v${{ needs.verify-ci.outputs.version }}
+      expected_sha256: ${{ needs.build-and-release.outputs.installer_sha256 }}
+    secrets: inherit
+
   build-unsigned:
     name: Build Unsigned Test Installer (Manual Dispatch)
     needs: verify-ci
