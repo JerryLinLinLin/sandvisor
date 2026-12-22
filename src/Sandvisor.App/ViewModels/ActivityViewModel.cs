@@ -122,11 +122,14 @@ public sealed partial class ActivityTimelineItemViewModel : ObservableObject
         _ => IconKind.Settings,
     };
 
-    public bool IsIconActive => IsInProgress || Severity == ActivitySeverity.InProgress;
-
-    public bool IsIconError => !IsIconActive && Severity == ActivitySeverity.Error;
-
-    public bool IsIconWarn => !IsIconActive && Severity == ActivitySeverity.Warning;
+    public StatusIconState IconState => IsInProgress || Severity == ActivitySeverity.InProgress
+        ? StatusIconState.Active
+        : Severity switch
+        {
+            ActivitySeverity.Error => StatusIconState.Error,
+            ActivitySeverity.Warning => StatusIconState.Warning,
+            _ => StatusIconState.Neutral,
+        };
 
     public bool IsDotBlue => IsInProgress || Severity == ActivitySeverity.InProgress;
 

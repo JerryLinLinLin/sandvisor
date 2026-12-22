@@ -87,43 +87,23 @@
                         Classes.Selected="{Binding IsSelected}"
                         PointerPressed="OnActivityRowPointerPressed">
                   <Grid ColumnDefinitions="36,*,Auto">
-                    <!-- Col 0: Category Icon Badge -->
-                    <Border Grid.Column="0"
-                            Classes="ActivityIconBox"
-                            Classes.Active="{Binding IsIconActive}"
-                            Classes.Error="{Binding IsIconError}"
-                            Classes.Warn="{Binding IsIconWarn}"
-                            HorizontalAlignment="Left"
-                            VerticalAlignment="Center"
-                            ToolTip.Tip="{Binding CategoryLabel}">
-                      <controls:SvgIcon Kind="{Binding CategoryIcon}"
-                                        IconSize="14"
-                                        HorizontalAlignment="Center"
-                                        VerticalAlignment="Center" />
-                    </Border>
+                    <!-- Col 0: Status-Fused Category Icon (Scheme B Orbit Ring) -->
+                    <controls:StatusIcon Grid.Column="0"
+                                         Kind="{Binding CategoryIcon}"
+                                         State="{Binding IconState}"
+                                         HorizontalAlignment="Left"
+                                         VerticalAlignment="Center"
+                                         ToolTip.Tip="{Binding CategoryLabel}" />
 
-                    <!-- Col 1: Title (+ Pulsing Dot ONLY When In Progress) + Quiet Detail -->
+                    <!-- Col 1: Strictly Left-Aligned Title + Quiet Detail -->
                     <StackPanel Grid.Column="1"
                                 Spacing="2"
-                                Margin="4,0,16,0"
+                                Margin="2,0,16,0"
                                 VerticalAlignment="Center">
-                      <Grid ColumnDefinitions="Auto,*">
-                        <Panel Grid.Column="0"
-                               Width="15"
-                               Height="15"
-                               Margin="0,2,7,0"
-                               VerticalAlignment="Top"
-                               IsVisible="{Binding IsInProgress}">
-                          <Ellipse Classes="StatusPulseRing" />
-                          <Ellipse Classes="StatusDot Blue" />
-                        </Panel>
-                        <TextBlock Grid.Column="1"
-                                   Text="{Binding Title}"
-                                   FontSize="13.5"
-                                   FontWeight="Medium"
-                                   TextWrapping="Wrap"
-                                   VerticalAlignment="Center" />
-                      </Grid>
+                      <TextBlock Text="{Binding Title}"
+                                 FontSize="13.5"
+                                 FontWeight="Medium"
+                                 TextWrapping="Wrap" />
 
                       <TextBlock Text="{Binding Detail}"
                                  FontSize="12"
@@ -170,18 +150,11 @@
                   ColumnDefinitions="Auto,*"
                   Margin="0,0,10,0"
                   VerticalAlignment="Center">
-              <Border Grid.Column="0"
-                      Classes="ActivityIconBox"
-                      Classes.Active="{Binding SelectedEntry.IsIconActive, FallbackValue=False}"
-                      Classes.Error="{Binding SelectedEntry.IsIconError, FallbackValue=False}"
-                      Classes.Warn="{Binding SelectedEntry.IsIconWarn, FallbackValue=False}"
-                      Margin="0,0,10,0"
-                      VerticalAlignment="Center">
-                <controls:SvgIcon Kind="{Binding SelectedEntry.CategoryIcon, FallbackValue=Info}"
-                                  IconSize="14"
-                                  HorizontalAlignment="Center"
-                                  VerticalAlignment="Center" />
-              </Border>
+              <controls:StatusIcon Grid.Column="0"
+                                   Kind="{Binding SelectedEntry.CategoryIcon, FallbackValue=Info}"
+                                   State="{Binding SelectedEntry.IconState, FallbackValue=Neutral}"
+                                   Margin="0,0,10,0"
+                                   VerticalAlignment="Center" />
               <TextBlock Grid.Column="1"
                          Text="{Binding ActivityDetailTitle, Source={x:Static loc:Loc.Instance}}"
                          FontSize="14.5"

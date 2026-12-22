@@ -1932,16 +1932,9 @@
                               Orientation="Horizontal"
                               Spacing="10"
                               VerticalAlignment="Center">
-                    <Border Classes="ActivityIconBox"
-                            Classes.Active="{Binding SelectedDetail.IsIconActive, FallbackValue=False}"
-                            Classes.Warn="{Binding SelectedDetail.IsIconWarn, FallbackValue=False}"
-                            Classes.Error="{Binding SelectedDetail.IsIconError, FallbackValue=False}"
-                            VerticalAlignment="Center">
-                      <controls:SvgIcon Kind="{Binding SelectedDetail.HeaderIcon, FallbackValue=Info}"
-                                        IconSize="14"
-                                        HorizontalAlignment="Center"
-                                        VerticalAlignment="Center" />
-                    </Border>
+                    <controls:StatusIcon Kind="{Binding SelectedDetail.HeaderIcon, FallbackValue=Info}"
+                                         State="{Binding SelectedDetail.IconState, FallbackValue=Neutral}"
+                                         VerticalAlignment="Center" />
                     <TextBlock Text="{Binding SelectedDetail.HeaderTitle, FallbackValue=''}"
                                FontSize="14.5"
                                FontWeight="SemiBold"
