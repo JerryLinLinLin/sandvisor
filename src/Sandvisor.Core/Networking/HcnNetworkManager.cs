@@ -529,6 +529,7 @@ public sealed class HcnNetworkManager : IDisposable
     {
         var candidates = new List<(string Name, bool IsUp)>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<Guid, WindowsNetworkInterfaceMetadata> ifTable = WindowsNetworkInterfaceTable.TryQueryByGuid();
 
         try
         {
@@ -541,6 +542,14 @@ public sealed class HcnNetworkManager : IDisposable
                 }
 
                 if (networkInterface.OperationalStatus == OperationalStatus.NotPresent)
+                {
+                    continue;
+                }
+
+                if (ifTable.Count > 0
+                    && WindowsNetworkInterfaceTable.TryParseNetworkInterfaceGuid(networkInterface.Id, out Guid interfaceGuid)
+                    && ifTable.TryGetValue(interfaceGuid, out WindowsNetworkInterfaceMetadata metadata)
+                    && !metadata.IsPhysicalBridgeCandidate)
                 {
                     continue;
                 }

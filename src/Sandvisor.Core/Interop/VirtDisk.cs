@@ -548,6 +548,10 @@ internal static unsafe partial class VirtDisk
         char* lpszVolumeName,
         uint cchBufferLength);
 
+    [LibraryImport("kernel32.dll", EntryPoint = "SetVolumeMountPointW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial int SetVolumeMountPoint(string lpszVolumeMountPoint, string lpszVolumeName);
+
     [LibraryImport("kernel32.dll", EntryPoint = "DeleteVolumeMountPointW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial int DeleteVolumeMountPoint(string lpszVolumeMountPoint);

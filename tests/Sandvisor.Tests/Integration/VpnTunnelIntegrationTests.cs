@@ -637,13 +637,54 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
         Assert.NotNull(verifySizeMethod);
         int mibRowSize = Assert.IsType<int>(verifySizeMethod.Invoke(null, null));
         Assert.Equal(104, mibRowSize);
+        Assert.Equal(1352, WindowsNetworkInterfaceTable.NativeRowSize);
 
-        // Verify live host adapter enumeration filters out Loopback and Hyper-V vEthernet switches.
+        // Verify live GetIfTable2Ex metadata excludes NDIS filter drivers and localized idle WAN Miniports.
+        Dictionary<Guid, WindowsNetworkInterfaceMetadata> liveIfTable = WindowsNetworkInterfaceTable.TryQueryByGuid();
+        Assert.NotEmpty(liveIfTable);
+
+        Assert.True(WindowsNetworkInterfaceTable.ContainsHiddenMiniportStarNumber("Local Area Connection* 1"));
+        Assert.True(WindowsNetworkInterfaceTable.ContainsHiddenMiniportStarNumber("本地连接* 12"));
+        Assert.True(WindowsNetworkInterfaceTable.ContainsHiddenMiniportStarNumber("區域連線* 3"));
+        Assert.True(WindowsNetworkInterfaceTable.ContainsHiddenMiniportStarNumber("ローカル エリア接続* 4"));
+        Assert.False(WindowsNetworkInterfaceTable.ContainsHiddenMiniportStarNumber("WireGuard Tunnel"));
+
+        var filterDriverMeta = new WindowsNetworkInterfaceMetadata(
+            Guid.NewGuid(), "以太网-QoS 数据包计划程序-0000", 6u, 0u, 14u, 2u,
+            HardwareInterface: false, FilterInterface: true, ConnectorPresent: false, OperStatus: 1u);
+        var idleWanMiniportMeta = new WindowsNetworkInterfaceMetadata(
+            Guid.NewGuid(), "本地连接* 4", 131u, 0u, 0u, 3u,
+            HardwareInterface: false, FilterInterface: false, ConnectorPresent: false, OperStatus: 2u);
+        var activeRasVpnMeta = new WindowsNetworkInterfaceMetadata(
+            Guid.NewGuid(), "Corp IKEv2", 23u, 0u, 0u, 3u,
+            HardwareInterface: false, FilterInterface: false, ConnectorPresent: false, OperStatus: 1u);
+        var offlineWintunMeta = new WindowsNetworkInterfaceMetadata(
+            Guid.NewGuid(), "WireGuard * 1", 53u, 0u, 0u, 2u,
+            HardwareInterface: false, FilterInterface: false, ConnectorPresent: false, OperStatus: 2u);
+        var unpluggedPhysicalNicMeta = new WindowsNetworkInterfaceMetadata(
+            Guid.NewGuid(), "以太网", 6u, 0u, 14u, 2u,
+            HardwareInterface: true, FilterInterface: false, ConnectorPresent: true, OperStatus: 2u);
+
+        Assert.False(filterDriverMeta.IsPhysicalBridgeCandidate);
+        Assert.True(filterDriverMeta.IsExcludedForVpnDiscovery);
+        Assert.True(idleWanMiniportMeta.IsExcludedForVpnDiscovery);
+        Assert.False(activeRasVpnMeta.IsExcludedForVpnDiscovery);
+        Assert.False(offlineWintunMeta.IsExcludedForVpnDiscovery);
+        Assert.True(unpluggedPhysicalNicMeta.IsPhysicalBridgeCandidate);
+
+        // Verify live host adapter enumeration filters out Loopback, Hyper-V vEthernet switches, and NDIS filters.
         IReadOnlyList<HostVpnAdapterInfo> liveAdapters = HostVpnAdapterDiscovery.EnumerateHostVpnAdapters();
         Assert.All(
             liveAdapters,
             adapter =>
             {
+                if (WindowsNetworkInterfaceTable.TryParseNetworkInterfaceGuid(adapter.Id, out Guid adapterGuid)
+                    && liveIfTable.TryGetValue(adapterGuid, out WindowsNetworkInterfaceMetadata meta))
+                {
+                    Assert.False(meta.FilterInterface, $"NDIS filter interface '{adapter.Name}' must be excluded.");
+                    Assert.False(meta.IsExcludedForVpnDiscovery, $"Excluded interface '{adapter.Name}' leaked into VPN list.");
+                }
+
                 Assert.False(
                     adapter.Name.StartsWith("Loopback", StringComparison.OrdinalIgnoreCase),
                     $"Loopback adapter '{adapter.Name}' must be excluded.");

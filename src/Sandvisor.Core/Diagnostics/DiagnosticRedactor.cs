@@ -124,10 +124,10 @@ public sealed partial class DiagnosticRedactor
             _machineName = candidateMachine;
             string escaped = Regex.Escape(candidateMachine);
             _machineQualifiedUserRegex = new Regex(
-                $@"(?i)(?<![A-Za-z0-9_]){escaped}(?<sep>\\\\|\\)(?<user>[^\s\\""',;}}\]\r\n<>]+)",
+                $@"(?i)(?:(?<![A-Za-z0-9_])|(?<=(?-i:\\u(?:002[27]|003[CcEe]|000[AaDd])|\\[nrt]))){escaped}(?:(?<sep>\\\\\\\\)(?!(?-i:u(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe])))(?<user>(?:(?-i:\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{{4}}|(?:'|(?-i:\\\\?u)0027)(?=[^\s\\""',;}}\]\r\n<>=]|(?-i:\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{{4}})|[^\s\\""',;}}\]\r\n<>=])+)|(?<sep>\\\\)(?!(?-i:u(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe])))(?<user>(?:(?-i:\\u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{{4}}|(?:'|(?-i:\\u)0027)(?=[^\s\\""',;}}\]\r\n<>=]|(?-i:\\u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{{4}})|[^\s\\""',;}}\]\r\n<>=])+)|(?<sep>\\)(?!(?-i:u(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe])))(?<user>(?:'(?=[^\s\\""',;}}\]\r\n<>=])|[^\s\\""',;}}\]\r\n<>=])+))",
                 RegexOptions.CultureInvariant);
             _machineNameRegex = new Regex(
-                $@"(?i)(?<![A-Za-z0-9_-]){escaped}(?![A-Za-z0-9_-])",
+                $@"(?i)(?:(?<![A-Za-z0-9_-])|(?<=(?-i:\\u(?:002[27]|003[CcEe]|000[AaDd])|\\[nrt]))){escaped}(?![A-Za-z0-9_-])",
                 RegexOptions.CultureInvariant);
         }
     }
@@ -162,10 +162,10 @@ public sealed partial class DiagnosticRedactor
         result = DomainUserSidRegex().Replace(result, ReplaceSidMatch);
         result = JsonUncPathRegex().Replace(result, ReplaceUncMatch);
         result = UncPathRegex().Replace(result, ReplaceUncMatch);
-        result = DoubleQuotedKeyValueUserRegex().Replace(result, ReplaceKeyValueUserMatch);
-        result = EscapedKeyValueUserRegex().Replace(result, ReplaceKeyValueUserMatch);
-        result = SingleQuotedKeyValueUserRegex().Replace(result, ReplaceKeyValueUserMatch);
-        result = UnquotedKeyValueUserRegex().Replace(result, ReplaceKeyValueUserMatch);
+        result = ReplaceKeyValueUserPass(DoubleQuotedKeyValueUserRegex(), result, trimControlTail: false);
+        result = ReplaceKeyValueUserPass(EscapedKeyValueUserRegex(), result, trimControlTail: false);
+        result = ReplaceKeyValueUserPass(SingleQuotedKeyValueUserRegex(), result, trimControlTail: false);
+        result = ReplaceKeyValueUserPass(UnquotedKeyValueUserRegex(), result, trimControlTail: true);
         result = DoubleQuotedKeyValueHostRegex().Replace(result, ReplaceKeyValueHostMatch);
         result = EscapedKeyValueHostRegex().Replace(result, ReplaceKeyValueHostMatch);
         result = SingleQuotedKeyValueHostRegex().Replace(result, ReplaceKeyValueHostMatch);
@@ -175,7 +175,7 @@ public sealed partial class DiagnosticRedactor
 
         if (_machineQualifiedUserRegex is not null && _machineName is not null)
         {
-            result = _machineQualifiedUserRegex.Replace(result, ReplaceMachineQualifiedUserMatch);
+            result = ReplaceMachineQualifiedUserPass(_machineQualifiedUserRegex, result);
         }
 
         if (_machineNameRegex is not null && _machineName is not null)
@@ -278,19 +278,34 @@ public sealed partial class DiagnosticRedactor
         await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
     }
 
+    private enum QuoteEscapingMode
+    {
+        Plain = 0,
+        Json = 1,
+        NestedJson = 2,
+    }
+
     private string ReplaceUserProfileMatch(Match match)
     {
-        string user = match.Groups["user"].Value;
-        if (string.IsNullOrWhiteSpace(user)
-            || IsAlreadyRedactedToken(user)
-            || s_preservedProfileDirectories.Contains(user))
+        string prefix = match.Groups["prefix"].Value;
+        string rawUser = match.Groups["user"].Value;
+        bool allowDoubleEscaped = prefix.EndsWith("\\\\\\\\", StringComparison.Ordinal)
+            || prefix.StartsWith("\\\"", StringComparison.Ordinal)
+            || prefix.StartsWith("\\u0022", StringComparison.OrdinalIgnoreCase)
+            || prefix.StartsWith("\\\\u0027", StringComparison.OrdinalIgnoreCase)
+            || ContainsDoubleEscapedUnicode(rawUser);
+        string decodedUser = DecodeJsonUnicodeEscapes(rawUser, allowDoubleEscaped);
+        if (string.IsNullOrWhiteSpace(decodedUser)
+            || IsAlreadyRedactedToken(rawUser)
+            || IsAlreadyRedactedToken(decodedUser)
+            || s_preservedProfileDirectories.Contains(decodedUser))
         {
             return match.Value;
         }
 
-        string token = FormatToken("USER", user);
+        string token = FormatToken("USER", decodedUser);
         string suffix = match.Groups["suffix"].Success ? match.Groups["suffix"].Value : string.Empty;
-        return $"{match.Groups["prefix"].Value}{token}{suffix}";
+        return $"{prefix}{token}{suffix}";
     }
 
     private string ReplaceSidMatch(Match match)
@@ -316,60 +331,105 @@ public sealed partial class DiagnosticRedactor
         return $"{doubleSep}{FormatToken("HOST", host)}{sep}{share}";
     }
 
-    private string ReplaceKeyValueUserMatch(Match match)
+    private string ReplaceKeyValueUserPass(Regex regex, string sourceText, bool trimControlTail)
     {
+        Match match = regex.Match(sourceText);
+        if (!match.Success)
+        {
+            return sourceText;
+        }
+
+        var depthScanner = new JsonQuoteDepthScanner(sourceText);
+        var builder = new StringBuilder(sourceText.Length);
+        int cursor = 0;
+
+        while (match.Success)
+        {
+            builder.Append(sourceText, cursor, match.Index - cursor);
+            string replacement = ReplaceKeyValueUserMatch(match, ref depthScanner, trimControlTail, out int unconsumedTailLength);
+            builder.Append(replacement);
+
+            int nextCursor = match.Index + match.Length - unconsumedTailLength;
+            if (nextCursor <= match.Index)
+            {
+                nextCursor = match.Index + match.Length;
+            }
+
+            cursor = nextCursor;
+            match = cursor < sourceText.Length ? regex.Match(sourceText, cursor) : Match.Empty;
+        }
+
+        builder.Append(sourceText, cursor, sourceText.Length - cursor);
+        return builder.ToString();
+    }
+
+    private string ReplaceKeyValueUserMatch(
+        Match match,
+        ref JsonQuoteDepthScanner depthScanner,
+        bool trimControlTail,
+        out int unconsumedTailLength)
+    {
+        unconsumedTailLength = 0;
+        string key = match.Groups["key"].Value;
         string rawValue = match.Groups["val"].Value.Trim();
-        if (string.IsNullOrWhiteSpace(rawValue)
+        int jsonDepth = rawValue.Contains('\\') ? depthScanner.GetDepthAt(match.Index) : 0;
+
+        if (trimControlTail
+            && jsonDepth > 0
+            && TryTrimJsonControlEscapeTail(rawValue, jsonDepth, out string trimmedValue, out string controlTail))
+        {
+            rawValue = trimmedValue;
+            unconsumedTailLength = controlTail.Length;
+        }
+
+        QuoteEscapingMode escapingMode = ResolveQuoteEscapingMode(key, rawValue, jsonDepth);
+        bool allowDoubleEscaped = escapingMode == QuoteEscapingMode.NestedJson;
+        string decodedWhole = DecodeJsonUnicodeEscapes(rawValue, allowDoubleEscaped);
+        if (string.IsNullOrWhiteSpace(decodedWhole)
             || IsAlreadyRedactedToken(rawValue)
-            || s_preservedAccountNames.Contains(rawValue))
+            || IsAlreadyRedactedToken(decodedWhole)
+            || s_preservedAccountNames.Contains(decodedWhole))
         {
-            return match.Value;
+            return unconsumedTailLength > 0
+                ? match.Value[..^unconsumedTailLength]
+                : match.Value;
         }
 
-        int slashIndex = rawValue.LastIndexOf('\\');
-        if (slashIndex > 0 && slashIndex < rawValue.Length - 1)
+        if (TrySplitDomainAndUser(rawValue, escapingMode, out string domain, out string sep, out string user))
         {
-            int sepStart = slashIndex;
-            while (sepStart > 0 && rawValue[sepStart - 1] == '\\')
+            string decodedUser = DecodeJsonUnicodeEscapes(user, allowDoubleEscaped);
+            if (s_preservedAccountNames.Contains(decodedUser))
             {
-                sepStart--;
+                return unconsumedTailLength > 0
+                    ? match.Value[..^unconsumedTailLength]
+                    : match.Value;
             }
 
-            if (sepStart > 0)
-            {
-                string domain = rawValue[..sepStart];
-                string sep = rawValue[sepStart..(slashIndex + 1)];
-                string user = rawValue[(slashIndex + 1)..];
-                // Ignore escaped quotes like a\"b where the backslash is a JSON escape rather than DOMAIN\user.
-                if (user.Length > 0 && user[0] != '"')
-                {
-                    if (s_preservedAccountNames.Contains(user))
-                    {
-                        return match.Value;
-                    }
-
-                    string domainReplacement = s_preservedHostNames.Contains(domain)
-                        ? domain
-                        : FormatToken("HOST", domain);
-                    return $"{match.Groups["key"].Value}{domainReplacement}{sep}{FormatToken("USER", user)}";
-                }
-            }
+            string decodedDomain = DecodeJsonUnicodeEscapes(domain, allowDoubleEscaped);
+            string domainReplacement = s_preservedHostNames.Contains(decodedDomain)
+                ? domain
+                : FormatToken("HOST", decodedDomain);
+            return $"{key}{domainReplacement}{sep}{FormatToken("USER", decodedUser)}";
         }
 
-        return $"{match.Groups["key"].Value}{FormatToken("USER", rawValue)}";
+        return $"{key}{FormatToken("USER", decodedWhole)}";
     }
 
     private string ReplaceKeyValueHostMatch(Match match)
     {
+        string key = match.Groups["key"].Value;
         string rawValue = match.Groups["val"].Value;
-        if (string.IsNullOrWhiteSpace(rawValue)
+        bool allowDoubleEscaped = ResolveQuoteEscapingMode(key, rawValue, jsonDepth: 0) == QuoteEscapingMode.NestedJson;
+        string decodedValue = DecodeJsonUnicodeEscapes(rawValue, allowDoubleEscaped);
+        if (string.IsNullOrWhiteSpace(decodedValue)
             || IsAlreadyRedactedToken(rawValue)
-            || s_preservedHostNames.Contains(rawValue))
+            || IsAlreadyRedactedToken(decodedValue)
+            || s_preservedHostNames.Contains(decodedValue))
         {
             return match.Value;
         }
 
-        return $"{match.Groups["key"].Value}{FormatToken("HOST", rawValue)}";
+        return $"{key}{FormatToken("HOST", decodedValue)}";
     }
 
     private string ReplaceXmlComputerMatch(Match match)
@@ -391,18 +451,438 @@ public sealed partial class DiagnosticRedactor
         return FormatToken("EMAIL", email);
     }
 
-    private string ReplaceMachineQualifiedUserMatch(Match match)
+    private string ReplaceMachineQualifiedUserPass(Regex regex, string sourceText)
     {
-        string user = match.Groups["user"].Value;
-        string sep = match.Groups["sep"].Value;
-        string hostToken = FormatToken("HOST", _machineName!);
-        if (s_preservedAccountNames.Contains(user) || IsAlreadyRedactedToken(user))
+        Match match = regex.Match(sourceText);
+        if (!match.Success)
         {
-            return $"{hostToken}{sep}{user}";
+            return sourceText;
         }
 
-        return $"{hostToken}{sep}{FormatToken("USER", user)}";
+        var depthScanner = new JsonQuoteDepthScanner(sourceText);
+        var builder = new StringBuilder(sourceText.Length);
+        int cursor = 0;
+
+        while (match.Success)
+        {
+            builder.Append(sourceText, cursor, match.Index - cursor);
+            string replacement = ReplaceMachineQualifiedUserMatch(match, ref depthScanner, out int unconsumedTailLength);
+            builder.Append(replacement);
+
+            int nextCursor = match.Index + match.Length - unconsumedTailLength;
+            if (nextCursor <= match.Index)
+            {
+                nextCursor = match.Index + match.Length;
+            }
+
+            cursor = nextCursor;
+            match = cursor < sourceText.Length ? regex.Match(sourceText, cursor) : Match.Empty;
+        }
+
+        builder.Append(sourceText, cursor, sourceText.Length - cursor);
+        return builder.ToString();
     }
+
+    private string ReplaceMachineQualifiedUserMatch(
+        Match match,
+        ref JsonQuoteDepthScanner depthScanner,
+        out int unconsumedTailLength)
+    {
+        unconsumedTailLength = 0;
+        string rawUser = match.Groups["user"].Value;
+        string sep = match.Groups["sep"].Value;
+        string hostToken = FormatToken("HOST", _machineName!);
+        bool mayBeJsonControlEscape = rawUser.Length > 0 && IsJsonControlEscapeChar(rawUser[0]) && sep.Length <= 2;
+        int jsonDepth = (mayBeJsonControlEscape || sep.Length >= 2) ? depthScanner.GetDepthAt(match.Index) : 0;
+
+        // Inside JSON strings, a single \n/\r/\t (or \\n/\\r/\\t in nested JSON) is a control escape,
+        // never a MACHINE\user separator; redact only the machine name and leave the control tail unconsumed
+        // so subsequent occurrences on later JSON lines are matched normally on the next cursor step.
+        if (mayBeJsonControlEscape
+            && ((jsonDepth == 1 && sep.Length == 1) || (jsonDepth >= 2 && sep.Length is 1 or 2)))
+        {
+            unconsumedTailLength = sep.Length + rawUser.Length;
+            return hostToken;
+        }
+
+        bool allowDoubleEscaped = sep.Length >= 4 || jsonDepth >= 2 || ContainsDoubleEscapedUnicode(rawUser);
+        string decodedUser = sep.Length >= 2 || allowDoubleEscaped
+            ? DecodeJsonUnicodeEscapes(rawUser, allowDoubleEscaped)
+            : rawUser;
+        if (s_preservedAccountNames.Contains(decodedUser)
+            || IsAlreadyRedactedToken(rawUser)
+            || IsAlreadyRedactedToken(decodedUser))
+        {
+            return $"{hostToken}{sep}{rawUser}";
+        }
+
+        return $"{hostToken}{sep}{FormatToken("USER", decodedUser)}";
+    }
+
+    private static QuoteEscapingMode ResolveQuoteEscapingMode(string key, string rawValue, int jsonDepth)
+    {
+        if (jsonDepth >= 2
+            || key.EndsWith("\\\"", StringComparison.Ordinal)
+            || key.EndsWith("\\u0022", StringComparison.OrdinalIgnoreCase)
+            || key.EndsWith("\\\\u0027", StringComparison.OrdinalIgnoreCase))
+        {
+            return QuoteEscapingMode.NestedJson;
+        }
+
+        if (key.EndsWith('"'))
+        {
+            return QuoteEscapingMode.Json;
+        }
+
+        return ContainsDoubleEscapedUnicode(rawValue)
+            ? QuoteEscapingMode.NestedJson
+            : QuoteEscapingMode.Plain;
+    }
+
+    private struct JsonQuoteDepthScanner(string text)
+    {
+        private readonly string _text = text;
+        private int _cursor;
+        private bool _inDoubleQuote;
+        private bool _inNestedEscapedQuote;
+
+        public int GetDepthAt(int position)
+        {
+            if (string.IsNullOrEmpty(_text) || position <= 0)
+            {
+                return 0;
+            }
+
+            if (position < _cursor)
+            {
+                _cursor = 0;
+                _inDoubleQuote = false;
+                _inNestedEscapedQuote = false;
+            }
+
+            int limit = Math.Min(position, _text.Length);
+            while (_cursor < limit)
+            {
+                char ch = _text[_cursor];
+                if (ch is '\n' or '\r')
+                {
+                    _inDoubleQuote = false;
+                    _inNestedEscapedQuote = false;
+                    _cursor++;
+                    continue;
+                }
+
+                if (!_inDoubleQuote)
+                {
+                    if (ch == '"')
+                    {
+                        _inDoubleQuote = true;
+                    }
+
+                    _cursor++;
+                    continue;
+                }
+
+                if (ch == '"')
+                {
+                    _inDoubleQuote = false;
+                    _inNestedEscapedQuote = false;
+                    _cursor++;
+                    continue;
+                }
+
+                if (ch == '\\')
+                {
+                    if (_cursor + 1 < limit && _text[_cursor + 1] == '"')
+                    {
+                        _inNestedEscapedQuote = !_inNestedEscapedQuote;
+                        _cursor += 2;
+                        continue;
+                    }
+
+                    if (_cursor + 5 < limit
+                        && _text[_cursor + 1] == 'u'
+                        && _text[_cursor + 2] == '0'
+                        && _text[_cursor + 3] == '0'
+                        && _text[_cursor + 4] == '2'
+                        && _text[_cursor + 5] == '2')
+                    {
+                        _inNestedEscapedQuote = !_inNestedEscapedQuote;
+                        _cursor += 6;
+                        continue;
+                    }
+
+                    _cursor += _cursor + 1 < limit ? 2 : 1;
+                    continue;
+                }
+
+                _cursor++;
+            }
+
+            if (!_inDoubleQuote)
+            {
+                return 0;
+            }
+
+            return _inNestedEscapedQuote ? 2 : 1;
+        }
+    }
+
+    private static bool TryTrimJsonControlEscapeTail(
+        string rawValue,
+        int jsonDepth,
+        out string trimmedValue,
+        out string controlTail)
+    {
+        trimmedValue = rawValue;
+        controlTail = string.Empty;
+
+        int i = 0;
+        while (i < rawValue.Length)
+        {
+            if (rawValue[i] != '\\')
+            {
+                i++;
+                continue;
+            }
+
+            int runStart = i;
+            while (i < rawValue.Length && rawValue[i] == '\\')
+            {
+                i++;
+            }
+
+            int runLength = i - runStart;
+            if (i >= rawValue.Length)
+            {
+                break;
+            }
+
+            if (IsJsonControlEscapeChar(rawValue[i]))
+            {
+                bool isControlEscape = jsonDepth == 1
+                    ? (runLength & 1) == 1
+                    : (runLength % 4) is 1 or 2;
+
+                if (isControlEscape)
+                {
+                    int escapeSlashes = jsonDepth == 1
+                        ? 1
+                        : (runLength % 4);
+                    int splitIndex = i - escapeSlashes;
+                    if (splitIndex > 0)
+                    {
+                        trimmedValue = rawValue[..splitIndex];
+                        controlTail = rawValue[splitIndex..];
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsJsonControlEscapeChar(char ch) =>
+        ch is 'n' or 'r' or 't';
+
+    private static bool ContainsDoubleEscapedUnicode(string value)
+    {
+        if (string.IsNullOrEmpty(value) || value.IndexOf("\\\\u", StringComparison.Ordinal) < 0)
+        {
+            return false;
+        }
+
+        int i = 0;
+        while (i < value.Length)
+        {
+            if (value[i] != '\\')
+            {
+                i++;
+                continue;
+            }
+
+            int runStart = i;
+            while (i < value.Length && value[i] == '\\')
+            {
+                i++;
+            }
+
+            int runLength = i - runStart;
+            int lastSlash = i - 1;
+            if ((runLength % 4) == 2
+                && IsUnicodeEscapeAt(value, lastSlash)
+                && ushort.TryParse(
+                    value.AsSpan(lastSlash + 2, 4),
+                    NumberStyles.HexNumber,
+                    CultureInfo.InvariantCulture,
+                    out ushort codeUnit)
+                && (runStart == 0
+                    || runLength >= 6
+                    || codeUnit is >= 0x0080 or 0x0026 or 0x0027 or 0x002B or 0x0060))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TrySplitDomainAndUser(
+        string rawValue,
+        QuoteEscapingMode escapingMode,
+        out string domain,
+        out string sep,
+        out string user)
+    {
+        domain = string.Empty;
+        sep = string.Empty;
+        user = string.Empty;
+
+        int cursor = rawValue.Length - 1;
+        while (cursor > 0)
+        {
+            if (rawValue[cursor] != '\\')
+            {
+                cursor--;
+                continue;
+            }
+
+            int runEnd = cursor;
+            int runStart = cursor;
+            while (runStart > 0 && rawValue[runStart - 1] == '\\')
+            {
+                runStart--;
+            }
+
+            if (runStart > 0 && runEnd + 1 < rawValue.Length)
+            {
+                int runLength = runEnd - runStart + 1;
+                int separatorLength = ComputeDomainSeparatorLength(rawValue, runEnd, runLength, escapingMode);
+
+                if (separatorLength > 0)
+                {
+                    domain = rawValue[..runStart];
+                    sep = rawValue[runStart..(runStart + separatorLength)];
+                    user = rawValue[(runStart + separatorLength)..];
+                    if (user.Length > 0 && user[0] != '"')
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            cursor = runStart - 1;
+        }
+
+        return false;
+    }
+
+    private static int ComputeDomainSeparatorLength(
+        string rawValue,
+        int runEnd,
+        int runLength,
+        QuoteEscapingMode escapingMode)
+    {
+        if (escapingMode == QuoteEscapingMode.NestedJson)
+        {
+            if (IsUnicodeEscapeAt(rawValue, runEnd))
+            {
+                // In double-serialized JSON, domain separators are 4 backslashes (\\\\), while Unicode escapes
+                // carry either 2 backslashes (\\uXXXX from inner JSON) or 1 backslash (\uXXXX from outer STJ).
+                int remainder = runLength % 4;
+                int escapeSlashes = remainder switch
+                {
+                    1 => 1,
+                    2 => 2,
+                    3 => 1,
+                    _ => 0,
+                };
+                return runLength - escapeSlashes;
+            }
+
+            if (rawValue[runEnd + 1] == '"' && (runLength & 1) == 1)
+            {
+                return runLength - 1;
+            }
+
+            return runLength;
+        }
+
+        if (IsUnicodeEscapeAt(rawValue, runEnd)
+            || (escapingMode == QuoteEscapingMode.Json && rawValue[runEnd + 1] == '"'))
+        {
+            return (runLength & 1) == 1 ? runLength - 1 : runLength;
+        }
+
+        return runLength;
+    }
+
+    private static string DecodeJsonUnicodeEscapes(string value, bool allowDoubleEscaped)
+    {
+        if (string.IsNullOrEmpty(value) || value.IndexOf("\\u", StringComparison.Ordinal) < 0)
+        {
+            return value;
+        }
+
+        var builder = new StringBuilder(value.Length);
+        int i = 0;
+        while (i < value.Length)
+        {
+            if (allowDoubleEscaped
+                && value[i] == '\\'
+                && i + 3 < value.Length
+                && value[i + 1] == '\\'
+                && value[i + 2] == '\\'
+                && value[i + 3] == '\\')
+            {
+                builder.Append("\\\\\\\\");
+                i += 4;
+                continue;
+            }
+
+            if (allowDoubleEscaped
+                && value[i] == '\\'
+                && IsUnicodeEscapeAt(value, i + 1)
+                && ushort.TryParse(value.AsSpan(i + 3, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ushort doubleCodeUnit))
+            {
+                builder.Append((char)doubleCodeUnit);
+                i += 7;
+                continue;
+            }
+
+            if (!allowDoubleEscaped && value[i] == '\\' && i + 1 < value.Length && value[i + 1] == '\\')
+            {
+                builder.Append('\\');
+                builder.Append('\\');
+                i += 2;
+                continue;
+            }
+
+            if (IsUnicodeEscapeAt(value, i)
+                && ushort.TryParse(value.AsSpan(i + 2, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ushort codeUnit))
+            {
+                builder.Append((char)codeUnit);
+                i += 6;
+                continue;
+            }
+
+            builder.Append(value[i]);
+            i++;
+        }
+
+        return builder.ToString();
+    }
+
+    private static bool IsUnicodeEscapeAt(string value, int backslashIndex) =>
+        backslashIndex >= 0
+        && backslashIndex + 5 < value.Length
+        && value[backslashIndex] == '\\'
+        && value[backslashIndex + 1] == 'u'
+        && char.IsAsciiHexDigit(value[backslashIndex + 2])
+        && char.IsAsciiHexDigit(value[backslashIndex + 3])
+        && char.IsAsciiHexDigit(value[backslashIndex + 4])
+        && char.IsAsciiHexDigit(value[backslashIndex + 5]);
 
     private string FormatToken(string kind, string rawValue)
     {
@@ -477,19 +957,19 @@ public sealed partial class DiagnosticRedactor
     [GeneratedRegex("(?i)\\b(?<scheme>(?:https?|ftp|rdp|socks5?)://)[^/\\s:@\"'\\\\]+:[^/\\s@\"'\\\\]+@", RegexOptions.CultureInvariant)]
     private static partial Regex UrlCredentialsRegex();
 
-    [GeneratedRegex("(?i)(?<prefix>(?:[A-Za-z]:)?(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/)Users(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/))(?<user>[^\\\\/\"\\r\\n<>|:*?]+?)(?<suffix>\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?:(?<prefix>(?:[A-Za-z]:)?\\\\\\\\\\\\\\\\Users\\\\\\\\\\\\\\\\)(?<user>(?:(?-i:\\\\\\\\?u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>\\\\\\\\\\\\\\\\)|(?<prefix>(?:[A-Za-z]:)?\\\\\\\\Users\\\\\\\\)(?<user>(?:(?-i:\\\\u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>\\\\\\\\)|(?<prefix>(?:[A-Za-z]:)?/Users/)(?<user>(?:(?-i:\\\\\\\\?u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>/)|(?<prefix>(?:[A-Za-z]:)?(?:\\\\|/)Users(?:\\\\|/))(?<user>[^\\\\/\"\\r\\n<>|:*?]+?)(?<suffix>\\\\|/))", RegexOptions.CultureInvariant)]
     private static partial Regex UserProfileWithTrailingSeparatorRegex();
 
-    [GeneratedRegex("(?i)(?<prefix>\"(?:[A-Za-z]:)?(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/)Users(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/))(?<user>[^\\\\/\"\\r\\n<>|:*?]+?)(?<suffix>\")", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?:(?<prefix>\"(?:[A-Za-z]:)?\\\\\\\\\\\\\\\\Users\\\\\\\\\\\\\\\\)(?<user>(?:(?-i:\\\\\\\\?u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>\")|(?<prefix>\"(?:[A-Za-z]:)?(?:\\\\\\\\|/)Users(?:\\\\\\\\|/))(?<user>(?:(?-i:\\\\u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>\")|(?<prefix>\"(?:[A-Za-z]:)?(?:\\\\|/)Users(?:\\\\|/))(?<user>[^\\\\/\"\\r\\n<>|:*?]+?)(?<suffix>\"))", RegexOptions.CultureInvariant)]
     private static partial Regex DoubleQuotedUserProfileAtBoundaryRegex();
 
-    [GeneratedRegex("(?i)(?<prefix>'(?:[A-Za-z]:)?(?:\\\\\\\\|\\\\|/)Users(?:\\\\\\\\|\\\\|/))(?<user>[^\\\\/\"'\\r\\n<>|:*?]+?)(?<suffix>')", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<prefix>(?<q>'|(?-i:\\\\\\\\?u)0027)(?:[A-Za-z]:)?(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/)Users(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/))(?<user>(?:(?!\\k<q>)(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"'\\r\\n<>|:*?]))+?)(?<suffix>\\k<q>)", RegexOptions.CultureInvariant)]
     private static partial Regex SingleQuotedUserProfileAtBoundaryRegex();
 
-    [GeneratedRegex("(?i)(?<prefix>(?<q>\\\\u0022|\\\\\")(?:[A-Za-z]:)?(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/)Users(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/))(?<user>(?:(?!\\k<q>)[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>\\k<q>)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<prefix>(?<q>(?-i:\\\\\\\\?u)0022|\\\\\")(?:[A-Za-z]:)?(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/)Users(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/))(?<user>(?:(?!\\k<q>)(?:(?-i:\\\\\\\\?u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?]))+?)(?<suffix>\\k<q>)", RegexOptions.CultureInvariant)]
     private static partial Regex EscapedQuotedUserProfileAtBoundaryRegex();
 
-    [GeneratedRegex("(?i)(?<prefix>(?:[A-Za-z]:)?(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/)Users(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/))(?<user>[^\\\\/\"\\r\\n<>|:*?\\s,;\\)\\]]+?)(?=$|[\"\\s,;\\)\\]]|\\\\\"|\\\\u0022)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?:(?<prefix>(?:[A-Za-z]:)?\\\\\\\\\\\\\\\\Users\\\\\\\\\\\\\\\\)(?<user>(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|(?:'|(?-i:\\\\\\\\?u)0027)(?=[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]]|(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4})|[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]])+)|(?<prefix>(?:[A-Za-z]:)?(?:\\\\\\\\|/)Users(?:\\\\\\\\|/))(?<user>(?:(?-i:\\\\u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|(?:'|(?-i:\\\\u)0027)(?=[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]]|(?-i:\\\\u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4})|[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]])+)|(?<prefix>(?:[A-Za-z]:)?(?:\\\\|/)Users(?:\\\\|/))(?<user>(?:'(?=[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]])|[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]])+))(?=$|[\"'\\s,;\\)\\]]|\\\\\"|(?-i:\\\\\\\\?[nrt])|(?-i:\\\\\\\\?u)(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))", RegexOptions.CultureInvariant)]
     private static partial Regex UserProfileAtBoundaryRegex();
 
     [GeneratedRegex("(?i)\\bS-1-5-21-\\d+-\\d+-\\d+(?:-\\d+)?\\b", RegexOptions.CultureInvariant)]
@@ -498,31 +978,31 @@ public sealed partial class DiagnosticRedactor
     [GeneratedRegex("(?<![\\\\/:A-Za-z0-9])(?<lead>\\\\\\\\\\\\\\\\)(?<host>[A-Za-z0-9][A-Za-z0-9._-]{0,62})(?<sep>\\\\\\\\)(?<share>[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]]+)", RegexOptions.CultureInvariant)]
     private static partial Regex JsonUncPathRegex();
 
-    [GeneratedRegex("(?<![\\\\/:A-Za-z0-9])(?<lead>\\\\\\\\)(?<host>[A-Za-z0-9][A-Za-z0-9._-]{0,62})(?<sep>\\\\)(?<share>[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]]+)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?<![\\\\/:A-Za-z0-9])(?<lead>\\\\\\\\)(?!(?-i:u[0-9A-Fa-f]{4}))(?<host>[A-Za-z0-9][A-Za-z0-9._-]{0,62})(?<sep>\\\\)(?!(?-i:u[0-9A-Fa-f]{4})|\")(?<share>[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]]+)", RegexOptions.CultureInvariant)]
     private static partial Regex UncPathRegex();
 
-    [GeneratedRegex("(?i)(?<key>\\b(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)\"?[ \\t]*[=:][ \\t]*\")(?<val>(?:\\\\.|[^\"\\\\\\r\\n<>])+)(?=\")", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)\"?[ \\t]*[=:][ \\t]*\")(?<val>(?:\\\\.|[^\"\\\\\\r\\n<>])+)(?=\")", RegexOptions.CultureInvariant)]
     private static partial Regex DoubleQuotedKeyValueUserRegex();
 
-    [GeneratedRegex("(?i)(?<key>(?:\\\\u0022|\\\\\"|(?<!\\w))(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)(?:\\\\u0022|\\\\\")?[ \\t]*[=:][ \\t]*(?<q>\\\\u0022|\\\\\"))(?<val>(?:(?!\\k<q>)[^\\r\\n<>])+)(?=\\k<q>)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:(?-i:\\\\\\\\?u)0022|\\\\\"|(?<!\\w)|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)(?:(?-i:\\\\\\\\?u)0022|\\\\\")?[ \\t]*[=:][ \\t]*(?<q>(?-i:\\\\\\\\?u)0022|\\\\\"))(?<val>(?:(?!\\k<q>)[^\\r\\n<>])+)(?=\\k<q>)", RegexOptions.CultureInvariant)]
     private static partial Regex EscapedKeyValueUserRegex();
 
-    [GeneratedRegex("(?i)(?<key>\\b(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)'?[ \\t]*[=:][ \\t]*')(?<val>[^'\\r\\n<>]+)(?=')", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)(?:'|(?-i:\\\\\\\\?u)0027)?[ \\t]*[=:][ \\t]*(?<q>'|(?-i:\\\\\\\\?u)0027))(?<val>(?:(?!\\k<q>)[^'\\r\\n<>])+)(?=\\k<q>)", RegexOptions.CultureInvariant)]
     private static partial Regex SingleQuotedKeyValueUserRegex();
 
-    [GeneratedRegex("(?i)(?<key>\\b(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)[ \\t]*[=:][ \\t]*)(?!')(?<val>(?:NT AUTHORITY(?:\\\\\\\\|\\\\)[^\"'\\\\\\s,;}\\]\\r\\n<>]+|(?:(?:'(?=[^\"'\\\\\\s,;}\\]\\r\\n<>])|[^\"'\\\\\\s,;}\\]\\r\\n<>])+)(?:(?:\\\\\\\\|\\\\)(?!u0022)(?:'(?=[^\"'\\\\\\s,;}\\]\\r\\n<>])|[^\"'\\\\\\s,;}\\]\\r\\n<>])+)*))", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)[ \\t]*[=:][ \\t]*)(?!'|(?-i:\\\\\\\\?u)0027)(?<val>(?:NT AUTHORITY(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\)(?!(?-i:u(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe])))(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|(?:'|(?-i:\\\\\\\\?u)0027)(?=[^\"'\\\\\\s,;}\\]\\r\\n<>=]|(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4})|[^\"'\\\\\\s,;}\\]\\r\\n<>=])+|(?:(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|(?:'|(?-i:\\\\\\\\?u)0027)(?=[^\"'\\\\\\s,;}\\]\\r\\n<>=]|(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4})|[^\"'\\\\\\s,;}\\]\\r\\n<>=])+)(?:(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\)(?!(?-i:u(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe])))(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|(?:'|(?-i:\\\\\\\\?u)0027)(?=[^\"'\\\\\\s,;}\\]\\r\\n<>=]|(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4})|[^\"'\\\\\\s,;}\\]\\r\\n<>=])+)*))", RegexOptions.CultureInvariant)]
     private static partial Regex UnquotedKeyValueUserRegex();
 
-    [GeneratedRegex("(?i)(?<key>\\b(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)\"?[ \\t]*[=:][ \\t]*\")(?<val>(?:\\\\.|[^\"\\\\\\r\\n<>])+)(?=\")", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)\"?[ \\t]*[=:][ \\t]*\")(?<val>(?:\\\\.|[^\"\\\\\\r\\n<>])+)(?=\")", RegexOptions.CultureInvariant)]
     private static partial Regex DoubleQuotedKeyValueHostRegex();
 
-    [GeneratedRegex("(?i)(?<key>(?:\\\\u0022|\\\\\"|(?<!\\w))(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)(?:\\\\u0022|\\\\\")?[ \\t]*[=:][ \\t]*(?<q>\\\\u0022|\\\\\"))(?<val>(?:(?!\\k<q>)[^\\r\\n<>])+)(?=\\k<q>)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:(?-i:\\\\\\\\?u)0022|\\\\\"|(?<!\\w)|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)(?:(?-i:\\\\\\\\?u)0022|\\\\\")?[ \\t]*[=:][ \\t]*(?<q>(?-i:\\\\\\\\?u)0022|\\\\\"))(?<val>(?:(?!\\k<q>)[^\\r\\n<>])+)(?=\\k<q>)", RegexOptions.CultureInvariant)]
     private static partial Regex EscapedKeyValueHostRegex();
 
-    [GeneratedRegex("(?i)(?<key>\\b(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)'?[ \\t]*[=:][ \\t]*')(?<val>[^'\\r\\n<>]+)(?=')", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)(?:'|(?-i:\\\\\\\\?u)0027)?[ \\t]*[=:][ \\t]*(?<q>'|(?-i:\\\\\\\\?u)0027))(?<val>(?:(?!\\k<q>)[^'\\r\\n<>])+)(?=\\k<q>)", RegexOptions.CultureInvariant)]
     private static partial Regex SingleQuotedKeyValueHostRegex();
 
-    [GeneratedRegex("(?i)(?<key>\\b(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)[ \\t]*[=:][ \\t]*)(?<val>[^\"'\\\\\\s,;}\\]\\r\\n<>]+)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)[ \\t]*[=:][ \\t]*)(?!'|(?-i:\\\\\\\\?u)0027)(?<val>(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\"'\\\\\\s,;}\\]\\r\\n<>])+)", RegexOptions.CultureInvariant)]
     private static partial Regex UnquotedKeyValueHostRegex();
 
     [GeneratedRegex("<Computer>(?<host>[^<\\r\\n]+)</Computer>", RegexOptions.CultureInvariant)]

@@ -339,6 +339,7 @@ internal static unsafe partial class GuestSystemNative
     internal const uint KeyQueryValue = 0x0001u;
     internal const uint KeySetValue = 0x0002u;
     internal const uint KeyWow6464Key = 0x0100u;
+    internal const int ErrorSharingViolation = 32;
 
     internal const uint ScManagerConnect = 0x0001u;
     internal const uint ServiceChangeConfig = 0x0002u;

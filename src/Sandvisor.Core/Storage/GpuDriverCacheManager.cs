@@ -470,66 +470,6 @@ public sealed partial class GpuDriverCacheManager
         return sb.ToString();
     }
 
-    public static int ParseBasicDataPartitionNumber(string diskpartOutput)
-    {
-        List<(int PartitionNumber, int SizeValue, string SizeUnit, string TypeName)> rows = [];
-        bool pastSeparator = false;
-
-        using var reader = new StringReader(diskpartOutput);
-        while (reader.ReadLine() is string rawLine)
-        {
-            string trimmed = rawLine.Trim();
-            if (trimmed.Length == 0)
-            {
-                continue;
-            }
-
-            if (trimmed.StartsWith("---", StringComparison.Ordinal))
-            {
-                pastSeparator = true;
-                rows.Clear();
-                continue;
-            }
-
-            if (!pastSeparator)
-            {
-                continue;
-            }
-
-            Match match = DiskpartPartitionRowRegex().Match(rawLine);
-            if (match.Success
-                && int.TryParse(match.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int partNum)
-                && int.TryParse(match.Groups[3].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int sizeVal))
-            {
-                rows.Add((partNum, sizeVal, match.Groups[4].Value, match.Groups[2].Value.Trim()));
-            }
-        }
-
-        // Convert-to-GPT on disks > 128 MB automatically creates Partition 1 as 16 MB MSR;
-        // our formatted NTFS volume is always the largest / last primary data partition.
-        for (int i = rows.Count - 1; i >= 0; i--)
-        {
-            (int partNum, int sizeVal, string unit, _) = rows[i];
-            if (unit.Length > 0 && unit[0] is 'G' or 'g' or 'Г' or 'г')
-            {
-                return partNum;
-            }
-
-            if (sizeVal >= 128)
-            {
-                return partNum;
-            }
-        }
-
-        if (rows.Count > 0)
-        {
-            return rows[^1].PartitionNumber;
-        }
-
-        throw new InvalidOperationException(
-            $"Unable to determine the NTFS data partition index from diskpart output: {diskpartOutput.Trim()}");
-    }
-
     private static bool IsCacheVhdxReady(string vhdxPath)
     {
         if (!File.Exists(vhdxPath))
@@ -558,16 +498,14 @@ public sealed partial class GpuDriverCacheManager
         string buildToken = Guid.NewGuid().ToString("N")[..10];
         string tmpVhdxPath = Path.Combine(_cacheDirectory, $"{CacheFilePrefix}{driverHash}-{buildToken}.vhdx.tmp");
         string workDir = Path.Combine(_cacheDirectory, $"gpu-cache-work-{buildToken}");
-        string mountDir = Path.Combine(workDir, "mnt");
         string phase1ScriptPath = Path.Combine(workDir, "phase1.txt");
         string phase2ScriptPath = Path.Combine(workDir, "phase2.txt");
 
         SafeVirtualDiskHandle? vhdxHandle = null;
         bool vhdxAttached = false;
-        bool mountPointAssigned = false;
         bool published = false;
 
-        Directory.CreateDirectory(mountDir);
+        Directory.CreateDirectory(workDir);
 
         try
         {
@@ -592,7 +530,7 @@ public sealed partial class GpuDriverCacheManager
                 int diskNumber = ParsePhysicalDriveNumber(physicalPath);
 
                 // Phase 1: GPT + NO_DRIVE_LETTER BEFORE format (prevents Explorer drive-letter flash).
-                string normalizedMount = Path.TrimEndingDirectorySeparator(mountDir);
+                // Script is 100% pure ASCII with no mount paths; stage files directly on \\?\Volume{GUID}\.
                 string phase1Script = string.Join(
                     "\r\n",
                     $"select disk {diskNumber.ToString(CultureInfo.InvariantCulture)}",
@@ -604,43 +542,41 @@ public sealed partial class GpuDriverCacheManager
                     "gpt attributes=0x8000000000000000",
                     "format quick fs=ntfs label=\"GpuDrivers\"",
                     "remove all noerr",
-                    $"assign mount=\"{normalizedMount}\"",
-                    "list partition",
                     "exit",
                     string.Empty);
 
-                await File.WriteAllTextAsync(phase1ScriptPath, phase1Script, s_utf8NoBom, cancellationToken)
+                await File.WriteAllTextAsync(phase1ScriptPath, phase1Script, Encoding.ASCII, cancellationToken)
                     .ConfigureAwait(false);
 
-                mountPointAssigned = true;
-                string phase1Output = await RunDiskpartAsync(phase1ScriptPath, cancellationToken).ConfigureAwait(false);
-                int dataPartitionNumber = ParseBasicDataPartitionNumber(phase1Output);
+                _ = await RunDiskpartAsync(phase1ScriptPath, cancellationToken).ConfigureAwait(false);
 
-                string volumeGuidPath = await WaitForVolumeMountReadyAsync(mountDir, cancellationToken)
-                    .ConfigureAwait(false);
+                DiskVolumeInfo dataVolume = await DiskVolumeDiscovery.WaitForSingleVolumeAsync(
+                    diskNumber,
+                    expectedFileSystem: "NTFS",
+                    expectedLabel: "GpuDrivers",
+                    VolumeMountPollMaxAttempts,
+                    VolumeMountPollDelayMs,
+                    cancellationToken).ConfigureAwait(false);
 
                 // Stage DriverStore closure + CopyToVm binaries + manifest JSON + hardened AppContainer/LPAC ACLs.
                 await Task.Run(
-                    () => PopulateCacheVolume(mountDir, driverHash, packageFolders, copyToVmEntries, cancellationToken),
+                    () => PopulateCacheVolume(dataVolume.VolumeGuidPath, driverHash, packageFolders, copyToVmEntries, cancellationToken),
                     cancellationToken).ConfigureAwait(false);
 
                 // Flush NTFS metadata and lock/dismount cleanly before marking GPT partition read-only.
-                RemoveVolumeMountPointBestEffort(mountDir);
-                mountPointAssigned = false;
-
-                FlushAndDismountVolume(volumeGuidPath);
+                FlushAndDismountVolume(dataVolume.VolumeGuidPath);
 
                 // Phase 2: Mark GPT partition NO_DRIVE_LETTER | READ_ONLY (0x9000000000000000) and offline cleanly.
                 string phase2Script = string.Join(
                     "\r\n",
                     $"select disk {diskNumber.ToString(CultureInfo.InvariantCulture)}",
-                    $"select partition {dataPartitionNumber.ToString(CultureInfo.InvariantCulture)}",
+                    $"select partition {dataVolume.PartitionNumber.ToString(CultureInfo.InvariantCulture)}",
                     "gpt attributes=0x9000000000000000",
                     "offline disk",
                     "exit",
                     string.Empty);
 
-                await File.WriteAllTextAsync(phase2ScriptPath, phase2Script, s_utf8NoBom, cancellationToken)
+                await File.WriteAllTextAsync(phase2ScriptPath, phase2Script, Encoding.ASCII, cancellationToken)
                     .ConfigureAwait(false);
 
                 _ = await RunDiskpartAsync(phase2ScriptPath, cancellationToken).ConfigureAwait(false);
@@ -669,11 +605,6 @@ public sealed partial class GpuDriverCacheManager
         }
         finally
         {
-            if (mountPointAssigned)
-            {
-                RemoveVolumeMountPointBestEffort(mountDir);
-            }
-
             if (vhdxHandle is not null)
             {
                 try
@@ -1011,42 +942,6 @@ public sealed partial class GpuDriverCacheManager
         return security;
     }
 
-    private static async Task<string> WaitForVolumeMountReadyAsync(
-        string mountDir,
-        CancellationToken cancellationToken)
-    {
-        string mountWithSlash = mountDir.EndsWith('\\') ? mountDir : $"{mountDir}\\";
-        for (int attempt = 0; attempt < VolumeMountPollMaxAttempts; attempt++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            string? volumeGuid = TryGetVolumeNameForMountPoint(mountWithSlash);
-            if (!string.IsNullOrEmpty(volumeGuid) && Directory.Exists(mountDir))
-            {
-                return volumeGuid;
-            }
-
-            await Task.Delay(VolumeMountPollDelayMs, cancellationToken).ConfigureAwait(false);
-        }
-
-        throw new TimeoutException($"Timed out waiting for GPU driver cache volume mount at '{mountDir}'.");
-    }
-
-    private static unsafe string? TryGetVolumeNameForMountPoint(string mountWithSlash)
-    {
-        char[] buffer = new char[256];
-        fixed (char* ptr = buffer)
-        {
-            if (VirtDisk.GetVolumeNameForVolumeMountPoint(mountWithSlash, ptr, (uint)buffer.Length) == 0)
-            {
-                return null;
-            }
-        }
-
-        int nullIdx = Array.IndexOf(buffer, '\0');
-        int len = nullIdx >= 0 ? nullIdx : buffer.Length;
-        return len > 0 ? new string(buffer, 0, len) : null;
-    }
-
     private static unsafe void FlushAndDismountVolume(string volumeGuidPath)
     {
         string devicePath = volumeGuidPath.TrimEnd('\\');
@@ -1068,17 +963,6 @@ public sealed partial class GpuDriverCacheManager
         _ = FlushFileBuffers(volumeHandle);
         _ = DeviceIoControl(volumeHandle, FsctlLockVolume, null, 0, null, 0, out _, nint.Zero);
         _ = DeviceIoControl(volumeHandle, FsctlDismountVolume, null, 0, null, 0, out _, nint.Zero);
-    }
-
-    private static void RemoveVolumeMountPointBestEffort(string mountDir)
-    {
-        if (!Directory.Exists(mountDir))
-        {
-            return;
-        }
-
-        string withSlash = mountDir.EndsWith('\\') ? mountDir : $"{mountDir}\\";
-        _ = VirtDisk.DeleteVolumeMountPoint(withSlash);
     }
 
     private static async Task<string> RunDiskpartAsync(string scriptPath, CancellationToken cancellationToken)
@@ -1177,9 +1061,6 @@ public sealed partial class GpuDriverCacheManager
 
     [GeneratedRegex(@"PhysicalDrive(\d+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PhysicalDriveRegex();
-
-    [GeneratedRegex(@"^\s*(?:\*\s+)?\S+\s+(\d+)\s+(.+?)\s+(\d+)\s*([A-Za-z\p{L}]+)\s+\d+\s*[A-Za-z\p{L}]+\s*$", RegexOptions.CultureInvariant)]
-    private static partial Regex DiskpartPartitionRowRegex();
 
     [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

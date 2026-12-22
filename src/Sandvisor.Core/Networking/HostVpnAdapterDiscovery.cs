@@ -352,6 +352,7 @@ public static partial class HostVpnAdapterDiscovery
     public static IReadOnlyList<HostVpnAdapterInfo> EnumerateHostVpnAdapters()
     {
         DefaultRouteSet routes = QueryDefaultRoutes();
+        Dictionary<Guid, WindowsNetworkInterfaceMetadata> ifTable = WindowsNetworkInterfaceTable.TryQueryByGuid();
         var results = new List<HostVpnAdapterInfo>();
         var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -361,7 +362,7 @@ public static partial class HostVpnAdapterDiscovery
             for (int i = 0; i < interfaces.Length; i++)
             {
                 NetworkInterface nic = interfaces[i];
-                if (!TryInspectAdapter(nic, routes, out ResolvedHostVpnAdapter? resolved))
+                if (!TryInspectAdapter(nic, routes, ifTable, out ResolvedHostVpnAdapter? resolved))
                 {
                     continue;
                 }
@@ -430,6 +431,7 @@ public static partial class HostVpnAdapterDiscovery
         string trimmedId = adapterId?.Trim() ?? string.Empty;
         string trimmedName = adapterName?.Trim() ?? string.Empty;
         DefaultRouteSet routes = QueryDefaultRoutes();
+        Dictionary<Guid, WindowsNetworkInterfaceMetadata> ifTable = WindowsNetworkInterfaceTable.TryQueryByGuid();
 
         ResolvedHostVpnAdapter? nameMatch = null;
         try
@@ -438,7 +440,7 @@ public static partial class HostVpnAdapterDiscovery
             for (int i = 0; i < interfaces.Length; i++)
             {
                 NetworkInterface nic = interfaces[i];
-                if (!TryInspectAdapter(nic, routes, out ResolvedHostVpnAdapter? resolved))
+                if (!TryInspectAdapter(nic, routes, ifTable, out ResolvedHostVpnAdapter? resolved))
                 {
                     continue;
                 }
@@ -597,6 +599,7 @@ public static partial class HostVpnAdapterDiscovery
     private static bool TryInspectAdapter(
         NetworkInterface nic,
         DefaultRouteSet routes,
+        Dictionary<Guid, WindowsNetworkInterfaceMetadata> ifTable,
         out ResolvedHostVpnAdapter resolved)
     {
         resolved = null!;
@@ -605,6 +608,14 @@ public static partial class HostVpnAdapterDiscovery
             || string.IsNullOrWhiteSpace(nic.Id)
             || nic.OperationalStatus == OperationalStatus.NotPresent
             || nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+        {
+            return false;
+        }
+
+        if (ifTable.Count > 0
+            && WindowsNetworkInterfaceTable.TryParseNetworkInterfaceGuid(nic.Id, out Guid interfaceGuid)
+            && ifTable.TryGetValue(interfaceGuid, out WindowsNetworkInterfaceMetadata metadata)
+            && metadata.IsExcludedForVpnDiscovery)
         {
             return false;
         }
