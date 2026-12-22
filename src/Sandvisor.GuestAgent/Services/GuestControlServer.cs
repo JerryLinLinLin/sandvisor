@@ -138,6 +138,8 @@ public sealed class GuestControlServer : IAsyncDisposable
     private readonly bool _ownsTelemetryCollector;
     private readonly GuestVpnTunnelService _vpnTunnelService;
     private readonly bool _ownsVpnTunnelService;
+    private readonly GuestPathInspector _pathInspector;
+    private readonly GuestCommandExecutor _commandExecutor;
     private readonly GuestSessionKeyStore? _sessionKeyStore;
     private readonly bool _enforceRailCallerImagePath;
     private readonly string? _vpnExecutablePathForAcl;
@@ -234,22 +236,25 @@ public sealed class GuestControlServer : IAsyncDisposable
         Plan9MountManager? mountManager = null,
         bool ownsListener = true,
         bool ownsMountManager = true,
-        ILogger<GuestControlServer>? logger = null)
+        ILogger<GuestControlServer>? logger = null,
+        GuestSessionKeyStore? sessionKeyStore = null,
+        KernelTelemetryCollector? telemetryCollector = null,
+        bool ownsTelemetryCollector = true)
         : this(
             mountManager,
             ownsMountManager,
             shutdownAction: null,
             logger: logger,
             railTrackerPipeName: null,
-            telemetryCollector: new KernelTelemetryCollector(enableEtwSession: false),
-            ownsTelemetryCollector: true,
+            telemetryCollector: telemetryCollector ?? new KernelTelemetryCollector(enableEtwSession: false),
+            ownsTelemetryCollector: telemetryCollector is null || ownsTelemetryCollector,
             scheduleServiceRestartAction: null,
             applyGuestSessionHardening: false,
             diagnosticRingBuffer: null,
             vpnTunnelService: null,
             ownsVpnTunnelService: true,
             agentInstanceId: null,
-            sessionKeyStore: null,
+            sessionKeyStore: sessionKeyStore,
             enforceRailCallerImagePath: false,
             vpnExecutablePathForAcl: null,
             allowedUpgradeDirectory: null,
@@ -310,6 +315,16 @@ public sealed class GuestControlServer : IAsyncDisposable
         _railTrackerPipeName = string.IsNullOrWhiteSpace(railTrackerPipeName)
             ? null
             : railTrackerPipeName.Trim();
+        _pathInspector = new GuestPathInspector(
+            guestAgentExecutablePath: Environment.ProcessPath,
+            guestVpnExecutablePath: _vpnExecutablePathForAcl);
+        _commandExecutor = new GuestCommandExecutor(
+            _telemetryCollector,
+            _pathInspector,
+            () => IsGuestServiceRuntime,
+            ResolveGuestUserProfilePathForPing,
+            OnActiveExecCountBecameZero,
+            _logger);
     }
 
     public GuestControlServer(
@@ -847,6 +862,7 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
 
         var openReceiveStreams = new Dictionary<string, FileStream>(StringComparer.OrdinalIgnoreCase);
+        var openHardenedReceiveSessions = new Dictionary<string, SafeGuestWriteFileSession>(StringComparer.OrdinalIgnoreCase);
         try
         {
             while (!effectiveToken.IsCancellationRequested)
@@ -873,9 +889,51 @@ public sealed class GuestControlServer : IAsyncDisposable
                     break;
                 }
 
+                string incomingCommand = request.Command?.Trim() ?? string.Empty;
+                bool requiresAuthenticatedSession =
+                    incomingCommand.Equals(GuestControlCommands.ExecCommandStream, StringComparison.OrdinalIgnoreCase)
+                    || incomingCommand.Equals(GuestControlCommands.ExecJobControl, StringComparison.OrdinalIgnoreCase)
+                    || incomingCommand.Equals(GuestControlCommands.InspectPath, StringComparison.OrdinalIgnoreCase);
+
+                if (requiresAuthenticatedSession
+                    && !connectionAuthenticated
+                    && _sessionKeyStore is { RequireAuthenticatedChannelsForVpnAndRdp: true })
+                {
+                    if (incomingCommand.Equals(GuestControlCommands.ExecCommandStream, StringComparison.OrdinalIgnoreCase))
+                    {
+                        await IpcFraming.SendAsync(
+                            stream,
+                            new ExecStreamFrame(
+                                ExecStreamFrameTypes.Error,
+                                ErrorCode: IpcErrorCodes.AccessDenied,
+                                ErrorMessage: "Authenticated HvSocket session key is required before executing commands."),
+                            SandvisorIpcJsonContext.Default.ExecStreamFrame,
+                            effectiveToken).ConfigureAwait(false);
+                        break;
+                    }
+
+                    await IpcFraming.SendAsync(
+                        stream,
+                        new GuestControlResponse(
+                            request.RequestId ?? string.Empty,
+                            Success: false,
+                            ErrorMessage: "Authenticated HvSocket session key is required.",
+                            ErrorCode: IpcErrorCodes.AccessDenied),
+                        SandvisorIpcJsonContext.Default.GuestControlResponse,
+                        effectiveToken).ConfigureAwait(false);
+                    break;
+                }
+
+                if (incomingCommand.Equals(GuestControlCommands.ExecCommandStream, StringComparison.OrdinalIgnoreCase))
+                {
+                    await _commandExecutor.HandleExecStreamAsync(request, stream, effectiveToken).ConfigureAwait(false);
+                    break;
+                }
+
                 GuestControlResponse response = await HandleRequestCoreAsync(
                     request,
                     openReceiveStreams,
+                    openHardenedReceiveSessions,
                     effectiveToken).ConfigureAwait(false);
 
                 await IpcFraming.SendAsync(
@@ -885,7 +943,7 @@ public sealed class GuestControlServer : IAsyncDisposable
                     effectiveToken).ConfigureAwait(false);
 
                 if (!connectionAuthenticated
-                    && string.Equals(request.Command?.Trim(), GuestControlCommands.BootstrapSessionKey, StringComparison.OrdinalIgnoreCase)
+                    && incomingCommand.Equals(GuestControlCommands.BootstrapSessionKey, StringComparison.OrdinalIgnoreCase)
                     && response.Success)
                 {
                     // Close the one-shot bootstrap stream immediately so all subsequent requests
@@ -896,6 +954,13 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
         finally
         {
+            foreach (SafeGuestWriteFileSession hardenedSession in openHardenedReceiveSessions.Values)
+            {
+                await hardenedSession.DisposeAsync().ConfigureAwait(false);
+            }
+
+            openHardenedReceiveSessions.Clear();
+
             foreach (FileStream openStream in openReceiveStreams.Values)
             {
                 await openStream.DisposeAsync().ConfigureAwait(false);
@@ -909,12 +974,13 @@ public sealed class GuestControlServer : IAsyncDisposable
         GuestControlRequest request,
         CancellationToken cancellationToken = default)
     {
-        return HandleRequestCoreAsync(request, openReceiveStreams: null, cancellationToken);
+        return HandleRequestCoreAsync(request, openReceiveStreams: null, openHardenedReceiveSessions: null, cancellationToken);
     }
 
     private async Task<GuestControlResponse> HandleRequestCoreAsync(
         GuestControlRequest request,
         Dictionary<string, FileStream>? openReceiveStreams,
+        Dictionary<string, SafeGuestWriteFileSession>? openHardenedReceiveSessions,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -939,7 +1005,7 @@ public sealed class GuestControlServer : IAsyncDisposable
                 string c when c.Equals(GuestControlCommands.UnmountPlan9Share, StringComparison.OrdinalIgnoreCase) =>
                     await HandleUnmountPlan9ShareAsync(request, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.ReceiveFile, StringComparison.OrdinalIgnoreCase) =>
-                    await HandleReceiveFileAsync(request, openReceiveStreams, cancellationToken).ConfigureAwait(false),
+                    await HandleReceiveFileAsync(request, openReceiveStreams, openHardenedReceiveSessions, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.PrepareDirectoryCopy, StringComparison.OrdinalIgnoreCase) =>
                     HandlePrepareDirectoryCopy(request),
                 string c when c.Equals(GuestControlCommands.CleanupPartialPath, StringComparison.OrdinalIgnoreCase) =>
@@ -980,6 +1046,10 @@ public sealed class GuestControlServer : IAsyncDisposable
                     HandleConfigureClipboardPolicy(request),
                 string c when c.Equals(GuestControlCommands.ShutdownGuest, StringComparison.OrdinalIgnoreCase) =>
                     await HandleShutdownGuestAsync(requestId, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.ExecJobControl, StringComparison.OrdinalIgnoreCase) =>
+                    await _commandExecutor.HandleJobControlAsync(request, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.InspectPath, StringComparison.OrdinalIgnoreCase) =>
+                    HandleInspectPath(request),
                 _ => new GuestControlResponse(
                     requestId,
                     Success: false,
@@ -1042,6 +1112,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         {
             await Task.WhenAll(pendingClients).ConfigureAwait(false);
         }
+
+        await _commandExecutor.DisposeAsync().ConfigureAwait(false);
 
         CancellationTokenSource? monitorCts;
         Task? monitorTask;
@@ -1125,7 +1197,9 @@ public sealed class GuestControlServer : IAsyncDisposable
             AuthProtocolVersion: _sessionKeyStore is not null ? HvSocketChannelAuth.ProtocolVersion : null,
             SupportsAuthenticatedVirtualPlan9: true,
             SupportsStreamingDirectoryCopy: true,
-            GuestUserProfilePath: guestUserProfilePath);
+            GuestUserProfilePath: guestUserProfilePath,
+            SupportsExecStream: true,
+            ActiveExecCount: _commandExecutor.ActiveExecCount);
     }
 
     private GuestControlResponse HandleBootstrapSessionKey(GuestControlRequest request)
@@ -1183,7 +1257,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             AgentInstanceId: _agentInstanceId,
             AuthProtocolVersion: HvSocketChannelAuth.ProtocolVersion,
             SupportsAuthenticatedVirtualPlan9: true,
-            SupportsStreamingDirectoryCopy: true);
+            SupportsStreamingDirectoryCopy: true,
+            SupportsExecStream: true);
     }
 
     private GuestControlResponse HandleConfigureClipboardPolicy(GuestControlRequest request)
@@ -1334,6 +1409,7 @@ public sealed class GuestControlServer : IAsyncDisposable
     private async Task<GuestControlResponse> HandleReceiveFileAsync(
         GuestControlRequest request,
         Dictionary<string, FileStream>? openReceiveStreams,
+        Dictionary<string, SafeGuestWriteFileSession>? openHardenedReceiveSessions,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.DestinationPath))
@@ -1358,27 +1434,190 @@ public sealed class GuestControlServer : IAsyncDisposable
             return profileError;
         }
 
+        bool useHardenedWrite = request.RejectReparsePoints || request.FailIfExists;
+        if (useHardenedWrite
+            && !_pathInspector.TryValidateAndResolvePath(
+                request.DestinationPath,
+                ResolveGuestUserProfilePathForPing(),
+                request.ExcludedGuestPrefixes,
+                out destinationPath,
+                out string? pathErrCode,
+                out string? pathErrMsg))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: pathErrMsg ?? "Invalid sandbox destination path.",
+                ErrorCode: pathErrCode ?? IpcErrorCodes.InvalidArgument);
+        }
+
         byte[] payload = string.IsNullOrEmpty(request.ContentBase64)
             ? []
             : Convert.FromBase64String(request.ContentBase64);
 
-        if (openReceiveStreams is not null)
+        try
         {
-            FileStream? fileStream = null;
-            if (openReceiveStreams.TryGetValue(destinationPath, out FileStream? existingStream))
+            if (useHardenedWrite)
             {
-                if (request.FileOffset == 0)
+                if (openHardenedReceiveSessions is not null)
                 {
-                    openReceiveStreams.Remove(destinationPath);
-                    await existingStream.DisposeAsync().ConfigureAwait(false);
+                    string streamKey = destinationPath;
+                    SafeGuestWriteFileSession? writeSession = null;
+                    if (openHardenedReceiveSessions.TryGetValue(streamKey, out SafeGuestWriteFileSession? existingSession))
+                    {
+                        if (request.FileOffset == 0)
+                        {
+                            openHardenedReceiveSessions.Remove(streamKey);
+                            await existingSession.DisposeAsync().ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            writeSession = existingSession;
+                        }
+                    }
+
+                    if (writeSession is null)
+                    {
+                        writeSession = _pathInspector.OpenFileForWriteSessionNoReparse(
+                            destinationPath,
+                            request.FailIfExists,
+                            request.GrantUserAccess && !request.SkipAclUpdate,
+                            request.ExcludedGuestPrefixes);
+                        openHardenedReceiveSessions[streamKey] = writeSession;
+                    }
+
+                    destinationPath = writeSession.FinalDestinationPath;
+
+                    try
+                    {
+                        if (writeSession.Stream.Position != request.FileOffset)
+                        {
+                            writeSession.Stream.Seek(request.FileOffset, SeekOrigin.Begin);
+                        }
+
+                        if (payload.Length > 0)
+                        {
+                            await writeSession.Stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+                        }
+
+                        if (request.IsFinalChunk)
+                        {
+                            openHardenedReceiveSessions.Remove(streamKey);
+                            await writeSession.CommitAsync(
+                                request.SkipFlush,
+                                request.LastWriteTimeUtcTicks,
+                                cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+                    catch
+                    {
+                        openHardenedReceiveSessions.Remove(streamKey);
+                        await writeSession.DisposeAsync().ConfigureAwait(false);
+                        throw;
+                    }
                 }
                 else
                 {
-                    fileStream = existingStream;
+                    await using SafeGuestWriteFileSession writeSession = _pathInspector.OpenFileForWriteSessionNoReparse(
+                        destinationPath,
+                        request.FailIfExists,
+                        request.GrantUserAccess && !request.SkipAclUpdate,
+                        request.ExcludedGuestPrefixes);
+                    destinationPath = writeSession.FinalDestinationPath;
+                    if (request.FileOffset > 0)
+                    {
+                        writeSession.Stream.Seek(request.FileOffset, SeekOrigin.Begin);
+                    }
+
+                    if (payload.Length > 0)
+                    {
+                        await writeSession.Stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    await writeSession.CommitAsync(
+                        request.SkipFlush,
+                        request.LastWriteTimeUtcTicks,
+                        cancellationToken).ConfigureAwait(false);
                 }
             }
+            else if (openReceiveStreams is not null)
+            {
+                string streamKey = destinationPath;
+                FileStream? fileStream = null;
+                if (openReceiveStreams.TryGetValue(streamKey, out FileStream? existingStream))
+                {
+                    if (request.FileOffset == 0)
+                    {
+                        openReceiveStreams.Remove(streamKey);
+                        await existingStream.DisposeAsync().ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        fileStream = existingStream;
+                    }
+                }
 
-            if (fileStream is null)
+                if (fileStream is null)
+                {
+                    string? parentDir = Path.GetDirectoryName(destinationPath);
+                    if (!string.IsNullOrEmpty(parentDir))
+                    {
+                        EnsureParentDirectory(parentDir, request.GrantUserAccess && !request.SkipAclUpdate);
+                    }
+
+                    FileMode fileMode = request.FileOffset == 0 ? FileMode.Create : FileMode.OpenOrCreate;
+                    fileStream = new FileStream(
+                        destinationPath,
+                        fileMode,
+                        FileAccess.Write,
+                        FileShare.Read,
+                        bufferSize: 65536,
+                        FileOptions.Asynchronous);
+
+                    openReceiveStreams[streamKey] = fileStream;
+                }
+
+                try
+                {
+                    if (fileStream.Position != request.FileOffset)
+                    {
+                        fileStream.Seek(request.FileOffset, SeekOrigin.Begin);
+                    }
+
+                    if (payload.Length > 0)
+                    {
+                        await fileStream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    if (request.IsFinalChunk)
+                    {
+                        await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                        if (!request.SkipFlush)
+                        {
+                            fileStream.Flush(flushToDisk: true);
+                        }
+
+                        openReceiveStreams.Remove(streamKey);
+                        await fileStream.DisposeAsync().ConfigureAwait(false);
+                        if (request.GrantUserAccess && !request.SkipAclUpdate)
+                        {
+                            TryGrantInteractiveUsersFileAccess(destinationPath);
+                        }
+
+                        if (request.LastWriteTimeUtcTicks is long ticks && ticks > 0)
+                        {
+                            TrySetLastWriteTimeUtcBestEffort(destinationPath, ticks);
+                        }
+                    }
+                }
+                catch
+                {
+                    openReceiveStreams.Remove(streamKey);
+                    await fileStream.DisposeAsync().ConfigureAwait(false);
+                    throw;
+                }
+            }
+            else
             {
                 string? parentDir = Path.GetDirectoryName(destinationPath);
                 if (!string.IsNullOrEmpty(parentDir))
@@ -1387,38 +1626,33 @@ public sealed class GuestControlServer : IAsyncDisposable
                 }
 
                 FileMode fileMode = request.FileOffset == 0 ? FileMode.Create : FileMode.OpenOrCreate;
-                fileStream = new FileStream(
+                await using (var fileStream = new FileStream(
                     destinationPath,
                     fileMode,
                     FileAccess.Write,
                     FileShare.Read,
                     bufferSize: 65536,
-                    FileOptions.Asynchronous);
-                openReceiveStreams[destinationPath] = fileStream;
-            }
-
-            try
-            {
-                if (fileStream.Position != request.FileOffset)
+                    FileOptions.Asynchronous))
                 {
-                    fileStream.Seek(request.FileOffset, SeekOrigin.Begin);
-                }
+                    if (request.FileOffset > 0)
+                    {
+                        fileStream.Seek(request.FileOffset, SeekOrigin.Begin);
+                    }
 
-                if (payload.Length > 0)
-                {
-                    await fileStream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+                    if (payload.Length > 0)
+                    {
+                        await fileStream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    if (request.IsFinalChunk && !request.SkipFlush)
+                    {
+                        fileStream.Flush(flushToDisk: true);
+                    }
                 }
 
                 if (request.IsFinalChunk)
                 {
-                    await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
-                    if (!request.SkipFlush)
-                    {
-                        fileStream.Flush(flushToDisk: true);
-                    }
-
-                    openReceiveStreams.Remove(destinationPath);
-                    await fileStream.DisposeAsync().ConfigureAwait(false);
                     if (request.GrantUserAccess && !request.SkipAclUpdate)
                     {
                         TryGrantInteractiveUsersFileAccess(destinationPath);
@@ -1430,59 +1664,22 @@ public sealed class GuestControlServer : IAsyncDisposable
                     }
                 }
             }
-            catch
-            {
-                openReceiveStreams.Remove(destinationPath);
-                await fileStream.DisposeAsync().ConfigureAwait(false);
-                throw;
-            }
         }
-        else
+        catch (GuestPathConflictException ex)
         {
-            string? parentDir = Path.GetDirectoryName(destinationPath);
-            if (!string.IsNullOrEmpty(parentDir))
-            {
-                EnsureParentDirectory(parentDir, request.GrantUserAccess && !request.SkipAclUpdate);
-            }
-
-            FileMode fileMode = request.FileOffset == 0 ? FileMode.Create : FileMode.OpenOrCreate;
-            await using (var fileStream = new FileStream(
-                destinationPath,
-                fileMode,
-                FileAccess.Write,
-                FileShare.Read,
-                bufferSize: 65536,
-                FileOptions.Asynchronous))
-            {
-                if (request.FileOffset > 0)
-                {
-                    fileStream.Seek(request.FileOffset, SeekOrigin.Begin);
-                }
-
-                if (payload.Length > 0)
-                {
-                    await fileStream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
-                }
-
-                await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
-                if (request.IsFinalChunk && !request.SkipFlush)
-                {
-                    fileStream.Flush(flushToDisk: true);
-                }
-            }
-
-            if (request.IsFinalChunk)
-            {
-                if (request.GrantUserAccess && !request.SkipAclUpdate)
-                {
-                    TryGrantInteractiveUsersFileAccess(destinationPath);
-                }
-
-                if (request.LastWriteTimeUtcTicks is long ticks && ticks > 0)
-                {
-                    TrySetLastWriteTimeUtcBestEffort(destinationPath, ticks);
-                }
-            }
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: ex.Message,
+                ErrorCode: IpcErrorCodes.Conflict);
+        }
+        catch (UnauthorizedAccessException ex) when (useHardenedWrite)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: ex.Message,
+                ErrorCode: IpcErrorCodes.AccessDenied);
         }
 
         return new GuestControlResponse(
@@ -1507,10 +1704,40 @@ public sealed class GuestControlServer : IAsyncDisposable
             return profileError;
         }
 
-        EnsureParentDirectory(rootPath, request.GrantUserAccess);
-        if (request.GrantUserAccess)
+        if (request.RejectReparsePoints)
         {
-            TryGrantInteractiveUsersDirectoryAccess(rootPath);
+            try
+            {
+                rootPath = _pathInspector.EnsureDirectoryChainNoReparse(
+                    rootPath,
+                    request.GrantUserAccess && !request.SkipAclUpdate,
+                    request.ExcludedGuestPrefixes,
+                    out _);
+            }
+            catch (GuestPathConflictException ex)
+            {
+                return new GuestControlResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: ex.Message,
+                    ErrorCode: IpcErrorCodes.Conflict);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                return new GuestControlResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: ex.Message,
+                    ErrorCode: IpcErrorCodes.AccessDenied);
+            }
+        }
+        else
+        {
+            EnsureParentDirectory(rootPath, request.GrantUserAccess);
+            if (request.GrantUserAccess)
+            {
+                TryGrantInteractiveUsersDirectoryAccess(rootPath);
+            }
         }
 
         if (request.RelativeDirectories is { Count: > 0 } relDirs)
@@ -1529,7 +1756,8 @@ public sealed class GuestControlServer : IAsyncDisposable
                     return new GuestControlResponse(
                         request.RequestId,
                         Success: false,
-                        ErrorMessage: $"Relative directory '{rawRel}' is invalid.");
+                        ErrorMessage: $"Relative directory '{rawRel}' is invalid.",
+                        ErrorCode: IpcErrorCodes.InvalidArgument);
                 }
 
                 string combined = Path.GetFullPath(Path.Combine(rootPath, trimmedRel));
@@ -1538,10 +1766,41 @@ public sealed class GuestControlServer : IAsyncDisposable
                     return new GuestControlResponse(
                         request.RequestId,
                         Success: false,
-                        ErrorMessage: $"Relative directory '{rawRel}' escapes destination root.");
+                        ErrorMessage: $"Relative directory '{rawRel}' escapes destination root.",
+                        ErrorCode: IpcErrorCodes.InvalidArgument);
                 }
 
-                Directory.CreateDirectory(combined);
+                if (request.RejectReparsePoints)
+                {
+                    try
+                    {
+                        _ = _pathInspector.EnsureDirectoryChainNoReparse(
+                            combined,
+                            request.GrantUserAccess && !request.SkipAclUpdate,
+                            request.ExcludedGuestPrefixes,
+                            out _);
+                    }
+                    catch (GuestPathConflictException ex)
+                    {
+                        return new GuestControlResponse(
+                            request.RequestId,
+                            Success: false,
+                            ErrorMessage: ex.Message,
+                            ErrorCode: IpcErrorCodes.Conflict);
+                    }
+                    catch (UnauthorizedAccessException ex)
+                    {
+                        return new GuestControlResponse(
+                            request.RequestId,
+                            Success: false,
+                            ErrorMessage: ex.Message,
+                            ErrorCode: IpcErrorCodes.AccessDenied);
+                    }
+                }
+                else
+                {
+                    Directory.CreateDirectory(combined);
+                }
             }
         }
 
@@ -2060,7 +2319,59 @@ public sealed class GuestControlServer : IAsyncDisposable
             Success: true,
             ActiveProcessCount: activeCount,
             ProcessTreeExited: exited,
-            AgentInstanceId: _agentInstanceId);
+            AgentInstanceId: _agentInstanceId,
+            ActiveExecCount: _commandExecutor.ActiveExecCount);
+    }
+
+    private GuestControlResponse HandleInspectPath(GuestControlRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.FilePath))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "FilePath is required for InspectPath.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        string? defaultBase = ResolveGuestUserProfilePathForPing();
+        if (string.IsNullOrWhiteSpace(defaultBase) && !IsGuestServiceRuntime)
+        {
+            defaultBase = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        }
+
+        try
+        {
+            GuestPathInspectResult result = _pathInspector.InspectPath(
+                request.FilePath,
+                defaultBase,
+                request.EnumerateChildren,
+                request.MaxInspectDepth,
+                request.MaxInspectEntries,
+                request.ExcludedGuestPrefixes);
+
+            return new GuestControlResponse(
+                RequestId: request.RequestId,
+                Success: true,
+                ResolvedGuestPath: result.ResolvedPath,
+                PathInspect: result);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: ex.Message,
+                ErrorCode: IpcErrorCodes.AccessDenied);
+        }
+        catch (ArgumentException ex)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: ex.Message,
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
     }
 
     private GuestControlResponse HandleGetTelemetry(GuestControlRequest request)
@@ -2306,7 +2617,7 @@ public sealed class GuestControlServer : IAsyncDisposable
         return Encoding.UTF8.GetString(fullBytes, 0, endOffset) + TruncationMarker;
     }
 
-    private static async Task<GuestControlResponse> HandleReadFileAsync(
+    private async Task<GuestControlResponse> HandleReadFileAsync(
         GuestControlRequest request,
         CancellationToken cancellationToken)
     {
@@ -2315,7 +2626,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             return new GuestControlResponse(
                 request.RequestId,
                 Success: false,
-                ErrorMessage: "FilePath is required for ReadFile.");
+                ErrorMessage: "FilePath is required for ReadFile.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
         }
 
         if (request.FileOffset < 0)
@@ -2323,33 +2635,109 @@ public sealed class GuestControlServer : IAsyncDisposable
             return new GuestControlResponse(
                 request.RequestId,
                 Success: false,
-                ErrorMessage: "FileOffset cannot be negative.");
-        }
-
-        string resolvedPath = Path.GetFullPath(request.FilePath.Trim().Trim('"'));
-        if (!File.Exists(resolvedPath))
-        {
-            return new GuestControlResponse(
-                request.RequestId,
-                Success: false,
-                ErrorMessage: $"File not found: '{resolvedPath}'.");
+                ErrorMessage: "FileOffset cannot be negative.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
         }
 
         int requestedChunk = request.MaxChunkBytes is > 0 ? request.MaxChunkBytes.Value : MaxReadFileChunkBytes;
         int chunkSize = Math.Min(requestedChunk, MaxReadFileChunkBytes);
 
+        string resolvedPath;
         long totalFileBytes;
         string contentBase64;
         bool isEndOfFile;
 
-        await using (var fileStream = new FileStream(
-            resolvedPath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            bufferSize: Math.Min(chunkSize, 65536),
-            FileOptions.Asynchronous))
+        if (request.RejectReparsePoints)
         {
+            try
+            {
+                (Microsoft.Win32.SafeHandles.SafeFileHandle readHandle, string canonicalPath, long fileLen) =
+                    _pathInspector.OpenFileForReadNoReparse(request.FilePath, request.ExcludedGuestPrefixes);
+                resolvedPath = canonicalPath;
+
+                await using var fileStream = new FileStream(
+                    readHandle,
+                    FileAccess.Read,
+                    bufferSize: Math.Min(chunkSize, 65536),
+                    isAsync: true);
+
+                totalFileBytes = fileLen;
+                if (request.FileOffset >= totalFileBytes)
+                {
+                    contentBase64 = string.Empty;
+                    isEndOfFile = true;
+                }
+                else
+                {
+                    fileStream.Seek(request.FileOffset, SeekOrigin.Begin);
+                    int bytesToRead = (int)Math.Min(chunkSize, totalFileBytes - request.FileOffset);
+                    byte[] buffer = new byte[bytesToRead];
+
+                    int totalRead = 0;
+                    bool reachedStreamEnd = false;
+                    while (totalRead < bytesToRead)
+                    {
+                        int read = await fileStream.ReadAsync(
+                            buffer.AsMemory(totalRead, bytesToRead - totalRead),
+                            cancellationToken).ConfigureAwait(false);
+                        if (read == 0)
+                        {
+                            reachedStreamEnd = true;
+                            break;
+                        }
+
+                        totalRead += read;
+                    }
+
+                    contentBase64 = totalRead > 0 ? Convert.ToBase64String(buffer, 0, totalRead) : string.Empty;
+                    isEndOfFile = reachedStreamEnd || request.FileOffset + totalRead >= totalFileBytes;
+                }
+            }
+            catch (FileNotFoundException ex)
+            {
+                return new GuestControlResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: ex.Message,
+                    ErrorCode: IpcErrorCodes.NotFound);
+            }
+            catch (DirectoryNotFoundException ex)
+            {
+                return new GuestControlResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: ex.Message,
+                    ErrorCode: IpcErrorCodes.NotFound);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                return new GuestControlResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: ex.Message,
+                    ErrorCode: IpcErrorCodes.AccessDenied);
+            }
+        }
+        else
+        {
+            resolvedPath = Path.GetFullPath(request.FilePath.Trim().Trim('"'));
+            if (!File.Exists(resolvedPath))
+            {
+                return new GuestControlResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: $"File not found: '{resolvedPath}'.",
+                    ErrorCode: IpcErrorCodes.NotFound);
+            }
+
+            await using var fileStream = new FileStream(
+                resolvedPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: Math.Min(chunkSize, 65536),
+                FileOptions.Asynchronous);
+
             totalFileBytes = fileStream.Length;
             if (request.FileOffset >= totalFileBytes)
             {
@@ -3025,8 +3413,27 @@ public sealed class GuestControlServer : IAsyncDisposable
             interactiveActive += session.ActiveProcessCount;
         }
 
-        int trackedChainActive = _telemetryCollector.ActiveTrackedProcessCount;
+        int trackedChainActive = _telemetryCollector.ActiveNonExecTrackedProcessCount;
         return Math.Max(jobActive + interactiveActive, trackedChainActive);
+    }
+
+    private void OnActiveExecCountBecameZero()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        CancellationTokenSource? previousGraceCts = null;
+        lock (_processLock)
+        {
+            if (Volatile.Read(ref _disposed) == 0 && _hasLaunchedProcess && !_processTreeExited)
+            {
+                previousGraceCts = ScheduleExitGraceIfIdleLocked(_latestJobGracePeriod);
+            }
+        }
+
+        DisposeCancellationSourceBestEffort(previousGraceCts);
     }
 
     private CancellationTokenSource? CancelExitGraceLocked()
@@ -3040,7 +3447,10 @@ public sealed class GuestControlServer : IAsyncDisposable
     private CancellationTokenSource? ScheduleExitGraceIfIdleLocked(TimeSpan gracePeriod)
     {
         int jobActive = _jobTracker is not null ? _jobTracker.GetActiveProcessCount() : 0;
-        if (!_hasLaunchedProcess || jobActive > 0 || _interactiveRailSessions.Count > 0)
+        if (!_hasLaunchedProcess
+            || jobActive > 0
+            || _interactiveRailSessions.Count > 0
+            || _commandExecutor.ActiveExecCount > 0)
         {
             return null;
         }
@@ -3138,9 +3548,9 @@ public sealed class GuestControlServer : IAsyncDisposable
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                while (_telemetryCollector.ActiveTrackedProcessCount > 0)
+                while (_telemetryCollector.ActiveNonExecTrackedProcessCount > 0)
                 {
-                    await _telemetryCollector.WaitForActiveTrackedZeroAsync(
+                    await _telemetryCollector.WaitForActiveNonExecTrackedZeroAsync(
                         s_telemetryExitSafetyTimeout,
                         cancellationToken).ConfigureAwait(false);
                 }
@@ -3155,7 +3565,10 @@ public sealed class GuestControlServer : IAsyncDisposable
 
                 lock (_processLock)
                 {
-                    if (generation != _exitGraceGeneration || !_hasLaunchedProcess || _interactiveRailSessions.Count > 0)
+                    if (generation != _exitGraceGeneration
+                        || !_hasLaunchedProcess
+                        || _interactiveRailSessions.Count > 0
+                        || _commandExecutor.ActiveExecCount > 0)
                     {
                         return;
                     }
@@ -3166,7 +3579,7 @@ public sealed class GuestControlServer : IAsyncDisposable
                         return;
                     }
 
-                    if (_telemetryCollector.ActiveTrackedProcessCount > 0)
+                    if (_telemetryCollector.ActiveNonExecTrackedProcessCount > 0)
                     {
                         keepWaitingForTelemetryChain = true;
                     }

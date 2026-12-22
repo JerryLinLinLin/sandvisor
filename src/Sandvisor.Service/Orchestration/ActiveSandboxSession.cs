@@ -25,9 +25,55 @@ internal sealed record ActiveVirtualPlan9Mount(
     DateTimeOffset MountedAtUtc,
     string? ConfiguredHostPath = null);
 
+internal sealed class SessionExecScope : IDisposable
+{
+    private readonly ActiveSandboxSession _session;
+    private readonly Lock _disposeLock = new();
+    private readonly CancellationTokenSource _linkedCts;
+    private bool _disposed;
+
+    internal SessionExecScope(ActiveSandboxSession session, CancellationTokenSource linkedCts)
+    {
+        _session = session;
+        _linkedCts = linkedCts;
+    }
+
+    public CancellationToken Token => _linkedCts.Token;
+
+    internal void CancelFromSession()
+    {
+        lock (_disposeLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _linkedCts.Cancel();
+        }
+    }
+
+    public void Dispose()
+    {
+        _session.ReleaseExecScope(this);
+
+        lock (_disposeLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _linkedCts.Dispose();
+        }
+    }
+}
+
 internal sealed class ActiveSandboxSession
 {
     private readonly Lock _stateLock = new();
+    private readonly Lock _execLifetimeLock = new();
     private readonly List<HcsPlan9Share> _extraPlan9Shares = [];
     private readonly List<ActivePlan9Mount> _extraPlan9Mounts = [];
     private readonly List<ActivePlan9Mount> _profilePlan9Mounts = [];
@@ -47,7 +93,10 @@ internal sealed class ActiveSandboxSession
     private int _isTelemetryEnabled;
     private int _activeWindowCount;
     private int _activeProcessCount;
+    private int _activeExecCount;
     private int _nextDynamicMountIndex;
+    private readonly List<SessionExecScope> _activeExecScopes = [];
+    private bool _execLifetimeEnded;
     private bool _hasLaunchedTargetProcess;
     private NetworkProfileConfig _effectiveNetwork;
     private HostVpnTunnelBridge? _vpnTunnelBridge;
@@ -398,6 +447,71 @@ internal sealed class ActiveSandboxSession
             {
                 _activeProcessCount = Math.Max(0, value);
             }
+        }
+    }
+
+    public int ActiveExecCount
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _activeExecCount;
+            }
+        }
+        set
+        {
+            lock (_stateLock)
+            {
+                _activeExecCount = Math.Max(0, value);
+            }
+        }
+    }
+
+    public bool TryAcquireExecScope(CancellationToken callerToken, out SessionExecScope? scope)
+    {
+        lock (_execLifetimeLock)
+        {
+            if (_execLifetimeEnded)
+            {
+                scope = null;
+                return false;
+            }
+
+            var linked = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
+            var created = new SessionExecScope(this, linked);
+            _activeExecScopes.Add(created);
+            scope = created;
+            return true;
+        }
+    }
+
+    internal void ReleaseExecScope(SessionExecScope scope)
+    {
+        lock (_execLifetimeLock)
+        {
+            _activeExecScopes.Remove(scope);
+        }
+    }
+
+    public void CancelExecLifetime()
+    {
+        SessionExecScope[] toCancel;
+        lock (_execLifetimeLock)
+        {
+            _execLifetimeEnded = true;
+            if (_activeExecScopes.Count == 0)
+            {
+                return;
+            }
+
+            toCancel = [.. _activeExecScopes];
+            _activeExecScopes.Clear();
+        }
+
+        for (int i = 0; i < toCancel.Length; i++)
+        {
+            toCancel[i].CancelFromSession();
         }
     }
 
@@ -925,7 +1039,10 @@ internal sealed class ActiveSandboxSession
                 AgentHealth: _agentHealth,
                 HasGpuPv: HasGpuPv,
                 HasPendingHardwareRestart: _hasPendingHardwareRestart,
-                ActiveSessionMounts: activeSessionMounts.Count > 0 ? activeSessionMounts : null);
+                ActiveSessionMounts: activeSessionMounts.Count > 0 ? activeSessionMounts : null,
+                GuestUserProfilePath: GuestUserProfilePath,
+                CopiedGuestPaths: _deliveredDropPaths.Count > 0 ? [.. _deliveredDropPaths] : null,
+                ActiveExecCount: _activeExecCount);
         }
     }
 }

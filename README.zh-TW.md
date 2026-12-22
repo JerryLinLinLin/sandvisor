@@ -137,11 +137,14 @@
 
 ## 命令列與 AI Agent Skills
 
-`sandvisor-cli` 提供 Native AOT 命令列工具，完整涵蓋沙盒、快照、網路隔離、行為遙測、範本、基礎映像檔、設定與診斷匯出，支援結構化 `--json` 輸出、標準結束代碼與 Windows UAC 權限對齊：
+`sandvisor-cli` 提供 Native AOT 命令列工具，完整涵蓋沙盒、無介面命令執行（`exec`、`sandbox job`）、雙向檔案複製（`cp`）、快照、網路隔離、行為遙測、範本、基礎映像檔、設定與診斷匯出，支援結構化 `--json` 輸出、標準結束代碼與 Windows UAC 權限對齊：
 
 ```powershell
 # 檢視服務狀態與執行中的沙盒
 sandvisor-cli status --json
+
+# 在自動清理的暫時沙盒中無介面直接執行命令（無需 GUI/RDP）
+sandvisor-cli exec --ephemeral --network air-gapped --json -- whoami /groups
 
 # 在僅外網隔離的暫時沙盒中執行檔案並啟用行為監視
 sandvisor-cli run --mode ephemeral --network internet-only --monitoring C:\Downloads\sample.exe

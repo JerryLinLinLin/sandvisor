@@ -202,6 +202,11 @@ internal sealed class CliException : Exception
             return Canceled(rawMessage, command: command);
         }
 
+        if (string.Equals(code, IpcErrorCodes.Timeout, StringComparison.OrdinalIgnoreCase))
+        {
+            return Timeout(rawMessage, command: command);
+        }
+
         if (string.Equals(code, IpcErrorCodes.Plan9RestartRequired, StringComparison.OrdinalIgnoreCase))
         {
             return PreconditionFailed(
@@ -231,10 +236,14 @@ internal sealed class CliException : Exception
 
         if (string.Equals(code, IpcErrorCodes.SensitivePathBlocked, StringComparison.OrdinalIgnoreCase))
         {
+            string blockedHint = !string.IsNullOrWhiteSpace(command)
+                && command.Contains("cp", StringComparison.OrdinalIgnoreCase)
+                ? "Choose a non-system local host directory such as a workspace folder, Desktop, or a temporary directory."
+                : "Choose a non-system path or use --delivery map-ro / --delivery copy.";
             return PreconditionFailed(
                 IpcErrorCodes.SensitivePathBlocked,
                 rawMessage,
-                hint: "Choose a non-system path or use --delivery map-ro / --delivery copy.",
+                hint: blockedHint,
                 command: command);
         }
 
@@ -250,7 +259,17 @@ internal sealed class CliException : Exception
         if (string.Equals(code, IpcErrorCodes.PreconditionFailed, StringComparison.OrdinalIgnoreCase)
             || string.Equals(code, IpcErrorCodes.Conflict, StringComparison.OrdinalIgnoreCase))
         {
-            return PreconditionFailed(code!, rawMessage, command: command);
+            string? hint = null;
+            if (string.Equals(code, IpcErrorCodes.PreconditionFailed, StringComparison.OrdinalIgnoreCase)
+                && rawMessage.Contains("not currently running", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(command)
+                && (command.Contains("exec", StringComparison.OrdinalIgnoreCase)
+                    || command.Contains("cp", StringComparison.OrdinalIgnoreCase)))
+            {
+                hint = "Start the sandbox first with 'sandvisor-cli sandbox start <id> --no-attach', or pass --start.";
+            }
+
+            return PreconditionFailed(code!, rawMessage, hint: hint, command: command);
         }
 
         return General(code ?? "ServiceError", rawMessage, command: command);

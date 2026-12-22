@@ -21,7 +21,19 @@ internal readonly record struct GuestAgentIdentity(
     string? AgentVersion,
     string? AgentSha256,
     string? AgentInstanceId,
-    string? GuestUserProfilePath = null);
+    string? GuestUserProfilePath = null,
+    bool SupportsExecStream = false);
+
+internal sealed class GuestControlErrorException : InvalidOperationException
+{
+    public GuestControlErrorException(string? errorCode, string message)
+        : base(message)
+    {
+        ErrorCode = errorCode;
+    }
+
+    public string? ErrorCode { get; }
+}
 
 internal readonly record struct GuestAgentUpgradeResult(
     bool UpToDate,
@@ -451,7 +463,8 @@ internal sealed partial class GuestControlClient
                 response.GuestAgentVersion,
                 response.AgentSha256,
                 response.AgentInstanceId,
-                response.GuestUserProfilePath);
+                response.GuestUserProfilePath,
+                response.SupportsExecStream == true);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -479,11 +492,21 @@ internal sealed partial class GuestControlClient
         }
     }
 
-    public async Task<GuestControlResponse> SendRequestAsync(
+    public Task<GuestControlResponse> SendRequestAsync(
         Guid runtimeVmId,
         GuestControlRequest request,
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default)
+    {
+        return SendRequestCoreAsync(runtimeVmId, request, timeout, requireAuthentication: false, cancellationToken);
+    }
+
+    private async Task<GuestControlResponse> SendRequestCoreAsync(
+        Guid runtimeVmId,
+        GuestControlRequest request,
+        TimeSpan? timeout,
+        bool requireAuthentication,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
 
@@ -507,6 +530,7 @@ internal sealed partial class GuestControlClient
         {
             await using Stream stream = await ConnectControlStreamAsync(
                 runtimeVmId,
+                requireAuthentication,
                 timeoutCts.Token).ConfigureAwait(false);
 
             await IpcFraming.SendAsync(
@@ -2262,10 +2286,255 @@ internal sealed partial class GuestControlClient
         }
     }
 
-    private async Task<Stream> ConnectControlStreamAsync(
+    public Task<Stream> OpenAuthenticatedControlStreamAsync(
+        Guid runtimeVmId,
+        CancellationToken cancellationToken = default)
+    {
+        return ConnectControlStreamAsync(runtimeVmId, requireAuthentication: true, cancellationToken);
+    }
+
+    public Task<GuestControlResponse> ExecJobControlAsync(
+        Guid runtimeVmId,
+        ExecJobControlRequest jobControlRequest,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(jobControlRequest);
+
+        return SendRequestCoreAsync(
+            runtimeVmId,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.ExecJobControl,
+                ExecJobControl: jobControlRequest),
+            timeout ?? s_defaultRequestTimeout,
+            requireAuthentication: true,
+            cancellationToken);
+    }
+
+    public Task<GuestControlResponse> InspectGuestPathAsync(
+        Guid runtimeVmId,
+        string guestPath,
+        bool enumerateChildren,
+        int maxDepth,
+        int maxEntries,
+        IReadOnlyList<string>? excludedGuestPrefixes,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(guestPath);
+
+        return SendRequestCoreAsync(
+            runtimeVmId,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.InspectPath,
+                FilePath: guestPath,
+                EnumerateChildren: enumerateChildren,
+                MaxInspectDepth: maxDepth,
+                MaxInspectEntries: maxEntries,
+                ExcludedGuestPrefixes: excludedGuestPrefixes),
+            s_defaultRequestTimeout,
+            requireAuthentication: true,
+            cancellationToken);
+    }
+
+    public async Task<(string ResolvedGuestPath, long BytesWritten, string Sha256Hex)> SendPinnedFileOverStreamWithGuardsAsync(
+        Stream controlStream,
+        FileStream sourceStream,
+        string guestDestinationPath,
+        bool failIfExists,
+        bool grantUserAccess,
+        IReadOnlyList<string>? excludedGuestPrefixes,
+        long? lastWriteTimeUtcTicks,
+        long? maxBytes = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(controlStream);
+        ArgumentNullException.ThrowIfNull(sourceStream);
+        ArgumentException.ThrowIfNullOrWhiteSpace(guestDestinationPath);
+
+        byte[] buffer = new byte[FileTransferChunkBytes];
+        long offset = 0;
+        string resolvedPath = guestDestinationPath;
+        using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
+        while (true)
+        {
+            int read = await sourceStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+
+            if (maxBytes.HasValue && offset + read > maxBytes.Value)
+            {
+                throw new GuestControlErrorException(
+                    IpcErrorCodes.PreconditionFailed,
+                    $"Transfer size for '{guestDestinationPath}' exceeded the maximum allowed limit ({maxBytes.Value} bytes).");
+            }
+
+            if (read > 0)
+            {
+                sha256.AppendData(buffer, 0, read);
+            }
+
+            bool isFinal = read == 0
+                || (sourceStream.CanSeek ? offset + read >= sourceStream.Length : read < buffer.Length);
+            string base64 = read > 0 ? Convert.ToBase64String(buffer, 0, read) : string.Empty;
+
+            var chunkReq = new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.ReceiveFile,
+                DestinationPath: guestDestinationPath,
+                ContentBase64: base64,
+                IsFinalChunk: isFinal,
+                FileOffset: offset,
+                GrantUserAccess: grantUserAccess,
+                LastWriteTimeUtcTicks: lastWriteTimeUtcTicks,
+                SkipFlush: !isFinal,
+                SkipAclUpdate: !grantUserAccess,
+                RejectReparsePoints: true,
+                FailIfExists: offset == 0 && failIfExists,
+                ExcludedGuestPrefixes: excludedGuestPrefixes);
+
+            await IpcFraming.SendAsync(
+                controlStream,
+                chunkReq,
+                SandvisorIpcJsonContext.Default.GuestControlRequest,
+                cancellationToken).ConfigureAwait(false);
+
+            GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+                controlStream,
+                SandvisorIpcJsonContext.Default.GuestControlResponse,
+                cancellationToken).ConfigureAwait(false);
+
+            if (response is null)
+            {
+                throw new IOException($"GuestAgent closed control channel while writing '{guestDestinationPath}'.");
+            }
+
+            if (!response.Success)
+            {
+                throw new GuestControlErrorException(
+                    response.ErrorCode,
+                    response.ErrorMessage ?? $"GuestAgent failed to write '{guestDestinationPath}'.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(response.ResolvedGuestPath))
+            {
+                resolvedPath = response.ResolvedGuestPath;
+            }
+
+            offset += read;
+            if (isFinal)
+            {
+                break;
+            }
+        }
+
+        string hashHex = Convert.ToHexStringLower(sha256.GetHashAndReset());
+        return (resolvedPath, offset, hashHex);
+    }
+
+    public async Task<(long BytesRead, string Sha256Hex)> ReadGuestFileOverStreamWithGuardsAsync(
+        Stream controlStream,
+        string guestFilePath,
+        Stream destinationStream,
+        long maxBytes,
+        IReadOnlyList<string>? excludedGuestPrefixes,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(controlStream);
+        ArgumentException.ThrowIfNullOrWhiteSpace(guestFilePath);
+        ArgumentNullException.ThrowIfNull(destinationStream);
+
+        long offset = 0;
+        using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            int requestedChunk = (int)Math.Min(FileTransferChunkBytes, Math.Max(1L, maxBytes - offset + 1));
+            var chunkReq = new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.ReadFile,
+                FilePath: guestFilePath,
+                FileOffset: offset,
+                MaxChunkBytes: Math.Min(FileTransferChunkBytes, requestedChunk),
+                RejectReparsePoints: true,
+                ExcludedGuestPrefixes: excludedGuestPrefixes);
+
+            using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            chunkTimeoutCts.CancelAfter(s_defaultRequestTimeout);
+
+            await IpcFraming.SendAsync(
+                controlStream,
+                chunkReq,
+                SandvisorIpcJsonContext.Default.GuestControlRequest,
+                chunkTimeoutCts.Token).ConfigureAwait(false);
+
+            GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+                controlStream,
+                SandvisorIpcJsonContext.Default.GuestControlResponse,
+                chunkTimeoutCts.Token).ConfigureAwait(false);
+
+            if (response is null)
+            {
+                throw new IOException($"GuestAgent closed control channel while reading '{guestFilePath}'.");
+            }
+
+            if (!response.Success)
+            {
+                throw new GuestControlErrorException(
+                    response.ErrorCode,
+                    response.ErrorMessage ?? $"GuestAgent failed to read '{guestFilePath}'.");
+            }
+
+            byte[] chunk = DecodeValidatedReadChunk(response.ContentBase64, guestFilePath);
+            if (chunk.Length > 0)
+            {
+                if (offset + chunk.Length > maxBytes)
+                {
+                    throw new GuestControlErrorException(
+                        IpcErrorCodes.PreconditionFailed,
+                        $"Transfer size exceeded maximum allowed limit ({maxBytes} bytes).");
+                }
+
+                sha256.AppendData(chunk);
+                await destinationStream.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
+                offset += chunk.Length;
+            }
+
+            if (response.IsEndOfFile == true
+                || chunk.Length == 0
+                || (response.TotalFileBytes.HasValue && offset >= response.TotalFileBytes.Value))
+            {
+                break;
+            }
+        }
+
+        await destinationStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        string hashHex = Convert.ToHexStringLower(sha256.GetHashAndReset());
+        return (offset, hashHex);
+    }
+
+    private Task<Stream> ConnectControlStreamAsync(
         Guid runtimeVmId,
         CancellationToken cancellationToken)
     {
+        return ConnectControlStreamAsync(runtimeVmId, requireAuthentication: false, cancellationToken);
+    }
+
+    private async Task<Stream> ConnectControlStreamAsync(
+        Guid runtimeVmId,
+        bool requireAuthentication,
+        CancellationToken cancellationToken)
+    {
+        byte[]? sessionKey = null;
+        bool hasKey = _vmSessionKeys.TryGetValue(runtimeVmId, out sessionKey);
+        if (requireAuthentication && (!hasKey || sessionKey is null))
+        {
+            throw new UnauthorizedAccessException(
+                "Authenticated guest control session key is not initialized for this sandbox.");
+        }
+
         Stream stream = _customStreamConnector is not null
             ? await _customStreamConnector(runtimeVmId, cancellationToken).ConfigureAwait(false)
             : await HvSocketClient.ConnectAsync(
@@ -2274,7 +2543,7 @@ internal sealed partial class GuestControlClient
                 s_connectTimeout,
                 cancellationToken).ConfigureAwait(false);
 
-        if (_vmSessionKeys.TryGetValue(runtimeVmId, out byte[]? sessionKey))
+        if (hasKey && sessionKey is not null)
         {
             try
             {

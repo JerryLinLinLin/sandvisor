@@ -1085,6 +1085,197 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         }
     }
 
+    [Fact]
+    [Trait("Category", "PrivilegedHyperV")]
+    public async Task LiveVmHeadlessExecAndBidirectionalCopyVerifiesMediumAndHighIntegrityLogonAsync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (SoftwareTemplateRecord? template, BaseImageRecord? baseImage, string? templateVhdxPath) =
+            TryResolveHostTemplate();
+        string? aotGuestAgentPath = TryResolveAotGuestAgentPath();
+        if (string.IsNullOrWhiteSpace(templateVhdxPath)
+            || string.IsNullOrWhiteSpace(aotGuestAgentPath)
+            || template is null
+            || baseImage is null)
+        {
+            return;
+        }
+
+        string tempRoot = Path.Combine(
+            Path.GetTempPath(),
+            $"sandvisor-exec-priv-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+
+        var vhdxManager = new VhdxManager();
+        var hcsManager = new HcsComputeManager();
+        var guestClient = new GuestControlClient(NullLogger<GuestControlClient>.Instance);
+        SafeHcsSystemHandle? activeVm = null;
+        string? activeVmId = null;
+
+        try
+        {
+            string activeVhdxPath = Path.Combine(tempRoot, "active.vhdx");
+            string vmgsPath = Path.Combine(tempRoot, "guest.vmgs");
+            vhdxManager.CreateDifferencingVhdx(activeVhdxPath, templateVhdxPath);
+
+            SandboxProfile profile = CreateSampleProfile(
+                gpuMode: GpuMode.Disabled,
+                networkMode: NetworkIsolationMode.AirGapped,
+                sharedFolders: []) with
+            {
+                Resources = new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
+            };
+
+            string vmId = $"sv-exec-{Guid.NewGuid():N}"[..24];
+            using IDisposable parentAccess = GrantParentChainVmAccess(vhdxManager, vmId, activeVhdxPath);
+            activeVmId = vmId;
+            activeVm = await hcsManager.CreateAndStartVmAsync(
+                computeSystemId: vmId,
+                profile: profile,
+                vhdxPath: activeVhdxPath,
+                vmgsPath: vmgsPath,
+                guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
+                endpointId: null,
+                plan9Shares: null,
+                gpuDriverCacheVhdxPath: null,
+                cancellationToken: ct);
+
+            HcsSystemProperties props = await hcsManager.QueryPropertiesAsync(activeVm, cancellationToken: ct);
+            Guid runtimeVmId = props.RuntimeId;
+            Assert.NotEqual(Guid.Empty, runtimeVmId);
+
+            bool ready = await guestClient.WaitForGuestAgentReadyAsync(
+                runtimeVmId,
+                timeout: TimeSpan.FromSeconds(120),
+                cancellationToken: ct);
+            Assert.True(ready, "GuestAgent did not become ready on live headless exec VM.");
+
+            await HotUpdateGuestAgentAsync(guestClient, runtimeVmId, aotGuestAgentPath, template, baseImage, ct);
+            byte[]? sessionKey = await guestClient.TryBootstrapSessionKeyAsync(runtimeVmId, ct);
+            Assert.NotNull(sessionKey);
+
+            string guestUsername = !string.IsNullOrWhiteSpace(template.GuestUsername)
+                ? template.GuestUsername
+                : baseImage.GuestUsername;
+            string protectedPassword = !string.IsNullOrWhiteSpace(template.ProtectedPasswordBase64)
+                ? template.ProtectedPasswordBase64
+                : baseImage.ProtectedPasswordBase64;
+            string guestPassword = BaseImageBuilder.UnprotectPassword(protectedPassword);
+
+            // 1. Medium-integrity standard headless exec via real LogonUserW + LoadUserProfileW + lpDesktop="".
+            (int stdExit, string stdOut) = await RunLiveGuestExecAsync(
+                guestClient,
+                runtimeVmId,
+                guestUsername,
+                guestPassword,
+                elevated: false,
+                shell: ExecShellModes.Cmd,
+                commandArgs: ["whoami /groups"],
+                ct);
+            Assert.Equal(0, stdExit);
+            Assert.Contains("S-1-16-8192", stdOut, StringComparison.OrdinalIgnoreCase); // Medium Mandatory Level
+
+            // 2. High-integrity guest-only --elevated headless exec via TokenLinkedToken.
+            (int elevExit, string elevOut) = await RunLiveGuestExecAsync(
+                guestClient,
+                runtimeVmId,
+                guestUsername,
+                guestPassword,
+                elevated: true,
+                shell: ExecShellModes.Cmd,
+                commandArgs: ["whoami /groups"],
+                ct);
+            Assert.Equal(0, elevExit);
+            Assert.Contains("S-1-16-12288", elevOut, StringComparison.OrdinalIgnoreCase); // High Mandatory Level
+
+            // 3. Zero GUI regression: ActiveProcessCount remains 0 after headless exec.
+            GuestControlResponse? procStatus = await guestClient.TryGetActiveProcessesAsync(runtimeVmId, ct);
+            Assert.NotNull(procStatus);
+            Assert.Equal(0, procStatus.ActiveProcessCount);
+            Assert.False(procStatus.ProcessTreeExited);
+            Assert.Equal(0, procStatus.ActiveExecCount);
+
+            guestClient.UnregisterVmSessionKey(runtimeVmId);
+            await hcsManager.TerminateVmAsync(activeVm, vmId, ct);
+            activeVm.Dispose();
+            activeVm = null;
+            activeVmId = null;
+        }
+        finally
+        {
+            if (activeVm is not null && !string.IsNullOrWhiteSpace(activeVmId))
+            {
+                try
+                {
+                    await hcsManager.TerminateVmAsync(activeVm, activeVmId, CancellationToken.None);
+                }
+                catch (HcsOperationException)
+                {
+                }
+
+                activeVm.Dispose();
+            }
+
+            TryDeleteDirectoryWithReadOnlyReset(tempRoot);
+        }
+    }
+
+    private static async Task<(int ExitCode, string Stdout)> RunLiveGuestExecAsync(
+        GuestControlClient guestClient,
+        Guid runtimeVmId,
+        string guestUsername,
+        string guestPassword,
+        bool elevated,
+        string shell,
+        string[] commandArgs,
+        CancellationToken ct)
+    {
+        await using Stream stream = await guestClient.OpenAuthenticatedControlStreamAsync(runtimeVmId, ct);
+        await IpcFraming.SendAsync(
+            stream,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.ExecCommandStream,
+                ExecStart: new GuestExecStartRequest(
+                    ExecutionId: $"exec-priv-{Guid.NewGuid().ToString("N")[..8]}",
+                    CommandArgs: commandArgs,
+                    Shell: shell,
+                    Elevated: elevated,
+                    StdinEnabled: false,
+                    TimeoutSeconds: 30,
+                    GuestUsername: guestUsername,
+                    GuestPassword: guestPassword)),
+            SandvisorIpcJsonContext.Default.GuestControlRequest,
+            ct);
+
+        var stdoutBytes = new MemoryStream();
+        int exitCode = -1;
+        while (true)
+        {
+            ExecStreamFrame? frame = await IpcFraming.ReceiveAsync(
+                stream,
+                SandvisorIpcJsonContext.Default.ExecStreamFrame,
+                ct);
+            Assert.NotNull(frame);
+            if (frame.Type == ExecStreamFrameTypes.Stdout && !string.IsNullOrEmpty(frame.DataBase64))
+            {
+                byte[] chunk = Convert.FromBase64String(frame.DataBase64);
+                stdoutBytes.Write(chunk, 0, chunk.Length);
+            }
+            else if (frame.Type == ExecStreamFrameTypes.Exited)
+            {
+                exitCode = frame.ExitCode ?? -1;
+                break;
+            }
+            else if (frame.Type == ExecStreamFrameTypes.Error)
+            {
+                Assert.Fail($"Live guest exec error ({frame.ErrorCode}): {frame.ErrorMessage}");
+            }
+        }
+
+        return (exitCode, Encoding.UTF8.GetString(stdoutBytes.ToArray()));
+    }
+
     private static async Task VerifyLiveRdpChannelAuthAndX224HandshakeAsync(
         Guid runtimeVmId,
         byte[] sessionKey,

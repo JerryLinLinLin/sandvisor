@@ -168,11 +168,11 @@ internal static class RunCommand
             }
         }
 
-        if (mergedTargets.Count == 0 && string.IsNullOrWhiteSpace(sandboxArg))
+        if (mergedTargets.Count == 0 && string.IsNullOrWhiteSpace(sandboxArg) && !noAttach)
         {
             throw CliException.Usage(
                 "Missing target file or folder path.",
-                hint: "Pass one or more paths, --target <mode>:<path>, or --sandbox <id> (or use 'sandvisor-cli sandbox start <id>').",
+                hint: "Pass one or more paths, --target <mode>:<path>, --sandbox <id>, or --no-attach to boot an empty headless sandbox.",
                 command: "run");
         }
 
@@ -368,15 +368,26 @@ internal static class RunCommand
             return CliExitCodes.Success;
         }
 
-        CliTextFormatter.WriteKeyValues(ctx.Output.Stdout,
-        [
+        var kvRows = new List<(string Key, string Value)>
+        {
             ("Sandbox ID", launched.SandboxId),
             ("Name", launched.Name),
             ("State", launched.State.ToString()),
             ("Mode", launched.LifecycleMode.ToString()),
             ("Network", CliValueParsers.FormatNetworkModeCli(launched.NetworkMode)),
             ("Attached", attached ? "yes" : "no"),
-        ]);
+        };
+        if (!string.IsNullOrWhiteSpace(launched.GuestUserProfilePath))
+        {
+            kvRows.Add(("Guest Profile", launched.GuestUserProfilePath));
+        }
+
+        if (launched.CopiedGuestPaths is { Count: > 0 })
+        {
+            kvRows.Add(("Copied Guest Paths", string.Join(", ", launched.CopiedGuestPaths)));
+        }
+
+        CliTextFormatter.WriteKeyValues(ctx.Output.Stdout, kvRows);
 
         return CliExitCodes.Success;
     }
@@ -507,7 +518,10 @@ internal static class RunCommand
         return CliExitCodes.Success;
     }
 
-    private static TargetDeliveryEntry ParsePerItemTargetSpec(string rawSpec, string currentDirectory)
+    internal static TargetDeliveryEntry ParsePerItemTargetSpec(
+        string rawSpec,
+        string currentDirectory,
+        string commandContext = "run")
     {
         int colonIndex = rawSpec.IndexOf(':', StringComparison.Ordinal);
         if (colonIndex <= 0 || colonIndex == rawSpec.Length - 1)
@@ -515,13 +529,13 @@ internal static class RunCommand
             throw CliException.Usage(
                 $"Invalid --target specification '{rawSpec}'. Expected <auto|copy|map-ro|map-rw>:<host-path>.",
                 hint: "Example: --target map-ro:C:\\Repos\\project",
-                command: "run");
+                command: commandContext);
         }
 
         string modeToken = rawSpec[..colonIndex].Trim();
         string rawPath = rawSpec[(colonIndex + 1)..];
-        FileDeliveryMode mode = CliValueParsers.ParseDeliveryMode(modeToken, "run", "--target");
-        string fullPath = CliPathHelper.NormalizeLocalHostPath(rawPath, currentDirectory, "--target", "run");
+        FileDeliveryMode mode = CliValueParsers.ParseDeliveryMode(modeToken, commandContext, "--target");
+        string fullPath = CliPathHelper.NormalizeLocalHostPath(rawPath, currentDirectory, "--target", commandContext);
         return new TargetDeliveryEntry(fullPath, mode);
     }
 }

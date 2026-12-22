@@ -56,6 +56,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly SandboxRuntimeCoordinator _runtimeCoordinator;
     private readonly SandboxStorageCoordinator _storageCoordinator;
     private readonly SandboxTelemetryCoordinator _telemetryCoordinator;
+    private readonly SandboxExecCoordinator _execCoordinator;
     private readonly UpdateStagingCoordinator _updateStagingCoordinator;
     private readonly IHostPrerequisiteProbe? _prerequisiteProbe;
     private readonly SystemPowerMonitor? _injectedPowerMonitor;
@@ -104,7 +105,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             adminSessionLeaseManager: null,
             hostPrerequisiteProbe: null,
             hostRemediationExecutor: null,
-            systemPowerMonitor: null)
+            systemPowerMonitor: null,
+            guestControlClient: null)
     {
     }
 
@@ -123,7 +125,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         Action? onBeforeDiagnosticsExport = null,
         IHostPrerequisiteProbe? hostPrerequisiteProbe = null,
         IHostRemediationExecutor? hostRemediationExecutor = null,
-        SystemPowerMonitor? systemPowerMonitor = null)
+        SystemPowerMonitor? systemPowerMonitor = null,
+        GuestControlClient? guestControlClient = null)
         : this(
             configStore,
             hcsComputeManager,
@@ -139,7 +142,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             adminSessionLeaseManager,
             hostPrerequisiteProbe,
             hostRemediationExecutor,
-            systemPowerMonitor)
+            systemPowerMonitor,
+            guestControlClient)
     {
     }
 
@@ -158,7 +162,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         AdminSessionLeaseManager? adminSessionLeaseManager,
         IHostPrerequisiteProbe? hostPrerequisiteProbe,
         IHostRemediationExecutor? hostRemediationExecutor,
-        SystemPowerMonitor? systemPowerMonitor)
+        SystemPowerMonitor? systemPowerMonitor,
+        GuestControlClient? guestControlClient)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(hcsComputeManager);
@@ -180,7 +185,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _ownsDependencies = ownsDependencies;
         _adminLeases = adminSessionLeaseManager ?? new AdminSessionLeaseManager();
 
-        _guestControlClient = new GuestControlClient(_logger);
+        _guestControlClient = guestControlClient ?? new GuestControlClient(_logger);
         _warmStandbyPool.AttachActivityLog(_activityLog);
         _warmStandbyPool.AttachHostReadinessGuard(() => IsHostEnvironmentReady);
         _remediationService = new HostPrerequisiteRemediationService(
@@ -246,6 +251,13 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _runtimeCoordinator.AttachTelemetryCopiedInFilesHook(_telemetryCoordinator.RecordCopiedInFiles);
         _runtimeCoordinator.AttachBackgroundDiskMutationHook(InvalidateVhdxSizeCache);
         _storageCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
+        _execCoordinator = new SandboxExecCoordinator(
+            _configStore,
+            _guestControlClient,
+            _runtimeCoordinator,
+            _telemetryCoordinator,
+            _logger,
+            isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false));
         _updateStagingCoordinator = new UpdateStagingCoordinator(_configStore.DataRootPath, _logger);
     }
 
@@ -524,6 +536,10 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     await _runtimeCoordinator.HandleCancelLaunchOperationAsync(requestId, request.OperationId, caller).ConfigureAwait(false),
                 "UNMOUNTSESSIONSHARE" =>
                     await _runtimeCoordinator.HandleUnmountSessionShareAsync(requestId, request.SandboxId, request.ShareId, caller, cancellationToken).ConfigureAwait(false),
+                "EXECJOBCONTROL" =>
+                    await _execCoordinator.HandleExecJobControlAsync(requestId, request.ExecJobControl, caller, cancellationToken).ConfigureAwait(false),
+                "COPYSANDBOXFILES" =>
+                    await _execCoordinator.HandleCopySandboxFilesAsync(requestId, request.CopySandboxFiles, caller, cancellationToken).ConfigureAwait(false),
                 _ => new IpcResponse(
                     requestId,
                     Success: false,
@@ -540,6 +556,15 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (TimeoutException ex)
+        {
+            LogRequestFailed(_logger, command, requestId, ex);
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: ex.Message,
+                ErrorCode: IpcErrorCodes.Timeout);
         }
         catch (UnauthorizedAccessException ex)
         {
@@ -564,6 +589,56 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 ownerSid: caller.Sid);
             return new IpcResponse(requestId, Success: false, ErrorMessage: ex.Message);
         }
+    }
+
+    public async Task HandleStreamingRequestAsync(
+        IpcRequest request,
+        Stream clientPipe,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(clientPipe);
+        ArgumentNullException.ThrowIfNull(caller);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        string requestId = string.IsNullOrWhiteSpace(request.RequestId)
+            ? Guid.NewGuid().ToString("N")
+            : request.RequestId;
+        string command = request.Command?.Trim() ?? string.Empty;
+
+        using IDisposable langScope = SandvisorLocalizer.BeginScope(request.ClientLanguage);
+        using IDisposable reqScope = RollingFileLoggerProvider.BeginRequestScope(requestId);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_orchestratorCts.Token, cancellationToken);
+
+        _ = _adminLeases.IsEffectiveAdmin(caller, touchLease: true);
+
+        if (!IsHostEnvironmentReady)
+        {
+            await IpcFraming.SendAsync(
+                clientPipe,
+                HostEnvironmentNotReadyResponse(requestId),
+                SandvisorIpcJsonContext.Default.IpcResponse,
+                linkedCts.Token).ConfigureAwait(false);
+            return;
+        }
+
+        if (string.Equals(command, IpcCommandNames.ExecCommand, StringComparison.OrdinalIgnoreCase))
+        {
+            await _execCoordinator
+                .HandleExecStreamAsync(requestId, request, clientPipe, caller, linkedCts.Token)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        await IpcFraming.SendAsync(
+            clientPipe,
+            new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.UnsupportedCommand", command)),
+            SandvisorIpcJsonContext.Default.IpcResponse,
+            linkedCts.Token).ConfigureAwait(false);
     }
 
     public IReadOnlyList<RunningSandboxInfo> GetRunningSandboxesSnapshot()
@@ -1807,7 +1882,10 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             or "UPDATENETWORKACL"
             or "RUNOFFLINEDISKSCAN"
             or "EXTRACTARTIFACTS"
-            or "DUMPPROCESSMEMORY" => true,
+            or "DUMPPROCESSMEMORY"
+            or "EXECCOMMAND"
+            or "EXECJOBCONTROL"
+            or "COPYSANDBOXFILES" => true,
             _ => false,
         };
     }

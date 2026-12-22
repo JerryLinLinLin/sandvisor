@@ -38,13 +38,67 @@ internal static class HelpCommand
                 stdout.WriteLine("  --restart-for-plan9                           Allow restarting persistent/saved sandbox for folder mapping");
                 stdout.WriteLine("  --paths-file <file>                           Read and consume UTF-8 target paths file");
                 stdout.WriteLine("  --operation-id <id>                           Operation ID for cancellation tracking");
-                stdout.WriteLine("  --no-attach                                   Boot VM & stage files without attaching RAIL display");
+                stdout.WriteLine("  --no-attach                                   Boot VM & stage files without attaching RAIL display (allows empty targets)");
                 stdout.WriteLine("  --open-ui-on-warning                          Open desktop Launch Options on host-installed warning");
                 stdout.WriteLine();
                 stdout.WriteLine("Examples:");
                 stdout.WriteLine("  sandvisor-cli run --mode ephemeral --monitoring C:\\Downloads\\sample.exe");
+                stdout.WriteLine("  sandvisor-cli run --mode ephemeral --no-attach --json");
                 stdout.WriteLine("  sandvisor-cli run --network air-gapped --clipboard host-to-guest C:\\Docs\\file.xlsx");
                 stdout.WriteLine("  sandvisor-cli run --target map-ro:C:\\Repos\\demo --target copy:C:\\Tools\\test.ps1 --json");
+                return 0;
+
+            case "exec":
+                stdout.WriteLine("Usage: sandvisor-cli exec <sandbox-id-or-name> [options] -- <command> [args...]");
+                stdout.WriteLine("       sandvisor-cli exec --ephemeral [launch-options] [options] -- <command> [args...]");
+                stdout.WriteLine("Alias: sandvisor-cli sandbox exec ...");
+                stdout.WriteLine("Privilege: [Owner or Admin] (maint-* sessions: [Admin / UAC])");
+                stdout.WriteLine();
+                stdout.WriteLine("Execute a command headlessly inside a Windows 11 sandbox without requiring GUI/RDP.");
+                stdout.WriteLine();
+                stdout.WriteLine("Options:");
+                stdout.WriteLine("  -s, --shell <cmd|powershell|pwsh>             Wrap command in cmd.exe, Windows PowerShell, or PowerShell 7");
+                stdout.WriteLine("  -w, --workdir <guest-path>                    Working directory inside the sandbox (default: guest user profile)");
+                stdout.WriteLine("  -e, --env <KEY=VALUE>                         Set or override guest environment variable (repeatable)");
+                stdout.WriteLine("  --elevated                                    Run with elevated High-Integrity token inside the sandbox (guest-only)");
+                stdout.WriteLine("  --stdin | --no-stdin                          Control stdin forwarding (auto-enabled when piped; EOF on TTY)");
+                stdout.WriteLine("  --timeout <seconds>                           Execution timeout (default: 120s foreground; none for --detach)");
+                stdout.WriteLine("  --max-output-kb <1..8192>                     Max captured KB per stream in --json or --detach (default: 1024 / 512)");
+                stdout.WriteLine("  --output-encoding <utf8|base64>               Output encoding in --json mode only (default: utf8)");
+                stdout.WriteLine("  --start                                       Headlessly start a stopped/saved persistent sandbox before executing");
+                stdout.WriteLine("  --detach                                      Start command in background and return executionId immediately");
+                stdout.WriteLine();
+                stdout.WriteLine("One-Shot Ephemeral Options:");
+                stdout.WriteLine("  --ephemeral                                   Boot a clean ephemeral sandbox, run command, then auto-destroy");
+                stdout.WriteLine("  --template <id-or-name>                       Template for --ephemeral sandbox");
+                stdout.WriteLine("  --network <mode>                              Network mode for --ephemeral sandbox");
+                stdout.WriteLine("  --target <mode>:<host-path>                   Stage host file/folder into --ephemeral sandbox (repeatable)");
+                stdout.WriteLine("  --monitoring | --no-monitoring                Override ETW behavior monitoring for --ephemeral sandbox");
+                stdout.WriteLine("  --keep                                        Keep --ephemeral sandbox running after command finishes");
+                stdout.WriteLine();
+                stdout.WriteLine("Examples:");
+                stdout.WriteLine("  sandvisor-cli exec Dev-Box -- python --version");
+                stdout.WriteLine("  sandvisor-cli exec Dev-Box --shell powershell --json -- \"Get-Process | Select-Object -First 5\"");
+                stdout.WriteLine("  sandvisor-cli exec --ephemeral --network air-gapped --json -- cmd /c \"echo hello\"");
+                stdout.WriteLine("  sandvisor-cli exec Dev-Box --detach --json -- python server.py");
+                return 0;
+
+            case "cp":
+                stdout.WriteLine("Usage: sandvisor-cli cp <host-path> <sandbox-id-or-name>:<guest-path> [--overwrite] [--max-mb <mb>] [--start]");
+                stdout.WriteLine("       sandvisor-cli cp <sandbox-id-or-name>:<guest-path> <host-path> [--overwrite] [--max-mb <mb>] [--start]");
+                stdout.WriteLine("Alias: sandvisor-cli sandbox cp ...");
+                stdout.WriteLine("Privilege: [Owner or Admin] (maint-* sessions: [Admin / UAC])");
+                stdout.WriteLine();
+                stdout.WriteLine("Copy a file or directory between the host and a running sandbox over the authenticated control channel.");
+                stdout.WriteLine();
+                stdout.WriteLine("Options:");
+                stdout.WriteLine("  --overwrite                                   Overwrite existing destination files");
+                stdout.WriteLine("  --max-mb <1..2048>                            Max total transfer size in MB (default: 256)");
+                stdout.WriteLine("  --start                                       Headlessly start a stopped/saved persistent sandbox before copying");
+                stdout.WriteLine();
+                stdout.WriteLine("Examples:");
+                stdout.WriteLine("  sandvisor-cli cp .\\script.py Dev-Box:work\\script.py");
+                stdout.WriteLine("  sandvisor-cli cp Dev-Box:C:\\Users\\admin\\out.json .\\out.json --overwrite --json");
                 return 0;
 
             case "choose":
@@ -79,6 +133,9 @@ internal static class HelpCommand
                 stdout.WriteLine("  compact <id-or-name>");
                 stdout.WriteLine("  attach <id-or-name>");
                 stdout.WriteLine("  share list|add|remove|unmount <id-or-name> ...");
+                stdout.WriteLine("  exec <id-or-name> [options] -- <command> ...  (alias: sandvisor-cli exec)");
+                stdout.WriteLine("  cp <src> <dst> [options]                      (alias: sandvisor-cli cp)");
+                stdout.WriteLine("  job list|status|wait|kill <id-or-name> [execution-id]");
                 stdout.WriteLine();
                 stdout.WriteLine("Config flags (create / update):");
                 stdout.WriteLine("  --cpu <n>  --memory-mb <mb>  --overcommit|--no-overcommit  --cold-discard|--no-cold-discard");
@@ -256,12 +313,14 @@ internal static class HelpCommand
         stdout.WriteLine("Core Commands:");
         stdout.WriteLine("  status                 Show service health, warm standby, running sandboxes, and counts");
         stdout.WriteLine("  version                Show CLI, runtime, OS, and optional service version");
-        stdout.WriteLine("  run                    Launch file(s), folder(s), or an existing sandbox");
+        stdout.WriteLine("  run                    Launch file(s), folder(s), or an existing/headless sandbox");
+        stdout.WriteLine("  exec                   Execute a command headlessly inside a sandbox (no GUI required)");
+        stdout.WriteLine("  cp                     Copy files or directories between host and sandbox");
         stdout.WriteLine("  choose                 Open target(s) in the desktop Launch Options dialog");
         stdout.WriteLine("  launch                 Manage in-flight launch operations (cancel)");
         stdout.WriteLine();
         stdout.WriteLine("Management Commands:");
-        stdout.WriteLine("  sandbox                Manage sandboxes (list, get, create, update, delete, start, stop, restart, save-state, compact, attach, share)");
+        stdout.WriteLine("  sandbox                Manage sandboxes (list, get, create, update, delete, start, stop, restart, save-state, compact, attach, share, exec, cp, job)");
         stdout.WriteLine("  snapshot               Manage persistent sandbox snapshots (list, create, rollback, delete)");
         stdout.WriteLine("  network                Inspect host/VPN adapters and manage sandbox network & NAT ACLs");
         stdout.WriteLine("  telemetry              Inspect ETW behavior telemetry, run disk scans, extract Artifacts, dump memory");

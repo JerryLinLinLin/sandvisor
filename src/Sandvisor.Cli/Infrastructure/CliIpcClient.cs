@@ -9,6 +9,57 @@ using Sandvisor.Core.Protocols;
 
 namespace Sandvisor.Cli.Infrastructure;
 
+internal sealed class CliExecStreamConnection : IAsyncDisposable
+{
+    private readonly NamedPipeClientStream _pipe;
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private int _disposed;
+
+    internal CliExecStreamConnection(NamedPipeClientStream pipe, RunningSandboxInfo? sandbox)
+    {
+        _pipe = pipe;
+        Sandbox = sandbox;
+    }
+
+    public RunningSandboxInfo? Sandbox { get; }
+
+    public ValueTask<ExecStreamFrame?> ReceiveFrameAsync(CancellationToken cancellationToken)
+    {
+        return IpcFraming.ReceiveAsync(
+            _pipe,
+            SandvisorIpcJsonContext.Default.ExecStreamFrame,
+            cancellationToken);
+    }
+
+    public async Task SendFrameAsync(ExecStreamFrame frame, CancellationToken cancellationToken)
+    {
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await IpcFraming.SendAsync(
+                _pipe,
+                frame,
+                SandvisorIpcJsonContext.Default.ExecStreamFrame,
+                cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        await _pipe.DisposeAsync().ConfigureAwait(false);
+        _writeLock.Dispose();
+    }
+}
+
 internal sealed class CliIpcClient : IAsyncDisposable
 {
     private const string CliLogCategory = "Sandvisor.Cli";
@@ -42,13 +93,16 @@ internal sealed class CliIpcClient : IAsyncDisposable
         string commandContext,
         CancellationToken cancellationToken,
         TimeSpan? defaultTimeout = null,
-        bool allowUacRetry = true)
+        bool allowUacRetry = true,
+        bool ignoreGlobalTimeoutOverride = false)
     {
         ArgumentNullException.ThrowIfNull(request);
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         IpcRequest englishRequest = request with { ClientLanguage = SandvisorLocalizer.EnglishLanguageCode };
-        TimeSpan effectiveTimeout = _globals.TimeoutOverride ?? defaultTimeout ?? s_defaultCommandTimeout;
+        TimeSpan effectiveTimeout = ignoreGlobalTimeoutOverride
+            ? (defaultTimeout ?? s_defaultCommandTimeout)
+            : (_globals.TimeoutOverride ?? defaultTimeout ?? s_defaultCommandTimeout);
 
         IpcResponse response = await SendCoreAsync(englishRequest, effectiveTimeout, commandContext, cancellationToken)
             .ConfigureAwait(false);
@@ -83,6 +137,153 @@ internal sealed class CliIpcClient : IAsyncDisposable
         }
 
         return response;
+    }
+
+    public async Task<CliExecStreamConnection> OpenExecStreamAsync(
+        IpcRequest request,
+        string commandContext,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        IpcRequest englishRequest = request with { ClientLanguage = SandvisorLocalizer.EnglishLanguageCode };
+
+        (CliExecStreamConnection? connection, IpcResponse handshake) = await OpenExecStreamCoreAsync(
+            englishRequest,
+            commandContext,
+            cancellationToken).ConfigureAwait(false);
+
+        if (connection is not null)
+        {
+            return connection;
+        }
+
+        if (string.Equals(handshake.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase)
+            && _globals.ShouldRequestUacOnElevationRequired(_env))
+        {
+            ElevationRequestResult elevation = await RequestElevationAsync(cancellationToken).ConfigureAwait(false);
+            if (elevation.Status == ElevationRequestStatus.Granted)
+            {
+                _acquiredAdminLease = true;
+                (connection, handshake) = await OpenExecStreamCoreAsync(
+                    englishRequest,
+                    commandContext,
+                    cancellationToken).ConfigureAwait(false);
+                if (connection is not null)
+                {
+                    return connection;
+                }
+            }
+            else if (elevation.Status == ElevationRequestStatus.Cancelled)
+            {
+                throw CliException.ElevationRequired(
+                    detail: elevation.ErrorMessage,
+                    cancelledByUser: true,
+                    command: commandContext);
+            }
+            else
+            {
+                throw CliException.ElevationRequired(
+                    detail: elevation.ErrorMessage ?? handshake.ErrorMessage,
+                    command: commandContext);
+            }
+        }
+
+        throw CliException.FromIpcResponse(handshake, "Failed to start command inside sandbox.", commandContext);
+    }
+
+    private async Task<(CliExecStreamConnection? Connection, IpcResponse Handshake)> OpenExecStreamCoreAsync(
+        IpcRequest request,
+        string commandContext,
+        CancellationToken cancellationToken)
+    {
+        TimeSpan handshakeTimeout = TimeSpan.FromSeconds(30);
+        using var timeoutCts = new CancellationTokenSource(handshakeTimeout);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+
+        var pipe = new NamedPipeClientStream(
+            ".",
+            _env.PipeName,
+            PipeDirection.InOut,
+            PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Impersonation);
+
+        bool transferred = false;
+        try
+        {
+            try
+            {
+                await pipe.ConnectAsync(DefaultConnectTimeoutMs, linkedCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw CliException.Canceled("Command cancelled by user.", command: commandContext);
+            }
+            catch (OperationCanceledException ex) when (timeoutCts.IsCancellationRequested)
+            {
+                throw BuildServiceUnavailableException(commandContext, ex);
+            }
+            catch (Exception ex) when (ex is TimeoutException or IOException or FileNotFoundException)
+            {
+                throw BuildServiceUnavailableException(commandContext, ex);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                throw CliException.AccessDenied(
+                    IpcErrorCodes.AccessDenied,
+                    $"Access denied connecting to Sandvisor service pipe: {ex.Message}",
+                    command: commandContext);
+            }
+
+            try
+            {
+                await IpcFraming.SendAsync(pipe, request, SandvisorIpcJsonContext.Default.IpcRequest, linkedCts.Token)
+                    .ConfigureAwait(false);
+                IpcResponse? handshake = await IpcFraming.ReceiveAsync(
+                    pipe,
+                    SandvisorIpcJsonContext.Default.IpcResponse,
+                    linkedCts.Token).ConfigureAwait(false);
+
+                if (handshake is null)
+                {
+                    return (null, new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Empty response from Sandvisor service."));
+                }
+
+                if (!handshake.Success)
+                {
+                    return (null, handshake);
+                }
+
+                var connection = new CliExecStreamConnection(pipe, handshake.LaunchedSandbox);
+                transferred = true;
+                return (connection, handshake);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw CliException.Canceled("Command cancelled by user.", command: commandContext);
+            }
+            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
+            {
+                throw CliException.Timeout(
+                    "Timed out starting command execution in Sandvisor service.",
+                    command: commandContext);
+            }
+            catch (IOException ex)
+            {
+                throw CliException.ServiceUnavailable(
+                    $"Connection to Sandvisor service was interrupted during '{request.Command}': {ex.Message}",
+                    hint: "Check 'sandvisor-cli host doctor' or verify that SandvisorService is running.",
+                    command: commandContext);
+            }
+        }
+        finally
+        {
+            if (!transferred)
+            {
+                await pipe.DisposeAsync().ConfigureAwait(false);
+            }
+        }
     }
 
     public async Task<bool> TryEnsureAdminLeaseAsync(

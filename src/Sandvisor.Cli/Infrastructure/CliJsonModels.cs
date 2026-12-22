@@ -41,7 +41,10 @@ internal sealed record CliRunningSandboxDto(
     bool HasGpuPv,
     bool HasPendingHardwareRestart,
     IReadOnlyList<SharedFolderRule>? ActiveSharedFolders,
-    IReadOnlyList<SessionMountInfo>? ActiveSessionMounts)
+    IReadOnlyList<SessionMountInfo>? ActiveSessionMounts,
+    string? GuestUserProfilePath = null,
+    IReadOnlyList<string>? CopiedGuestPaths = null,
+    int ActiveExecCount = 0)
 {
     public static CliRunningSandboxDto FromRunningInfo(RunningSandboxInfo info) => new(
         SandboxId: info.SandboxId,
@@ -65,7 +68,10 @@ internal sealed record CliRunningSandboxDto(
         HasGpuPv: info.HasGpuPv,
         HasPendingHardwareRestart: info.HasPendingHardwareRestart,
         ActiveSharedFolders: info.ActiveSharedFolders,
-        ActiveSessionMounts: info.ActiveSessionMounts);
+        ActiveSessionMounts: info.ActiveSessionMounts,
+        GuestUserProfilePath: info.GuestUserProfilePath,
+        CopiedGuestPaths: info.CopiedGuestPaths,
+        ActiveExecCount: info.ActiveExecCount);
 }
 
 internal sealed record CliBaseImageDto(
@@ -562,3 +568,68 @@ internal sealed record SkillInstallManifest(
     string CliVersion,
     DateTimeOffset InstalledAtUtc,
     IReadOnlyDictionary<string, string> Files);
+
+internal sealed record CliExecResultDto(
+    string SandboxId,
+    string SandboxName,
+    bool SandboxStarted,
+    bool? SandboxKept,
+    string ExecutionId,
+    string Status,
+    int GuestPid,
+    int? ExitCode,
+    bool TimedOut,
+    bool Canceled,
+    DateTimeOffset StartedAtUtc,
+    DateTimeOffset? CompletedAtUtc,
+    long DurationMs,
+    string WorkingDirectory,
+    string UserContext,
+    string OutputEncoding,
+    string? Stdout,
+    string? Stderr,
+    long StdoutBytes,
+    long StderrBytes,
+    bool StdoutTruncated,
+    bool StderrTruncated);
+
+internal sealed record CliExecJobSummaryDto(
+    string ExecutionId,
+    int GuestPid,
+    string Status,
+    int? ExitCode,
+    long DurationMs,
+    string UserContext,
+    string WorkingDirectory,
+    string Command,
+    DateTimeOffset StartedAtUtc,
+    DateTimeOffset? CompletedAtUtc);
+
+internal sealed record CliExecJobListDto(
+    string SandboxId,
+    string SandboxName,
+    IReadOnlyList<CliExecJobSummaryDto> Jobs,
+    int Count);
+
+internal sealed record CliExecJobActionDto(
+    string SandboxId,
+    string SandboxName,
+    string ExecutionId,
+    string Action,
+    bool Killed,
+    string Status);
+
+internal sealed record CliCopyResultDto(
+    string SandboxId,
+    string SandboxName,
+    string Direction,
+    string SourcePath,
+    string DestinationPath,
+    bool IsDirectory,
+    int FilesCopied,
+    int DirectoriesCreated,
+    long BytesTransferred,
+    int SkippedReparsePoints,
+    string? Sha256,
+    long DurationMs,
+    bool SandboxStarted = false);

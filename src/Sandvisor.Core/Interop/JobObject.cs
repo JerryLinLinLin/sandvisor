@@ -119,6 +119,25 @@ public sealed class ProcessTreeJobTracker : IAsyncDisposable, IDisposable
         }
     }
 
+    public void AssignProcessHandle(SafeKernelHandle processHandle)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ArgumentNullException.ThrowIfNull(processHandle);
+
+        if (processHandle.IsInvalid)
+        {
+            throw new ArgumentException("Process handle is invalid.", nameof(processHandle));
+        }
+
+        if (!JobObjectNative.AssignProcessToJobObject(_jobHandle, processHandle))
+        {
+            int error = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(
+                error,
+                $"AssignProcessToJobObject failed with Win32 error {error}.");
+        }
+    }
+
     public unsafe int LaunchAndTrackProcess(
         string fileName,
         string? arguments = null,

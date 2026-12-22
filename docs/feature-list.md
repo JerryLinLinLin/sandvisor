@@ -13,7 +13,7 @@ Sandvisor opens directly into a side-by-side Quick Launch view built around ever
 
 ## 2. Complete feature catalog
 
-Table 1 organizes all 49 capabilities delivered in Sandvisor across eight functional areas.
+Table 1 organizes all 51 capabilities delivered in Sandvisor across eight functional areas.
 
 Table 1: Sandvisor feature catalog
 
@@ -69,6 +69,7 @@ Table 1: Sandvisor feature catalog
 | F-48 | Desktop shell, diagnostics, and updates | Dual-channel verified automatic updates and compact updater | Checks Stable and Pre-release GitHub Pages feeds using SemVer[^semver] 2.0.0 and ETags, pauses background downloads on metered networks, verifies Authenticode, RFC 3161, publisher pinning, and PE anti-downgrade over locked handles into sibling `SandvisorUpdates` staging, enforces running-sandbox and compatibility safety gates, and upgrades via a compact `--update` progress window |
 | F-49 | Desktop shell, diagnostics, and updates | Rollback-safe upgrades and automatic HvSocket runtime updates | Hardens installer DLL search paths and admin-only instance locks, preserves shortcut and context-menu opt-outs, backs up host binaries with automatic rollback, keeps Tier 0 base images immutable, and deploys guest agent and VPN runtime updates automatically over HvSocket |
 | F-50 | Automation & AI integration | Full-featured `sandvisor-cli` with JSON output, UAC elevation, and AI Agent Skills | Provides a Native AOT English CLI covering sandboxes, snapshots, networking and NAT ACLs, behavior telemetry and Artifact extraction, templates, base images, host doctor/remediation, settings, diagnostics, updates, and context menu management with versioned `--json` envelopes, deterministic exit codes, on-demand PID-bound UAC leases, and built-in `agentskills.io` skill retrieval (`sandvisor-cli skill show`) and installer (`sandvisor-cli skill install`) for Claude Code, Antigravity, Gemini CLI, Codex, GitHub Copilot, Cursor, Windsurf, and OpenCode |
+| F-51 | Automation & AI integration | Headless sandbox command execution, background jobs, and bidirectional file copy | Runs foreground streaming or detached background commands (`sandvisor-cli exec`, `sandbox job list/status/wait/kill`) and bidirectional Host <-> Sandbox file/directory transfers (`sandvisor-cli cp`) directly over mutually authenticated HvSocket without requiring GUI or RDP sessions, with per-execution Job Object containment, guest Medium/High Integrity control, caller-impersonated no-reparse path hardening, and one-shot `--ephemeral` automation |
 
 ## 3. End-to-end user stories
 

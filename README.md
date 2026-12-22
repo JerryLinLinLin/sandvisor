@@ -137,13 +137,16 @@
 
 ## CLI & AI Agent Skills
 
-`sandvisor-cli` provides scriptable, Native AOT control over sandboxes, snapshots, networking, behavior telemetry, templates, base images, settings, and diagnostics with structured `--json` output, deterministic exit codes, and Windows UAC privilege alignment:
+`sandvisor-cli` provides scriptable, Native AOT control over sandboxes, headless command execution (`exec`, `sandbox job`), bidirectional file copy (`cp`), snapshots, networking, behavior telemetry, templates, base images, settings, and diagnostics with structured `--json` output, deterministic exit codes, and Windows UAC privilege alignment:
 
 ```powershell
 # Inspect service health and running sandboxes
 sandvisor-cli status --json
 
-# Run an untrusted file in an isolated ephemeral sandbox with monitoring
+# Run a command headlessly inside an auto-cleaned ephemeral sandbox (no GUI/RDP required)
+sandvisor-cli exec --ephemeral --network air-gapped --json -- whoami /groups
+
+# Copy files into a sandbox and run an untrusted file with behavior monitoring
 sandvisor-cli run --mode ephemeral --network internet-only --monitoring C:\Downloads\sample.exe
 
 # Query behavior telemetry or install the built-in AI agent skill into Claude Code, Antigravity, Gemini CLI, Codex, Copilot, etc.

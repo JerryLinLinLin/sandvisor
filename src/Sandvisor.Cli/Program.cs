@@ -19,6 +19,8 @@ internal static class Program
         "status",
         "version",
         "run",
+        "exec",
+        "cp",
         "choose",
         "launch",
         "sandbox",
@@ -115,7 +117,20 @@ internal static class Program
         }
         catch (CliException ex)
         {
-            bool wantsJson = args.Any(static a => string.Equals(a, "--json", StringComparison.OrdinalIgnoreCase));
+            bool wantsJson = false;
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], "--", StringComparison.Ordinal))
+                {
+                    break;
+                }
+
+                if (string.Equals(args[i], "--json", StringComparison.OrdinalIgnoreCase))
+                {
+                    wantsJson = true;
+                    break;
+                }
+            }
             var fallbackGlobals = new CliGlobalOptions(
                 OutputMode: wantsJson ? CliOutputMode.Json : CliOutputMode.Human,
                 NoColor: true,
@@ -188,6 +203,8 @@ internal static class Program
                 "version" => await VersionCommand.ExecuteAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
                 "status" => await StatusCommand.ExecuteAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
                 "run" => await RunCommand.ExecuteRunAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
+                "exec" => await ExecCommand.ExecuteAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
+                "cp" => await CpCommand.ExecuteAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
                 "choose" => await RunCommand.ExecuteChooseAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
                 "launch" => await RunCommand.ExecuteLaunchGroupAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
                 "sandbox" => await SandboxCommand.ExecuteAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),

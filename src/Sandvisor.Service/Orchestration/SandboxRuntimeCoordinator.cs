@@ -1245,6 +1245,12 @@ internal sealed partial class SandboxRuntimeCoordinator
         return HostEnvironmentService.IsCallerAuthorizedForSession(caller, session, IsEffectiveAdmin(caller));
     }
 
+    internal bool IsAuthorizedForSessionInternal(CallerIdentityInfo caller, ActiveSandboxSession session) =>
+        IsAuthorizedForSession(caller, session);
+
+    internal bool IsEffectiveAdminInternal(CallerIdentityInfo caller) =>
+        IsEffectiveAdmin(caller);
+
     private static IpcResponse ElevationRequiredResponse(string requestId)
     {
         return new IpcResponse(
@@ -2210,6 +2216,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 teardownStarted = true;
                 session.State = SandboxInstanceState.Draining;
+                session.CancelExecLifetime();
                 await StopWatcherAsync(session, calledFromWatcher: false).ConfigureAwait(false);
                 await DisposeVpnTunnelBridgeBestEffortAsync(session).ConfigureAwait(false);
                 if (session.EffectiveNetwork.Mode == NetworkIsolationMode.VpnTunnel
@@ -2311,6 +2318,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 session.SessionLock.Release();
                 if (removed)
                 {
+                    session.CancelExecLifetime();
                     session.WatcherCts.Dispose();
                     session.SessionLock.Dispose();
                 }
@@ -2352,6 +2360,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             removed = true;
             session.State = SandboxInstanceState.Draining;
+            session.CancelExecLifetime();
             await StopWatcherAsync(session, calledFromWatcher).ConfigureAwait(false);
             await DisposeVirtualPlan9ServerBestEffortAsync(session).ConfigureAwait(false);
             await DisposeVpnTunnelBridgeBestEffortAsync(session).ConfigureAwait(false);
@@ -5176,6 +5185,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                     }
                 }
 
+                if (status.ActiveExecCount.HasValue)
+                {
+                    session.ActiveExecCount = status.ActiveExecCount.Value;
+                }
+
                 if (status.ProcessTreeExited == true)
                 {
                     session.HasLaunchedTargetProcess = true;
@@ -5307,6 +5321,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 removed = true;
                 session.State = SandboxInstanceState.Draining;
+                session.CancelExecLifetime();
                 await StopWatcherAsync(session, calledFromWatcher: true).ConfigureAwait(false);
                 await DisposeVirtualPlan9ServerBestEffortAsync(session).ConfigureAwait(false);
                 await DisposeVpnTunnelBridgeBestEffortAsync(session).ConfigureAwait(false);
@@ -5390,6 +5405,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 session.SessionLock.Release();
                 if (removed)
                 {
+                    session.CancelExecLifetime();
                     session.WatcherCts.Dispose();
                     session.SessionLock.Dispose();
                 }
