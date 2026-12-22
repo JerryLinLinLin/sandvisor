@@ -1,0 +1,471 @@
+name: Publish Release to WinGet
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published stable GitHub Release tag to submit to WinGet (e.g., v1.5.0)'
+        required: true
+        type: string
+      expected_sha256:
+        description: 'Optional expected lowercase SHA-256 of the signed installer'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: 'Generate and preview updated manifests without opening a WinGet PR'
+        required: false
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Published stable GitHub Release tag to submit to WinGet (e.g., v1.5.0)'
+        required: true
+        type: string
+      expected_sha256:
+        description: 'Optional expected lowercase SHA-256 of the signed installer'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: 'Generate and preview updated manifests without opening a WinGet PR'
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  publish-winget:
+    name: Submit Stable Release to WinGet
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: winget-publish
+    concurrency:
+      group: publish-winget
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      PACKAGE_IDENTIFIER: 'JerryLinLinLin.Sandvisor'
+      KOMAC_VERSION: '2.17.2'
+      KOMAC_URL: 'https://github.com/russellbanks/Komac/releases/download/v2.17.2/komac-2.17.2-x86_64-unknown-linux-gnu.tar.gz'
+      KOMAC_SHA256: 'b03b020eec98acfb0b53e284a6e21815b884be33de6785b97e7a120f0e748966'
+    steps:
+      - name: Validate Tag and WinGet Configuration
+        id: validate
+        shell: bash
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+          EXPECTED_SHA256_INPUT: ${{ inputs.expected_sha256 }}
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+          WINGET_PAT: ${{ secrets.WINGET_PAT }}
+        run: |
+          set -euo pipefail
+
+          TAG="$(printf '%s' "$TAG_INPUT" | tr -d '[:space:]')"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid or non-stable release tag '$TAG_INPUT'. Only stable SemVer tags (e.g., v1.5.0) may be published to WinGet."
+            exit 1
+          fi
+
+          EXPECTED_SHA256="$(printf '%s' "$EXPECTED_SHA256_INPUT" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          if [[ -n "$EXPECTED_SHA256" && ! "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::expected_sha256 must be a 64-character hex digest."
+            exit 1
+          fi
+
+          WINGET_DRY_RUN="false"
+          if [[ "${DRY_RUN_INPUT,,}" == "true" ]]; then
+            WINGET_DRY_RUN="true"
+          fi
+
+          PAT_TRIMMED="$(printf '%s' "$WINGET_PAT" | tr -d '[:space:]')"
+          if [[ -z "$PAT_TRIMMED" ]]; then
+            echo "::notice::WINGET_PAT secret is not configured in environment 'winget-publish'; skipping WinGet package submission."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          VERSION="${TAG#v}"
+          EXE_NAME="Sandvisor-Setup-${VERSION}-win-x64.exe"
+          RELEASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+
+          {
+            echo "should_publish=true"
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "exe_name=$EXE_NAME"
+            echo "expected_sha256=$EXPECTED_SHA256"
+            echo "dry_run=$WINGET_DRY_RUN"
+            echo "release_url=$RELEASE_URL"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify Published GitHub Release Assets & SHA-256
+        id: verify-release
+        if: steps.validate.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.validate.outputs.tag }}
+          EXE_NAME: ${{ steps.validate.outputs.exe_name }}
+          EXPECTED_SHA256: ${{ steps.validate.outputs.expected_sha256 }}
+        run: |
+          set -euo pipefail
+
+          WORK_DIR="${RUNNER_TEMP}/winget-verify-${TAG}"
+          EXE_PATH="${WORK_DIR}/${EXE_NAME}"
+          SUMS_PATH="${WORK_DIR}/SHA256SUMS.txt"
+          rm -rf "$WORK_DIR"
+          mkdir -p "$WORK_DIR"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+
+          INSTALLER_URL=""
+          for attempt in 1 2 3; do
+            if RELEASE_META="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets)"; then
+              IS_DRAFT="$(jq -r '.isDraft' <<< "$RELEASE_META")"
+              IS_PRE="$(jq -r '.isPrerelease' <<< "$RELEASE_META")"
+              if [[ "$IS_DRAFT" != "false" || "$IS_PRE" != "false" ]]; then
+                echo "::error::Release '$TAG' is draft ($IS_DRAFT) or pre-release ($IS_PRE). Only published stable releases may be submitted to WinGet."
+                exit 1
+              fi
+
+              INSTALLER_URL="$(jq -r --arg name "$EXE_NAME" '[.assets[] | select(.name == $name) | .url] | first // empty' <<< "$RELEASE_META")"
+              if [[ -n "$INSTALLER_URL" ]] && gh release download "$TAG" \
+                --repo "$GITHUB_REPOSITORY" \
+                --pattern "$EXE_NAME" \
+                --pattern "SHA256SUMS.txt" \
+                --dir "$WORK_DIR" \
+                --clobber; then
+                if [[ -f "$EXE_PATH" && ! -L "$EXE_PATH" && -s "$EXE_PATH" && -f "$SUMS_PATH" && ! -L "$SUMS_PATH" && -s "$SUMS_PATH" ]]; then
+                  break
+                fi
+                echo "Release '$TAG' returned partial assets on attempt $attempt/3; waiting for both '$EXE_NAME' and 'SHA256SUMS.txt'..."
+              fi
+            fi
+
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "::error::Failed to verify and download both '$EXE_NAME' and 'SHA256SUMS.txt' from release '$TAG' after 3 attempts."
+              exit 1
+            fi
+
+            echo "Waiting for GitHub Release '$TAG' assets to become downloadable (attempt $attempt/3)..."
+            sleep 5
+          done
+
+          EXPECTED_URL_PREFIX="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/"
+          if [[ "$INSTALLER_URL" != "${EXPECTED_URL_PREFIX}${EXE_NAME}" ]]; then
+            echo "::error::Unexpected release asset URL '$INSTALLER_URL' (expected '${EXPECTED_URL_PREFIX}${EXE_NAME}')."
+            exit 1
+          fi
+
+          SUMS_LINE="$(tr -d '\r' < "$SUMS_PATH" | awk -v target="$EXE_NAME" '$2 == target || $2 == ("*" target) { print $1 }')"
+          SUMS_COUNT="$(printf '%s\n' "$SUMS_LINE" | awk 'NF { count++ } END { print count + 0 }')"
+          if [[ "$SUMS_COUNT" -ne 1 ]]; then
+            echo "::error::Expected exactly one SHA256SUMS.txt entry for '$EXE_NAME', found $SUMS_COUNT."
+            exit 1
+          fi
+
+          SUMS_HASH="$(printf '%s' "$SUMS_LINE" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          if [[ ! "$SUMS_HASH" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Malformed SHA-256 hash in SHA256SUMS.txt."
+            exit 1
+          fi
+
+          ACTUAL_SHA256="$(sha256sum "$EXE_PATH" | awk '{ print tolower($1) }')"
+          if [[ "$ACTUAL_SHA256" != "$SUMS_HASH" ]]; then
+            echo "::error::SHA-256 mismatch for '$EXE_NAME' (actual=$ACTUAL_SHA256, SHA256SUMS.txt=$SUMS_HASH)."
+            exit 1
+          fi
+
+          if [[ -n "$EXPECTED_SHA256" && "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
+            echo "::error::SHA-256 mismatch against build-and-release output (actual=$ACTUAL_SHA256, expected=$EXPECTED_SHA256)."
+            exit 1
+          fi
+
+          EXE_SIZE="$(stat -c%s "$EXE_PATH")"
+          echo "Verified '$EXE_NAME' (size=$EXE_SIZE bytes, sha256=$ACTUAL_SHA256)"
+
+          {
+            echo "installer_url=$INSTALLER_URL"
+            echo "exe_sha256=$ACTUAL_SHA256"
+            echo "exe_size=$EXE_SIZE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cache Pinned Komac Archive
+        if: steps.validate.outputs.should_publish == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/komac-cache
+          key: komac-linux-2.17.2-b03b020eec98acfb0b53e284a6e21815b884be33de6785b97e7a120f0e748966
+
+      - name: Download and Verify Pinned Komac Binary
+        id: setup-komac
+        if: steps.validate.outputs.should_publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CACHE_DIR="${RUNNER_TEMP}/komac-cache"
+          BIN_DIR="${RUNNER_TEMP}/komac-bin"
+          ARCHIVE_PATH="${CACHE_DIR}/komac-${KOMAC_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          EXPECTED_SHA="$(printf '%s' "$KOMAC_SHA256" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          mkdir -p "$CACHE_DIR"
+          rm -rf "$BIN_DIR"
+          mkdir -p "$BIN_DIR"
+
+          NEED_DOWNLOAD="true"
+          if [[ -f "$ARCHIVE_PATH" && ! -L "$ARCHIVE_PATH" ]]; then
+            CACHED_SHA="$(sha256sum "$ARCHIVE_PATH" | awk '{ print tolower($1) }')"
+            if [[ "$CACHED_SHA" == "$EXPECTED_SHA" ]]; then
+              echo "Using cached official komac ${KOMAC_VERSION} archive (SHA-256 verified)."
+              NEED_DOWNLOAD="false"
+            else
+              echo "::warning::Cached komac archive hash mismatch (got '$CACHED_SHA'); re-downloading."
+              rm -f "$ARCHIVE_PATH"
+            fi
+          fi
+
+          if [[ "$NEED_DOWNLOAD" == "true" ]]; then
+            TEMP_ARCHIVE="${CACHE_DIR}/komac-${KOMAC_VERSION}.$$.tmp"
+            rm -f "$TEMP_ARCHIVE"
+            trap 'rm -f "$TEMP_ARCHIVE"' EXIT
+
+            for attempt in 1 2 3; do
+              echo "Downloading ${KOMAC_URL} (attempt ${attempt}/3)..."
+              if curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 -o "$TEMP_ARCHIVE" "$KOMAC_URL"; then
+                break
+              fi
+              if [[ "$attempt" -eq 3 ]]; then
+                echo "::error::Failed to download '${KOMAC_URL}' after 3 attempts."
+                exit 1
+              fi
+              sleep $((2 * attempt))
+            done
+
+            ACTUAL_SHA="$(sha256sum "$TEMP_ARCHIVE" | awk '{ print tolower($1) }')"
+            if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+              echo "::error::SHA-256 verification failed for '${KOMAC_URL}'. Expected '${EXPECTED_SHA}', got '${ACTUAL_SHA}'."
+              exit 1
+            fi
+
+            mv -f "$TEMP_ARCHIVE" "$ARCHIVE_PATH"
+            trap - EXIT
+          fi
+
+          FINAL_SHA="$(sha256sum "$ARCHIVE_PATH" | awk '{ print tolower($1) }')"
+          if [[ "$FINAL_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "::error::Pinned komac archive SHA-256 verification failed: expected '${EXPECTED_SHA}', got '${FINAL_SHA}'."
+            exit 1
+          fi
+
+          tar -xzf "$ARCHIVE_PATH" -C "$BIN_DIR" komac
+          KOMAC_BIN="${BIN_DIR}/komac"
+          if [[ ! -f "$KOMAC_BIN" || -L "$KOMAC_BIN" ]]; then
+            echo "::error::Extracted komac binary missing or invalid at '${KOMAC_BIN}'."
+            exit 1
+          fi
+
+          chmod +x "$KOMAC_BIN"
+          "$KOMAC_BIN" --version
+          echo "komac_bin=$KOMAC_BIN" >> "$GITHUB_OUTPUT"
+
+      - name: Generate, Verify, and Submit WinGet Manifest via Komac
+        id: submit
+        if: steps.validate.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.WINGET_PAT }}
+          GH_TOKEN: ${{ secrets.WINGET_PAT }}
+          KOMAC_FORK_OWNER: ${{ github.repository_owner }}
+          KOMAC_NO_UPDATE_NOTIFIER: '1'
+          FORCE_HYPERLINK: '0'
+          CI: 'true'
+          KOMAC_BIN: ${{ steps.setup-komac.outputs.komac_bin }}
+          TAG: ${{ steps.validate.outputs.tag }}
+          VERSION: ${{ steps.validate.outputs.version }}
+          WINGET_DRY_RUN: ${{ steps.validate.outputs.dry_run }}
+          INSTALLER_URL: ${{ steps.verify-release.outputs.installer_url }}
+          RELEASE_URL: ${{ steps.validate.outputs.release_url }}
+          EXE_SHA256: ${{ steps.verify-release.outputs.exe_sha256 }}
+          EXE_SIZE: ${{ steps.verify-release.outputs.exe_size }}
+        run: |
+          set -euo pipefail
+
+          echo "==> Checking existing versions for ${PACKAGE_IDENTIFIER} in microsoft/winget-pkgs..."
+          if ! VERSIONS_JSON="$("$KOMAC_BIN" list-versions "$PACKAGE_IDENTIFIER" --json)"; then
+            echo "::error::Package '${PACKAGE_IDENTIFIER}' was not found in microsoft/winget-pkgs (or WINGET_PAT lacks access). Ensure the initial WinGet package PR is merged before running automated updates."
+            exit 1
+          fi
+
+          if jq -e --arg ver "$VERSION" 'index($ver) != null' <<< "$VERSIONS_JSON" >/dev/null; then
+            echo "::notice::Package '${PACKAGE_IDENTIFIER}' version '${VERSION}' is already published in microsoft/winget-pkgs; skipping."
+            {
+              echo "### WinGet Submission (\`${TAG}\`)"
+              echo ""
+              echo "- **Status**: Already published in \`microsoft/winget-pkgs\` (skipped)"
+              echo "- **Package Identifier**: \`${PACKAGE_IDENTIFIER}\`"
+              echo "- **Version**: \`${VERSION}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "==> Checking for existing open WinGet pull requests for ${PACKAGE_IDENTIFIER} ${VERSION}..."
+          OPEN_PRS_JSON="$(gh pr list \
+            --repo microsoft/winget-pkgs \
+            --state open \
+            --limit 50 \
+            --search "in:title ${PACKAGE_IDENTIFIER} ${VERSION}" \
+            --json number,title,url)"
+          EXISTING_OPEN_PR_URL="$(jq -r \
+            --arg id "$PACKAGE_IDENTIFIER" \
+            --arg ver "$VERSION" \
+            '[.[] | select(((.title // "") | [scan("\\S+")] | (index($id) != null) and (index($ver) != null))) | .url] | first // empty' \
+            <<< "$OPEN_PRS_JSON")"
+
+          if [[ -n "$EXISTING_OPEN_PR_URL" ]]; then
+            echo "::notice::An open WinGet pull request already exists for ${PACKAGE_IDENTIFIER} ${VERSION}: ${EXISTING_OPEN_PR_URL}"
+            {
+              echo "### WinGet Submission (\`${TAG}\`)"
+              echo ""
+              echo "- **Status**: Open pull request already exists (skipped)"
+              echo "- **Package Identifier**: \`${PACKAGE_IDENTIFIER}\`"
+              echo "- **Version**: \`${VERSION}\`"
+              echo "- **Pull Request**: ${EXISTING_OPEN_PR_URL}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          SUBMIT_WORK_DIR="${RUNNER_TEMP}/winget-submit-${VERSION}"
+          MANIFEST_ROOT="${SUBMIT_WORK_DIR}/out"
+          LOG_FILE="${SUBMIT_WORK_DIR}/komac-submit.log"
+          rm -rf "$SUBMIT_WORK_DIR"
+          mkdir -p "$MANIFEST_ROOT"
+          trap 'rm -rf "$SUBMIT_WORK_DIR"' EXIT
+
+          echo "==> Generating updated manifests for ${PACKAGE_IDENTIFIER} ${VERSION}..."
+          "$KOMAC_BIN" update "$PACKAGE_IDENTIFIER" \
+            --version "$VERSION" \
+            --urls "$INSTALLER_URL" \
+            --release-notes-url "$RELEASE_URL" \
+            --skip-pr-check \
+            --output "$MANIFEST_ROOT" \
+            --exit
+
+          FIRST_LETTER="${PACKAGE_IDENTIFIER:0:1}"
+          FIRST_LETTER="${FIRST_LETTER,,}"
+          PACKAGE_SUBPATH="${PACKAGE_IDENTIFIER//.//}"
+          GENERATED_DIR="${MANIFEST_ROOT}/manifests/${FIRST_LETTER}/${PACKAGE_SUBPATH}/${VERSION}"
+
+          if [[ ! -d "$GENERATED_DIR" ]]; then
+            echo "::error::Expected generated manifest directory missing: '${GENERATED_DIR}'."
+            exit 1
+          fi
+
+          REQUIRED_FILES=(
+            "${PACKAGE_IDENTIFIER}.yaml"
+            "${PACKAGE_IDENTIFIER}.installer.yaml"
+            "${PACKAGE_IDENTIFIER}.locale.en-US.yaml"
+            "${PACKAGE_IDENTIFIER}.locale.zh-CN.yaml"
+            "${PACKAGE_IDENTIFIER}.locale.zh-TW.yaml"
+            "${PACKAGE_IDENTIFIER}.locale.ja-JP.yaml"
+          )
+          for req in "${REQUIRED_FILES[@]}"; do
+            if [[ ! -f "${GENERATED_DIR}/${req}" || ! -s "${GENERATED_DIR}/${req}" ]]; then
+              echo "::error::Expected generated manifest file missing or empty: '${GENERATED_DIR}/${req}'."
+              exit 1
+            fi
+          done
+
+          INSTALLER_MANIFEST="${GENERATED_DIR}/${PACKAGE_IDENTIFIER}.installer.yaml"
+
+          # Komac v2.17.2 uses case-sensitive PE keyword checks ("installer"/"setup") and
+          # misclassifies custom .NET Native AOT "Sandvisor Installer" as portable.
+          # Normalize InstallerType back to exe and assert all critical manifest invariants before submission.
+          sed -i -E 's/^([[:space:]]*InstallerType:[[:space:]]*)portable[[:space:]]*$/\1exe/' "$INSTALLER_MANIFEST"
+
+          if grep -Eq '^[[:space:]]*InstallerType:[[:space:]]*portable[[:space:]]*$' "$INSTALLER_MANIFEST"; then
+            echo "::error::InstallerType remained 'portable' in '${INSTALLER_MANIFEST}'."
+            exit 1
+          fi
+          if ! grep -Eq '^[[:space:]]*InstallerType:[[:space:]]*exe[[:space:]]*$' "$INSTALLER_MANIFEST"; then
+            echo "::error::Expected 'InstallerType: exe' missing from '${INSTALLER_MANIFEST}'."
+            exit 1
+          fi
+
+          EXPECTED_UPPER_SHA="$(printf '%s' "$EXE_SHA256" | tr '[:lower:]' '[:upper:]')"
+          if ! grep -Eq "^[[:space:]]*InstallerSha256:[[:space:]]*${EXPECTED_UPPER_SHA}[[:space:]]*$" "$INSTALLER_MANIFEST"; then
+            echo "::error::Generated InstallerSha256 in '${INSTALLER_MANIFEST}' does not match verified release SHA-256 '${EXPECTED_UPPER_SHA}'."
+            exit 1
+          fi
+          if ! grep -Fq "InstallerUrl: ${INSTALLER_URL}" "$INSTALLER_MANIFEST"; then
+            echo "::error::Expected InstallerUrl '${INSTALLER_URL}' missing from '${INSTALLER_MANIFEST}'."
+            exit 1
+          fi
+          if ! grep -Eq "^PackageVersion:[[:space:]]*${VERSION//./\\.}[[:space:]]*$" "$INSTALLER_MANIFEST"; then
+            echo "::error::Expected PackageVersion '${VERSION}' missing from '${INSTALLER_MANIFEST}'."
+            exit 1
+          fi
+          if ! grep -Eq '^[[:space:]]*ElevationRequirement:[[:space:]]*elevationRequired[[:space:]]*$' "$INSTALLER_MANIFEST"; then
+            echo "::error::Expected 'ElevationRequirement: elevationRequired' missing from '${INSTALLER_MANIFEST}'."
+            exit 1
+          fi
+          if ! grep -Eq '^[[:space:]]*ProductCode:[[:space:]]*Sandvisor[[:space:]]*$' "$INSTALLER_MANIFEST"; then
+            echo "::error::Expected 'ProductCode: Sandvisor' missing from '${INSTALLER_MANIFEST}'."
+            exit 1
+          fi
+          if ! grep -Eq '^[[:space:]]*MinimumOSVersion:[[:space:]]*10\.0\.22000\.0[[:space:]]*$' "$INSTALLER_MANIFEST"; then
+            echo "::error::Expected 'MinimumOSVersion: 10.0.22000.0' missing from '${INSTALLER_MANIFEST}'."
+            exit 1
+          fi
+
+          echo "Verified generated manifests (${#REQUIRED_FILES[@]} files, InstallerType=exe, SHA-256=${EXPECTED_UPPER_SHA})."
+
+          if [[ "$WINGET_DRY_RUN" == "true" ]]; then
+            echo "==> Dry run enabled; printing verified installer manifest:"
+            cat "$INSTALLER_MANIFEST"
+            {
+              echo "### WinGet Submission Dry Run (\`${TAG}\`)"
+              echo ""
+              echo "- **Status**: Dry run succeeded (manifests generated and verified; no PR opened)"
+              echo "- **Package Identifier**: \`${PACKAGE_IDENTIFIER}\`"
+              echo "- **Version**: \`${VERSION}\`"
+              echo "- **Installer URL**: \`${INSTALLER_URL}\`"
+              echo "- **SHA-256**: \`${EXE_SHA256}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "==> Syncing ${KOMAC_FORK_OWNER}/winget-pkgs with microsoft/winget-pkgs (best-effort)..."
+          if ! "$KOMAC_BIN" sync-fork; then
+            echo "::warning::Best-effort fork sync failed (expected when microsoft/winget-pkgs modified .github/workflows/* and WINGET_PAT is scoped to public_repo only). Continuing to submit; if branch creation fails, click 'Sync fork' on https://github.com/${KOMAC_FORK_OWNER}/winget-pkgs and re-run this workflow."
+          fi
+
+          echo "==> Submitting verified manifests via komac submit..."
+          "$KOMAC_BIN" submit "$GENERATED_DIR" --yes 2>&1 | tee "$LOG_FILE"
+
+          PR_URL="$(grep -Eo 'https://github\.com/microsoft/winget-pkgs/pull/[0-9]+' "$LOG_FILE" | tail -n 1 || true)"
+          if [[ -z "$PR_URL" ]]; then
+            echo "::error::komac submit completed without reporting a microsoft/winget-pkgs pull request URL."
+            exit 1
+          fi
+
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+          echo "Created WinGet PR: ${PR_URL}"
+
+          echo "==> Cleaning up merged branches in ${KOMAC_FORK_OWNER}/winget-pkgs (best-effort)..."
+          if ! "$KOMAC_BIN" cleanup --only-merged --all; then
+            echo "::warning::Best-effort fork branch cleanup failed; continuing."
+          fi
+
+          {
+            echo "### WinGet Submission (\`${TAG}\`)"
+            echo ""
+            echo "- **Pull Request**: ${PR_URL}"
+            echo "- **Package Identifier**: \`${PACKAGE_IDENTIFIER}\`"
+            echo "- **Version**: \`${VERSION}\`"
+            echo "- **Installer URL**: \`${INSTALLER_URL}\`"
+            echo "- **Size**: \`${EXE_SIZE}\` bytes"
+            echo "- **SHA-256**: \`${EXE_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
