@@ -25,6 +25,14 @@ internal static class Program
             return await RailProcessLauncher.RunAsync(options.RailExec).ConfigureAwait(false);
         }
 
+        if (options.InitPolicy)
+        {
+            GuestBackgroundHardening.RunOneShotTemplateBaselineBestEffort(
+                options.ServiceName,
+                SandvisorConstants.DefaultGuestUsername);
+            return 0;
+        }
+
         GuestControlServer.TryDeletePreviousBinaryLeftover();
 
         using var diagnosticRingBuffer = new GuestDiagnosticRingBuffer();
@@ -183,7 +191,8 @@ internal static class Program
                 ownsVpnTunnelService: false,
                 sessionKeyStore: sessionKeyStore,
                 enforceRailCallerImagePath: !options.ConsoleMode,
-                vpnExecutablePathForAcl: options.VpnTunnelExecutablePath);
+                vpnExecutablePathForAcl: options.VpnTunnelExecutablePath,
+                serviceName: options.ServiceName);
     }
 
     private static void PrintUsage()
@@ -191,6 +200,7 @@ internal static class Program
         Console.WriteLine("Host Session Service");
         Console.WriteLine("Usage:");
         Console.WriteLine("  --service [--service-name <name>] [--pipe <name>] [--etw-session <name>] [--vpn-exe <path>] [--vpn-adapter <name>]");
+        Console.WriteLine("  --init-policy --service-name <name>");
         Console.WriteLine("  --console [--control-port <port>] [--rdp-listen-port <port>] [--rdp-target-port <port>]");
         Console.WriteLine("  --rail-exec [--workdir <dir>] [--file <path> | --exe <path>] [--args <args>] [--pipe <name>] [--grace-seconds <n>]");
     }
@@ -207,13 +217,15 @@ internal sealed record GuestAgentOptions(
     string? ServiceName = null,
     string? EtwSessionName = null,
     string? VpnTunnelExecutablePath = null,
-    string? VpnAdapterName = null)
+    string? VpnAdapterName = null,
+    bool InitPolicy = false)
 {
     public static GuestAgentOptions Parse(string[] args)
     {
         bool consoleMode = false;
         bool showHelp = false;
         bool railExecMode = false;
+        bool initPolicyMode = false;
         int? controlListenPort = null;
         int? rdpListenPort = null;
         int rdpTargetPort = GuestRdpBridge.DefaultRdpPort;
@@ -305,6 +317,9 @@ internal sealed record GuestAgentOptions(
                 case "--rail-exec":
                     railExecMode = true;
                     break;
+                case "--init-policy":
+                    initPolicyMode = true;
+                    break;
                 case "--console":
                     consoleMode = true;
                     break;
@@ -346,7 +361,8 @@ internal sealed record GuestAgentOptions(
             ServiceName: serviceName,
             EtwSessionName: etwSessionName,
             VpnTunnelExecutablePath: vpnTunnelExecutablePath,
-            VpnAdapterName: vpnAdapterName);
+            VpnAdapterName: vpnAdapterName,
+            InitPolicy: initPolicyMode);
     }
 
     private static bool TryConsumeOptionValue(

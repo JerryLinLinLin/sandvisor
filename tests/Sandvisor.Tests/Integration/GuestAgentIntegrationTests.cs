@@ -1803,7 +1803,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 runKey.SetValue("OtherStartup", @"C:\Program Files\App\other.exe", RegistryValueKind.String);
             }
 
-            GuestControlServer.ApplyGuestSessionHardeningToHive(testHive, disableTimeZoneScheduledTask: false);
+            GuestControlServer.ApplyGuestSessionHardeningToHive(testHive);
 
             using (RegistryKey sysPol = testHive.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System")!)
             {
@@ -1830,6 +1830,280 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         finally
         {
             Registry.CurrentUser.DeleteSubKeyTree(hardeningTestBase, throwOnMissingSubKey: false);
+        }
+    }
+
+    [Fact]
+    public void GuestBackgroundHardeningIsIdempotentSpaceSafeAndDiscoversDynamicEdgeTargets()
+    {
+        string testRootKey = $@"Software\SandvisorBgHardeningTest_{Guid.NewGuid():N}";
+        string edgeRootDir = Path.Combine(_tempRoot, "EdgeUpdateProbe");
+        string edgeVersionDir = Path.Combine(edgeRootDir, "1.3.233.3");
+        Directory.CreateDirectory(edgeVersionDir);
+
+        string rootUpdaterExe = Path.Combine(edgeRootDir, "MicrosoftEdgeUpdate.exe");
+        string versionUpdaterExe = Path.Combine(edgeVersionDir, "MicrosoftEdgeUpdate.exe");
+        string versionCoreExe = Path.Combine(edgeVersionDir, "MicrosoftEdgeUpdateCore.exe");
+        string unrelatedExe = Path.Combine(edgeVersionDir, "OtherTool.exe");
+        File.WriteAllBytes(rootUpdaterExe, []);
+        File.WriteAllBytes(versionUpdaterExe, []);
+        File.WriteAllBytes(versionCoreExe, []);
+        File.WriteAllBytes(unrelatedExe, []);
+
+        try
+        {
+            using RegistryKey root = Registry.CurrentUser.CreateSubKey(testRootKey, writable: true)!;
+            using RegistryKey machineHive = root.CreateSubKey("Machine", writable: true)!;
+            using RegistryKey userHive = root.CreateSubKey("User", writable: true)!;
+
+            // Seed one existing standard service, one per-user template service, and one AutoLogger;
+            // intentionally omit others to verify OpenSubKey-only behavior never creates missing keys.
+            using (RegistryKey svcKey = machineHive.CreateSubKey(
+                GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "edgeupdate",
+                writable: true)!)
+            {
+                svcKey.SetValue("Start", 2, RegistryValueKind.DWord);
+            }
+
+            using (RegistryKey perUserSvcKey = machineHive.CreateSubKey(
+                GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "CDPUserSvc",
+                writable: true)!)
+            {
+                perUserSvcKey.SetValue("Start", 2, RegistryValueKind.DWord);
+                perUserSvcKey.SetValue("UserServiceFlags", 3, RegistryValueKind.DWord);
+            }
+
+            using (RegistryKey autoLoggerKey = machineHive.CreateSubKey(
+                GuestBackgroundOptimizationPolicy.AutoLoggerSubKeyPrefix + "AutoLogger-Diagtrack-Listener",
+                writable: true)!)
+            {
+                autoLoggerKey.SetValue("Start", 1, RegistryValueKind.DWord);
+            }
+
+            // Seed Run/RunOnce/WOW6432Node entries including space-containing names and false-positive traps.
+            using (RegistryKey runKey = machineHive.CreateSubKey(GuestBackgroundOptimizationPolicy.RunSubKey, writable: true)!)
+            {
+                runKey.SetValue(
+                    "MicrosoftEdgeAutoLaunch_ABC123",
+                    "\"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe\" --no-startup-window",
+                    RegistryValueKind.String);
+                runKey.SetValue(
+                    "Microsoft Edge Update",
+                    "\"C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\MicrosoftEdgeUpdate.exe\" /c",
+                    RegistryValueKind.String);
+                runKey.SetValue(
+                    "LedgerLive",
+                    "\"C:\\Program Files\\Ledger Live\\Ledger Live.exe\"",
+                    RegistryValueKind.String);
+                runKey.SetValue(
+                    "EdgeDB",
+                    "\"C:\\Program Files\\EdgeDB\\edgedb-server.exe\"",
+                    RegistryValueKind.String);
+            }
+
+            using (RegistryKey wowRunKey = machineHive.CreateSubKey(GuestBackgroundOptimizationPolicy.Wow64RunSubKey, writable: true)!)
+            {
+                wowRunKey.SetValue(
+                    "OneDriveSetup",
+                    @"C:\Windows\SysWOW64\OneDriveSetup.exe /thfirstsetup",
+                    RegistryValueKind.String);
+                wowRunKey.SetValue(
+                    "My Custom Tool",
+                    @"C:\Tools\custom.exe",
+                    RegistryValueKind.String);
+            }
+
+            Assert.True(GuestBackgroundHardening.ApplyMachineHiveHardening(machineHive));
+
+            // Representative ADMX-verified policies
+            using (RegistryKey doKey = machineHive.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization")!)
+            {
+                Assert.Equal(99, doKey.GetValue("DODownloadMode"));
+            }
+
+            using (RegistryKey wuKey = machineHive.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate")!)
+            {
+                Assert.Equal(0, wuKey.GetValue("ManagePreviewBuildsPolicyValue"));
+            }
+
+            using (RegistryKey dcKey = machineHive.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\DataCollection")!)
+            {
+                Assert.Equal(0, dcKey.GetValue("AllowTelemetry"));
+                Assert.Equal(1, dcKey.GetValue("DisableOneSettingsDownloads"));
+            }
+
+            using (RegistryKey edgeKey = machineHive.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Edge")!)
+            {
+                Assert.Equal(0, edgeKey.GetValue("ComponentUpdatesEnabled"));
+                Assert.Equal(0, edgeKey.GetValue("Microsoft365CopilotChatIconEnabled"));
+                Assert.Equal(0, edgeKey.GetValue("NewTabPageContentEnabled"));
+            }
+
+            using (RegistryKey edgeUpdateKey = machineHive.OpenSubKey(@"SOFTWARE\Policies\Microsoft\EdgeUpdate")!)
+            {
+                Assert.Equal(0, edgeUpdateKey.GetValue("UpdateDefault"));
+            }
+
+            // Existing services/AutoLoggers updated; missing keys untouched.
+            using (RegistryKey svcKey = machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "edgeupdate")!)
+            {
+                Assert.Equal(4, svcKey.GetValue("Start"));
+            }
+
+            Assert.Null(machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "MicrosoftEdgeElevationService"));
+
+            using (RegistryKey perUserSvcKey = machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "CDPUserSvc")!)
+            {
+                Assert.Equal(4, perUserSvcKey.GetValue("Start"));
+                Assert.Equal(0, perUserSvcKey.GetValue("UserServiceFlags"));
+            }
+
+            Assert.Null(machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "OneSyncSvc"));
+
+            using (RegistryKey autoLoggerKey = machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.AutoLoggerSubKeyPrefix + "AutoLogger-Diagtrack-Listener")!)
+            {
+                Assert.Equal(0, autoLoggerKey.GetValue("Start"));
+            }
+
+            Assert.Null(machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.AutoLoggerSubKeyPrefix + "ReadyBoot"));
+
+            // Space-safe narrow Run cleanup without false positives
+            using (RegistryKey runKey = machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.RunSubKey)!)
+            {
+                Assert.Null(runKey.GetValue("MicrosoftEdgeAutoLaunch_ABC123"));
+                Assert.Null(runKey.GetValue("Microsoft Edge Update"));
+                Assert.Equal("\"C:\\Program Files\\Ledger Live\\Ledger Live.exe\"", runKey.GetValue("LedgerLive"));
+                Assert.Equal("\"C:\\Program Files\\EdgeDB\\edgedb-server.exe\"", runKey.GetValue("EdgeDB"));
+            }
+
+            using (RegistryKey wowRunKey = machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.Wow64RunSubKey)!)
+            {
+                Assert.Null(wowRunKey.GetValue("OneDriveSetup"));
+                Assert.Equal(@"C:\Tools\custom.exe", wowRunKey.GetValue("My Custom Tool"));
+            }
+
+            // Second machine pass must perform zero modifications.
+            Assert.False(GuestBackgroundHardening.ApplyMachineHiveHardening(machineHive));
+
+            // User hive hardening and idempotency
+            using (RegistryKey userRun = userHive.CreateSubKey(GuestBackgroundOptimizationPolicy.UserRunSubKey, writable: true)!)
+            {
+                userRun.SetValue("OneDrive", @"%LocalAppData%\Microsoft\OneDrive\OneDrive.exe /background", RegistryValueKind.ExpandString);
+                userRun.SetValue("UserKeepApp", @"C:\Users\App\keep.exe", RegistryValueKind.String);
+            }
+
+            Assert.True(GuestBackgroundHardening.ApplyUserHiveHardening(userHive));
+
+            using (RegistryKey cdmKey = userHive.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager")!)
+            {
+                Assert.Equal(0, cdmKey.GetValue("SilentInstalledAppsEnabled"));
+                Assert.Equal(0, cdmKey.GetValue("SubscribedContent-338388Enabled"));
+            }
+
+            using (RegistryKey userCloudKey = userHive.OpenSubKey(@"Software\Policies\Microsoft\Windows\CloudContent")!)
+            {
+                Assert.Equal(1, userCloudKey.GetValue("DisableWindowsSpotlightFeatures"));
+            }
+
+            using (RegistryKey userRun = userHive.OpenSubKey(GuestBackgroundOptimizationPolicy.UserRunSubKey)!)
+            {
+                Assert.Null(userRun.GetValue("OneDrive"));
+                Assert.Equal(@"C:\Users\App\keep.exe", userRun.GetValue("UserKeepApp"));
+            }
+
+            Assert.False(GuestBackgroundHardening.ApplyUserHiveHardening(userHive));
+
+            // TaskCache\Tree discovery for both static catalog tasks and dynamic root prefix tasks
+            using (RegistryKey tree = machineHive.CreateSubKey(GuestBackgroundOptimizationPolicy.TaskCacheTreeSubKey, writable: true)!)
+            {
+                using (RegistryKey appraiser = tree.CreateSubKey(@"Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser", writable: true)!)
+                {
+                    appraiser.SetValue("Id", "{11111111-1111-1111-1111-111111111111}", RegistryValueKind.String);
+                }
+
+                using (tree.CreateSubKey(@"Microsoft\Windows\Defrag", writable: true)!)
+                {
+                    // Folder node without an Id value must not be treated as a task.
+                }
+
+                using (RegistryKey edgeCore = tree.CreateSubKey("MicrosoftEdgeUpdateTaskMachineCore{11B7-TEST}", writable: true)!)
+                {
+                    edgeCore.SetValue("Id", "{22222222-2222-2222-2222-222222222222}", RegistryValueKind.String);
+                }
+
+                using (RegistryKey edgeUa = tree.CreateSubKey("MicrosoftEdgeUpdateTaskMachineUA{ABCD-TEST}", writable: true)!)
+                {
+                    edgeUa.SetValue("Id", "{33333333-3333-3333-3333-333333333333}", RegistryValueKind.String);
+                }
+
+                using (RegistryKey oneDriveTask = tree.CreateSubKey("OneDrive Standalone Update Task-S-1-5-21-1001", writable: true)!)
+                {
+                    oneDriveTask.SetValue("Id", "{44444444-4444-4444-4444-444444444444}", RegistryValueKind.String);
+                }
+
+                using (RegistryKey unrelated = tree.CreateSubKey("CustomVendorBackup", writable: true)!)
+                {
+                    unrelated.SetValue("Id", "{55555555-5555-5555-5555-555555555555}", RegistryValueKind.String);
+                }
+            }
+
+            IReadOnlyList<string> discoveredTasks = GuestBackgroundHardening.DiscoverPresentTargetScheduledTasks(
+                machineHive,
+                out bool treeReadable);
+            Assert.True(treeReadable);
+            Assert.Contains(@"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser", discoveredTasks);
+            Assert.Contains(@"\MicrosoftEdgeUpdateTaskMachineCore{11B7-TEST}", discoveredTasks);
+            Assert.Contains(@"\MicrosoftEdgeUpdateTaskMachineUA{ABCD-TEST}", discoveredTasks);
+            Assert.Contains(@"\OneDrive Standalone Update Task-S-1-5-21-1001", discoveredTasks);
+            Assert.DoesNotContain(@"\CustomVendorBackup", discoveredTasks);
+            Assert.Equal(4, discoveredTasks.Count);
+            // Dynamic EdgeUpdate/OneDrive updater tasks must be prioritized ahead of static Windows tasks.
+            Assert.Equal(@"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser", discoveredTasks[^1]);
+
+            // Dynamic EdgeUpdate binary discovery across root and versioned subdirectories
+            IReadOnlyList<string> discoveredBinaries = GuestBackgroundHardening.DiscoverEdgeUpdateBinaries(
+                [edgeRootDir, Path.Combine(_tempRoot, "DoesNotExist")]);
+            Assert.Equal(3, discoveredBinaries.Count);
+            Assert.Contains(rootUpdaterExe, discoveredBinaries);
+            Assert.Contains(versionUpdaterExe, discoveredBinaries);
+            Assert.Contains(versionCoreExe, discoveredBinaries);
+            Assert.DoesNotContain(unrelatedExe, discoveredBinaries);
+
+            // BaselineRevision read/write never synthesizes missing service keys
+            Assert.Equal(0, GuestBackgroundHardening.ReadBaselineRevision(machineHive, "MissingSvc"));
+            GuestBackgroundHardening.WriteBaselineRevision(machineHive, "MissingSvc", 1);
+            Assert.Null(machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "MissingSvc"));
+
+            using (RegistryKey agentSvcKey = machineHive.CreateSubKey(GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "TestAgentSvc", writable: true)!)
+            {
+                agentSvcKey.SetValue(
+                    "ImagePath",
+                    $"\"{rootUpdaterExe}\" --service --service-name TestAgentSvc",
+                    RegistryValueKind.ExpandString);
+            }
+
+            // One-shot --init-policy safety guard only permits execution for a registered service matching the current binary.
+            Assert.True(GuestBackgroundHardening.IsRegisteredServiceForExecutable(machineHive, "TestAgentSvc", rootUpdaterExe));
+            Assert.False(GuestBackgroundHardening.IsRegisteredServiceForExecutable(machineHive, "TestAgentSvc", versionCoreExe));
+            Assert.False(GuestBackgroundHardening.IsRegisteredServiceForExecutable(machineHive, "MissingSvc", rootUpdaterExe));
+
+            GuestAgentOptions initPolicyOptions = GuestAgentOptions.Parse(
+                ["--init-policy", "--service-name", "TestAgentSvc"]);
+            Assert.True(initPolicyOptions.InitPolicy);
+            Assert.Equal("TestAgentSvc", initPolicyOptions.ServiceName);
+
+            GuestBackgroundHardening.WriteBaselineRevision(machineHive, "TestAgentSvc", GuestBackgroundOptimizationPolicy.CurrentBaselineRevision);
+            Assert.Equal(
+                GuestBackgroundOptimizationPolicy.CurrentBaselineRevision,
+                GuestBackgroundHardening.ReadBaselineRevision(machineHive, "TestAgentSvc"));
+
+            // Anti-detection invariant: zero product-identifying tokens in guest-side names
+            Assert.DoesNotContain("Sandvisor", GuestBackgroundOptimizationPolicy.EdgeUpdateFirewallRuleNamePrefix, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("Sandvisor", GuestBackgroundOptimizationPolicy.BaselineRevisionValueName, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(testRootKey, throwOnMissingSubKey: false);
         }
     }
 

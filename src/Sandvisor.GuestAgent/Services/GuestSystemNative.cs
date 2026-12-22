@@ -17,6 +17,19 @@ internal sealed class SafeFindVolumeHandle : SafeHandleMinusOneIsInvalid
     }
 }
 
+internal sealed class SafeScHandle : SafeHandleZeroOrMinusOneIsInvalid
+{
+    public SafeScHandle()
+        : base(ownsHandle: true)
+    {
+    }
+
+    protected override bool ReleaseHandle()
+    {
+        return GuestSystemNative.CloseServiceHandle(handle);
+    }
+}
+
 internal static unsafe partial class GuestSystemNative
 {
     [StructLayout(LayoutKind.Sequential)]
@@ -196,6 +209,18 @@ internal static unsafe partial class GuestSystemNative
         public char FirstChar;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ServiceStatus
+    {
+        public uint ServiceType;
+        public uint CurrentState;
+        public uint ControlsAccepted;
+        public uint Win32ExitCode;
+        public uint ServiceSpecificExitCode;
+        public uint CheckPoint;
+        public uint WaitHint;
+    }
+
     internal const uint CreateSuspended = 0x00000004u;
     internal const uint CreateNewConsole = 0x00000010u;
     internal const uint CreateUnicodeEnvironment = 0x00000400u;
@@ -315,6 +340,16 @@ internal static unsafe partial class GuestSystemNative
     internal const uint KeySetValue = 0x0002u;
     internal const uint KeyWow6464Key = 0x0100u;
 
+    internal const uint ScManagerConnect = 0x0001u;
+    internal const uint ServiceChangeConfig = 0x0002u;
+    internal const uint ServiceQueryStatus = 0x0004u;
+    internal const uint ServiceStop = 0x0020u;
+    internal const uint ServiceNoChange = 0xFFFFFFFFu;
+    internal const uint ServiceDisabled = 0x00000004u;
+    internal const uint ServiceControlStop = 0x00000001u;
+    internal const uint ServiceStartPending = 0x00000002u;
+    internal const uint ServiceRunning = 0x00000004u;
+
     internal static readonly nint s_hkeyLocalMachine = new(unchecked((int)0x80000002));
     internal static readonly nint s_hkeyUsers = new(unchecked((int)0x80000003));
 
@@ -333,6 +368,11 @@ internal static unsafe partial class GuestSystemNative
         if (sizeof(nint) == 8 && sizeof(ProfileInfoW) != 56)
         {
             throw new InvalidOperationException($"ProfileInfoW size mismatch: {sizeof(ProfileInfoW)} != 56.");
+        }
+
+        if (sizeof(ServiceStatus) != 28)
+        {
+            throw new InvalidOperationException($"ServiceStatus size mismatch: {sizeof(ServiceStatus)} != 28.");
         }
     }
 
@@ -886,6 +926,82 @@ internal static unsafe partial class GuestSystemNative
     [LibraryImport("advapi32.dll", EntryPoint = "RegCloseKey")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial int RegCloseKey(nint hKey);
+
+    [LibraryImport(
+        "advapi32.dll",
+        EntryPoint = "RegLoadKeyW",
+        StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial int RegLoadKeyW(nint hKey, string lpSubKey, string lpFile);
+
+    [LibraryImport(
+        "advapi32.dll",
+        EntryPoint = "RegUnLoadKeyW",
+        StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial int RegUnLoadKeyW(nint hKey, string lpSubKey);
+
+    [LibraryImport(
+        "advapi32.dll",
+        EntryPoint = "OpenSCManagerW",
+        StringMarshalling = StringMarshalling.Utf16,
+        SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial SafeScHandle OpenSCManagerW(
+        string? machineName,
+        string? databaseName,
+        uint desiredAccess);
+
+    [LibraryImport(
+        "advapi32.dll",
+        EntryPoint = "OpenServiceW",
+        StringMarshalling = StringMarshalling.Utf16,
+        SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial SafeScHandle OpenServiceW(
+        SafeScHandle scManager,
+        string serviceName,
+        uint desiredAccess);
+
+    [LibraryImport(
+        "advapi32.dll",
+        EntryPoint = "ChangeServiceConfigW",
+        StringMarshalling = StringMarshalling.Utf16,
+        SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool ChangeServiceConfigW(
+        SafeScHandle service,
+        uint serviceType,
+        uint startType,
+        uint errorControl,
+        string? binaryPathName,
+        string? loadOrderGroup,
+        nint tagId,
+        string? dependencies,
+        string? serviceStartName,
+        string? password,
+        string? displayName);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "QueryServiceStatus", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool QueryServiceStatus(
+        SafeScHandle service,
+        out ServiceStatus serviceStatus);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "ControlService", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool ControlService(
+        SafeScHandle service,
+        uint control,
+        out ServiceStatus serviceStatus);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "CloseServiceHandle", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CloseServiceHandle(nint scObject);
 
     [LibraryImport("dnsapi.dll", EntryPoint = "DnsFlushResolverCache", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

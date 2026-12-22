@@ -8244,13 +8244,35 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             Directory.EnumerateFiles(Path.Combine(fakeWindowsRoot, "Windows", "Temp"), "*.cmd"));
         string script = await File.ReadAllTextAsync(provisionScriptPath, ct);
 
+        Assert.Contains("DODownloadMode /t REG_DWORD /d 99", script, StringComparison.Ordinal);
+        Assert.Contains("ManagePreviewBuildsPolicyValue /t REG_DWORD /d 0", script, StringComparison.Ordinal);
+        Assert.Contains("AllowTelemetry /t REG_DWORD /d 0", script, StringComparison.Ordinal);
+        Assert.Contains("AutoDownload /t REG_DWORD /d 2", script, StringComparison.Ordinal);
+        Assert.Contains("AllowNewsAndInterests /t REG_DWORD /d 0", script, StringComparison.Ordinal);
+        Assert.Contains("ComponentUpdatesEnabled /t REG_DWORD /d 0", script, StringComparison.Ordinal);
+        Assert.Contains("Microsoft365CopilotChatIconEnabled /t REG_DWORD /d 0", script, StringComparison.Ordinal);
         Assert.Contains("sc.exe config DiagTrack start= disabled", script, StringComparison.Ordinal);
         Assert.Contains("sc.exe config WerSvc start= disabled", script, StringComparison.Ordinal);
+        Assert.Contains("sc.exe config MicrosoftEdgeElevationService start= disabled", script, StringComparison.Ordinal);
+        Assert.Contains("sc.exe config InventorySvc start= disabled", script, StringComparison.Ordinal);
+        Assert.Contains("sc.exe config DPS start= disabled", script, StringComparison.Ordinal);
+        Assert.Contains("sc.exe config CDPSvc start= disabled", script, StringComparison.Ordinal);
+        Assert.Contains(@"SYSTEM\CurrentControlSet\Services\CDPUserSvc", script, StringComparison.Ordinal);
+        Assert.Contains("UserServiceFlags /t REG_DWORD /d 0", script, StringComparison.Ordinal);
+        Assert.Contains(@"Control\WMI\Autologger\AutoLogger-Diagtrack-Listener", script, StringComparison.Ordinal);
+        Assert.Contains(@"ContentDeliveryManager", script, StringComparison.Ordinal);
         Assert.Contains(@"\Microsoft\Windows\Defrag\ScheduledDefrag", script, StringComparison.Ordinal);
         Assert.Contains(@"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser", script, StringComparison.Ordinal);
+        Assert.Contains(@"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser Exp", script, StringComparison.Ordinal);
+        Assert.Contains(@"\Microsoft\Windows\InstallService\ScanForUpdates", script, StringComparison.Ordinal);
         Assert.Contains(@"\Microsoft\Windows\DiskCleanup\SilentCleanup", script, StringComparison.Ordinal);
         Assert.Contains(@"\Microsoft\Windows\Servicing\StartComponentCleanup", script, StringComparison.Ordinal);
         Assert.Contains("fsutil.exe behavior set disablelastaccess 1", script, StringComparison.Ordinal);
+        Assert.Contains(
+            $"\"{staged.Layout.GuestAgentExecutablePath}\" --init-policy --service-name {staged.Layout.GuestAgentServiceName}",
+            script,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain("Sandvisor", script, StringComparison.OrdinalIgnoreCase);
 
         Assert.Equal(2, GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
         Assert.Equal(2, GuestEnvironmentCompatibility.MinimumSupportedBaseImageFormatVersion);
