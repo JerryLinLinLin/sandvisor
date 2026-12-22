@@ -90,6 +90,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
         public IReadOnlyList<IsoEditionInfo>? CustomIsoEditions { get; set; }
 
+        public IReadOnlyList<ActivityLogEntry>? CustomActivityEntries { get; set; }
+
         public IReadOnlyList<HostVpnAdapterInfo> HostVpnAdapters { get; set; } = [];
 
         public string? LaunchWarningMessage { get; set; }
@@ -209,7 +211,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 IpcCommands.GetActivityLog => new IpcResponse(
                     request.RequestId,
                     Success: true,
-                    ActivityEntries:
+                    ActivityEntries: CustomActivityEntries ??
                     [
                         new ActivityLogEntry(
                             1,
@@ -16631,6 +16633,252 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             {
                 Directory.Delete(tempRoot, recursive: true);
             }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task StatusIconSchemeBUnifiesActivityFeedAndDrawerHeadersAcrossStatesAndThemes()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        SandvisorStateDocument seed = CreateSeedState("zh-CN");
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var backend = new RecordingBackendClient(seed, CreateSeedRunning())
+        {
+            CustomActivityEntries =
+            [
+                new ActivityLogEntry(
+                    10,
+                    now.AddSeconds(-2),
+                    ActivityCategory.Template,
+                    ActivitySeverity.InProgress,
+                    "正在创建模板 模板 3（55%）",
+                    "正在执行首次系统初始化（可能需要几分钟）",
+                    TargetId: "tpl-3",
+                    IsInProgress: true),
+                new ActivityLogEntry(
+                    9,
+                    now.AddSeconds(-12),
+                    ActivityCategory.Network,
+                    ActivitySeverity.Warning,
+                    "VPN 隧道连接已断开",
+                    "已自动阻断沙盒外网流量以防泄露",
+                    TargetId: ReviewSandboxId),
+                new ActivityLogEntry(
+                    8,
+                    now.AddSeconds(-24),
+                    ActivityCategory.Standby,
+                    ActivitySeverity.Error,
+                    "快速启动准备失败",
+                    "无法创建差分磁盘，请检查数据目录可用空间",
+                    TargetId: "standby-pool",
+                    DiagnosticTrace: "HRESULT: 0x80070070\nInsufficient disk space on target volume"),
+                new ActivityLogEntry(
+                    7,
+                    now.AddSeconds(-40),
+                    ActivityCategory.Image,
+                    ActivitySeverity.Success,
+                    "Windows 11 (3) 已就绪",
+                    "系统镜像已准备就绪",
+                    TargetId: "base-win11"),
+                new ActivityLogEntry(
+                    6,
+                    now.AddSeconds(-55),
+                    ActivityCategory.Standby,
+                    ActivitySeverity.Success,
+                    "快速启动就绪",
+                    "仅外网，已暂停省内存",
+                    TargetId: "standby-pool"),
+                new ActivityLogEntry(
+                    5,
+                    now.AddSeconds(-70),
+                    ActivityCategory.Sandbox,
+                    ActivitySeverity.Info,
+                    "已停止 Argus_0.9.1_x64-setup.exe",
+                    "临时数据已清除",
+                    TargetId: TriageSandboxId),
+            ],
+        };
+        backend.SetTelemetry(ReviewSandboxId, CreateRichTelemetrySnapshot(ReviewSandboxId, "7-Zip Review Lab", isRunning: true));
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            viewModel.NavigateActivityCommand.Execute(null);
+            await viewModel.Activity.RefreshFromServiceAsync();
+            PumpUi(window);
+
+            ActivityView activityView = FindSingleDescendant<ActivityView>(window);
+            ListBox activityListBox = Assert.IsType<ListBox>(activityView.FindControl<ListBox>("ActivityListBox"));
+
+            // 1. Standalone status dots before titles are completely removed from Activity rows.
+            Assert.DoesNotContain(
+                activityListBox.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>(),
+                static e => e.Classes.Contains("StatusDot") || e.Classes.Contains("StatusPulseRing"));
+
+            List<Border> rows = activityListBox
+                .GetVisualDescendants()
+                .OfType<Border>()
+                .Where(static b => b.Classes.Contains("ActivityRow"))
+                .ToList();
+            Assert.Equal(6, rows.Count);
+
+            // 2. Every row title aligns on the exact same vertical X axis (including Active vs Neutral).
+            List<double> titleXPositions = rows
+                .Select(row =>
+                {
+                    ActivityTimelineItemViewModel item = Assert.IsType<ActivityTimelineItemViewModel>(row.DataContext);
+                    TextBlock titleTb = row.GetVisualDescendants().OfType<TextBlock>()
+                        .First(tb => string.Equals(tb.Text, item.Title, StringComparison.Ordinal));
+                    Point? origin = titleTb.TranslatePoint(new Point(0, 0), activityListBox);
+                    Assert.NotNull(origin);
+                    return origin.Value.X;
+                })
+                .ToList();
+            double expectedTitleX = titleXPositions[0];
+            Assert.All(titleXPositions, x => Assert.InRange(Math.Abs(x - expectedTitleX), 0, 0.5));
+
+            // 3. Verify Scheme B StatusIcon template parts across Active, Warning, Error, Success (neutral), and Info (neutral).
+            static void AssertStatusIconVisuals(
+                StatusIcon statusIcon,
+                IconKind expectedKind,
+                StatusIconState expectedState,
+                bool expectOrbitVisible,
+                bool expectHaloVisible,
+                double expectedIconSize,
+                bool expectOrbitAnimActive)
+            {
+                Assert.Equal(expectedKind, statusIcon.Kind);
+                Assert.Equal(expectedState, statusIcon.State);
+
+                Panel orbit = statusIcon.GetVisualDescendants().OfType<Panel>().Single(static p => p.Name == "PART_Orbit");
+                Border halo = statusIcon.GetVisualDescendants().OfType<Border>().Single(static b => b.Name == "PART_Halo");
+                SvgIcon glyph = statusIcon.GetVisualDescendants().OfType<SvgIcon>().Single(static s => s.Name == "PART_Icon");
+                Avalonia.Controls.Shapes.Arc orbitArc = statusIcon.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Arc>().Single(static a => a.Name == "PART_OrbitArc");
+
+                Assert.Equal(expectOrbitVisible, orbit.IsVisible);
+                Assert.Equal(expectHaloVisible, halo.IsVisible);
+                Assert.Equal(expectedIconSize, glyph.IconSize);
+                Assert.Equal(expectOrbitAnimActive, orbitArc.Classes.Contains(EffectiveVisibilityAnimation.ActiveClassName));
+            }
+
+            List<StatusIcon> rowIcons = rows
+                .Select(r => r.GetVisualDescendants().OfType<StatusIcon>().Single())
+                .ToList();
+            AssertStatusIconVisuals(rowIcons[0], IconKind.Layers, StatusIconState.Active, true, false, 13, true);
+            AssertStatusIconVisuals(rowIcons[1], IconKind.Globe, StatusIconState.Warning, false, true, 15, false);
+            AssertStatusIconVisuals(rowIcons[2], IconKind.Zap, StatusIconState.Error, false, true, 15, false);
+            AssertStatusIconVisuals(rowIcons[3], IconKind.Disc, StatusIconState.Neutral, false, false, 17, false);
+            AssertStatusIconVisuals(rowIcons[4], IconKind.Zap, StatusIconState.Neutral, false, false, 17, false);
+            AssertStatusIconVisuals(rowIcons[5], IconKind.Box, StatusIconState.Neutral, false, false, 17, false);
+
+            // 4. Activity detail drawer header StatusIcon syncs live with selection across Active -> Warning -> Error -> Neutral.
+            Border activityDrawer = Assert.IsType<Border>(activityView.FindControl<Border>("ActivityDetailDrawer"));
+            viewModel.Activity.SelectEntryCommand.Execute(viewModel.Activity.VisibleEntries[0]);
+            PumpUi(window);
+            Assert.True(activityDrawer.IsVisible);
+            StatusIcon activityDrawerIcon = activityDrawer.GetVisualDescendants().OfType<StatusIcon>().Single();
+            AssertStatusIconVisuals(activityDrawerIcon, IconKind.Layers, StatusIconState.Active, true, false, 13, true);
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "status-icon-activity-active-light.png");
+
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "status-icon-activity-active-dark.png");
+
+            // Switching selection to Warning updates drawer header icon & clears ActiveAnim on hidden orbit arc.
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            viewModel.Activity.SelectEntryCommand.Execute(viewModel.Activity.VisibleEntries[1]);
+            PumpUi(window);
+            AssertStatusIconVisuals(activityDrawerIcon, IconKind.Globe, StatusIconState.Warning, false, true, 15, false);
+            CaptureIfRequested(window, screenshotDir, "status-icon-activity-warn-light.png");
+
+            // Selecting Error entry shows soft red halo in drawer header and renders cleanly at compact 820x560.
+            window.Width = 820;
+            window.Height = 560;
+            viewModel.Activity.SelectEntryCommand.Execute(viewModel.Activity.VisibleEntries[2]);
+            PumpUi(window);
+            AssertStatusIconVisuals(activityDrawerIcon, IconKind.Zap, StatusIconState.Error, false, true, 15, false);
+            CaptureIfRequested(window, screenshotDir, "status-icon-activity-error-compact-light.png", minWidth: 820, minHeight: 560);
+
+            // Restoring default size & testing Success (neutral) + Escape close clears animations.
+            window.Width = 1160;
+            window.Height = 700;
+            viewModel.Activity.SelectEntryCommand.Execute(viewModel.Activity.VisibleEntries[3]);
+            PumpUi(window);
+            AssertStatusIconVisuals(activityDrawerIcon, IconKind.Disc, StatusIconState.Neutral, false, false, 17, false);
+
+            viewModel.Activity.SelectEntryCommand.Execute(viewModel.Activity.VisibleEntries[0]);
+            PumpUi(window);
+            AssertStatusIconVisuals(activityDrawerIcon, IconKind.Layers, StatusIconState.Active, true, false, 13, true);
+            window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.False(activityDrawer.IsVisible);
+            Avalonia.Controls.Shapes.Arc hiddenDrawerOrbitArc = activityDrawerIcon
+                .GetVisualDescendants()
+                .OfType<Avalonia.Controls.Shapes.Arc>()
+                .Single(static a => a.Name == "PART_OrbitArc");
+            Assert.DoesNotContain(EffectiveVisibilityAnimation.ActiveClassName, hiddenDrawerOrbitArc.Classes);
+
+            // 5. Inspector detail drawer header StatusIcon syncs across Process (Active), Persistence Registry (Warning),
+            //    Blocked Network (Error), and Artifact (Neutral) in Light & Dark themes.
+            viewModel.NavigateInspectorCommand.Execute(null);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+
+            InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            Border inspectorDrawer = Assert.IsType<Border>(inspectorView.FindControl<Border>("InspectorDetailDrawer"));
+            StatusIcon inspectorDrawerIcon = inspectorDrawer.GetVisualDescendants().OfType<StatusIcon>().Single();
+
+            BehaviorGraphNode aliveProcNode = viewModel.Inspector.GraphModel.Nodes.First(
+                static n => n.Kind == BehaviorGraphNodeKind.Process && n.Payload is TelemetryProcessRecord { IsAlive: true });
+            viewModel.Inspector.SelectGraphNode(aliveProcNode);
+            PumpUi(window);
+            Assert.True(inspectorDrawer.IsVisible);
+            AssertStatusIconVisuals(inspectorDrawerIcon, IconKind.Activity, StatusIconState.Active, true, false, 13, true);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "status-icon-inspector-active-light.png");
+
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "status-icon-inspector-active-dark.png");
+
+            BehaviorGraphNode persistenceRegNode = viewModel.Inspector.GraphModel.Nodes.First(
+                static n => n.Kind == BehaviorGraphNodeKind.Registry && n.Payload is TelemetryRegistryEvent { IsPersistence: true });
+            viewModel.Inspector.SelectGraphNode(persistenceRegNode);
+            PumpUi(window);
+            AssertStatusIconVisuals(inspectorDrawerIcon, IconKind.Lock, StatusIconState.Warning, false, true, 15, false);
+            CaptureIfRequested(window, screenshotDir, "status-icon-inspector-warn-dark.png");
+
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            BehaviorGraphNode blockedNetNode = viewModel.Inspector.GraphModel.Nodes.First(
+                static n => n.Kind == BehaviorGraphNodeKind.Network && n.Payload is TelemetryNetworkEvent { IsBlocked: true });
+            viewModel.Inspector.SelectGraphNode(blockedNetNode);
+            PumpUi(window);
+            AssertStatusIconVisuals(inspectorDrawerIcon, IconKind.Globe, StatusIconState.Error, false, true, 15, false);
+            CaptureIfRequested(window, screenshotDir, "status-icon-inspector-error-light.png");
+
+            BehaviorGraphNode createdFileNode = viewModel.Inspector.GraphModel.Nodes.First(
+                static n => n.Kind == BehaviorGraphNodeKind.File
+                    && n.Payload is TelemetryFileEvent f
+                    && !string.Equals(f.Action, "Deleted", StringComparison.OrdinalIgnoreCase));
+            viewModel.Inspector.SelectGraphNode(createdFileNode);
+            PumpUi(window);
+            AssertStatusIconVisuals(inspectorDrawerIcon, IconKind.File, StatusIconState.Neutral, false, false, 17, false);
+        }
+        finally
+        {
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
         }
     }
 

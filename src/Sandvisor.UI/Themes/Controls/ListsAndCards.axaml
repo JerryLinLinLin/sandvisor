@@ -249,24 +249,99 @@
     <Setter Property="Opacity" Value="0.45" />
   </Style>
 
-  <!-- Icon-Led Activity Log Category Badge -->
-  <Style Selector="Border.ActivityIconBox">
+  <!-- Unified Scheme B Orbit-Ring Status Icon (Activity Feed & Detail Drawers) -->
+  <Style Selector="controls|StatusIcon">
     <Setter Property="Width" Value="28" />
     <Setter Property="Height" Value="28" />
-    <Setter Property="CornerRadius" Value="7" />
-    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
-    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
-    <Setter Property="BorderThickness" Value="1" />
-    <Setter Property="TextElement.Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Panel Width="28"
+               Height="28"
+               Background="Transparent">
+          <Border Name="PART_Halo"
+                  Width="28"
+                  Height="28"
+                  CornerRadius="14"
+                  IsHitTestVisible="False" />
+
+          <Panel Name="PART_Orbit"
+                 Width="28"
+                 Height="28"
+                 IsHitTestVisible="False">
+            <Ellipse Width="26"
+                     Height="26"
+                     Stroke="{DynamicResource AccentTextBrush}"
+                     Opacity="0.22"
+                     StrokeThickness="1.6"
+                     HorizontalAlignment="Center"
+                     VerticalAlignment="Center" />
+            <Arc Name="PART_OrbitArc"
+                 Classes="OnboardingSpinner"
+                 Width="26"
+                 Height="26"
+                 StartAngle="-90"
+                 SweepAngle="105"
+                 Stroke="{DynamicResource AccentTextBrush}"
+                 StrokeThickness="1.65"
+                 StrokeLineCap="Round"
+                 HorizontalAlignment="Center"
+                 VerticalAlignment="Center" />
+          </Panel>
+
+          <controls:SvgIcon Name="PART_Icon"
+                            Kind="{TemplateBinding Kind}"
+                            Foreground="{TemplateBinding Foreground}"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center" />
+        </Panel>
+      </ControlTemplate>
+    </Setter>
   </Style>
-  <Style Selector="Border.ActivityIconBox.Active">
-    <Setter Property="TextElement.Foreground" Value="{DynamicResource AccentTextBrush}" />
+  <Style Selector="controls|StatusIcon /template/ Border#PART_Halo">
+    <Setter Property="IsVisible" Value="False" />
   </Style>
-  <Style Selector="Border.ActivityIconBox.Error">
-    <Setter Property="TextElement.Foreground" Value="{DynamicResource DangerBrush}" />
+  <Style Selector="controls|StatusIcon /template/ Panel#PART_Orbit">
+    <Setter Property="IsVisible" Value="False" />
   </Style>
-  <Style Selector="Border.ActivityIconBox.Warn">
-    <Setter Property="TextElement.Foreground" Value="{DynamicResource DotWarnBrush}" />
+  <Style Selector="controls|StatusIcon /template/ controls|SvgIcon#PART_Icon">
+    <Setter Property="IconSize" Value="17" />
+    <Setter Property="StrokeThickness" Value="1.65" />
+  </Style>
+
+  <Style Selector="controls|StatusIcon:active">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="controls|StatusIcon:active /template/ Panel#PART_Orbit">
+    <Setter Property="IsVisible" Value="True" />
+  </Style>
+  <Style Selector="controls|StatusIcon:active /template/ controls|SvgIcon#PART_Icon">
+    <Setter Property="IconSize" Value="13" />
+    <Setter Property="StrokeThickness" Value="1.75" />
+  </Style>
+
+  <Style Selector="controls|StatusIcon:warn">
+    <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+  <Style Selector="controls|StatusIcon:warn /template/ Border#PART_Halo">
+    <Setter Property="Background" Value="{DynamicResource WarnSoftBrush}" />
+    <Setter Property="IsVisible" Value="True" />
+  </Style>
+  <Style Selector="controls|StatusIcon:warn /template/ controls|SvgIcon#PART_Icon">
+    <Setter Property="IconSize" Value="15" />
+    <Setter Property="StrokeThickness" Value="1.7" />
+  </Style>
+
+  <Style Selector="controls|StatusIcon:error">
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+  <Style Selector="controls|StatusIcon:error /template/ Border#PART_Halo">
+    <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}" />
+    <Setter Property="IsVisible" Value="True" />
+  </Style>
+  <Style Selector="controls|StatusIcon:error /template/ controls|SvgIcon#PART_Icon">
+    <Setter Property="IconSize" Value="15" />
+    <Setter Property="StrokeThickness" Value="1.7" />
   </Style>
 
   <!-- Sandboxes Left Master Rail Padding & Collapsed State -->

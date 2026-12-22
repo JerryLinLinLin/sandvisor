@@ -427,11 +427,7 @@ public sealed class InspectorDetailViewModel
 
     public required IconKind HeaderIcon { get; init; }
 
-    public bool IsIconActive { get; init; }
-
-    public bool IsIconWarn { get; init; }
-
-    public bool IsIconError { get; init; }
+    public StatusIconState IconState { get; init; } = StatusIconState.Neutral;
 
     public required IReadOnlyList<InspectorDetailField> Metadata { get; init; }
 
