@@ -1,5 +1,5 @@
 using Sandvisor.Cli.Infrastructure;
-using Sandvisor.Cli.Skills;
+using Sandvisor.Core.Skills;
 
 namespace Sandvisor.Cli.Commands;
 
@@ -101,7 +101,7 @@ internal static class SkillCommand
         }
 
         string? skillName = parsed.Positionals.Count == 1 ? parsed.Positionals[0] : null;
-        EmbeddedSkillPackage skill = SkillCatalog.GetSkill(skillName, ctx.Env.GetCliVersion(), "skill show");
+        EmbeddedSkillPackage skill = GetSkillOrThrow(skillName, ctx.Env.GetCliVersion(), "skill show");
 
         string fileLabel;
         string content;
@@ -215,21 +215,21 @@ internal static class SkillCommand
             }
         }
 
-        string cliVersion = ctx.Env.GetCliVersion();
-        EmbeddedSkillPackage skill = SkillCatalog.GetSkill(null, cliVersion, "skill status");
+        AgentSkillEnvironment skillEnv = ctx.Env.CreateSkillEnvironment();
+        EmbeddedSkillPackage skill = GetSkillOrThrow(null, skillEnv.SkillVersion, "skill status");
         var entries = new List<CliSkillHarnessStatusDto>();
 
         if (includeGlobal)
         {
-            AppendScopeStatusEntries(entries, SkillInstallScope.Global, ctx.Env.UserProfileDirectory, skill, ctx.Env);
+            AppendScopeStatusEntries(entries, SkillInstallScope.Global, skillEnv, projectRoot: null, skill);
         }
 
         if (includeProject && validatedProjectDir is not null)
         {
-            AppendScopeStatusEntries(entries, SkillInstallScope.Project, validatedProjectDir, skill, ctx.Env);
+            AppendScopeStatusEntries(entries, SkillInstallScope.Project, skillEnv, validatedProjectDir, skill);
         }
 
-        var dto = new CliSkillStatusDto(skill.Name, cliVersion, entries, entries.Count);
+        var dto = new CliSkillStatusDto(skill.Name, skillEnv.SkillVersion, entries, entries.Count);
         if (ctx.Output.IsJson)
         {
             ctx.Output.WriteJsonSuccess("skill status", dto, CliJsonContext.Default.CliSkillStatusDto, warnings);
@@ -324,25 +324,25 @@ internal static class SkillCommand
                 command: "skill install");
         }
 
-        string cliVersion = ctx.Env.GetCliVersion();
-        EmbeddedSkillPackage skill = SkillCatalog.GetSkill(null, cliVersion, "skill install");
+        AgentSkillEnvironment skillEnv = ctx.Env.CreateSkillEnvironment();
+        EmbeddedSkillPackage skill = GetSkillOrThrow(null, skillEnv.SkillVersion, "skill install");
         IReadOnlyList<SkillInstallTarget> targets;
         List<string> warnings = [];
 
         if (rawDir is not null)
         {
-            targets = [SkillInstaller.BuildCustomDirectoryTarget(rawDir, ctx.Env.CurrentDirectory, skill.Name, "skill install")];
+            targets = [BuildCustomDirectoryTargetOrThrow(rawDir, ctx.Env.CurrentDirectory, skill.Name, "skill install")];
         }
         else
         {
             SkillInstallScope scope = ResolveWriteScope(rawScope, rawProjectDir, "skill install");
-            string baseRoot = scope == SkillInstallScope.Global
-                ? ctx.Env.UserProfileDirectory
-                : CliPathHelper.ValidateSafeProjectDirectory(
+            string? projectRoot = scope == SkillInstallScope.Project
+                ? CliPathHelper.ValidateSafeProjectDirectory(
                     rawProjectDir ?? ctx.Env.CurrentDirectory,
                     ctx.Env.CurrentDirectory,
                     ctx.Env.UserProfileDirectory,
-                    "skill install");
+                    "skill install")
+                : null;
 
             List<HarnessDefinition> selectedHarnesses;
             if (flagAll)
@@ -355,10 +355,10 @@ internal static class SkillCommand
             }
             else if (flagDetected || scope == SkillInstallScope.Global)
             {
-                selectedHarnesses = [.. HarnessRegistry.All.Where(h => HarnessRegistry.IsHarnessDetected(h, scope, baseRoot, ctx.Env))];
+                selectedHarnesses = [.. HarnessRegistry.All.Where(h => HarnessRegistry.IsHarnessDetected(h, scope, skillEnv, projectRoot))];
                 if (selectedHarnesses.Count == 0)
                 {
-                    HarnessDefinition universal = HarnessRegistry.Resolve("universal", "skill install");
+                    HarnessDefinition universal = ResolveHarnessOrThrow(HarnessRegistry.UniversalHarnessId, "skill install");
                     selectedHarnesses = [universal];
                     string fallbackRel = scope == SkillInstallScope.Project
                         ? universal.ProjectSkillsRelativePath
@@ -370,10 +370,10 @@ internal static class SkillCommand
             else
             {
                 // Project scope with no explicit --agent defaults to universal (.agents/skills/sandvisor).
-                selectedHarnesses = [HarnessRegistry.Resolve("universal", "skill install")];
+                selectedHarnesses = [ResolveHarnessOrThrow(HarnessRegistry.UniversalHarnessId, "skill install")];
             }
 
-            targets = SkillInstaller.DeduplicateTargets(selectedHarnesses, scope, baseRoot, skill.Name);
+            targets = SkillInstaller.DeduplicateTargets(selectedHarnesses, scope, skillEnv, projectRoot, skill.Name);
         }
 
         if (flagAll && !dryRun)
@@ -387,16 +387,16 @@ internal static class SkillCommand
         var results = new List<CliSkillOperationItemDto>(targets.Count);
         for (int i = 0; i < targets.Count; i++)
         {
-            results.Add(SkillInstaller.InstallToTarget(
+            results.Add(ToItemDto(InstallOrThrow(
                 targets[i],
                 skill,
                 force: force,
                 dryRun: dryRun,
                 writeManifest: true,
-                commandContext: "skill install"));
+                commandContext: "skill install")));
         }
 
-        var dto = new CliSkillOperationDto("install", skill.Name, cliVersion, dryRun, results, results.Count);
+        var dto = new CliSkillOperationDto("install", skill.Name, skillEnv.SkillVersion, dryRun, results, results.Count);
         return WriteOperationOutput(ctx, "skill install", dto, warnings);
     }
 
@@ -446,43 +446,43 @@ internal static class SkillCommand
             throw CliException.Usage("Option '--all' cannot be combined with '--agent'.", command: "skill uninstall");
         }
 
-        string cliVersion = ctx.Env.GetCliVersion();
-        EmbeddedSkillPackage skill = SkillCatalog.GetSkill(null, cliVersion, "skill uninstall");
+        AgentSkillEnvironment skillEnv = ctx.Env.CreateSkillEnvironment();
+        EmbeddedSkillPackage skill = GetSkillOrThrow(null, skillEnv.SkillVersion, "skill uninstall");
         IReadOnlyList<SkillInstallTarget> targets;
 
         if (rawDir is not null)
         {
-            targets = [SkillInstaller.BuildCustomDirectoryTarget(rawDir, ctx.Env.CurrentDirectory, skill.Name, "skill uninstall")];
+            targets = [BuildCustomDirectoryTargetOrThrow(rawDir, ctx.Env.CurrentDirectory, skill.Name, "skill uninstall")];
         }
         else
         {
             SkillInstallScope scope = ResolveWriteScope(rawScope, rawProjectDir, "skill uninstall");
-            string baseRoot = scope == SkillInstallScope.Global
-                ? ctx.Env.UserProfileDirectory
-                : CliPathHelper.ValidateSafeProjectDirectory(
+            string? projectRoot = scope == SkillInstallScope.Project
+                ? CliPathHelper.ValidateSafeProjectDirectory(
                     rawProjectDir ?? ctx.Env.CurrentDirectory,
                     ctx.Env.CurrentDirectory,
                     ctx.Env.UserProfileDirectory,
-                    "skill uninstall");
+                    "skill uninstall")
+                : null;
 
             List<HarnessDefinition> harnesses = flagAll
                 ? [.. HarnessRegistry.All]
                 : ResolveHarnessList(rawAgents, "skill uninstall");
-            targets = SkillInstaller.DeduplicateTargets(harnesses, scope, baseRoot, skill.Name);
+            targets = SkillInstaller.DeduplicateTargets(harnesses, scope, skillEnv, projectRoot, skill.Name);
         }
 
         var results = new List<CliSkillOperationItemDto>(targets.Count);
         for (int i = 0; i < targets.Count; i++)
         {
-            results.Add(SkillInstaller.UninstallFromTarget(
+            results.Add(ToItemDto(UninstallOrThrow(
                 targets[i],
                 skill,
                 force: force,
                 dryRun: dryRun,
-                commandContext: "skill uninstall"));
+                commandContext: "skill uninstall")));
         }
 
-        var dto = new CliSkillOperationDto("uninstall", skill.Name, cliVersion, dryRun, results, results.Count);
+        var dto = new CliSkillOperationDto("uninstall", skill.Name, skillEnv.SkillVersion, dryRun, results, results.Count);
         return WriteOperationOutput(ctx, "skill uninstall", dto, warnings: null);
     }
 
@@ -507,16 +507,16 @@ internal static class SkillCommand
         }
 
         string cliVersion = ctx.Env.GetCliVersion();
-        EmbeddedSkillPackage skill = SkillCatalog.GetSkill(null, cliVersion, "skill export");
-        SkillInstallTarget target = SkillInstaller.BuildCustomDirectoryTarget(rawDir, ctx.Env.CurrentDirectory, skill.Name, "skill export");
+        EmbeddedSkillPackage skill = GetSkillOrThrow(null, cliVersion, "skill export");
+        SkillInstallTarget target = BuildCustomDirectoryTargetOrThrow(rawDir, ctx.Env.CurrentDirectory, skill.Name, "skill export");
 
-        CliSkillOperationItemDto item = SkillInstaller.InstallToTarget(
+        CliSkillOperationItemDto item = ToItemDto(InstallOrThrow(
             target,
             skill,
             force: parsed.HasFlag("force"),
             dryRun: false,
             writeManifest: false,
-            commandContext: "skill export");
+            commandContext: "skill export"));
 
         var dto = new CliSkillOperationDto("export", skill.Name, cliVersion, DryRun: false, [item], 1);
         return WriteOperationOutput(ctx, "skill export", dto, warnings: null);
@@ -525,49 +525,112 @@ internal static class SkillCommand
     private static void AppendScopeStatusEntries(
         List<CliSkillHarnessStatusDto> entries,
         SkillInstallScope scope,
-        string baseRoot,
-        EmbeddedSkillPackage skill,
-        CliRuntimeEnvironment env)
+        AgentSkillEnvironment env,
+        string? projectRoot,
+        EmbeddedSkillPackage skill)
     {
+        IReadOnlyList<HarnessSkillStatus> statuses = SkillInstaller.InspectAllTargets(scope, env, projectRoot, skill);
         string scopeName = scope.ToString().ToLowerInvariant();
-        IReadOnlyList<HarnessDefinition> all = HarnessRegistry.All;
-        var pathToHarnesses = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-
-        for (int i = 0; i < all.Count; i++)
+        for (int i = 0; i < statuses.Count; i++)
         {
-            string dir = Path.TrimEndingDirectorySeparator(HarnessRegistry.GetSkillTargetDirectory(all[i], scope, baseRoot, skill.Name));
-            if (!pathToHarnesses.TryGetValue(dir, out List<string>? list))
-            {
-                list = [];
-                pathToHarnesses[dir] = list;
-            }
-
-            list.Add(all[i].Id);
-        }
-
-        for (int i = 0; i < all.Count; i++)
-        {
-            HarnessDefinition h = all[i];
-            string dir = Path.TrimEndingDirectorySeparator(HarnessRegistry.GetSkillTargetDirectory(h, scope, baseRoot, skill.Name));
-            bool detected = HarnessRegistry.IsHarnessDetected(h, scope, baseRoot, env);
-            (string status, string? installedVersion) = SkillInstaller.InspectTargetStatus(dir, skill);
-            List<string> sharers = pathToHarnesses[dir];
-            IReadOnlyList<string>? sharedWith = sharers.Count > 1
-                ? [.. sharers.Where(id => !string.Equals(id, h.Id, StringComparison.OrdinalIgnoreCase))]
-                : null;
-
+            HarnessSkillStatus item = statuses[i];
             entries.Add(new CliSkillHarnessStatusDto(
-                HarnessId: h.Id,
-                DisplayName: h.DisplayName,
+                HarnessId: item.Harness.Id,
+                DisplayName: item.Harness.DisplayName,
                 Scope: scopeName,
-                TargetDirectory: dir,
-                HarnessDetected: detected,
-                Status: status,
-                InstalledVersion: installedVersion,
-                CurrentCliVersion: skill.Version,
-                SharedWithHarnesses: sharedWith));
+                TargetDirectory: item.TargetDirectory,
+                HarnessDetected: item.HarnessDetected,
+                Status: item.Status,
+                InstalledVersion: item.InstalledVersion,
+                CurrentCliVersion: item.CurrentVersion,
+                SharedWithHarnesses: item.SharedWithHarnesses));
         }
     }
+
+    private static EmbeddedSkillPackage GetSkillOrThrow(string? skillName, string cliVersion, string commandContext)
+    {
+        try
+        {
+            return SkillCatalog.GetSkill(skillName, cliVersion);
+        }
+        catch (SkillOperationException ex)
+        {
+            throw CliPathHelper.ToCliException(ex, commandContext);
+        }
+    }
+
+    private static HarnessDefinition ResolveHarnessOrThrow(string rawId, string commandContext)
+    {
+        try
+        {
+            return HarnessRegistry.Resolve(
+                rawId,
+                static (input, candidates) => CliArgumentParser.SuggestClosest(input, candidates));
+        }
+        catch (SkillOperationException ex)
+        {
+            throw CliPathHelper.ToCliException(ex, commandContext);
+        }
+    }
+
+    private static SkillInstallTarget BuildCustomDirectoryTargetOrThrow(
+        string rawDir,
+        string currentDirectory,
+        string skillName,
+        string commandContext)
+    {
+        try
+        {
+            return SkillInstaller.BuildCustomDirectoryTarget(rawDir, currentDirectory, skillName);
+        }
+        catch (SkillOperationException ex)
+        {
+            throw CliPathHelper.ToCliException(ex, commandContext);
+        }
+    }
+
+    private static SkillOperationResult InstallOrThrow(
+        SkillInstallTarget target,
+        EmbeddedSkillPackage skill,
+        bool force,
+        bool dryRun,
+        bool writeManifest,
+        string commandContext)
+    {
+        try
+        {
+            return SkillInstaller.InstallToTarget(target, skill, force, dryRun, writeManifest);
+        }
+        catch (SkillOperationException ex)
+        {
+            throw CliPathHelper.ToCliException(ex, commandContext);
+        }
+    }
+
+    private static SkillOperationResult UninstallOrThrow(
+        SkillInstallTarget target,
+        EmbeddedSkillPackage skill,
+        bool force,
+        bool dryRun,
+        string commandContext)
+    {
+        try
+        {
+            return SkillInstaller.UninstallFromTarget(target, skill, force, dryRun);
+        }
+        catch (SkillOperationException ex)
+        {
+            throw CliPathHelper.ToCliException(ex, commandContext);
+        }
+    }
+
+    private static CliSkillOperationItemDto ToItemDto(SkillOperationResult result) => new(
+        Action: result.Action,
+        TargetDirectory: result.TargetDirectory,
+        Harnesses: result.Harnesses,
+        Scope: result.Scope.ToString().ToLowerInvariant(),
+        DryRun: result.DryRun,
+        Files: result.Files);
 
     private static SkillInstallScope ResolveWriteScope(string? rawScope, string? rawProjectDir, string commandContext)
     {
@@ -598,7 +661,7 @@ internal static class SkillCommand
             string[] split = rawAgents[i].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             for (int s = 0; s < split.Length; s++)
             {
-                HarnessDefinition resolved = HarnessRegistry.Resolve(split[s], commandContext);
+                HarnessDefinition resolved = ResolveHarnessOrThrow(split[s], commandContext);
                 if (seen.Add(resolved.Id))
                 {
                     results.Add(resolved);

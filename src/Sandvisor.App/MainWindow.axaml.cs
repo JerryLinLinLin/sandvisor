@@ -336,6 +336,7 @@ public sealed partial class MainWindow : Window
         UnmountHost(TemplateSoftwareModalHost);
         UnmountHost(CustomNetworkEditorHost);
         UnmountHost(LicensesContentHost);
+        UnmountHost(AgentSkillModalHost);
 
         if (_ownsViewModel)
         {
@@ -659,6 +660,13 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            if (_viewModel.IsAgentSkillModalOpen)
+            {
+                _viewModel.AgentSkillModal.CancelCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
             if (_viewModel.IsLicensesDialogOpen)
             {
                 _viewModel.CloseLicensesDialogCommand.Execute(null);
@@ -761,7 +769,8 @@ public sealed partial class MainWindow : Window
             && !_viewModel.IsLaunchOptionsOpen
             && !_viewModel.IsTemplateSoftwareModalOpen
             && !_viewModel.IsCustomNetworkDialogOpen
-            && !_viewModel.IsLicensesDialogOpen)
+            && !_viewModel.IsLicensesDialogOpen
+            && !_viewModel.IsAgentSkillModalOpen)
         {
             if (EnsureSectionViewMounted(NavigationSection.Settings) is SettingsView settingsView)
             {
@@ -788,6 +797,7 @@ public sealed partial class MainWindow : Window
             || _viewModel.IsTemplateSoftwareModalOpen
             || _viewModel.IsCustomNetworkDialogOpen
             || _viewModel.IsLicensesDialogOpen
+            || _viewModel.IsAgentSkillModalOpen
             || _viewModel.Library.IsCreateTemplateOpen
             || _viewModel.Library.IsImportIsoOpen)
         {
@@ -824,6 +834,15 @@ public sealed partial class MainWindow : Window
         if (ReferenceEquals(e.Source, LicensesBackdrop))
         {
             _viewModel.CloseLicensesDialogCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void OnAgentSkillModalBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, AgentSkillModalBackdrop))
+        {
+            _viewModel.AgentSkillModal.CancelCommand.Execute(null);
             e.Handled = true;
         }
     }
@@ -921,7 +940,8 @@ public sealed partial class MainWindow : Window
             or nameof(MainViewModel.IsLaunchOptionsOpen)
             or nameof(MainViewModel.IsTemplateSoftwareModalOpen)
             or nameof(MainViewModel.IsCustomNetworkDialogOpen)
-            or nameof(MainViewModel.IsLicensesDialogOpen))
+            or nameof(MainViewModel.IsLicensesDialogOpen)
+            or nameof(MainViewModel.IsAgentSkillModalOpen))
         {
             SyncModalHosts();
             return;
@@ -1157,6 +1177,21 @@ public sealed partial class MainWindow : Window
             _licensesForegroundBinding?.Dispose();
             _licensesForegroundBinding = null;
             UnmountHost(LicensesContentHost);
+        }
+
+        if (_viewModel.IsAgentSkillModalOpen)
+        {
+            if (AgentSkillModalHost.Content is not AgentSkillModalView)
+            {
+                AgentSkillModalHost.Content = new AgentSkillModalView
+                {
+                    DataContext = _viewModel.AgentSkillModal,
+                };
+            }
+        }
+        else
+        {
+            UnmountHost(AgentSkillModalHost);
         }
     }
 

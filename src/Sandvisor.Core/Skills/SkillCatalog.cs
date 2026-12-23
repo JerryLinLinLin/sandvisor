@@ -1,89 +1,14 @@
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
-using Sandvisor.Cli.Infrastructure;
+using Sandvisor.Core.Models;
 
-namespace Sandvisor.Cli.Skills;
+namespace Sandvisor.Core.Skills;
 
-internal sealed record EmbeddedSkillFile(
-    string RelativePath,
-    string Content);
-
-internal sealed record EmbeddedSkillPackage(
-    string Name,
-    string Version,
-    string Description,
-    string License,
-    string Compatibility,
-    string SkillMarkdown,
-    IReadOnlyList<EmbeddedSkillFile> ReferenceFiles)
-{
-    public IReadOnlyList<EmbeddedSkillFile> GetAllFiles()
-    {
-        var files = new List<EmbeddedSkillFile>(ReferenceFiles.Count + 1)
-        {
-            new("SKILL.md", SkillMarkdown),
-        };
-        for (int i = 0; i < ReferenceFiles.Count; i++)
-        {
-            files.Add(ReferenceFiles[i]);
-        }
-
-        return files;
-    }
-
-    public EmbeddedSkillFile? FindReference(string name)
-    {
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            return null;
-        }
-
-        string normalized = name.Trim().Replace('\\', '/');
-        if (normalized.StartsWith("references/", StringComparison.OrdinalIgnoreCase))
-        {
-            normalized = normalized["references/".Length..];
-        }
-
-        string withExt = normalized.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
-            ? normalized
-            : normalized + ".md";
-
-        for (int i = 0; i < ReferenceFiles.Count; i++)
-        {
-            string fileName = Path.GetFileName(ReferenceFiles[i].RelativePath);
-            if (string.Equals(fileName, withExt, StringComparison.OrdinalIgnoreCase))
-            {
-                return ReferenceFiles[i];
-            }
-        }
-
-        return null;
-    }
-
-    public string BuildBundledMarkdown()
-    {
-        var sb = new StringBuilder(SkillMarkdown.Length + 4096);
-        sb.Append(SkillMarkdown.TrimEnd('\n'));
-        sb.Append('\n');
-
-        for (int i = 0; i < ReferenceFiles.Count; i++)
-        {
-            EmbeddedSkillFile reference = ReferenceFiles[i];
-            sb.Append("\n---\n\n");
-            sb.Append("<!-- Reference: ").Append(reference.RelativePath).Append(" -->\n\n");
-            sb.Append(reference.Content.TrimEnd('\n'));
-            sb.Append('\n');
-        }
-
-        return sb.ToString();
-    }
-}
-
-internal static class SkillCatalog
+public static class SkillCatalog
 {
     public const string DefaultSkillName = "sandvisor";
-    private const string EmbeddedPrefix = "Sandvisor.Cli.Skills.EmbeddedSkills.sandvisor.";
+    private const string EmbeddedPrefix = "Sandvisor.Core.Skills.EmbeddedSkills.sandvisor.";
     private const string ReferencesPrefix = EmbeddedPrefix + "references.";
 
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -93,7 +18,7 @@ internal static class SkillCatalog
         return [LoadSandvisorSkill(cliVersion)];
     }
 
-    public static EmbeddedSkillPackage GetSkill(string? skillName, string cliVersion, string commandContext)
+    public static EmbeddedSkillPackage GetSkill(string? skillName, string cliVersion)
     {
         string requested = string.IsNullOrWhiteSpace(skillName) ? DefaultSkillName : skillName.Trim();
         if (string.Equals(requested, DefaultSkillName, StringComparison.OrdinalIgnoreCase))
@@ -101,10 +26,11 @@ internal static class SkillCatalog
             return LoadSandvisorSkill(cliVersion);
         }
 
-        throw CliException.NotFound(
+        throw new SkillOperationException(
+            SkillOperationErrorKind.NotFound,
+            IpcErrorCodes.NotFound,
             $"Embedded skill '{requested}' was not found.",
-            hint: $"Run 'sandvisor-cli skill list' to see available skills (default: '{DefaultSkillName}').",
-            command: commandContext);
+            hint: $"Run 'sandvisor-cli skill list' to see available skills (default: '{DefaultSkillName}').");
     }
 
     public static string NormalizeToLf(string text) =>

@@ -1223,6 +1223,20 @@
       </Border>
     </Border>
 
+    <!-- OVERLAY 2F: AI AGENT SKILL INTEGRATION MODAL (Lazy-Mounted While Open) -->
+    <Border x:Name="AgentSkillModalBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding IsAgentSkillModalOpen}"
+            ZIndex="86"
+            Padding="20"
+            PointerPressed="OnAgentSkillModalBackdropPointerPressed">
+      <ContentControl x:Name="AgentSkillModalHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="544"
+                      VerticalAlignment="Center" />
+    </Border>
+
     <!-- OVERLAY 3: UNIFIED MODAL DIALOG (CONFIRM / HOST-INSTALLED / RESTART / ALERT) -->
     <Border x:Name="DialogBackdrop"
             Classes="ModalBackdrop"

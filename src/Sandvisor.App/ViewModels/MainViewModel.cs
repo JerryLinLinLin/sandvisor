@@ -14,6 +14,7 @@ using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Skills;
 
 namespace Sandvisor.App.ViewModels;
 
@@ -77,7 +78,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         IUpdateClientService? updateService = null,
         bool ownsUpdateService = false,
         IShellLanguagePreferenceService? shellLanguageService = null,
-        SoftwareCatalogService? softwareCatalog = null)
+        SoftwareCatalogService? softwareCatalog = null,
+        Func<AgentSkillEnvironment>? agentSkillEnvironmentFactory = null)
     {
         _ownsBackend = backend is null;
         _ownsRailController = railController is null;
@@ -174,13 +176,24 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             CloseTemplateSoftwareModal);
         Library.AttachSoftwareStoreHooks(SoftwareCatalog, (id, preferInv) => OpenTemplateSoftwareModal(id, preferInv));
 
+        Func<AgentSkillEnvironment> resolvedSkillEnvFactory = agentSkillEnvironmentFactory
+            ?? (static () => AgentSkillEnvironment.CreateDefault(SettingsViewModel.ResolveCurrentVersionNumber()));
+
         Settings = new SettingsViewModel(
             _backend,
             () => RefreshStateAsync(),
             ShowToast,
             ShowErrorDialog,
             _contextMenuService,
-            shellLanguageService: shellLanguageService);
+            shellLanguageService: shellLanguageService,
+            agentSkillEnvironmentFactory: resolvedSkillEnvFactory);
+
+        AgentSkillModal = new AgentSkillModalViewModel(
+            resolvedSkillEnvFactory,
+            ShowToast,
+            ShowErrorDialog,
+            () => Settings.RefreshAgentSkillSummaryAsync(),
+            CloseAgentSkillModal);
 
         Activity = new ActivityViewModel(
             _backend,
@@ -228,6 +241,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.RequestOpenCustomNetworkDialog += OnSettingsRequestOpenCustomNetworkDialogAsync;
         Settings.RequestOpenTemplateCustomNetworkDialog += OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
         Settings.RequestOpenLicensesDialog += OpenLicensesDialog;
+        Settings.RequestOpenAgentSkillModal += OpenAgentSkillModal;
         Settings.SandboxDefaultsChanged += OnSettingsSandboxDefaultsChanged;
         Settings.SettingsPersisted += OnSettingsPersisted;
         Settings.SettingsReverted += OnSettingsReverted;
@@ -263,6 +277,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public ActivityViewModel Activity { get; }
 
     public SettingsViewModel Settings { get; }
+
+    public AgentSkillModalViewModel AgentSkillModal { get; }
 
     public CustomNetworkDialogViewModel CustomNetworkDialog { get; }
 
@@ -627,6 +643,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     public partial bool IsLicensesDialogOpen { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsAgentSkillModalOpen { get; set; }
 
     public string ThirdPartyLicensesText => s_embeddedLicensesNotice.Value ?? Loc.Instance.SettingsLicensesUnavailable;
 
@@ -1555,6 +1574,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    partial void OnIsAgentSkillModalOpenChanged(bool value)
+    {
+        if (value)
+        {
+            IsStatusPopoverOpen = false;
+        }
+    }
+
     partial void OnCurrentSectionChanged(NavigationSection oldValue, NavigationSection newValue)
     {
         IsStatusPopoverOpen = false;
@@ -1582,6 +1609,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             {
                 _ = Inspector.RefreshTelemetryAsync();
             }
+        }
+        else if (newValue == NavigationSection.Settings)
+        {
+            _ = Settings.RefreshAgentSkillSummaryAsync();
         }
     }
 
@@ -2203,6 +2234,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.RequestOpenCustomNetworkDialog -= OnSettingsRequestOpenCustomNetworkDialogAsync;
         Settings.RequestOpenTemplateCustomNetworkDialog -= OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
         Settings.RequestOpenLicensesDialog -= OpenLicensesDialog;
+        Settings.RequestOpenAgentSkillModal -= OpenAgentSkillModal;
         Settings.SandboxDefaultsChanged -= OnSettingsSandboxDefaultsChanged;
         Settings.SettingsPersisted -= OnSettingsPersisted;
         Settings.SettingsReverted -= OnSettingsReverted;
@@ -2376,6 +2408,24 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void CloseLicensesDialog()
     {
         IsLicensesDialogOpen = false;
+    }
+
+    [RelayCommand]
+    private void OpenAgentSkillModal()
+    {
+        if (IsAgentSkillModalOpen || AgentSkillModal.IsApplying || Settings.IsUpdatingAgentSkills)
+        {
+            return;
+        }
+
+        IsAgentSkillModalOpen = true;
+        _ = AgentSkillModal.OpenAsync();
+    }
+
+    [RelayCommand]
+    private void CloseAgentSkillModal()
+    {
+        IsAgentSkillModalOpen = false;
     }
 
     // ---------- Home Composer Commands ----------
@@ -5501,6 +5551,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             TemplateSoftwareModal.RefreshLocalizedText();
             Activity.RefreshLocalizedText();
             Settings.RefreshLocalizedText();
+            AgentSkillModal.RefreshLocalization();
             CustomNetworkDialog.RefreshLocalizedText();
             NewSandboxWizard.RefreshLocalizedText();
             LaunchOptions.RefreshLocalizedText();

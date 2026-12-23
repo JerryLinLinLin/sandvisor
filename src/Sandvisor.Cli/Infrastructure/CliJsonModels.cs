@@ -562,13 +562,6 @@ internal sealed record CliSkillOperationDto(
     IReadOnlyList<CliSkillOperationItemDto> Results,
     int Count);
 
-internal sealed record SkillInstallManifest(
-    int SchemaVersion,
-    string SkillName,
-    string CliVersion,
-    DateTimeOffset InstalledAtUtc,
-    IReadOnlyDictionary<string, string> Files);
-
 internal sealed record CliExecResultDto(
     string SandboxId,
     string SandboxName,

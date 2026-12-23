@@ -3,6 +3,7 @@ using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Skills;
 
 namespace Sandvisor.Cli.Infrastructure;
 
@@ -46,7 +47,8 @@ internal sealed class CliRuntimeEnvironment
         Stream? rawStdin = null,
         Stream? rawStdout = null,
         Stream? rawStderr = null,
-        bool? isInputRedirectedOverride = null)
+        bool? isInputRedirectedOverride = null,
+        string? appDataDirectory = null)
     {
         bool hasInjectedWriters = stdout is not null || stderr is not null || stdin is not null
             || rawStdout is not null || rawStderr is not null || rawStdin is not null;
@@ -62,9 +64,15 @@ internal sealed class CliRuntimeEnvironment
         HasInjectedTextStderr = stderr is not null;
         HasInjectedTextStdin = stdin is not null;
         GetEnvironmentVariable = getEnvironmentVariable ?? Environment.GetEnvironmentVariable;
-        UserProfileDirectory = string.IsNullOrWhiteSpace(userProfileDirectory)
-            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
-            : Path.GetFullPath(userProfileDirectory);
+        bool hasCustomUserProfile = !string.IsNullOrWhiteSpace(userProfileDirectory);
+        UserProfileDirectory = hasCustomUserProfile
+            ? Path.GetFullPath(userProfileDirectory!)
+            : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        AppDataDirectory = !string.IsNullOrWhiteSpace(appDataDirectory)
+            ? Path.GetFullPath(appDataDirectory)
+            : hasCustomUserProfile
+                ? Path.Combine(UserProfileDirectory, "AppData", "Roaming")
+                : Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
         CurrentDirectory = string.IsNullOrWhiteSpace(currentDirectory)
             ? Environment.CurrentDirectory
             : Path.GetFullPath(currentDirectory);
@@ -110,6 +118,8 @@ internal sealed class CliRuntimeEnvironment
 
     public string UserProfileDirectory { get; }
 
+    public string AppDataDirectory { get; }
+
     public string CurrentDirectory { get; }
 
     public Func<string, string?> GetEnvironmentVariable { get; }
@@ -154,6 +164,12 @@ internal sealed class CliRuntimeEnvironment
     }
 
     public string GetCliVersion() => HostDiagnosticsSnapshot.GetInformationalVersion(typeof(Program).Assembly);
+
+    public AgentSkillEnvironment CreateSkillEnvironment() => new(
+        userProfileDirectory: UserProfileDirectory,
+        appDataDirectory: AppDataDirectory,
+        getEnvironmentVariable: GetEnvironmentVariable,
+        skillVersion: GetCliVersion());
 
     private static bool DetectInteractiveTerminal()
     {

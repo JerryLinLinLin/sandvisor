@@ -1,41 +1,90 @@
 using System.Text;
 using System.Text.Json;
-using Sandvisor.Cli.Infrastructure;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
 
-namespace Sandvisor.Cli.Skills;
+namespace Sandvisor.Core.Skills;
 
-internal sealed record SkillInstallTarget(
-    string BaseRoot,
-    string TargetDirectory,
-    SkillInstallScope Scope,
-    IReadOnlyList<string> Harnesses);
-
-internal static class SkillInstaller
+public static class SkillInstaller
 {
     public const string ManifestFileName = ".sandvisor-skill.json";
     private const int CurrentManifestSchemaVersion = 1;
 
+    private static readonly char[] s_invalidSegmentChars = Path.GetInvalidFileNameChars();
+
+    public static IReadOnlyList<HarnessSkillStatus> InspectAllTargets(
+        SkillInstallScope scope,
+        AgentSkillEnvironment env,
+        string? projectRoot,
+        EmbeddedSkillPackage skill)
+    {
+        IReadOnlyList<HarnessDefinition> all = HarnessRegistry.All;
+        var pathToHarnesses = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        string[] targetDirs = new string[all.Count];
+
+        for (int i = 0; i < all.Count; i++)
+        {
+            string dir = Path.TrimEndingDirectorySeparator(
+                HarnessRegistry.GetSkillTargetDirectory(all[i], scope, env, projectRoot, skill.Name));
+            targetDirs[i] = dir;
+
+            if (!pathToHarnesses.TryGetValue(dir, out List<string>? list))
+            {
+                list = [];
+                pathToHarnesses[dir] = list;
+            }
+
+            list.Add(all[i].Id);
+        }
+
+        var entries = new List<HarnessSkillStatus>(all.Count);
+        for (int i = 0; i < all.Count; i++)
+        {
+            HarnessDefinition h = all[i];
+            string dir = targetDirs[i];
+            bool detected = HarnessRegistry.IsHarnessDetected(h, scope, env, projectRoot);
+            (string status, string? installedVersion) = InspectTargetStatus(dir, skill);
+            List<string> sharers = pathToHarnesses[dir];
+            IReadOnlyList<string>? sharedWith = sharers.Count > 1
+                ? [.. sharers.Where(id => !string.Equals(id, h.Id, StringComparison.OrdinalIgnoreCase))]
+                : null;
+
+            entries.Add(new HarnessSkillStatus(
+                Harness: h,
+                Scope: scope,
+                TargetDirectory: dir,
+                DisplayPath: HarnessRegistry.GetDisplayTargetPath(h, scope, skill.Name),
+                HarnessDetected: detected,
+                Status: status,
+                InstalledVersion: installedVersion,
+                CurrentVersion: skill.Version,
+                SharedWithHarnesses: sharedWith));
+        }
+
+        return entries;
+    }
+
     public static IReadOnlyList<SkillInstallTarget> DeduplicateTargets(
         IReadOnlyList<HarnessDefinition> harnesses,
         SkillInstallScope scope,
-        string baseRoot,
+        AgentSkillEnvironment env,
+        string? projectRoot,
         string skillName)
     {
-        var byCanonicalPath = new Dictionary<string, (string Dir, List<string> HarnessIds)>(StringComparer.OrdinalIgnoreCase);
+        var byCanonicalPath = new Dictionary<string, (string BaseRoot, string Dir, List<string> HarnessIds)>(StringComparer.OrdinalIgnoreCase);
         var orderedKeys = new List<string>();
 
         for (int i = 0; i < harnesses.Count; i++)
         {
             HarnessDefinition h = harnesses[i];
-            string dir = HarnessRegistry.GetSkillTargetDirectory(h, scope, baseRoot, skillName);
+            string dir = HarnessRegistry.GetSkillTargetDirectory(h, scope, env, projectRoot, skillName);
             string key = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir));
+            string creationRoot = HarnessRegistry.GetVerifiedCreationRoot(h, scope, env, projectRoot);
 
-            if (!byCanonicalPath.TryGetValue(key, out (string Dir, List<string> HarnessIds) entry))
+            if (!byCanonicalPath.TryGetValue(key, out (string BaseRoot, string Dir, List<string> HarnessIds) entry))
             {
-                entry = (key, []);
+                entry = (creationRoot, key, []);
                 byCanonicalPath[key] = entry;
                 orderedKeys.Add(key);
             }
@@ -49,7 +98,7 @@ internal static class SkillInstaller
         var results = new List<SkillInstallTarget>(orderedKeys.Count);
         for (int i = 0; i < orderedKeys.Count; i++)
         {
-            (string dir, List<string> ids) = byCanonicalPath[orderedKeys[i]];
+            (string baseRoot, string dir, List<string> ids) = byCanonicalPath[orderedKeys[i]];
             results.Add(new SkillInstallTarget(baseRoot, dir, scope, ids));
         }
 
@@ -59,12 +108,11 @@ internal static class SkillInstaller
     public static SkillInstallTarget BuildCustomDirectoryTarget(
         string rawParentOrSkillDir,
         string currentDirectory,
-        string skillName,
-        string commandContext)
+        string skillName)
     {
-        string normalized = CliPathHelper.NormalizeLocalHostPath(rawParentOrSkillDir, currentDirectory, "--dir", commandContext);
+        string normalized = SkillPathSecurity.NormalizeLocalHostPath(rawParentOrSkillDir, currentDirectory, "--dir");
         string trimmed = Path.TrimEndingDirectorySeparator(normalized);
-        CliPathHelper.EnsureNoReparsePointInPathChain(trimmed, commandContext);
+        SkillPathSecurity.EnsureNoReparsePointInPathChain(trimmed);
 
         string leaf = Path.GetFileName(trimmed);
         string targetDir;
@@ -176,44 +224,43 @@ internal static class SkillInstaller
         return ("installed", manifest.CliVersion);
     }
 
-    public static CliSkillOperationItemDto InstallToTarget(
+    public static SkillOperationResult InstallToTarget(
         SkillInstallTarget target,
         EmbeddedSkillPackage skill,
         bool force,
         bool dryRun,
-        bool writeManifest,
-        string commandContext)
+        bool writeManifest)
     {
-        CliPathHelper.EnsureNoReparsePointInPathChain(target.TargetDirectory, commandContext);
+        SkillPathSecurity.EnsureNoReparsePointInPathChain(target.TargetDirectory);
 
         (string currentStatus, _) = InspectTargetStatus(target.TargetDirectory, skill);
         SkillInstallManifest? existingManifest = TryReadValidatedManifest(target.TargetDirectory, skill.Name);
 
         if (currentStatus == "inaccessible")
         {
-            throw CliException.AccessDenied(
+            throw new SkillOperationException(
+                SkillOperationErrorKind.AccessDenied,
                 IpcErrorCodes.AccessDenied,
-                $"Skill directory '{target.TargetDirectory}' or one of its files is inaccessible.",
-                command: commandContext);
+                $"Skill directory '{target.TargetDirectory}' or one of its files is inaccessible.");
         }
 
         if (currentStatus is "modified" or "unmanaged" && !force)
         {
-            throw CliException.PreconditionFailed(
+            throw new SkillOperationException(
+                SkillOperationErrorKind.PreconditionFailed,
                 IpcErrorCodes.Conflict,
                 $"Skill directory '{target.TargetDirectory}' is {currentStatus} and will not be overwritten without --force.",
-                hint: "Pass --force to overwrite existing files in this skill directory.",
-                command: commandContext);
+                hint: "Pass --force to overwrite existing files in this skill directory.");
         }
 
         if (writeManifest && currentStatus == "installed" && !force)
         {
             IReadOnlyList<string> unchanged = [.. skill.GetAllFiles().Select(static f => f.RelativePath)];
-            return new CliSkillOperationItemDto(
+            return new SkillOperationResult(
                 Action: "up-to-date",
                 TargetDirectory: target.TargetDirectory,
                 Harnesses: target.Harnesses,
-                Scope: target.Scope.ToString().ToLowerInvariant(),
+                Scope: target.Scope,
                 DryRun: dryRun,
                 Files: unchanged);
         }
@@ -241,33 +288,32 @@ internal static class SkillInstaller
 
         if (dryRun)
         {
-            return new CliSkillOperationItemDto(
+            return new SkillOperationResult(
                 Action: action,
                 TargetDirectory: target.TargetDirectory,
                 Harnesses: target.Harnesses,
-                Scope: target.Scope.ToString().ToLowerInvariant(),
+                Scope: target.Scope,
                 DryRun: true,
                 Files: writtenRelPaths);
         }
 
-        string verifiedSkillRoot = CliPathHelper.EnsureDirectorySegmentBySegmentNoReparse(
+        string verifiedSkillRoot = SkillPathSecurity.EnsureDirectorySegmentBySegmentNoReparse(
             target.BaseRoot,
-            target.TargetDirectory,
-            commandContext);
+            target.TargetDirectory);
 
         // Write skill files atomically (temp file in same directory -> replace), verifying zero reparse points.
         for (int i = 0; i < desiredFiles.Count; i++)
         {
             EmbeddedSkillFile file = desiredFiles[i];
-            string relativeNormalized = ValidateRelativeManifestPath(file.RelativePath, verifiedSkillRoot, commandContext);
+            string relativeNormalized = ValidateRelativeManifestPath(file.RelativePath, verifiedSkillRoot);
             string destFullPath = Path.Combine(verifiedSkillRoot, relativeNormalized);
             string destParentDir = Path.GetDirectoryName(destFullPath) ?? verifiedSkillRoot;
 
-            _ = CliPathHelper.EnsureDirectorySegmentBySegmentNoReparse(verifiedSkillRoot, destParentDir, commandContext);
-            CliPathHelper.VerifyLeafFileNotReparseUnderRoot(verifiedSkillRoot, destFullPath, mustExist: false, commandContext);
+            _ = SkillPathSecurity.EnsureDirectorySegmentBySegmentNoReparse(verifiedSkillRoot, destParentDir);
+            SkillPathSecurity.VerifyLeafFileNotReparseUnderRoot(verifiedSkillRoot, destFullPath, mustExist: false);
 
             byte[] bytes = SkillCatalog.EncodeLfUtf8(file.Content);
-            WriteFileAtomicallyNoReparse(verifiedSkillRoot, destFullPath, bytes, commandContext);
+            WriteFileAtomicallyNoReparse(verifiedSkillRoot, destFullPath, bytes);
         }
 
         // Remove stale files from previous managed manifest that are no longer in the updated skill.
@@ -281,7 +327,7 @@ internal static class SkillInstaller
                 string canonicalOldRel = oldRel.Replace('\\', '/');
                 if (!desiredSet.Contains(canonicalOldRel))
                 {
-                    TryDeleteManagedLeafFile(verifiedSkillRoot, canonicalOldRel, commandContext);
+                    TryDeleteManagedLeafFile(verifiedSkillRoot, canonicalOldRel);
                 }
             }
         }
@@ -296,29 +342,28 @@ internal static class SkillInstaller
                 InstalledAtUtc: DateTimeOffset.UtcNow,
                 Files: manifestHashes);
             string manifestJson = SkillCatalog.NormalizeToLf(
-                JsonSerializer.Serialize(manifest, CliJsonContext.Default.SkillInstallManifest)) + "\n";
+                JsonSerializer.Serialize(manifest, SkillManifestJsonContext.Default.SkillInstallManifest)) + "\n";
             string manifestPath = Path.Combine(verifiedSkillRoot, ManifestFileName);
-            CliPathHelper.VerifyLeafFileNotReparseUnderRoot(verifiedSkillRoot, manifestPath, mustExist: false, commandContext);
-            WriteFileAtomicallyNoReparse(verifiedSkillRoot, manifestPath, Encoding.UTF8.GetBytes(manifestJson), commandContext);
+            SkillPathSecurity.VerifyLeafFileNotReparseUnderRoot(verifiedSkillRoot, manifestPath, mustExist: false);
+            WriteFileAtomicallyNoReparse(verifiedSkillRoot, manifestPath, Encoding.UTF8.GetBytes(manifestJson));
         }
 
-        return new CliSkillOperationItemDto(
+        return new SkillOperationResult(
             Action: action,
             TargetDirectory: verifiedSkillRoot,
             Harnesses: target.Harnesses,
-            Scope: target.Scope.ToString().ToLowerInvariant(),
+            Scope: target.Scope,
             DryRun: false,
             Files: writtenRelPaths);
     }
 
-    public static CliSkillOperationItemDto UninstallFromTarget(
+    public static SkillOperationResult UninstallFromTarget(
         SkillInstallTarget target,
         EmbeddedSkillPackage skill,
         bool force,
-        bool dryRun,
-        string commandContext)
+        bool dryRun)
     {
-        CliPathHelper.EnsureNoReparsePointInPathChain(target.TargetDirectory, commandContext);
+        SkillPathSecurity.EnsureNoReparsePointInPathChain(target.TargetDirectory);
 
         if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
             target.TargetDirectory,
@@ -328,29 +373,29 @@ internal static class SkillInstaller
             out _,
             out int win32Error))
         {
-            throw CliException.AccessDenied(
+            throw new SkillOperationException(
+                SkillOperationErrorKind.AccessDenied,
                 IpcErrorCodes.AccessDenied,
-                $"Unable to inspect '{target.TargetDirectory}' (Win32 error {win32Error}).",
-                command: commandContext);
+                $"Unable to inspect '{target.TargetDirectory}' (Win32 error {win32Error}).");
         }
 
         if (!exists)
         {
-            return new CliSkillOperationItemDto(
+            return new SkillOperationResult(
                 Action: "not-installed",
                 TargetDirectory: target.TargetDirectory,
                 Harnesses: target.Harnesses,
-                Scope: target.Scope.ToString().ToLowerInvariant(),
+                Scope: target.Scope,
                 DryRun: dryRun,
                 Files: []);
         }
 
         if (isReparsePoint || !isDirectory)
         {
-            throw CliException.PreconditionFailed(
+            throw new SkillOperationException(
+                SkillOperationErrorKind.PreconditionFailed,
                 IpcErrorCodes.SensitivePathBlocked,
-                $"Refusing to uninstall non-directory or reparse-point target '{target.TargetDirectory}'.",
-                command: commandContext);
+                $"Refusing to uninstall non-directory or reparse-point target '{target.TargetDirectory}'.");
         }
 
         SkillInstallManifest? manifest = TryReadValidatedManifest(target.TargetDirectory, skill.Name);
@@ -371,28 +416,28 @@ internal static class SkillInstaller
         }
         else
         {
-            throw CliException.PreconditionFailed(
+            throw new SkillOperationException(
+                SkillOperationErrorKind.PreconditionFailed,
                 IpcErrorCodes.Conflict,
                 $"Skill directory '{target.TargetDirectory}' does not contain a valid {ManifestFileName} manifest.",
-                hint: "Pass --force to remove known Sandvisor skill files from an unmanaged directory.",
-                command: commandContext);
+                hint: "Pass --force to remove known Sandvisor skill files from an unmanaged directory.");
         }
 
         // Validate EVERY relative path strictly before deleting anything.
         var validatedRelPaths = new List<string>(trackedFiles.Count);
         for (int i = 0; i < trackedFiles.Count; i++)
         {
-            string validatedRel = ValidateRelativeManifestPath(trackedFiles[i], target.TargetDirectory, commandContext);
+            string validatedRel = ValidateRelativeManifestPath(trackedFiles[i], target.TargetDirectory);
             validatedRelPaths.Add(validatedRel.Replace(Path.DirectorySeparatorChar, '/'));
         }
 
         if (dryRun)
         {
-            return new CliSkillOperationItemDto(
+            return new SkillOperationResult(
                 Action: "removed",
                 TargetDirectory: target.TargetDirectory,
                 Harnesses: target.Harnesses,
-                Scope: target.Scope.ToString().ToLowerInvariant(),
+                Scope: target.Scope,
                 DryRun: true,
                 Files: validatedRelPaths);
         }
@@ -400,7 +445,7 @@ internal static class SkillInstaller
         var deleted = new List<string>(validatedRelPaths.Count);
         for (int i = 0; i < validatedRelPaths.Count; i++)
         {
-            if (TryDeleteManagedLeafFile(target.TargetDirectory, validatedRelPaths[i], commandContext))
+            if (TryDeleteManagedLeafFile(target.TargetDirectory, validatedRelPaths[i]))
             {
                 deleted.Add(validatedRelPaths[i]);
             }
@@ -410,11 +455,11 @@ internal static class SkillInstaller
         TryDeleteDirectoryIfEmptyNoReparse(Path.Combine(target.TargetDirectory, "references"));
         TryDeleteDirectoryIfEmptyNoReparse(target.TargetDirectory);
 
-        return new CliSkillOperationItemDto(
+        return new SkillOperationResult(
             Action: "removed",
             TargetDirectory: target.TargetDirectory,
             Harnesses: target.Harnesses,
-            Scope: target.Scope.ToString().ToLowerInvariant(),
+            Scope: target.Scope,
             DryRun: false,
             Files: deleted);
     }
@@ -448,7 +493,7 @@ internal static class SkillInstaller
             string json = File.ReadAllText(manifestPath, Encoding.UTF8);
             SkillInstallManifest? parsed = JsonSerializer.Deserialize(
                 json,
-                CliJsonContext.Default.SkillInstallManifest);
+                SkillManifestJsonContext.Default.SkillInstallManifest);
             if (parsed is null
                 || parsed.SchemaVersion != CurrentManifestSchemaVersion
                 || string.IsNullOrWhiteSpace(parsed.SkillName)
@@ -463,7 +508,7 @@ internal static class SkillInstaller
                 return null;
             }
 
-            // Reject manifests containing any path-traversal, backslash, trailing-dot/space, rooted, or colon-bearing entry!
+            // Reject manifests containing any path-traversal, backslash, trailing-dot/space, rooted, or colon-bearing entry.
             foreach (string relPath in parsed.Files.Keys)
             {
                 if (!IsSafeRelativeManifestPath(relPath, skillRoot))
@@ -479,8 +524,6 @@ internal static class SkillInstaller
             return null;
         }
     }
-
-    private static readonly char[] s_invalidSegmentChars = Path.GetInvalidFileNameChars();
 
     private static bool IsSafeRelativeManifestPath(string relPath, string skillRoot)
     {
@@ -519,14 +562,14 @@ internal static class SkillInstaller
             && !string.Equals(combined, normalizedRoot, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string ValidateRelativeManifestPath(string relPath, string skillRoot, string commandContext)
+    private static string ValidateRelativeManifestPath(string relPath, string skillRoot)
     {
         if (!IsSafeRelativeManifestPath(relPath, skillRoot))
         {
-            throw CliException.PreconditionFailed(
+            throw new SkillOperationException(
+                SkillOperationErrorKind.PreconditionFailed,
                 IpcErrorCodes.SensitivePathBlocked,
-                $"Refusing unsafe manifest path '{relPath}' outside skill directory '{skillRoot}'.",
-                command: commandContext);
+                $"Refusing unsafe manifest path '{relPath}' outside skill directory '{skillRoot}'.");
         }
 
         return relPath.Replace('/', Path.DirectorySeparatorChar);
@@ -535,8 +578,7 @@ internal static class SkillInstaller
     private static void WriteFileAtomicallyNoReparse(
         string verifiedSkillRoot,
         string destFullPath,
-        byte[] contentBytes,
-        string commandContext)
+        byte[] contentBytes)
     {
         string parentDir = Path.GetDirectoryName(destFullPath) ?? verifiedSkillRoot;
         string tempPath = Path.Combine(parentDir, $".tmp-{Guid.NewGuid():N}");
@@ -550,7 +592,7 @@ internal static class SkillInstaller
             }
 
             // Re-verify destination is not a reparse point immediately before atomic replace.
-            CliPathHelper.VerifyLeafFileNotReparseUnderRoot(verifiedSkillRoot, destFullPath, mustExist: false, commandContext);
+            SkillPathSecurity.VerifyLeafFileNotReparseUnderRoot(verifiedSkillRoot, destFullPath, mustExist: false);
             File.Move(tempPath, destFullPath, overwrite: true);
         }
         finally
@@ -571,19 +613,18 @@ internal static class SkillInstaller
         }
     }
 
-    private static bool TryDeleteManagedLeafFile(string skillRoot, string relativePath, string commandContext)
+    private static bool TryDeleteManagedLeafFile(string skillRoot, string relativePath)
     {
-        string rel = ValidateRelativeManifestPath(relativePath, skillRoot, commandContext);
+        string rel = ValidateRelativeManifestPath(relativePath, skillRoot);
         string fullPath = Path.Combine(skillRoot, rel);
 
-        // Verify all parent directories inside skillRoot are real directories, not reparse points.
         string? parentDir = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrWhiteSpace(parentDir))
         {
-            CliPathHelper.EnsureNoReparsePointInPathChain(parentDir, commandContext);
+            SkillPathSecurity.EnsureNoReparsePointInPathChain(parentDir);
         }
 
-        CliPathHelper.VerifyLeafFileNotReparseUnderRoot(skillRoot, fullPath, mustExist: false, commandContext);
+        SkillPathSecurity.VerifyLeafFileNotReparseUnderRoot(skillRoot, fullPath, mustExist: false);
         if (!File.Exists(fullPath))
         {
             return false;

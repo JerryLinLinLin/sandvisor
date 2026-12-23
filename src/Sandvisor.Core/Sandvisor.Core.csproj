@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="Localization\Locales\*.json" />
+    <EmbeddedResource Include="Skills\EmbeddedSkills\**\*.md" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Sandvisor.Tests" />

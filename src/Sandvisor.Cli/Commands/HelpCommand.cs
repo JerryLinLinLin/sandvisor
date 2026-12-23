@@ -1,3 +1,5 @@
+using Sandvisor.Core.Skills;
+
 namespace Sandvisor.Cli.Commands;
 
 internal static class HelpCommand
@@ -313,7 +315,8 @@ internal static class HelpCommand
                 stdout.WriteLine("  uninstall [--agent <id>...] [--all] [--dir <parent-dir>] [--scope global|project] [--project-dir <dir>] [--force] [--dry-run]");
                 stdout.WriteLine("  export --dir <parent-dir> [--force]");
                 stdout.WriteLine();
-                stdout.WriteLine("Supported harnesses (--agent): universal, claude, antigravity, gemini, codex, copilot, cursor, windsurf, opencode");
+                string harnessList = string.Join(", ", HarnessRegistry.All.Select(static h => h.Id));
+                stdout.WriteLine($"Supported harnesses (--agent): {harnessList}");
                 return 0;
 
             case "status":
@@ -364,7 +367,7 @@ internal static class HelpCommand
         stdout.WriteLine("  diagnostics            Export redacted support diagnostic bundles");
         stdout.WriteLine("  update                 Check update status and release manifests");
         stdout.WriteLine("  menu                   Manage the Windows 11 File Explorer modern context menu");
-        stdout.WriteLine("  skill                  Show, export, or install AI agent skills (Claude, Antigravity, Gemini, Codex, Copilot, Cursor, Windsurf, OpenCode)");
+        stdout.WriteLine("  skill                  Show, export, or install AI agent skills (Claude, Cursor, Codex, Copilot, Antigravity, Gemini, OpenCode, Devin, OpenClaw, etc.)");
         stdout.WriteLine();
         stdout.WriteLine("Compatible Shorthand Aliases:");
         stdout.WriteLine("  sandvisor-cli stop <sandbox-id>");
